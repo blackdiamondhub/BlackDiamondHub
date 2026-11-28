@@ -18,6 +18,7 @@ from .speakers import inventory
 from .views import _render, saved_redirect, staff_page
 
 SAMPLE = "Hello from the Black Diamond Hub. Dinner is ready."
+VOICE_SAMPLE = "Hi, this is how announcements will sound."
 TEST_SPEAKER_LIMIT = 200
 LAN_BASE_RE = re.compile(r"^https?://[A-Za-z0-9.\-\[\]:]+(:\d{1,5})?$")
 
@@ -150,6 +151,45 @@ def speech_preview(request):
         return JsonResponse({"ok": False, "message": str(exc)}, status=400)
     except (speech.SpeechError, ha.HAError):
         return JsonResponse({"ok": False, "message": "No speech engine worked; see the hub log."}, status=502)
+    response = HttpResponse(audio, content_type=content_type)
+    response["X-Speech-Engine"] = engine
+    response["Cache-Control"] = "no-store"
+    return response
+
+
+@staff_page
+@require_POST
+def speech_voice_preview(request):
+    """A short fixed sample in the engine, region and voice picked on the page, saved or not (the ▶
+    beside Voice). An Azure voice must be one Azure lists for the region; without a saved key, or for
+    another engine, it's that engine's own voice."""
+    from bdh_sdk import speakers
+
+    cfg = speech.config()
+    engine = request.POST.get("engine", "")
+    engine = engine if engine in speech.ENGINES else cfg["engine"]
+    region = request.POST.get("region", "").strip().lower()
+    region = region if speech.REGION_RE.match(region) else cfg["region"]
+    voice = request.POST.get("voice", "").strip()
+    if not speech.VOICE_RE.match(voice):
+        return JsonResponse({"ok": False, "message": "Pick a voice from the list."}, status=400)
+    try:
+        if engine == speech.AZURE and speech.key_saved():
+            listed = {name for name, _label in speech.voices(region)}
+            if not listed:
+                return JsonResponse({"ok": False, "message": "Couldn't get Azure's voices; check the region and key."},
+                                    status=502)
+            if voice not in listed:
+                return JsonResponse({"ok": False, "message": "Pick a voice from the list."}, status=400)
+            audio, content_type = speech.sample(VOICE_SAMPLE, speech.AZURE, voice, region)
+        elif engine == speech.HA:
+            audio, content_type = speakers.tts_audio(VOICE_SAMPLE)
+        else:
+            engine = speech.GOOGLE
+            audio, content_type = speech.sample(VOICE_SAMPLE, speech.GOOGLE)
+    except Exception as exc:  # noqa: BLE001 - Azure, Google (gTTS) or HA failing
+        name = speech.ENGINES.get(engine, engine)
+        return JsonResponse({"ok": False, "message": f"{name} couldn't say it ({type(exc).__name__})."}, status=502)
     response = HttpResponse(audio, content_type=content_type)
     response["X-Speech-Engine"] = engine
     response["Cache-Control"] = "no-store"

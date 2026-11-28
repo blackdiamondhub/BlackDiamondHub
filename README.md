@@ -196,7 +196,9 @@ Settings → Speech (/settings/speech/, staff only) picks the engine:
 - **Azure Speech**: a neural voice (default en-US-AvaNeural) from an Azure
   Speech resource (the free F0 tier is plenty). Enter its region (default
   westus3) and key; the key is kept in the secret store and the page only
-  says whether one is saved.
+  says whether one is saved. The ▶ beside Voice plays a short sample of the
+  voice picked in the list without saving it (only voices Azure lists for
+  the region; without a saved key it plays the Google voice).
 - **Home Assistant**: HA's own TTS engine, as before the hub made speech.
 
 If an engine fails the hub logs it and falls back: Azure → Google → Home

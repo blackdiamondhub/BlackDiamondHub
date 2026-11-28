@@ -165,7 +165,8 @@ class SpeechPageTests(SpeechCase):
 
     def test_non_staff_refused(self):
         self.client.force_login(self.guest)
-        for name in ("hub_settings_speech", "hub_settings_speech_preview", "hub_settings_speech_test"):
+        for name in ("hub_settings_speech", "hub_settings_speech_preview", "hub_settings_speech_test",
+                     "hub_settings_speech_voice"):
             with self.subTest(name=name):
                 resp = self.client.post(reverse(name), {"engine": "azure", "key": AZURE_SECRET})
                 self.assertEqual(resp.status_code, 302)
@@ -199,6 +200,41 @@ class SpeechPageTests(SpeechCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.content, GOOGLE_AUDIO[0])
         self.assertEqual(resp["X-Speech-Engine"], "google")
+
+    def test_voice_preview_plays_the_unsaved_voice(self):
+        from .speech_views import VOICE_SAMPLE
+
+        self.use_azure(voice="en-US-AvaNeural")
+        rows = [{"ShortName": v, "DisplayName": v, "Locale": v[:5], "Gender": "Female", "VoiceType": "Neural"}
+                for v in ("en-US-AvaNeural", "en-GB-SoniaNeural")]
+        url = reverse("hub_settings_speech_voice")
+        pick = {"engine": "azure", "region": "westus3", "voice": "en-GB-SoniaNeural"}
+        with mock.patch("hub_settings.speech.requests.get", return_value=_resp(json=rows)), \
+                mock.patch("hub_settings.speech.requests.post", return_value=_resp(content=b"ID3-sonia")) as post:
+            resp = self.client.post(url, pick)
+            again = self.client.post(url, pick)
+            bad = [self.client.post(url, {**pick, "voice": v}).status_code
+                   for v in ("en-US-MadeUpNeural", "<speak>x</speak>", "")]
+        self.assertEqual((resp.status_code, resp["Content-Type"], resp.content, resp["X-Speech-Engine"]),
+                         (200, "audio/mpeg", b"ID3-sonia", "azure"))
+        self.assertEqual(again.content, b"ID3-sonia")
+        post.assert_called_once()  # the second came from the clip cache
+        self.assertIn("<voice name=\"en-GB-SoniaNeural\">" + VOICE_SAMPLE, post.call_args.kwargs["data"].decode())
+        self.assertEqual(bad, [400, 400, 400])
+        self.assertEqual(speech.config()["voice"], "en-US-AvaNeural")  # nothing saved
+        self.assertTrue(SpeechClip.objects.filter(voice="en-GB-SoniaNeural", text=VOICE_SAMPLE).exists())
+
+    def test_voice_preview_without_a_key_is_the_engine_default(self):
+        resp = self.client.post(reverse("hub_settings_speech_voice"),
+                                {"engine": "azure", "voice": "en-GB-SoniaNeural"})
+        self.assertEqual((resp.status_code, resp.content, resp["X-Speech-Engine"]),
+                         (200, GOOGLE_AUDIO[0], "google"))
+        self.google.side_effect = RuntimeError("blocked")
+        speech.clear_memory()
+        SpeechClip.objects.all().delete()
+        resp = self.client.post(reverse("hub_settings_speech_voice"), {"engine": "google", "voice": "en-US-AvaNeural"})
+        self.assertEqual(resp.status_code, 502)
+        self.assertIn("Google", resp.json()["message"])
 
     def test_speaker_test(self):
         with mock.patch("bdh_sdk.speakers.announce", return_value=[]) as announce:
