@@ -177,8 +177,6 @@ def azure(text, voice, cfg=None, key=None):
 _voices = {}  # region -> (monotonic time, [(short name, label)])
 _voices_lock = threading.Lock()
 
-
-@sensitive_variables("key")
 ACCENTS = {
     "en-US": "American", "en-GB": "British", "en-AU": "Australian", "en-CA": "Canadian",
     "en-IE": "Irish", "en-NZ": "New Zealand", "en-IN": "Indian", "en-ZA": "South African",
@@ -192,6 +190,7 @@ def accent(locale):
     return ACCENTS.get(locale, locale)
 
 
+@sensitive_variables("key")
 def voices(region=None, key=None):
     """English neural Azure voices as ``(name, label)``, cached a day; ``[]`` when unknown."""
     region = region or config()["region"]
