@@ -218,6 +218,19 @@ class InventoryTests(InventoryCase):
         self.assertIsNone(got["nope"])
         self.assertTrue(Speaker.objects.get(native_id=f"sonos:{UID}").online)
 
+    def test_disabled_speakers_are_hidden_and_stay_disabled(self):
+        inventory.refresh(force=True)
+        Speaker.objects.filter(native_id__in=[f"sonos:{UID}", "alexa:1:media_player.echo"]).update(enabled=False)
+        inventory.refresh(force=True)
+        self.assertEqual(set(Speaker.objects.filter(enabled=False).values_list("native_id", flat=True)),
+                         {f"sonos:{UID}", "alexa:1:media_player.echo"})
+        self.assertEqual([p[0] for p in inventory.pairs()], ["media_player.tv"])
+        self.assertEqual([d["id"] for d in inventory.devices()], ["ha:1:media_player.tv"])
+        # Pruned and found again: a new speaker, offered again.
+        Speaker.objects.filter(native_id="alexa:1:media_player.echo").delete()
+        inventory.refresh(force=True)
+        self.assertTrue(Speaker.objects.get(native_id="alexa:1:media_player.echo").enabled)
+
     def test_room_gone_from_the_lan_goes_offline(self):
         inventory.refresh(force=True)
         self.rooms = [{"uid": "RINCON_OTHER", "name": "Deck", "address": "10.0.0.87"}]
@@ -497,6 +510,24 @@ class BackendTests(InventoryCase):
 
     def test_installed(self):
         self.assertIsInstance(sdk._backend, hub.HubSpeakers)
+
+    def test_disabled_speaker_never_plays(self):
+        kitchen = Speaker.objects.get(native_id=f"sonos:{UID}")
+        kitchen.aliases, kitchen.enabled = ["sonos:RINCON_SUB", "media_player.kitchen_sub"], False
+        kitchen.save()
+        Speaker.objects.filter(native_id="alexa:1:media_player.echo").update(enabled=False)
+        ids = ["media_player.kitchen", f"sonos:{UID}", "sonos:RINCON_SUB", "media_player.kitchen_sub",
+               "media_player.echo"]
+        result = sdk.announce("Dinner is ready", ids + ["media_player.tv"], chime="ding-dong", detail=True)
+        self.assertEqual(result, {**dict.fromkeys(ids, sdk.UNSUPPORTED), "media_player.tv": sdk.PLAYED})
+        self.play_clip.assert_not_called()
+        self.assertEqual([c.args[:2] for c in self.call.call_args_list], [("media_player", "play_media")])
+        self.call.reset_mock()
+        result = sdk.play(speech(), ids, detail=True)
+        self.assertEqual(result, dict.fromkeys(ids, sdk.UNSUPPORTED))
+        self.play_clip.assert_not_called()
+        self.call.assert_not_called()
+        self.assertEqual(sdk.list_speakers(), [("media_player.tv", "TV (Home Assistant)")])
 
     def test_announce_detail(self):
         result = sdk.announce("Dinner is ready", ["media_player.kitchen", "alexa:1:media_player.echo",

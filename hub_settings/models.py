@@ -147,7 +147,10 @@ class Speaker(models.Model):
     satellite, sub or stereo-pair secondary), or a Sonos this site's
     topology never had or hasn't had for a week. ``household`` is a Sonos
     room's household id; ``aliases`` are other ids that mean this room: the
-    hidden members (``sonos:<uid>``) and their HA entities.
+    hidden members (``sonos:<uid>``) and their HA entities. ``enabled`` is
+    the admin's "Offer for announcements" switch: off, apps don't see the
+    speaker and nothing plays on it. Refreshes keep it; a row that is
+    pruned and found again starts enabled.
     """
 
     SONOS, ALEXA, HA = "sonos", "alexa", "ha"
@@ -166,6 +169,7 @@ class Speaker(models.Model):
     ha_entity = models.CharField(max_length=200, blank=True)
     household = models.CharField(max_length=64, blank=True)
     aliases = models.JSONField(default=list, blank=True)
+    enabled = models.BooleanField(default=True)
 
     class Meta:
         ordering = ["name"]
