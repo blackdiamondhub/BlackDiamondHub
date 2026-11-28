@@ -177,6 +177,18 @@ def azure(text, voice, cfg=None, key=None):
 _voices = {}  # region -> (monotonic time, [(short name, label)])
 _voices_lock = threading.Lock()
 
+ACCENTS = {
+    "en-US": "American", "en-GB": "British", "en-AU": "Australian", "en-CA": "Canadian",
+    "en-IE": "Irish", "en-NZ": "New Zealand", "en-IN": "Indian", "en-ZA": "South African",
+    "en-SG": "Singaporean", "en-HK": "Hong Kong", "en-PH": "Filipino", "en-KE": "Kenyan",
+    "en-NG": "Nigerian", "en-TZ": "Tanzanian",
+}
+
+
+def accent(locale):
+    """``"British"`` for ``en-GB``; unknown locales are shown as they are."""
+    return ACCENTS.get(locale, locale)
+
 
 @sensitive_variables("key")
 def voices(region=None, key=None):
@@ -205,7 +217,7 @@ def voices(region=None, key=None):
         name = str(v.get("ShortName") or "")
         if not name.startswith("en-") or v.get("VoiceType") != "Neural" or not VOICE_RE.match(name):
             continue
-        label = f"{v.get('DisplayName') or name} ({v.get('Locale') or ''}, {v.get('Gender') or ''})"
+        label = f"{v.get('DisplayName') or name} ({accent(v.get('Locale') or name[:5])}, {v.get('Gender') or ''})"
         out.append((name, label))
     out.sort(key=lambda p: (not p[0].startswith("en-US-"), p[1].lower()))
     with _voices_lock:
