@@ -1,0 +1,136 @@
+{
+  "speech": {
+    "lufs": -21.0,
+    "true_peak": -4.8,
+    "lead_silence": 0.2,
+    "voice": "en-US-AvaNeural",
+    "gtts": "-19.3 LUFS / -4.6 dBTP"
+  },
+  "target": {
+    "lufs": -24.0,
+    "max_true_peak": -7.8,
+    "max_pause": 0.3
+  },
+  "chimes": {
+    "ding-dong-ding": {
+      "lufs": -24.33,
+      "true_peak": -11.94,
+      "lead_silence": 0.075,
+      "tail_silence": 0.014,
+      "duration": 2.04,
+      "source_lufs": -13.52,
+      "source_true_peak": -1.01,
+      "sha256": "d5cb2f217a6013da75391a92310167d2c972f6ef6cf913e046d8f2a5b13b201c"
+    },
+    "ding-dong": {
+      "lufs": -24.26,
+      "true_peak": -11.69,
+      "lead_silence": 0.075,
+      "tail_silence": 0.0,
+      "duration": 1.68,
+      "source_lufs": -13.75,
+      "source_true_peak": -1.01,
+      "sha256": "76459331362641aff721856b6abaa3166ea9852f24ff87b03c1155b3e8056a82"
+    },
+    "glass-ping": {
+      "lufs": -23.89,
+      "true_peak": -10.47,
+      "lead_silence": 0.075,
+      "tail_silence": 0.025,
+      "duration": 1.008,
+      "source_lufs": -14.97,
+      "source_true_peak": -0.94,
+      "sha256": "adef91a76c2f9125cafd1e6e56f98296bb03fba98771b11423b307bb85b6f523"
+    },
+    "harp-sweep": {
+      "lufs": -23.99,
+      "true_peak": -12.01,
+      "lead_silence": 0.075,
+      "tail_silence": 0.023,
+      "duration": 0.912,
+      "source_lufs": -13.94,
+      "source_true_peak": -1.0,
+      "sha256": "2b490c06f04cfe46b950077f57ff8fd6d816b653070be6ec59ff9640f17bad6c"
+    },
+    "kalimba": {
+      "lufs": -24.0,
+      "true_peak": -11.39,
+      "lead_silence": 0.075,
+      "tail_silence": 0.017,
+      "duration": 0.744,
+      "source_lufs": -14.93,
+      "source_true_peak": -1.0,
+      "sha256": "9acd6e4118926cac9dc77379301783cc94e3c69a782ad3b72cfb2b0005de27cd"
+    },
+    "knock-knock": {
+      "lufs": -26.05,
+      "true_peak": -8.15,
+      "lead_silence": 0.072,
+      "tail_silence": 0.044,
+      "duration": 0.408,
+      "source_lufs": -20.0,
+      "source_true_peak": -1.01,
+      "sha256": "9788133d9b77dec4b0c582f8772b72fcc79348b9fd9549cdadf0ef40e54d5dc3"
+    },
+    "low-pulse": {
+      "lufs": -24.1,
+      "true_peak": -8.26,
+      "lead_silence": 0.075,
+      "tail_silence": 0.021,
+      "duration": 0.936,
+      "source_lufs": -17.23,
+      "source_true_peak": -1.01,
+      "sha256": "b7b63da847989fb242de38c620bfc73422a0cd923ae1561b4df7f63ee500676a"
+    },
+    "notify": {
+      "lufs": -23.65,
+      "true_peak": -10.6,
+      "lead_silence": 0.075,
+      "tail_silence": 0.019,
+      "duration": 0.408,
+      "source_lufs": -14.86,
+      "source_true_peak": -1.01,
+      "sha256": "4e710d9d357e1ffa89c16e43f6ea7f3ad04b8bfc1dd5a5301f24eba0a4d7d900"
+    },
+    "rising-trio": {
+      "lufs": -23.82,
+      "true_peak": -11.9,
+      "lead_silence": 0.075,
+      "tail_silence": 0.023,
+      "duration": 0.768,
+      "source_lufs": -13.55,
+      "source_true_peak": -1.0,
+      "sha256": "d7d7bffc538afe64c19fd2291b483eb76d50cb0a91c852a5300c078b9e8a0b13"
+    },
+    "single-ding": {
+      "lufs": -23.94,
+      "true_peak": -10.91,
+      "lead_silence": 0.075,
+      "tail_silence": 0.0,
+      "duration": 0.696,
+      "source_lufs": -15.77,
+      "source_true_peak": -1.0,
+      "sha256": "a2b140f8a98fea7989bbb3e05378c2bfb79c5705cd065d6472c396e985da5dc4"
+    },
+    "soft-bell": {
+      "lufs": -23.57,
+      "true_peak": -9.27,
+      "lead_silence": 0.075,
+      "tail_silence": 0.0,
+      "duration": 1.536,
+      "source_lufs": -16.27,
+      "source_true_peak": -1.0,
+      "sha256": "b789417cfa220c769f37e061ee5a597bbeb8d3f4b45d8d2fc44c486c1424ef34"
+    },
+    "westminster": {
+      "lufs": -24.34,
+      "true_peak": -11.76,
+      "lead_silence": 0.075,
+      "tail_silence": 0.025,
+      "duration": 2.376,
+      "source_lufs": -13.69,
+      "source_true_peak": -1.01,
+      "sha256": "6e50424dffd25b370969be5b3c9c6860e541fa2b9b1bc6976354117533446159"
+    }
+  }
+}

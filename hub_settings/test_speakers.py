@@ -1,8 +1,11 @@
 import asyncio
+import hashlib
+import json
 import struct
 import threading
 import time
 from datetime import timedelta
+from importlib import resources
 from unittest import mock
 
 from bdh_sdk import ha
@@ -52,6 +55,28 @@ class AudioTests(SimpleTestCase):
             self.assertEqual((mp3.rate, mp3.channels), (24000, 1), chime)
             self.assertTrue(0.3 < mp3.duration < 6, chime)
             self.assertIsNotNone(audio.join(mp3, speech()), chime)
+
+    def test_chimes_are_leveled_below_the_speech(self):
+        # Sonos ducks music by the clip's loudness: a chime louder than the
+        # speech cuts the music out. levels.json is tools/level_chimes.py's
+        # ffmpeg measurement of each file, pinned by sha256.
+        chimes = resources.files("hub_settings.speakers").joinpath("chimes")
+        levels = json.loads(chimes.joinpath("levels.json").read_text())
+        speech_, target = levels["speech"], levels["target"]
+        self.assertLessEqual(target["lufs"], speech_["lufs"] - 3)
+        self.assertLessEqual(target["max_true_peak"], speech_["true_peak"] - 3)
+        names = sorted(p.name[:-4] for p in chimes.iterdir() if p.name.endswith(".mp3"))
+        self.assertEqual(names, sorted(levels["chimes"]))
+        for name in names:
+            data, level = hub.chime_bytes(name), levels["chimes"][name]
+            self.assertEqual(hashlib.sha256(data).hexdigest(), level["sha256"],
+                             f"{name}.mp3 changed: re-run tools/level_chimes.py")
+            self.assertFalse(data.startswith(b"ID3") or data[-128:-125] == b"TAG", name)
+            mp3 = audio.parse_mp3(data)
+            self.assertEqual((mp3.version, mp3.rate, mp3.channels), (audio.parse_mp3(FRAME_24K).version, 24000, 1))
+            self.assertLessEqual(level["lufs"], target["lufs"] + 0.5, name)
+            self.assertLessEqual(level["true_peak"], target["max_true_peak"], name)
+            self.assertLessEqual(level["tail_silence"] + speech_["lead_silence"], target["max_pause"], name)
 
     def test_sniff_and_wav(self):
         self.assertEqual(audio.sniff(speech()), audio.MP3)
