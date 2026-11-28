@@ -245,6 +245,14 @@ theater's sub and surrounds and a stereo pair's second speaker are hidden,
 and their old ids (`sonos:RINCON_...` or HA entity) are kept as aliases of
 the room, so a saved pick still plays on the room's soundbar/coordinator.
 
+Settings → Speech lists every speaker with an **Offer for announcements**
+switch (staff only, saved per row). Every speaker starts on, including newly
+found ones; switch off the ones apps shouldn't offer (TVs, cars, Alexa
+groups). A switched-off speaker is left out of speakers.list / devices, and
+announce/play targeting it (by any of its ids or aliases) answers
+`unsupported` without playing. Refreshes keep the switch; a speaker that is
+pruned and found again starts on.
+
 A message is at most 200 characters (about 15 s of speech; the SDK's
 `speakers.MAX_TTS_TEXT`). A longer one is refused as `invalid` before
 anything plays, on every speaker including Alexa.

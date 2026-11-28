@@ -16,9 +16,14 @@
     .hst-sp-table th { color: var(--mut); font-weight: 600; font-size: 12px; }
     .hst-sp-table code { font-size: 12px; color: var(--mut); word-break: break-all; }
     .hst-sp-table .off { color: var(--red); }
+    .hst-sp-table .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--ok); margin-right: 6px; }
+    .hst-sp-table .dot.off { background: var(--red); }
+    .hst-sp-table td.sw { vertical-align: middle; }
+    .hst-sp-table tr.disabled td:not(.sw) { opacity: .5; }
 </style>
 <form method="post" novalidate{% if has_errors %} data-dirty{% endif %} id="hst-speech"
-      data-preview-url="{% url 'hub_settings_speech_preview' %}" data-test-url="{% url 'hub_settings_speech_test' %}">
+      data-preview-url="{% url 'hub_settings_speech_preview' %}" data-test-url="{% url 'hub_settings_speech_test' %}"
+      data-enable-url="{% url 'hub_settings_speaker_enabled' %}">
     {% csrf_token %}
     <div class="hst-head">
         <div>
@@ -93,17 +98,18 @@
 
     <section class="hst-card">
         <h3>Speakers</h3>
-        <p class="hst-sp-note">Sonos rooms play straight from the hub (a chime and the speech as one clip, ducking the music); Alexa speaks the text itself; other Home Assistant players that can announce play through Home Assistant. Apps may use either id.</p>
+        <p class="hst-sp-note">Sonos rooms play straight from the hub (a chime and the speech as one clip, ducking the music); Alexa speaks the text itself; other Home Assistant players that can announce play through Home Assistant. Apps may use either id. Switch off the ones apps shouldn't offer (TVs, cars, groups): they're hidden from apps and never play.</p>
         {% if speaker_rows %}
         <table class="hst-sp-table">
-            <thead><tr><th>Name</th><th>Kind</th><th>Can</th><th>Status</th><th>Ids</th></tr></thead>
+            <thead><tr><th>Offer for announcements</th><th>Name</th><th>Kind</th><th>Can</th><th>Status</th><th>Ids</th></tr></thead>
             <tbody>
             {% for s in speaker_rows %}
-                <tr>
+                <tr{% if not s.row.enabled %} class="disabled"{% endif %}>
+                    <td class="sw"><span class="hst-tog"><input type="checkbox" role="switch" data-clean data-speaker="{{ s.row.native_id }}"{% if s.row.enabled %} checked{% endif %} aria-label="Offer {{ s.row.name }} for announcements"><span></span></span></td>
                     <td>{{ s.row.name }}</td>
                     <td>{{ s.row.get_kind_display }}</td>
                     <td>{{ s.caps|join:", "|default:"-" }}</td>
-                    <td>{% if s.row.online %}online{% else %}<span class="off">offline</span>{% endif %}</td>
+                    <td><span class="dot{% if not s.row.online %} off{% endif %}" aria-hidden="true"></span>{% if s.row.online %}online{% else %}<span class="off">offline</span>{% endif %}</td>
                     <td><code>{{ s.row.native_id }}</code>{% if s.row.legacy_id %}<br><code>{{ s.row.legacy_id }}</code>{% endif %}</td>
                 </tr>
             {% endfor %}
@@ -163,6 +169,24 @@
         var csrf = form.querySelector('input[name="csrfmiddlewaretoken"]').value;
         var NAMES = { google: 'Google', azure: 'Azure Speech', ha: 'Home Assistant' };
         var player = null;
+        form.querySelectorAll('[data-speaker]').forEach(function (box) {
+            box.addEventListener('change', function () {
+                var body = new URLSearchParams();
+                body.set('id', box.dataset.speaker);
+                body.set('enabled', box.checked ? '1' : '0');
+                box.disabled = true;
+                fetch(form.dataset.enableUrl, {
+                    method: 'POST', body: body, credentials: 'same-origin',
+                    headers: { 'X-CSRFToken': csrf, 'Content-Type': 'application/x-www-form-urlencoded' },
+                }).then(function (r) { return r.json(); }).then(function (d) {
+                    if (!d.ok) throw new Error(d.message);
+                    box.closest('tr').classList.toggle('disabled', !d.enabled);
+                }).catch(function () {
+                    box.checked = !box.checked;
+                    alert("Couldn't save that switch.");
+                }).finally(function () { box.disabled = false; });
+            });
+        });
         function post(url) {
             var body = new URLSearchParams();
             body.set('text', form.elements['text'].value);
