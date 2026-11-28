@@ -1,5 +1,6 @@
 """T11: Settings → MCP access."""
 import re
+import secrets
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase, tag
@@ -22,7 +23,8 @@ class SettingsPageTests(TestCase):
         self.client.force_login(self.root)
 
     def create(self, **post):
-        data = {"action": "create", "name": "Stefan laptop", "preset": "read", "days": "180"}
+        data = {"action": "create", "name": "Stefan laptop", "preset": "read", "days": "180",
+                "nonce": secrets.token_urlsafe(16)}
         data.update(post)
         return self.client.post(self.url, data)
 
@@ -50,6 +52,32 @@ class SettingsPageTests(TestCase):
         self.assertNotIn(token, again.content.decode())
         self.assertNotIn(tokens.TOKEN_RE.match(token).group(2), again.content.decode())
         self.assertIn(client.public_id, again.content.decode())
+
+    def test_a_resubmitted_create_mints_one_token(self):
+        page = self.client.get(self.url).content.decode()
+        nonce = re.search(r'name="nonce" value="([\w-]+)"', page).group(1)
+        self.assertNotEqual(nonce, re.search(r'name="nonce" value="([\w-]+)"',
+                                             self.client.get(self.url).content.decode()).group(1))
+        first = self.create(nonce=nonce)
+        self.assertIn('id="mcp-token-modal"', first.content.decode())
+        again = self.create(nonce=nonce)
+        self.assertEqual(again.status_code, 200)
+        self.assertEqual(again["Cache-Control"], "no-store")
+        self.assertIn("That token was already created; it can't be shown again", again.content.decode())
+        self.assertNotIn('id="mcp-token-modal"', again.content.decode())
+        self.assertIsNone(re.search(r"bdhmcp_[0-9a-f]{8}_", again.content.decode()))
+        self.assertEqual(McpClient.objects.count(), 1)
+        self.create()
+        self.assertEqual(McpClient.objects.count(), 2)
+
+    def test_create_needs_a_nonce_and_a_failed_create_keeps_it_usable(self):
+        for bad in ("", "short", "x" * 40, "<script>alert(1)</script>"):
+            self.assertEqual(self.create(nonce=bad).status_code, 400, bad)
+        nonce = secrets.token_urlsafe(16)
+        self.assertEqual(self.create(nonce=nonce, name="").status_code, 400)
+        self.assertFalse(McpClient.objects.exists())
+        self.assertEqual(self.create(nonce=nonce).status_code, 200)
+        self.assertEqual(McpClient.objects.get().create_nonce, nonce)
 
     def test_expiry_default_and_choices(self):
         page = self.client.get(self.url).content.decode()
@@ -152,3 +180,9 @@ class TokenModalTest(SeleniumTestCase):
         modal.find_element(By.CSS_SELECTOR, '[data-act="done"]').click()
         WebDriverWait(b, 10).until(lambda d: not d.find_elements(By.ID, "mcp-token-modal"))
         self.assertNotIn(token, b.page_source)
+        # replaceState turned the POST answer into a plain GET: a reload doesn't resubmit.
+        b.refresh()
+        wait_for_paint(b)
+        self.assertFalse(b.find_elements(By.ID, "mcp-token-modal"))
+        self.assertFalse(b.find_elements(By.ID, "mcp-already"))
+        self.assertEqual(McpClient.objects.count(), 1)

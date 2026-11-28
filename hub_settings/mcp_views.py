@@ -3,9 +3,12 @@
 Staff can look; only superusers change anything. A token is shown once, on the
 page answering its creation (``Cache-Control: no-store``), and never stored.
 """
+import re
+import secrets
 from datetime import timedelta
 
 from django.conf import settings
+from django.db import IntegrityError, transaction
 from django.db.models import Count, Q
 from django.http import HttpResponseForbidden
 from django.urls import reverse
@@ -18,6 +21,7 @@ from hub_mcp.models import McpAuditEntry, McpClient
 from .views import _render, saved_redirect, staff_page
 
 ACTIVITY_PAGE = 50
+NONCE_RE = re.compile(r"[\w-]{16,32}")
 
 
 def _clients():
@@ -49,10 +53,11 @@ def _page(request, status=200, **extra):
         "can_edit": request.user.is_superuser,
         "just_saved": request.GET.get("saved") == "1",
         "status": status,
+        "create_nonce": secrets.token_urlsafe(16),
     }
     context.update(extra)
     resp = _render(request, "hub_settings/mcp.html", "mcp", **context)
-    if "token" in extra:
+    if "token" in extra or "already" in extra:
         resp["Cache-Control"] = "no-store"
     return resp
 
@@ -66,9 +71,16 @@ def _scopes_from(post):
 
 @sensitive_variables("token")
 def _create(request):
+    # Each rendering of the form carries a fresh nonce; a resubmit (reload, back,
+    # double-click) of one that already minted a token mints nothing.
+    nonce = request.POST.get("nonce", "")
+    if McpClient.objects.filter(create_nonce=nonce).exists():
+        return _page(request, already=True)
     name = (request.POST.get("name") or "").strip()
     preset, scopes = _scopes_from(request.POST)
     errors = {}
+    if not NONCE_RE.fullmatch(nonce):
+        errors["form"] = "The form was out of date. Try again."
     if not name:
         errors["name"] = "Give it a name, like “Stefan laptop — bdh-read”."
     elif len(name) > 60:
@@ -86,7 +98,13 @@ def _create(request):
     form = {"name": name, "preset": preset, "scopes": scopes, "days": days}
     if errors:
         return _page(request, status=400, form=form, errors=errors)
-    client, token = tokens.mint(name, scopes, days=days, user=request.user)
+    try:
+        with transaction.atomic():
+            client, token = tokens.mint(name, scopes, days=days, user=request.user, nonce=nonce)
+    except IntegrityError:
+        if McpClient.objects.filter(create_nonce=nonce).exists():
+            return _page(request, already=True)
+        raise
     mixed = tokens.LOGS_READ in scopes and bool(set(scopes) & tokens.WRITE_SCOPES)
     return _page(request, created=client, token=token, mixed=mixed)
 

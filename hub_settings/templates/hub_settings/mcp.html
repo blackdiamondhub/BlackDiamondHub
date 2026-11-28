@@ -30,6 +30,7 @@
     </div>
 </div>
 {% if just_saved %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Saved.</div>{% endif %}
+{% if already %}<div class="hst-note bad" role="alert" id="mcp-already">That token was already created; it can't be shown again. If you didn't save it, revoke it below and create a new one.</div>{% endif %}
 {% if errors %}<div class="hst-note bad" role="alert">The token wasn't created: {% for e in errors.values %}{{ e }} {% endfor %}</div>{% endif %}
 {% if not mcp_port %}<div class="hst-note bad">The MCP listener is turned off on this hub (MCP_PORT=0).</div>
 {% elif enabled and not listener %}<div class="hst-note bad" role="alert">The MCP listener isn't running{% if last_beat %} (last seen {{ last_beat|timesince }} ago){% endif %}. The hub's own pages are unaffected; see the hub's container log.</div>{% endif %}
@@ -95,6 +96,8 @@
             if (e.key === 'Escape' && document.body.contains(modal)) close();
         });
         copyBtn.focus();
+        // This page answers a POST: make a reload a plain GET, not a resubmit.
+        if (window.history && history.replaceState) history.replaceState(null, '', location.href);
     })();
 </script>
 {% endif %}
@@ -170,6 +173,7 @@
 <form method="post" id="mcp-create" autocomplete="off">
     {% csrf_token %}
     <input type="hidden" name="action" value="create">
+    <input type="hidden" name="nonce" value="{{ create_nonce }}">
     <section class="hst-card">
         <h3>New token</h3>
         <div class="hst-row">
@@ -207,8 +211,19 @@
                 {% if errors.password %}<small class="err">{{ errors.password }}</small>{% else %}<small>Needed for tokens that can change things (admin).</small>{% endif %}</label>
             <div class="ctl"><input type="password" class="hst-in txt{% if errors.password %} bad{% endif %}" id="mcp-password" name="password" autocomplete="current-password"></div>
         </div>
-        <div class="hst-row"><div class="lbl"></div><div class="ctl"><button type="submit" class="hst-btn">Create token</button></div></div>
+        <div class="hst-row"><div class="lbl"></div><div class="ctl"><button type="submit" class="hst-btn" data-create>Create token</button></div></div>
     </section>
 </form>
+<script>
+    (function () {
+        var form = document.getElementById('mcp-create');
+        var btn = form.querySelector('[data-create]');
+        form.addEventListener('submit', function (e) {
+            if (btn.disabled) { e.preventDefault(); return; }
+            setTimeout(function () { btn.disabled = true; btn.textContent = 'Creating\u2026'; }, 0);
+        });
+        window.addEventListener('pageshow', function () { btn.disabled = false; btn.textContent = 'Create token'; });
+    })();
+</script>
 {% endif %}
 {% endblock %}
