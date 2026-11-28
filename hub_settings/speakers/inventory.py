@@ -17,6 +17,10 @@ hasn't had for :data:`GRACE` (or ever) is pruned; until then it's offline. Satel
 not rooms: their ids (and HA entities) become ``aliases`` of the room they
 play in, so a pick saved with one of them plays on that room.
 
+A speaker the admin switched off (``enabled``) is left out of the listings
+and :func:`plan <hub_settings.speakers.plan>` answers ``unsupported`` for it
+(and for its aliases); refreshes never switch it back on.
+
 Refreshed at most every :data:`TTL` seconds when asked for, sooner when an
 id isn't known; a source that doesn't answer leaves its rows as they were,
 so ids saved by apps keep resolving while HA or the LAN is down.
@@ -254,10 +258,11 @@ def _safe_refresh(**kwargs):
 
 
 def rows():
+    """The speakers offered to apps (the admin's enabled ones)."""
     from hub_settings.models import Speaker
 
     _safe_refresh()
-    return list(Speaker.objects.all())
+    return list(Speaker.objects.filter(enabled=True))
 
 
 def label(row):

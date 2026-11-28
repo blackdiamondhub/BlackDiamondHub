@@ -199,6 +199,8 @@ def plan(resolved, text):
     for ident, row in resolved.items():
         if row is None:
             statuses[ident] = sdk.FAILED
+        elif not row.enabled:  # switched off on Settings → Speech
+            statuses[ident] = sdk.UNSUPPORTED
         elif row.kind == "sonos":
             if row.caps.get("audio_clip") and row.address:
                 jobs.append(Job(ident, row, "sonos"))

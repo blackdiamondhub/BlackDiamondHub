@@ -230,3 +230,24 @@ class SpeechPageTests(SpeechCase):
         from . import speakers as hub_speakers
 
         self.assertEqual((hub_speakers.max_volume(), hub_speakers.lan_base_override()), (45, "http://10.0.0.2:8000"))
+
+    def test_offer_for_announcements_switch(self):
+        Speaker.objects.create(native_id="alexa:1:media_player.rivian", kind=Speaker.ALEXA, name="Rivian")
+        url = reverse("hub_settings_speaker_enabled")
+        self.assertIn('data-speaker="alexa:1:media_player.rivian" checked', self.client.get(self.url).content.decode())
+        resp = self.client.post(url, {"id": "alexa:1:media_player.rivian", "enabled": "0"})
+        self.assertEqual(resp.json(), {"ok": True, "enabled": False})
+        self.assertFalse(Speaker.objects.get(name="Rivian").enabled)
+        self.assertIn('<tr class="disabled">', self.client.get(self.url).content.decode())
+        self.assertEqual(self.client.post(url, {"id": "nope", "enabled": "1"}).status_code, 404)
+        self.assertEqual(self.client.post(url, {"id": "alexa:1:media_player.rivian", "enabled": "x"}).status_code,
+                         400)
+        self.assertEqual(self.client.get(url).status_code, 405)
+        # Only staff may switch it.
+        self.client.force_login(self.guest)
+        self.assertEqual(self.client.post(url, {"id": "alexa:1:media_player.rivian", "enabled": "1"}).status_code,
+                         302)
+        self.client.logout()
+        self.assertEqual(self.client.post(url, {"id": "alexa:1:media_player.rivian", "enabled": "1"}).status_code,
+                         302)
+        self.assertFalse(Speaker.objects.get(name="Rivian").enabled)

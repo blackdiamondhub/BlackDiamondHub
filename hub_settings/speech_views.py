@@ -158,6 +158,19 @@ def speech_preview(request):
 
 @staff_page
 @require_POST
+def speaker_enabled(request):
+    """The "Offer for announcements" switch of one speaker (``id``, ``enabled`` 1/0)."""
+    enabled = request.POST.get("enabled")
+    if enabled not in ("0", "1"):
+        return JsonResponse({"ok": False, "message": "Say on or off."}, status=400)
+    updated = Speaker.objects.filter(native_id=request.POST.get("id", "")).update(enabled=enabled == "1")
+    if not updated:
+        return JsonResponse({"ok": False, "message": "No such speaker; refresh the page."}, status=404)
+    return JsonResponse({"ok": True, "enabled": enabled == "1"})
+
+
+@staff_page
+@require_POST
 def speech_test(request):
     """Speak ``text`` on one speaker with the saved settings."""
     from bdh_sdk import speakers
