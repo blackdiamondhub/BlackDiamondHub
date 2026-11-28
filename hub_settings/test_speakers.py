@@ -200,8 +200,8 @@ class InventoryTests(InventoryCase):
         self.assertEqual((kitchen.legacy_id, kitchen.address, kitchen.ha_entity),
                          ("media_player.kitchen", "10.0.0.58", "media_player.kitchen"))
         self.assertTrue(kitchen.caps["audio_clip"])
-        # list_speakers keeps the ids apps saved; devices() gives native ids.
-        self.assertIn(("media_player.kitchen", "Kitchen (Sonos)"), inventory.pairs())
+        # list_speakers and devices() give native ids; the HA entity stays the legacy id.
+        self.assertIn((f"sonos:{UID}", "Kitchen (Sonos)"), inventory.pairs())
         devices = {d["id"]: d for d in inventory.devices()}
         self.assertEqual(devices[f"sonos:{UID}"]["legacy_id"], "media_player.kitchen")
         self.assertEqual(devices[f"sonos:{UID}"]["caps"], {"audio": True, "duck": True, "text": False, "volume": True})
@@ -224,7 +224,7 @@ class InventoryTests(InventoryCase):
         inventory.refresh(force=True)
         self.assertEqual(set(Speaker.objects.filter(enabled=False).values_list("native_id", flat=True)),
                          {f"sonos:{UID}", "alexa:1:media_player.echo"})
-        self.assertEqual([p[0] for p in inventory.pairs()], ["media_player.tv"])
+        self.assertEqual([p[0] for p in inventory.pairs()], ["ha:1:media_player.tv"])
         self.assertEqual([d["id"] for d in inventory.devices()], ["ha:1:media_player.tv"])
         # Pruned and found again: a new speaker, offered again.
         Speaker.objects.filter(native_id="alexa:1:media_player.echo").delete()
@@ -249,7 +249,7 @@ class InventoryTests(InventoryCase):
         inventory.refresh(force=True)
         self.assertEqual(self.topology_mock.call_args.kwargs["local_uids"], {UID})
         self.assertFalse(Speaker.objects.filter(native_id="sonos:RINCON_MI_DECK").exists())
-        self.assertNotIn("media_player.deck", [p[0] for p in inventory.pairs()])
+        self.assertNotIn("sonos:RINCON_MI_DECK", [p[0] for p in inventory.pairs()])
         self.assertIsNone(inventory.resolve(["media_player.deck"], wait=0)["media_player.deck"])
 
     def test_a_room_missing_from_the_topology_is_offline_for_a_week_then_pruned(self):
@@ -300,7 +300,52 @@ class InventoryTests(InventoryCase):
         self.assertEqual(set(Speaker.objects.values_list("native_id", flat=True)),
                          {f"sonos:{UID}", "alexa:1:media_player.echo", "ha:1:media_player.tv"})
         self.assertEqual(set(self.ha_calls), {1})
-        self.assertEqual([p[0] for p in inventory.pairs()], ["media_player.echo", "media_player.kitchen", "media_player.tv"])
+        self.assertEqual([p[0] for p in inventory.pairs()],
+                         ["alexa:1:media_player.echo", f"sonos:{UID}", "ha:1:media_player.tv"])
+
+    def test_saved_speaker_settings_switch_to_native_ids_once(self):
+        from hub_settings.models import AppSetting
+
+        inventory.refresh(force=True)
+        Speaker.objects.filter(native_id=f"sonos:{UID}").update(aliases=["media_player.kitchen_sub"])
+        saved = {
+            ("timers", "speakers"): ["media_player.kitchen", "media_player.kitchen_sub", "alexa:1:media_player.echo",
+                                     "media_player.gone"],
+            ("shuttle", "speakers"): "media_player.tv",
+            ("announcements", "speakers"): [],
+            ("frame", "tv"): "media_player.tv",  # not a speaker picker: left alone
+        }
+        for (app_id, key), value in saved.items():
+            AppSetting.objects.create(app_id=app_id, key=key, value=value)
+        with self.assertLogs("hub_settings.speakers.inventory", "INFO") as logs:
+            self.assertEqual(inventory.native_settings(), 2)
+        self.assertIn("switched 2 saved setting(s)", logs.output[0])
+        value = {(s.app_id, s.key): s.value for s in AppSetting.objects.all()}
+        self.assertEqual(value[("timers", "speakers")],
+                         [f"sonos:{UID}", "alexa:1:media_player.echo", "media_player.gone"])
+        self.assertEqual(value[("shuttle", "speakers")], "ha:1:media_player.tv")
+        self.assertEqual(value[("announcements", "speakers")], [])
+        self.assertEqual(value[("frame", "tv")], "media_player.tv")
+        self.assertEqual(inventory.native_settings(), 0)  # idempotent
+        # Old ids still play after the switch.
+        got = inventory.resolve(["media_player.kitchen", "media_player.kitchen_sub"])
+        self.assertEqual({g.native_id for g in got.values()}, {f"sonos:{UID}"})
+
+    def test_settings_wait_for_speakers_then_switch_once_per_process(self):
+        from hub_settings.models import AppSetting
+
+        AppSetting.objects.create(app_id="timers", key="speakers", value=["media_player.kitchen"])
+        self.ha_up, self.rooms = False, None
+        inventory._safe_refresh(force=True)  # nothing known yet: kept, tried again later
+        self.assertFalse(inventory._settings_done["done"])
+        self.ha_up, self.rooms = True, [{"uid": UID, "name": "Kitchen", "address": "10.0.0.58",
+                                         "household": "Sonos_SP", "hidden": []}]
+        inventory._safe_refresh(force=True)
+        self.assertEqual(AppSetting.objects.get(app_id="timers").value, [f"sonos:{UID}"])
+        AppSetting.objects.filter(app_id="timers").update(value=["media_player.kitchen"])
+        with mock.patch.object(inventory, "native_settings") as again:
+            inventory._safe_refresh(force=True)
+        again.assert_not_called()
 
     def test_satellites_subs_and_pair_secondaries_mean_their_room(self):
         bar, left, sub = "RINCON_BAR", "RINCON_SAT_L", "RINCON_SUB"
@@ -317,7 +362,7 @@ class InventoryTests(InventoryCase):
         self.states = [{"entity_id": e["entity_id"], "state": "idle", "attributes": {}} for e in self.entries]
         with mock.patch.object(sonos, "capabilities", mock.AsyncMock(return_value={bar: ["AUDIO_CLIP"]})):
             inventory.refresh(force=True)
-        self.assertEqual(inventory.pairs(), [("media_player.unnamed_room_3", "Living Room (Sonos)")])
+        self.assertEqual(inventory.pairs(), [(f"sonos:{bar}", "Living Room (Sonos)")])
         ids = ["media_player.unnamed_room_6", "media_player.sub", f"sonos:{sub}", f"sonos:{bar}"]
         got = inventory.resolve(ids)
         self.assertEqual({i: got[i].native_id for i in ids}, dict.fromkeys(ids, f"sonos:{bar}"))
@@ -527,7 +572,7 @@ class BackendTests(InventoryCase):
         self.assertEqual(result, dict.fromkeys(ids, sdk.UNSUPPORTED))
         self.play_clip.assert_not_called()
         self.call.assert_not_called()
-        self.assertEqual(sdk.list_speakers(), [("media_player.tv", "TV (Home Assistant)")])
+        self.assertEqual(sdk.list_speakers(), [("ha:1:media_player.tv", "TV (Home Assistant)")])
 
     def test_announce_detail(self):
         result = sdk.announce("Dinner is ready", ["media_player.kitchen", "alexa:1:media_player.echo",
