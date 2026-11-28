@@ -21,6 +21,8 @@ class BrokerPortMiddleware:
 
     def __call__(self, request):
         path = request.path_info
+        if path in ("/mcp", "/mcp/"):  # only daphne-mcp serves MCP (hub_mcp.asgi)
+            return HttpResponseNotFound("Not found")
         if str(request.META.get("SERVER_PORT")) == str(conf.broker_port()):
             match = RPC_PATH.match(path)
             if match is None:

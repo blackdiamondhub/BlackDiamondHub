@@ -69,6 +69,9 @@ async def _refuse(scope, receive, send, status=404, body=b"Not found"):
     await _plain(send, status, body)
 
 
+MCP_PATHS = ("/mcp", "/mcp/")
+
+
 class PortDispatcher:
     """Sends each connection to the hub, the broker or an app by listener port."""
 
@@ -80,6 +83,9 @@ class PortDispatcher:
             return await self.hub_app(scope, receive, send)
         port = (scope.get("server") or (None, None))[1]
         path = scope.get("path") or ""
+        if path in MCP_PATHS:
+            # MCP is served only by daphne-mcp (hub_mcp.asgi), on its own port.
+            return await _refuse(scope, receive, send)
         if port is not None and conf.is_app_port(port):
             if _is_broker_path(path):
                 return await _refuse(scope, receive, send)

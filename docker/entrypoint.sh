@@ -61,8 +61,8 @@ done
 # Nightly app updates (the command itself only acts during the 03:00 hour).
 if [ -n "${BDH_SUPERVISOR_SOCKET:-}" ]; then
     # Once the broker is listening, install site.toml apps that are missing.
-    ( sleep 60; python manage.py app_siteinstall || true ) &
-    ( while sleep 1800; do python manage.py app_autoupdate --nightly || true; done ) &
+    ( sleep 60; BDH_PROCESS=siteinstall python manage.py app_siteinstall || true ) &
+    ( while sleep 1800; do BDH_PROCESS=autoupdate python manage.py app_autoupdate --nightly || true; done ) &
 fi
 # Announce the hub over mDNS so displays can find it (BDH_MDNS=off to stop).
 ( until python manage.py mdns_advertise; do sleep 30; done ) &
@@ -73,4 +73,18 @@ fi
 ( while sleep 3600; do python manage.py shares_gc >/dev/null || true; done ) &
 # Daily: spoken clips (Settings → Speech) unused for 90 days.
 ( while sleep 86400; do python manage.py speech_prune >/dev/null || true; done ) &
-exec daphne --proxy-headers "${endpoints[@]}" BlackDiamondHub.asgi:application
+# MCP (hub_mcp): its own daphne, without --proxy-headers so the peer address is
+# real. A crash or a taken port only stops this loop's daphne, never the hub.
+# MCP_PORT=0 turns it off; Settings → MCP access also has an on/off switch.
+if [ "${MCP_PORT:-8097}" != "0" ]; then
+    ( delay=5
+      while true; do
+          BDH_PROCESS=mcp daphne -e "tcp:port=${MCP_PORT:-8097}:interface=0.0.0.0" hub_mcp.asgi:application
+          log "daphne-mcp exited ($?); restarting in ${delay}s"
+          sleep "$delay"
+          delay=$(( delay < 300 ? delay * 2 : 300 ))
+      done ) &
+fi
+# BDH_PROCESS names each process's log file (hub_mcp/logfiles.py); set per
+# command, never exported, so children don't share a file.
+BDH_PROCESS=web exec daphne --proxy-headers "${endpoints[@]}" BlackDiamondHub.asgi:application
