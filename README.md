@@ -215,8 +215,11 @@ bdh_sdk.speakers.set_backend). It keeps an inventory (the Speaker table) built
 from Sonos discovery on the LAN and Home Assistant's media players. Each
 speaker has a native id (`sonos:RINCON_...`, `alexa:<entity>`, `ha:<entity>`)
 and keeps its HA entity id as a legacy id, so apps that saved `media_player.*`
-ids keep working; both resolve, also while HA is down. speakers.list still
-returns the legacy ids.
+ids keep working; both (and aliases) resolve, also while HA is down.
+speakers.list returns the native ids. Saved app settings that pick speakers
+are switched to native ids once the inventory has speakers
+(`inventory.native_settings`); apps convert their own saved state with
+`speakers.canonical`.
 
 - **Sonos**: the chime and the speech are joined into one MP3 and played with
   Sonos' audio-clip API, so music ducks and resumes without HA. The speaker

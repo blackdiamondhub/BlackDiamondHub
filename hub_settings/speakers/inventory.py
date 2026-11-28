@@ -21,6 +21,11 @@ A speaker the admin switched off (``enabled``) is left out of the listings
 and :func:`plan <hub_settings.speakers.plan>` answers ``unsupported`` for it
 (and for its aliases); refreshes never switch it back on.
 
+Apps get native ids from ``list_speakers``; legacy ids and aliases are
+still accepted wherever an id is (:func:`resolve`). Saved app settings that
+pick speakers (:func:`speaker_settings`) are switched to native ids once per
+process after the first refresh that finds speakers (:func:`native_settings`).
+
 Refreshed at most every :data:`TTL` seconds when asked for, sooner when an
 id isn't known; a source that doesn't answer leaves its rows as they were,
 so ids saved by apps keep resolving while HA or the LAN is down.
@@ -48,16 +53,24 @@ SONOS_DRIVER, ALEXA_DRIVER, HA_DRIVER = "sonos", "ha_alexa", "ha_media"
 TITLES = {"sonos": "Sonos", "alexa": "Alexa", "ha": "Home Assistant"}
 PLAY_MEDIA, MEDIA_ANNOUNCE = 512, 1048576
 API_CAPS = ("audio", "duck", "text", "volume")
+SPEAKER_CHOICES = "bdh_sdk.speakers.list_speakers"
+# A container app's manifest only says a setting's choices are dynamic, not
+# where they come from, so these speaker pickers are named here.
+CONTAINER_SPEAKER_SETTINGS = frozenset({
+    ("announcements", "speakers"), ("shuttle", "speakers"), ("timers", "speakers"),
+})
 
 _lock = threading.Lock()
 _refreshed = {"at": None}
 _bg = {"thread": None}
 _bg_lock = threading.Lock()
+_settings_done = {"done": False}
 
 
 def reset():
     with _lock:
         _refreshed["at"] = None
+        _settings_done["done"] = False
 
 
 def sonos_caps(audio_clip, ha_alias):
@@ -255,6 +268,55 @@ def _safe_refresh(**kwargs):
         refresh(**kwargs)
     except Exception:  # noqa: BLE001 - the saved rows still answer
         log.warning("speakers: refresh failed", exc_info=True)
+    if not _settings_done["done"]:
+        try:
+            native_settings()
+        except Exception:  # noqa: BLE001 - tried again after the next refresh
+            log.warning("speakers: switching saved settings to native ids failed", exc_info=True)
+
+
+def speaker_settings():
+    """``{(app_id, key)}`` of the app settings that pick speakers."""
+    from django.conf import settings
+
+    out = set(CONTAINER_SPEAKER_SETTINGS)
+    for spec in getattr(settings, "HUB_PLUGINS", ()):
+        for s in getattr(spec, "settings", ()) or ():
+            if getattr(s, "choices_from", "") == SPEAKER_CHOICES:
+                out.add((spec.id, s.key))
+    return out
+
+
+def native_settings():
+    """Switch saved speaker picks to native ids; returns how many settings changed.
+
+    Ids the inventory doesn't know are kept. Does nothing (and is tried again
+    later) until the inventory has speakers; after that, once per process.
+    """
+    from hub_settings.models import AppSetting, Speaker
+
+    if not Speaker.objects.exists():
+        return 0
+    wanted = speaker_settings()
+    rows = [r for r in AppSetting.objects.filter(key__in={k for _a, k in wanted})
+            if (r.app_id, r.key) in wanted and r.value]
+    picked = [r.value if isinstance(r.value, list) else [r.value] for r in rows]
+    ids = list(dict.fromkeys(i for value in picked for i in value if isinstance(i, str)))
+    found = _lookup(ids) if ids else {}
+    changed = 0
+    for row, value in zip(rows, picked):
+        new = list(dict.fromkeys(found[i].native_id if isinstance(i, str) and found.get(i) else i
+                                 for i in value))
+        if not isinstance(row.value, list):
+            new = new[0]
+        if new != row.value:
+            row.value = new
+            row.save(update_fields=["value", "updated_at"])
+            changed += 1
+    _settings_done["done"] = True
+    if changed:
+        log.info("speakers: switched %d saved setting(s) to native speaker ids (%d checked)", changed, len(rows))
+    return changed
 
 
 def rows():
@@ -270,13 +332,9 @@ def label(row):
     return out if row.online else out + " - offline"
 
 
-def public_id(row):
-    return row.legacy_id or row.native_id
-
-
 def pairs():
-    """``[(legacy id or native id, "Name (Sonos)")]`` by label, for ``list_speakers``."""
-    return sorted(((public_id(r), label(r)) for r in rows()), key=lambda p: p[1].lower())
+    """``[(native id, "Name (Sonos)")]`` by label, for ``list_speakers``."""
+    return sorted(((r.native_id, label(r)) for r in rows()), key=lambda p: p[1].lower())
 
 
 def device(row):

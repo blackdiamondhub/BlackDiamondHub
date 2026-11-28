@@ -302,9 +302,9 @@ def test_network_policy_follows_manifest():
 
 def test_speakers_announce_and_tts_through_fake_ha():
     ha_reset()
-    assert ["media_player.lounge", "Lounge (Home Assistant)"] in ok(PRODUCER, "speakers.list", {})
     lounge = [d for d in ok(PRODUCER, "speakers.devices", {}) if d["legacy_id"] == "media_player.lounge"]
     assert lounge and re.fullmatch(r"ha:[^:]+:media_player\.lounge", lounge[0]["id"]), lounge
+    assert [lounge[0]["id"], "Lounge (Home Assistant)"] in ok(PRODUCER, "speakers.list", {})
     message = f"e2e hello {NONCE}"
     assert ok(PRODUCER, "speakers.announce", {"message": message, "speakers": ["media_player.lounge"]}) == []
     played = poll("announcement played", lambda: _calls("/api/services/media_player/play_media"), 30)
