@@ -26,7 +26,7 @@ class AuthMatrixTests(McpTestCase):
             ("", "no token", None),
             ("not-a-token", "malformed token", None),
             (f"bdhmcp_{public_id}_" + "A" * 43, "wrong secret", None),
-            ("bdhmcp_ffffffff_" + good.rsplit("_", 1)[1], "unknown client", None),
+            ("bdhmcp_ffffffff_" + tokens.TOKEN_RE.match(good).group(2), "unknown client", None),
             (revoked_token, "revoked", revoked),
             (expired_token, "expired", expired),
         ]
@@ -121,7 +121,7 @@ class TokenTests(TestCase):
     def test_only_the_hash_is_stored_and_tokens_verify(self):
         client, token = tokens.mint("laptop", [tokens.LOGS_READ, tokens.SUPPORT_READ])
         self.assertRegex(token, tokens.TOKEN_RE)
-        secret = token.rsplit("_", 1)[1]
+        secret = tokens.TOKEN_RE.match(token).group(2)
         stored = McpClient.objects.get()
         self.assertNotIn(secret, json.dumps([stored.secret_hash, stored.name, stored.public_id]))
         self.assertEqual(stored.scopes, [tokens.SUPPORT_READ, tokens.LOGS_READ])
