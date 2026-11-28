@@ -2,11 +2,15 @@
 import re
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.test import TestCase, tag
 from django.urls import reverse
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
 
 from hub_mcp import config, tokens
 from hub_mcp.models import McpAuditEntry, McpClient
+from tests.selenium_helpers import SeleniumTestCase, login_via_browser, wait_for_paint
 
 
 class SettingsPageTests(TestCase):
@@ -31,10 +35,18 @@ class SettingsPageTests(TestCase):
         self.assertEqual(tokens.verify(token)[0], client)
         self.assertEqual(client.secret_hash, tokens.hash_secret(tokens.TOKEN_RE.match(token).group(2)))
         self.assertEqual(client.scopes, [tokens.SUPPORT_READ, tokens.LOGS_READ])
-        self.assertIn("copilot mcp add --transport http", resp.content.decode())
-        self.assertIn(" bdh-read http://testserver:8097/mcp", resp.content.decode())
+        page = resp.content.decode()
+        self.assertIn('<div class="hst-modal on" id="mcp-token-modal" role="dialog"', page)
+        self.assertIn("This token won't be shown again. Store it somewhere safe (e.g. a password manager).", page)
+        self.assertIn('data-act="copy"', page)
+        self.assertIn('data-act="done"', page)
+        self.assertIn("execCommand('copy')", page)
+        self.assertNotIn("copilot mcp add", page)
+        self.assertNotIn("mcp add", page)
         again = self.client.get(self.url)
         self.assertEqual(again.status_code, 200)
+        self.assertNotIn('id="mcp-token-modal"', again.content.decode())
+        self.assertNotIn("no-store", again.get("Cache-Control", ""))
         self.assertNotIn(token, again.content.decode())
         self.assertNotIn(tokens.TOKEN_RE.match(token).group(2), again.content.decode())
         self.assertIn(client.public_id, again.content.decode())
@@ -53,7 +65,9 @@ class SettingsPageTests(TestCase):
         self.assertFalse(McpClient.objects.exists())
         resp = self.create(preset="admin", password="pw-root")
         self.assertEqual(resp.status_code, 200)
-        self.assertIn(" bdh-admin http://", resp.content.decode())
+        self.assertIn('id="mcp-token-modal"', resp.content.decode())
+        self.assertIn("Keep log reading and writes in separate tokens", self.create(
+            preset="custom", password="pw-root", **{"scope_logs:read": "on", "scope_apps:write": "on"}).content.decode())
         custom = self.create(preset="custom", **{"scope_support:read": "on"})
         self.assertEqual(custom.status_code, 200)
         self.assertEqual(McpClient.objects.order_by("id").last().scopes, [tokens.SUPPORT_READ])
@@ -101,3 +115,40 @@ class SettingsPageTests(TestCase):
 
     def test_nav_entry(self):
         self.assertIn(self.url, self.client.get(reverse("hub_settings_location")).content.decode())
+
+
+@tag("selenium")
+class TokenModalTest(SeleniumTestCase):
+    """The new token pops up in a modal whose Copy works without the Clipboard API (plain http)."""
+
+    def setUp(self):
+        super().setUp()
+        get_user_model().objects.create_superuser("testuser", password="testpassword")
+
+    def test_modal_shows_the_token_and_copy_works(self):
+        b = self.browser
+        login_via_browser(b, self.live_server_url)
+        b.get(self.live_server_url + reverse("hub_settings_mcp"))
+        wait_for_paint(b)
+        b.find_element(By.ID, "mcp-name").send_keys("laptop")
+        b.find_element(By.CSS_SELECTOR, "#mcp-create button[type=submit]").click()
+        modal = WebDriverWait(b, 20).until(EC.visibility_of_element_located((By.ID, "mcp-token-modal")))
+        token = modal.find_element(By.CSS_SELECTOR, "[data-token]").text.strip()
+        self.assertRegex(token, tokens.TOKEN_RE)
+        self.assertIn("won't be shown again", modal.text)
+        # As over plain http: no Clipboard API, so the textarea + execCommand fallback copies.
+        b.execute_script("""
+            Object.defineProperty(navigator, 'clipboard', {value: undefined, configurable: true});
+            window.__copied = null;
+            document.execCommand = function (cmd) {
+                var el = document.activeElement;
+                window.__copied = cmd === 'copy' && el && el.tagName === 'TEXTAREA' ? el.value : null;
+                return true;
+            };""")
+        copy = modal.find_element(By.CSS_SELECTOR, '[data-act="copy"]')
+        copy.click()
+        WebDriverWait(b, 10).until(lambda d: copy.text == "Copied \u2713")
+        self.assertEqual(b.execute_script("return window.__copied"), token)
+        modal.find_element(By.CSS_SELECTOR, '[data-act="done"]').click()
+        WebDriverWait(b, 10).until(lambda d: not d.find_elements(By.ID, "mcp-token-modal"))
+        self.assertNotIn(token, b.page_source)

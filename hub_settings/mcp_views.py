@@ -34,13 +34,6 @@ def _log_app_choices():
     return [{"id": a, "checked": a in chosen, "installed": a in installed} for a in sorted(installed | chosen)]
 
 
-def _host(request):
-    host = request.get_host()
-    if host.startswith("["):
-        return host.split("]")[0] + "]"
-    return host.rsplit(":", 1)[0] if host.count(":") == 1 else host
-
-
 def _page(request, status=200, **extra):
     context = {
         "enabled": config.enabled(),
@@ -94,11 +87,8 @@ def _create(request):
     if errors:
         return _page(request, status=400, form=form, errors=errors)
     client, token = tokens.mint(name, scopes, days=days, user=request.user)
-    command = (f'copilot mcp add --transport http --header "Authorization: Bearer {token}" '
-               f'{"bdh-admin" if set(scopes) & tokens.WRITE_SCOPES else "bdh-read"} '
-               f"http://{_host(request)}:{settings.MCP_PORT}/mcp")
     mixed = tokens.LOGS_READ in scopes and bool(set(scopes) & tokens.WRITE_SCOPES)
-    return _page(request, created=client, token=token, command=command, mixed=mixed)
+    return _page(request, created=client, token=token, mixed=mixed)
 
 
 @staff_page
