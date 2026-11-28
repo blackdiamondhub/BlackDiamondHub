@@ -252,6 +252,20 @@ class AlertKeepOpenTest(SeleniumTestCase):
         time.sleep(0.2)
         self.assertGreater(self.bar_scale(), 0.9)
 
+    def test_overlay_does_not_filter_the_live_feed(self):
+        # A backdrop-filter over the alert's iframe kept the kiosk from decoding
+        # the doorbell's WebRTC video, leaving a black frame until MSE took over.
+        browser = self.browser
+        browser.get(f"{self.live_server_url}/accounts/login/")
+        wait_for_paint(browser)
+        self.show(5)
+        WebDriverWait(browser, 5).until(EC.visibility_of_element_located(self.SHOWN))
+        filters = browser.execute_script(
+            "return [...document.querySelectorAll('.hub-alert, .hub-alert *')].map(e => {"
+            " const s = getComputedStyle(e); return [s.backdropFilter, s.webkitBackdropFilter, s.filter]; })"
+            ".flat().filter(v => v && v !== 'none')")
+        self.assertEqual(filters, [])
+
 
 @tag("selenium")
 class ScreenChimeTest(SeleniumTestCase):
