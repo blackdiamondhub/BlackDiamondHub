@@ -22,3 +22,4 @@ tests/e2e/.work/
 tests/e2e/apps/*/build/
 tests/e2e/apps/*/*.egg-info/
 !tests/e2e/stack.lock.json
+!hub_settings/speakers/chimes/levels.json

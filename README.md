@@ -221,6 +221,12 @@ returns the legacy ids.
   fetches it from the hub at `/speech/clip/<id>.mp3` with a signed,
   short-lived URL (served before the host/session checks, Range supported).
   If the clip can't be sent the hub falls back to Home Assistant's announce.
+  Sonos ducks the music by the clip's loudness, so the chimes in
+  `hub_settings/speakers/chimes/` are leveled to the speech (3 LU quieter,
+  true peak 3 dB lower, at most 0.3 s pause before the speech) by
+  `tools/level_chimes.py`, which records the measurements in `levels.json`.
+  Re-run it in a container with ffmpeg after changing a chime; a test checks
+  the files against that table.
 - **Alexa**: HA's announce, as before.
 - **Other HA players**: play_media with announce, if they support it.
 
