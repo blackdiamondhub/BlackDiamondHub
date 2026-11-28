@@ -14,6 +14,7 @@ urlpatterns = [
     path("speech/", speech_views.speech_settings, name="hub_settings_speech"),
     path("speech/preview/", speech_views.speech_preview, name="hub_settings_speech_preview"),
     path("speech/test/", speech_views.speech_test, name="hub_settings_speech_test"),
+    path("speech/voice/", speech_views.speech_voice_preview, name="hub_settings_speech_voice"),
     path("speech/speaker/", speech_views.speaker_enabled, name="hub_settings_speaker_enabled"),
     path("apps/", apps_views.installed, name="hub_settings_apps"),
     path("apps/live/", apps_views.installed_live, name="hub_settings_apps_live"),

@@ -18,12 +18,17 @@
     .hst-sp-table .off { color: var(--red); }
     .hst-sp-table .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--ok); margin-right: 6px; }
     .hst-sp-table .dot.off { background: var(--red); }
-    .hst-sp-table td.sw { vertical-align: middle; }
+    .hst-sp-table .sw { width: 1%; vertical-align: middle; }
+    .hst-sp-voice { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .hst-sp-voice .hst-btn { height: 38px; padding: 0 14px; font-size: 14px; }
+    .hst-sp-voice output { color: var(--mut); font-size: 13px; }
+    .hst-sp-voice output.ok { color: var(--ok); }
+    .hst-sp-voice output.bad { color: var(--red); }
     .hst-sp-table tr.disabled td:not(.sw) { opacity: .5; }
 </style>
 <form method="post" novalidate{% if has_errors %} data-dirty{% endif %} id="hst-speech"
       data-preview-url="{% url 'hub_settings_speech_preview' %}" data-test-url="{% url 'hub_settings_speech_test' %}"
-      data-enable-url="{% url 'hub_settings_speaker_enabled' %}">
+      data-enable-url="{% url 'hub_settings_speaker_enabled' %}" data-voice-url="{% url 'hub_settings_speech_voice' %}">
     {% csrf_token %}
     <div class="hst-head">
         <div>
@@ -88,10 +93,12 @@
                 <b>Voice</b>
                 {% if errors.voice %}<small class="err">{{ errors.voice }}</small>{% else %}<small>The house voice. {% if not voice_saved %}Until you save one, an app may ask for its own.{% endif %}{% if not key_set %} Save a key to choose from every voice.{% endif %}</small>{% endif %}
             </label>
-            <div class="ctl">
+            <div class="ctl hst-sp-voice">
                 <select class="hst-in{% if errors.voice %} bad{% endif %}" id="sp-voice" name="voice">
                     {% for val, label in voices %}<option value="{{ val }}"{% if val == voice %} selected{% endif %}>{{ label }}</option>{% endfor %}
                 </select>
+                <button type="button" class="hst-btn ghost" data-voice-play aria-label="Play a sample of this voice" title="Play a sample (no need to save)"><i class="fas fa-play" aria-hidden="true"></i></button>
+                <output aria-live="polite" data-voice-out></output>
             </div>
         </div>
     </section>
@@ -101,7 +108,7 @@
         <p class="hst-sp-note">Sonos rooms play straight from the hub (a chime and the speech as one clip, ducking the music); Alexa speaks the text itself; other Home Assistant players that can announce play through Home Assistant. Apps may use either id. Switch off the ones apps shouldn't offer (TVs, cars, groups): they're hidden from apps and never play.</p>
         {% if speaker_rows %}
         <table class="hst-sp-table">
-            <thead><tr><th>Offer for announcements</th><th>Name</th><th>Kind</th><th>Can</th><th>Status</th><th>Ids</th></tr></thead>
+            <thead><tr><th class="sw">Offer for announcements</th><th>Name</th><th>Kind</th><th>Can</th><th>Status</th><th>Ids</th></tr></thead>
             <tbody>
             {% for s in speaker_rows %}
                 <tr{% if not s.row.enabled %} class="disabled"{% endif %}>
@@ -197,6 +204,36 @@
             });
         }
         function show(ok, text) { out.className = ok ? 'ok' : 'bad'; out.textContent = text; }
+        function playBlob(blob) {
+            if (player) { player.pause(); URL.revokeObjectURL(player.src); }
+            player = new Audio(URL.createObjectURL(blob));
+            return player.play();
+        }
+        var voiceBtn = form.querySelector('[data-voice-play]');
+        var voiceOut = form.querySelector('[data-voice-out]');
+        voiceBtn.addEventListener('click', function () {
+            var body = new URLSearchParams();
+            var engine = form.querySelector('input[name="engine"]:checked');
+            body.set('voice', form.elements['voice'].value);
+            body.set('engine', engine ? engine.value : '');
+            body.set('region', form.elements['region'].value);
+            voiceBtn.disabled = true;
+            voiceOut.className = ''; voiceOut.textContent = 'Making it…';
+            fetch(form.dataset.voiceUrl, {
+                method: 'POST', body: body, credentials: 'same-origin',
+                headers: { 'X-CSRFToken': csrf, 'Content-Type': 'application/x-www-form-urlencoded' },
+            }).then(function (r) {
+                if (!r.ok) {
+                    return r.json().then(function (d) { voiceOut.className = 'bad'; voiceOut.textContent = d.message; });
+                }
+                var used = r.headers.get('X-Speech-Engine');
+                return r.blob().then(playBlob).then(function () {
+                    voiceOut.className = 'ok';
+                    voiceOut.textContent = 'Playing (' + (NAMES[used] || used) + ').';
+                });
+            }).catch(function () { voiceOut.className = 'bad'; voiceOut.textContent = "Couldn't play it."; })
+              .finally(function () { voiceBtn.disabled = false; });
+        });
         card.addEventListener('click', function (e) {
             var play = e.target.closest('[data-play]');
             var speak = e.target.closest('[data-speak]');
@@ -208,12 +245,8 @@
                 post(form.dataset.previewUrl).then(function (r) {
                     if (!r.ok) return r.json().then(function (d) { show(false, d.message); });
                     var engine = r.headers.get('X-Speech-Engine');
-                    return r.blob().then(function (blob) {
-                        if (player) { player.pause(); URL.revokeObjectURL(player.src); }
-                        player = new Audio(URL.createObjectURL(blob));
-                        return player.play().then(function () {
-                            show(true, 'Playing (' + (NAMES[engine] || engine) + ').');
-                        });
+                    return r.blob().then(playBlob).then(function () {
+                        show(true, 'Playing (' + (NAMES[engine] || engine) + ').');
                     });
                 }).catch(function () { show(false, "Couldn't play it."); })
                   .finally(function () { btn.disabled = false; });

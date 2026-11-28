@@ -349,6 +349,19 @@ def speak(message, voice=None):
     raise SpeechError("every speech engine failed")
 
 
+def sample(text, engine, voice="", region=None):
+    """``(audio, content type)`` of ``text`` from one engine and voice, cached like any clip, with no
+    fallback: the Voice ▶ preview of a voice that isn't saved yet."""
+    key = clip_key(engine, voice, text)
+    hit = cached(key)
+    if hit:
+        return hit
+    cfg = {**config(), "region": region} if region else config()
+    audio, content_type = _ENGINE_FUNCS[engine](text, voice, cfg)
+    save(key, engine, voice, text, audio, content_type)
+    return audio, content_type
+
+
 def synth(message, voice=None):
     """``bdh_sdk.speakers`` synth: ``(audio, content type)``, ``None`` for HA, or raises."""
     out = speak(message, voice)
