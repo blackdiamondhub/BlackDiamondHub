@@ -162,6 +162,16 @@ def announce_clips(message, chime, speech_audio):
     return [Clip(chime_key, audio.MP3, chime_mp3.duration), Clip(speech_key, kind, speech_seconds)]
 
 
+def screen_audio(message, chime, speech_audio, content_type):
+    """``(audio, content type)`` for the screens' /hub/api/tts/?chime=: the same chime + speech MP3 (and
+    cached clip) the speakers play, or the speech alone if the two don't join."""
+    from hub_settings import speech
+
+    clip_list = announce_clips(" ".join(message.split()), chime, speech_audio)
+    joined = speech.cached(clip_list[0].key) if len(clip_list) == 1 else None
+    return joined or (speech_audio, content_type)
+
+
 def prune_custom(max_age=CUSTOM_TTL, keep=None):
     """Delete app clips older than ``max_age`` seconds and all but the newest ``keep``; returns how many."""
     from datetime import timedelta

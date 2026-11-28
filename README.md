@@ -226,7 +226,9 @@ returns the legacy ids.
   true peak 3 dB lower, at most 0.3 s pause before the speech) by
   `tools/level_chimes.py`, which records the measurements in `levels.json`.
   Re-run it in a container with ffmpeg after changing a chime; a test checks
-  the files against that table.
+  the files against that table. The screens' pop-up alerts use the same
+  MP3s: `/hub/api/tts/?text=…&chime=<id>` returns the joined chime + speech
+  (the same cached clip), and `?chime=<id>` alone the chime.
 - **Alexa**: HA's announce, as before.
 - **Other HA players**: play_media with announce, if they support it.
 

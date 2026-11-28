@@ -175,6 +175,37 @@ class TtsTests(TestCase):
         with mock.patch("bdh_sdk.speakers.tts_audio", side_effect=ha.HAError("down")):
             self.assertEqual(self.client.get("/hub/api/tts/", {"text": "hi"}).status_code, 502)
 
+    def test_chime_joined_in_front_of_the_speech(self):
+        from hub_settings.speakers import audio, chime_bytes
+
+        speech = b"\xff\xf3\x84\xc0" + bytes(188)  # one 24 kHz mono MP3 frame, like Azure/Google speech
+        with mock.patch("bdh_sdk.speakers.tts_audio", return_value=(speech * 50, "audio/mpeg")) as tts_audio:
+            joined = self.client.get("/hub/api/tts/", {"text": "Dinner is ready", "chime": "westminster"})
+            again = self.client.get("/hub/api/tts/", {"text": "Dinner is ready", "chime": "kalimba"})
+            plain = [self.client.get("/hub/api/tts/", {"text": "Dinner is ready", "chime": c}).content
+                     for c in ("none", "silent", "")]
+        self.assertEqual((joined.status_code, joined["Content-Type"]), (200, "audio/mpeg"))
+        self.assertIn("max-age=86400", joined["Cache-Control"])
+        chime = audio.parse_mp3(chime_bytes("westminster"))
+        self.assertTrue(joined.content.startswith(chime.frames))
+        self.assertTrue(joined.content.endswith(speech * 50))
+        self.assertGreater(audio.parse_mp3(joined.content).duration, chime.duration + 1)
+        self.assertNotEqual(joined.content, again.content)  # each chime is its own clip
+        self.assertEqual(plain, [speech * 50] * 3)
+        self.assertEqual(tts_audio.call_count, 5)
+
+    def test_chime_alone_and_unknown_chime(self):
+        with mock.patch("bdh_sdk.speakers.tts_audio") as tts_audio:
+            alone = self.client.get("/hub/api/tts/", {"chime": "soft-bell"})
+            bad = self.client.get("/hub/api/tts/", {"text": "hi", "chime": "air-horn"})
+        from hub_settings.speakers import chime_bytes
+
+        self.assertEqual((alone.status_code, alone["Content-Type"], alone.content),
+                         (200, "audio/mpeg", chime_bytes("soft-bell")))
+        self.assertIn("max-age", alone["Cache-Control"])
+        self.assertEqual(bad.status_code, 400)
+        tts_audio.assert_not_called()
+
 
 @tag("selenium")
 class AlertKeepOpenTest(SeleniumTestCase):
@@ -220,6 +251,41 @@ class AlertKeepOpenTest(SeleniumTestCase):
         self.show(10)  # a later end (another doorbell ring) refills the bar
         time.sleep(0.2)
         self.assertGreater(self.bar_scale(), 0.9)
+
+
+@tag("selenium")
+class ScreenChimeTest(SeleniumTestCase):
+    """Screens play the speakers' chime MP3s: one joined clip for chime + speech."""
+
+    def test_built_in_chimes_fetch_the_hub_mp3(self):
+        browser = self.browser
+        browser.get(f"{self.live_server_url}/accounts/login/")
+        wait_for_paint(browser)
+        urls = browser.execute_script("""
+            const urls = [];
+            window.Audio = function (src) {
+                urls.push(decodeURIComponent(src).replace(/\\+/g, ' '));
+                return {play: () => Promise.resolve(), pause() {}, load() {}, removeAttribute() {},
+                        getAttribute: () => src};
+            };
+            BDHChimes.say('Dinner is ready', 'westminster', .5);
+            BDHChimes.say('Dinner is ready', null, .5);
+            BDHChimes.play('kalimba', .5);
+            BDHChimes.play('none', .5);
+            BDHChimes.play('air-horn', .5);
+            BDHChimes.say('Dinner is ready', 'none', .5);
+            BDHChimes.say('Dinner is ready', '/media/door.mp3', .5);
+            return urls;""")
+        self.assertEqual(urls, [
+            "/hub/api/tts/?text=Dinner is ready&chime=westminster",
+            "/hub/api/tts/?text=Dinner is ready&chime=ding-dong",
+            "/hub/api/tts/?chime=kalimba",
+            "/hub/api/tts/?text=Dinner is ready",
+            "/hub/api/tts/?text=Dinner is ready",
+            "/media/door.mp3",
+        ])
+        clip = self.client.get("/hub/api/tts/?chime=kalimba")
+        self.assertEqual((clip.status_code, clip["Content-Type"]), (200, "audio/mpeg"))
 
 
 @tag("selenium")
