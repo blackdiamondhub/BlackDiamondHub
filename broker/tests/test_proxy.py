@@ -387,3 +387,16 @@ class DispatcherTests(ProxyTestCase):
         self.assertEqual(self.status(self.port, "/"), 200)
         self.assertEqual(self.hub_paths, [(8000, "/"), (8099, "/_broker/rpc/hub.brand")])
         self.assertEqual([r.url.path for r in self.upstream.requests], ["/"])
+
+    def test_mcp_is_only_served_by_daphne_mcp(self):
+        for port in (8000, 8099, self.port):
+            for path in ("/mcp", "/mcp/"):
+                self.assertEqual(self.status(port, path), 404, (port, path))
+        self.assertEqual(self.status(8000, "/mcp", "websocket"), "websocket.close")
+        self.assertEqual(self.hub_paths, [])
+        self.assertEqual(self.upstream.requests, [])
+
+    def test_mcp_middleware_mirror(self):
+        from django.test import Client
+
+        self.assertEqual(Client().post("/mcp", "{}", content_type="application/json").status_code, 404)

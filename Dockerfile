@@ -45,6 +45,9 @@ ENV HUB_BUILD=${HUB_BUILD}
 RUN . /app/.venv/bin/activate && \
     DJANGO_SECRET_KEY=collectstatic-only python manage.py collectstatic --noinput
 
+# Per-process hub log files the MCP app_logs tool reads (hub_mcp/logfiles.py).
+RUN mkdir -p /var/log/bdh
+
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \

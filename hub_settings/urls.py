@@ -1,6 +1,6 @@
 from django.urls import path
 
-from . import apps_views, ha_views, speech_views, views
+from . import apps_views, ha_views, mcp_views, speech_views, views
 
 urlpatterns = [
     path("", views.index, name="hub_settings"),
@@ -29,4 +29,6 @@ urlpatterns = [
     path("apps/<str:app_id>/uninstall/", apps_views.manage_uninstall, name="hub_settings_app_uninstall"),
     path("app/<str:app_id>/", views.app_settings, name="hub_settings_app"),
     path("push/", views.push_stats, name="hub_settings_push"),
+    path("mcp/", mcp_views.mcp, name="hub_settings_mcp"),
+    path("mcp/activity/", mcp_views.mcp_activity, name="hub_settings_mcp_activity"),
 ]

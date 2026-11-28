@@ -42,6 +42,10 @@ jobs:
           pip install -r requirements.txt
           # Apps installed into the Sun Peaks image (see Dockerfile).
           sh docker/install_apps.sh sunpeaks
+          # The official MCP client, apart from the hub's packages (test_interop.py).
+          python -m venv "$RUNNER_TEMP/mcp-client"
+          "$RUNNER_TEMP/mcp-client/bin/pip" install -q -r requirements-interop.txt
+          echo "BDH_MCP_INTEROP_PYTHON=$RUNNER_TEMP/mcp-client/bin/python" >> "$GITHUB_ENV"
 
     - name: Run Unit Tests
       env:

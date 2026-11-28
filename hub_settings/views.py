@@ -101,6 +101,7 @@ def _lodge_sections():
          "count": len(plugins())},
         {"id": "push", "label": "Push internals", "icon": "fa-broadcast-tower",
          "url": reverse("hub_settings_push")},
+        {"id": "mcp", "label": "MCP access", "icon": "fa-key", "url": reverse("hub_settings_mcp")},
     ]
 
 

@@ -1,0 +1,48 @@
+{% extends 'hub_settings/_layout.html' %}
+
+{% block section %}
+<style>
+    .mcp-wrap { overflow-x: auto; padding: 0 22px 16px; }
+    .mcp-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    .mcp-table th { text-align: left; color: var(--dim); font-weight: 600; padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+    .mcp-table td { padding: 6px 8px; border-bottom: 1px solid var(--line); color: var(--fg); vertical-align: top; }
+    .mcp-table td.mut, .mcp-empty { color: var(--mut); }
+    .mcp-table code { color: var(--acc2); font-size: 12px; word-break: break-all; }
+    .mcp-table tr.write td { background: rgba(230, 120, 91, .08); }
+    .mcp-table .bad { color: var(--red); }
+    .mcp-table details summary { cursor: pointer; color: var(--mut); }
+    .mcp-empty { padding: 4px 22px 16px; font-size: 14px; }
+    .mcp-more { padding: 0 22px 16px; }
+</style>
+<div class="hst-head">
+    <div>
+        <h2>MCP activity</h2>
+        <p>Every call to the MCP server, newest first. Arguments are shown redacted. Refused and unauthenticated
+           calls are recorded at most once a minute per address. <a href="{% url 'hub_settings_mcp' %}">Back to MCP access</a></p>
+    </div>
+</div>
+<section class="hst-card">
+    {% if rows %}
+    <div class="mcp-wrap"><table class="mcp-table">
+        <thead><tr><th>When</th><th>Client</th><th>From</th><th>Method</th><th>Tool</th><th>Target</th><th>Outcome</th><th>Detail</th><th>ms</th><th>Args</th></tr></thead>
+        <tbody>
+        {% for r in rows %}
+        <tr{% if r.is_write %} class="write"{% endif %}>
+            <td class="mut">{{ r.created|date:"Y-m-d H:i:s" }}</td>
+            <td>{% if r.client %}{{ r.client.name }} <code>{{ r.client.public_id }}</code>{% else %}<span class="mut">—</span>{% endif %}</td>
+            <td class="mut">{{ r.ip|default:"" }}</td>
+            <td><code>{{ r.method }}</code></td>
+            <td>{% if r.tool %}<code>{{ r.tool }}</code>{% endif %}</td>
+            <td>{{ r.target }}</td>
+            <td{% if r.outcome != 'ok' %} class="bad"{% endif %}>{{ r.outcome }}</td>
+            <td class="mut">{{ r.detail }}</td>
+            <td class="mut">{{ r.duration_ms }}</td>
+            <td>{% if r.args %}<details><summary>args</summary><code>{{ r.args }}</code></details>{% endif %}</td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table></div>
+    {% if next_before %}<p class="mcp-more"><a class="hst-btn ghost" href="?before={{ next_before }}">Older</a></p>{% endif %}
+    {% else %}<p class="mcp-empty">No MCP calls yet.</p>{% endif %}
+</section>
+{% endblock %}

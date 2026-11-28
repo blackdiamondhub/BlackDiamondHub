@@ -61,6 +61,18 @@ Installed from their own repos via `sites/sunpeaks/apps.txt`:
 - **bdh-supervisor** — Runs the container apps and their companions. The cameras app's go2rtc (`ghcr.io/blackdiamondhub/go2rtc-nack`, upstream + NACK fix) is a companion: API on 127.0.0.1:11900+slot (loopback only; browsers never reach it, the cameras app checks each visitor and proxies the signalling websocket), WebRTC media on 8555, advertising `BDH_GO2RTC_CANDIDATES` (this host's LAN IP:8555, from `.env`)
 - **watchtower** (`containrrr/watchtower`) — Auto-updates the Django and bdh-supervisor containers from GHCR
 
+## MCP server (`hub_mcp/`)
+
+The hub has a Model Context Protocol server for Copilot CLI and other MCP clients, for support work: status, apps, catalog versions, the audit trail and redacted logs.
+- **Process**: its own daphne (`BDH_PROCESS=mcp`, `hub_mcp.asgi:application`) on `MCP_PORT` (8097, `0` = off), started by `docker/entrypoint.sh` *without* `--proxy-headers` and restarted with backoff if it dies. Only `POST /mcp` reaches Django, through a handler with no middleware. The main daphne answers 404 for `/mcp` on every port.
+- **Off by default**: Settings → MCP access has the switch, the tokens, the log-apps allowlist and Activity (the audit trail, `McpAuditEntry`). Staff can look; only superusers change anything.
+- **Network**: peers must be in `MCP_ALLOWED_NETS` (default `192.168.1.0/24,192.168.10.0/24`) and never the host's own addresses, so host-networked apps can't reach it. The Host header must pass `ALLOWED_HOSTS`, and any `Origin` is refused unless listed in `MCP_ALLOWED_ORIGINS`. It is plain HTTP on the LAN.
+- **Tokens**: `bdhmcp_<id>_<secret>` bearer tokens with scopes: `support:read`, `logs:read`, and `tools:owner`/`apps:write` (reserved for later). Only the hash is stored, and the token is shown once. Expiry defaults to 180 days. Presets are **bdh-read** (support + logs) and **bdh-admin** (writes, no logs). Break-glass from the server: `manage.py mcp_client list|revoke <id>|revoke-all`.
+- **Redaction** (`hub_mcp/redact.py`): known secrets (env, vault, app tokens) are replaced everywhere. Secret-shaped patterns are scrubbed from logs, errors and audit args. Voice transcripts become their length. Only apps in `mcp_log_apps` (default voice, sentinel) have their logs exposed: add an app only if its logs never contain guest content.
+- **Hub logs**: every hub process writes `/var/log/bdh/hub-<process>.log` (`hub_mcp/logfiles.py`, `web`/`mcp`/`autoupdate`/`siteinstall`). The files live inside the container and are lost when it is recreated.
+- **Copilot CLI**: keep the two servers separate. Pre-approving `bdh-read` is fine. **Never pre-approve `bdh-admin`**; approve each call instead. Store tokens with the `secrets` skill, never in a repo.
+- **Tests**: `hub_mcp/tests/` drive `hub_mcp.asgi.application` directly (see `base.py`). `test_interop.py` runs the official `mcp` client (`requirements-interop.txt`, its own venv named by `BDH_MCP_INTEROP_PYTHON`) against a real daphne-mcp.
+
 ## UniFi Protect Integration API
 
 - **API Docs**: https://developer.ui.com/protect/v6.2.88/get-v1metainfo (sidebar has all endpoints)

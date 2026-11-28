@@ -1,0 +1,3 @@
+# Test-only: the official MCP client for hub_mcp/tests/test_interop.py, in its own
+# virtualenv (BDH_MCP_INTEROP_PYTHON). Pinned so a bump surfaces protocol drift.
+mcp==2.3.0
