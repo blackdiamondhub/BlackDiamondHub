@@ -25,6 +25,8 @@ class McpClient(models.Model):
     revoked_at = models.DateTimeField(null=True, blank=True)
     last_used_at = models.DateTimeField(null=True, blank=True)
     last_ip = models.GenericIPAddressField(null=True, blank=True)
+    # The Settings form's one-time nonce, so a resubmitted create can't mint a second token.
+    create_nonce = models.CharField(max_length=32, null=True, blank=True, unique=True, editable=False)
 
     class Meta:
         ordering = ["-created"]

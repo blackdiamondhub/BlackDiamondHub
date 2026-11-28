@@ -12,9 +12,12 @@
     .mcp-table .hst-btn { height: 30px; padding: 0 12px; font-size: 12.5px; }
     .mcp-empty { padding: 4px 22px 16px; font-size: 14px; }
     .mcp-picks { display: flex; flex-wrap: wrap; gap: 10px; }
-    .mcp-token { margin: 0 22px 16px; padding: 14px 16px; border-radius: 12px; background: var(--card2); border: 1px solid var(--acc); }
-    .mcp-token code { display: block; word-break: break-all; font-size: 13px; color: var(--fg); margin: 6px 0 12px; user-select: all; }
-    .mcp-token small { color: var(--mut); }
+    #mcp-token-modal .box { width: min(560px, 94vw); }
+    #mcp-token-modal code[data-token] { display: block; word-break: break-all; font-size: 14px; color: var(--fg); margin: 0 0 14px;
+        padding: 12px 14px; border-radius: 12px; background: var(--card); border: 1px solid var(--acc); user-select: all; -webkit-user-select: all; }
+    #mcp-token-modal .warn { color: var(--fg); font-weight: 600; }
+    #mcp-token-modal .red { color: var(--red); font-weight: 600; }
+    #mcp-token-modal .hst-btn { min-height: 48px; min-width: 110px; }
     .mcp-status { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; }
     .mcp-status.ok { color: var(--ok); } .mcp-status.bad { color: var(--red); }
 </style>
@@ -27,23 +30,76 @@
     </div>
 </div>
 {% if just_saved %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Saved.</div>{% endif %}
+{% if already %}<div class="hst-note bad" role="alert" id="mcp-already">That token was already created; it can't be shown again. If you didn't save it, revoke it below and create a new one.</div>{% endif %}
 {% if errors %}<div class="hst-note bad" role="alert">The token wasn't created: {% for e in errors.values %}{{ e }} {% endfor %}</div>{% endif %}
 {% if not mcp_port %}<div class="hst-note bad">The MCP listener is turned off on this hub (MCP_PORT=0).</div>
 {% elif enabled and not listener %}<div class="hst-note bad" role="alert">The MCP listener isn't running{% if last_beat %} (last seen {{ last_beat|timesince }} ago){% endif %}. The hub's own pages are unaffected; see the hub's container log.</div>{% endif %}
 
 {% if token %}
-<section class="hst-card" data-token-once>
-    <h3>New token: {{ created.name }}</h3>
-    <div class="mcp-token">
-        <small>Copy it now: it isn't stored and won't be shown again.</small>
+<div class="hst-modal on" id="mcp-token-modal" role="dialog" aria-modal="true" aria-labelledby="mcp-token-t">
+    <div class="box">
+        <h2 id="mcp-token-t">New token: {{ created.name }}</h2>
+        <p class="warn">This token won't be shown again. Store it somewhere safe (e.g. a password manager).</p>
         <code data-token>{{ token }}</code>
-        <small>Add it to Copilot CLI:</small>
-        <code>{{ command }}</code>
-        {% if mixed %}
-        <small class="red">This token can read logs and change things. Keep log reading and writes in separate tokens.</small>
-        {% endif %}
+        {% if mixed %}<p class="red">This token can read logs and change things. Keep log reading and writes in separate tokens.</p>{% endif %}
+        <div class="acts">
+            <button type="button" class="hst-btn ghost" data-act="copy" aria-live="polite">Copy</button>
+            <button type="button" class="hst-btn" data-act="done">Done</button>
+        </div>
     </div>
-</section>
+</div>
+<script>
+    // The new token, once: Copy works over plain http too (no Clipboard API
+    // outside a secure context), and Done takes the token out of the page.
+    (function () {
+        var modal = document.getElementById('mcp-token-modal');
+        var code = modal.querySelector('[data-token]');
+        var copyBtn = modal.querySelector('[data-act="copy"]');
+        function fallback(text) {
+            var ta = document.createElement('textarea');
+            ta.value = text;
+            ta.setAttribute('readonly', '');
+            ta.style.position = 'fixed'; ta.style.top = '0'; ta.style.left = '0'; ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.focus();
+            ta.select();
+            ta.setSelectionRange(0, text.length);
+            var ok = false;
+            try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+            ta.remove();
+            return ok;
+        }
+        function copied(ok) {
+            copyBtn.textContent = ok ? 'Copied \u2713' : 'Select and copy it';
+            if (!ok) {
+                var range = document.createRange();
+                range.selectNodeContents(code);
+                var sel = window.getSelection();
+                sel.removeAllRanges();
+                sel.addRange(range);
+            }
+        }
+        copyBtn.addEventListener('click', function () {
+            var text = code.textContent.trim();
+            if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(text).then(function () { copied(true); }, function () { copied(fallback(text)); });
+            } else {
+                copied(fallback(text));
+            }
+        });
+        function close() {
+            modal.classList.remove('on');
+            modal.remove();
+        }
+        modal.querySelector('[data-act="done"]').addEventListener('click', close);
+        document.addEventListener('keydown', function (e) {
+            if (e.key === 'Escape' && document.body.contains(modal)) close();
+        });
+        copyBtn.focus();
+        // This page answers a POST: make a reload a plain GET, not a resubmit.
+        if (window.history && history.replaceState) history.replaceState(null, '', location.href);
+    })();
+</script>
 {% endif %}
 
 <form method="post" id="mcp-settings">
@@ -117,6 +173,7 @@
 <form method="post" id="mcp-create" autocomplete="off">
     {% csrf_token %}
     <input type="hidden" name="action" value="create">
+    <input type="hidden" name="nonce" value="{{ create_nonce }}">
     <section class="hst-card">
         <h3>New token</h3>
         <div class="hst-row">
@@ -154,8 +211,19 @@
                 {% if errors.password %}<small class="err">{{ errors.password }}</small>{% else %}<small>Needed for tokens that can change things (admin).</small>{% endif %}</label>
             <div class="ctl"><input type="password" class="hst-in txt{% if errors.password %} bad{% endif %}" id="mcp-password" name="password" autocomplete="current-password"></div>
         </div>
-        <div class="hst-row"><div class="lbl"></div><div class="ctl"><button type="submit" class="hst-btn">Create token</button></div></div>
+        <div class="hst-row"><div class="lbl"></div><div class="ctl"><button type="submit" class="hst-btn" data-create>Create token</button></div></div>
     </section>
 </form>
+<script>
+    (function () {
+        var form = document.getElementById('mcp-create');
+        var btn = form.querySelector('[data-create]');
+        form.addEventListener('submit', function (e) {
+            if (btn.disabled) { e.preventDefault(); return; }
+            setTimeout(function () { btn.disabled = true; btn.textContent = 'Creating\u2026'; }, 0);
+        });
+        window.addEventListener('pageshow', function () { btn.disabled = false; btn.textContent = 'Create token'; });
+    })();
+</script>
 {% endif %}
 {% endblock %}

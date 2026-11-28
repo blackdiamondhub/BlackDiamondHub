@@ -45,7 +45,7 @@ def hash_secret(secret):
     return hashlib.sha256(secret.encode()).hexdigest()
 
 
-def mint(name, scopes, *, days=DEFAULT_EXPIRY_DAYS, user=None):
+def mint(name, scopes, *, days=DEFAULT_EXPIRY_DAYS, user=None, nonce=None):
     """A new client and its token (shown once, never stored)."""
     from .models import McpClient
 
@@ -58,7 +58,7 @@ def mint(name, scopes, *, days=DEFAULT_EXPIRY_DAYS, user=None):
     secret = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
     client = McpClient.objects.create(
         public_id=public_id, name=name[:60], secret_hash=hash_secret(secret), scopes=list(scopes),
-        created_by=user, expires_at=timezone.now() + timedelta(days=days))
+        created_by=user, expires_at=timezone.now() + timedelta(days=days), create_nonce=nonce)
     return client, f"{PREFIX}{public_id}_{secret}"
 
 
