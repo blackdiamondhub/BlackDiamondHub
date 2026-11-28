@@ -431,6 +431,57 @@ class ServiceTests(SupervisorMixin, CatalogTestCase, TestCase):
         self.assertEqual(services.update_all(), {"hello": "needs approval"})
         self.assertEqual(AppInstall.objects.get().version, "1.1.0")
 
+    def assert_approvals_kept(self, v):
+        record = AppInstall.objects.get()
+        self.assertEqual((record.version, record.allow_lan, record.granted_permissions, record.approved_network,
+                          record.approved_companions), (v, True, ["alerts"], "lan", ["go2rtc"]))
+        self.assertEqual((self.sup.apps["hello"]["version"], self.sup.apps["hello"]["allow_lan"]), (v, True))
+
+    def test_every_update_path_keeps_lan_access_and_grants(self):
+        from broker.management.commands import app_autoupdate
+
+        def lan(v):
+            return version(v, permissions=["alerts", "speakers"], network="lan", companions=["go2rtc"])
+
+        self.install(lan("1.0.0"), allow_lan=True, permissions=["alerts"])
+        self.served = catalog_data(lan("1.1.0"), lan("1.0.0"), lan("0.9.0"))
+        catalog.refresh(force=True)
+        for v in ("1.1.0", "0.9.0", "0.9.0"):  # upgrade, downgrade, reinstall
+            call_command("app_install", "hello", "--version", v, stdout=io.StringIO())
+            self.assert_approvals_kept(v)
+        services.install("hello", "1.0.0")
+        self.assert_approvals_kept("1.0.0")
+        self.assertEqual(services.update_all(), {"hello": "updated 1.1.0"})
+        self.assert_approvals_kept("1.1.0")
+        services.update_to("hello", "0.9.0")
+        self.assert_approvals_kept("0.9.0")
+        with patch.object(app_autoupdate, "local_hour", return_value=app_autoupdate.NIGHT_HOUR):
+            call_command("app_autoupdate", "--nightly", stdout=io.StringIO())
+        self.assert_approvals_kept("1.1.0")
+        call_command("app_install", "hello", "--version", "1.0.0", "--no-allow-lan", stdout=io.StringIO())
+        self.assertFalse(AppInstall.objects.get().allow_lan)
+
+    def test_approving_a_new_lan_network_grants_lan_on_every_path(self):
+        self.install(version(network="outbound"))
+        self.served = catalog_data(version("2.0.0", network="lan"), version("1.1.0", network="lan"), version())
+        catalog.refresh(force=True)
+        with self.assertRaisesMessage(CommandError, "--approve"):
+            call_command("app_install", "hello", "--version", "1.1.0", stdout=io.StringIO())
+        call_command("app_install", "hello", "--version", "1.1.0", "--approve", stdout=io.StringIO())
+        record = AppInstall.objects.get()
+        self.assertEqual((record.version, record.approved_network, record.allow_lan), ("1.1.0", "lan", True))
+        AppInstall.objects.update(approved_network="outbound", allow_lan=False)
+        services.update_to("hello", "2.0.0", approve=True)
+        record.refresh_from_db()
+        self.assertEqual((record.approved_network, record.allow_lan), ("lan", True))
+
+    def test_update_to_refuses_apps_that_arent_installed_containers(self):
+        with self.assertRaises(AppInstall.DoesNotExist):
+            services.update_to("hello")
+        make_install(app_id="hello")
+        with self.assertRaisesMessage(services.ServiceError, "isn't a container app"):
+            services.update_to("hello")
+
     def test_newer_compares_numerically(self):
         self.assertTrue(services._newer("1.10.0", "1.9.0"))
         self.assertFalse(services._newer("1.9.0", "1.10.0"))

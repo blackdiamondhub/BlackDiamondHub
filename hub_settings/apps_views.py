@@ -503,10 +503,8 @@ def manage_restart(request, app_id):
     return _back(app_id)
 
 
-def _update(app_id, version, approve, grant_lan=False):
-    record = AppInstall.objects.get(app_id=app_id)
-    services.upgrade(record, services._entry(app_id, version), approve=approve,
-                     allow_lan=True if grant_lan else None)
+def _update(app_id, version, approve):
+    services.update_to(app_id, version, approve=approve)
 
 
 @staff_page
@@ -524,8 +522,7 @@ def manage_update(request, app_id):
         return _back(app_id)  # the app page opens with the review card
     info = {"version": entry["version"], "approved": bool(extra),
             "added": [describe(p)["title"] for p in extra.get("permissions", ())]}
-    grant_lan = extra.get("network") == "lan"
-    if not jobs.start(app_id, "Updating", _update, app_id, entry["version"], bool(extra), grant_lan, info=info):
+    if not jobs.start(app_id, "Updating", _update, app_id, entry["version"], bool(extra), info=info):
         messages.info(request, "Something is already running for this app.")
     elif to_list:
         messages.success(request, f"Updating {_app_name(record)} to v{entry['version']}.")
