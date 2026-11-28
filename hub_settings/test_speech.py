@@ -140,11 +140,19 @@ class SynthTests(SpeechCase):
         rows = [
             {"ShortName": "en-US-AvaNeural", "DisplayName": "Ava", "Locale": "en-US", "Gender": "Female",
              "VoiceType": "Neural"},
+            {"ShortName": "en-GB-SoniaNeural", "DisplayName": "Sonia", "Locale": "en-GB", "Gender": "Female",
+             "VoiceType": "Neural"},
+            {"ShortName": "en-XX-NewNeural", "DisplayName": "New", "Locale": "en-XX", "Gender": "Male",
+             "VoiceType": "Neural"},
             {"ShortName": "fr-FR-DeniseNeural", "Locale": "fr-FR", "VoiceType": "Neural"},
             {"ShortName": "en-US-Old", "Locale": "en-US", "VoiceType": "Standard"},
         ]
         with mock.patch("hub_settings.speech.requests.get", return_value=_resp(json=rows)) as get:
-            self.assertEqual(speech.voices("westus3"), [("en-US-AvaNeural", "Ava (en-US, Female)")])
+            self.assertEqual(speech.voices("westus3"), [
+                ("en-US-AvaNeural", "Ava (American, Female)"),
+                ("en-XX-NewNeural", "New (en-XX, Male)"),
+                ("en-GB-SoniaNeural", "Sonia (British, Female)"),
+            ])
             speech.voices("westus3")
         get.assert_called_once()
         self.assertEqual(get.call_args.args[0],
