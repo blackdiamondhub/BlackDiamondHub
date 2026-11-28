@@ -1,5 +1,11 @@
 """T4: the network edge (daphne-mcp's ASGI app and netguard)."""
+import os
+import subprocess
+import sys
 from unittest.mock import AsyncMock, patch
+
+from django.conf import settings
+from django.test import SimpleTestCase
 
 from hub_mcp import asgi as mcp_asgi
 from hub_mcp import config, netguard
@@ -114,3 +120,11 @@ class OwnAddressTests(McpTestCase):
             netguard.own_addresses(now=1061.0)
             self.assertEqual(len(reads), 4)
             self.assertEqual(self.call(rpc("ping"), ip=HUB_IP).status, 403)
+
+
+class ProductionSettingsTests(SimpleTestCase):
+    def test_the_own_address_block_cant_be_turned_off(self):
+        env = dict(os.environ, MCP_DENY_OWN="0", DJANGO_SECRET_KEY="x", DJANGO_SETTINGS_MODULE="BlackDiamondHub.settings")
+        run = subprocess.run([sys.executable, "-c", "from BlackDiamondHub import settings; print(settings.MCP_DENY_OWN)"],
+                             cwd=settings.BASE_DIR, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.stdout.strip(), "True", run.stderr[-2000:])

@@ -35,7 +35,7 @@ class InteropTests(TransactionTestCase):
         config.set_enabled(True)
         self.port = _free_port()
         env = dict(os.environ, DB_NAME=connection.settings_dict["NAME"], MCP_ALLOWED_NETS="127.0.0.1/32",
-                   MCP_DENY_OWN="0", BDH_PROCESS="", PYTHONUNBUFFERED="1")
+                   DJANGO_SETTINGS_MODULE="hub_mcp.tests.interop_settings", BDH_PROCESS="", PYTHONUNBUFFERED="1")
         self.server = subprocess.Popen(
             [sys.executable, "-m", "daphne", "-b", "127.0.0.1", "-p", str(self.port), "hub_mcp.asgi:application"],
             cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)

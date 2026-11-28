@@ -134,12 +134,13 @@ BDH_SECRETS_KEY_FILE = os.getenv('BDH_SECRETS_KEY_FILE', '/etc/bdh/secrets.key')
 
 # The MCP server (hub_mcp/): its own daphne on MCP_PORT (0 = off), see
 # docker/entrypoint.sh. Only peers in MCP_ALLOWED_NETS, never the host itself
-# (MCP_DENY_OWN=0 is for tests only), and no browser Origins unless listed.
+# (MCP_DENY_OWN is fixed on here; only a test settings module may turn it off),
+# and no browser Origins unless listed.
 MCP_PORT = int(os.getenv('MCP_PORT', '8097'))
 MCP_ALLOWED_NETS = [n.strip() for n in os.getenv('MCP_ALLOWED_NETS', '192.168.1.0/24,192.168.10.0/24').split(',')
                     if n.strip()]
 MCP_ALLOWED_ORIGINS = [o.strip() for o in os.getenv('MCP_ALLOWED_ORIGINS', '').split(',') if o.strip()]
-MCP_DENY_OWN = os.getenv('MCP_DENY_OWN', '1') != '0'
+MCP_DENY_OWN = True
 # Setting keys ("<app>.<key>") whose values are meant for the owner, so the
 # MCP scrubber leaves them in tool results (still scrubbed from logs and audit).
 MCP_SCRUB_EXEMPT = ['wifi.password']
