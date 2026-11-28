@@ -250,6 +250,18 @@ class AppsPageTests(SupervisorMixin, CatalogTestCase, TestCase):
         self.client.post(reverse("hub_settings_apps_update_all"))
         self.assertEqual(AppInstall.objects.get().version, "1.1.0")
 
+    def test_settings_updates_keep_lan_access_and_grants(self):
+        self.install(perm=["alerts"])
+        for v, url in (("1.1.0", reverse("hub_settings_app_update", args=["hello"])),
+                       ("1.2.0", reverse("hub_settings_apps_update_all"))):
+            self.served = catalog_data(version(v, permissions=["alerts", "speakers"], network="lan"))
+            catalog.refresh(force=True)
+            self.client.post(url)
+            record = AppInstall.objects.get()
+            self.assertEqual((record.version, record.allow_lan, record.granted_permissions, record.approved_network),
+                             (v, True, ["alerts"], "lan"))
+            self.assertTrue(self.sup.apps["hello"]["allow_lan"])
+
     def test_updated_badge_and_whats_new(self):
         self.install(perm=["alerts", "speakers"])
         self.assertIsNone(AppInstall.objects.get().version_changed)

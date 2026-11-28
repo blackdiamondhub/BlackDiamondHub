@@ -190,13 +190,14 @@ def _narrow(asked, permissions):
     return [p for p in asked if p in keep]
 
 
-def install(app_id, version=None, *, network=None, allow_lan=False, approve=False, permissions=None,
+def install(app_id, version=None, *, network=None, allow_lan=None, approve=False, permissions=None,
             wait=True, timeout=INSTALL_TIMEOUT):
     """Install ``app_id`` from the catalog, or update it when it is installed.
 
     A fresh install approves what the version asks for, narrowed by
-    ``network`` and ``permissions``. An update that asks for more needs
-    ``approve``.
+    ``network`` and ``permissions`` (``allow_lan`` None means off). An
+    installed app goes through :func:`update_to`, so its LAN access and grants
+    are kept unless asked otherwise.
     """
     if network is not None and network not in NETWORKS:
         raise ServiceError(f"network must be one of {', '.join(NETWORKS)}")
@@ -208,10 +209,10 @@ def install(app_id, version=None, *, network=None, allow_lan=False, approve=Fals
         raise ServiceError(f"{app_id} is an external app; remove it with broker_app --remove first")
     if not supervisor.enabled():
         raise supervisor.SupervisorDisabled("the supervisor isn't configured on this hub")
-    entry = _entry(app_id, version)
     if existing is not None:
-        return upgrade(existing, entry, network=network, allow_lan=allow_lan, approve=approve,
-                       permissions=permissions, wait=wait, timeout=timeout)
+        return update_to(app_id, version, approve=approve, network=network, allow_lan=allow_lan,
+                         permissions=permissions, wait=wait, timeout=timeout)
+    entry = _entry(app_id, version)
     want = requested(entry)
     approved = want["network"] if network is None else network
     with transaction.atomic():
@@ -243,6 +244,31 @@ def _finish(record, timeout):
     view = wait_installed(record.app_id, timeout)
     _apply_view(record, view)
     _load_manifest(record)
+
+
+def update_to(app_id, version=None, *, approve=False, network=None, allow_lan=None, permissions=None,
+              disable_autoupdate=False, wait=True, timeout=INSTALL_TIMEOUT):
+    """Upgrade, downgrade or reinstall installed container app ``app_id``.
+
+    The one update path for Settings, "Update all", the nightly auto-update
+    and ``app_install``. What the admin approved stays as it is: LAN access
+    (``allow_lan`` None keeps it) and granted permissions only change when a
+    version asks for more and ``approve`` is given; approving a new ``lan``
+    network is the admin's LAN grant.
+    """
+    record = AppInstall.objects.get(app_id=app_id)
+    if not record.is_container:
+        raise ServiceError(f"{app_id} isn't a container app")
+    entry = _entry(app_id, version)
+    extra = widened(record, entry)
+    if extra and not approve:
+        raise ReapprovalRequired(app_id, entry["version"], extra)
+    if allow_lan is None and extra.get("network") == "lan":
+        allow_lan = True
+    if disable_autoupdate:
+        record.auto_update = False
+    return upgrade(record, entry, network=network, allow_lan=allow_lan, approve=bool(extra),
+                   permissions=permissions, wait=wait, timeout=timeout)
 
 
 def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permissions=None,
@@ -336,7 +362,7 @@ def update_all(*, only_auto=False, timeout=INSTALL_TIMEOUT):
     results = {}
     for record, entry in pending_updates(only_auto=only_auto):
         try:
-            upgrade(record, entry, timeout=timeout)
+            update_to(record.app_id, entry["version"], timeout=timeout)
             results[record.app_id] = f"updated {entry['version']}"
         except ReapprovalRequired:
             results[record.app_id] = "needs approval"
