@@ -139,11 +139,25 @@ def alert_test(request):
 
 @require_GET
 def tts(request):
-    """``?text=`` spoken by Home Assistant, for alerts that speak (``Alert.speak``) on the screens."""
+    """``?text=`` spoken, for alerts that speak (``Alert.speak``) on the screens. ``?chime=<id>`` puts that
+    built-in chime in front, as one MP3 like the speakers play; with no text it's the chime alone."""
     from bdh_sdk import ha, speakers
+    from bdh_sdk.alerts import CHIMES, SILENT
 
+    from hub_settings import speakers as hub_speakers
+
+    text, chime = request.GET.get("text", ""), request.GET.get("chime", "")
+    if chime in ("", SILENT, "silent"):
+        chime = None
+    elif chime not in CHIMES:
+        return JsonResponse({"ok": False, "error": f"unknown chime {chime!r}"}, status=400)
     try:
-        audio, content_type = speakers.tts_audio(request.GET.get("text", ""), voice=request.GET.get("voice") or None)
+        if chime and not text.strip():
+            audio, content_type = hub_speakers.chime_bytes(chime), "audio/mpeg"
+        else:
+            audio, content_type = speakers.tts_audio(text, voice=request.GET.get("voice") or None)
+            if chime:
+                audio, content_type = hub_speakers.screen_audio(text, chime, audio, content_type)
     except ValueError as exc:
         return JsonResponse({"ok": False, "error": str(exc)}, status=400)
     except ha.HAError:

@@ -226,7 +226,9 @@ returns the legacy ids.
   true peak 3 dB lower, at most 0.3 s pause before the speech) by
   `tools/level_chimes.py`, which records the measurements in `levels.json`.
   Re-run it in a container with ffmpeg after changing a chime; a test checks
-  the files against that table.
+  the files against that table. The screens' pop-up alerts use the same
+  MP3s: `/hub/api/tts/?text=…&chime=<id>` returns the joined chime + speech
+  (the same cached clip), and `?chime=<id>` alone the chime.
 - **Alexa**: HA's announce, as before.
 - **Other HA players**: play_media with announce, if they support it.
 
@@ -244,6 +246,14 @@ offline for a week (unplugged), then is pruned. Only rooms that play on their ow
 theater's sub and surrounds and a stereo pair's second speaker are hidden,
 and their old ids (`sonos:RINCON_...` or HA entity) are kept as aliases of
 the room, so a saved pick still plays on the room's soundbar/coordinator.
+
+Settings → Speech lists every speaker with an **Offer for announcements**
+switch (staff only, saved per row). Every speaker starts on, including newly
+found ones; switch off the ones apps shouldn't offer (TVs, cars, Alexa
+groups). A switched-off speaker is left out of speakers.list / devices, and
+announce/play targeting it (by any of its ids or aliases) answers
+`unsupported` without playing. Refreshes keep the switch; a speaker that is
+pruned and found again starts on.
 
 A message is at most 200 characters (about 15 s of speech; the SDK's
 `speakers.MAX_TTS_TEXT`). A longer one is refused as `invalid` before
