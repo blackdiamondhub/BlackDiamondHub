@@ -43,10 +43,18 @@
               border-radius: 999px; cursor: pointer; font-weight: 600; font-size: 14px; white-space: nowrap;
               color: var(--fg); background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.14); }
     .va-tog i { width: 18px; text-align: center; font-size: 16px; }
+    .va-tog .va-text { display: flex; flex-direction: column; align-items: flex-start; line-height: 1.15; }
+    .va-tog .va-text small { font-size: 11px; font-weight: 500; opacity: .75; }
+    .va-tog .va-sw { position: relative; flex: none; width: 44px; height: 26px; border-radius: 13px; background: #3ccf7a; transition: background .2s; }
+    .va-tog .va-sw::after { content: ""; position: absolute; top: 3px; left: 21px; width: 20px; height: 20px;
+                            border-radius: 50%; background: #fff; transition: left .2s; }
     .va-tog .va-off { display: none; }
     .va-tog[data-on="false"] { color: #fff; background: rgba(214,58,58,.85); border-color: #ff8a8a; }
     .va-tog[data-on="false"] .va-on { display: none; }
     .va-tog[data-on="false"] .va-off { display: inline; }
+    .va-tog[data-on="false"] .va-sw { background: #5a6878; }
+    .va-tog[data-on="false"] .va-sw::after { left: 3px; }
+    @media (max-width: 600px) { .va-tog .va-text small { display: none !important; } }
     .va-tog[data-busy] { opacity: .6; }
     .va-tog[hidden] { display: none; }
 
@@ -459,8 +467,10 @@
             data-url="{% url 'hub_assistant' %}" onclick="toggleAssistant()"
             aria-pressed="{{ hub_assistant.enabled|yesno:'false,true' }}"
             aria-label="{% if hub_assistant.enabled %}Voice assistant on. Tap to turn it off{% else %}Voice assistant off. Tap to turn it on{% endif %}">
-        <span class="va-on"><i class="fas fa-microphone" aria-hidden="true"></i> Assistant</span>
-        <span class="va-off"><i class="fas fa-microphone-slash" aria-hidden="true"></i> Voice assistant off</span>
+        <i class="fas fa-microphone va-on" aria-hidden="true"></i><i class="fas fa-microphone-slash va-off" aria-hidden="true"></i>
+        <span class="va-text">Voice assistant
+            <small class="va-on">Listening for “Hey Juniper”</small><small class="va-off">Off, not listening</small></span>
+        <span class="va-sw" aria-hidden="true"></span>
     </button>
     {% endif %}
     <button type="button" class="unit-seg toggle-button" data-unit="{% if hub_imperial %}F{% else %}C{% endif %}" data-url="{% url 'hub_units' %}" onclick="toggleUnits()"
