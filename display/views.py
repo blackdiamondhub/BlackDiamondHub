@@ -192,15 +192,21 @@ def kiosk_api(request):
     """For the BDH Display kiosk app: each container app's origin on this host.
 
     The kiosk connects to some app websockets itself, without a page open (e.g.
-    the voice app's listen socket), so it needs the app's port.
+    the voice app's listen socket), so it needs the app's port. While the voice
+    assistant is switched off (``hub_settings.assistant_switch``) the voice app
+    is left out, so the kiosk closes its listen socket and mic stream; other
+    apps (camera talk-back) stay listed.
     """
     from broker import remote
     from hub.modes import plugins
+    from hub_settings import assistant_switch
 
     host = request.get_host()
+    assistant_on = assistant_switch.enabled()
     apps = {spec.id: remote.app_origin(spec.port, host)
-            for spec in plugins() if getattr(spec, "remote", False)}
-    response = JsonResponse({"apps": apps})
+            for spec in plugins() if getattr(spec, "remote", False)
+            and (assistant_on or spec.id != assistant_switch.VOICE_APP)}
+    response = JsonResponse({"apps": apps, "assistant": {"enabled": assistant_on}})
     response["Cache-Control"] = "no-store"
     return response
 

@@ -19,7 +19,7 @@ from bdh_sdk import units
 from bdh_sdk.location import location as hub_location
 from bdh_sdk.plugins import BOOL, MULTI, SECRET
 
-from . import store, vault
+from . import assistant_switch, store, vault
 from .models import AppSetting
 
 
@@ -97,6 +97,10 @@ def _lodge_sections():
         {"id": "quick", "label": "Quick actions", "icon": "fa-bolt", "url": reverse("hub_settings_quick")},
         {"id": "ha", "label": "Home Assistant", "icon": "fa-home", "url": reverse("hub_settings_ha")},
         {"id": "speech", "label": "Speech", "icon": "fa-volume-up", "url": reverse("hub_settings_speech")},
+    ] + ([
+        {"id": "assistant", "label": "Voice assistant", "icon": "fa-microphone",
+         "url": reverse("hub_settings_assistant")},
+    ] if assistant_switch.installed() else []) + [
         {"id": "apps", "label": "Apps", "icon": "fa-puzzle-piece", "url": reverse("hub_settings_apps"),
          "count": len(plugins())},
         {"id": "push", "label": "Push internals", "icon": "fa-broadcast-tower",

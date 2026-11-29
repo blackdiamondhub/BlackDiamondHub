@@ -450,6 +450,39 @@ class StaysCurrentTests(RpcTestCase):
         self.assertEqual((stay["arrival"], stay["checkout"], stay["owner"]), (None, None, True))
 
 
+class AssistantSwitchOpTests(RpcTestCase):
+    def test_any_app_reads_the_switch(self):
+        self.assertEqual(self.ok("assistant.status"),
+                         {"enabled": True, "changed_at": None, "source": "", "reason": ""})
+
+    def test_setting_needs_the_permission(self):
+        from hub_settings import assistant_switch
+
+        self.refused("assistant.set", {"enabled": False})
+        self.assertTrue(assistant_switch.enabled())
+        self.assertTrue(AuditEntry.objects.filter(op="assistant.set", allowed=False).exists())
+
+    def test_an_app_with_the_permission_switches_it(self):
+        from hub_settings import assistant_switch
+
+        self.app.granted_permissions = self.app.requested_permissions = [g.ASSISTANT_CONTROL]
+        self.app.save()
+        got = self.ok("assistant.set", {"enabled": False, "reason": "x" * 500})
+        self.assertFalse(got["enabled"])
+        self.assertEqual(got["source"], f"app:{self.app.app_id}")
+        self.assertEqual(len(got["reason"]), 120)
+        self.assertFalse(assistant_switch.enabled())
+        self.assertFalse(self.ok("assistant.status")["enabled"])
+        self.assertTrue(AuditEntry.objects.filter(op="assistant.set", allowed=True).exists())
+        self.assertTrue(self.ok("assistant.set", {"enabled": True})["enabled"])
+
+    def test_bad_payload(self):
+        self.app.granted_permissions = self.app.requested_permissions = [g.ASSISTANT_CONTROL]
+        self.app.save()
+        for bad in ({}, {"enabled": "false"}, {"enabled": 0}, {"enabled": False, "reason": 3}):
+            self.refused("assistant.set", bad, code="invalid", status=400)
+
+
 class EventOpTests(RpcTestCase):
     def test_publish_own_namespace_and_grants(self):
         with mock.patch("broker.events_bridge.publish") as pub:
