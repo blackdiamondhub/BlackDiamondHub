@@ -57,6 +57,10 @@ class HomeButtonTests(WithVoiceApp):
         page = strict.get("/").content.decode()
         self.assertIn('id="va-tog"', page)
         self.assertIn('data-on="true"', page)
+        # Reads as a switch with its state, not as a "start the assistant" button.
+        self.assertIn("Listening for “Hey Juniper”", page)
+        self.assertIn("Off, not listening", page)
+        self.assertIn('class="va-sw"', page)
         resp = strict.post(url, {"enabled": "false"}, HTTP_X_CSRFTOKEN=self.token(strict), REMOTE_ADDR="192.168.10.195")
         self.assertEqual(resp.json(), {"ok": True, "enabled": False})
         row = AssistantSwitch.objects.get()
