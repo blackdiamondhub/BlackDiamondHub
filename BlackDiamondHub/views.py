@@ -8,6 +8,7 @@ from hub.modes import current_stay, resolve_mode, tiles_for_mode, welcome
 from hub.plugins import GUEST
 from hub.status import lodge_card
 from hub.views import PAGE_TIMEOUT, home_data
+from hub_settings import assistant_switch
 
 
 def landing_page(request):
@@ -30,6 +31,8 @@ def landing_page(request):
         'hub_welcome_key': holding('lodge') or next((key for key, _, _ in sections), None),
         'hub_theme': home_theme(),
         'hub_imperial': units().imperial,
+        # The title-bar voice assistant switch; None hides it (no voice app).
+        'hub_assistant': assistant_switch.for_page(),
     }
     return render(request, 'index.html', context)
 

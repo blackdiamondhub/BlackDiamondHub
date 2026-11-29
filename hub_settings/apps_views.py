@@ -44,6 +44,7 @@ PERMISSIONS = (
     ("displays.read", "fa-display", "See which screens are checking in", ""),
     ("stays.read", "fa-suitcase-rolling", "See who is staying at the lodge", ""),
     ("tools", "fa-robot", "Use other apps' assistant tools", ""),
+    ("assistant.control", "fa-microphone", "Turn the voice assistant on or off", ""),
     ("events.subscribe:", "fa-tower-broadcast", "Listen to hub events", None),
     ("events.publish:", "fa-paper-plane", "Send hub events", None),
 )

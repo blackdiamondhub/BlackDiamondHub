@@ -25,7 +25,7 @@ AUDITED = frozenset({
     "alerts.push", "alerts.dismiss", "state.set", "state.delete", "events.subscribe",
     "secrets.get", "secrets.set", "secrets.delete",
     "shares.missing", "shares.put_blob", "shares.publish", "shares.list", "shares.open",
-    "tools.open", "tools.call",
+    "tools.open", "tools.call", "assistant.set",
 })
 
 # Ops whose audit entry records only the secret's name, never the payload.
@@ -635,6 +635,32 @@ def stays_current(install, grants, payload):
                      "key": modes.stay_key(stay)}}
 
 
+def _assistant_state(state):
+    return {"enabled": state["enabled"], "changed_at": state["changed_at"],
+            "source": state["source"], "reason": state["reason"]}
+
+
+def assistant_status(install, grants, payload):
+    """Whether the voice assistant is switched on (any app may ask)."""
+    from hub_settings import assistant_switch
+
+    return _assistant_state(assistant_switch.state())
+
+
+def assistant_set(install, grants, payload):
+    """Switch the voice assistant on or off (``assistant.control``)."""
+    from hub_settings import assistant_switch
+
+    _require(grants, g.ASSISTANT_CONTROL)
+    enabled, reason = payload.get("enabled"), payload.get("reason", "")
+    if not isinstance(enabled, bool):
+        raise invalid("enabled must be true or false")
+    if not isinstance(reason, str):
+        raise invalid("reason must be a string")
+    return _assistant_state(assistant_switch.set_enabled(
+        enabled, f"app:{install.app_id}", reason=reason[:assistant_switch.MAX_REASON]))
+
+
 def _session(install, payload):
     from hub import tools
 
@@ -704,6 +730,8 @@ OPS = {
     "hub.brand": hub_brand,
     "displays.status": displays_status,
     "stays.current": stays_current,
+    "assistant.status": assistant_status,
+    "assistant.set": assistant_set,
     "shares.missing": shares_missing,
     "shares.put_blob": shares_put_blob,
     "shares.publish": shares_publish,

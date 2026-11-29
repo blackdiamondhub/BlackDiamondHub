@@ -176,3 +176,23 @@ class Speaker(models.Model):
 
     def __str__(self):
         return f"{self.name} ({self.native_id})"
+
+class AssistantSwitch(models.Model):
+    """One change of the voice assistant's on/off switch (``hub.assistant_switch``).
+
+    The newest row is the switch's state; no rows means on. ``source`` says
+    where the change came from (``screen``, ``owner``, ``app:<id>``),
+    ``actor`` which screen or owner account (never a guest's name).
+    """
+
+    at = models.DateTimeField(default=timezone.now, db_index=True)
+    enabled = models.BooleanField()
+    source = models.CharField(max_length=40)
+    actor = models.CharField(max_length=150, blank=True)
+    reason = models.CharField(max_length=120, blank=True)
+
+    class Meta:
+        ordering = ["-at", "-id"]
+
+    def __str__(self):
+        return f"{'on' if self.enabled else 'off'} by {self.source} at {self.at:%Y-%m-%d %H:%M}"

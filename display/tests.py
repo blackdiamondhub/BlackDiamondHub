@@ -717,6 +717,23 @@ class KioskApiTests(TestCase):
         reset_broker()
         self.assertEqual(self.apps(), {})
 
+    def test_voice_assistant_off_leaves_only_the_voice_app_out(self):
+        """Off closes the assistant's mic stream (no voice origin to listen on);
+        other apps that use the mic (camera talk-back) are unaffected."""
+        from broker.tests.base import make_install, reset_broker
+        from hub_settings import assistant_switch
+
+        voice = make_install(app_id="voice", upstream="http://127.0.0.1:9202")
+        reset_broker()
+        both = {"cams": f"http://testserver:{self.install.port}", "voice": f"http://testserver:{voice.port}"}
+        self.assertEqual(self.apps(), both)
+        assistant_switch.set_enabled(False, "screen", "192.168.10.195")
+        resp = self.client.get(reverse("display_kiosk")).json()
+        self.assertEqual(resp["apps"], {"cams": f"http://testserver:{self.install.port}"})
+        self.assertEqual(resp["assistant"], {"enabled": False})
+        assistant_switch.set_enabled(True, "app:stays")
+        self.assertEqual(self.apps(), both)
+
 
 class PageLoadTests(TestCase):
     def send(self, ip="192.168.1.99", **data):

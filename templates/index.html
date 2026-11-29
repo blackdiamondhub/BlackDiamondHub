@@ -38,6 +38,17 @@
                 background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.14); }
     .unit-seg span { color: var(--mut); font-weight: 600; font-size: 14px; padding: 6px 13px; border-radius: 999px; transition: background .2s, color .2s; }
     .unit-seg[data-unit="C"] .u-c, .unit-seg[data-unit="F"] .u-f { background: var(--acc); color: #0c1622; }
+    /* The voice assistant switch: only the assistant, other apps' mic use isn't affected. */
+    .va-tog { display: inline-flex; align-items: center; gap: 8px; height: 48px; padding: 0 16px; margin-right: 10px;
+              border-radius: 999px; cursor: pointer; font-weight: 600; font-size: 14px; white-space: nowrap;
+              color: var(--fg); background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.14); }
+    .va-tog i { width: 18px; text-align: center; font-size: 16px; }
+    .va-tog .va-off { display: none; }
+    .va-tog[data-on="false"] { color: #fff; background: rgba(214,58,58,.85); border-color: #ff8a8a; }
+    .va-tog[data-on="false"] .va-on { display: none; }
+    .va-tog[data-on="false"] .va-off { display: inline; }
+    .va-tog[data-busy] { opacity: .6; }
+    .va-tog[hidden] { display: none; }
 
     /* The panorama: one row of section panes that scrolls sideways under the mountains. */
     body.hub-home .content-wrapper {
@@ -443,6 +454,15 @@
         <span class="hub-dot">&middot;</span>
         <span class="hub-clock" id="hub-clock"></span>
     </div>
+    {% if hub_assistant %}
+    <button type="button" class="va-tog" id="va-tog" data-on="{{ hub_assistant.enabled|yesno:'true,false' }}"
+            data-url="{% url 'hub_assistant' %}" onclick="toggleAssistant()"
+            aria-pressed="{{ hub_assistant.enabled|yesno:'false,true' }}"
+            aria-label="{% if hub_assistant.enabled %}Voice assistant on. Tap to turn it off{% else %}Voice assistant off. Tap to turn it on{% endif %}">
+        <span class="va-on"><i class="fas fa-microphone" aria-hidden="true"></i> Assistant</span>
+        <span class="va-off"><i class="fas fa-microphone-slash" aria-hidden="true"></i> Voice assistant off</span>
+    </button>
+    {% endif %}
     <button type="button" class="unit-seg toggle-button" data-unit="{% if hub_imperial %}F{% else %}C{% endif %}" data-url="{% url 'hub_units' %}" onclick="toggleUnits()"
             aria-label="Switch between Celsius and Fahrenheit">
         <span class="u-c">°C</span><span class="u-f">°F</span>
@@ -1049,6 +1069,7 @@
                     if (d.mode && d.mode !== HUB_MODE) { window.location.reload(); return; }
                     apply(d);
                     if ('card' in d) renderCard(d.card);
+                    if ('assistant' in d) showAssistant(d.assistant);
                 })
                 .catch(function () { schedule(POLL_MS); });
         }
@@ -1235,5 +1256,51 @@
             showUnits(!toImperial);
         });
     }
+
+    // The voice assistant switch. The kiosk closes its listen socket and mic
+    // stream for the assistant as soon as it's told; the hub's kiosk API also
+    // leaves the voice app out while it's off, so older kiosks stop too.
+    function showAssistant(a) {
+        var btn = document.getElementById('va-tog');
+        if (!btn) return;
+        btn.hidden = !a;
+        if (!a) return;
+        var on = !!a.enabled;
+        btn.dataset.on = on ? 'true' : 'false';
+        btn.setAttribute('aria-pressed', on ? 'false' : 'true');
+        btn.setAttribute('aria-label', on ? 'Voice assistant on. Tap to turn it off'
+                                          : 'Voice assistant off. Tap to turn it on');
+        try {
+            if (window.BDHDisplay && window.BDHDisplay.assistantEnabled) window.BDHDisplay.assistantEnabled(on);
+        } catch (e) {}
+    }
+
+    function toggleAssistant() {
+        var btn = document.getElementById('va-tog');
+        if (!btn || btn.dataset.busy) return;
+        var was = btn.dataset.on !== 'false';
+        btn.dataset.busy = '1';
+        showAssistant({ enabled: !was });
+        var token = document.querySelector('[name=csrfmiddlewaretoken]');
+        fetch(btn.dataset.url, {
+            method: 'POST',
+            headers: { 'X-CSRFToken': token ? token.value : '' },
+            body: new URLSearchParams({ enabled: was ? 'false' : 'true' }),
+        }).then(function (r) {
+            if (!r.ok) throw new Error(r.status);
+            return r.json();
+        }).then(function (d) {
+            delete btn.dataset.busy;
+            showAssistant({ enabled: d.enabled });
+        }).catch(function () {
+            delete btn.dataset.busy;
+            showAssistant({ enabled: was });
+        });
+    }
+
+    (function () {
+        var btn = document.getElementById('va-tog');
+        if (btn) showAssistant({ enabled: btn.dataset.on !== 'false' });
+    })();
 </script>
 {% endblock %}

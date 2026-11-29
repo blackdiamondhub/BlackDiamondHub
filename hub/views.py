@@ -50,8 +50,11 @@ def clock(request):
 @never_cache
 @require_GET
 def home_status(request):
+    from hub_settings import assistant_switch
+
     mode = resolve_mode(request)
-    return JsonResponse({"mode": mode, "card": status.lodge_card(mode), **home_data(mode)})
+    return JsonResponse({"mode": mode, "card": status.lodge_card(mode), **home_data(mode),
+                         "assistant": assistant_switch.for_page()})
 
 
 @never_cache
@@ -100,6 +103,27 @@ def set_units(request):
             app_id="hub", key="units", defaults={"value": system, "updated_by": user})
         status.forget_units()
     return JsonResponse({"ok": True, "units": system})
+
+
+@never_cache
+@require_POST
+def set_assistant(request):
+    """The title-bar voice assistant switch (``hub_settings.assistant_switch``).
+
+    Anyone at the hub can flip it, guests included. Recorded as the screen's
+    address, or the owner's account when signed in; never a guest's name.
+    """
+    from hub_settings import assistant_switch
+
+    on = request.POST.get("enabled", "")
+    if on not in ("true", "false"):
+        return JsonResponse({"ok": False, "error": "enabled must be true or false"}, status=400)
+    if request.user.is_authenticated and request.user.is_staff:
+        source, actor = "owner", request.user.get_username()
+    else:
+        source, actor = "screen", request.META.get("REMOTE_ADDR") or ""
+    state = assistant_switch.set_enabled(on == "true", source, actor)
+    return JsonResponse({"ok": True, "enabled": state["enabled"]})
 
 
 SAMPLE_PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>Test alert</title><style>

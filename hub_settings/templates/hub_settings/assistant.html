@@ -1,0 +1,57 @@
+{% extends 'hub_settings/_layout.html' %}
+
+{% block section %}
+<style>
+    .hst-va-state { display: flex; align-items: center; gap: 16px; padding: 18px 22px; }
+    .hst-va-state i { font-size: 28px; width: 34px; text-align: center; color: var(--ok); }
+    .hst-va-state.off i { color: var(--red); }
+    .hst-va-state .lbl { flex: 1; }
+    .hst-va-state .lbl b { display: block; font-size: 20px; font-weight: 500; }
+    .hst-va-state .lbl small { color: var(--mut); font-size: 13.5px; }
+    .hst-va-table { width: calc(100% - 44px); margin: 4px 22px 14px; border-collapse: collapse; font-size: 14px; }
+    .hst-va-table th, .hst-va-table td { text-align: left; padding: 7px 8px 7px 0; border-bottom: 1px solid var(--line); }
+    .hst-va-table th { color: var(--mut); font-weight: 600; font-size: 12px; }
+    .hst-va-table .on { color: var(--ok); } .hst-va-table .off { color: var(--red); }
+    .hst-va-empty, .hst-card .hst-va-note { padding: 12px 22px 16px; color: var(--mut); font-size: 13.5px; margin: 0; }
+</style>
+<div class="hst-head">
+    <div>
+        <h2>Voice assistant</h2>
+        <p>Turn the "Hey Juniper" assistant on or off. Off, it stops listening for its wake word and the screen closes the
+           microphone it opened for it. Other apps that use the microphone (camera talk-back) keep working.</p>
+    </div>
+</div>
+<section class="hst-card">
+    <h3>Now</h3>
+    <form method="post" class="hst-va-state{% if not state.enabled %} off{% endif %}" data-va-state="{{ state.enabled|yesno:'on,off' }}">
+        {% csrf_token %}
+        <i class="fas {% if state.enabled %}fa-microphone{% else %}fa-microphone-slash{% endif %}" aria-hidden="true"></i>
+        <span class="lbl">
+            <b>{% if state.enabled %}On{% else %}Off{% endif %}</b>
+            <small>{% if last %}Turned {{ state.enabled|yesno:'on,off' }} by {{ last.who }}, {{ last.row.at|date:"D j M, g:i a" }}{% else %}On since it was installed{% endif %}</small>
+        </span>
+        <input type="hidden" name="enabled" value="{{ state.enabled|yesno:'false,true' }}">
+        <button type="submit" class="hst-btn{% if state.enabled %} ghost{% endif %}">{% if state.enabled %}Turn off{% else %}Turn on{% endif %}</button>
+    </form>
+    <p class="hst-va-note">Guests can turn it off (or back on) with the button in the home screen's title bar. It stays as it was
+       left: it only comes back on when someone turns it on here, on the screen, or an app allowed to (the stays app
+       before a stay, if set to).</p>
+</section>
+<section class="hst-card">
+    <h3>History</h3>
+    {% if rows %}
+    <table class="hst-va-table">
+        <thead><tr><th>When</th><th>Turned</th><th>By</th><th>Note</th></tr></thead>
+        <tbody>
+        {% for r in rows %}
+        <tr><td>{{ r.row.at|date:"D j M, g:i a" }}</td>
+            <td class="{{ r.row.enabled|yesno:'on,off' }}">{{ r.row.enabled|yesno:'On,Off' }}</td>
+            <td>{{ r.who }}</td><td>{{ r.row.reason }}</td></tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    {% else %}
+    <p class="hst-va-empty">No changes yet.</p>
+    {% endif %}
+</section>
+{% endblock %}
