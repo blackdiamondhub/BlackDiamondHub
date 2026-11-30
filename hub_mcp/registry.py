@@ -49,7 +49,7 @@ def register(tool):
 
 
 def _load():
-    from .toolsets import support  # noqa: F401  (registers on import)
+    from .toolsets import occupancy, support  # noqa: F401  (registers on import)
 
 
 def all():  # noqa: A001 - registry.all() reads well at call sites

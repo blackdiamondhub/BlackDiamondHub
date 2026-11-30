@@ -1,0 +1,80 @@
+{% extends 'hub_settings/_layout.html' %}
+
+{% block section %}
+<style>
+    .oc-wrap { overflow-x: auto; padding: 0 22px 16px; }
+    .oc-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    .oc-table th { text-align: left; color: var(--dim); font-weight: 600; padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+    .oc-table td { padding: 6px 8px; border-bottom: 1px solid var(--line); color: var(--fg); vertical-align: top; }
+    .oc-table td.mut, .oc-empty { color: var(--mut); }
+    .oc-empty { padding: 4px 22px 16px; font-size: 14px; }
+    .oc-phase-done { color: var(--ok); } .oc-phase-working { color: var(--acc2); }
+    .oc-phase-partial, .oc-phase-failed { color: var(--bad, #e66); }
+</style>
+<div class="hst-head">
+    <div>
+        <h2>Away &amp; home</h2>
+        <p>Apps that know what "away", "preparing" and "home" mean for their own devices. The lodge's modes
+           tell them through an MCP token with the <code>occupancy:control</code> scope (Settings → MCP access).</p>
+    </div>
+</div>
+<section class="hst-card" id="oc" data-url="{% url 'hub_settings_occupancy' %}">
+    <h3>Apps</h3>
+    {% if participants %}
+    <div class="oc-wrap"><table class="oc-table">
+        <thead><tr><th>App</th><th>State</th><th>Phase</th><th>Detail</th><th>Request</th></tr></thead>
+        <tbody>
+        {% for p in participants %}
+        <tr data-app="{{ p.app }}">
+            <td>{{ p.label }}<br><small class="mut">{{ p.app }}</small></td>
+            <td data-k="state">{{ p.state|default:"—" }}</td>
+            <td data-k="phase" class="oc-phase-{{ p.phase }}">{{ p.phase }}</td>
+            <td data-k="detail" class="mut">{{ p.detail }}</td>
+            <td data-k="request_id" class="mut">{{ p.request_id|default:"" }}</td>
+        </tr>
+        {% endfor %}
+        </tbody>
+    </table></div>
+    {% else %}
+    <p class="oc-empty">No installed app takes part in away/home yet.</p>
+    {% endif %}
+</section>
+<section class="hst-card">
+    <h3>Recent requests</h3>
+    {% if recent %}
+    <div class="oc-wrap"><table class="oc-table">
+        <thead><tr><th>When</th><th>App</th><th>Request</th><th>Result</th></tr></thead>
+        <tbody>
+        {% for e in recent %}
+        <tr><td class="mut">{{ e.created|date:"M j, H:i" }}</td><td>{{ e.app_id }}</td><td>{{ e.detail }}</td>
+            <td>{% if e.allowed %}accepted{% else %}not accepted{% endif %}</td></tr>
+        {% endfor %}
+        </tbody>
+    </table></div>
+    {% else %}
+    <p class="oc-empty">None yet.</p>
+    {% endif %}
+</section>
+<script>
+(function () {
+    var root = document.getElementById("oc");
+    setInterval(function () {
+        if (document.hidden) return;
+        fetch(root.dataset.url + "?live=1", {credentials: "same-origin"})
+            .then(function (r) { return r.ok ? r.json() : null; })
+            .then(function (s) {
+                (s ? s.participants : []).forEach(function (p) {
+                    var row = root.querySelector('tr[data-app="' + CSS.escape(p.app) + '"]');
+                    if (!row) return;
+                    ["state", "phase", "detail", "request_id"].forEach(function (k) {
+                        var cell = row.querySelector('[data-k="' + k + '"]');
+                        cell.textContent = p[k] == null ? (k === "state" ? "—" : "") : p[k];
+                        if (k === "phase") cell.className = "oc-phase-" + p.phase;
+                    });
+                });
+            })
+            .catch(function () {});
+    }, 5000);
+})();
+</script>
+{% endblock %}

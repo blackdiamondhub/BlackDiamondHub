@@ -38,9 +38,12 @@ MANIFEST_RETRY = 60.0
 # How often to retry while an app's manifest is missing or an old version's.
 STALE_RETRY = 10.0
 HOOK_TIMEOUT = (2.0, 5.5)
-REMOTE_HOOKS = ("status", "shortcuts", "run_shortcut", "run_action", "stay", "card", "tools", "run_tool")
+REMOTE_HOOKS = ("status", "shortcuts", "run_shortcut", "run_action", "stay", "card", "tools", "run_tool",
+                "occupancy", "occupancy_status")
 # An assistant tool may take a while (it may call out to a service).
 TOOL_TIMEOUT = (2.0, 20.0)
+# Occupancy hooks only record the request; allow for a busy app thread.
+OCCUPANCY_TIMEOUT = (2.0, 10.0)
 # How old a sleeping app's cached tiles may get before the hub wakes it, unless
 # its manifest says otherwise (``wake_every``).
 DEFAULT_WAKE_EVERY = 6 * 3600
@@ -48,6 +51,10 @@ DEFAULT_WAKE_EVERY = 6 * 3600
 
 class RemoteError(Exception):
     pass
+
+
+class Refused(RemoteError):
+    """The app turned an occupancy request down (bdh_sdk.occupancy.OccupancyError)."""
 
 
 class Asleep(RemoteError):
@@ -219,6 +226,12 @@ def call_hook(app_id, hook, timeout=HOOK_TIMEOUT, *, wake=True, **args):
         except (ValueError, KeyError, TypeError):
             message = ""
         raise ToolError(str(message or "the tool failed")[:300])
+    if resp.status_code == 422 and hook == "occupancy":
+        try:
+            message = resp.json()["message"]
+        except (ValueError, KeyError, TypeError):
+            message = ""
+        raise Refused(str(message or "refused")[:300])
     if resp.status_code != 200:
         raise RemoteError(f"{app_id} {hook}: HTTP {resp.status_code}")
     try:
@@ -443,6 +456,9 @@ class RemoteSpec:
     card: str | None = None
     tools: str | None = None
     run_tool: str | None = None
+    occupancy: str | None = None
+    occupancy_status: str | None = None
+    occupancy_label: str = ""
     assistant: bool = True
     settings: tuple = ()
     settings_pages: tuple = ()
@@ -535,6 +551,12 @@ def spec_from_manifest(install, manifest):
     assistant = manifest.get("assistant", True) is not False
     if not assistant:
         markers.update(tools=None, run_tool=None)
+    # Like PluginSpec, the occupancy hooks come as a pair.
+    occupancy_label = ""
+    if markers["occupancy"] and markers["occupancy_status"]:
+        occupancy_label = str(manifest.get("occupancy_label") or app_id)[:40]
+    else:
+        markers.update(occupancy=None, occupancy_status=None)
     provides = {cap: f"{PREFIX}{app_id}:provide:{cap}"
                 for cap in manifest.get("provides") or () if isinstance(cap, str)}
     stat_keys = tuple((str(k), str(v)) for k, v in manifest.get("stat_keys") or ())
@@ -544,7 +566,8 @@ def spec_from_manifest(install, manifest):
         tiles=_tiles(app_id, manifest), settings=_settings(app_id, manifest),
         settings_pages=_pages(app_id, manifest), provides=provides, stat_keys=stat_keys,
         saver_sources=_saver_sources(app_id, manifest),
-        permissions=tuple(manifest.get("permissions") or ()), assistant=assistant, **markers)
+        permissions=tuple(manifest.get("permissions") or ()), assistant=assistant,
+        occupancy_label=occupancy_label, **markers)
 
 
 _lock = threading.Lock()
