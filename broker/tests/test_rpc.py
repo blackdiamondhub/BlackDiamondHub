@@ -439,6 +439,26 @@ class StaysCurrentTests(RpcTestCase):
             "checkout": "2027-01-08T11:00:00-07:00", "owner": False, "key": page_key}})
         self.assertEqual(len(page_key), 12)
 
+    def test_stay_key_follows_the_stay_id_through_edits(self):
+        from datetime import datetime, timedelta, timezone
+
+        from bdh_sdk import stays
+
+        mt = timezone(timedelta(hours=-7))
+        self.app.granted_permissions = self.app.requested_permissions = [g.STAYS_READ]
+        self.app.save()
+        keys = []
+        for guest, day in (("The Smiths", 4), ("The Smith family", 5)):
+            stay = {"guest": guest, "arrival": datetime(2027, 1, day, 16, tzinfo=mt),
+                    "checkout": datetime(2027, 1, 8, 11, tzinfo=mt), "owner": False,
+                    "id": "0b6f3c2e-7d1a-4f5e-9c8b-1a2b3c4d5e6f"}
+            with mock.patch("hub.status.current_stay", return_value=stay):
+                result = self.ok("stays.current")["stay"]
+            self.assertNotIn("id", result)  # apps get the key, not the stay's id
+            keys.append(result["key"])
+        self.assertEqual(keys[0], keys[1])
+        self.assertEqual(keys[0], stays.key("", None, "0b6f3c2e-7d1a-4f5e-9c8b-1a2b3c4d5e6f"))
+
     def test_no_stay(self):
         self.app.granted_permissions = self.app.requested_permissions = [g.STAYS_READ]
         self.app.save()
