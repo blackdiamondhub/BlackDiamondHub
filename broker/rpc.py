@@ -229,18 +229,22 @@ def secrets_delete(install, grants, payload):
 def alerts_push(install, grants, payload):
     from bdh_sdk import alerts
 
-    from .remote import page_url, raw_url
+    from .paths import app_url
 
     _require(grants, g.ALERTS)
     _own(install, payload)
     fields = {k: payload[k] for k in ("app", "key", "title", "embed_url", "body", "ttl", "wake",
                                       "sound", "speak", "resound", "admins_only") if k in payload}
-    # The app's paths are on its own origin: show them through the hub.
-    if isinstance(fields.get("embed_url"), str) and fields["embed_url"].startswith("/"):
-        fields["embed_url"] = page_url(install.app_id, "/_bare" + fields["embed_url"]) or fields["embed_url"]
+    # The app's paths are on its own origin: show them through the hub, and
+    # only ever its own pages (never a hub page or another app's).
+    fields["embed_url"] = app_url(install.app_id, fields.get("embed_url"), "/_bare")
+    if not fields["embed_url"]:
+        raise invalid("embed_url must be a path within the app")
     sound = fields.get("sound")
     if isinstance(sound, str) and sound.startswith("/"):
-        fields["sound"] = raw_url(install.app_id, sound) or sound
+        fields["sound"] = app_url(install.app_id, sound, "/_raw")
+        if not fields["sound"]:
+            raise invalid("sound must be a chime name or a path within the app")
     try:
         alert = alerts.Alert(**fields)
     except (TypeError, ValueError) as exc:

@@ -170,6 +170,20 @@ class AlertTests(RpcTestCase):
     def test_push_invalid(self):
         self.refused("alerts.push", {"app": "cams", "key": "", "title": "Door"}, code="invalid", status=400)
 
+    @mock.patch.object(limiter, "allow", return_value=True)
+    def test_push_refuses_paths_out_of_the_app(self, _allow):
+        from .test_paths import HOSTILE
+
+        with mock.patch("bdh_sdk.alerts.push") as push:
+            for path in [p for p in HOSTILE if not isinstance(p, bytes)]:
+                with self.subTest(path=path):
+                    self.refused("alerts.push", {"app": "cams", "key": "door", "title": "Door", "embed_url": path},
+                                 code="invalid", status=400)
+            for sound in ("/../settings/x.mp3", "/%2e%2e/x.mp3", "//evil/x.mp3"):
+                self.refused("alerts.push", {"app": "cams", "key": "door", "title": "Door",
+                                             "embed_url": "/x/", "sound": sound}, code="invalid", status=400)
+        push.assert_not_called()
+
     def test_dismiss(self):
         with mock.patch("bdh_sdk.alerts.dismiss") as dismiss:
             self.ok("alerts.dismiss", {"app": "cams", "key": "door"})

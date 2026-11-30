@@ -36,9 +36,13 @@
     window.addEventListener('resize', fit);
 
     // A same-origin hub URL for ``path``, or null. Resolved first so tricks the URL
-    // parser strips (tabs, newlines, backslashes) can't point the hub elsewhere.
+    // parser strips (tabs, newlines, backslashes) can't point the hub elsewhere,
+    // and dot segments (raw or encoded) and '//' are refused outright rather than
+    // left for the parser to resolve.
     function hubUrl(path) {
         if (typeof path !== 'string' || path.charAt(0) !== '/' || /[\u0000-\u001f\\]/.test(path)) return null;
+        var pathPart = path.split(/[?#]/)[0];
+        if (pathPart.indexOf('//') >= 0 || /(^|\/)(\.|%2e){1,2}(\/|$)/i.test(pathPart)) return null;
         var u;
         try { u = new URL(path, target.location.href); } catch (err) { return null; }
         if (u.origin !== target.location.origin || !NAV_PATH.test(u.pathname)) return null;
