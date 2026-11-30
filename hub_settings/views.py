@@ -103,6 +103,8 @@ def _lodge_sections():
     ] if assistant_switch.installed() else []) + [
         {"id": "apps", "label": "Apps", "icon": "fa-puzzle-piece", "url": reverse("hub_settings_apps"),
          "count": len(plugins())},
+        {"id": "occupancy", "label": "Away & home", "icon": "fa-suitcase-rolling",
+         "url": reverse("hub_settings_occupancy")},
         {"id": "push", "label": "Push internals", "icon": "fa-broadcast-tower",
          "url": reverse("hub_settings_push")},
         {"id": "mcp", "label": "MCP access", "icon": "fa-key", "url": reverse("hub_settings_mcp")},
@@ -162,6 +164,20 @@ def push_stats(request):
     if request.GET.get("live"):
         return JsonResponse(push.stats())
     return _render(request, "hub_settings/push.html", "push", stats=push.stats())
+
+
+@staff_page
+def occupancy_page(request):
+    """Apps that take part in away/preparing/home, where each one is, and the
+    requests the hub passed on to them."""
+    from broker.models import AuditEntry
+    from hub import occupancy
+
+    rows = occupancy.status()
+    if request.GET.get("live"):
+        return JsonResponse({"participants": rows})
+    recent = AuditEntry.objects.filter(op="occupancy.request").order_by("-id")[:20]
+    return _render(request, "hub_settings/occupancy.html", "occupancy", participants=rows, recent=recent)
 
 
 def _parse_layout(raw, sections):

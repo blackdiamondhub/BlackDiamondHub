@@ -21,20 +21,23 @@ SUPPORT_READ = "support:read"
 LOGS_READ = "logs:read"
 TOOLS_OWNER = "tools:owner"
 APPS_WRITE = "apps:write"
-SCOPES = (SUPPORT_READ, LOGS_READ, TOOLS_OWNER, APPS_WRITE)
+OCCUPANCY = "occupancy:control"
+SCOPES = (SUPPORT_READ, LOGS_READ, TOOLS_OWNER, APPS_WRITE, OCCUPANCY)
 SCOPE_LABELS = {
     SUPPORT_READ: "Hub and app status, versions, catalog, audit trail",
     LOGS_READ: "Logs of the hub and the log apps (redacted)",
     TOOLS_OWNER: "Owner-mode home tools (lights, scenes...)",
     APPS_WRITE: "Upgrade, downgrade, reinstall and restart installed apps",
+    OCCUPANCY: "Tell apps the lodge is away, preparing or home, and read their progress",
 }
 # Scopes that change things: creating a token with one needs the password again.
-WRITE_SCOPES = frozenset({TOOLS_OWNER, APPS_WRITE})
+WRITE_SCOPES = frozenset({TOOLS_OWNER, APPS_WRITE, OCCUPANCY})
 # No "everything" preset: reading logs (where injected text lands) and writing
 # belong in different server entries.
 PRESETS = {
     "read": ("Read (bdh-read)", (SUPPORT_READ, LOGS_READ)),
     "admin": ("Admin (bdh-admin)", (SUPPORT_READ, TOOLS_OWNER, APPS_WRITE)),
+    "occupancy": ("Occupancy (lodge modes)", (OCCUPANCY,)),
 }
 EXPIRY_DAYS = (30, 90, 180, 365)
 DEFAULT_EXPIRY_DAYS = 180
