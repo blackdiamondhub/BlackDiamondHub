@@ -416,3 +416,38 @@ class AlertHoldThroughAppFrameTest(SeleniumTestCase):
         self.assertTrue(browser.find_elements(*self.SHOWN))
         self.post_from_app("hangup")
         WebDriverWait(browser, 5).until(EC.invisibility_of_element_located(self.SHOWN))
+
+class AlertsJsPathTests(SimpleTestCase):
+    """alerts.js resolves each alert's page and refuses any that would move."""
+
+    def setUp(self):
+        import shutil
+
+        if not shutil.which("node"):
+            self.skipTest("node is not installed")
+
+    def shown(self, messages):
+        import json
+        import subprocess
+        from pathlib import Path
+
+        here = Path(__file__).resolve()
+        out = subprocess.run(["node", str(here.with_name("alerts_harness.js")),
+                              str(here.parents[1] / "static" / "hub" / "alerts.js")],
+                             input=json.dumps(messages), capture_output=True, text=True, timeout=30, check=True)
+        return json.loads(out.stdout)
+
+    def test_hostile_pages_never_open(self):
+        from broker.tests.test_paths import HOSTILE
+
+        bad = ["/apps/cams/_bare" + p for p in HOSTILE if isinstance(p, str) and len(p) < 512] + [
+            "/../settings/", "/%2e%2e/settings/", "//evil.example/", "/\\evil.example", "http://evil.example/",
+            "javascript:alert(1)", "/\tsettings/", "/apps/wifi/_bare/x", "/apps/cams/x", "/apps/cams/_raw/x",
+            "/apps/cams/_bare/..%2f..%2fsettings/", "/apps/_nav/"]
+        good = ["/apps/cams/_bare/door/", "/apps/cams/_bare/x?a=1&b=two", "/hub/alerts/sample/"]
+        msgs = [{"type": "alert", "app": "cams", "key": f"k{i}", "title": "t", "embed_url": p}
+                for i, p in enumerate(good + bad)]
+        results = self.shown(msgs)
+        self.assertEqual(results[:len(good)], good)
+        for path, src in zip(bad, results[len(good):]):
+            self.assertIsNone(src, path)

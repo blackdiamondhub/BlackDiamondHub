@@ -146,6 +146,24 @@
         if (saver && saver.resume) saver.resume();
     }
 
+    /* The alert's page as a same-origin path, or null. It is resolved first and
+     * must come out exactly as sent, so nothing the URL parser normalises (dot
+     * segments, encoded dots, backslashes, tabs) can move it, and an app page
+     * must be one of the sending app's own popup pages. */
+    function alertUrl(msg) {
+        const p = msg.embed_url;
+        if (typeof p !== 'string' || p.length > 1024 || p[0] !== '/' || p[1] === '/'
+            || /[^\x21-\x7e]|[\\#]/.test(p)) return null;
+        let u;
+        try { u = new URL(p, location.href); } catch (err) { return null; }
+        if (u.origin !== location.origin || u.pathname + u.search !== p) return null;
+        if (/%(?![0-9a-f]{2})|%(2e|2f|5c|25|[01][0-9a-f]|7f)/i.test(u.pathname) || u.pathname.indexOf('//') >= 0) return null;
+        if (u.pathname.indexOf('/apps/') === 0
+            && (typeof msg.app !== 'string' || u.pathname.indexOf('/apps/' + msg.app + '/_bare/') !== 0
+                || u.pathname.charAt(('/apps/' + msg.app + '/_bare/').length) === '_')) return null;
+        return p;
+    }
+
     function connect() {
         clearTimeout(retry);
         if (ws || !isDisplay()) return;
@@ -155,8 +173,7 @@
         ws.onmessage = e => {
             let msg;
             try { msg = JSON.parse(e.data); } catch (err) { return; }
-            if (msg && msg.type === 'alert' && typeof msg.embed_url === 'string'
-                && msg.embed_url[0] === '/' && msg.embed_url[1] !== '/') show(msg);
+            if (msg && msg.type === 'alert' && alertUrl(msg)) show(msg);
             else if (msg && msg.type === 'dismiss' && current
                 && current.app === msg.app && current.key === msg.key) close();
         };

@@ -140,6 +140,18 @@ class PostMessageTests(TestCase):
             self.assertEqual(r["nav"], [], r)
         self.assertEqual(results[-1]["nav"], ["/apps/_nav/?name=broker%3Ashell&args=%5B%22cams%22%5D"])
 
+    def test_navigate_hostile_path_table(self):
+        from .test_paths import HOSTILE
+
+        paths = [p for p in HOSTILE if isinstance(p, str)]
+        paths += ["/apps/cams" + p for p in paths]
+        results = frame_messages([msg({"bdh": 1, "type": "navigate", "path": p}) for p in paths])
+        for path, r in zip(paths, results):
+            for url in r["nav"]:
+                self.assertRegex(url, r"^/(apps/(?!_)[\w-]+(/(?!_(bare|raw)(/|$))|$))?", path)
+                self.assertNotRegex(url.split("?")[0], r"(^|/)(\.|%2[eE]){1,2}(/|$)|//", path)
+                self.assertNotIn("/apps/settings/", url, path)
+
     def test_app_may_only_open_its_own_settings(self):
         results = frame_messages([msg({"bdh": 1, "type": "navigate", "name": "hub_settings_app", "args": a})
                                   for a in (["cams"], ["wifi"], [], ["cams", "x"], None)])

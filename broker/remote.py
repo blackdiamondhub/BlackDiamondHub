@@ -28,6 +28,7 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 from . import conf
+from .paths import app_url
 
 log = logging.getLogger(__name__)
 
@@ -276,20 +277,16 @@ def fetch_manifest(install, timeout=MANIFEST_TIMEOUT, wake=True):
 
 # --- URL rewriting -----------------------------------------------------------
 
-def _app_path(path):
-    return isinstance(path, str) and path.startswith("/") and not path.startswith("//") and "\\" not in path
-
-
 def page_url(app_id, path):
-    """A page of the app, shown in the hub's shell."""
-    return f"/apps/{app_id}{path}" if _app_path(path) else None
+    """A page of the app, shown in the hub's shell (None for a bad path, see broker.paths)."""
+    return app_url(app_id, path)
 
 
 def raw_url(app_id, path):
     """Media from the app (an image, a sound), fetched through the hub."""
     if isinstance(path, str) and path.startswith(("http://", "https://")):
         return path
-    return f"/apps/{app_id}/_raw{path}" if _app_path(path) else ""
+    return app_url(app_id, path, "/_raw") or ""
 
 
 def static_url(app_id, icon):
@@ -328,9 +325,10 @@ def _fix_saver(app_id, value):
     # Only paths on the app's own origin: an absolute URL could point the screen anywhere.
     out = []
     for img in value if isinstance(value, list) else ():
-        if not isinstance(img, dict) or not _app_path(img.get("url")):
+        url = app_url(app_id, img.get("url"), "/_raw") if isinstance(img, dict) else None
+        if not url:
             continue
-        img["url"] = f"/apps/{app_id}/_raw{img['url']}"
+        img["url"] = url
         for key in ("id", "label", "caption"):
             if isinstance(img.get(key), str):
                 img[key] = img[key][:SAVER_TEXT_MAX]
