@@ -313,10 +313,14 @@ def _fix_card(app_id, value):
 
 
 def _fix_stay(_app_id, value):
+    from hub.status import valid_stay_id
+
     if isinstance(value, dict):
         for key in ("arrival", "checkout"):
             if isinstance(value.get(key), str):
                 value[key] = parse_datetime(value[key])
+        if "id" in value and not valid_stay_id(value["id"]):
+            del value["id"]
     return value
 
 

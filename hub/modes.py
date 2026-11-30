@@ -32,7 +32,8 @@ def stay_key(stay):
         return ""
     from bdh_sdk import stays
 
-    return stays.key(stay["guest"], stay["arrival"])
+    # A stay with a permanent id keeps its key when its guest or arrival is edited.
+    return stays.key(stay["guest"], stay["arrival"], stay.get("id", ""))
 
 
 def welcome(stay):

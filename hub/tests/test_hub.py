@@ -217,6 +217,20 @@ class StayKeyTests(SimpleTestCase):
         self.assertNotEqual(a, self.key(self.stay(guest="The Joneses")))
         self.assertNotEqual(a, self.key(self.stay(day=11)))
 
+    def test_stay_with_id_keeps_its_key_when_edited(self):
+        a = self.key({**self.stay(), "id": "9f1c"})
+        self.assertEqual(a, self.key({**self.stay(guest="The Smith family", day=5), "id": "9f1c"}))
+        self.assertNotEqual(a, self.key({**self.stay(), "id": "other"}))
+        self.assertNotEqual(a, self.key(self.stay()))
+
+    def test_remote_stay_drops_a_bad_id(self):
+        from broker.remote import _fix_stay
+
+        for bad in ("", " ", "x" * 65, 7, None):
+            with self.subTest(bad=bad):
+                self.assertNotIn("id", _fix_stay("stays", {**self.stay(), "id": bad}))
+        self.assertEqual(_fix_stay("stays", {**self.stay(), "id": "9f1c"})["id"], "9f1c")
+
 
 # Built-in pages stand in for app pages so these tests don't depend on which
 # apps a site installs in-process (Sun Peaks runs them all in containers).
@@ -785,6 +799,13 @@ class StayModeTests(TestCase):
         self.assertEqual(current_stay()["guest"], "The Smiths")
         cache.delete("hub:stay:stays")
         self.assertIsNone(current_stay(now=self.checkout + timedelta(minutes=1)))
+
+    def test_in_process_hook_passes_on_a_valid_stay_id(self):
+        HOOK_STATE["stay"] = Stay("The Smiths", checkout=self.checkout, id="9f1c")
+        self.assertEqual(current_stay()["id"], "9f1c")
+        cache.clear()
+        HOOK_STATE["stay"] = Stay("The Smiths", checkout=self.checkout, id="x" * 65)
+        self.assertNotIn("id", current_stay())
 
     def test_hook_returning_wrong_type_is_ignored(self):
         HOOK_STATE["stay"] = "The Smiths"
