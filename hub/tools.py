@@ -64,7 +64,7 @@ from concurrent.futures import TimeoutError as FutureTimeout
 
 from bdh_sdk import events as bus
 from bdh_sdk.hooks import tool_result, tools_value
-from bdh_sdk.plugins import allows, wire_mode
+from bdh_sdk.plugins import allows
 from bdh_sdk.settings import app_setting
 from bdh_sdk.tools import (
     BAD_SESSION, KINDS, NEEDS_TOUCH, RESERVED, SESSION_SECONDS, TOUCH_ERROR, VOICE, InvalidArgs, Tool,
@@ -743,10 +743,7 @@ def _publish(sid, what, data):
             stay = status.current_stay(timeout=0) is not None
         except Exception:
             stay = None
-        # "role" is the session's role; "mode" keeps the names consumers
-        # written before SDK 0.57 (e.g. sentinel) match until they move to it.
-        data = {**data, "role": data["mode"], "stay": stay,
-                "mode": wire_mode(data["mode"], stay=stay is not False)}
+        data = {**{k: v for k, v in data.items() if k != "mode"}, "role": data["mode"], "stay": stay}
     try:
         bus.publish(f"assistant/{sid}/{what}", data)
     except Exception:

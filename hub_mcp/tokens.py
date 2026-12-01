@@ -20,8 +20,6 @@ TOKEN_RE = re.compile(r"^bdhmcp_([0-9a-f]{8})_([A-Za-z0-9_-]{43})$")
 SUPPORT_READ = "support:read"
 LOGS_READ = "logs:read"
 TOOLS_ADMIN = "tools:admin"
-# Its name before the hub said "admin"; stored tokens are migrated (0003).
-LEGACY_TOOLS_ADMIN = "tools:owner"
 APPS_WRITE = "apps:write"
 OCCUPANCY = "occupancy:control"
 SCOPES = (SUPPORT_READ, LOGS_READ, TOOLS_ADMIN, APPS_WRITE, OCCUPANCY)

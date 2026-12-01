@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from importlib import import_module
 
 from bdh_sdk.hooks import countdown
-from bdh_sdk.plugins import LEGACY_STAY_KEY, allows, normalize_modes
+from bdh_sdk.plugins import allows, normalize_modes
 from django.core.cache import cache
 from django.db import close_old_connections
 from django.urls import NoReverseMatch, reverse
@@ -177,9 +177,7 @@ def _stay_value(result):
     if not isinstance(result, Stay):
         raise TypeError(f"stay hook returned {type(result).__name__}")
     admin = bool(result.admin)
-    value = {"guest": result.guest, "arrival": result.arrival, "checkout": result.checkout,
-             # LEGACY_STAY_KEY for in-process apps written before SDK 0.57.
-             "admin": admin, LEGACY_STAY_KEY: admin}
+    value = {"guest": result.guest, "arrival": result.arrival, "checkout": result.checkout, "admin": admin}
     if valid_stay_id(result.id):
         value["id"] = result.id
     return value

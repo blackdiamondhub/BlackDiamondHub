@@ -87,15 +87,15 @@ class RemoteSpecTests(TestCase):
             self.assertEqual(shown("guest"), guest, listed)
             self.assertEqual(shown("admin"), listed == ["owner"], listed)
 
-    def test_identity_sends_old_sdk_mode_names(self):
+    def test_identity_sends_roles(self):
         from django.contrib.auth.models import AnonymousUser, User
 
         from broker import visitor
 
         anon, staff = AnonymousUser(), User(username="a", is_staff=True)
-        self.assertEqual(visitor.identity(anon, "guest", "", "hub.local")["mode"], "dashboard")
+        self.assertEqual(visitor.identity(anon, "guest", "", "hub.local")["mode"], "guest")
         self.assertEqual(visitor.identity(anon, "guest", "abc123", "hub.local")["mode"], "guest")
-        self.assertEqual(visitor.identity(staff, "admin", "", "hub.local")["mode"], "owner")
+        self.assertEqual(visitor.identity(staff, "admin", "", "hub.local")["mode"], "admin")
 
     def test_tile_icon_on_from_manifest(self):
         m = manifest()
@@ -129,9 +129,8 @@ class RemoteSpecTests(TestCase):
         self.assertEqual(got["rows"][0]["actions"], STATUS["rows"][0]["actions"])
         self.assertEqual([sc["id"] for sc in data["shortcuts"]], ["lights"])
         hooks = {body["hook"]: body for _m, _p, body in app.calls}
-        # Apps on SDKs before 0.57 still get the old names: a guest with no
-        # stay in progress was "dashboard".
-        self.assertEqual(hooks["status"]["mode"], "dashboard")
+        # Roles only, with or without a stay in progress.
+        self.assertEqual(hooks["status"]["mode"], "guest")
 
     def test_run_shortcut_and_action(self):
         app = FakeApp(self.install, {"status": STATUS, "shortcuts": SHORTCUTS,
@@ -143,7 +142,7 @@ class RemoteSpecTests(TestCase):
                 status.run_action("cams", "front", "nope", "guest")
         bodies = [b for _m, _p, b in app.calls]
         self.assertIn({"hook": "run_shortcut", "shortcut_id": "lights"}, bodies)
-        self.assertIn({"hook": "run_action", "row_id": "front", "action_id": "snap", "mode": "dashboard"}, bodies)
+        self.assertIn({"hook": "run_action", "row_id": "front", "action_id": "snap", "mode": "guest"}, bodies)
 
     def test_tools_list_and_run_through_the_gateway(self):
         from hub import tools

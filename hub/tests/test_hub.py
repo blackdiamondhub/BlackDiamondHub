@@ -231,21 +231,16 @@ class StayKeyTests(SimpleTestCase):
                 self.assertNotIn("id", _fix_stay("stays", {**self.stay(), "id": bad}))
         self.assertEqual(_fix_stay("stays", {**self.stay(), "id": "9f1c"})["id"], "9f1c")
 
-    def test_stay_carries_the_legacy_admin_key_for_in_process_apps(self):
+    def test_stay_carries_only_the_admin_flag(self):
         from broker.remote import _fix_stay
         from hub.status import _stay_value
         from bdh_sdk.stays import Stay
 
-        for old_sdk in (True, False):
-            with self.subTest(old_sdk=old_sdk):
-                raw = {k: v for k, v in self.stay().items() if k != "admin"}
-                raw["owner" if old_sdk else "admin"] = True
-                value = _fix_stay("stays", raw)
-                self.assertTrue(value["admin"])
-                self.assertTrue(value["owner"])
+        # Apps on SDK 0.57 send the flag twice; the hub keeps "admin" only.
+        value = _fix_stay("stays", {**self.stay(), "admin": True, "owner": True})
+        self.assertEqual((value["admin"], "owner" in value), (True, False))
         value = _stay_value(Stay(guest="Stefan", arrival=self.stay()["arrival"], admin=True))
-        self.assertTrue(value["admin"])
-        self.assertTrue(value["owner"])
+        self.assertEqual((value["admin"], "owner" in value), (True, False))
 
 
 # Built-in pages stand in for app pages so these tests don't depend on which
@@ -580,8 +575,7 @@ class QuickBarPrefsTests(TestCase):
         self.assertEqual(bar, [("lights", "movie", True), ("announce", "dinner", False)])
 
     def test_app_mode_restriction_hides_and_blocks_buttons(self):
-        # Saved before 0.57: "owner" still means admin.
-        self.save(modes={"lights": ["owner"]})
+        self.save(modes={"lights": ["admin"]})
         self.assertEqual(self.bar()[1], [("announce", "dinner", False)])
         self.assertEqual(self.client.post("/hub/api/shortcut/lights/movie/").status_code, 404)
         self.assertNotIn("ran", HOOK_STATE)
@@ -853,24 +847,14 @@ class StayModeTests(TestCase):
         HOOK_STATE["stay"] = Stay("Household", checkout=self.checkout, admin=True)
         self.assertEqual(self.client.get("/").context["hub_mode"], GUEST)
 
-    @override_settings(HUB_ADMIN_STAY_USER="lodge")
-    def test_legacy_owner_stay_still_signs_in(self):
-        # An app on an SDK before 0.57 reports the admin flag as "owner".
-        User.objects.create_user("lodge")
-        HOOK_STATE["stay"] = Stay("Household", checkout=self.checkout, admin=True)
-        self.assertEqual(self.client.get("/").context["hub_mode"], ADMIN)
-
-    def test_old_env_name_is_read_as_fallback(self):
+    def test_admin_stay_user_comes_from_its_env_var(self):
         import importlib
         import os
         from unittest import mock
 
         from BlackDiamondHub import settings as hub_settings
-        with mock.patch.dict(os.environ, {"HUB_OWNER_VISIT_USER": "lodge"}):
-            os.environ.pop("HUB_ADMIN_STAY_USER", None)
-            self.assertEqual(importlib.reload(hub_settings).HUB_ADMIN_STAY_USER, "lodge")
-            with mock.patch.dict(os.environ, {"HUB_ADMIN_STAY_USER": "house"}):
-                self.assertEqual(importlib.reload(hub_settings).HUB_ADMIN_STAY_USER, "house")
+        with mock.patch.dict(os.environ, {"HUB_ADMIN_STAY_USER": "house"}):
+            self.assertEqual(importlib.reload(hub_settings).HUB_ADMIN_STAY_USER, "house")
         importlib.reload(hub_settings)
 
 
