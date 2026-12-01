@@ -1,0 +1,595 @@
+# BDH appliances: connectors, health and history — design v2
+
+Status: draft (v2, 2026-12-01; after a rubber-duck review by gpt-6.2-sol). Not yet implemented.
+Owner: Stefan.
+Repos: bdh-sdk, BlackDiamondHub (hub/broker), bdh-app-catalog, bdh-app-stays,
+bdh-app-vacation-mode, new `bdh-connector-rheem-hpwh`.
+
+## 1. Why
+
+Home Assistant integrations expose appliance data and stop there. The Sun Peaks water heater
+shows the problem:
+
+- Its ESPHome board reports about 40 values: tank temperatures, compressor, element, power,
+  evaporator temperature, alarm codes and alarm history.
+- On Nov 28 and 29 it logged two `T132 Water Heater difficulty satisfying demand` alarms, and it
+  still shows an active `S131 Clean Filter Reminder`.
+- HA showed every one of those values and never said anything.
+- To answer "is something wrong?" you'd need to know Rheem's alarm codes, that S131 is a timer
+  and not a sensor, and how a heat pump tank should behave. Then you'd write the automations
+  yourself. Almost nobody does.
+
+BDH should do that work. Pull the data, make sense of it, and tell people one of three things:
+"all good", "keep an eye on this", or "this needs attention, here is what to do". Ideally it
+tells them before something fails, the way a Bambu printer asks for grease when its motor
+current drifts up.
+
+## 2. Goals / non-goals
+
+Goals
+- **G1 Verdicts, not dashboards.** Every appliance has a health verdict in plain English. The
+  raw sensors are one tap away.
+- **G2 Knowledge ships with the connector.** Alarm codes, normal ranges, maintenance and failure
+  signatures come in the box.
+- **G3 Context-aware.** Occupancy, stays and the hub's own actions decide whether a reading is a
+  problem.
+- **G4 Early warning.** Validated per-appliance baselines catch wear before alarms.
+- **G5 Acts, carefully.** Connectors can hold an appliance in a planned mode (vacation, preheat,
+  High Demand for a full house). Every action is verified, and BDH never fights a person.
+- **G6 Loose coupling.** Connectors never depend on each other. Data is shared by appliance
+  type, read through the hub, behind grants.
+- **G7 Our own history**, at the resolution and retention we choose.
+- **G8 Honest about uncertainty.** Stale, missing or unverified data is reported as "unknown",
+  never as "good".
+
+Non-goals (for now)
+- Replacing Home Assistant. HA stays the main data source and control path.
+- A general automation engine.
+- Letting the AI notify or control anything (§8.4).
+- Cloud or remote access.
+
+## 3. Terms
+
+| Term | Meaning |
+|---|---|
+| **Connector** | An installable package (a BDH app of `kind="connector"`) that knows a vendor or model family: how to read it, how to control it, and what its data means. One connector can serve many appliances. |
+| **Appliance** | One physical thing (water heater, freezer, generator, heat pump, valve). Belongs to exactly one connector. |
+| **Appliance type** | A versioned SDK schema (`water_heater/1`, …) listing standard sensors and controls, so other code can use any water heater without knowing the vendor. |
+| **Mapping** | The hub-owned, owner-approved binding from an appliance to exact HA entities (§10.1). It is the authorization boundary. |
+| **Sensor / control** | A typed value or typed action with a stable id within the appliance. |
+| **Signal** | A finding a connector raises from its own logic (a decoded alarm code, `cop_drift`). |
+| **Incident** | A hub-owned problem with a lifecycle (§8.2), raised by a rule or signal. Deliveries (screen, phone) are tracked separately. |
+| **Verdict** | `good`, `check`, `problem` or `unknown`, plus a headline and explanation. |
+| **Plan** | The hub-owned occupancy and booking timeline: away, preparing from T, home from arrival to checkout (§9.1). |
+| **Intent** | "Control C should be V from S until T, because R", derived from the plan, a person or a safety rule (§9). |
+| **Knowledge pack** | Markdown and data in the connector: alarm catalogue, normal ranges, maintenance intervals, verified mode mappings and reverts, failure signatures. |
+
+## 4. Use cases
+
+How the pieces work together in practice. The first beta (§12) covers UC1 and UC5 read-only.
+UC2 needs the control milestone and UC6 needs baselines. The rest show the design holds up beyond
+one water heater.
+
+### UC1 Long showers, or a failing heater? (real data, Nov 27–29)
+
+What happened (hourly figures from HA history, so rough):
+- Every 2–3 hours in the afternoons and evenings, 3–4.5 kWh of heat left the tank within an
+  hour, and the lower tank fell to 14 °C.
+- The compressor ran about 13 h each day.
+- In hours between draws, the two-probe tank estimate rose 1.3–1.6 kWh against 400–450 W input.
+  That's an apparent COP of about 3. It's not a measured COP (see §8.3).
+- The evaporator ran 10–13 °C below room air.
+- Twice the upper tank fell to 38–40 °C. Each time the upper element ran at about 5.4 kW and
+  brought it to 54 °C in about 20 min, and the unit logged T132.
+
+How BDH handles it:
+1. T132 decodes as a *warning*: "couldn't keep up, element took over".
+2. The daily job derives the draws (count, size) and the element's response (power jump,
+   upper-tank rise). Deterministic checks pass: the element answered at full power, and the
+   compressor drew normal power with a normal evaporator gap.
+3. Verdict: **good**, "Hot water ran short twice because of heavy use. The heater is working
+   normally." There's no phone push.
+
+How the alternatives would look:
+
+| Signature | Heavy usage | Weak heat pump | Broken element |
+|---|---|---|---|
+| Tank energy proxy | Steep drops (draws) | Slow rise in compressor-only, no-draw windows | Upper tank flat while the element is "on" |
+| Recovery COP (§8.3) | Normal | Below baseline in the same room-temperature bin | — |
+| Evaporator gap | Normal | Narrows (refrigerant) or widens (airflow) | — |
+| Power with the element on | ≈5.4 kW | — | Stays at heat-pump level |
+
+The element check is deterministic and works from day one. The heat-pump column needs a
+validated baseline.
+
+### UC2 Get ready for guests (control milestone)
+
+1. A stay with 8 guests is booked for Friday 16:00. The plan says away until then.
+2. The plan produces timed intents for the water heater:
+   - `off`, reason "away", until the preheat start;
+   - `eco`, from the preheat start;
+   - `high_demand`, from arrival to checkout (reason "stay:<id>, 8 guests"), because the
+     booking is large.
+3. The preheat start comes from learned **time to usable hot water**. That's measured on this
+   unit as cold start → upper tank ≥ 49 °C and hot-water ≥ 80%, binned by room temperature,
+   with a margin.
+   - The physics floor: 303 L × 28 K ≈ 9.9 kWh thermal, about 7 h at 1.4 kW thermal.
+   - Until enough cold starts are measured, it uses that floor plus 50%.
+4. Before each change the hub checks the readings are fresh. It sends the command, then waits
+   for **readback** (the device reports the new mode). An accepted HA service call alone isn't
+   success.
+5. **Readiness check:** at T−2 h it requires upper tank ≥ 49 °C. If not, the owner gets a
+   *problem* push: "Water heater is behind for Friday's guests." Switching to electric is an
+   offered action, not automatic, until verified on this unit.
+6. The device drops High Demand after 24 h. A verified revert (§9.3) is re-applied; a person's
+   change isn't.
+7. If the booking is edited or cancelled, the plan recomputes and superseded intents are dropped
+   before anything is sent.
+
+### UC3 Several appliances drop out at once
+
+1. At 02:10 the water heater, freezer and heat pumps stop reporting within a minute.
+2. The hub groups the incidents and looks at what they share.
+   - If they all come through the same HA instance and HA itself is unreachable: "Lost contact
+     with Home Assistant."
+   - With independent evidence of utility loss (the Generac connector reports "utility lost /
+     generator running" via the optional `appliances.read:generator`): "Power is out; the
+     generator is running."
+   - Otherwise: "Several appliances stopped reporting at once; cause unknown."
+3. When they come back, each appliance is checked on its own: back in its intended mode, alarms,
+   sensible readings.
+4. The freezer reports what it can prove. If its own logger covered the gap, "Freezer peaked at
+   −9 °C during the outage" (with the pack's food-safety threshold). If not, "No freezer data
+   from 02:10 to 05:40; check the freezer." Never "food is fine" without data.
+
+### UC4 Freeze watch while away
+
+1. It's −28 °C outside and the lodge is away.
+2. The heat-pump connector decodes HP1 in fault and HP2 at maximum.
+3. The mechanical-room temperature (a named, freshness-checked context input) is falling
+   0.6 °C/h, sustained over 2 h.
+4. The hub projects a conservative time-to-8 °C range and raises a **problem** while there is
+   time to act: "HP1 stopped (fault <code>: <meaning>). HP2 can't hold the house. The
+   mechanical room could reach 8 °C between 5 and 7 am."
+5. A deterministic **critical** at 8 °C stays as the fallback whatever the projection says.
+6. A stale room sensor makes the verdict `unknown` and raises a check-level incident of its own.
+
+### UC5 The valve is closed
+
+The shutoff valve tests context. The cause comes from linked events, never from the valve state
+alone.
+- **Closed by a confirmed leak response** (leak event → hub or HA valve command → closed
+  readback): a *problem*, "Water shut off at 03:12 because the mechanical-room leak sensor got
+  wet. Check for a leak."
+  - Reopening is blocked while the leak sensor is wet or stale.
+  - The water heater's state is reported from its own data, not assumed safe.
+- **Closed with no linked leak event:** a *check*, "The main water valve was closed at 14:05.
+  Was this intentional?" with the owner action **Yes, leave it**.
+- **Closed and guests arrive within 24 h:** a *problem*.
+
+### UC6 Wear before failure (baseline milestone)
+
+1. Over six weeks, recovery COP (§8.3) in the 18–20 °C room bin drifts from 3.1 to 2.5 across
+   ≥10 comparable windows. Element share rises from 3% to 12%.
+2. The maintenance log shows the filter cleaned 9 weeks ago.
+3. Verdict: **check**, "The heat pump is losing efficiency, probably airflow. Clean the filter;
+   if it doesn't recover in 2 weeks, have it serviced." One phone push on the change, then quiet.
+4. The baseline from before the cleaning is frozen. After the next cleaning, the new windows are
+   compared to it, and the result is either "recovered" or "filter wasn't the cause".
+
+### UC7 A guest asks why the water is cold
+
+1. The assistant's guest-safe `appliance_status` returns the guest projection: "Hot water is
+   recovering after heavy use, about 40 minutes to full." No codes or maintenance.
+2. A later milestone may add an owner-enabled guest **boost**, enforced server-side:
+   - only during an active stay;
+   - a cooldown;
+   - it expires by checkout at the latest;
+   - owner and safety intents still win.
+
+   Guest writes are not in the betas.
+
+## 5. Architecture
+
+```
+         HA (ESPHome, cloud integrations)          direct device APIs (later)
+                 │  mapped reads/writes only                   │
+                 ▼                                             ▼
+   ┌──────────── hub: HA access via mapping (§10.1), freshness, command dispatch ─────────────┐
+   └───────┬──────────────────────────────────────────────▲───────────────────────────────────┘
+           │ snapshot + changes + heartbeats               │ typed control requests (hub-initiated)
+           ▼                                               │
+   ┌──────────── connector (BDH app, kind=connector, own container) ──────────────────────────┐
+   │ decode → appliance model → signals, daily features, knowledge pack, control translation  │
+   └───────────────────────────────┬──────────────────────────────────────────────────────────┘
+                                   │ broker: appliances.report / event / signal / features
+                                   ▼
+   ┌──────────────────────────── hub ──────────────────────────────────────────────────────────┐
+   │ registry · mappings · rules · incidents + delivery outbox · plan + intents + reconciler  │
+   │ verdicts · AI review (advisory) · baselines · history service → bdh_history DB           │
+   └──────┬──────────────────────┬───────────────────────────┬──────────────────────────────────┘
+          ▼                      ▼                           ▼
+   other apps (grants)     screens & phones          voice/chat assistant
+```
+
+- **Connectors are apps.** They reuse the catalog, betas, containers, secrets, settings, health
+  and the broker. `kind="connector"` lists them under *Settings → Connectors*.
+- **The hub is the only path to HA for mapped appliances.** It owns the mapping, freshness and
+  command dispatch. Connectors translate ("high_demand" → `select.select_option` on the mapped
+  entity) and interpret, but they hold no generic `ha.call`.
+- **The hub owns shared state:** registry, incidents, plan, intents, verdicts, history. A
+  connector can crash or be removed without losing any of it.
+- **Connectors never call each other.**
+
+## 6. SDK surface (sketch)
+
+```python
+from bdh_sdk import appliances as ap
+
+spec = PluginSpec(
+    id="rheem_hpwh", kind="connector",
+    permissions=["appliances.report"],
+    appliance_types=["water_heater/1"],
+    mapping=ap.Mapping(                      # what the owner's picker must bind (§10.1)
+        integration="esphome", device_model="econet",
+        roles={"upper_tank_temp": "sensor", "mode_select": "select", "climate": "climate",
+               "alarm_reset": "button", "compressor": "binary_sensor", ...}),
+    appliances=list_appliances,              # () -> [ap.Appliance]
+    translate=translate_control,             # (appliance, control, value) -> [ap.HACommand]
+    decode=decode_state,                     # (appliance, mapped states) -> values, events, signals
+    knowledge="knowledge/",
+)
+
+ap.report("hpwh", {"upper_tank_temp": 40.6}, observed_at=ts)  # source timestamps, not arrival
+ap.event("hpwh", "alarm", code="T132", raw="...")
+ap.signal("hpwh", "element_no_power", severity=ap.PROBLEM, facts={...})
+ap.features("hpwh", day, {...}, provenance="live|backfill")
+ap.history("hpwh", "upper_tank_temp", since, until, step="15m")
+ap.context()   # plan (away / preparing from / stay window, guest count), outdoor temp
+```
+
+- **Types** list required and optional sensors (`water_heater/1` requires `online`, `mode`,
+  `hot_water_pct` and a tank temperature). Generic rules and UI work for any connector that fills
+  the required set.
+- **The connector doesn't call the HA control path directly.** The hub calls `translate` when an
+  intent needs applying, checks the commands only target mapped entities, sends them, and
+  verifies readback.
+- **`appliances.report` covers only appliances registered by the same install.** It can't touch
+  others, set intents or claim a priority.
+- **Existing occupancy hooks stay** for apps that aren't connectors. Connectors get the plan
+  through context and intents instead (§9.1).
+
+## 7. History
+
+### 7.1 Store
+
+- A separate database `bdh_history` on the site's Postgres (BDL: postgresql.bdl), with its own
+  role. Only the hub has credentials.
+- It's provisioned and migrated by the hub's normal migration step, with a database router.
+- **Live health and control never depend on it.** Current values, freshness and intents live in
+  the hub. If the history DB is down, the hub raises a check-level incident and keeps buffering.
+
+| Table | Content | Retention |
+|---|---|---|
+| `series` | (appliance key, sensor id, kind, unit, mapping version) → id | forever |
+| `obs` | source observations as received: series, observed_at, value, provenance | 90 days, daily partitions; deletion runs after the rollup watermark passes and cuts at exactly 90 days |
+| `agg_1m`, `agg_15m` | time-weighted mean, min, max, last, coverage (seconds of known value), gap flag | 1m: 90 days. 15m: forever |
+| `events` | mode changes, alarms, element on/off, draws, valve moves, commands (requested / accepted / observed, with intent id and reason) | forever |
+| `features_daily` | named values plus covariates, provenance, and the ids of the windows they came from | forever |
+
+- **"Raw" means source observations** (state changes plus heartbeats), kept 90 days. Aggregates
+  are time-weighted, so change-only data doesn't bias means.
+- **Late and duplicate data:** rows are keyed by (series, observed_at), so a duplicate is
+  ignored. A late row re-opens its 1m and 15m buckets until the watermark (2 h) has passed.
+- **Backfill:**
+  - HA's recorder (about 10 days of state changes) becomes `obs` with `provenance=backfill`.
+  - HA long-term statistics (hourly mean, min, max) become `agg_15m`-compatible hourly rows
+    marked low-resolution.
+  - Features that need sub-hour timing (draws, element runs, recovery windows) are computed only
+    where `obs` exists.
+- **Load:**
+  - About 20 numeric series per appliance. One series changing every 30 s is ≈260k `obs` rows
+    per 90 days, and the per-series volume of the 1m aggregates is similar.
+  - Ingest is batched (≤10 s or 500 rows). Backfill runs one appliance at a time with a row cap
+    per transaction.
+  - Queries need an explicit series and time range, capped at 31 days of `obs`.
+  - The beta load test is backfill and live reporting at the same time.
+- **Backups:** `series`, `events`, `features_daily` and `agg_15m` nightly; `obs` and `agg_1m`
+  best-effort.
+  - Restore is tested both ways: the history DB alone (hub keeps running; features rebuild from
+    whatever `obs` and aggregates remain) and both databases together.
+  - Appliance keys are stable ids from the hub registry, so the series stay linked after a
+    restore.
+
+## 8. Health
+
+Detection happens in rules, signals and baselines. The AI only explains. The incident lifecycle
+and every delivery belong to the hub.
+
+### 8.1 Rules and verdicts
+
+- **Freshness first.** Every mapped sensor has an expected cadence: its heartbeat, or HA's
+  `last_reported`.
+  - A required sensor that's stale or unavailable makes the verdict `unknown` and opens a
+    *check* incident "Not hearing from the water heater since 14:05".
+  - Stale data never counts as good and never authorizes a write.
+- **Deterministic floor.** Alarm codes decode through the pack's catalogue:
+  `{class: reminder | warning | fault, meaning, action}`.
+  - An active *fault* sets the verdict floor to *problem*.
+  - An open incident from a rule sets the floor to its severity.
+  - Nothing else (AI included) can lower the verdict below the floor.
+- **Suppress only the expected condition.** If the plan put the heater in `off` for "away",
+  then "mode is off" and "tank is cold" are expected. Readiness checks, faults, staleness and
+  failed commands are *not* suppressed by occupancy.
+- **Rules are declarative**, and thresholds come from the pack. The owner can tune them per
+  appliance; each rule's text and actions come from the pack's reviewed catalogue.
+
+```yaml
+- id: not_ready_for_arrival
+  when: plan.arrival_within(2h) and upper_tank_temp < 49
+  fresh: [upper_tank_temp]
+  severity: problem
+  text: "Hot water isn't ready for guests arriving {arrival}."
+  actions: [switch_to_electric]   # from the pack's allowlist; owner confirms
+```
+
+### 8.2 Incidents and deliveries
+
+**Incidents**
+- An incident has a key, severity and state: `open → acknowledged → resolved`, plus `snoozed`.
+- Resolving has hysteresis. Raising the severity re-opens delivery.
+- Acknowledging stops repeats but **doesn't resolve**. A hazard stays visible on the page and
+  card until its condition clears, and it is re-notified if it worsens.
+
+**Deliveries** are rows in a durable outbox, with one idempotency key per scheduled send:
+`(incident, channel, sequence)`.
+- They survive restarts and have bounded retries.
+- "Delivered" means ntfy accepted it (HTTP 2xx), not "queued".
+- The current phone sender's 6 h per-key dedupe is replaced, for incidents, by the outbox's own
+  schedule. Plain app notifications keep the existing behaviour.
+
+| Severity | Where it shows | Phone | Repeats until acknowledged |
+|---|---|---|---|
+| check | page + card badge | once per incident | none (weekly summary lists it) |
+| problem | page + screen alert when someone's home | yes | every 4 h |
+| critical (freeze, leak) | everything, spoken, night window ignored | yes | every 30 min |
+
+**Other routing rules**
+- When away, alerts go to phone only.
+- Guests see only the guest projection.
+- The night window holds *check* and *problem* deliveries until morning, but never *critical*.
+- **Weekly summary** push: "All 6 appliances good" or a short list. It also proves the delivery
+  path works. A failed weekly delivery shows on the hub card.
+
+### 8.3 Baselines
+
+Only measurements whose physics hold up are used:
+
+- **Tank energy proxy:** heat stored is estimated from the upper and lower probes with a
+  stratification model calibrated on this unit (fit against full-recovery events).
+  - The model's uncertainty is reported with the estimate.
+  - Two probes can't give exact whole-tank energy, so all claims are stated as trends, not
+    absolutes.
+- **Recovery COP:** measured only in **qualifying windows**: compressor on, element off, no
+  draw (proxy not falling), fresh data throughout, ≥30 min. It's computed as Δproxy ÷ the
+  integrated electrical energy over the same window, binned by room temperature.
+- **Element response:** the power step and upper-tank rise per element run. This is
+  deterministic and doesn't need a baseline.
+- **Drift needs all of these:**
+  - ≥10 qualifying windows in the bin;
+  - a change of at least 15% against the median of the previous 60 days;
+  - sustained for ≥7 days;
+  - and it raises a `baseline_drift` signal at *check* only.
+- **Maintenance:** a logged maintenance freezes the pre-maintenance baseline for comparison
+  (UC6).
+- **Sanity check:** the Nov 27–29 hourly numbers give an apparent COP of about 3. That's
+  plausible for a heat pump water heater in a 16–18 °C room, but it's from hourly net figures
+  that include standby loss and any small draws, so it isn't a baseline.
+
+### 8.4 AI review (advisory)
+
+- **When:** daily per appliance, and after new signals. At most one review an hour per
+  appliance.
+- **Input:** a compact pre-digested summary:
+  - type, model and knowledge pack excerpt;
+  - the deterministic verdict floor and open incidents;
+  - features vs baseline, recent events, the maintenance log and context.
+- **Output:** strict JSON `{headline, explanation, guest_text?, suggested_actions[], cites[]}`.
+  - Citations must match input facts.
+  - Suggested actions must be ids from the pack's allowlist. They're rendered as buttons the
+    owner presses, never run automatically.
+- **What it doesn't do:** it sets no verdict, opens no incident, sends no notification and
+  touches no devices.
+  - It writes the *explanation* of a verdict the rules decided.
+  - If its suggested tone conflicts with the floor ("everything's fine" with an open fault), the
+    output is discarded and logged.
+- **Later**, once replay tests and a few months of comparisons show it adds signal, it may
+  propose a *check* that the owner confirms.
+- **Tests:** recorded scenarios replay through it: Nov 27–29 must explain "heavy use", and
+  synthetic element-failure and stale-sensor cases must not read as healthy.
+
+### 8.5 Maintenance
+
+**Logging maintenance and resetting the device are separate actions.**
+1. **I cleaned the filter** records the date in the maintenance log.
+2. If the device's reminder is still active, the page offers **Clear the reminder on the
+   heater**.
+   - That's an owner action. It runs only after the pack confirms what the reset button clears
+     on this model.
+   - It's verified: alarm_1 must no longer show S131 and no other active alarm may disappear.
+     Anything else is reported.
+
+The pack defines the intervals. The hub's reminders come from the log, not the device timer.
+
+## 9. Plan, intents and control
+
+### 9.1 The plan
+
+The occupancy **plan** is a hub-owned timeline:
+
+- **What builds it:** the vacation app's requests (away / preparing / home, with request ids)
+  plus future bookings from Stays.
+  - Bookings need a new `stays.upcoming` read giving dates and guest count, no names or PINs.
+  - Today's `stays.read` covers only the current stay.
+- **Each segment** has a start, an end and a reason id. Back-to-back stays merge into one home
+  segment.
+- **Edits and cancellations** recompute the plan, and intents for removed segments are
+  withdrawn.
+- **One plan, one writer.** The existing vacation-mode water-heater writer must be cut over to
+  the plan before reconciliation is turned on for that appliance. Otherwise the two would fight.
+
+### 9.2 Intents
+
+```
+Intent(id, appliance, control, value, start, until, source, reason, generation)
+```
+
+- **Sources by priority:** `safety` > `owner` (BDH UI or assistant, confirmed) > `plan` >
+  `guest` (later) > `learned` (later).
+- **The plan produces intents per connector policy.** The pack maps each plan segment to
+  values: away → `off` (or vacation), preparing → `eco` from the computed start, home → `eco`,
+  and a large stay → `high_demand` for the stay window.
+  - The plan is one source, so its own segments never compete.
+- **The active intent** per control is the highest-priority one whose window contains *now*;
+  ties go to the newest.
+- **Generation** increases on every change, so the reconciler can drop superseded work before
+  dispatching it.
+
+### 9.3 Reconciler and verification
+
+The hub runs one serialized queue per appliance.
+
+1. **Trigger:** every 5 min, and whenever the active intent or the observed value of that
+   control changes.
+2. **Preconditions:**
+   - the required readings are fresh;
+   - no active fault or lockout from the pack's interlock list (a lockout is never retried
+     through; it becomes a *problem*);
+   - the appliance isn't under a local override (below);
+   - the rate limit allows it: ≤6 writes per control per hour.
+3. **Dispatch:** `translate` → commands to mapped entities only. This is recorded as
+   `requested`, then `accepted` when HA returns.
+4. **Verify:** wait for a fresh readback that shows the value (`observed`), within the pack's
+   timeout.
+   - No readback means *failed*. After 3 failures there's a *problem*: "Can't put the water
+     heater in High Demand". There's never a silent retry loop.
+5. **Vendor revert vs person:** after a verified apply, a later change to the control is
+   classified.
+   - **Verified vendor revert:** the pack lists it (from → to, after a nominal time) and it was
+     **confirmed on this hardware**. It's accepted only within that window (e.g. 24 h ± 30 min
+     after `observed`), and it's re-applied.
+   - **Anything else, including ambiguous cases:** a **local override**. It's persisted, shown
+     on the page ("Changed at the heater at 18:05; BDH has stopped managing the mode"), and it
+     survives restarts.
+     - It lasts until the active intent's reason changes (the next plan segment) or the owner
+       taps **Resume**.
+     - Renewing the same intent doesn't clear it.
+   - Snapshots after a restart, late rows (observed before the apply) and intermediate states
+     during an apply are ignored, using the `observed_at` timestamps.
+6. **Safety intents** are re-applied after an override only if the pack marks them safe to
+   force, and always with a *problem* incident.
+
+**Automatic re-apply ships disabled per mode.** Each pack mapping (off, eco, high_demand,
+electric, vacation) and each revert rule needs a hardware test on the real unit before its
+`verified` flag can be set. Unverified mappings are owner-confirmed actions only.
+
+## 10. Access and grants
+
+### 10.1 Mappings are the boundary
+
+- The owner picks the HA device in a **hub-owned picker**. The hub shows the exact entities to be
+  bound for each role, and the owner approves.
+- **The mapping is the grant.** Reads, history, subscriptions and command targets are enforced
+  against it by the hub. The connector can't read or write any entity that isn't in it.
+- **Changes need re-approval:** re-pointing, a new entity, or a device swap. The mapping version
+  is recorded on the history `series`.
+- **No generic `ha.call` for connectors.** Today's `ha.call` grant checks domain and service but
+  not target entity, so it would let a connector write anything in that domain. Apps that aren't
+  connectors keep the existing `ha.*` grants.
+- **Answers v1's open question on entity mapping:** device-scoped and approved at mapping time,
+  not at install time.
+
+### 10.2 Grants for everyone else
+
+| Grant | Allows |
+|---|---|
+| (implicit) | a connector reports and reads its own registered appliances and their history |
+| `appliances.report` | register and report appliances of the types declared in the manifest |
+| `appliances.read:<type\|*>` | current values, freshness and verdicts of that type |
+| `appliances.history:<type>` | history of that type (implies read) |
+| `appliances.intent:<type>.<control\|*>` | add `learned` or (later) `guest` intents. It can never claim `owner` or `safety`, which only the hub assigns |
+| `context.read` | the plan (segments, guest count; no names or PINs) and outdoor temp |
+
+- **Grants name types, never connectors.** They're optional by default: missing data turns a
+  feature off and never blocks install.
+- **No hard dependencies between connectors.**
+- **Sensitive types** (`lock`, `camera`, `presence`, `alarm_panel`) are never covered by `*` and
+  each needs its own approval.
+- **Audit:** other apps' reads are counted per day and shown on the provider's page. Intents and
+  commands are logged with requested / accepted / observed.
+- **Guests** get the guest projection only: a headline written for guests, not the owner one.
+
+## 11. UI and assistant
+
+- **Appliances page:** one card per appliance with the verdict colour, headline and "checked
+  14:05".
+  - `unknown` shows as grey with "not hearing from it".
+  - Tapping a card opens the explanation, the allowlisted actions (Clear reminder, Resume, Yes
+    leave it…) and a collapsed *Details* with sensors, 7-day sparklines and the incident and
+    command history.
+- **Hub card:** "All appliances good", or the worst verdict.
+- **Assistant tools:**
+  - `appliance_status` (guest-safe);
+  - `appliance_details` (owner);
+  - `set_appliance_mode` (owner, confirm; it adds an `owner` intent and returns the verified
+    result, not just "sent").
+
+## 12. Milestones
+
+**Beta 1: read-only** (Sun Peaks water heater)
+- SDK `appliances` and `water_heater/1`, plus `kind="connector"`.
+- Hub registry, the mapping picker and enforcement, freshness and `unknown`, the `bdh_history`
+  DB with `obs` / aggregates / events / retention and backfill.
+- Rules engine with the deterministic floor; incidents with the delivery outbox (a tested phone
+  push and the weekly summary); the Appliances page.
+- Connector: decode, alarm catalogue, element-response check, draws.
+- **Gates:**
+  - replay Nov 27–29 → "good, heavy use";
+  - a synthetic element failure → *problem*;
+  - stale sensor → `unknown`;
+  - HA restart and connector crash handled;
+  - restore of the history DB tested;
+  - backfill under live load.
+
+**Beta 2: control**
+- The plan (with `stays.upcoming`), intents, and the reconciler with readback and local
+  override.
+- Hardware tests of each mode mapping and the High Demand revert; the vacation-mode writer cut
+  over.
+- UC2 readiness check. Maintenance logging, and the verified reminder clear.
+- **Gates:**
+  - replays of booking edits and cancellation;
+  - someone changing the mode at the panel;
+  - a vendor revert;
+  - a hub restart mid-apply;
+  - a second writer.
+
+**Beta 3: baselines and AI**
+- Calibrated tank proxy, qualifying windows, drift signals (UC6).
+- Advisory AI review with replay tests; assistant tools.
+
+Later: other connectors (Arctic heat pumps, Generac, a freezer), incident grouping (UC3), freeze
+projection (UC4), guest boost (UC7).
+
+Everything ships as betas on BDL first; MI has no ESPHome water heater.
+
+## 13. Open questions
+
+1. **Direct ESPHome API** as a fallback when HA is down: first check whether ESPHome accepts a
+   second native-API client alongside HA. Either way it's a second control path to keep
+   consistent with the mapping.
+2. **Incident grouping:** model shared dependencies (HA instance, network switch, power circuit)
+   explicitly, or start with "same HA instance unreachable" plus a generator or utility signal?
+3. **MI:** which appliances there have data worth a connector?
+4. **Stratification model:** fit per unit from data, or use a vendor-published curve if Rheem has
+   one?
