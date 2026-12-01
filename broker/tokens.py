@@ -4,7 +4,7 @@ import hmac
 from bdh_sdk.identity import app_token
 from django.conf import settings
 
-from .models import AppInstall
+from .models import AppInstall, is_reserved
 
 
 def token_for(install):
@@ -26,6 +26,8 @@ def authenticate(token):
         return None
     found = None
     for install in AppInstall.objects.filter(enabled=True):
+        if is_reserved(install.app_id):
+            continue
         if hmac.compare_digest(token_for(install), token):
             found = install
     return found
