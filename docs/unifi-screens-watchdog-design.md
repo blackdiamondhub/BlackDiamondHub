@@ -20,7 +20,7 @@ Repo `blackdiamondhub/bdh-app-unifi-screens`, container app:
 - Permissions: `displays.read` (new, §4), `alerts`, optional `ha.call:notify.*`.
 - UI: a staff-protected settings page (supported custom settings-page link; every view checks
   signed broker identity **and** staff; CSRF on). **No on-screen UI at all** — no tile, card,
-  status row or dashboard entry, by owner decision (not just v1). The manifest declares only a
+  status row or dashboard entry, by Stefan's decision (not just v1). The manifest declares only a
   settings page; incidents surface via the settings page and phone notify.
 - Persistent state in the app's own SQLite (not hub settings — 30 s cache TTL):
   enrollments, pause, escalation, budgets, cooldowns, action reservations, incidents, history.
