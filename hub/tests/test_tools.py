@@ -611,16 +611,25 @@ class AuditEventTests(GatewayTestCase):
         events = rec.get()
         sid = opened["sid"]
         self.assertEqual([t for t, _ in events], [f"assistant/{sid}/open"] + [f"assistant/{sid}/call"] * 3)
-        self.assertEqual({k: events[0][1][k] for k in ("sid", "mode", "kind", "display", "app")},
-                         {"sid": sid, "mode": GUEST, "kind": "voice", "display": "192.168.10.50", "app": "voice"})
+        self.assertEqual({k: events[0][1][k] for k in ("sid", "role", "kind", "display", "app")},
+                         {"sid": sid, "role": GUEST, "kind": "voice", "display": "192.168.10.50", "app": "voice"})
         ok, failed, refused = (e[1] for e in events[1:])
-        self.assertEqual({k: ok[k] for k in ("tool", "args", "ok", "error", "mode", "app", "display")},
+        self.assertEqual({k: ok[k] for k in ("tool", "args", "ok", "error", "role", "app", "display")},
                          {"tool": "heat__get_temp", "args": {"room": "loft"}, "ok": True, "error": None,
-                          "mode": GUEST, "app": "voice", "display": "192.168.10.50"})
+                          "role": GUEST, "app": "voice", "display": "192.168.10.50"})
         self.assertIn("loft", ok["result"])
         self.assertEqual((failed["ok"], failed["error"], failed["result"]), (False, "the heater is offline", None))
         self.assertEqual((refused["tool"], refused["ok"]), ("heat__unlock", False))
         self.assertIsInstance(ok["time"], float)
+
+    def test_events_keep_the_old_mode_names_for_old_consumers(self):
+        rec = Recorder(self)
+        for stay, role, old in ((None, GUEST, "dashboard"), ({"guest": "Smiths"}, GUEST, "guest"),
+                                ({"guest": "Smiths"}, ADMIN, "owner")):
+            with self.subTest(old=old), mock.patch("hub.status.current_stay", return_value=stay):
+                tools._publish("s1", "open", {"sid": "s1", "mode": role})
+                data = rec.get()[-1][1]
+                self.assertEqual((data["role"], data["mode"], data["stay"]), (role, old, stay is not None))
 
 
 @override_settings(HUB_PLUGINS=PLUGINS)
