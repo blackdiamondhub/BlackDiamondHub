@@ -364,8 +364,8 @@ def hook(path):
         def run(row_id, action_id, mode=None):
             return call_hook(app_id, "run_action", row_id=row_id, action_id=action_id, mode=mode)
     elif name == "run_tool":
-        def run(tool_id, args, mode=None):
-            return call_hook(app_id, "run_tool", TOOL_TIMEOUT, tool_id=tool_id, args=args, mode=mode)
+        def run(tool_id, args, mode=None, prefs=None):
+            return call_hook(app_id, "run_tool", TOOL_TIMEOUT, tool_id=tool_id, args=args, mode=mode, prefs=prefs)
     elif name.startswith("provide:"):
         capability = name.split(":", 1)[1]
 

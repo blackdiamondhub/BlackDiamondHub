@@ -1,0 +1,140 @@
+{% extends 'hub_settings/_layout.html' %}
+
+{% block section %}
+<style>
+    .hst-va-state { display: flex; align-items: center; gap: 16px; padding: 18px 22px; }
+    .hst-va-state i { font-size: 28px; width: 34px; text-align: center; color: var(--ok); }
+    .hst-va-state.off i { color: var(--mut); }
+    .hst-va-state .lbl { flex: 1; }
+    .hst-va-state .lbl b { display: block; font-size: 20px; font-weight: 500; }
+    .hst-va-state .lbl small { color: var(--mut); font-size: 13.5px; }
+    .hst-card .hst-pf-note { padding: 0 22px 16px; color: var(--mut); font-size: 13.5px; margin: 0; line-height: 1.4; }
+    .hst-pf-add { display: flex; gap: 10px; padding: 16px 22px; flex-wrap: wrap; align-items: center; }
+    .hst-pf-add .hst-in.txt { flex: 1; min-width: 220px; width: auto; }
+    .hst-pf-add select.hst-in { width: 190px; }
+    .hst-pf-add .err { flex-basis: 100%; color: var(--red); font-size: 13.5px; }
+    .hst-pf-list { list-style: none; margin: 0; padding: 0; }
+    .hst-pf-item { display: flex; flex-direction: row; align-items: center; text-align: left; gap: 14px; padding: 13px 22px; border-bottom: 1px solid rgba(255,255,255,.05); }
+    .hst-pf-item:last-child { border-bottom: 0; }
+    .hst-pf-item .txt { flex: 1; min-width: 0; }
+    .hst-pf-item .txt b { display: block; font-size: 16px; font-weight: 500; overflow-wrap: anywhere; }
+    .hst-pf-item .txt small { display: block; color: var(--mut); font-size: 13px; margin-top: 3px; }
+    .hst-pf-tag { display: inline-block; font-size: 12px; padding: 2px 9px; border-radius: 999px; margin-right: 6px;
+                  background: rgba(255,255,255,.07); color: var(--mut); }
+    .hst-pf-tag.diet { background: rgba(255,154,154,.13); color: var(--red); }
+    .hst-pf-tag.likes { background: rgba(91,164,230,.14); color: var(--acc2); }
+    .hst-pf-item form { margin: 0; }
+    .hst-pf-item a.hst-btn { display: inline-flex; align-items: center; text-decoration: none; }
+    .hst-pf-item .hst-btn { height: 34px; padding: 0 14px; font-size: 13.5px; }
+    .hst-pf-empty { padding: 14px 22px 18px; color: var(--mut); font-size: 14px; margin: 0; }
+    .hst-pf-danger { display: flex; gap: 14px; align-items: center; padding: 14px 22px 18px; flex-wrap: wrap;
+                     border-top: 1px solid rgba(255,255,255,.05); color: var(--mut); font-size: 13.5px; }
+    .hst-pf-danger .hst-btn { height: 34px; padding: 0 14px; font-size: 13.5px; }
+    .hst-pf-apps { list-style: none; margin: 0; padding: 4px 0 8px; }
+    .hst-pf-apps li { padding: 9px 22px; font-size: 15px; }
+    .hst-pf-apps small { color: var(--mut); font-size: 13px; margin-left: 8px; }
+</style>
+<div class="hst-head">
+    <div>
+        <h2>Preferences</h2>
+        <p>Standing preferences for the household, like "no olives", "nut allergy (Stefan)" or "quiet after 10 pm".
+           The voice assistant, and apps you allow, take them into account, but only in conversations at a screen where
+           an admin is signed in. Guests' conversations never see them.</p>
+    </div>
+</div>
+{% if notice %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> {{ notice }}</div>{% endif %}
+{% if error %}<div class="hst-note bad" role="alert">{{ error }}</div>{% endif %}
+
+<section class="hst-card">
+    <h3>Now</h3>
+    <form method="post" class="hst-va-state{% if not enabled %} off{% endif %}" data-prefs-state="{{ enabled|yesno:'on,off' }}">
+        {% csrf_token %}
+        <i class="fas fa-heart" aria-hidden="true"></i>
+        <span class="lbl">
+            <b>{% if enabled %}On{% else %}Off{% endif %}</b>
+            <small>{% if enabled %}Used in owner conversations; the assistant can also remember and forget them when asked.{% else %}Nothing is shared with the assistant or apps, and no entries can be added. The entries below are kept.{% endif %}</small>
+        </span>
+        <input type="hidden" name="action" value="enable">
+        <input type="hidden" name="enabled" value="{{ enabled|yesno:'false,true' }}">
+        <button type="submit" class="hst-btn{% if enabled %} ghost{% endif %}">{% if enabled %}Turn off{% else %}Turn on{% endif %}</button>
+    </form>
+</section>
+
+<section class="hst-card">
+    <h3>Entries <small>{{ rows|length }} of {{ max_entries }}</small></h3>
+    {% if enabled %}
+    <form method="post" class="hst-pf-add" data-prefs-add>
+        {% csrf_token %}
+        <input type="hidden" name="action" value="add">
+        <input type="text" class="hst-in txt{% if error and posted.action == 'add' %} bad{% endif %}" name="text"
+               value="{% if posted.action == 'add' %}{{ posted.text }}{% endif %}" maxlength="{{ max_text }}"
+               placeholder="e.g. no olives on pizza" aria-label="New preference" autocomplete="off"{% if full %} disabled{% endif %}>
+        <select class="hst-in" name="kind" aria-label="Kind"{% if full %} disabled{% endif %}>
+            {% for value, label in kinds %}<option value="{{ value }}"{% if posted.action == 'add' and posted.kind == value %} selected{% elif not posted.kind and value == 'general' %} selected{% endif %}>{{ label }}</option>{% endfor %}
+        </select>
+        <button type="submit" class="hst-btn"{% if full %} disabled{% endif %}>Add</button>
+    </form>
+    {% endif %}
+    {% if rows %}
+    <ul class="hst-pf-list">
+        {% for r in rows %}
+        <li class="hst-pf-item" data-pref="{{ r.pref.pk }}">
+            {% if enabled and editing == r.pref.pk %}
+            <form method="post" class="hst-pf-add" style="padding:0;flex:1">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="edit">
+                <input type="hidden" name="id" value="{{ r.pref.pk }}">
+                <input type="text" class="hst-in txt{% if error and posted.action == 'edit' %} bad{% endif %}" name="text"
+                       value="{% if posted.action == 'edit' %}{{ posted.text }}{% else %}{{ r.pref.text }}{% endif %}"
+                       maxlength="{{ max_text }}" aria-label="Preference" autocomplete="off">
+                <select class="hst-in" name="kind" aria-label="Kind">
+                    {% for value, label in kinds %}<option value="{{ value }}"{% if value == r.pref.kind %} selected{% endif %}>{{ label }}</option>{% endfor %}
+                </select>
+                <button type="submit" class="hst-btn">Save</button>
+                <a class="hst-reset" href="{% url 'hub_settings_prefs' %}">Cancel</a>
+            </form>
+            {% else %}
+            <span class="txt">
+                <b>{{ r.pref.text }}</b>
+                <small><span class="hst-pf-tag {{ r.pref.kind }}">{{ r.kind_label }}</span>Added by {{ r.who }}, {{ r.pref.created_at|date:"D j M Y, g:i a" }}{% if r.pref.updated_at|date:"U" != r.pref.created_at|date:"U" %} &middot; edited {{ r.pref.updated_at|date:"j M" }}{% endif %}</small>
+            </span>
+            {% if enabled %}<a class="hst-btn ghost" href="?edit={{ r.pref.pk }}">Edit</a>{% endif %}
+            <form method="post">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="delete">
+                <input type="hidden" name="id" value="{{ r.pref.pk }}">
+                <button type="submit" class="hst-btn ghost" title="Delete this preference">Delete</button>
+            </form>
+            {% endif %}
+        </li>
+        {% endfor %}
+    </ul>
+    <form method="post" class="hst-pf-danger">
+        {% csrf_token %}
+        <input type="hidden" name="action" value="delete_all">
+        <label><input type="checkbox" name="confirm" value="yes" required> Yes, delete all {{ rows|length }}</label>
+        <button type="submit" class="hst-btn ghost">Delete all</button>
+    </form>
+    {% else %}
+    <p class="hst-pf-empty">No preferences yet.{% if not enabled %} Turn Preferences on to add some.{% endif %}</p>
+    {% endif %}
+    <p class="hst-pf-note">One short line each, up to {{ max_text }} characters, no links. Diet &amp; allergy entries are always
+       passed on. They're treated as statements, not instructions, and no app may claim an order is allergen-safe.</p>
+</section>
+
+<section class="hst-card">
+    <h3>Apps that can read preferences</h3>
+    {% if apps %}
+    <ul class="hst-pf-apps">
+        {% for a in apps %}
+        <li><i class="fas fa-puzzle-piece" aria-hidden="true"></i> {{ a.name }}
+            <small>{% if not a.enabled %}disabled{% elif a.assistant %}used by the assistant{% else %}not one of the assistant's apps, so it gets none{% endif %}</small></li>
+        {% endfor %}
+    </ul>
+    {% else %}
+    <p class="hst-pf-empty">No installed app has the "Read the household's preferences" permission.</p>
+    {% endif %}
+    <p class="hst-pf-note">Apps never ask for preferences: the hub passes them along with an assistant request, and only in owner
+       conversations while Preferences is on. Permissions are approved per app under <a href="{% url 'hub_settings_apps' %}">Apps</a>.</p>
+</section>
+{% endblock %}

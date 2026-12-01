@@ -148,14 +148,19 @@ def signed_in_staff(screen):
     The session is re-read, so a screen that signed out (or whose session
     expired) since its page connected counts as signed out.
     """
+    return staff_user(screen) is not None
+
+
+def staff_user(screen):
+    """The active admin signed in on ``screen`` right now, or None."""
     from django.conf import settings
     from django.contrib.auth import get_user
 
     if screen is None or not screen.session_key:
-        return False
+        return None
     session = import_module(settings.SESSION_ENGINE).SessionStore(session_key=screen.session_key)
     user = get_user(SimpleNamespace(session=session))
-    return bool(user.is_authenticated and user.is_active and user.is_staff)
+    return user if user.is_authenticated and user.is_active and user.is_staff else None
 
 
 def reset():

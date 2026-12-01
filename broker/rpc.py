@@ -718,7 +718,12 @@ def tools_list(install, grants, payload):
 
     _require(grants, g.TOOLS)
     session = _session(install, payload)
-    return {"tools": tools.listing(tools.session_mode(session), session=session)}
+    mode = tools.session_mode(session)
+    try:
+        tools.check_session(session, mode)
+    except tools.BadSession as exc:
+        raise OpError(tools.BAD_SESSION, str(exc)) from None
+    return {"tools": tools.listing(mode, session=session)}
 
 
 def tools_call(install, grants, payload):
@@ -726,7 +731,11 @@ def tools_call(install, grants, payload):
 
     _require(grants, g.TOOLS)
     session = _session(install, payload)
-    return tools.call(session, payload.get("name"), payload.get("args"))
+    try:
+        return tools.call(session, payload.get("name"), payload.get("args"))
+    except tools.BadSession as exc:
+        # The session had preferences and may not any more: the caller starts over.
+        raise OpError(tools.BAD_SESSION, str(exc)) from None
 
 
 def tools_close(install, grants, payload):
