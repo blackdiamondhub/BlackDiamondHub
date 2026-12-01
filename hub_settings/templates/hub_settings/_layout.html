@@ -23,6 +23,9 @@
     .hst-nav {
         background: #121c2c; border: 1px solid var(--line); border-radius: 22px; padding: 10px 0 16px;
         align-self: start; position: sticky; top: 82px;
+        /* Taller than the screen: it scrolls on its own instead of waiting for the page to end. */
+        max-height: calc(100vh - 82px - 20px); overflow-y: auto; overscroll-behavior: contain;
+        scrollbar-width: thin; scrollbar-color: var(--line) transparent;
     }
     .hst-grp { padding: 16px 22px 6px; font-size: 12px; letter-spacing: .14em; color: var(--dim); font-weight: 600; text-transform: uppercase; }
     .hst-nav a {
@@ -125,7 +128,7 @@
         box-shadow: 0 14px 40px rgba(0,0,0,.55); transition: opacity .4s ease; }
     @media (max-width: 760px) {
         .hst { grid-template-columns: 1fr; padding: 12px 4px; }
-        .hst-nav { position: static; }
+        .hst-nav { position: static; max-height: none; overflow: visible; }
         .hst-row { flex-wrap: wrap; }
         .hst-in.txt { width: 100%; }
     }
@@ -172,6 +175,15 @@
         </div>
     </div>
 </div>
+<script>
+    // A sidebar taller than the screen scrolls on its own; start it at the open section.
+    (function () {
+        var nav = document.querySelector('.hst-nav'), on = nav && nav.querySelector('a.on');
+        if (on && nav.scrollHeight > nav.clientHeight && on.offsetTop + on.offsetHeight > nav.clientHeight) {
+            nav.scrollTop = on.offsetTop - (nav.clientHeight - on.offsetHeight) / 2;
+        }
+    })();
+</script>
 <script>
     // Save stays disabled until the form differs from how the page loaded.
     // A page whose state lives in the DOM rather than in fields sets form.bdhState.
