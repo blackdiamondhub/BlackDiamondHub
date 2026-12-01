@@ -242,11 +242,14 @@ server (port 80) is off.
 - **Why direct:** sub-second updates, no dependency on HA restarts or upgrades (the EcoNet cloud
   integration has already broken on an HA upgrade), and every value the firmware publishes rather
   than what an integration chose to expose.
-- **Encryption is a prerequisite.** The board has no API encryption key today, so anything on the
-  BDL LAN can read and control it. Before Beta 1 the board is reflashed (OTA) with an
-  `api: encryption: key:` from the hub's secret store, and HA's ESPHome entry is updated with the
-  same key. The hub refuses unencrypted native-API mappings unless the owner explicitly accepts the
-  risk.
+- **Encryption is supported but optional.** The board has no API encryption key today. That's
+  acceptable for now: it sits on the BDL LAN, which guests can't reach (the guest network is
+  isolated; only the owner's devices are on it). Moving it to an encrypted API is planned but not
+  required to start.
+  - The connection settings have an **API encryption key** field (a secret, empty = plaintext),
+    present from Beta 1. Adding a key later means reflashing the board with `api: encryption:
+    key:` and updating HA's ESPHome entry with the same key; no code change.
+  - The settings page shows "Not encrypted" next to an empty key so it isn't forgotten.
 - ESPHome supports several API clients at once, so HA keeps working unchanged.
 
 ## 6. SDK surface (sketch)
@@ -637,8 +640,8 @@ electric, vacation) and each revert rule needs a hardware test on the real unit 
 - SDK `appliances` and `water_heater/1`, plus `kind="connector"`.
 - Hub registry, the mapping picker and enforcement, freshness and `unknown`, the `bdh_history`
   DB with `obs` / aggregates / events / retention and backfill.
-- Direct ESPHome source with HA fallback (§5.1), after the board is reflashed with an API
-  encryption key.
+- Direct ESPHome source with HA fallback (§5.1), plaintext for now, with the optional
+  encryption-key setting in place.
 - Rules engine with the deterministic floor; incidents with grouping and the delivery outbox (a
   tested phone push and the weekly summary); the Appliances page.
 - Connector: decode, alarm catalogue with maintenance how-tos and QR, element-response check,
@@ -678,8 +681,9 @@ Everything ships as betas on BDL (Sun Peaks) only. MI is out of scope for now.
 ## 13. Decisions and open questions
 
 Decided in v3:
-1. **Direct ESPHome:** yes, as the primary source with HA as fallback; verified working; needs
-   an API encryption key first (§5.1).
+1. **Direct ESPHome:** yes, as the primary source with HA as fallback; verified working.
+   Encryption is optional: a key setting exists from Beta 1, and the board moves to it later
+   (§5.1).
 2. **Incident grouping:** per-appliance condition families with pack-declared precedence; across
    appliances, only provable shared sources (same HA / ESPHome path, generator signal) (§8.2).
 3. **MI:** out of scope; focus on Sun Peaks.
