@@ -514,6 +514,8 @@ print(json.dumps(row.value))
         screenshot(screen, "assistant-show")
         frame = screen.find_element("css selector", "div.hub-alert.on iframe")
         screen.switch_to.frame(frame)
+        # The popup is the app's _bare page, which frames the app itself.
+        screen.switch_to.frame(wait_js(screen, "app frame", "return document.querySelector('iframe#bdh-app-frame')"))
         poll("probe page in the popup", lambda: screen.find_elements("css selector", "#probe-header"), 60)
         screen.switch_to.default_content()
         time.sleep(2)
