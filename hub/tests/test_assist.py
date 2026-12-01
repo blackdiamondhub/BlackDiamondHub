@@ -388,6 +388,26 @@ class TicketViewTests(AssistTestCase):
         assist._closed[session["sid"]] = time.monotonic()  # ended, as the ticket is fetched
         self.assertEqual(self.client.get(f"/hub/api/assist/{ticket}/", REMOTE_ADDR=KITCHEN).status_code, 410)
 
+    def test_refused_open_never_strands_the_screen(self):
+        # A whole-page open that is refused goes back to where the screen was,
+        # never to a blank error page, another host, or another ticket.
+        _opened, session = self.open(self.screen("kitchen"))
+        tools.call(session, "pizza__menu", {})
+        ticket = self.channel.to("kitchen")[0]["ticket"]
+        assist._closed[session["sid"]] = time.monotonic()
+        nav = f"/hub/api/assist/{ticket}/?nav=1"
+        for referer, back in (
+            ("http://testserver/apps/weather/", "http://testserver/apps/weather/"),
+            ("", "/"),
+            ("http://evil.example/x", "/"),
+            ("//evil.example/x", "/"),
+            (f"http://testserver/hub/api/assist/{ticket}/?nav=1", "/"),
+        ):
+            with self.subTest(referer=referer):
+                resp = self.client.get(nav, REMOTE_ADDR=KITCHEN, HTTP_REFERER=referer)
+                self.assertEqual((resp.status_code, resp["Location"]), (302, back))
+        self.assertEqual(self.client.get("/hub/api/assist/nope/?nav=1", REMOTE_ADDR=KITCHEN).status_code, 302)
+
 
 @override_settings(HUB_PLUGINS=APPS)
 class BrokerScreenTests(AssistTestCase):
