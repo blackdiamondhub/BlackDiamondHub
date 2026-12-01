@@ -10,6 +10,7 @@ urlpatterns = [
     path("units/", views.set_units, name="hub_units"),
     path("assistant/", views.set_assistant, name="hub_assistant"),
     path("tools/", views.tools_list, name="hub_tools"),
+    path("assist/<str:ticket>/", views.assist_page, name="hub_assist_page"),
     path("alerts/test/", views.alert_test, name="hub_alert_test"),
     path("alerts/sample/", views.alert_sample, name="hub_alert_sample"),
     path("tts/", views.tts, name="hub_tts"),

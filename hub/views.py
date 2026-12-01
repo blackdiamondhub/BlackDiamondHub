@@ -144,6 +144,24 @@ def tools_list(request):
 
 
 @never_cache
+@require_GET
+def assist_page(request, ticket):
+    """Redeem an assistant show/open ticket (``hub.assist``): once, from the
+    screen it was pushed to, while the conversation is on. Redirects to the
+    page, which then loads with this screen's own sign-in."""
+    from django.http import HttpResponseRedirect
+
+    from . import assist
+
+    url, why = assist.redeem(ticket, request.META.get("REMOTE_ADDR"), request.session.session_key)
+    if url is None:
+        return HttpResponse(status=410 if why in ("ended", "expired") else 404)
+    response = HttpResponseRedirect(url)
+    response["Referrer-Policy"] = "no-referrer"
+    return response
+
+
+@never_cache
 @staff_member_required
 def alert_test(request):
     """Pushes a sample alert to every screen. ``?embed=/path/`` shows that page instead; ``?sound=`` picks the chime

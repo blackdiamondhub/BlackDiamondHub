@@ -87,4 +87,6 @@ if [ "${MCP_PORT:-8097}" != "0" ]; then
 fi
 # BDH_PROCESS names each process's log file (hub_mcp/logfiles.py); set per
 # command, never exported, so children don't share a file.
-BDH_PROCESS=web exec daphne --proxy-headers "${endpoints[@]}" BlackDiamondHub.asgi:application
+# No --proxy-headers: nothing proxies the hub, so the peer address is real and
+# an X-Forwarded-For from a client can't pose as another screen (hub.screens).
+BDH_PROCESS=web exec daphne "${endpoints[@]}" BlackDiamondHub.asgi:application

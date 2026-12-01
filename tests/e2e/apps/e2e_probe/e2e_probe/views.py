@@ -88,6 +88,26 @@ def status(mode=None):
     return Status(text=f"probe status #{len(path.read_text().split())}", refresh=(VARIANT or {}).get("refresh"))
 
 
+def tools(mode=None):
+    from bdh_sdk.tools import Tool
+
+    return [Tool("show_probe", "Show the probe", "Pop the probe page up on the screen.", readonly=True,
+                 modes={"owner", "guest", "dashboard"})]
+
+
+def run_tool(tool_id, args):
+    from .plugin import spec
+
+    if tool_id != "show_probe":
+        raise ValueError(tool_id)
+    page = f"/{spec.id}/"  # the app's index, as it's mounted under /apps/<id>/
+    try:
+        from bdh_sdk.tools import ToolResult
+    except ImportError:  # an SDK from before show/open: the envelope by hand
+        return {"_bdh": {"answer": "showing the probe", "show": page}}
+    return ToolResult("showing the probe", show=page)
+
+
 @never_cache
 def rpc(request, op):
     """Call broker op ``op`` with the JSON payload in ?p= through the SDK client."""

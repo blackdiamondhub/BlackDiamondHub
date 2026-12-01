@@ -51,6 +51,8 @@ else:
         urls="e2e_probe.urls",
         tiles=tiles,
         status="e2e_probe.views.status" if V.get("status") else None,
+        tools="e2e_probe.views.tools" if V.get("tools") else None,
+        run_tool="e2e_probe.views.run_tool" if V.get("tools") else None,
         api_version=2,
         permissions=tuple(V.get("permissions", ())),
         network=V.get("network", NETWORK_NONE),

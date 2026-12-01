@@ -13,6 +13,12 @@ screen connected there is nobody to show the alert to, so it is dropped.
 An ``admins_only`` alert only goes to screens signed in as an admin right
 now: the session is re-read for each one, so a screen that signed out (or
 whose session expired) since connecting is treated as a guest.
+
+The same socket gives each page its screen id (``hub.screens``): the page
+says ``{"type": "hello", "screen": <its previous id or null>, "kiosk",
+"w", "h"}`` and gets ``{"type": "screen", "id"}``. The assistant's
+``show``/``open`` (``hub.assist``) and the end of a conversation go to that
+one connection only (:func:`send_to`), never the group.
 """
 import asyncio
 import logging
@@ -22,6 +28,8 @@ from types import SimpleNamespace
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
 from channels.layers import get_channel_layer
+
+from . import screens
 
 log = logging.getLogger(__name__)
 
@@ -39,10 +47,37 @@ class AlertConsumer(AsyncJsonWebsocketConsumer):
             return
         await self.channel_layer.group_add(GROUP, self.channel_name)
         await self.accept()
+        screens.connected(self.channel_name, self._ip())
 
     async def disconnect(self, code):
+        screens.gone(self.channel_name)
         if self.channel_layer is not None:
             await self.channel_layer.group_discard(GROUP, self.channel_name)
+
+    def _ip(self):
+        client = self.scope.get("client")
+        return str(client[0]) if client else ""
+
+    @classmethod
+    async def decode_json(cls, text_data):
+        try:
+            return await super().decode_json(text_data)
+        except ValueError:
+            return None
+
+    async def receive_json(self, content, **kwargs):
+        if not isinstance(content, dict) or content.get("type") != "hello":
+            return
+        key = getattr(self.scope.get("session"), "session_key", None)
+        screen_id = screens.hello(self.channel_name, self._ip(), key, content.get("screen"),
+                                  content.get("kiosk") is True, content.get("w"), content.get("h"))
+        await self.send_json({"type": "screen", "id": screen_id})
+
+    async def hub_assist(self, event):
+        await self.send_json({k: v for k, v in event.items() if k != "type"} | {"type": "assist"})
+
+    async def hub_assist_end(self, event):
+        await self.send_json({"type": "assist_end", "sid": event.get("sid", "")})
 
     async def hub_alert(self, event):
         alert = event["alert"]
@@ -88,3 +123,13 @@ def _group_send(message, key):
 def _log_failure(future):
     if not future.cancelled() and future.exception() is not None:
         log.warning("alert push failed", exc_info=future.exception())
+
+
+def send_to(channel, message):
+    """Send ``message`` to one page's socket; False if it can't go (no loop)."""
+    loop, layer = _loop, get_channel_layer()
+    if loop is None or loop.is_closed() or layer is None or not channel:
+        return False
+    future = asyncio.run_coroutine_threadsafe(layer.send(channel, message), loop)
+    future.add_done_callback(_log_failure)
+    return True

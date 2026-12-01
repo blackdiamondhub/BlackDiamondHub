@@ -38,6 +38,19 @@
        before a stay, if set to).</p>
 </section>
 <section class="hst-card">
+    <h3>Purchases and actions</h3>
+    <form method="post" class="hst-va-state{% if not touch %} off{% endif %}" data-va-touch="{{ touch|yesno:'on,off' }}">
+        {% csrf_token %}
+        <i class="fas fa-hand-pointer" aria-hidden="true"></i>
+        <span class="lbl">
+            <b>Voice purchases/actions need a tap: {% if touch %}On{% else %}Off{% endif %}</b>
+            <small>{% if touch %}The assistant shows a confirmation on the screen and someone taps Confirm: saying "yes" isn't enough.{% else %}A spoken "yes" is enough for the assistant to buy or do things apps mark as needing a tap.{% endif %}</small>
+        </span>
+        <input type="hidden" name="touch" value="{{ touch|yesno:'false,true' }}">
+        <button type="submit" class="hst-btn{% if touch %} ghost{% endif %}">{% if touch %}Turn off{% else %}Turn on{% endif %}</button>
+    </form>
+</section>
+<section class="hst-card">
     <h3>History</h3>
     {% if rows %}
     <table class="hst-va-table">

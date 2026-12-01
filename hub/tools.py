@@ -4,7 +4,11 @@ An app granted ``tools`` (the voice assistant) opens a session and lists or
 calls tools through the broker (``tools.open``/``tools.list``/``tools.call``).
 The hub decides the session's mode, never the caller: a ``voice`` session is
 GUEST while a stay is active and DASHBOARD otherwise, re-resolved on every
-call. Every list and call is filtered to what that mode may do:
+call, unless it is bound to a screen (``hub.assist``) with an admin signed in
+on it right now: then it is OWNER, like the screen. An owner visit (the hub
+signing a screen in while the owners stay) doesn't count: it gives app pages
+the guest identity too. A session bound only by address (an old kiosk) never
+gets OWNER. Every list and call is filtered to what that mode may do:
 
 * apps' own tools (``PluginSpec.tools``), where the tool lists the mode and
   the app has a tile in it (apps with no tiles: the tool's modes alone);
@@ -12,7 +16,16 @@ call. Every list and call is filtered to what that mode may do:
 * the buttons on the app's current status, as ``<app>__action__<row>__<id>``
   (row "" for tile-wide), run through ``status.run_shortcut``/``run_action``
   so the homepage's own checks apply;
-* ``hub__status``, a read-only summary of the homepage.
+* ``hub__status``, a read-only summary of the homepage;
+* ``hub__open_app``, for sessions bound to a screen: opens one of the app
+  tiles shown in the mode (apps that opted out of the assistant excepted).
+
+An app's tool may return ``ToolResult(answer, show=/open=path)``: the hub
+strips the envelope, puts the page on the session's screen if it may
+(``hub.assist``) and tells the model ``shown``/``opened``. Tools marked
+``touch`` (``Tool(touch=True)``) don't run from a voice session while the
+``assistant_touch_confirm`` hub setting is on (the default): the model is told
+to show the confirmation instead and have the user tap Confirm.
 
 Only apps in the ``assistant_apps`` hub setting (default: scenes and fireplace)
 contribute tools or show up in ``hub__status``, and never an app with
@@ -20,7 +33,7 @@ contribute tools or show up in ``hub__status``, and never an app with
 
 With the ``assistant_dashboard_control`` hub setting off, DASHBOARD sessions
 only get read-only tools. Each open and call is published, by the hub, as
-``assistant/<sid>/open`` and ``assistant/<sid>/call`` (apps may not publish
+``assistant/<sid>/open``, ``assistant/<sid>/call`` and ``assistant/<sid>/close`` (apps may not publish
 ``assistant/``), for a supervisor to audit.
 
 Apps' tools are listed in their own pool and, once an app has listed them,
@@ -44,12 +57,14 @@ from bdh_sdk import events as bus
 from bdh_sdk.hooks import tool_result, tools_value
 from bdh_sdk.settings import app_setting
 from bdh_sdk.tools import (
-    BAD_SESSION, KINDS, SESSION_SECONDS, VOICE, InvalidArgs, Tool, ToolError, tool_name, validate_args,
+    BAD_SESSION, KINDS, NEEDS_TOUCH, RESERVED, SESSION_SECONDS, TOUCH_ERROR, VOICE, InvalidArgs, Tool,
+    ToolError, ToolResult, split_result, tool_name, validate_args,
 )
 from django.core import signing
 from django.db import close_old_connections
 
-from . import quick, status
+from . import assist, quick, status
+from .modes import _catalog as tile_catalog
 from .modes import plugins
 from .plugins import DASHBOARD, GUEST, OWNER
 
@@ -68,6 +83,8 @@ MAX_RESULT = 16 * 1024
 AUDIT_RESULT = 300
 MAX_DISPLAY = 64
 DASHBOARD_CONTROL = "assistant_dashboard_control"
+TOUCH_CONFIRM = "assistant_touch_confirm"
+OPEN_APP_TOOL = "hub__open_app"
 ASSISTANT_APPS = "assistant_apps"
 DEFAULT_APPS = ("scenes", "fireplace")
 STATUS_TOOL = "hub__status"
@@ -93,25 +110,43 @@ class BadSession(Exception):
 
 # --- sessions ----------------------------------------------------------------
 
-def session_mode(kind):
-    """The mode a ``kind`` session gets right now: the hub's call, not the app's."""
+def session_mode(session):
+    """The mode ``session`` (or a session of that kind) gets right now: the
+    hub's call, not the app's."""
+    kind = session.get("kind") if isinstance(session, dict) else session
     if kind == OWNER_KIND:
+        return OWNER
+    if isinstance(session, dict) and assist.staff_screen(session.get("bind")):
         return OWNER
     return GUEST if status.current_stay() is not None else DASHBOARD
 
 
-def open_session(app_id, kind, display=None):
-    """A new session for ``app_id``: ``{token, sid, mode, expires_in}``."""
+def open_session(app_id, kind, display=None, screen=None):
+    """A new session for ``app_id``: ``{token, sid, mode, expires_in, screen}``.
+
+    ``screen`` is the id the hub gave the screen being talked at and
+    ``display`` the address of its voice socket; ``screen`` in the answer
+    says whether the session is bound to it (see ``hub.assist.bind``).
+    """
     if kind not in KINDS:
         raise ValueError(f"unknown session kind {kind!r}")
     sid = secrets.token_hex(8)
     display = str(display)[:MAX_DISPLAY] if display else None
-    token = signing.dumps({"sid": sid, "kind": kind, "app": app_id, "display": display},
-                          salt=SALT, compress=True)
-    mode = session_mode(kind)
+    binding, how = assist.bind(screen, display) if kind == VOICE else (None, "not_voice")
+    session = {"sid": sid, "kind": kind, "app": app_id, "display": display, "bind": binding}
+    token = signing.dumps(session, salt=SALT, compress=True)
+    mode = session_mode(session)
     _publish(sid, "open", {"sid": sid, "mode": mode, "kind": kind, "display": display, "app": app_id,
-                           "time": time.time()})
-    return {"token": token, "sid": sid, "mode": mode, "expires_in": SESSION_SECONDS}
+                           "screen": how, "time": time.time()})
+    return {"token": token, "sid": sid, "mode": mode, "expires_in": SESSION_SECONDS,
+            "screen": binding is not None}
+
+
+def close_session(session):
+    """End ``session``: its token stops working and its screen is told."""
+    if assist.close(session["sid"], session.get("bind")):
+        _publish(session["sid"], "close", {"sid": session["sid"], "kind": session["kind"],
+                                           "app": session["app"], "time": time.time()})
 
 
 def load_session(token, app_id):
@@ -128,6 +163,8 @@ def load_session(token, app_id):
         raise BadSession("session token is invalid")
     if session.get("app") != app_id:
         raise BadSession("session belongs to another app")
+    if assist.is_closed(session.get("sid")):
+        raise BadSession("session ended")
     return session
 
 
@@ -135,6 +172,11 @@ def load_session(token, app_id):
 
 def dashboard_control():
     return app_setting("hub", DASHBOARD_CONTROL, True) is not False
+
+
+def touch_confirm():
+    """Whether ``touch`` tools need a tap (no voice session may run them)."""
+    return app_setting("hub", TOUCH_CONFIRM, True) is not False
 
 
 def opted_in(spec):
@@ -296,11 +338,43 @@ def _app_shows(spec, mode):
     return status._visible(spec, mode) if spec.tiles else True
 
 
-def _entry(name, title, description, target, params=None, readonly=False, confirm=False):
+def _entry(name, title, description, target, params=None, readonly=False, confirm=False, touch=False):
     return {"name": name, "title": title, "description": description,
             "parameters": params or {"type": "object", "properties": {}, "required": [],
                                      "additionalProperties": False},
-            "readonly": readonly, "confirm": confirm, "target": target}
+            "readonly": readonly, "confirm": confirm, "touch": touch, "target": target}
+
+
+def app_tiles(mode):
+    """``{tile id: (app id, title, url)}`` for the app tiles shown in ``mode``,
+    apps that opted out of the assistant left out."""
+    specs = {s.id: s for s in plugins()}
+    out = {}
+    for items in tile_catalog(mode).values():
+        for tile in items:
+            spec = specs.get(tile.get("plugin"))
+            url = tile.get("url")
+            if tile.get("kind") != "app" or spec is None or not opted_in(spec):
+                continue
+            if not isinstance(url, str) or not url.startswith("/") or url.startswith("//") or "\\" in url:
+                continue
+            out[tile["id"]] = (spec.id, str(tile.get("title") or spec.id), url)
+    return out
+
+
+def _open_app_entry(mode):
+    tiles = app_tiles(mode)
+    if not tiles:
+        return None
+    names = "; ".join(f"{tid} = {title}" for tid, (_app, title, _url) in tiles.items())
+    return _entry(OPEN_APP_TOOL, "Open an app",
+                  ("Open one of the home screen's apps on the screen you are talking at, when the user asks "
+                   f"to see or go to it. Apps: {names}")[:1000],
+                  ["open_app"],
+                  {"type": "object", "properties": {"app": {"type": "string", "enum": sorted(tiles),
+                                                            "description": "The app tile to open."}},
+                   "required": ["app"], "additionalProperties": False},
+                  readonly=True)
 
 
 def _add(catalog, entry):
@@ -314,10 +388,11 @@ def _add(catalog, entry):
     catalog[name] = entry
 
 
-def catalog(mode, timeout=LIST_TIMEOUT):
+def catalog(mode, timeout=LIST_TIMEOUT, session=None):
     """``{name: entry}`` for every tool offered in ``mode`` right now.
 
     An entry is what ``tools.list`` shows plus ``target``, what it runs.
+    ``session`` bound to a screen also gets ``hub__open_app``.
     """
     specs = _current_specs()
     labels = {s.id: quick.app_label(s) for s in specs}
@@ -353,7 +428,7 @@ def catalog(mode, timeout=LIST_TIMEOUT):
             if mode in tool["modes"]:
                 _add(out, _entry(tool_name(spec.id, tool["id"]), tool["title"], tool["description"],
                                  ["tool", spec.id, tool["id"]], tool["params"], tool["readonly"],
-                                 tool["confirm"]))
+                                 tool["confirm"], bool(tool.get("touch"))))
     for spec in shortcutted:
         for sc in status._offered(value("shortcuts", spec.id), mode):
             _add(out, _entry(tool_name(spec.id, "shortcut", sc["id"]), sc["title"][:60],
@@ -368,14 +443,19 @@ def catalog(mode, timeout=LIST_TIMEOUT):
             _add(out, _entry(tool_name(spec.id, "action", row_id, action["id"]), action["label"][:60] or action["id"],
                              f"{where}: press the \"{action['label']}\" button."[:300],
                              ["action", spec.id, row_id, action["id"]]))
+    if isinstance(session, dict) and session.get("kind") == VOICE and session.get("bind"):
+        entry = _open_app_entry(mode)
+        if entry is not None:
+            _add(out, entry)
     if mode == DASHBOARD and not dashboard_control():
         out = {name: e for name, e in out.items() if e["readonly"]}
     return out
 
 
-def listing(mode, timeout=LIST_TIMEOUT):
+def listing(mode, timeout=LIST_TIMEOUT, session=None):
     """The tools offered in ``mode``, as ``tools.list`` returns them."""
-    return [{k: v for k, v in e.items() if k != "target"} for e in catalog(mode, timeout).values()]
+    return [{k: v for k, v in e.items() if k != "target" and (k != "touch" or v)}
+            for e in catalog(mode, timeout, session).values()]
 
 
 # --- calling -----------------------------------------------------------------
@@ -418,21 +498,32 @@ def _run_app_tool(plugin_id, tool_id, args, mode):
         result = hook(tool_id, args, mode=mode)
     else:
         result = hook(tool_id, args)
-    result = tool_result(result)
-    return "Done." if result is None else result
+    if isinstance(result, ToolResult):
+        result = tool_result(result)
+    # A remote app's result arrives already as the envelope.
+    answer, page = split_result(result)
+    answer = tool_result(answer)
+    return ("Done." if answer is None else answer), page
 
 
 def _execute(target, args, mode):
+    """``(result, page)``: page is ``(action, path)`` from an app's tool, or
+    ``("tile", url)`` from ``hub__open_app``."""
     try:
         kind = target[0]
         if kind == "status":
-            return home_summary(mode)
+            return home_summary(mode), None
         if kind == "tool":
             return _run_app_tool(target[1], target[2], args, mode)
         if kind == "shortcut":
-            return status.run_shortcut(target[1], target[2], mode) or "Done."
+            return status.run_shortcut(target[1], target[2], mode) or "Done.", None
         if kind == "action":
-            return status.run_action(target[1], target[2], target[3], mode) or "Done."
+            return status.run_action(target[1], target[2], target[3], mode) or "Done.", None
+        if kind == "open_app":
+            tile = app_tiles(mode).get(args.get("app"))
+            if tile is None:
+                raise ToolError("that app isn't on the home screen")
+            return f"Opening {tile[1]}.", ("tile", tile)
         raise ValueError(f"unknown target {target!r}")
     finally:
         close_old_connections()
@@ -444,8 +535,8 @@ def call(session, name, args, timeout=CALL_TIMEOUT):
     The tool must be offered in the session's mode as of now, and ``args``
     must fit its schema, before anything is run.
     """
-    mode = session_mode(session["kind"])
-    entry = catalog(mode).get(name) if isinstance(name, str) else None
+    mode = session_mode(session)
+    entry = catalog(mode, session=session).get(name) if isinstance(name, str) else None
     clean = None
     if entry is None:
         answer = {"ok": False, "error": f"no tool {name!r} is available"}
@@ -455,7 +546,13 @@ def call(session, name, args, timeout=CALL_TIMEOUT):
         except InvalidArgs as exc:
             answer = {"ok": False, "error": f"invalid arguments: {exc}"}
         else:
-            answer = _run(entry, clean, mode, timeout)
+            if entry.get("touch") and session["kind"] == VOICE and touch_confirm():
+                answer = {"ok": False, NEEDS_TOUCH: True, "error": TOUCH_ERROR}
+            else:
+                answer = _run(entry, clean, mode, timeout)
+                page = answer.pop("page", None)
+                if page is not None:
+                    answer.update(_page(session, entry, page))
     _publish(session["sid"], "call", {
         "sid": session["sid"], "mode": mode, "kind": session["kind"], "display": session.get("display"),
         "app": session["app"], "tool": name if isinstance(name, str) else None,
@@ -465,13 +562,27 @@ def call(session, name, args, timeout=CALL_TIMEOUT):
     return answer
 
 
+def _page(session, entry, page):
+    """Put ``page`` on ``session``'s screen: ``{"shown"|"opened": bool}``."""
+    action, what = page
+    if action == "tile":
+        app_id, title, url = what
+        shown, _reason = assist.push(session, "open", url, app_id, title)
+        return {"opened": shown}
+    app_id = entry["target"][1]
+    spec = next((s for s in plugins() if s.id == app_id), None)
+    title = quick.app_label(spec) if spec is not None else app_id
+    shown, _reason = assist.page(session, app_id, action, what, title)
+    return {"shown" if action == "show" else "opened": shown}
+
+
 def _run(entry, args, mode, timeout):
     target = entry["target"]
-    if target[0] != "status" and target[1] not in {s.id for s in usable_specs()}:
+    if target[0] not in ("status", "open_app") and target[1] not in {s.id for s in usable_specs()}:
         return {"ok": False, "error": "that isn't available any more"}
     future = _executor.submit(_execute, entry["target"], args, mode)
     try:
-        result = future.result(timeout=timeout)
+        result, page = future.result(timeout=timeout)
     except FutureTimeout:
         log.warning("assistant tool %s timed out", entry["name"])
         return {"ok": False, "error": "the tool took too long"}
@@ -490,7 +601,12 @@ def _run(entry, args, mode, timeout):
     if size > MAX_RESULT:
         log.warning("assistant tool %s returned %d bytes", entry["name"], size)
         return {"ok": False, "error": "the tool's answer was too long"}
-    return {"ok": True, "result": result}
+    if isinstance(result, dict) and RESERVED in result:
+        result = {k: v for k, v in result.items() if k != RESERVED}
+    answer = {"ok": True, "result": result}
+    if page is not None and target[0] in ("tool", "open_app"):
+        answer["page"] = page
+    return answer
 
 
 def _short(result):

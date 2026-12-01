@@ -107,6 +107,23 @@ def sleep(ip):
     return True
 
 
+def wake(ip):
+    """Turn the screen at ``ip`` back on now if it was slept for the night
+    (the assistant is showing it something)."""
+    state = app_state(APP)
+    slept = state.get(SLEPT) or []
+    if ip not in slept:
+        return False
+    send(ip, "display_on")
+    left = [s for s in slept if s != ip]
+    if left:
+        state.set(SLEPT, left)
+    else:
+        state.delete(SLEPT)
+    log.info("Connect screen %s on for the assistant", ip)
+    return True
+
+
 def wake_due():
     """Turn the screens slept overnight back on once the night is over."""
     state = app_state(APP)

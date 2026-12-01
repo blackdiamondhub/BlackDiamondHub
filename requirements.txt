@@ -108,4 +108,4 @@ icalendar==7.3.0
 recurring-ical-events==3.8.2
 x-wr-timezone==2.0.1
 # Hub plugin contract; apps in their own repos depend on it too.
-bdh-sdk @ https://github.com/blackdiamondhub/bdh-sdk/releases/download/v0.53.0/bdh_sdk-0.53.0-py3-none-any.whl#sha256=66c8c4f865c1152d07b80e4846e50d3c0089422d64f89d020b35a789a41e997b
+bdh-sdk @ https://github.com/blackdiamondhub/bdh-sdk/releases/download/v0.54.0/bdh_sdk-0.54.0-py3-none-any.whl#sha256=bf62636f812b4b3b94980ff2f216b657416d3b15cbb8cfc676aca61eae58c09a

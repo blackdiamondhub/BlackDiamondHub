@@ -25,7 +25,7 @@ AUDITED = frozenset({
     "alerts.push", "alerts.dismiss", "state.set", "state.delete", "events.subscribe",
     "secrets.get", "secrets.set", "secrets.delete",
     "shares.missing", "shares.put_blob", "shares.publish", "shares.list", "shares.open",
-    "tools.open", "tools.call", "assistant.set",
+    "tools.open", "tools.call", "tools.close", "assistant.set",
 })
 
 # Ops whose audit entry records only the secret's name, never the payload.
@@ -683,7 +683,8 @@ def tools_open(install, grants, payload):
     if kind not in tools.KINDS:
         raise invalid(f"unknown session kind {kind!r}")
     display = _str(payload, "display", required=False)
-    return tools.open_session(install.app_id, kind, display)
+    screen = _str(payload, "screen", required=False)
+    return tools.open_session(install.app_id, kind, display, screen)
 
 
 def tools_list(install, grants, payload):
@@ -691,7 +692,7 @@ def tools_list(install, grants, payload):
 
     _require(grants, g.TOOLS)
     session = _session(install, payload)
-    return {"tools": tools.listing(tools.session_mode(session["kind"]))}
+    return {"tools": tools.listing(tools.session_mode(session), session=session)}
 
 
 def tools_call(install, grants, payload):
@@ -700,6 +701,21 @@ def tools_call(install, grants, payload):
     _require(grants, g.TOOLS)
     session = _session(install, payload)
     return tools.call(session, payload.get("name"), payload.get("args"))
+
+
+def tools_close(install, grants, payload):
+    """End an assistant session (the conversation is over); closing twice is fine."""
+    from hub import tools
+
+    _require(grants, g.TOOLS)
+    try:
+        session = tools.load_session(payload.get("token"), install.app_id)
+    except tools.BadSession as exc:
+        if str(exc) == "session ended":
+            return {"closed": True}
+        raise OpError(tools.BAD_SESSION, str(exc)) from None
+    tools.close_session(session)
+    return {"closed": True}
 
 
 OPS = {
@@ -744,6 +760,7 @@ OPS = {
     "tools.open": tools_open,
     "tools.list": tools_list,
     "tools.call": tools_call,
+    "tools.close": tools_close,
 }
 
 UPLOAD_OPS = frozenset({"ha.upload_media", "shares.put_blob", "speakers.play"})
