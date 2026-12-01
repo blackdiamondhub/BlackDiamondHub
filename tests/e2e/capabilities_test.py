@@ -498,8 +498,16 @@ print(json.dumps(row.value))
         opened = ok(PRODUCER, "tools.open", {"kind": "voice", "screen": sid})
         assert opened["screen"], opened
         name = f"{PRODUCER}__show_probe"
-        listed = {t["name"] for t in ok(PRODUCER, "tools.list", {"token": opened["token"]})["tools"]}
-        assert name in listed and "hub__open_app" in listed, listed
+        listed = set()
+
+        def tool_listed():
+            # The first listing can come back before the on-demand app answers: list until it has.
+            listed.clear()
+            listed.update(t["name"] for t in ok(PRODUCER, "tools.list", {"token": opened["token"]})["tools"])
+            return name in listed
+
+        poll("probe tool listed", tool_listed, 90, interval=3)
+        assert "hub__open_app" in listed, listed
         answer = ok(PRODUCER, "tools.call", {"token": opened["token"], "name": name, "args": {}})
         assert answer == {"ok": True, "result": "showing the probe", "shown": True}, answer
         wait_js(screen, "assistant popup", "return !!document.querySelector('div.hub-alert.on iframe')", 30)
