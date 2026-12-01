@@ -29,6 +29,7 @@ Installed from their own repos via `sites/sunpeaks/apps.txt`:
 - **Auth**: Django auth + social-auth-app-django (Spotify OAuth)
 - **Home Assistant**: REST API at `192.168.10.212:8123`; URL and token are set on Settings → Home Assistant (`HAInstance` rows, token in the vault), not in `.env`
 - **Speech**: the hub makes announcement/alert speech itself (`hub_settings/speech.py` → `bdh_sdk.speakers.set_synth`): Settings → Speech picks Google (default) or Azure Speech (key in the vault); falls back Azure → Google → HA TTS; clips cached in `SpeechClip`, pruned daily after 90 days unused
+- **Phone notifications**: `hub_settings/phone.py` sends apps' `notify.phone` (broker op and in-process `bdh_sdk.notify` backend, permission `notify.phone`, SDK 0.55+) to ntfy; Settings → Phone notifications has the server, the write-only topic (vault `hub`/`ntfy_topic`), the link base and a test button. Dedupe per (app, key) 6 h, 20/h per app, in memory; never log the topic
 - **Containerization**: Docker + docker-compose (see Deployment section)
 - **Environment**: `.env` file for secrets (not committed)
 

@@ -25,7 +25,7 @@ AUDITED = frozenset({
     "alerts.push", "alerts.dismiss", "state.set", "state.delete", "events.subscribe",
     "secrets.get", "secrets.set", "secrets.delete",
     "shares.missing", "shares.put_blob", "shares.publish", "shares.list", "shares.open",
-    "tools.open", "tools.call", "tools.close", "assistant.set",
+    "tools.open", "tools.call", "tools.close", "assistant.set", "notify.phone",
 })
 
 # Ops whose audit entry records only the secret's name, never the payload.
@@ -263,6 +263,32 @@ def alerts_dismiss(install, grants, payload):
     except ValueError as exc:
         raise invalid(str(exc)) from None
     return None
+
+
+# --- phone notifications --------------------------------------------------------
+
+def notify_phone(install, grants, payload):
+    """Push a notification to the owner's phone through ntfy (``notify.phone``)."""
+    from bdh_sdk import notify
+
+    from hub_settings import phone
+
+    from . import catalog
+    from .paths import app_url
+
+    _require(grants, g.NOTIFY_PHONE)
+    try:
+        note = notify.check(payload.get("title"), payload.get("message"), payload.get("key"),
+                            payload.get("priority", "default"), payload.get("click"))
+    except ValueError as exc:
+        raise invalid(str(exc)) from None
+    click = None
+    if note["click"] is not None:
+        click = app_url(install.app_id, note["click"])
+        if not click:
+            raise invalid("click must be a path within the app")
+    delivered, reason = phone.send(install.app_id, catalog.display_name(install), note, click)
+    return {"delivered": delivered, "reason": reason}
 
 
 # --- events -------------------------------------------------------------------
@@ -752,6 +778,7 @@ OPS = {
     "stays.current": stays_current,
     "assistant.status": assistant_status,
     "assistant.set": assistant_set,
+    "notify.phone": notify_phone,
     "shares.missing": shares_missing,
     "shares.put_blob": shares_put_blob,
     "shares.publish": shares_publish,

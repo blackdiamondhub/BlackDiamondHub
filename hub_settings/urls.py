@@ -1,6 +1,6 @@
 from django.urls import path
 
-from . import apps_views, assistant_views, ha_views, mcp_views, speech_views, views
+from . import apps_views, assistant_views, ha_views, mcp_views, phone_views, speech_views, views
 
 urlpatterns = [
     path("", views.index, name="hub_settings"),
@@ -16,6 +16,8 @@ urlpatterns = [
     path("speech/test/", speech_views.speech_test, name="hub_settings_speech_test"),
     path("speech/voice/", speech_views.speech_voice_preview, name="hub_settings_speech_voice"),
     path("speech/speaker/", speech_views.speaker_enabled, name="hub_settings_speaker_enabled"),
+    path("phone/", phone_views.phone_settings, name="hub_settings_phone"),
+    path("phone/test/", phone_views.phone_test, name="hub_settings_phone_test"),
     path("voice-assistant/", assistant_views.assistant, name="hub_settings_assistant"),
     path("apps/", apps_views.installed, name="hub_settings_apps"),
     path("apps/live/", apps_views.installed_live, name="hub_settings_apps_live"),

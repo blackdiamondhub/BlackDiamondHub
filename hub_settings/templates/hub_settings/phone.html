@@ -1,0 +1,80 @@
+{% extends 'hub_settings/_layout.html' %}
+
+{% block section %}
+<style>
+    .hst-ph-test { display: flex; align-items: center; gap: 12px; padding: 12px 22px 16px; flex-wrap: wrap; }
+    .hst-ph-test .hst-btn { height: 38px; padding: 0 16px; font-size: 14px; }
+    .hst-card .hst-ph-note { padding: 0 22px 14px; color: var(--mut); font-size: 13px; margin: 0; }
+</style>
+<form method="post" novalidate{% if has_errors %} data-dirty{% endif %} id="hst-phone">
+    {% csrf_token %}
+    <div class="hst-head">
+        <div>
+            <h2>Phone notifications</h2>
+            <p>Apps with the "Send notifications to the owner's phone" permission can push a message to your phone when something needs you, through <a href="https://ntfy.sh" target="_blank" rel="noopener">ntfy</a>. Install the ntfy app and subscribe to the topic you save here.</p>
+        </div>
+        <div class="act"><button type="submit" class="hst-btn" data-save>Save</button></div>
+    </div>
+    {% if just_saved %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Saved.</div>{% endif %}
+    {% if tested == 'ok' %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Test sent. It should be on your phone in a few seconds.</div>
+    {% elif tested == 'fail' %}<div class="hst-note bad" role="alert">ntfy didn't take the test; check the server and see the hub log.</div>
+    {% elif tested == 'none' %}<div class="hst-note bad" role="alert">Save a topic first.</div>{% endif %}
+    {% if has_errors %}<div class="hst-note bad" role="alert">Some values need fixing.</div>{% endif %}
+
+    <section class="hst-card">
+        <h3>ntfy</h3>
+        <div class="hst-row">
+            <label class="lbl" for="ph-server">
+                <b>Server</b>
+                {% if errors.server %}<small class="err">{{ errors.server }}</small>{% else %}<small>Blank uses {{ default_server }}.</small>{% endif %}
+            </label>
+            <div class="ctl">
+                <input type="text" class="hst-in txt{% if errors.server %} bad{% endif %}" id="ph-server" name="server"
+                       value="{% if server != default_server %}{{ server }}{% endif %}" placeholder="{{ default_server }}"
+                       maxlength="200" autocapitalize="off" autocomplete="off" spellcheck="false">
+            </div>
+        </div>
+        <div class="hst-row secret">
+            <label class="lbl" for="ph-topic">
+                <b>Topic</b>
+                {% if errors.topic %}<small class="err">{{ errors.topic }}</small>{% else %}<small>Anyone who knows it can read the notifications, so make it long and random. Never shown again once saved.</small>{% endif %}
+            </label>
+            <div class="ctl">
+                <span class="hst-secret" data-topic-state>{% if topic_set %}<i class="fas fa-lock" aria-hidden="true"></i> &bull;&bull;&bull;&bull; saved{% else %}not set{% endif %}</span>
+                {% if topic_set %}
+                <button type="submit" name="clear_topic" value="1" class="hst-reset" formnovalidate title="Forget the saved topic (stops phone notifications)">Clear</button>
+                {% endif %}
+                {% if vault_ok %}
+                <input type="password" class="hst-in txt{% if errors.topic %} bad{% endif %}" id="ph-topic" name="topic"
+                       value="" maxlength="64" autocomplete="new-password" spellcheck="false"
+                       placeholder="{% if topic_set %}Replace (blank keeps it){% else %}Enter to set{% endif %}">
+                {% else %}
+                <small class="err">The secret store has no key on this hub, so a topic can't be saved; see the README.</small>
+                {% endif %}
+            </div>
+        </div>
+        <div class="hst-row">
+            <label class="lbl" for="ph-link">
+                <b>Hub address for links</b>
+                {% if errors.link_base %}<small class="err">{{ errors.link_base }}</small>{% else %}<small>Where tapping a notification opens the app's page, like https://hub.example.com. Blank leaves notifications without a link.</small>{% endif %}
+            </label>
+            <div class="ctl">
+                <input type="text" class="hst-in txt{% if errors.link_base %} bad{% endif %}" id="ph-link" name="link_base"
+                       value="{{ link_base }}" maxlength="200" autocapitalize="off" autocomplete="off" spellcheck="false">
+            </div>
+        </div>
+        <p class="hst-ph-note">Titles read "{{ hub_name }}: &lt;app&gt;: &lt;title&gt;". An app's repeated message is sent at most once every {{ dedupe_hours }} hours, and each app at most {{ rate_limit }} an hour.</p>
+    </section>
+</form>
+
+<form method="post" action="{% url 'hub_settings_phone_test' %}">
+    {% csrf_token %}
+    <section class="hst-card">
+        <h3>Test</h3>
+        <div class="hst-ph-test">
+            <button type="submit" class="hst-btn ghost"{% if not topic_set %} disabled{% endif %}>Send test notification</button>
+        </div>
+        <p class="hst-ph-note">Uses the saved settings, so save first.</p>
+    </section>
+</form>
+{% endblock %}
