@@ -1,6 +1,6 @@
 # BDH secure origins, ingress and audio — design v2
 
-Status: accepted (v2, 2026-11-23; after two rubber-duck reviews incl. gpt-6-astra). Not yet implemented. Owner: Stefan.
+Status: accepted (v2, 2026-11-23; after two rubber-duck reviews incl. gpt-6-astra). Not yet implemented. Author: Stefan.
 Repos: BlackDiamondHub (hub/broker), bdh-supervisor, bdh-sdk, bdh-display (kiosk),
 bdh-app-cameras, bdh-aec, go2rtc-nack.
 
@@ -9,7 +9,7 @@ bdh-app-cameras, bdh-aec, go2rtc-nack.
 Goals
 - **G1 Secure context everywhere.** Phone, laptop and kiosk WebView all use standard
   `getUserMedia`/WebRTC. No native mic bridge, no browser flags.
-- **G2 Simple to maintain.** One owner across many repos. Use static config, a single source of
+- **G2 Simple to maintain.** One maintainer across many repos. Use static config, a single source of
   truth for URLs, and as few moving parts as possible.
 - **G3 Secure.** Keep per-app origin isolation. The hub session credential never leaves the broker.
   Media and mic are authorized like the app UI, and revoked with it. No admin surface is
@@ -211,10 +211,10 @@ Media is on the app origin, so the **app session cookie is the credential**.
   docker/loopback/link-local/VPN. Updates are debounced, and the last good value is kept on
   failure. AAAA is not published.
 - **Editions (explicit product decision):**
-  - **BYO-domain (v1, now).** The owner supplies their own zone and a token scoped to
+  - **BYO-domain (v1, now).** The admin supplies their own zone and a token scoped to
     Zone:Read + DNS:Edit on that one zone. It is a secret file mounted only into Caddy and the
     supervisor, and never appears in hub/app env, logs or support bundles. Acceptable because
-    it's the owner's own zone.
+    it's the admin's own zone.
   - **Managed name (later, before any shared `bdhlabs.com` distribution).**
     - An immutable hub id gets `<hubid>.bdhlabs.com`.
     - A tiny provisioning API with per-hub credentials can update only that hub's A records.
@@ -233,7 +233,7 @@ Media is on the app origin, so the **app session cookie is the credential**.
     `https://D` automatically.
   - Certificate errors are never bypassed.
   - Optional local DNS (UniFi local record / dnsmasq) keeps full operation during WAN outages
-    and is documented for owners who want it.
+    and is documented for admins who want it.
 - **Recovery path that doesn't need HTTPS:** supervisor CLI over SSH, plus a minimal
   unauthenticated HTTP status page (cert/DNS state only, no login, separate process).
 - HSTS: none during migration. Later, a short max-age on D only, with no includeSubDomains and
@@ -290,8 +290,8 @@ shell (top-level https://D)
 - Bundled offline screen (§8).
 
 ### Voice agent contract (fixed now, built later)
-- The agent calls broker tools with server-enforced capabilities scoped by mode
-  (owner/guest/dashboard).
+- The agent calls broker tools with server-enforced capabilities scoped by role
+  (guest or admin).
 - Sensitive actions need confirmation at execution time.
 - Every call is audit-logged.
 - The tool service holds credentials and the model never does. Tools are allowlisted per mode,

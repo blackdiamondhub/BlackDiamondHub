@@ -3,7 +3,7 @@
 Status: draft (v3, 2026-12-01). v2 followed a rubber-duck review by gpt-6.2-sol; v3 settles the
 open questions (direct ESPHome source, incident grouping, % hot water) and adds calm
 maintenance handling with how-to QR links. Not yet implemented.
-Owner: Stefan.
+Author: Stefan.
 Repos: bdh-sdk, BlackDiamondHub (hub/broker), bdh-app-catalog, bdh-app-stays,
 bdh-app-vacation-mode, new `bdh-connector-rheem-hpwh`.
 
@@ -58,7 +58,7 @@ Non-goals (for now)
 | **Connector** | An installable package (a BDH app of `kind="connector"`) that knows a vendor or model family: how to read it, how to control it, and what its data means. One connector can serve many appliances. |
 | **Appliance** | One physical thing (water heater, freezer, generator, heat pump, valve). Belongs to exactly one connector. |
 | **Appliance type** | A versioned SDK schema (`water_heater/1`, …) listing standard sensors and controls, so other code can use any water heater without knowing the vendor. |
-| **Mapping** | The hub-owned, owner-approved binding from an appliance to exact HA entities and/or ESPHome native-API entities (§5.1, §10.1). It is the authorization boundary. |
+| **Mapping** | The hub-owned, admin-approved binding from an appliance to exact HA entities and/or ESPHome native-API entities (§5.1, §10.1). It is the authorization boundary. |
 | **Sensor / control** | A typed value or typed action with a stable id within the appliance. |
 | **Signal** | A finding a connector raises from its own logic (a decoded alarm code, `cop_drift`). |
 | **Incident** | A hub-owned problem with a lifecycle (§8.2), raised by a rule or signal. Deliveries (screen, phone) are tracked separately. |
@@ -121,7 +121,7 @@ validated baseline.
 4. Before each change the hub checks the readings are fresh. It sends the command, then waits
    for **readback** (the device reports the new mode). An accepted HA service call alone isn't
    success.
-5. **Readiness check:** at T−2 h it requires upper tank ≥ 49 °C. If not, the owner gets a
+5. **Readiness check:** at T−2 h it requires upper tank ≥ 49 °C. If not, the admin gets a
    *problem* push: "Water heater is behind for Friday's guests." Switching to electric is an
    offered action, not automatic, until verified on this unit.
 6. The device drops High Demand after 24 h. A verified revert (§9.3) is re-applied; a person's
@@ -167,7 +167,7 @@ alone.
   - Reopening is blocked while the leak sensor is wet or stale.
   - The water heater's state is reported from its own data, not assumed safe.
 - **Closed with no linked leak event:** a *check*, "The main water valve was closed at 14:05.
-  Was this intentional?" with the owner action **Yes, leave it**.
+  Was this intentional?" with the admin action **Yes, leave it**.
 - **Closed and guests arrive within 24 h:** a *problem*.
 
 ### UC6 Wear before failure (baseline milestone)
@@ -184,11 +184,11 @@ alone.
 
 1. The assistant's guest-safe `appliance_status` returns the guest projection: "Hot water is at
    35% and recovering after heavy use, about 40 minutes to full." No codes or maintenance.
-2. A later milestone may add an owner-enabled guest **boost**, enforced server-side:
+2. A later milestone may add an admin-enabled guest **boost**, enforced server-side:
    - only during an active stay;
    - a cooldown;
    - it expires by checkout at the latest;
-   - owner and safety intents still win.
+   - admin and safety intents still win.
 
    Guest writes are not in the betas.
 
@@ -244,7 +244,7 @@ server (port 80) is off.
   than what an integration chose to expose.
 - **Encryption is supported but optional.** The board has no API encryption key today. That's
   acceptable for now: it sits on the BDL LAN, which guests can't reach (the guest network is
-  isolated; only the owner's devices are on it). Moving it to an encrypted API is planned but not
+  isolated; only the lodge's own devices are on it). Moving it to an encrypted API is planned but not
   required to start.
   - The connection settings have an **API encryption key** field (a secret, empty = plaintext),
     present from Beta 1. Adding a key later means reflashing the board with `api: encryption:
@@ -261,7 +261,7 @@ spec = PluginSpec(
     id="rheem_hpwh", kind="connector",
     permissions=["appliances.report"],
     appliance_types=["water_heater/1"],
-    mapping=ap.Mapping(                      # what the owner's picker must bind (§10.1)
+    mapping=ap.Mapping(                      # what the admin's picker must bind (§10.1)
         integration="esphome", device_model="econet",
         roles={"upper_tank_temp": "sensor", "mode_select": "select", "climate": "climate",
                "alarm_reset": "button", "compressor": "binary_sensor", ...}),
@@ -354,7 +354,7 @@ and every delivery belong to the hub.
 - **Suppress only the expected condition.** If the plan put the heater in `off` for "away",
   then "mode is off" and "tank is cold" are expected. Readiness checks, faults, staleness and
   failed commands are *not* suppressed by occupancy.
-- **Rules are declarative**, and thresholds come from the pack. The owner can tune them per
+- **Rules are declarative**, and thresholds come from the pack. The admin can tune them per
   appliance; each rule's text and actions come from the pack's reviewed catalogue.
 
 ```yaml
@@ -363,7 +363,7 @@ and every delivery belong to the hub.
   fresh: [upper_tank_temp]
   severity: problem
   text: "Hot water isn't ready for guests arriving {arrival}."
-  actions: [switch_to_electric]   # from the pack's allowlist; owner confirms
+  actions: [switch_to_electric]   # from the pack's allowlist; admin confirms
 ```
 
 ### 8.2 Incidents and deliveries
@@ -455,20 +455,20 @@ Only measurements whose physics hold up are used:
 - **Output:** strict JSON `{headline, explanation, guest_text?, suggested_actions[], cites[]}`.
   - Citations must match input facts.
   - Suggested actions must be ids from the pack's allowlist. They're rendered as buttons the
-    owner presses, never run automatically.
+    admin presses, never run automatically.
 - **What it doesn't do:** it sets no verdict, opens no incident, sends no notification and
   touches no devices.
   - It writes the *explanation* of a verdict the rules decided.
   - If its suggested tone conflicts with the floor ("everything's fine" with an open fault), the
     output is discarded and logged.
 - **Later**, once replay tests and a few months of comparisons show it adds signal, it may
-  propose a *check* that the owner confirms.
+  propose a *check* that the admin confirms.
 - **Tests:** recorded scenarios replay through it: Nov 27–29 must explain "heavy use", and
   synthetic element-failure and stale-sensor cases must not read as healthy.
 
 ### 8.5 Maintenance
 
-**Routine maintenance is not an emergency.** The goal is that an owner who knows nothing about
+**Routine maintenance is not an emergency.** The goal is that an admin who knows nothing about
 heat pump water heaters reads it, isn't worried, and knows exactly what to do.
 - **Tone:** maintenance items use their own `maintenance` severity: neutral colour, no alert
   sound, no phone push (the weekly summary mentions them), and wording that says the appliance is
@@ -480,7 +480,7 @@ heat pump water heaters reads it, isn't worried, and knows exactly what to do.
   timer, not a sensor; it appears every few months whether or not the filter is dirty").
 - **How-to links with a QR code.** Each maintenance entry in the pack carries `howto`: a title,
   a short in-app step list, and a URL (the manufacturer's manual page or video). The card shows
-  the steps and a QR code so the owner can open the guide on their phone at the appliance. Packs
+  the steps and a QR code so the admin can open the guide on their phone at the appliance. Packs
   are reviewed; links are checked in CI (HTTP 200) and fall back to the in-app steps if dead.
 - **First test case:** the Sun Peaks heater's active S131 is left in place on purpose. When the
   connector comes online it should show as a calm maintenance card with the filter how-to and QR.
@@ -495,14 +495,14 @@ S131:
     steps: ["Pull the filter out of the top of the unit", "Rinse with water, let it dry",
             "Slide it back in", "Tap 'I cleaned the filter' below"]
     url: "<Rheem ProTerra manual: filter cleaning>"
-  clears_with: alarm_reset   # owner action, verified (below)
+  clears_with: alarm_reset   # admin action, verified (below)
 ```
 
 **Logging maintenance and resetting the device are separate actions.**
 1. **I cleaned the filter** records the date in the maintenance log.
 2. If the device's reminder is still active, the page offers **Clear the reminder on the
    heater**.
-   - That's an owner action. It runs only after the pack confirms what the reset button clears
+   - That's an admin action. It runs only after the pack confirms what the reset button clears
      on this model.
    - It's verified: alarm_1 must no longer show S131 and no other active alarm may disappear.
      Anything else is reported.
@@ -532,7 +532,7 @@ The occupancy **plan** is a hub-owned timeline:
 Intent(id, appliance, control, value, start, until, source, reason, generation)
 ```
 
-- **Sources by priority:** `safety` > `owner` (BDH UI or assistant, confirmed) > `plan` >
+- **Sources by priority:** `safety` > `admin` (BDH UI or assistant, confirmed) > `plan` >
   `guest` (later) > `learned` (later).
 - **The plan produces intents per connector policy.** The pack maps each plan segment to
   values: away → `off` (or vacation), preparing → `eco` from the computed start, home → `eco`,
@@ -569,7 +569,7 @@ The hub runs one serialized queue per appliance.
    - **Anything else, including ambiguous cases:** a **local override**. It's persisted, shown
      on the page ("Changed at the heater at 18:05; BDH has stopped managing the mode"), and it
      survives restarts.
-     - It lasts until the active intent's reason changes (the next plan segment) or the owner
+     - It lasts until the active intent's reason changes (the next plan segment) or the admin
        taps **Resume**.
      - Renewing the same intent doesn't clear it.
    - Snapshots after a restart, late rows (observed before the apply) and intermediate states
@@ -579,14 +579,14 @@ The hub runs one serialized queue per appliance.
 
 **Automatic re-apply ships disabled per mode.** Each pack mapping (off, eco, high_demand,
 electric, vacation) and each revert rule needs a hardware test on the real unit before its
-`verified` flag can be set. Unverified mappings are owner-confirmed actions only.
+`verified` flag can be set. Unverified mappings are admin-confirmed actions only.
 
 ## 10. Access and grants
 
 ### 10.1 Mappings are the boundary
 
-- The owner picks the HA device in a **hub-owned picker**. The hub shows the exact entities to be
-  bound for each role, and the owner approves.
+- The admin picks the HA device in a **hub-owned picker**. The hub shows the exact entities to be
+  bound for each role, and the admin approves.
 - **The mapping is the grant.** Reads, history, subscriptions and command targets are enforced
   against it by the hub. The connector can't read or write any entity that isn't in it.
 - **Changes need re-approval:** re-pointing, a new entity, or a device swap. The mapping version
@@ -605,7 +605,7 @@ electric, vacation) and each revert rule needs a hardware test on the real unit 
 | `appliances.report` | register and report appliances of the types declared in the manifest |
 | `appliances.read:<type\|*>` | current values, freshness and verdicts of that type |
 | `appliances.history:<type>` | history of that type (implies read) |
-| `appliances.intent:<type>.<control\|*>` | add `learned` or (later) `guest` intents. It can never claim `owner` or `safety`, which only the hub assigns |
+| `appliances.intent:<type>.<control\|*>` | add `learned` or (later) `guest` intents. It can never claim `admin` or `safety`, which only the hub assigns |
 | `context.read` | the plan (segments, guest count; no names or PINs) and outdoor temp |
 
 - **Grants name types, never connectors.** They're optional by default: missing data turns a
@@ -615,7 +615,7 @@ electric, vacation) and each revert rule needs a hardware test on the real unit 
   each needs its own approval.
 - **Audit:** other apps' reads are counted per day and shown on the provider's page. Intents and
   commands are logged with requested / accepted / observed.
-- **Guests** get the guest projection only: a headline written for guests, not the owner one.
+- **Guests** get the guest projection only: a headline written for guests, not the admin one.
 
 ## 11. UI and assistant
 
@@ -630,8 +630,8 @@ electric, vacation) and each revert rule needs a hardware test on the real unit 
 - **Hub card:** "All appliances good", or the worst verdict.
 - **Assistant tools:**
   - `appliance_status` (guest-safe);
-  - `appliance_details` (owner);
-  - `set_appliance_mode` (owner, confirm; it adds an `owner` intent and returns the verified
+  - `appliance_details` (admin);
+  - `set_appliance_mode` (admin, confirm; it adds an `admin` intent and returns the verified
     result, not just "sent").
 
 ## 12. Milestones

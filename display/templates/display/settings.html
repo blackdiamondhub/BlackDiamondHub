@@ -484,7 +484,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const wake = document.getElementById('dsp-prev-wake');
     let library = JSON.parse(document.getElementById('dsp-photos').textContent);
     const chosenSrc = season => document.querySelector(`input[name="source_${season}"]:checked`);
-    // What the season's chosen source would put on screen: the owner's photos for
+    // What the season's chosen source would put on screen: the admin's photos for
     // "My photos" and "Mix" (paintings when there are none), an app's pictures
     // (the picked camera, if any), otherwise a painting.
     function previewPool(season) {

@@ -639,7 +639,7 @@ HOME_DEFAULT = {"bg": None, "tiles": "solid", "dim": 45, "shade": "0.45"}
 def home_picture(mode, today=None):
     """Today's home-screen picture for a background mode; None for the drawn ridge.
 
-    The picture changes once a day: seasonal art, or the owner's photos for the
+    The picture changes once a day: seasonal art, or the admin's photos for the
     season (art when there are none).
     """
     if mode not in ("art", "photos"):
