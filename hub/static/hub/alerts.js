@@ -6,13 +6,22 @@
  * closes the alert wherever it is showing. Only the hub's own display listens.
  * The alert's own iframe can post {bdhAlert: 'hold'} (e.g. while the doorbell
  * mic is open) to pause the countdown, 'release' to resume with a short grace
- * period, and 'hangup' to close the alert. */
+ * period, and 'hangup' to close the alert.
+ *
+ * The socket also names the screen (hub/screens.py): the page says hello with
+ * the id it had for this tab and keeps the one it gets back, handing it to the
+ * kiosk app (BDHDisplay.screenId) for the voice assistant. The assistant's
+ * pages come only to this connection, as single-use tickets: "show" pops the
+ * page up like an alert, "open" goes to it (hub/assist.py). While the kiosk
+ * says a conversation is on, the screensaver stays off. */
 (function () {
     'use strict';
     const isDisplay = () => window.innerWidth >= 1280;
     let ws = null, backoff = 1000, retry = null, resizeTimer = null;
     const KEEP_MAX_S = 600, RELEASE_GRACE_S = 30;
     let root = null, current = null, closeTimer = null, closesAt = 0, kept = false, held = false, stopVoice = null;
+    let talking = false;
+    const SCREEN_KEY = 'bdh.screen', TICKET = /^[A-Za-z0-9_-]{16,64}$/;
 
     function el(tag, cls) {
         const e = document.createElement(tag);
@@ -111,7 +120,7 @@
         current = alert;
         // A new alert chimes; repeats (another ring) stay quiet unless they ask to
         // resound, and the night window is always quiet.
-        if ((!same || alert.resound) && !(saver && saver.isNight && saver.isNight())) sound(alert);
+        if ((!same || alert.resound) && !alert.quiet && !(saver && saver.isNight && saver.isNight())) sound(alert);
         if (!same) {
             const frame = root.querySelector('.hub-alert-frame');
             frame.textContent = '';
@@ -143,7 +152,43 @@
         // Drop the iframe so live video stops streaming.
         root.querySelector('.hub-alert-frame').textContent = '';
         const saver = window.BDHSaver;
-        if (saver && saver.resume) saver.resume();
+        if (saver && saver.resume && !talking) saver.resume();
+    }
+
+    /* A conversation at this screen: keep it awake until it ends. */
+    function conversation(on) {
+        if (talking === on) return;
+        talking = on;
+        const saver = window.BDHSaver;
+        if (!saver) return;
+        if (on) {
+            if (saver.wake) saver.wake();
+            if (saver.pause) saver.pause();
+        } else if (!current && saver.resume) saver.resume();
+    }
+
+    function storedScreen() {
+        try { return sessionStorage.getItem(SCREEN_KEY); } catch (err) { return null; }
+    }
+
+    function named(id) {
+        if (typeof id !== 'string' || !/^[A-Za-z0-9_:.-]{1,200}$/.test(id)) return;
+        try { sessionStorage.setItem(SCREEN_KEY, id); } catch (err) { /* private mode */ }
+        const kiosk = window.BDHDisplay;
+        if (kiosk && typeof kiosk.screenId === 'function') {
+            try { kiosk.screenId(id); } catch (err) { /* older kiosk */ }
+        }
+    }
+
+    function assist(msg) {
+        if (typeof msg.ticket !== 'string' || !TICKET.test(msg.ticket)) return;
+        const url = '/hub/api/assist/' + msg.ticket + '/';
+        if (msg.action === 'open') {
+            location.assign(url);
+        } else if (msg.action === 'show') {
+            show({app: 'hub', key: 'assist:' + String(msg.sid || ''), title: String(msg.title || ''),
+                  embed_url: url, ttl: msg.ttl || 120, quiet: true});
+        }
     }
 
     /* The alert's page as a same-origin path, or null. It is resolved first and
@@ -169,11 +214,18 @@
         if (ws || !isDisplay()) return;
         const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
         ws = new WebSocket(proto + '//' + location.host + '/ws/hub/alerts/');
-        ws.onopen = () => { backoff = 1000; };
+        ws.onopen = () => {
+            backoff = 1000;
+            ws.send(JSON.stringify({type: 'hello', screen: storedScreen(), kiosk: !!window.BDHDisplay,
+                                    w: window.innerWidth, h: window.innerHeight}));
+        };
         ws.onmessage = e => {
             let msg;
             try { msg = JSON.parse(e.data); } catch (err) { return; }
-            if (msg && msg.type === 'alert' && alertUrl(msg)) show(msg);
+            if (msg && msg.type === 'screen') named(msg.id);
+            else if (msg && msg.type === 'assist') assist(msg);
+            else if (msg && msg.type === 'assist_end') conversation(false);
+            else if (msg && msg.type === 'alert' && alertUrl(msg)) show(msg);
             else if (msg && msg.type === 'dismiss' && current
                 && current.app === msg.app && current.key === msg.key) close();
         };
@@ -203,6 +255,12 @@
         else if (cmd === 'hangup') close();
     });
     document.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
+    // The kiosk app's voice assistant events (bdh-display).
+    window.addEventListener('bdh-assistant', e => {
+        const d = e.detail || {};
+        if (d.type === 'state' && typeof d.state === 'string') conversation(d.state !== 'idle');
+        else if (d.type === 'conversation_end') conversation(false);
+    });
     // isOpen: base.html holds an update reload while a pop-up is showing.
     window.BDHAlerts = {show, close, keepOpen, isOpen: () => !!current};
     connect();

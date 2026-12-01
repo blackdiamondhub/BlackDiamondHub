@@ -14,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 SOURCE = HERE / "apps" / "e2e_probe"
 
 PRODUCER_PERMISSIONS = [
-    "events.publish:e2e/#", "alerts", "speakers", "media", "ha.read:light.*", "ha.call:light.turn_on",
+    "events.publish:e2e/#", "alerts", "speakers", "media", "ha.read:light.*", "ha.call:light.turn_on", "tools",
 ]
 CONSUMER_PERMISSIONS = ["events.subscribe:e2e/allowed/#", "ha.read:light.kitchen", "ha.call:light.turn_off"]
 DENIED_PERMISSIONS = [
@@ -25,7 +25,7 @@ DENIED_PERMISSIONS = [
 STORE_PERMISSIONS = ["events.subscribe:e2e_store/#"]
 
 VARIANTS = [
-    {"id": "e2e_producer", "version": "1.0.0", "title": "Producer", "status": True, "refresh": 5,
+    {"id": "e2e_producer", "version": "1.0.0", "title": "Producer", "status": True, "refresh": 5, "tools": True,
      "permissions": PRODUCER_PERMISSIONS, "network": "outbound", "companions": ["go2rtc"],
      "shares": [{"name": "snap", "type": "image/png", "title": "Snap"}]},
     {"id": "e2e_consumer", "version": "1.0.0", "title": "Consumer", "permissions": CONSUMER_PERMISSIONS,

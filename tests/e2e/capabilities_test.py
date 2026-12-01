@@ -473,6 +473,59 @@ window.BDHSaver.resume = function () { window.__resumed++; return resume.apply(t
                 "return !document.querySelector('div.hub-alert.on') && window.__resumed > 0", 10)
 
 
+# --- assistant: show on the screen being talked at ---------------------------
+
+def _screen_id(driver):
+    return wait_js(driver, "screen id", "return sessionStorage.getItem('bdh.screen')", 60)
+
+
+def test_assistant_show_reaches_only_the_bound_screen():
+    django(f"""
+import json
+from hub_settings.models import AppSetting
+row, _ = AppSetting.objects.get_or_create(app_id="hub", key="assistant_apps", defaults={{"value": []}})
+row.value = sorted(set(row.value or []) | {{{PRODUCER!r}}})
+row.save()
+print(json.dumps(row.value))
+""")
+    with browser(1280, 800) as screen, browser(1280, 800) as other:
+        for driver in (screen, other):
+            driver.get(HUB + "/")
+        sid = _screen_id(screen)
+        assert sid != _screen_id(other), "two browsers from one address share a screen id"
+        for forged in ("junk", sid[:-4] + "AAAA"):
+            assert not ok(PRODUCER, "tools.open", {"kind": "voice", "screen": forged})["screen"]
+        opened = ok(PRODUCER, "tools.open", {"kind": "voice", "screen": sid})
+        assert opened["screen"], opened
+        name = f"{PRODUCER}__show_probe"
+        listed = set()
+
+        def tool_listed():
+            # The first listing can come back before the on-demand app answers: list until it has.
+            listed.clear()
+            listed.update(t["name"] for t in ok(PRODUCER, "tools.list", {"token": opened["token"]})["tools"])
+            return name in listed
+
+        poll("probe tool listed", tool_listed, 90, interval=3)
+        assert "hub__open_app" in listed, listed
+        answer = ok(PRODUCER, "tools.call", {"token": opened["token"], "name": name, "args": {}})
+        assert answer == {"ok": True, "result": "showing the probe", "shown": True}, answer
+        wait_js(screen, "assistant popup", "return !!document.querySelector('div.hub-alert.on iframe')", 30)
+        screenshot(screen, "assistant-show")
+        frame = screen.find_element("css selector", "div.hub-alert.on iframe")
+        screen.switch_to.frame(frame)
+        # The popup is the app's _bare page, which frames the app itself.
+        screen.switch_to.frame(wait_js(screen, "app frame", "return document.querySelector('iframe#bdh-app-frame')"))
+        poll("probe page in the popup", lambda: screen.find_elements("css selector", "#probe-header"), 60)
+        screen.switch_to.default_content()
+        time.sleep(2)
+        assert not other.execute_script("return !!document.querySelector('div.hub-alert.on')"), \
+            "the other browser got the assistant's popup"
+        ok(PRODUCER, "tools.close", {"token": opened["token"]})
+        refused(PRODUCER, "tools.call", {"token": opened["token"], "name": name, "args": {}},
+                code="bad_session", status=400)
+
+
 # --- last: the hub logged no server errors for any of the above ---------------
 
 def test_zz_no_server_errors():
