@@ -6,16 +6,17 @@ Saved as one value::
      "order": ["plugin", ...], "modes": {"plugin": ["guest", ...]}}
 
 ``order`` ranks apps' groups on the bar (apps it doesn't mention follow,
-alphabetically). ``modes`` narrows the modes an app's buttons appear in; an
-app it doesn't mention keeps each shortcut's own modes. Pinned buttons stay
+alphabetically). ``modes`` narrows the modes (roles) an app's buttons appear
+in; an app it doesn't mention keeps each shortcut's own modes. Pinned buttons stay
 one tap when the bar is too busy for every button.
 """
+from bdh_sdk.plugins import normalize_mode
 from bdh_sdk.settings import app_setting
 
-from .plugins import DASHBOARD, GUEST, OWNER
+from .plugins import ADMIN, GUEST
 
 QUICK_APP, QUICK_KEY = "hub", "quick"
-MODES = ((GUEST, "Guest"), (DASHBOARD, "Dashboard"), (OWNER, "Owner"))
+MODES = ((GUEST, "Guest"), (ADMIN, "Admin"))
 _MODE_IDS = {m for m, _label in MODES}
 
 
@@ -35,11 +36,21 @@ def clean(raw):
         "pinned": [p for p in pinned if isinstance(p, str)] if isinstance(pinned, list) else [],
         "order": [p for p in order if isinstance(p, str)] if isinstance(order, list) else [],
         "modes": {
-            app: [m for m in allowed if m in _MODE_IDS]
+            app: _modes(allowed)
             for app, allowed in (modes.items() if isinstance(modes, dict) else ())
             if isinstance(app, str) and isinstance(allowed, list)
         },
     }
+
+
+def _modes(allowed):
+    # Saved before 0.57, a list may hold "owner" and "dashboard".
+    out = []
+    for m in allowed:
+        m = normalize_mode(m)
+        if m in _MODE_IDS and m not in out:
+            out.append(m)
+    return out
 
 
 def prefs():

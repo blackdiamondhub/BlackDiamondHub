@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from importlib import import_module
 
 from bdh_sdk.hooks import countdown
+from bdh_sdk.plugins import LEGACY_STAY_KEY, allows, normalize_modes
 from django.core.cache import cache
 from django.db import close_old_connections
 from django.urls import NoReverseMatch, reverse
@@ -145,7 +146,12 @@ def _status_ttl(value):
 
 def _shortcuts_value(result):
     if _converted(result):
-        return result.value or []
+        items = result.value or []
+        for sc in items:
+            # Apps on SDKs before 0.57 list "owner" and "dashboard".
+            if isinstance(sc, dict) and isinstance(sc.get("modes"), list):
+                sc["modes"] = sorted(normalize_modes(sc["modes"]))
+        return items
     items = []
     for sc in result or ():
         if not isinstance(sc, Shortcut):
@@ -170,8 +176,10 @@ def _stay_value(result):
         return None
     if not isinstance(result, Stay):
         raise TypeError(f"stay hook returned {type(result).__name__}")
-    value = {"guest": result.guest, "arrival": result.arrival,
-             "checkout": result.checkout, "owner": bool(result.owner)}
+    admin = bool(result.admin)
+    value = {"guest": result.guest, "arrival": result.arrival, "checkout": result.checkout,
+             # LEGACY_STAY_KEY for in-process apps written before SDK 0.57.
+             "admin": admin, LEGACY_STAY_KEY: admin}
     if valid_stay_id(result.id):
         value["id"] = result.id
     return value
@@ -368,7 +376,8 @@ def _visible(spec, mode):
 
 
 def _offered(shortcuts, mode):
-    return [sc for sc in shortcuts if mode in sc["modes"]]
+    # allows(): a shortcut cached before 0.57 may still say "owner" or "dashboard".
+    return [sc for sc in shortcuts if allows(sc["modes"], mode)]
 
 
 def _status_job(spec, mode):
@@ -455,8 +464,8 @@ def all_shortcuts(timeout=TIMEOUT):
 def lodge_card(mode, timeout=STAY_TIMEOUT):
     """The lodge card from the first app with a card hook, or None.
 
-    Guests get the header and readings only: alerts and the link are for
-    the owners.
+    During a stay, guests get the header and readings only: alerts and the
+    link are for admins and, between stays, whoever is at the screen.
     """
     spec = next((s for s in plugins() if s.card), None)
     if spec is None:
@@ -468,7 +477,7 @@ def lodge_card(mode, timeout=STAY_TIMEOUT):
     if card is None:
         return None
     card = {**card, "stale": entry["stale"]}
-    if mode == GUEST:
+    if mode == GUEST and current_stay() is not None:
         card.update(alerts=[], url=None,
                     level=INFO if card["level"] == WARN else card["level"])
     return card
@@ -478,7 +487,7 @@ def current_stay(timeout=STAY_TIMEOUT, now=None):
     """The stay reported by the first app with a stay hook, or None.
 
     When a hook fails its last good answer is used, but never past that
-    stay's checkout, so a broken hook can't hold the homepage in guest mode.
+    stay's checkout, so a broken hook can't keep a stay in progress.
     """
     specs = [s for s in plugins() if s.stay]
     if not specs:

@@ -181,8 +181,8 @@ class AssistantSwitch(models.Model):
     """One change of the voice assistant's on/off switch (``hub.assistant_switch``).
 
     The newest row is the switch's state; no rows means on. ``source`` says
-    where the change came from (``screen``, ``owner``, ``app:<id>``),
-    ``actor`` which screen or owner account (never a guest's name).
+    where the change came from (``screen``, ``admin``, ``mcp``, ``app:<id>``),
+    ``actor`` which screen or admin account (never a guest's name).
     """
 
     at = models.DateTimeField(default=timezone.now, db_index=True)
@@ -203,7 +203,7 @@ class Preference(models.Model):
     Only :mod:`hub_settings.prefs` and the staff Settings views touch this
     model (a test enforces it). ``scope`` is ``household`` for now (guest or
     stay preferences later) and every read filters on it. ``source`` says who
-    added it: ``settings:<owner>`` or ``voice:<owner>@<screen>``.
+    added it: ``settings:<admin>`` or ``voice:<admin>@<screen>``.
     """
 
     DIET = "diet"

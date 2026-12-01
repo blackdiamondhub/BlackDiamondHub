@@ -19,7 +19,7 @@ class TopBarTests(TestCase):
     """The pill, menu items and modal show only when the feedback container app is installed."""
 
     def setUp(self):
-        self.staff = User.objects.create_user("owner", password="pw", is_staff=True)
+        self.staff = User.objects.create_user("admin", password="pw", is_staff=True)
 
     def test_hidden_without_the_app(self):
         self.client.force_login(self.staff)
@@ -98,11 +98,11 @@ class UnreadTests(TestCase):
     def test_only_staff_see_the_app_count(self):
         DatabaseStateBackend().set("feedback", "unread_count", 4)
         self.assertEqual(self.client.get("/hub/api/feedback/unread/").json(), {"unread_feedback_count": 0})
-        self.client.force_login(User.objects.create_user("owner", password="pw", is_staff=True))
+        self.client.force_login(User.objects.create_user("admin", password="pw", is_staff=True))
         self.assertEqual(self.client.get("/hub/api/feedback/unread/").json(), {"unread_feedback_count": 4})
 
     def test_bad_values_count_as_zero(self):
-        self.client.force_login(User.objects.create_user("owner", password="pw", is_staff=True))
+        self.client.force_login(User.objects.create_user("admin", password="pw", is_staff=True))
         for bad in ("4", -1, True, [4]):
             DatabaseStateBackend().set("feedback", "unread_count", bad)
             self.assertEqual(self.client.get("/hub/api/feedback/unread/").json()["unread_feedback_count"], 0)

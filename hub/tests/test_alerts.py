@@ -99,19 +99,19 @@ class AdminsOnlyAlertTests(TransactionTestCase):
         return WebsocketCommunicator(self.application, "/ws/hub/alerts/", headers=headers)
 
     def test_only_signed_in_admins_get_admins_only_alerts(self):
-        admin = self.signed_in(User.objects.create_user("owner", is_staff=True))
+        admin = self.signed_in(User.objects.create_user("admin", is_staff=True))
         member = self.signed_in(User.objects.create_user("member"))
 
         async def run():
-            guest, plain, owner = self.screen(), self.screen(member), self.screen(admin)
-            for comm in (guest, plain, owner):
+            guest, plain, staff = self.screen(), self.screen(member), self.screen(admin)
+            for comm in (guest, plain, staff):
                 self.assertTrue((await comm.connect())[0])
             await asyncio.to_thread(push, doorbell(key="doorbell:hidden", admins_only=True))
             await asyncio.to_thread(push, doorbell(key="doorbell:front"))
             got = {name: await comm.receive_json_from(timeout=2)
-                   for name, comm in (("guest", guest), ("plain", plain), ("owner", owner))}
-            got["owner2"] = await owner.receive_json_from(timeout=2)
-            for comm in (guest, plain, owner):
+                   for name, comm in (("guest", guest), ("plain", plain), ("staff", staff))}
+            got["staff2"] = await staff.receive_json_from(timeout=2)
+            for comm in (guest, plain, staff):
                 self.assertTrue(await comm.receive_nothing(timeout=0.2))
                 await comm.disconnect()
             return got
@@ -119,19 +119,19 @@ class AdminsOnlyAlertTests(TransactionTestCase):
         got = async_to_sync(run)()
         self.assertEqual(got["guest"]["key"], "doorbell:front")
         self.assertEqual(got["plain"]["key"], "doorbell:front")
-        self.assertEqual([got["owner"]["key"], got["owner2"]["key"]],
+        self.assertEqual([got["staff"]["key"], got["staff2"]["key"]],
                          ["doorbell:hidden", "doorbell:front"])
 
     def test_a_screen_that_signed_out_is_a_guest(self):
-        admin = self.signed_in(User.objects.create_user("owner", is_staff=True))
+        admin = self.signed_in(User.objects.create_user("admin", is_staff=True))
 
         async def run():
-            owner = self.screen(admin)
-            self.assertTrue((await owner.connect())[0])
+            staff = self.screen(admin)
+            self.assertTrue((await staff.connect())[0])
             await database_sync_to_async(self.clients[-1].logout)()
             await asyncio.to_thread(push, doorbell(key="doorbell:hidden", admins_only=True))
-            nothing = await owner.receive_nothing(timeout=0.5)
-            await owner.disconnect()
+            nothing = await staff.receive_nothing(timeout=0.5)
+            await staff.disconnect()
             return nothing
 
         self.assertTrue(async_to_sync(run)())
@@ -146,7 +146,7 @@ class AlertTestHookTests(TestCase):
         sent.assert_not_called()
 
     def test_staff_can_push_a_sample(self):
-        self.client.force_login(User.objects.create_user("owner", is_staff=True))
+        self.client.force_login(User.objects.create_user("admin", is_staff=True))
         with mock.patch("bdh_sdk.alerts.push") as sent:
             response = self.client.get("/hub/api/alerts/test/?ttl=10")
         self.assertEqual(response.json(), {"ok": True})
@@ -156,7 +156,7 @@ class AlertTestHookTests(TestCase):
         self.assertEqual(self.client.get(alert.embed_url).status_code, 200)
 
     def test_rejects_an_off_site_embed(self):
-        self.client.force_login(User.objects.create_user("owner", is_staff=True))
+        self.client.force_login(User.objects.create_user("admin", is_staff=True))
         response = self.client.get("/hub/api/alerts/test/?embed=//evil.example/")
         self.assertEqual(response.status_code, 400)
 

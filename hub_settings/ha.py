@@ -1,7 +1,7 @@
 """The Home Assistant instances ``bdh_sdk.ha`` talks to, from Settings → Home Assistant.
 
 Only saved instances exist; with none saved, Home Assistant isn't set up.
-Tokens are vault secrets of the ``hub`` owner.
+Tokens are vault secrets of the ``hub`` app.
 """
 
 import re

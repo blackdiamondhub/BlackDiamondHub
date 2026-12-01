@@ -5,7 +5,7 @@ the mic stream it opened for it: ``display.views.kiosk_api`` leaves the
 voice app out and the home page tells the kiosk at once. Only the
 assistant: other apps' mic use (camera talk-back) is untouched.
 
-The switch is flipped by a tap on the home page (any mode), an owner in
+The switch is flipped by a tap on the home page (any mode), an admin in
 Settings, or an app with the ``assistant.control`` permission (the stays
 app turning it back on before a stay, the voice app's "turn yourself
 off"). It stays as last set: nothing turns it back on by itself. Every
@@ -21,7 +21,7 @@ log = logging.getLogger(__name__)
 
 HISTORY = 200
 MAX_REASON = 120
-SOURCES = ("screen", "owner", "mcp")
+SOURCES = ("screen", "admin", "mcp")
 
 
 def _row():

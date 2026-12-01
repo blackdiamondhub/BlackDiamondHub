@@ -2,13 +2,13 @@
 
 An app granted ``tools`` (the voice assistant) opens a session and lists or
 calls tools through the broker (``tools.open``/``tools.list``/``tools.call``).
-The hub decides the session's mode, never the caller: a ``voice`` session is
-GUEST while a stay is active and DASHBOARD otherwise, re-resolved on every
-call, unless it is bound to a screen (``hub.assist``) with an admin signed in
-on it right now: then it is OWNER, like the screen. An owner visit (the hub
-signing a screen in while the owners stay) doesn't count: it gives app pages
-the guest identity too. A session bound only by address (an old kiosk) never
-gets OWNER. Every list and call is filtered to what that mode may do:
+The hub decides the session's mode (the speaker's role), never the caller: a
+``voice`` session is GUEST, re-resolved on every call, unless it is bound to a
+screen (``hub.assist``) with an admin signed in on it right now: then it is
+ADMIN, like the screen. An admin stay (the hub signing a screen in while an
+admin stay is in progress) doesn't count: it gives app pages the guest
+identity too. A session bound only by address (an old kiosk) never gets
+ADMIN. Every list and call is filtered to what that mode may do:
 
 * apps' own tools (``PluginSpec.tools``), where the tool lists the mode and
   the app has a tile in it (apps with no tiles: the tool's modes alone);
@@ -37,10 +37,10 @@ to show the confirmation instead and have the user tap Confirm.
 
 Only apps in the ``assistant_apps`` hub setting (default: scenes and fireplace)
 contribute tools or show up in ``hub__status``, and never an app with
-``PluginSpec.assistant=False``; this holds for every consumer, owner too.
+``PluginSpec.assistant=False``; this holds for every consumer, admin too.
 
-With the ``assistant_dashboard_control`` hub setting off, DASHBOARD sessions
-only get read-only tools. Each open and call is published, by the hub, as
+With the ``assistant_between_stays_control`` hub setting off, GUEST sessions
+only get read-only tools while no stay is in progress. Each open and call is published, by the hub, as
 ``assistant/<sid>/open``, ``assistant/<sid>/call`` and ``assistant/<sid>/close`` (apps may not publish
 ``assistant/``), for a supervisor to audit.
 
@@ -64,6 +64,7 @@ from concurrent.futures import TimeoutError as FutureTimeout
 
 from bdh_sdk import events as bus
 from bdh_sdk.hooks import tool_result, tools_value
+from bdh_sdk.plugins import allows
 from bdh_sdk.settings import app_setting
 from bdh_sdk.tools import (
     BAD_SESSION, KINDS, NEEDS_TOUCH, RESERVED, SESSION_SECONDS, TOUCH_ERROR, VOICE, InvalidArgs, Tool,
@@ -75,23 +76,24 @@ from django.db import close_old_connections
 from . import assist, quick, status
 from .modes import _catalog as tile_catalog
 from .modes import plugins
-from .plugins import DASHBOARD, GUEST, OWNER
+from .plugins import ADMIN, GUEST
 
 log = logging.getLogger(__name__)
 
 SALT = "bdh.assistant.session"
-OWNER_KIND = "owner"
+# The kind of a hub-internal session that is always ADMIN (``hub_mcp``, tests).
+ADMIN_KIND = "admin"
 TOOLS_TTL = 60
 LIST_TIMEOUT = 6.0
-# The waker keeps tools warm in the modes a voice session can be in.
-WARM_MODES = (GUEST, DASHBOARD)
+# The waker keeps tools warm in the mode a voice session is usually in.
+WARM_MODES = (GUEST,)
 # Warming may wake sleeping apps, so it waits longer than a listing.
 WARM_TIMEOUT = 60.0
 CALL_TIMEOUT = 25.0
 MAX_RESULT = 16 * 1024
 AUDIT_RESULT = 300
 MAX_DISPLAY = 64
-DASHBOARD_CONTROL = "assistant_dashboard_control"
+BETWEEN_STAYS_CONTROL = "assistant_between_stays_control"
 TOUCH_CONFIRM = "assistant_touch_confirm"
 OPEN_APP_TOOL = "hub__open_app"
 ASSISTANT_APPS = "assistant_apps"
@@ -123,11 +125,11 @@ def session_mode(session):
     """The mode ``session`` (or a session of that kind) gets right now: the
     hub's call, not the app's."""
     kind = session.get("kind") if isinstance(session, dict) else session
-    if kind == OWNER_KIND:
-        return OWNER
+    if kind == ADMIN_KIND:
+        return ADMIN
     if isinstance(session, dict) and assist.staff_screen(session.get("bind")):
-        return OWNER
-    return GUEST if status.current_stay() is not None else DASHBOARD
+        return ADMIN
+    return GUEST
 
 
 def open_session(app_id, kind, display=None, screen=None):
@@ -179,8 +181,9 @@ def load_session(token, app_id):
 
 # --- the catalog -------------------------------------------------------------
 
-def dashboard_control():
-    return app_setting("hub", DASHBOARD_CONTROL, True) is not False
+def between_stays_control():
+    """Whether guests may use tools that change things while no stay is in progress."""
+    return app_setting("hub", BETWEEN_STAYS_CONTROL, True) is not False
 
 
 def touch_confirm():
@@ -474,7 +477,7 @@ def catalog(mode, timeout=LIST_TIMEOUT, session=None):
                      ["status"], readonly=True))
     for spec in tooled:
         for tool in value("tools", spec.id):
-            if mode in tool["modes"]:
+            if allows(tool["modes"], mode):
                 _add(out, _entry(tool_name(spec.id, tool["id"]), tool["title"], tool["description"],
                                  ["tool", spec.id, tool["id"]], tool["params"], tool["readonly"],
                                  tool["confirm"], bool(tool.get("touch"))))
@@ -499,7 +502,7 @@ def catalog(mode, timeout=LIST_TIMEOUT, session=None):
     if _prefs().released_to(session, mode):
         for entry in _prefs_entries():
             _add(out, entry)
-    if mode == DASHBOARD and not dashboard_control():
+    if mode == GUEST and not between_stays_control() and status.current_stay() is None:
         out = {name: e for name, e in out.items() if e["readonly"]}
     return out
 

@@ -3,7 +3,7 @@
 A. Known secret values (env, vault, app tokens, the presented MCP token) are
    replaced by ``«secret:<label>»`` in every output.
 B. Secret-shaped patterns are scrubbed from log lines, audit args and error
-   strings (not from tool results, so owner-intended output survives).
+   strings (not from tool results, so admin-intended output survives).
 C. Voice transcript text is replaced by its length, whatever the stay.
 """
 import json

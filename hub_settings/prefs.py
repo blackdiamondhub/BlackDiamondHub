@@ -1,14 +1,14 @@
 """Preferences: the household's standing preferences (Settings → Preferences).
 
 "No olives", "nut allergy (Stefan)", "quiet after 10 pm": short statements
-the owners keep on the hub, for the voice assistant and the apps it uses.
+the household keeps on the hub, for the voice assistant and the apps it uses.
 
 This module and the staff Settings views (``prefs_views``) are the only code
 that touches :class:`~hub_settings.models.Preference` (a test enforces it).
 Everything else goes through one gate, :func:`released_to`: preferences are
 released only to a voice session bound to a screen with an admin signed in
-on it right now (OWNER mode), and only while the site has them switched on
-(``prefs_enabled``, default off). Guest and dashboard sessions, MCP and the
+on it right now (ADMIN mode), and only while the site has them switched on
+(``prefs_enabled``, default off). Guest sessions (stay or no stay), MCP and the
 sessionless tool listing never get them; nor do the home screen, tiles,
 shortcuts, actions, status or any cache.
 
@@ -176,9 +176,9 @@ def describe_source(source):
 
 def released_to(session, mode=None):
     """Whether ``session`` may have preferences right now: switched on, a
-    voice session bound to a screen, and OWNER mode (re-resolved unless the
+    voice session bound to a screen, and ADMIN mode (re-resolved unless the
     caller just resolved ``mode``). The one gate everything goes through."""
-    from hub.plugins import OWNER
+    from hub.plugins import ADMIN
     from hub.tools import session_mode
 
     if not enabled() or not isinstance(session, dict):
@@ -186,7 +186,7 @@ def released_to(session, mode=None):
     if session.get("kind") != VOICE or not isinstance(session.get("bind"), dict) \
             or not session["bind"].get("screen") or not session.get("sid"):
         return False
-    return (mode if mode is not None else session_mode(session)) == OWNER
+    return (mode if mode is not None else session_mode(session)) == ADMIN
 
 
 def mark_released(sid):
@@ -276,11 +276,11 @@ def apps_with_grant():
 # --- voice ---------------------------------------------------------------------
 
 def voice_source(session):
-    """``voice:<owner>@<screen>`` for an entry saved from ``session``."""
+    """``voice:<admin>@<screen>`` for an entry saved from ``session``."""
     from hub import assist, screens
 
     user = screens.staff_user(assist.bound_screen(session.get("bind")))
-    who = user.get_username() if user is not None else "owner"
+    who = user.get_username() if user is not None else "admin"
     return f"voice:{who}@{(session.get('bind') or {}).get('screen', '')}"
 
 

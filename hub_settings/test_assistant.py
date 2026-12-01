@@ -76,7 +76,7 @@ class HomeButtonTests(WithVoiceApp):
         self.client.force_login(owner)
         self.client.post(reverse("hub_assistant"), {"enabled": "false"})
         row = AssistantSwitch.objects.get()
-        self.assertEqual((row.source, row.actor), ("owner", "stefan"))
+        self.assertEqual((row.source, row.actor), ("admin", "stefan"))
 
     def test_rejects_bad_values(self):
         for bad in ("", "0", "off", "False"):
@@ -108,6 +108,6 @@ class SettingsPageTests(WithVoiceApp):
         self.assertIn('data-va-state="off"', page)
         self.assertRedirects(self.client.post(url, {"enabled": "true"}), url)
         self.assertTrue(assistant_switch.enabled())
-        self.assertEqual(assistant_switch.state()["source"], "owner")
+        self.assertEqual(assistant_switch.state()["source"], "admin")
         assistant_switch.set_enabled(False, "app:stays", reason="test")
         self.assertIn("App: stays", self.client.get(url).content.decode())

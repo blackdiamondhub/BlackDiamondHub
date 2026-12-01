@@ -3,6 +3,7 @@ import os
 import re
 from datetime import datetime, timedelta, timezone as dt_timezone
 
+from bdh_sdk.plugins import ADMIN, GUEST, stay_is_admin
 from django.conf import settings
 from django.utils import timezone
 
@@ -65,8 +66,8 @@ def _stay():
     except Exception:  # noqa: BLE001
         stay = None
     if not stay:
-        return {"active": False}, "dashboard"
-    kind = "owner" if stay.get("owner") else "guest"
+        return {"active": False}, GUEST
+    kind = ADMIN if stay_is_admin(stay) else GUEST
     checkout = stay.get("checkout")
     if isinstance(checkout, datetime):
         checkout = (timezone.localtime(checkout) if timezone.is_aware(checkout) else checkout).date().isoformat()

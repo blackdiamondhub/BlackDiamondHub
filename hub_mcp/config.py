@@ -1,9 +1,9 @@
-"""MCP's hub settings (``AppSetting`` rows of the ``hub`` owner) and the listener heartbeat."""
+"""MCP's hub settings (``AppSetting`` rows of the ``hub`` app) and the listener heartbeat."""
 from datetime import timedelta
 
 from django.utils import timezone
 
-OWNER = "hub"
+HUB_APP = "hub"
 ENABLED = "mcp_enabled"
 LOG_APPS = "mcp_log_apps"
 DEFAULT_LOG_APPS = ("voice", "sentinel")
@@ -15,14 +15,14 @@ HEARTBEAT_STALE = timedelta(minutes=3)
 def _get(key, default):
     from hub_settings.models import AppSetting
 
-    row = AppSetting.objects.filter(app_id=OWNER, key=key).first()
+    row = AppSetting.objects.filter(app_id=HUB_APP, key=key).first()
     return default if row is None else row.value
 
 
 def _set(key, value, user=None):
     from hub_settings.models import AppSetting
 
-    AppSetting.objects.update_or_create(app_id=OWNER, key=key, defaults={"value": value, "updated_by": user})
+    AppSetting.objects.update_or_create(app_id=HUB_APP, key=key, defaults={"value": value, "updated_by": user})
 
 
 def enabled():
@@ -47,7 +47,7 @@ def set_log_apps(apps, user=None):
 def beat(now=None):
     from hub_settings.models import AppState
 
-    AppState.objects.update_or_create(app_id=OWNER, key=HEARTBEAT,
+    AppState.objects.update_or_create(app_id=HUB_APP, key=HEARTBEAT,
                                       defaults={"value": (now or timezone.now()).isoformat()})
 
 
@@ -56,7 +56,7 @@ def last_beat():
 
     from hub_settings.models import AppState
 
-    row = AppState.objects.filter(app_id=OWNER, key=HEARTBEAT).first()
+    row = AppState.objects.filter(app_id=HUB_APP, key=HEARTBEAT).first()
     if row is None or not isinstance(row.value, str):
         return None
     try:

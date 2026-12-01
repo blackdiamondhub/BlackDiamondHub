@@ -17,8 +17,9 @@ from django.views.decorators.http import require_GET, require_POST
 from hub_settings.models import AppSetting
 
 from . import status
+from .context_processors import stay_key
 from .modes import resolve_mode
-from .plugins import OWNER
+from .plugins import ADMIN
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +54,8 @@ def home_status(request):
     from hub_settings import assistant_switch
 
     mode = resolve_mode(request)
-    return JsonResponse({"mode": mode, "card": status.lodge_card(mode), **home_data(mode),
+    return JsonResponse({"mode": mode, "stay": stay_key(request)["hub_stay_key"](),
+                         "card": status.lodge_card(mode), **home_data(mode),
                          "assistant": assistant_switch.for_page()})
 
 
@@ -111,7 +113,7 @@ def set_assistant(request):
     """The title-bar voice assistant switch (``hub_settings.assistant_switch``).
 
     Anyone at the hub can flip it, guests included. Recorded as the screen's
-    address, or the owner's account when signed in; never a guest's name.
+    address, or the admin's account when signed in; never a guest's name.
     """
     from hub_settings import assistant_switch
 
@@ -119,7 +121,7 @@ def set_assistant(request):
     if on not in ("true", "false"):
         return JsonResponse({"ok": False, "error": "enabled must be true or false"}, status=400)
     if request.user.is_authenticated and request.user.is_staff:
-        source, actor = "owner", request.user.get_username()
+        source, actor = "admin", request.user.get_username()
     else:
         source, actor = "screen", request.META.get("REMOTE_ADDR") or ""
     state = assistant_switch.set_enabled(on == "true", source, actor)
@@ -137,10 +139,10 @@ Apps show live video or other content here.</small></div></body></html>"""
 @require_GET
 @staff_member_required
 def tools_list(request):
-    """The assistant tools an owner session would get (for testing; an MCP server later)."""
+    """The assistant tools an admin session would get (for testing; an MCP server later)."""
     from . import tools
 
-    return JsonResponse({"mode": OWNER, "tools": tools.listing(OWNER)})
+    return JsonResponse({"mode": ADMIN, "tools": tools.listing(ADMIN)})
 
 
 @never_cache

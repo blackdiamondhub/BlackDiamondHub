@@ -10,6 +10,7 @@ link are hidden.
 import logging
 from urllib.parse import urlsplit
 
+from bdh_sdk.plugins import stay_is_admin
 from django.conf import settings
 from django.http import JsonResponse
 from django.urls import reverse
@@ -78,7 +79,7 @@ def context(request):
 
 
 def stay_label(request):
-    """"the <guest> stay" / "an owner visit" for the stay in progress, else ""."""
+    """"the <guest> stay" / "an admin stay" for the stay in progress, else ""."""
     try:
         stay = current_stay(request)
     except Exception:
@@ -86,8 +87,8 @@ def stay_label(request):
         return ""
     if not stay:
         return ""
-    if stay.get("owner"):
-        return "an owner visit"
+    if stay_is_admin(stay):
+        return "an admin stay"
     guest = (stay.get("guest") or "").strip()
     return f"the {guest} stay"[:120] if guest else ""
 

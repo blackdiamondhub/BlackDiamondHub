@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 
 import requests
 from bdh_sdk.identity import signed_headers
-from bdh_sdk.plugins import ALL_MODES, CHOICE, MULTI, Setting
+from bdh_sdk.plugins import ALL_MODES, CHOICE, LEGACY_STAY_KEY, MULTI, Setting, normalize_modes, stay_is_admin, wire_mode
 from bdh_sdk.provides import MAX_SAVER_SOURCES, SAVER_TEXT_MAX, SaverSource
 from bdh_sdk.tools import ToolError
 from django.utils import timezone
@@ -211,6 +211,8 @@ def call_hook(app_id, hook, timeout=HOOK_TIMEOUT, *, wake=True, **args):
     """
     install = _install(app_id)
     sleepy = not wake and can_sleep(install)
+    if args.get("mode") is not None:
+        args["mode"] = _wire_mode(args["mode"])
     payload = {"hook": hook, **{k: v for k, v in args.items() if v is not None}}
     try:
         resp = signed_request(install, "POST", "/_bdh/hook", payload, timeout=timeout, wake=not sleepy)
@@ -239,6 +241,20 @@ def call_hook(app_id, hook, timeout=HOOK_TIMEOUT, *, wake=True, **args):
         return resp.json()["result"]
     except (ValueError, KeyError, TypeError) as exc:
         raise RemoteError(f"{app_id} {hook}: bad reply") from exc
+
+
+def _wire_mode(mode):
+    """``mode`` by its name before SDK 0.57 (``bdh_sdk.plugins.wire_mode``),
+    which apps on older SDKs compare with: admin, and guests with no stay in
+    progress, had other names."""
+    from hub.status import current_stay
+
+    try:
+        # Never waits: hooks run from the status pool, where the stay hook queues too.
+        stay = current_stay(timeout=0) is not None
+    except Exception:
+        stay = True
+    return wire_mode(mode, stay=stay)
 
 
 def fetch_manifest(install, timeout=MANIFEST_TIMEOUT, wake=True):
@@ -318,6 +334,9 @@ def _fix_stay(_app_id, value):
                 value[key] = parse_datetime(value[key])
         if "id" in value and not valid_stay_id(value["id"]):
             del value["id"]
+        # Apps on SDKs before 0.57 send the admin flag as "owner".
+        # In-process apps written before 0.57 read it as LEGACY_STAY_KEY too.
+        value["admin"] = value[LEGACY_STAY_KEY] = stay_is_admin(value)
     return value
 
 
@@ -486,7 +505,8 @@ def _tiles(app_id, manifest):
         url = page_url(app_id, t.get("url"))
         if not url or t.get("section") not in SECTIONS or not t.get("title"):
             continue
-        modes = frozenset(m for m in t.get("modes") or () if m in ALL_MODES) or ALL_MODES
+        # Apps on SDKs before 0.57 list "owner" and "dashboard".
+        modes = frozenset(m for m in normalize_modes(t.get("modes") or ()) if m in ALL_MODES) or ALL_MODES
         tiles.append(RemoteTile(
             title=str(t["title"]), url_name=str(t.get("url_name") or t["url"]), url=url,
             icon=static_url(app_id, t.get("icon")), section=t["section"],

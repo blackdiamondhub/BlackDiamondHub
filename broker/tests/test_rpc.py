@@ -440,7 +440,7 @@ class StaysCurrentTests(RpcTestCase):
 
         mt = timezone(timedelta(hours=-7))
         stay = {"guest": "The Smiths", "arrival": datetime(2027, 1, 4, 16, tzinfo=mt),
-                "checkout": datetime(2027, 1, 8, 11, tzinfo=mt), "owner": False}
+                "checkout": datetime(2027, 1, 8, 11, tzinfo=mt), "admin": False}
         with mock.patch("hub.status.current_stay", return_value=stay) as cur:
             self.refused("stays.current")
             cur.assert_not_called()
@@ -450,7 +450,7 @@ class StaysCurrentTests(RpcTestCase):
             page_key = stay_key(RequestFactory().get("/"))["hub_stay_key"]()
         self.assertEqual(result, {"stay": {
             "guest": "The Smiths", "arrival": "2027-01-04T16:00:00-07:00",
-            "checkout": "2027-01-08T11:00:00-07:00", "owner": False, "key": page_key}})
+            "checkout": "2027-01-08T11:00:00-07:00", "admin": False, "owner": False, "key": page_key}})
         self.assertEqual(len(page_key), 12)
 
     def test_stay_key_follows_the_stay_id_through_edits(self):
@@ -464,7 +464,7 @@ class StaysCurrentTests(RpcTestCase):
         keys = []
         for guest, day in (("The Smiths", 4), ("The Smith family", 5)):
             stay = {"guest": guest, "arrival": datetime(2027, 1, day, 16, tzinfo=mt),
-                    "checkout": datetime(2027, 1, 8, 11, tzinfo=mt), "owner": False,
+                    "checkout": datetime(2027, 1, 8, 11, tzinfo=mt), "admin": False,
                     "id": "0b6f3c2e-7d1a-4f5e-9c8b-1a2b3c4d5e6f"}
             with mock.patch("hub.status.current_stay", return_value=stay):
                 result = self.ok("stays.current")["stay"]
@@ -478,10 +478,14 @@ class StaysCurrentTests(RpcTestCase):
         self.app.save()
         with mock.patch("hub.status.current_stay", return_value=None):
             self.assertEqual(self.ok("stays.current"), {"stay": None})
-        owners = {"guest": "Owners", "arrival": None, "checkout": None, "owner": True}
-        with mock.patch("hub.status.current_stay", return_value=owners):
+        household = {"guest": "Household", "arrival": None, "checkout": None, "admin": True}
+        with mock.patch("hub.status.current_stay", return_value=household):
             stay = self.ok("stays.current")["stay"]
-        self.assertEqual((stay["arrival"], stay["checkout"], stay["owner"]), (None, None, True))
+        # "owner" too, for apps on SDKs before 0.57.
+        self.assertEqual((stay["arrival"], stay["checkout"], stay["admin"], stay["owner"]), (None, None, True, True))
+        legacy = {"guest": "Household", "arrival": None, "checkout": None, "owner": True}
+        with mock.patch("hub.status.current_stay", return_value=legacy):
+            self.assertTrue(self.ok("stays.current")["stay"]["admin"])
 
 
 class AssistantSwitchOpTests(RpcTestCase):

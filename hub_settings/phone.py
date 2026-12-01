@@ -1,4 +1,4 @@
-"""Phone notifications: apps tell the owner something needs them, through ntfy.
+"""Phone notifications: apps tell the admin something needs them, through ntfy.
 
 Apps call ``bdh_sdk.notify.phone`` (the ``notify.phone`` broker op for
 container apps, :class:`HubNotifyBackend` in-process). The hub POSTs the

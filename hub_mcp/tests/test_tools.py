@@ -67,7 +67,7 @@ class ToolTests(McpTestCase):
         vault.set_secret("voice", "api_key", VAULT_SECRET)
         vault.set_secret("wifi", "password", WIFI)
         stay = patch("hub.status.current_stay", return_value={
-            "guest": "Zebulon Quixote", "arrival": None, "owner": False,
+            "guest": "Zebulon Quixote", "arrival": None, "admin": False,
             "checkout": timezone.now() + timedelta(days=2)})
         stay.start()
         self.addCleanup(stay.stop)

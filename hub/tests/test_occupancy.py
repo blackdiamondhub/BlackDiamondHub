@@ -118,7 +118,7 @@ class OccupancyHubTests(TestCase):
         guest = User.objects.create_user("guest", password="x")
         self.client.force_login(guest)
         self.assertNotEqual(self.client.get(url).status_code, 200)
-        self.client.force_login(User.objects.create_user("owner", password="x", is_staff=True))
+        self.client.force_login(User.objects.create_user("admin", password="x", is_staff=True))
         app = OccupancyApp(self.frame, {"occupancy_status": STATUS})
         with mock.patch("broker.remote.requests.request", side_effect=app):
             occupancy.request("away", "r9")

@@ -548,15 +548,15 @@ def _save_units(request):
 
 
 def _save_assistant(request):
-    """The assistant's dashboard control and allowed apps (``hub.tools``)."""
-    from hub.tools import ASSISTANT_APPS, DASHBOARD_CONTROL
+    """The assistant's between-stays control and allowed apps (``hub.tools``)."""
+    from hub.tools import ASSISTANT_APPS, BETWEEN_STAYS_CONTROL
 
     if not request.POST.get("assistant_form"):
         return
-    on = bool(request.POST.get(DASHBOARD_CONTROL))
+    on = bool(request.POST.get(BETWEEN_STAYS_CONTROL))
     if on != _assistant_control():
         AppSetting.objects.update_or_create(
-            app_id="hub", key=DASHBOARD_CONTROL, defaults={"value": on, "updated_by": request.user})
+            app_id="hub", key=BETWEEN_STAYS_CONTROL, defaults={"value": on, "updated_by": request.user})
     pickable = {a["id"] for a in _assistant_apps() if not a["out"]}
     chosen = sorted(set(request.POST.getlist(ASSISTANT_APPS)) & pickable)
     # Untouched, the default (scenes and fireplace) stays the default.
@@ -571,7 +571,7 @@ def _save_assistant(request):
 def _assistant_control():
     from hub import tools
 
-    return tools.dashboard_control()
+    return tools.between_stays_control()
 
 
 def _assistant_apps():

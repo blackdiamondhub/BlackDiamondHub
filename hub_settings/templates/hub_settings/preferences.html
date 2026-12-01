@@ -52,7 +52,7 @@
         <i class="fas fa-heart" aria-hidden="true"></i>
         <span class="lbl">
             <b>{% if enabled %}On{% else %}Off{% endif %}</b>
-            <small>{% if enabled %}Used in owner conversations; the assistant can also remember and forget them when asked.{% else %}Nothing is shared with the assistant or apps, and no entries can be added. The entries below are kept.{% endif %}</small>
+            <small>{% if enabled %}Used in admin conversations; the assistant can also remember and forget them when asked.{% else %}Nothing is shared with the assistant or apps, and no entries can be added. The entries below are kept.{% endif %}</small>
         </span>
         <input type="hidden" name="action" value="enable">
         <input type="hidden" name="enabled" value="{{ enabled|yesno:'false,true' }}">
@@ -134,7 +134,7 @@
     {% else %}
     <p class="hst-pf-empty">No installed app has the "Read the household's preferences" permission.</p>
     {% endif %}
-    <p class="hst-pf-note">Apps never ask for preferences: the hub passes them along with an assistant request, and only in owner
+    <p class="hst-pf-note">Apps never ask for preferences: the hub passes them along with an assistant request, and only in admin
        conversations while Preferences is on. Permissions are approved per app under <a href="{% url 'hub_settings_apps' %}">Apps</a>.</p>
 </section>
 {% endblock %}
