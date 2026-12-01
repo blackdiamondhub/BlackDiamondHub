@@ -9,6 +9,7 @@ import binascii
 from datetime import datetime
 
 from bdh_sdk import events as bus
+from bdh_sdk.plugins import LEGACY_STAY_KEY, stay_is_admin
 from django.conf import settings
 from django.utils.dateparse import parse_datetime
 from django.views.decorators.debug import sensitive_variables
@@ -268,7 +269,7 @@ def alerts_dismiss(install, grants, payload):
 # --- phone notifications --------------------------------------------------------
 
 def notify_phone(install, grants, payload):
-    """Push a notification to the owner's phone through ntfy (``notify.phone``)."""
+    """Push a notification to the admin's phone through ntfy (``notify.phone``)."""
     from bdh_sdk import notify
 
     from hub_settings import phone
@@ -657,12 +658,14 @@ def stays_current(install, grants, payload):
     stay = status.current_stay()
     if not stay:
         return {"stay": None}
+    admin = stay_is_admin(stay)
 
     def iso(t):
         return t.isoformat() if t else None
     return {"stay": {"guest": stay["guest"], "arrival": iso(stay["arrival"]),
-                     "checkout": iso(stay["checkout"]), "owner": bool(stay["owner"]),
-                     "key": modes.stay_key(stay)}}
+                     "checkout": iso(stay["checkout"]), "admin": admin,
+                     # The pre-0.57 name of "admin", for apps on older SDKs.
+                     LEGACY_STAY_KEY: admin, "key": modes.stay_key(stay)}}
 
 
 def _assistant_state(state):

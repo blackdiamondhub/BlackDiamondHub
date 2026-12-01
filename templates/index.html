@@ -577,6 +577,7 @@
     (function () {
         var STATUS_URL = "{% url 'hub_status' %}";
         var HUB_MODE = "{{ hub_mode }}";
+        var HUB_STAY = "{{ hub_stay_key }}";
         var POLL_MS = 60000;
         // When the server is still refreshing a slow hook, ask again soon.
         var REFRESH_MS = 3000;
@@ -1075,8 +1076,10 @@
                 .then(function (r) { return r.ok ? r.json() : null; })
                 .then(function (d) {
                     if (!d) { schedule(POLL_MS); return; }
-                    // A stay started or ended: the tiles and welcome card differ by mode.
-                    if (d.mode && d.mode !== HUB_MODE) { window.location.reload(); return; }
+                    // Signed in or out, or a stay started or ended: the tiles and welcome card differ.
+                    if ((d.mode && d.mode !== HUB_MODE) || ('stay' in d && d.stay !== HUB_STAY)) {
+                        window.location.reload(); return;
+                    }
                     apply(d);
                     if ('card' in d) renderCard(d.card);
                     if ('assistant' in d) showAssistant(d.assistant);

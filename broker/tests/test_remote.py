@@ -74,6 +74,29 @@ class RemoteSpecTests(TestCase):
         self.assertEqual(tile["icon_on"], "")
         self.assertFalse(any("evil" in t["url"] for t in lodge))
 
+    def test_old_sdk_mode_names_are_read_as_roles(self):
+        def shown(mode):
+            return any(t["plugin"] == "cams" for t in modes._catalog(mode).get("lodge", ()))
+
+        m = manifest()
+        for listed, guest in ((["owner"], False), (["dashboard"], True), (["guest"], True)):
+            m["tiles"][0]["modes"] = listed
+            self.install.manifest = m
+            self.install.save()
+            remote.installs_changed()
+            self.assertEqual(shown("guest"), guest, listed)
+            self.assertEqual(shown("admin"), listed == ["owner"], listed)
+
+    def test_identity_sends_old_sdk_mode_names(self):
+        from django.contrib.auth.models import AnonymousUser, User
+
+        from broker import visitor
+
+        anon, staff = AnonymousUser(), User(username="a", is_staff=True)
+        self.assertEqual(visitor.identity(anon, "guest", "", "hub.local")["mode"], "dashboard")
+        self.assertEqual(visitor.identity(anon, "guest", "abc123", "hub.local")["mode"], "guest")
+        self.assertEqual(visitor.identity(staff, "admin", "", "hub.local")["mode"], "owner")
+
     def test_tile_icon_on_from_manifest(self):
         m = manifest()
         m["tiles"][0]["icon_on"] = "cams/icon-on.svg"
@@ -106,7 +129,9 @@ class RemoteSpecTests(TestCase):
         self.assertEqual(got["rows"][0]["actions"], STATUS["rows"][0]["actions"])
         self.assertEqual([sc["id"] for sc in data["shortcuts"]], ["lights"])
         hooks = {body["hook"]: body for _m, _p, body in app.calls}
-        self.assertEqual(hooks["status"]["mode"], "guest")
+        # Apps on SDKs before 0.57 still get the old names: a guest with no
+        # stay in progress was "dashboard".
+        self.assertEqual(hooks["status"]["mode"], "dashboard")
 
     def test_run_shortcut_and_action(self):
         app = FakeApp(self.install, {"status": STATUS, "shortcuts": SHORTCUTS,
@@ -118,7 +143,7 @@ class RemoteSpecTests(TestCase):
                 status.run_action("cams", "front", "nope", "guest")
         bodies = [b for _m, _p, b in app.calls]
         self.assertIn({"hook": "run_shortcut", "shortcut_id": "lights"}, bodies)
-        self.assertIn({"hook": "run_action", "row_id": "front", "action_id": "snap", "mode": "guest"}, bodies)
+        self.assertIn({"hook": "run_action", "row_id": "front", "action_id": "snap", "mode": "dashboard"}, bodies)
 
     def test_tools_list_and_run_through_the_gateway(self):
         from hub import tools
@@ -384,7 +409,7 @@ class UpgradeTests(TestCase):
             store.clear()
             self.assertIsNone(tools.warm_if_changed())
         self.upgrade()
-        self.assertEqual(tools.warm_if_changed(), {"guest": [], "dashboard": []})
+        self.assertEqual(tools.warm_if_changed(), {"guest": []})
         self.failing = True
         cache.clear()  # every fresh entry expired; only the remembered list is left
         self.assertEqual(self.names(), ["cams__heat", "cams__heaters"])

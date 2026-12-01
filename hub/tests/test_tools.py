@@ -16,7 +16,7 @@ from broker.models import AuditEntry
 from broker.tests.base import auth, make_install, manifest, reset_broker
 from hub import tools
 from hub.plugins import (
-    ALL_MODES, DASHBOARD, GUEST, OWNER, OWNER_ONLY, Action, PluginSpec, Reading, Shortcut, Status,
+    ALL_MODES, GUEST, ADMIN, ADMIN_ONLY, Action, PluginSpec, Reading, Shortcut, Status,
     StatusRow, Stay, Tile,
 )
 from hub_settings import store as hub_store
@@ -68,7 +68,7 @@ def heat_tools(mode):
         Tool("get_temp", "Room temperature", "The temperature in a room.", readonly=True, modes=ALL_MODES,
              params={"type": "object", "properties": {"room": {"type": "string", "enum": ["den", "loft"]}},
                      "required": ["room"]}),
-        Tool("set_temp", "Set temperature", "Set the thermostat.", modes={OWNER, GUEST, DASHBOARD},
+        Tool("set_temp", "Set temperature", "Set the thermostat.", modes={ADMIN, GUEST},
              params={"type": "object",
                      "properties": {"degrees": {"type": "integer", "minimum": 10, "maximum": 30}},
                      "required": ["degrees"]}),
@@ -110,7 +110,7 @@ PLUGINS = (
                status="hub.tests.test_tools.lights_status", run_action="hub.tests.test_tools.lights_run_action",
                shortcuts="hub.tests.test_tools.lights_shortcuts",
                run_shortcut="hub.tests.test_tools.lights_run_shortcut"),
-    PluginSpec(id="alarm", app="alarm", tiles=(_tile("Alarm", OWNER_ONLY),),
+    PluginSpec(id="alarm", app="alarm", tiles=(_tile("Alarm", ADMIN_ONLY),),
                status="hub.tests.test_tools.alarm_status", run_action="hub.tests.test_tools.alarm_run_action"),
     PluginSpec(id="heat", app="heat", tiles=(_tile("Heat"),),
                tools="hub.tests.test_tools.heat_tools", run_tool="hub.tests.test_tools.heat_run"),
@@ -152,9 +152,9 @@ class GatewayTestCase(TestCase):
         hub_store.clear()
         cache.clear()
 
-    def start_stay(self, owner=False):
+    def start_stay(self, admin=False):
         now = datetime.now(LODGE_TZ)
-        STATE["stay"] = Stay("The Smiths", now - timedelta(days=1), now + timedelta(days=2), owner=owner)
+        STATE["stay"] = Stay("The Smiths", now - timedelta(days=1), now + timedelta(days=2), admin=admin)
         cache.clear()
 
     def end_stay(self):
@@ -169,38 +169,38 @@ class GatewayTestCase(TestCase):
 
 
 class CatalogTests(GatewayTestCase):
-    def test_owner_gets_everything(self):
-        self.assertEqual(self.names(OWNER), {
+    def test_admin_gets_everything(self):
+        self.assertEqual(self.names(ADMIN), {
             "hub__status", "heat__get_temp", "heat__set_temp", "heat__unlock", "heat__fail", "heat__crash",
             "heat__slow", "lights__shortcut__movie", "lights__shortcut__lock_up", "lights__action____all_off",
             "alarm__action__house__arm", tool_name(LONG_ID, LONG_TOOL)})
 
-    def test_guest_and_dashboard_never_see_owner_only_tools(self):
-        for mode in (GUEST, DASHBOARD):
+    def test_guests_never_see_admin_only_tools(self):
+        for mode in (GUEST,):
             names = self.names(mode)
             self.assertIn("heat__get_temp", names)
             self.assertIn("lights__shortcut__movie", names)
             self.assertIn("lights__action____all_off", names)
-            # The app's owner-only tool, an owner-only shortcut, a button on an owner-only tile.
-            for owner_only in ("heat__unlock", "lights__shortcut__lock_up", "alarm__action__house__arm"):
-                self.assertNotIn(owner_only, names, mode)
+            # The app's admin-only tool, an admin-only shortcut, a button on an admin-only tile.
+            for admin_only in ("heat__unlock", "lights__shortcut__lock_up", "alarm__action__house__arm"):
+                self.assertNotIn(admin_only, names, mode)
 
     def test_tools_hook_gets_the_mode(self):
         tools.catalog(GUEST)
         self.assertEqual(STATE["listed"], [GUEST])
 
     def test_app_hidden_in_a_mode_offers_no_tools_there(self):
-        plugins = (PluginSpec(id="heat", app="heat", tiles=(_tile("Heat", OWNER_ONLY),),
+        plugins = (PluginSpec(id="heat", app="heat", tiles=(_tile("Heat", ADMIN_ONLY),),
                               tools="hub.tests.test_tools.heat_tools", run_tool="hub.tests.test_tools.heat_run"),)
         with override_settings(HUB_PLUGINS=plugins):
             self.assertEqual(self.names(GUEST), {"hub__status"})
-            self.assertIn("heat__get_temp", self.names(OWNER))
+            self.assertIn("heat__get_temp", self.names(ADMIN))
 
     def test_quick_bar_prefs_hide_shortcuts(self):
-        AppSetting.objects.create(app_id="hub", key="quick", value={"modes": {"lights": [OWNER]}})
+        AppSetting.objects.create(app_id="hub", key="quick", value={"modes": {"lights": [ADMIN]}})
         hub_store.clear()
         self.assertNotIn("lights__shortcut__movie", self.names(GUEST))
-        self.assertIn("lights__shortcut__movie", self.names(OWNER))
+        self.assertIn("lights__shortcut__movie", self.names(ADMIN))
 
     def test_listing_shape(self):
         entry = next(t for t in tools.listing(GUEST) if t["name"] == "heat__get_temp")
@@ -214,7 +214,7 @@ class CatalogTests(GatewayTestCase):
         self.assertFalse(shortcut["readonly"])
 
     def test_names_are_valid_function_names(self):
-        for name in tools.catalog(OWNER):
+        for name in tools.catalog(ADMIN):
             self.assertRegex(name, r"^[a-zA-Z0-9_-]{1,64}$")
 
     def test_long_name_round_trips(self):
@@ -244,21 +244,34 @@ class CatalogTests(GatewayTestCase):
         self.assertEqual([t["id"] for t in value], ["ok"])
 
 
-class DashboardControlTests(GatewayTestCase):
-    def test_off_leaves_dashboard_with_readonly_tools(self):
-        AppSetting.objects.create(app_id="hub", key="assistant_dashboard_control", value=False)
+class BetweenStaysControlTests(GatewayTestCase):
+    def test_off_leaves_guests_between_stays_with_readonly_tools(self):
+        AppSetting.objects.create(app_id="hub", key="assistant_between_stays_control", value=False)
         hub_store.clear()
-        self.assertEqual(self.names(DASHBOARD), {"hub__status", "heat__get_temp"})
+        self.assertEqual(self.names(GUEST), {"hub__status", "heat__get_temp"})
         answer = tools.call(self.session(), "heat__set_temp", {"degrees": 20})
         self.assertFalse(answer["ok"])
         self.assertNotIn("calls", STATE)
-        # Guests and owners are unaffected.
+        # Guests during a stay and admins are unaffected.
+        self.start_stay()
         self.assertIn("heat__set_temp", self.names(GUEST))
-        self.assertIn("heat__set_temp", self.names(OWNER))
+        self.assertIn("heat__set_temp", self.names(ADMIN))
+        self.end_stay()
+
+    def test_old_setting_key_is_migrated(self):
+        import importlib
+
+        from django.apps import apps as django_apps
+        migration = importlib.import_module("hub_settings.migrations.0011_admin_role")
+        AppSetting.objects.create(app_id="hub", key="assistant_dashboard_control", value=False)
+        migration.forwards(django_apps, None)
+        hub_store.clear()
+        self.assertFalse(tools.between_stays_control())
+        self.assertFalse(AppSetting.objects.filter(key="assistant_dashboard_control").exists())
 
     def test_on_by_default(self):
-        self.assertTrue(tools.dashboard_control())
-        self.assertIn("heat__set_temp", self.names(DASHBOARD))
+        self.assertTrue(tools.between_stays_control())
+        self.assertIn("heat__set_temp", self.names(GUEST))
 
 
 # Many apps whose tools hooks can be made slow or failing, like on-demand
@@ -361,10 +374,10 @@ class SlowToolsTests(GatewayTestCase):
         self.assertEqual(self.apps_listed(), set(MANY))
 
     def test_warm_lists_ahead_of_the_first_conversation(self):
-        self.assertEqual(tools.warm(), {GUEST: [], DASHBOARD: []})
+        self.assertEqual(tools.warm(), {GUEST: []})
         cache.clear()
         self.slow()
-        for mode in (GUEST, DASHBOARD):
+        for mode in (GUEST,):
             self.assertEqual(self.apps_listed(mode, timeout=2.0), set(MANY))
 
 
@@ -387,7 +400,7 @@ OPTED_OUT = PLUGINS + (
 class AllowlistTests(GatewayTestCase):
     def test_only_allowlisted_apps_contribute(self):
         self.allow("heat")
-        for mode in (OWNER, GUEST, DASHBOARD):
+        for mode in (ADMIN, GUEST):
             names = self.names(mode)
             self.assertIn("heat__get_temp", names)
             self.assertFalse([n for n in names if n.startswith(("lights__", "alarm__", LONG_ID[:20]))], mode)
@@ -404,16 +417,16 @@ class AllowlistTests(GatewayTestCase):
 
     def test_dropped_while_listed_is_refused_at_run_time(self):
         session = self.session()
-        entry = tools.catalog(DASHBOARD)["lights__shortcut__movie"]
+        entry = tools.catalog(GUEST)["lights__shortcut__movie"]
         self.allow("heat")
-        self.assertFalse(tools._run(entry, {}, DASHBOARD, 5)["ok"])
+        self.assertFalse(tools._run(entry, {}, GUEST, 5)["ok"])
         self.assertNotIn("ran", STATE)
         answer = tools.call(session, "heat__get_temp", {"room": "den"})
         self.assertTrue(answer["ok"], answer)
 
-    def test_owner_list_is_filtered_too(self):
+    def test_admin_list_is_filtered_too(self):
         self.allow("heat")
-        self.client.force_login(User.objects.create_user("owner", password="pw", is_staff=True))
+        self.client.force_login(User.objects.create_user("admin", password="pw", is_staff=True))
         names = {t["name"] for t in self.client.get("/hub/api/tools/").json()["tools"]}
         self.assertIn("heat__unlock", names)
         self.assertNotIn("lights__shortcut__lock_up", names)
@@ -429,7 +442,7 @@ class AllowlistTests(GatewayTestCase):
 
     def test_empty_allowlist_leaves_only_hub_status(self):
         self.allow()
-        self.assertEqual(self.names(OWNER), {"hub__status"})
+        self.assertEqual(self.names(ADMIN), {"hub__status"})
 
     def test_default_is_scenes_and_fireplace(self):
         AppSetting.objects.filter(key="assistant_apps").delete()
@@ -449,15 +462,15 @@ class OptOutTests(GatewayTestCase):
         self.allow("lights", "heat", "vault")
 
     def test_opted_out_app_offers_nothing_even_when_allowlisted(self):
-        for mode in (OWNER, GUEST, DASHBOARD):
+        for mode in (ADMIN, GUEST):
             names = self.names(mode)
             self.assertIn("lights__shortcut__movie", names)
             self.assertFalse([n for n in names if n.startswith("vault")], mode)
         self.assertFalse(tools.call(self.session(), "vault__shortcut__movie", {})["ok"])
         self.assertNotIn("ran", STATE)
 
-    def test_owner_list_and_hub_status_leave_it_out(self):
-        self.client.force_login(User.objects.create_user("owner", password="pw", is_staff=True))
+    def test_admin_list_and_hub_status_leave_it_out(self):
+        self.client.force_login(User.objects.create_user("admin", password="pw", is_staff=True))
         names = {t["name"] for t in self.client.get("/hub/api/tools/").json()["tools"]}
         self.assertFalse([n for n in names if n.startswith("vault")])
         result = tools.call(self.session(), "hub__status", {})["result"]
@@ -477,27 +490,29 @@ class OptOutTests(GatewayTestCase):
 
 
 class SessionTests(GatewayTestCase):
-    def test_voice_session_follows_the_stay_and_is_never_owner(self):
+    def test_voice_session_follows_the_stay_and_is_never_admin(self):
         opened = tools.open_session("voice", "voice")
-        self.assertEqual(opened["mode"], DASHBOARD)
+        self.assertEqual(opened["mode"], GUEST)
         self.assertEqual(opened["expires_in"], 15 * 60)
         session = tools.load_session(opened["token"], "voice")
         self.start_stay()
         self.assertEqual(tools.session_mode(session["kind"]), GUEST)
-        self.start_stay(owner=True)
+        self.start_stay(admin=True)
         self.assertEqual(tools.session_mode(session["kind"]), GUEST)
         self.end_stay()
-        self.assertEqual(tools.session_mode(session["kind"]), DASHBOARD)
+        self.assertEqual(tools.session_mode(session["kind"]), GUEST)
 
-    def test_mode_is_checked_at_call_time(self):
+    def test_stay_is_checked_at_call_time(self):
+        AppSetting.objects.create(app_id="hub", key="assistant_between_stays_control", value=False)
+        hub_store.clear()
         session = self.session()
         self.start_stay()
-        tools.call(session, "heat__set_temp", {"degrees": 20})
+        self.assertTrue(tools.call(session, "heat__set_temp", {"degrees": 20})["ok"])
         self.end_stay()
-        tools.call(session, "heat__set_temp", {"degrees": 21})
-        self.assertEqual([c[2] for c in STATE["calls"]], [GUEST, DASHBOARD])
+        self.assertFalse(tools.call(session, "heat__set_temp", {"degrees": 21})["ok"])
+        self.assertEqual([c[1] for c in STATE["calls"]], [{"degrees": 20}])
 
-    def test_owner_and_unknown_kinds_cant_be_opened(self):
+    def test_admin_and_unknown_kinds_cant_be_opened(self):
         for kind in ("owner", "admin", "", None):
             with self.assertRaises(ValueError):
                 tools.open_session("voice", kind)
@@ -511,9 +526,9 @@ class SessionTests(GatewayTestCase):
         forged = signing.dumps({"sid": "x", "kind": "voice", "app": "voice"}, salt="other.salt")
         with self.assertRaises(tools.BadSession):
             tools.load_session(forged, "voice")
-        owner = signing.dumps({"sid": "x", "kind": "owner", "app": "voice"}, salt=tools.SALT)
+        forged = signing.dumps({"sid": "x", "kind": "owner", "app": "voice"}, salt=tools.SALT)
         with self.assertRaises(tools.BadSession):
-            tools.load_session(owner, "voice")
+            tools.load_session(forged, "voice")
         for junk in ("", None, 42):
             with self.assertRaises(tools.BadSession):
                 tools.load_session(junk, "voice")
@@ -539,9 +554,9 @@ class CallTests(GatewayTestCase):
             self.assertFalse(tools.call(session, "heat__set_temp", args)["ok"], args)
         self.assertNotIn("calls", STATE)
         self.assertTrue(tools.call(session, "heat__set_temp", {"degrees": 20.0})["ok"])
-        self.assertEqual(STATE["calls"], [("set_temp", {"degrees": 20}, DASHBOARD)])
+        self.assertEqual(STATE["calls"], [("set_temp", {"degrees": 20}, GUEST)])
 
-    def test_owner_only_tools_cant_be_called_by_guests(self):
+    def test_admin_only_tools_cant_be_called_by_guests(self):
         session = self.session()
         self.start_stay()
         for name in ("heat__unlock", "lights__shortcut__lock_up", "alarm__action__house__arm", "nope", None):
@@ -597,11 +612,11 @@ class AuditEventTests(GatewayTestCase):
         sid = opened["sid"]
         self.assertEqual([t for t, _ in events], [f"assistant/{sid}/open"] + [f"assistant/{sid}/call"] * 3)
         self.assertEqual({k: events[0][1][k] for k in ("sid", "mode", "kind", "display", "app")},
-                         {"sid": sid, "mode": DASHBOARD, "kind": "voice", "display": "192.168.10.50", "app": "voice"})
+                         {"sid": sid, "mode": GUEST, "kind": "voice", "display": "192.168.10.50", "app": "voice"})
         ok, failed, refused = (e[1] for e in events[1:])
         self.assertEqual({k: ok[k] for k in ("tool", "args", "ok", "error", "mode", "app", "display")},
                          {"tool": "heat__get_temp", "args": {"room": "loft"}, "ok": True, "error": None,
-                          "mode": DASHBOARD, "app": "voice", "display": "192.168.10.50"})
+                          "mode": GUEST, "app": "voice", "display": "192.168.10.50"})
         self.assertIn("loft", ok["result"])
         self.assertEqual((failed["ok"], failed["error"], failed["result"]), (False, "the heater is offline", None))
         self.assertEqual((refused["tool"], refused["ok"]), ("heat__unlock", False))
@@ -633,7 +648,7 @@ class BrokerOpTests(GatewayTestCase):
 
     def test_open_list_call(self):
         opened = self.ok("tools.open", {"kind": "voice", "display": "10.0.0.5"})
-        self.assertEqual(opened["mode"], DASHBOARD)
+        self.assertEqual(opened["mode"], GUEST)
         listed = {t["name"] for t in self.ok("tools.list", {"token": opened["token"]})["tools"]}
         self.assertIn("heat__get_temp", listed)
         self.assertNotIn("heat__unlock", listed)
@@ -645,11 +660,11 @@ class BrokerOpTests(GatewayTestCase):
         entry = AuditEntry.objects.filter(op="tools.call").first()
         self.assertNotIn(opened["token"], entry.detail)
 
-    def test_the_app_cant_ask_for_owner(self):
+    def test_the_app_cant_ask_for_admin(self):
         self.refused("tools.open", {"kind": "owner"}, code="invalid", status=400)
         self.refused("tools.open", {"kind": "voice", "mode": "owner", "display": 5}, code="invalid", status=400)
         opened = self.ok("tools.open", {"kind": "voice", "mode": "owner"})
-        self.assertEqual(opened["mode"], DASHBOARD)
+        self.assertEqual(opened["mode"], GUEST)
 
     def test_needs_the_tools_permission(self):
         token = tools.open_session("nogrant", "voice")["token"]
@@ -681,11 +696,11 @@ class BrokerOpTests(GatewayTestCase):
 
 
 @override_settings(HUB_PLUGINS=PLUGINS)
-class OwnerApiTests(GatewayTestCase):
+class AdminApiTests(GatewayTestCase):
     def test_staff_only(self):
         resp = self.client.get("/hub/api/tools/")
         self.assertNotEqual(resp.status_code, 200)
-        user = User.objects.create_user("owner", password="pw", is_staff=True)
+        user = User.objects.create_user("admin", password="pw", is_staff=True)
         self.client.force_login(user)
         resp = self.client.get("/hub/api/tools/")
         self.assertEqual(resp.status_code, 200)
@@ -698,7 +713,7 @@ class GeneralSettingsTests(TestCase):
     def setUp(self):
         hub_store.clear()
         self.addCleanup(hub_store.clear)
-        self.client.force_login(User.objects.create_user("owner", password="pw", is_staff=True,
+        self.client.force_login(User.objects.create_user("admin", password="pw", is_staff=True,
                                                          is_superuser=True))
 
     def test_allowlist_picker(self):
@@ -708,13 +723,13 @@ class GeneralSettingsTests(TestCase):
             self.assertIn('name="assistant_apps" value="lights"', page)
             self.assertRegex(page, r'value="vault"[^>]*disabled')
             # Untouched, the default stays the default.
-            self.client.post(url, {"assistant_form": "1", "assistant_dashboard_control": "on"})
+            self.client.post(url, {"assistant_form": "1", "assistant_between_stays_control": "on"})
             self.assertFalse(AppSetting.objects.filter(key="assistant_apps").exists())
-            self.client.post(url, {"assistant_form": "1", "assistant_dashboard_control": "on",
+            self.client.post(url, {"assistant_form": "1", "assistant_between_stays_control": "on",
                                    "assistant_apps": ["lights", "vault", "nope"]})
             hub_store.clear()
             self.assertEqual(tools.chosen_apps(), {"lights"})
-            self.client.post(url, {"assistant_form": "1", "assistant_dashboard_control": "on"})
+            self.client.post(url, {"assistant_form": "1", "assistant_between_stays_control": "on"})
             hub_store.clear()
             self.assertEqual(tools.chosen_apps(), set())
 
@@ -722,13 +737,13 @@ class GeneralSettingsTests(TestCase):
         url = "/settings/location/"
         self.client.post(url, {"assistant_form": "1"})
         hub_store.clear()
-        self.assertFalse(tools.dashboard_control())
-        self.client.post(url, {"assistant_form": "1", "assistant_dashboard_control": "on"})
+        self.assertFalse(tools.between_stays_control())
+        self.client.post(url, {"assistant_form": "1", "assistant_between_stays_control": "on"})
         hub_store.clear()
-        self.assertTrue(tools.dashboard_control())
+        self.assertTrue(tools.between_stays_control())
         # A post without the card (another form) leaves it alone.
-        AppSetting.objects.filter(key="assistant_dashboard_control").update(value=False)
+        AppSetting.objects.filter(key="assistant_between_stays_control").update(value=False)
         hub_store.clear()
         self.client.post(url, {"units": "metric"})
         hub_store.clear()
-        self.assertFalse(tools.dashboard_control())
+        self.assertFalse(tools.between_stays_control())

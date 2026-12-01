@@ -15,6 +15,7 @@ def landing_page(request):
     mode = resolve_mode(request)
     card = lodge_card(mode)
     sections = tiles_for_mode(mode)
+    stay = current_stay(request)
 
     def holding(kind):
         return next((key for key, _, tiles in sections if any(t['kind'] == kind for t in tiles)), None)
@@ -25,8 +26,8 @@ def landing_page(request):
         'hub_card': card,
         # Status lines and quick actions, so they show without waiting on a poll.
         'hub_home': home_data(mode, timeout=PAGE_TIMEOUT),
-        # Without a card app, guests still get the plain welcome line.
-        'hub_welcome': welcome(current_stay(request)) if mode == GUEST and not card else None,
+        # Without a card app, staying guests still get the plain welcome line.
+        'hub_welcome': welcome(stay) if mode == GUEST and stay and not card else None,
         # It heads the pane with the lodge card, else the first pane.
         'hub_welcome_key': holding('lodge') or next((key for key, _, _ in sections), None),
         'hub_theme': home_theme(),

@@ -17,6 +17,34 @@ from hub.tests.test_hub import QUICK_PLUGINS
 from . import store
 from .models import AppSetting, AppState
 
+
+class AdminRoleMigrationTests(TestCase):
+    """0011 rewrites values saved while the roles were "owner" and "dashboard"."""
+
+    def test_rewrites_saved_values(self):
+        import importlib
+
+        from django.apps import apps
+
+        from .models import AssistantSwitch
+
+        migration = importlib.import_module("hub_settings.migrations.0011_admin_role")
+        AssistantSwitch.objects.create(enabled=False, source="owner", actor="stefan")
+        AssistantSwitch.objects.create(enabled=True, source="screen", actor="10.0.0.5")
+        AppSetting.objects.create(app_id="hub", key="quick", value={
+            "grouped": True, "pinned": [], "order": [],
+            "modes": {"lights": ["guest", "dashboard", "owner"], "announce": ["owner"], "x": ["dashboard"]}})
+        AppSetting.objects.create(app_id="hub", key="assistant_dashboard_control", value=False)
+        migration.forwards(apps, None)
+        self.assertEqual(sorted(AssistantSwitch.objects.values_list("source", flat=True)), ["admin", "screen"])
+        self.assertEqual(AppSetting.objects.get(key="quick").value["modes"],
+                         {"lights": ["guest", "admin"], "announce": ["admin"], "x": ["guest"]})
+        self.assertFalse(AppSetting.objects.filter(key="assistant_dashboard_control").exists())
+        self.assertIs(AppSetting.objects.get(key="assistant_between_stays_control").value, False)
+        # Running it again changes nothing.
+        migration.forwards(apps, None)
+        self.assertEqual(AppSetting.objects.get(key="quick").value["modes"]["lights"], ["guest", "admin"])
+
 DEMO = PluginSpec(
     id="demo",
     app="demo",
@@ -306,18 +334,18 @@ class QuickActionsPageTests(TestCase):
         self.assertContains(response, 'data-id="announce"')
         self.assertContains(response, 'data-key="lights/lock_up"')
         # Each app gets a checkbox per mode.
-        self.assertContains(response, 'data-mode="owner"', count=2)
+        self.assertContains(response, 'data-mode="admin"', count=2)
         self.assertNotContains(response, "No installed app offers quick actions")
 
     def test_save_keeps_known_values_and_only_narrowing_modes(self):
         self.client.force_login(self.staff)
         response = self.post(grouped=False, pinned=["lights/movie", "lights/movie", "nope/x"],
                              order=["lights", "ghost"],
-                             modes={"lights": ["guest", "dashboard", "owner"], "announce": ["owner", "bogus"],
-                                    "ghost": ["owner"]})
+                             modes={"lights": ["guest", "admin"], "announce": ["admin", "bogus"],
+                                    "ghost": ["admin"]})
         self.assertRedirects(response, self.url + "?saved=1")
         self.assertEqual(self.saved(), {"grouped": False, "pinned": ["lights/movie"], "order": ["lights"],
-                                        "modes": {"announce": ["owner"]}})
+                                        "modes": {"announce": ["admin"]}})
         page = self.client.get(self.url)
         self.assertContains(page, 'data-key="lights/movie" aria-label="Pin Movie" checked')
         self.assertContains(page, 'name="reset"')

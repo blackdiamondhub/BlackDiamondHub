@@ -12,7 +12,7 @@ from . import assistant_switch
 from .models import AppSetting
 from .views import _render, staff_page
 
-SOURCES = {"screen": "Home screen", "owner": "Owner", "mcp": "Owner (assistant tools)"}
+SOURCES = {"screen": "Home screen", "admin": "Admin", "mcp": "Admin (assistant tools)"}
 
 
 def describe(row):
@@ -32,7 +32,7 @@ def assistant(request):
     if request.method == "POST":
         on = request.POST.get("enabled")
         if on in ("true", "false"):
-            assistant_switch.set_enabled(on == "true", "owner", request.user.get_username(), "Settings")
+            assistant_switch.set_enabled(on == "true", "admin", request.user.get_username(), "Settings")
         touch = request.POST.get("touch")
         if touch in ("true", "false"):
             from hub.tools import TOUCH_CONFIRM

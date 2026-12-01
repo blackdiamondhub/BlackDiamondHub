@@ -1,7 +1,7 @@
 """Settings → Preferences: the household's standing preferences (``hub_settings.prefs``).
 
 The on/off switch (default off), the entries (add, edit, delete, delete all),
-who added each and when, and the apps that can read them. Owners only.
+who added each and when, and the apps that can read them. Admins only.
 """
 from django.shortcuts import redirect
 from django.urls import reverse

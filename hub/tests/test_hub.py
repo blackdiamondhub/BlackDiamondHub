@@ -12,7 +12,7 @@ from hub.context_processors import nav_title, stay_key
 from hub.loader import PluginError, load_plugins, validate
 from hub.modes import tiles_for_mode
 from hub.plugins import (
-    ALL_MODES, DASHBOARD, GUEST, ON, OWNER, OWNER_ONLY, WARN, Card, PluginSpec, Reading, Shortcut,
+    ALL_MODES, GUEST, ON, ADMIN, ADMIN_ONLY, WARN, Card, PluginSpec, Reading, Shortcut,
     Status, StatusRow, Stay, Tile, Action,
 )
 from hub.status import _status_value, current_stay, home_data
@@ -66,7 +66,7 @@ class TileModeTests(TestCase):
     plugins = (
         PluginSpec(id="wifi", app="wifi", tiles=(_tile(title="WiFi"),)),
         PluginSpec(id="vacation_mode", app="vacation_mode", tiles=(
-            _tile(title="Vacation", url_name="hub_settings_quick", modes=OWNER_ONLY),
+            _tile(title="Vacation", url_name="hub_settings_quick", modes=ADMIN_ONLY),
         )),
         PluginSpec(id="ghost", app="ghost", tiles=(_tile(title="Ghost", url_name="no_such_url"),)),
     )
@@ -85,18 +85,18 @@ class TileModeTests(TestCase):
     def save_layout(self, layout):
         AppSetting.objects.update_or_create(app_id="hub", key="home_layout", defaults={"value": layout})
 
-    def test_owner_only_tiles_are_hidden_from_other_modes(self):
+    def test_admin_only_tiles_are_hidden_from_guests(self):
         self.assertEqual(self.titles(GUEST), ["WiFi"])
-        self.assertEqual(self.titles(DASHBOARD), ["WiFi"])
-        self.assertEqual(self.titles(OWNER), ["Vacation", "WiFi"])
+        self.assertEqual(self.titles(GUEST), ["WiFi"])
+        self.assertEqual(self.titles(ADMIN), ["Vacation", "WiFi"])
 
     def test_tile_with_unknown_url_is_skipped(self):
-        self.assertNotIn("Ghost", self.titles(OWNER))
+        self.assertNotIn("Ghost", self.titles(ADMIN))
 
     def test_default_layout_leads_with_one_large_tile(self):
         def sizes(n):
             tiles = tuple(_tile(title=f"T{i}", order=i) for i in range(n))
-            items = self.sections(OWNER, (PluginSpec(id="a", app="a", tiles=tiles),))["more"]
+            items = self.sections(ADMIN, (PluginSpec(id="a", app="a", tiles=tiles),))["more"]
             return [t["size"] for t in items]
 
         self.assertEqual(sizes(1), ["l"])
@@ -104,7 +104,7 @@ class TileModeTests(TestCase):
         self.assertEqual(sizes(3), ["l", "m", "m"])
 
     def test_no_built_in_weather_and_a_lone_lodge_card_has_no_section(self):
-        sections = self.sections(OWNER)
+        sections = self.sections(ADMIN)
         self.assertNotIn("mountain", sections)
         self.assertNotIn("lodge", sections)
 
@@ -114,18 +114,18 @@ class TileModeTests(TestCase):
             {"id": "vacation_mode:hub_settings_quick", "size": "huge"},
             {"id": "gone:app", "size": "l"},
         ]})
-        items = self.sections(OWNER)["more"]
+        items = self.sections(ADMIN)["more"]
         self.assertEqual([(t["title"], t["size"]) for t in items], [("WiFi", "s"), ("Vacation", "m")])
 
     def test_tiles_missing_from_saved_layout_follow_it(self):
         self.save_layout({"more": [{"id": "wifi:hub_settings_location", "size": "m"}]})
-        self.assertEqual(self.titles(OWNER), ["WiFi", "Vacation"])
+        self.assertEqual(self.titles(ADMIN), ["WiFi", "Vacation"])
 
     def test_malformed_saved_layout_is_ignored(self):
         self.save_layout(["not", "a", "dict"])
-        self.assertEqual(self.titles(OWNER), ["Vacation", "WiFi"])
+        self.assertEqual(self.titles(ADMIN), ["Vacation", "WiFi"])
 
-    def groups(self, mode=OWNER, **kw):
+    def groups(self, mode=ADMIN, **kw):
         with override_settings(HUB_PLUGINS=self.plugins):
             return [(key, title, [t["id"] for t in items]) for key, title, items in tiles_for_mode(mode, **kw)]
 
@@ -204,7 +204,7 @@ class StayKeyTests(SimpleTestCase):
 
     def stay(self, guest="The Smiths", day=4):
         return {"guest": guest, "arrival": datetime(2027, 1, day, 23, tzinfo=timezone.utc),
-                "checkout": None, "owner": False}
+                "checkout": None, "admin": False}
 
     def test_no_stay_or_failed_lookup_gives_empty_key(self):
         self.assertEqual(self.key(None), "")
@@ -231,6 +231,22 @@ class StayKeyTests(SimpleTestCase):
                 self.assertNotIn("id", _fix_stay("stays", {**self.stay(), "id": bad}))
         self.assertEqual(_fix_stay("stays", {**self.stay(), "id": "9f1c"})["id"], "9f1c")
 
+    def test_stay_carries_the_legacy_admin_key_for_in_process_apps(self):
+        from broker.remote import _fix_stay
+        from hub.status import _stay_value
+        from bdh_sdk.stays import Stay
+
+        for old_sdk in (True, False):
+            with self.subTest(old_sdk=old_sdk):
+                raw = {k: v for k, v in self.stay().items() if k != "admin"}
+                raw["owner" if old_sdk else "admin"] = True
+                value = _fix_stay("stays", raw)
+                self.assertTrue(value["admin"])
+                self.assertTrue(value["owner"])
+        value = _stay_value(Stay(guest="Stefan", arrival=self.stay()["arrival"], admin=True))
+        self.assertTrue(value["admin"])
+        self.assertTrue(value["owner"])
+
 
 # Built-in pages stand in for app pages so these tests don't depend on which
 # apps a site installs in-process (Sun Peaks runs them all in containers).
@@ -251,7 +267,7 @@ class HomepageRegistryTests(TestCase):
 
     def test_homepage_renders_tiles_from_installed_plugins(self):
         response = self.client.get("/")
-        self.assertEqual(response.context["hub_mode"], DASHBOARD)
+        self.assertEqual(response.context["hub_mode"], GUEST)
         for href, icon in [
             ("/settings/location/", "loc/hub/icon.svg"),
             ("/settings/quick/", "quick/hub/icon.svg"),
@@ -261,30 +277,30 @@ class HomepageRegistryTests(TestCase):
 
     def test_home_button_shows_only_away_from_the_homepage(self):
         self.assertNotContains(self.client.get("/"), 'id="home-button"')
-        self.client.force_login(User.objects.create_user("owner", is_staff=True))
+        self.client.force_login(User.objects.create_user("admin", is_staff=True))
         response = self.client.get("/settings/location/")
         self.assertContains(response, 'id="home-button"')
         self.assertContains(response, '<div class="navhub-title">Settings</div>', html=False)
 
     def test_navbar_flags_drive_the_phone_layout(self):
         # base.html's phone CSS keys off these: is-home keeps the monogram and inline extras,
-        # is-owner moves Feedback into the avatar menu ("Send feedback").
+        # is-admin moves Feedback into the avatar menu ("Send feedback").
         home = self.client.get("/").content.decode()
         self.assertRegex(home, r'<nav class="navbar[^"]* is-home')
-        self.assertNotRegex(home, r'<nav class="navbar[^"]* is-owner')
+        self.assertNotRegex(home, r'<nav class="navbar[^"]* is-admin')
         self.assertNotIn('class="hub-menu-fb"', home)
-        self.client.force_login(User.objects.create_user("owner", is_staff=True))
+        self.client.force_login(User.objects.create_user("admin", is_staff=True))
         with patch("hub.feedback.container_enabled", return_value=True):
             app = self.client.get("/settings/location/").content.decode()
-        self.assertRegex(app, r'<nav class="navbar[^"]* is-owner')
+        self.assertRegex(app, r'<nav class="navbar[^"]* is-admin')
         self.assertNotRegex(app, r'<nav class="navbar[^"]* is-home')
         self.assertIn('class="hub-menu-fb"', app)
 
-    def test_signed_in_user_gets_owner_mode(self):
-        self.client.force_login(User.objects.create_user("owner"))
+    def test_signed_in_user_gets_admin_mode(self):
+        self.client.force_login(User.objects.create_user("admin"))
         response = self.client.get("/")
-        self.assertEqual(response.context["hub_mode"], OWNER)
-        self.assertContains(response, "mode-owner")
+        self.assertEqual(response.context["hub_mode"], ADMIN)
+        self.assertContains(response, "mode-admin")
 
 
 class HealthCheckTests(TestCase):
@@ -370,7 +386,7 @@ STATUS_PLUGINS = (
           shortcuts="hub.tests.test_hub.demo_shortcuts", run_shortcut="hub.tests.test_hub.demo_run"),
     _spec("flaky", status="hub.tests.test_hub.failing_status"),
     PluginSpec(id="hidden", app="hidden", status="hub.tests.test_hub.ok_status",
-               tiles=(_tile(title="Hidden", modes=OWNER_ONLY),)),
+               tiles=(_tile(title="Hidden", modes=ADMIN_ONLY),)),
 )
 
 
@@ -382,36 +398,36 @@ class HomeStatusTests(TestCase):
 
     def test_status_and_shortcuts_follow_mode(self):
         data = self.client.get("/hub/api/status/").json()
-        self.assertEqual(data["mode"], DASHBOARD)
+        self.assertEqual(data["mode"], GUEST)
         self.assertEqual(data["status"]["lights"]["text"], "3 lights on")
         self.assertEqual(data["status"]["lights"]["level"], ON)
         self.assertNotIn("hidden", data["status"])
         self.assertEqual([s["id"] for s in data["shortcuts"]], ["movie"])
         self.assertEqual(data["shortcuts"][0]["url"], "/hub/api/shortcut/lights/movie/")
 
-        self.client.force_login(User.objects.create_user("owner"))
+        self.client.force_login(User.objects.create_user("admin"))
         data = self.client.get("/hub/api/status/").json()
         self.assertIn("hidden", data["status"])
         self.assertEqual({s["id"] for s in data["shortcuts"]}, {"movie", "lock_up"})
 
     def test_failed_hook_serves_last_good_value_as_stale(self):
-        self.assertFalse(home_data(DASHBOARD)["status"]["flaky"]["stale"])
+        self.assertFalse(home_data(GUEST)["status"]["flaky"]["stale"])
         cache.delete("hub:status:flaky")
         HOOK_STATE["fail"] = True
-        flaky = home_data(DASHBOARD)["status"]["flaky"]
+        flaky = home_data(GUEST)["status"]["flaky"]
         self.assertEqual(flaky["text"], "fine")
         self.assertTrue(flaky["stale"])
 
     def test_failed_hook_without_history_is_left_out(self):
         HOOK_STATE["fail"] = True
-        self.assertNotIn("flaky", home_data(DASHBOARD)["status"])
+        self.assertNotIn("flaky", home_data(GUEST)["status"])
 
     def test_mode_aware_hook_is_called_and_cached_per_mode(self):
         plugins = (_spec("cams", status="hub.tests.test_hub.mode_status"),)
         with override_settings(HUB_PLUGINS=plugins):
-            self.assertEqual(home_data(DASHBOARD)["status"]["cams"]["text"], "dashboard view")
-            self.assertEqual(home_data(OWNER)["status"]["cams"]["text"], "owner view")
-            self.assertEqual(home_data(DASHBOARD)["status"]["cams"]["text"], "dashboard view")
+            self.assertEqual(home_data(GUEST)["status"]["cams"]["text"], "guest view")
+            self.assertEqual(home_data(ADMIN)["status"]["cams"]["text"], "admin view")
+            self.assertEqual(home_data(GUEST)["status"]["cams"]["text"], "guest view")
 
     def test_slow_hook_does_not_block_the_homepage(self):
         HOOK_STATE["release"] = threading.Event()
@@ -419,7 +435,7 @@ class HomeStatusTests(TestCase):
         try:
             with override_settings(HUB_PLUGINS=plugins):
                 started = time.monotonic()
-                data = home_data(DASHBOARD, timeout=0.2)
+                data = home_data(GUEST, timeout=0.2)
             self.assertLess(time.monotonic() - started, 2)
             self.assertNotIn("slow", data["status"])
             self.assertTrue(data["refreshing"])
@@ -436,35 +452,35 @@ class HomeStatusTests(TestCase):
     def test_slow_hook_serves_last_good_value_while_it_refreshes(self):
         plugins = (_spec("gated", status="hub.tests.test_hub.gated_status"),)
         with override_settings(HUB_PLUGINS=plugins):
-            self.assertFalse(home_data(DASHBOARD)["refreshing"])
+            self.assertFalse(home_data(GUEST)["refreshing"])
             cache.delete("hub:status:gated")  # expired
             HOOK_STATE.update(gate=threading.Event(), text="second")
             started = time.monotonic()
-            data = home_data(DASHBOARD)
+            data = home_data(GUEST)
             self.assertLess(time.monotonic() - started, 2)
             self.assertEqual(data["status"]["gated"]["text"], "first")
             self.assertFalse(data["status"]["gated"]["stale"])
             self.assertTrue(data["refreshing"])
 
             self._wait_for_refresh("gated")
-            data = home_data(DASHBOARD)
+            data = home_data(GUEST)
             self.assertEqual(data["status"]["gated"]["text"], "second")
             self.assertFalse(data["refreshing"])
 
     def test_failed_background_refresh_marks_last_good_value_stale(self):
         plugins = (_spec("gated", status="hub.tests.test_hub.gated_status"),)
         with override_settings(HUB_PLUGINS=plugins):
-            home_data(DASHBOARD)
+            home_data(GUEST)
             cache.delete("hub:status:gated")
             HOOK_STATE.update(gate=threading.Event(), gate_fails=True)
-            home_data(DASHBOARD)
+            home_data(GUEST)
             HOOK_STATE["gate"].set()
             deadline = time.monotonic() + 5
             while cache.get("hub:status:gated:failed") is None and time.monotonic() < deadline:
                 time.sleep(0.02)
             HOOK_STATE["gate"] = threading.Event()  # the retry is slow too
             try:
-                gated = home_data(DASHBOARD)["status"]["gated"]
+                gated = home_data(GUEST)["status"]["gated"]
                 self.assertEqual(gated["text"], "first")
                 self.assertTrue(gated["stale"])
             finally:
@@ -491,18 +507,18 @@ class ShortcutApiTests(TestCase):
         self.assertEqual(HOOK_STATE["ran"], ["movie"])
 
     def test_running_shortcut_refreshes_status_and_shortcuts(self):
-        home_data(DASHBOARD)
+        home_data(GUEST)
         self.assertIsNotNone(cache.get("hub:shortcuts:lights"))
         self.client.post("/hub/api/shortcut/lights/movie/")
         self.assertIsNone(cache.get("hub:status:lights"))
         self.assertIsNone(cache.get("hub:shortcuts:lights"))
 
-    def test_owner_only_shortcut_needs_sign_in(self):
+    def test_admin_only_shortcut_needs_sign_in(self):
         response = self.client.post("/hub/api/shortcut/lights/lock_up/")
         self.assertEqual(response.status_code, 404)
         self.assertNotIn("ran", HOOK_STATE)
 
-        self.client.force_login(User.objects.create_user("owner"))
+        self.client.force_login(User.objects.create_user("admin"))
         response = self.client.post("/hub/api/shortcut/lights/lock_up/")
         self.assertEqual(response.status_code, 200)
 
@@ -547,7 +563,7 @@ class QuickBarPrefsTests(TestCase):
     def save(self, **value):
         AppSetting.objects.update_or_create(app_id="hub", key="quick", defaults={"value": value})
 
-    def bar(self, mode=DASHBOARD):
+    def bar(self, mode=GUEST):
         data = home_data(mode)
         return data, [(s["plugin"], s["id"], s["pinned"]) for s in data["shortcuts"]]
 
@@ -564,12 +580,13 @@ class QuickBarPrefsTests(TestCase):
         self.assertEqual(bar, [("lights", "movie", True), ("announce", "dinner", False)])
 
     def test_app_mode_restriction_hides_and_blocks_buttons(self):
+        # Saved before 0.57: "owner" still means admin.
         self.save(modes={"lights": ["owner"]})
         self.assertEqual(self.bar()[1], [("announce", "dinner", False)])
         self.assertEqual(self.client.post("/hub/api/shortcut/lights/movie/").status_code, 404)
         self.assertNotIn("ran", HOOK_STATE)
 
-        self.client.force_login(User.objects.create_user("owner"))
+        self.client.force_login(User.objects.create_user("admin"))
         self.assertEqual(self.client.post("/hub/api/shortcut/lights/movie/").status_code, 200)
 
     def test_malformed_saved_value_falls_back_to_defaults(self):
@@ -603,7 +620,7 @@ ROWS_PLUGINS = (
 
 class StatusRowsValueTests(SimpleTestCase):
     def test_rows_actions_and_refresh_are_serialized(self):
-        value = _status_value(rows_status(DASHBOARD))
+        value = _status_value(rows_status(GUEST))
         self.assertEqual(value["rows"][0], {
             "id": "kitchen", "title": "Kitchen", "detail": "Song – Artist",
             "image": "https://art.example/a.jpg", "dimmed": False,
@@ -673,13 +690,13 @@ class StatusActionApiTests(TestCase):
         self.assertEqual(response.json(), {"ok": True, "message": "Paused"})
         self.client.post("/hub/api/action/music/", {"row": "", "action": "pause_all"})
         self.assertEqual(HOOK_STATE["acted"],
-                         [("kitchen", "next", DASHBOARD), ("", "pause_all", DASHBOARD)])
+                         [("kitchen", "next", GUEST), ("", "pause_all", GUEST)])
 
     def test_action_refreshes_status(self):
-        home_data(DASHBOARD)
+        home_data(GUEST)
         calls = HOOK_STATE["status_calls"]
         self.client.post("/hub/api/action/music/", {"row": "kitchen", "action": "pause"})
-        home_data(DASHBOARD)
+        home_data(GUEST)
         self.assertEqual(HOOK_STATE["status_calls"], calls + 1)
 
     def test_unoffered_action_is_404(self):
@@ -740,13 +757,13 @@ class HubUnitsApiTests(TestCase):
         self.assertIsNone(self.saved())
 
     def test_change_refreshes_cached_status(self):
-        home_data(DASHBOARD)
+        home_data(GUEST)
         calls = HOOK_STATE["status_calls"]
         self.client.post("/hub/api/units/", {"units": "metric"})
-        home_data(DASHBOARD)
+        home_data(GUEST)
         self.assertEqual(HOOK_STATE["status_calls"], calls, "an unchanged value keeps the cache")
         self.client.post("/hub/api/units/", {"units": "imperial"})
-        home_data(DASHBOARD)
+        home_data(GUEST)
         self.assertEqual(HOOK_STATE["status_calls"], calls + 1)
 
 def demo_stay():
@@ -780,16 +797,16 @@ class StayModeTests(TestCase):
         self.assertContains(response, f"Checkout {c:%A}, {c:%b} {c.day} at 11 AM")
         self.assertEqual(self.client.get("/hub/api/status/").json()["mode"], GUEST)
 
-    def test_no_stay_is_dashboard_without_welcome(self):
+    def test_no_stay_is_guest_without_welcome(self):
         HOOK_STATE["stay"] = None
         response = self.client.get("/")
-        self.assertEqual(response.context["hub_mode"], DASHBOARD)
+        self.assertEqual(response.context["hub_mode"], GUEST)
         self.assertNotContains(response, "hub-welcome\"")
 
-    def test_owner_mode_wins_and_skips_welcome(self):
-        self.client.force_login(User.objects.create_user("owner"))
+    def test_admin_mode_wins_and_skips_welcome(self):
+        self.client.force_login(User.objects.create_user("admin"))
         response = self.client.get("/")
-        self.assertEqual(response.context["hub_mode"], OWNER)
+        self.assertEqual(response.context["hub_mode"], ADMIN)
         self.assertNotContains(response, "Welcome, The Smiths")
 
     def test_failed_hook_keeps_last_stay_until_checkout(self):
@@ -811,30 +828,50 @@ class StayModeTests(TestCase):
         HOOK_STATE["stay"] = "The Smiths"
         self.assertIsNone(current_stay())
 
-    @override_settings(HUB_OWNER_VISIT_USER="lodge")
-    def test_owner_visit_signs_the_hub_in(self):
+    @override_settings(HUB_ADMIN_STAY_USER="lodge")
+    def test_admin_stay_signs_the_hub_in(self):
         User.objects.create_user("lodge")
-        HOOK_STATE["stay"] = Stay("Owner visit", checkout=self.checkout, owner=True)
+        HOOK_STATE["stay"] = Stay("Household", checkout=self.checkout, admin=True)
         response = self.client.get("/")
-        self.assertEqual(response.context["hub_mode"], OWNER)
+        self.assertEqual(response.context["hub_mode"], ADMIN)
         self.assertEqual(response.context["user"].username, "lodge")
-        self.assertEqual(self.client.get("/hub/api/status/").json()["mode"], OWNER)
-        # Not remembered: the hub is back to the dashboard once the visit ends.
+        self.assertEqual(self.client.get("/hub/api/status/").json()["mode"], ADMIN)
+        # Not remembered: the hub is back to guest once the stay ends.
         cache.clear()
         HOOK_STATE["stay"] = None
-        self.assertEqual(self.client.get("/").context["hub_mode"], DASHBOARD)
+        self.assertEqual(self.client.get("/").context["hub_mode"], GUEST)
 
-    @override_settings(HUB_OWNER_VISIT_USER="lodge")
+    @override_settings(HUB_ADMIN_STAY_USER="lodge")
     def test_guest_stay_or_missing_user_does_not_sign_in(self):
         self.assertEqual(self.client.get("/").context["hub_mode"], GUEST)
-        HOOK_STATE["stay"] = Stay("Owner visit", checkout=self.checkout, owner=True)
+        HOOK_STATE["stay"] = Stay("Household", checkout=self.checkout, admin=True)
         cache.clear()
         self.assertEqual(self.client.get("/").context["hub_mode"], GUEST)
 
-    def test_owner_visit_without_setting_is_guest_mode(self):
+    def test_admin_stay_without_setting_is_guest_mode(self):
         User.objects.create_user("lodge")
-        HOOK_STATE["stay"] = Stay("Owner visit", checkout=self.checkout, owner=True)
+        HOOK_STATE["stay"] = Stay("Household", checkout=self.checkout, admin=True)
         self.assertEqual(self.client.get("/").context["hub_mode"], GUEST)
+
+    @override_settings(HUB_ADMIN_STAY_USER="lodge")
+    def test_legacy_owner_stay_still_signs_in(self):
+        # An app on an SDK before 0.57 reports the admin flag as "owner".
+        User.objects.create_user("lodge")
+        HOOK_STATE["stay"] = Stay("Household", checkout=self.checkout, admin=True)
+        self.assertEqual(self.client.get("/").context["hub_mode"], ADMIN)
+
+    def test_old_env_name_is_read_as_fallback(self):
+        import importlib
+        import os
+        from unittest import mock
+
+        from BlackDiamondHub import settings as hub_settings
+        with mock.patch.dict(os.environ, {"HUB_OWNER_VISIT_USER": "lodge"}):
+            os.environ.pop("HUB_ADMIN_STAY_USER", None)
+            self.assertEqual(importlib.reload(hub_settings).HUB_ADMIN_STAY_USER, "lodge")
+            with mock.patch.dict(os.environ, {"HUB_ADMIN_STAY_USER": "house"}):
+                self.assertEqual(importlib.reload(hub_settings).HUB_ADMIN_STAY_USER, "house")
+        importlib.reload(hub_settings)
 
 
 def demo_card():
@@ -860,7 +897,7 @@ class LodgeCardTests(TestCase):
             url_name="hub_settings_location", level=WARN,
         )
 
-    def test_card_with_alerts_and_link_for_dashboard_and_owner(self):
+    def test_card_with_alerts_and_link_between_stays(self):
         card = self.client.get("/hub/api/status/").json()["card"]
         self.assertEqual(card["title"], "Vacation mode")
         self.assertEqual(card["readings"], [{"label": "Inside", "value": 14.5, "unit": "C"}])
@@ -891,7 +928,7 @@ class CsrfSessionTests(TestCase):
 
     def setUp(self):
         self.client = Client(enforce_csrf_checks=True)
-        User.objects.create_user("owner", password="pw", is_staff=True, is_superuser=True)
+        User.objects.create_user("admin", password="pw", is_staff=True, is_superuser=True)
 
     def assertNoCsrfCookie(self, response):
         self.assertNotIn("csrftoken", response.cookies)
@@ -900,8 +937,8 @@ class CsrfSessionTests(TestCase):
     def test_login_and_logout_with_the_page_token(self):
         page = self.client.get("/accounts/login/")
         self.assertNoCsrfCookie(page)
-        self.assertEqual(self.client.post("/accounts/login/", {"username": "owner", "password": "pw"}).status_code, 403)
-        resp = self.client.post("/accounts/login/", {"username": "owner", "password": "pw",
+        self.assertEqual(self.client.post("/accounts/login/", {"username": "admin", "password": "pw"}).status_code, 403)
+        resp = self.client.post("/accounts/login/", {"username": "admin", "password": "pw",
                                                      "csrfmiddlewaretoken": page_token(page)})
         self.assertEqual(resp.status_code, 302)
         self.assertNoCsrfCookie(resp)
@@ -914,7 +951,7 @@ class CsrfSessionTests(TestCase):
     def test_admin_login(self):
         page = self.client.get("/admin/login/")
         self.assertNoCsrfCookie(page)
-        resp = self.client.post("/admin/login/", {"username": "owner", "password": "pw",
+        resp = self.client.post("/admin/login/", {"username": "admin", "password": "pw",
                                                   "csrfmiddlewaretoken": page_token(page), "next": "/admin/"})
         self.assertEqual(resp.status_code, 302)
         self.assertEqual(self.client.get("/admin/").status_code, 200)

@@ -18,7 +18,7 @@ from django.test import Client, TransactionTestCase, override_settings
 
 from broker.tests.base import auth, make_install, manifest
 from hub import alerts, assist, screens, tools
-from hub.plugins import ALL_MODES, DASHBOARD, GUEST, OWNER, OWNER_ONLY, PluginSpec
+from hub.plugins import ALL_MODES, GUEST, ADMIN, ADMIN_ONLY, PluginSpec
 from hub.tests.test_tools import PLUGINS, STATE, GatewayTestCase, Recorder, _tile
 from hub_settings.models import AppSetting
 
@@ -52,7 +52,7 @@ def pizza_run(tool_id, args):
 
 PIZZA = PluginSpec(id="pizza", app="pizza", tiles=(_tile("Pizza"),),
                    tools="hub.tests.test_assist.pizza_tools", run_tool="hub.tests.test_assist.pizza_run")
-SECRET = PluginSpec(id="secret", app="secret", tiles=(_tile("Secret", OWNER_ONLY),), assistant=False)
+SECRET = PluginSpec(id="secret", app="secret", tiles=(_tile("Secret", ADMIN_ONLY),), assistant=False)
 QUIET = PluginSpec(id="quiet", app="quiet", tiles=(_tile("Quiet"),), assistant=False)
 APPS = PLUGINS + (PIZZA, SECRET, QUIET)
 
@@ -171,39 +171,39 @@ class ModeTests(AssistTestCase):
         client.force_login(User.objects.create_user(f"u{uuid.uuid4().hex[:8]}", **kw))
         return client.session.session_key
 
-    def test_staff_screen_gets_owner_mode(self):
+    def test_staff_screen_gets_admin_mode(self):
         sid = self.screen("kitchen", session_key=self.signed_in(is_staff=True))
         opened, session = self.open(sid)
-        self.assertEqual(opened["mode"], OWNER)
+        self.assertEqual(opened["mode"], ADMIN)
         self.assertIn("heat__unlock", {t["name"] for t in tools.listing(tools.session_mode(session), session=session)})
         self.assertTrue(tools.call(session, "heat__set_temp", {"degrees": 20})["ok"])
-        self.assertEqual(STATE["calls"][-1][2], OWNER)
+        self.assertEqual(STATE["calls"][-1][2], ADMIN)
 
-    def test_signed_out_member_and_address_bound_screens_arent_owner(self):
-        self.start_stay(owner=True)
+    def test_signed_out_member_and_address_bound_screens_arent_admin(self):
+        self.start_stay(admin=True)
         for key in (None, self.signed_in(), self.signed_in(is_staff=True, is_active=False)):
             screens.reset()
             sid = self.screen("kitchen", session_key=key)
             opened, session = self.open(sid)
             self.assertEqual(opened["mode"], GUEST)
             self.assertFalse(tools.call(session, "heat__unlock", {})["ok"])
-        # Bound by address, even a staff screen stays non-owner.
+        # Bound by address, even a staff screen stays non-admin.
         screens.reset()
         self.screen("kitchen", session_key=self.signed_in(is_staff=True))
         opened, session = self.open(None, KITCHEN)
         self.assertTrue(opened["screen"])
         self.assertEqual(opened["mode"], GUEST)
 
-    def test_signing_out_drops_owner_mode_at_once(self):
+    def test_signing_out_drops_admin_mode_at_once(self):
         client = Client()
-        client.force_login(User.objects.create_user("owner", is_staff=True))
+        client.force_login(User.objects.create_user("admin", is_staff=True))
         sid = self.screen("kitchen", session_key=client.session.session_key)
         _opened, session = self.open(sid)
-        self.assertEqual(tools.session_mode(session), OWNER)
+        self.assertEqual(tools.session_mode(session), ADMIN)
         client.logout()
-        self.assertEqual(tools.session_mode(session), DASHBOARD)
+        self.assertEqual(tools.session_mode(session), GUEST)
         screens.gone("kitchen")
-        self.assertEqual(tools.session_mode(session), DASHBOARD)
+        self.assertEqual(tools.session_mode(session), GUEST)
 
 
 class ShowOpenTests(AssistTestCase):
@@ -270,9 +270,9 @@ class ShowOpenTests(AssistTestCase):
         reasons = [e["reason"] for t, e in rec.get() if t.endswith("/show")]
         self.assertEqual(reasons, ["no_screen", None, "rate_limited", None])
 
-    def test_owner_kind_never_drives_screens(self):
+    def test_admin_kind_never_drives_screens(self):
         self.screen("kitchen")
-        session = {"sid": "s1", "kind": tools.OWNER_KIND, "app": "voice", "bind": {"ip": KITCHEN}}
+        session = {"sid": "s1", "kind": tools.ADMIN_KIND, "app": "voice", "bind": {"ip": KITCHEN}}
         self.assertEqual(assist.push(session, "show", "/apps/pizza/_bare/x/", "pizza"), (False, "not_voice"))
         self.assertEqual(self.channel.sent, [])
 
@@ -316,7 +316,7 @@ def _token(session):
 class TouchTests(AssistTestCase):
     def test_touch_tools_need_a_tap_by_default(self):
         _opened, session = self.open(self.screen("kitchen"))
-        self.assertTrue(next(t for t in tools.listing(DASHBOARD, session=session) if t["name"] == "pizza__buy")["touch"])
+        self.assertTrue(next(t for t in tools.listing(GUEST, session=session) if t["name"] == "pizza__buy")["touch"])
         answer = tools.call(session, "pizza__buy", {})
         self.assertEqual((answer["ok"], answer[NEEDS_TOUCH]), (False, True))
         self.assertIn("Confirm", answer["error"])
@@ -325,7 +325,7 @@ class TouchTests(AssistTestCase):
         self.assertEqual(tools.call(session, "pizza__buy", {}), {"ok": True, "result": "ordered"})
 
     def test_settings_page_switch(self):
-        self.client.force_login(User.objects.create_user("owner", is_staff=True))
+        self.client.force_login(User.objects.create_user("admin", is_staff=True))
         with mock.patch("hub_settings.assistant_switch.installed", return_value=True):
             page = self.client.get("/settings/voice-assistant/")
             self.assertContains(page, "Voice purchases/actions need a tap: On")
@@ -340,28 +340,28 @@ class TouchTests(AssistTestCase):
 class OpenAppTests(AssistTestCase):
     def test_lists_only_visible_tiles_of_apps_in_the_assistant(self):
         _opened, unbound = self.open(None, None)
-        self.assertNotIn(tools.OPEN_APP_TOOL, tools.catalog(DASHBOARD, session=unbound))
+        self.assertNotIn(tools.OPEN_APP_TOOL, tools.catalog(GUEST, session=unbound))
         _opened, session = self.open(self.screen("kitchen"))
-        entry = tools.catalog(DASHBOARD, session=session)[tools.OPEN_APP_TOOL]
+        entry = tools.catalog(GUEST, session=session)[tools.OPEN_APP_TOOL]
         ids = entry["parameters"]["properties"]["app"]["enum"]
         apps = {i.split(":")[0] for i in ids}
         self.assertIn("pizza", apps)
         self.assertIn("lights", apps)
-        self.assertNotIn("alarm", apps)  # owner-only tile
+        self.assertNotIn("alarm", apps)  # admin-only tile
         self.assertNotIn("quiet", apps)  # assistant=False
         self.assertNotIn("secret", apps)
-        owner_entry = tools._open_app_entry(OWNER)
-        owner_apps = {i.split(":")[0] for i in owner_entry["parameters"]["properties"]["app"]["enum"]}
-        self.assertIn("alarm", owner_apps)
-        self.assertNotIn("secret", owner_apps)
+        admin_entry = tools._open_app_entry(ADMIN)
+        admin_apps = {i.split(":")[0] for i in admin_entry["parameters"]["properties"]["app"]["enum"]}
+        self.assertIn("alarm", admin_apps)
+        self.assertNotIn("secret", admin_apps)
 
     def test_opens_the_tile_url(self):
         _opened, session = self.open(self.screen("kitchen"))
-        tile = next(i for i in tools.app_tiles(DASHBOARD) if i.startswith("pizza:"))
+        tile = next(i for i in tools.app_tiles(GUEST) if i.startswith("pizza:"))
         answer = tools.call(session, tools.OPEN_APP_TOOL, {"app": tile})
         self.assertEqual(answer, {"ok": True, "result": "Opening Pizza.", "opened": True})
         [msg] = self.channel.to("kitchen")
-        self.assertEqual(assist.redeem(msg["ticket"], KITCHEN, None)[0], tools.app_tiles(DASHBOARD)[tile][2])
+        self.assertEqual(assist.redeem(msg["ticket"], KITCHEN, None)[0], tools.app_tiles(GUEST)[tile][2])
         self.assertFalse(tools.call(session, tools.OPEN_APP_TOOL, {"app": "alarm:hub_settings_location"})["ok"])
 
 

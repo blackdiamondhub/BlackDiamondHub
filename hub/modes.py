@@ -4,7 +4,7 @@ import re
 from django.conf import settings
 from django.urls import NoReverseMatch, reverse
 
-from .plugins import DASHBOARD, GUEST, OWNER, SECTIONS
+from .plugins import ADMIN, GUEST, SECTIONS
 from .site import section_titles
 
 
@@ -50,11 +50,13 @@ def _when(t):
 
 
 def resolve_mode(request) -> str:
+    """The viewer's role: ADMIN when signed in, else GUEST.
+
+    Whether a stay is in progress isn't a role: see :func:`stay_active`.
+    """
     if request.user.is_authenticated:
-        return OWNER
-    if stay_active(request):
-        return GUEST
-    return DASHBOARD
+        return ADMIN
+    return GUEST
 
 
 def plugins():

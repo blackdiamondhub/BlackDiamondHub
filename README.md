@@ -176,7 +176,7 @@ newer than it.
 
 ### Feedback
 
-The Feedback pill and modal in the top bar, and the owner menu's inbox link
+The Feedback pill and modal in the top bar, and the admin menu's inbox link
 and unread badge, come from `hub/feedback.py`. They use the
 [feedback container app](https://github.com/blackdiamondhub/bdh-app-feedback)
 when it is installed and enabled: the hub posts each message to the app
@@ -290,8 +290,8 @@ gets nothing, nothing can be added or changed, and existing entries are kept
 ("Delete all" removes them).
 
 When on, they are released only to the voice assistant in a conversation at a
-screen where an admin is signed in (owner mode) — never to guests, the
-dashboard or other callers. The assistant can read them and, after reading
+screen where an admin is signed in (admin mode) — never to guests or
+other callers. The assistant can read them and, after reading
 back what it will save, remember or forget one. Apps holding the
 **`prefs.read`** permission (approved at install, SDK 0.56+) receive them with
 their assistant tool calls in those conversations only (`run_tool(...,
@@ -301,7 +301,7 @@ the hub ends it, and the assistant audit events never contain preference text.
 ### Phone notifications
 
 Apps with the `notify.phone` permission (`bdh_sdk.notify.phone`, SDK 0.55+;
-broker op `notify.phone`) can push a message to the owner's phone through
+broker op `notify.phone`) can push a message to the admin's phone through
 [ntfy](https://ntfy.sh). Settings → Phone notifications (/settings/phone/,
 staff only) holds:
 

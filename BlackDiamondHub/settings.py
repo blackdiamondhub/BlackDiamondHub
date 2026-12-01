@@ -141,7 +141,7 @@ MCP_ALLOWED_NETS = [n.strip() for n in os.getenv('MCP_ALLOWED_NETS', '192.168.1.
                     if n.strip()]
 MCP_ALLOWED_ORIGINS = [o.strip() for o in os.getenv('MCP_ALLOWED_ORIGINS', '').split(',') if o.strip()]
 MCP_DENY_OWN = True
-# Setting keys ("<app>.<key>") whose values are meant for the owner, so the
+# Setting keys ("<app>.<key>") whose values are meant for the admin, so the
 # MCP scrubber leaves them in tool results (still scrubbed from logs and audit).
 MCP_SCRUB_EXEMPT = ['wifi.password']
 # Per-process hub log files (hub_mcp/logfiles.py), when BDH_PROCESS is set.
@@ -160,7 +160,7 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
-    'hub.owner_visit.OwnerVisitMiddleware',
+    'hub.admin_stay.AdminStayMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
@@ -327,10 +327,11 @@ SPOTIFY_CLIENT_SECRET = os.getenv('SPOTIFY_CLIENT_SECRET')
 SPOTIFY_REDIRECT_URI = f'{os.getenv("HOST")}/sonos_control/spotify/auth/callback/'
 SPOTIFY_SCOPE= ['user-read-recently-played', 'user-top-read', 'user-library-read']
 
-# During an owner visit (a stay marked owner) the hub acts as signed in as
-# this user. Blank turns automatic sign-in off. Use a non-staff account:
-# anyone on the LAN gets its access for the visit.
-HUB_OWNER_VISIT_USER = os.environ.get('HUB_OWNER_VISIT_USER', '')
+# During an admin stay (a stay its app marks admin) the hub acts as signed in
+# as this user. Blank turns automatic sign-in off. Use a non-staff account:
+# anyone on the LAN gets its access for the stay. HUB_OWNER_VISIT_USER is the
+# old name, still read when the new one isn't set.
+HUB_ADMIN_STAY_USER = os.environ.get('HUB_ADMIN_STAY_USER') or os.environ.get('HUB_OWNER_VISIT_USER', '')
 
 ############################################
 ### Security headers (internal LAN app)  ###

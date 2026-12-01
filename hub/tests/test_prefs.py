@@ -1,8 +1,8 @@
 """Household preferences through the assistant (hub_settings.prefs + hub.tools).
 
-The rule under test: preferences reach only an OWNER-mode voice session at a
-screen (an admin signed in there), only while switched on; never guest,
-dashboard, MCP or sessionless callers, never an app without ``prefs.read``
+The rule under test: preferences reach only an ADMIN-mode voice session at a
+screen (an admin signed in there), only while switched on; never guests
+(with or without a stay), MCP or sessionless callers, never an app without ``prefs.read``
 or outside the assistant's apps, never the audit stream.
 """
 import json
@@ -14,7 +14,7 @@ from django.test import Client, override_settings
 
 from broker.tests.base import auth, make_install, manifest
 from hub import screens, tools
-from hub.plugins import ALL_MODES, DASHBOARD, GUEST, OWNER, PluginSpec
+from hub.plugins import ALL_MODES, GUEST, ADMIN, PluginSpec
 from hub.tests.test_assist import APPS, KITCHEN, AssistTestCase
 from hub.tests.test_tools import STATE, Recorder, _tile
 from hub_settings import prefs
@@ -60,17 +60,17 @@ class PrefsTestCase(AssistTestCase):
         prefs.set_enabled(True)
         self.nuts = prefs.add(NUTS, "diet", "settings:stefan")
         prefs.add("No olives on pizza", "likes", "settings:stefan")
-        self.client_owner = None
+        self.client_admin = None
 
     def signed_in(self, is_staff=True, **kw):
         client = Client()
         client.force_login(User.objects.create_user(f"u{uuid.uuid4().hex[:8]}", is_staff=is_staff, **kw))
-        self.client_owner = client
+        self.client_admin = client
         return client.session.session_key
 
-    def owner_session(self):
+    def admin_session(self):
         _opened, session = self.open(self.screen("kitchen", session_key=self.signed_in()))
-        self.assertEqual(tools.session_mode(session), OWNER)
+        self.assertEqual(tools.session_mode(session), ADMIN)
         return session
 
     def names(self, session):
@@ -81,8 +81,8 @@ class PrefsTestCase(AssistTestCase):
 
 
 class GateTests(PrefsTestCase):
-    def test_owner_voice_session_at_a_screen_gets_the_tools(self):
-        session = self.owner_session()
+    def test_admin_voice_session_at_a_screen_gets_the_tools(self):
+        session = self.admin_session()
         self.assertTrue(PREF_TOOLS <= self.names(session))
         answer = tools.call(session, prefs.READ_TOOL, {})
         self.assertTrue(answer["ok"], answer)
@@ -91,12 +91,12 @@ class GateTests(PrefsTestCase):
         self.assertEqual([p["text"] for p in got["household_preferences"]], [NUTS, "No olives on pizza"])
         self.assertEqual(got["household_preferences"][0]["id"], self.nuts.pk)
 
-    def test_guest_dashboard_and_unbound_sessions_get_nothing(self):
+    def test_guest_and_unbound_sessions_get_nothing(self):
         cases = {
             # (a stay on?, the screen's login, bind by the screen's id?)
             "guest": (True, None, True),
             "guest, member signed in": (True, "member", True),
-            "dashboard": (False, None, True),
+            "guest between stays": (False, None, True),
             "inactive staff": (False, "inactive", True),
             "staff screen bound by address": (False, "staff", False),
             "no screen": (False, None, None),
@@ -110,7 +110,7 @@ class GateTests(PrefsTestCase):
             sid = self.screen("kitchen", session_key=key) if by_id is not None else None
             session = self.open(sid if by_id else None, KITCHEN if by_id is not None else "10.9.9.9")[1]
             mode = tools.session_mode(session)
-            self.assertNotEqual(mode, OWNER, name)
+            self.assertNotEqual(mode, ADMIN, name)
             self.assertFalse(PREF_TOOLS & self.names(session), name)
             for tool in prefs.TOOLS:
                 self.assertFalse(tools.call(session, tool, {"text": "x", "kind": "diet", "id": 1})["ok"], name)
@@ -119,23 +119,23 @@ class GateTests(PrefsTestCase):
         self.assertEqual(STATE["menu"], [None] * len(cases))
         self.assertEqual(Preference.objects.count(), 2)
 
-    def test_mcp_owner_kind_and_sessionless_listing_get_nothing(self):
-        session = {"sid": "mcp1", "kind": tools.OWNER_KIND, "app": "mcp", "bind": None}
-        self.assertEqual(tools.session_mode(session), OWNER)
-        self.assertFalse(PREF_TOOLS & set(tools.catalog(OWNER, session=session)))
-        self.assertFalse(PREF_TOOLS & set(tools.catalog(OWNER)))
-        self.assertIsNone(prefs.for_app(session, OWNER, "menu"))
+    def test_mcp_admin_kind_and_sessionless_listing_get_nothing(self):
+        session = {"sid": "mcp1", "kind": tools.ADMIN_KIND, "app": "mcp", "bind": None}
+        self.assertEqual(tools.session_mode(session), ADMIN)
+        self.assertFalse(PREF_TOOLS & set(tools.catalog(ADMIN, session=session)))
+        self.assertFalse(PREF_TOOLS & set(tools.catalog(ADMIN)))
+        self.assertIsNone(prefs.for_app(session, ADMIN, "menu"))
         tools.call(session, "menu__suggest", {})
         self.assertEqual(STATE["menu"], [None])
         # The staff tool listing page has no session either.
-        self.client.force_login(User.objects.create_user("owner", is_staff=True))
+        self.client.force_login(User.objects.create_user("admin", is_staff=True))
         listed = {t["name"] for t in self.client.get("/hub/api/tools/").json()["tools"]}
         self.assertIn("menu__suggest", listed)
         self.assertFalse(PREF_TOOLS & listed)
 
     def test_switched_off(self):
         prefs.set_enabled(False)
-        session = self.owner_session()
+        session = self.admin_session()
         self.assertFalse(PREF_TOOLS & self.names(session))
         self.assertFalse(tools.call(session, prefs.READ_TOOL, {})["ok"])
         tools.call(session, "menu__suggest", {})
@@ -150,15 +150,15 @@ class GateTests(PrefsTestCase):
 
 
 class PushTests(PrefsTestCase):
-    def test_app_with_the_grant_gets_them_in_owner_sessions(self):
-        session = self.owner_session()
+    def test_app_with_the_grant_gets_them_in_admin_sessions(self):
+        session = self.admin_session()
         answer = tools.call(session, "menu__suggest", {})
         self.assertTrue(answer["ok"])
         [pushed] = STATE["menu"]
         self.assertEqual(pushed, [{"text": NUTS, "kind": "diet"}, {"text": "No olives on pizza", "kind": "likes"}])
 
     def test_no_grant_not_chosen_or_old_hook_gets_nothing(self):
-        session = self.owner_session()
+        session = self.admin_session()
         # Requested but not approved.
         self.menu.granted_permissions = []
         self.menu.save()
@@ -167,14 +167,14 @@ class PushTests(PrefsTestCase):
         self.menu.save()
         # Not one of the assistant's apps: no tools at all, nothing pushed.
         self.allow("menu")
-        self.assertIsNone(prefs.for_app(session, OWNER, "old"))
+        self.assertIsNone(prefs.for_app(session, ADMIN, "old"))
         self.allow("lights", "heat", "stays", "pizza", "menu", "old")
         # An app whose hook doesn't take ``prefs`` still works.
         self.assertTrue(tools.call(session, "old__suggest", {})["ok"])
         self.assertEqual(STATE["old"], ["suggest"])
         self.assertEqual(STATE["menu"], [None])
         # An in-process app has no install, so no grant.
-        self.assertIsNone(prefs.for_app(session, OWNER, "pizza"))
+        self.assertIsNone(prefs.for_app(session, ADMIN, "pizza"))
         # And with no entries there's nothing to push.
         prefs.delete_all()
         tools.call(session, "menu__suggest", {})
@@ -192,15 +192,15 @@ class PushTests(PrefsTestCase):
         run = remote.hook("remote:menu:run_tool")
         with mock.patch("broker.remote.call_hook", side_effect=hook):
             run("suggest", {}, mode=GUEST)
-            run("suggest", {}, mode=OWNER, prefs=[{"text": NUTS, "kind": "diet"}])
+            run("suggest", {}, mode=ADMIN, prefs=[{"text": NUTS, "kind": "diet"}])
         self.assertIsNone(calls[0]["prefs"])
         self.assertEqual(calls[1]["prefs"], [{"text": NUTS, "kind": "diet"}])
 
 
 class VoiceWriteTests(PrefsTestCase):
     def test_remember_and_forget(self):
-        session = self.owner_session()
-        user = User.objects.get(pk=self.client_owner.session["_auth_user_id"])
+        session = self.admin_session()
+        user = User.objects.get(pk=self.client_admin.session["_auth_user_id"])
         answer = tools.call(session, prefs.REMEMBER_TOOL, {"text": "  Hates   mushrooms ", "kind": "likes"})
         self.assertTrue(answer["ok"], answer)
         pref = Preference.objects.get(pk=answer["result"]["saved"]["id"])
@@ -215,7 +215,7 @@ class VoiceWriteTests(PrefsTestCase):
         self.assertFalse(tools.call(session, prefs.FORGET_TOOL, {"id": pref.pk})["ok"])
 
     def test_writes_need_confirmation_but_not_touch(self):
-        catalog = tools.catalog(OWNER, session=self.owner_session())
+        catalog = tools.catalog(ADMIN, session=self.admin_session())
         for name in (prefs.REMEMBER_TOOL, prefs.FORGET_TOOL):
             self.assertTrue(catalog[name]["confirm"])
             self.assertFalse(catalog[name].get("touch"))
@@ -224,26 +224,26 @@ class VoiceWriteTests(PrefsTestCase):
 
 class DemotionTests(PrefsTestCase):
     def test_signing_out_mid_conversation_ends_a_session_that_had_them(self):
-        session = self.owner_session()
+        session = self.admin_session()
         self.assertTrue(tools.call(session, prefs.READ_TOOL, {})["ok"])
-        self.client_owner.logout()
-        self.assertEqual(tools.session_mode(session), DASHBOARD)
+        self.client_admin.logout()
+        self.assertEqual(tools.session_mode(session), GUEST)
         with self.assertRaises(tools.BadSession):
             tools.call(session, "hub__status", {})
         with self.assertRaises(tools.BadSession):
             tools.load_session(self.token, "voice")
 
     def test_switching_off_mid_conversation_ends_it_too(self):
-        session = self.owner_session()
+        session = self.admin_session()
         tools.call(session, "menu__suggest", {})
         prefs.set_enabled(False)
         with self.assertRaises(tools.BadSession):
             tools.check_session(session, tools.session_mode(session))
 
     def test_a_session_that_never_got_them_carries_on(self):
-        session = self.owner_session()
+        session = self.admin_session()
         tools.call(session, "hub__status", {})
-        self.client_owner.logout()
+        self.client_admin.logout()
         self.assertTrue(tools.call(session, "hub__status", {})["ok"])
 
     def open(self, screen=None, display=KITCHEN):
@@ -270,7 +270,7 @@ class BrokerDemotionTests(PrefsTestCase):
         self.assertTrue(PREF_TOOLS <= listed)
         resp = self.rpc("tools.call", {"token": token, "name": prefs.READ_TOOL, "args": {}})
         self.assertEqual(resp.json()["result"]["result"]["household_preferences"][0]["text"], NUTS)
-        self.client_owner.logout()
+        self.client_admin.logout()
         for op, payload in (("tools.list", {"token": token}),
                             ("tools.call", {"token": token, "name": "hub__status", "args": {}})):
             resp = self.rpc(op, payload)
@@ -279,9 +279,9 @@ class BrokerDemotionTests(PrefsTestCase):
 
 
 class AuditTests(PrefsTestCase):
-    def test_owner_session_events_never_carry_preference_text(self):
+    def test_admin_session_events_never_carry_preference_text(self):
         rec = Recorder(self)
-        session = self.owner_session()
+        session = self.admin_session()
         tools.call(session, prefs.READ_TOOL, {})
         tools.call(session, prefs.REMEMBER_TOOL, {"text": "Allergic to shellfish", "kind": "diet"})
         tools.call(session, "menu__suggest", {})
@@ -309,9 +309,9 @@ class AuditTests(PrefsTestCase):
 
     def test_the_demotion_event_says_why_without_details(self):
         rec = Recorder(self)
-        session = self.owner_session()
+        session = self.admin_session()
         tools.call(session, prefs.READ_TOOL, {})
-        self.client_owner.logout()
+        self.client_admin.logout()
         with self.assertRaises(tools.BadSession):
             tools.call(session, "heat__get_temp", {"room": "loft"})
         last = [d for t, d in rec.get() if t.endswith("/call")][-1]
