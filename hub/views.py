@@ -148,14 +148,25 @@ def tools_list(request):
 def assist_page(request, ticket):
     """Redeem an assistant show/open ticket (``hub.assist``): once, from the
     screen it was pushed to, while the conversation is on. Redirects to the
-    page, which then loads with this screen's own sign-in."""
+    page, which then loads with this screen's own sign-in.
+
+    A refused ticket answers the popup frame (``show``) with a bare 410/404,
+    but a whole-page ``open`` (``?nav=1``) is sent back to the page it came
+    from, so a screen is never left on a blank error page."""
     from django.http import HttpResponseRedirect
+    from django.utils.http import url_has_allowed_host_and_scheme
 
     from . import assist
 
     url, why = assist.redeem(ticket, request.META.get("REMOTE_ADDR"), request.session.session_key)
     if url is None:
-        return HttpResponse(status=410 if why in ("ended", "expired") else 404)
+        if request.GET.get("nav") != "1":
+            return HttpResponse(status=410 if why in ("ended", "expired") else 404)
+        back = request.META.get("HTTP_REFERER", "")
+        safe = url_has_allowed_host_and_scheme(back, {request.get_host()}, request.is_secure())
+        if not safe or "/hub/api/assist/" in back:
+            back = "/"
+        return HttpResponseRedirect(back)
     response = HttpResponseRedirect(url)
     response["Referrer-Policy"] = "no-referrer"
     return response

@@ -184,7 +184,7 @@
         if (typeof msg.ticket !== 'string' || !TICKET.test(msg.ticket)) return;
         const url = '/hub/api/assist/' + msg.ticket + '/';
         if (msg.action === 'open') {
-            location.assign(url);
+            location.assign(url + '?nav=1');
         } else if (msg.action === 'show') {
             show({app: 'hub', key: 'assist:' + String(msg.sid || ''), title: String(msg.title || ''),
                   embed_url: url, ttl: msg.ttl || 120, quiet: true});
