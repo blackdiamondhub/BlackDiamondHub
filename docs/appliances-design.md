@@ -1,6 +1,8 @@
-# BDH appliances: connectors, health and history — design v2
+# BDH appliances: connectors, health and history — design v3
 
-Status: draft (v2, 2026-12-01; after a rubber-duck review by gpt-6.2-sol). Not yet implemented.
+Status: draft (v3, 2026-12-01). v2 followed a rubber-duck review by gpt-6.2-sol; v3 settles the
+open questions (direct ESPHome source, incident grouping, % hot water) and adds calm
+maintenance handling with how-to QR links. Not yet implemented.
 Owner: Stefan.
 Repos: bdh-sdk, BlackDiamondHub (hub/broker), bdh-app-catalog, bdh-app-stays,
 bdh-app-vacation-mode, new `bdh-connector-rheem-hpwh`.
@@ -43,7 +45,8 @@ Goals
   never as "good".
 
 Non-goals (for now)
-- Replacing Home Assistant. HA stays the main data source and control path.
+- Replacing Home Assistant. HA stays in place for everything else; for devices with a local API
+  (ESPHome) the hub reads them directly and falls back to HA (§5.1).
 - A general automation engine.
 - Letting the AI notify or control anything (§8.4).
 - Cloud or remote access.
@@ -55,7 +58,7 @@ Non-goals (for now)
 | **Connector** | An installable package (a BDH app of `kind="connector"`) that knows a vendor or model family: how to read it, how to control it, and what its data means. One connector can serve many appliances. |
 | **Appliance** | One physical thing (water heater, freezer, generator, heat pump, valve). Belongs to exactly one connector. |
 | **Appliance type** | A versioned SDK schema (`water_heater/1`, …) listing standard sensors and controls, so other code can use any water heater without knowing the vendor. |
-| **Mapping** | The hub-owned, owner-approved binding from an appliance to exact HA entities (§10.1). It is the authorization boundary. |
+| **Mapping** | The hub-owned, owner-approved binding from an appliance to exact HA entities and/or ESPHome native-API entities (§5.1, §10.1). It is the authorization boundary. |
 | **Sensor / control** | A typed value or typed action with a stable id within the appliance. |
 | **Signal** | A finding a connector raises from its own logic (a decoded alarm code, `cop_drift`). |
 | **Incident** | A hub-owned problem with a lifecycle (§8.2), raised by a rule or signal. Deliveries (screen, phone) are tracked separately. |
@@ -179,8 +182,8 @@ alone.
 
 ### UC7 A guest asks why the water is cold
 
-1. The assistant's guest-safe `appliance_status` returns the guest projection: "Hot water is
-   recovering after heavy use, about 40 minutes to full." No codes or maintenance.
+1. The assistant's guest-safe `appliance_status` returns the guest projection: "Hot water is at
+   35% and recovering after heavy use, about 40 minutes to full." No codes or maintenance.
 2. A later milestone may add an owner-enabled guest **boost**, enforced server-side:
    - only during an active stay;
    - a cooldown;
@@ -192,7 +195,7 @@ alone.
 ## 5. Architecture
 
 ```
-         HA (ESPHome, cloud integrations)          direct device APIs (later)
+         HA (fallback, cloud integrations)         direct device APIs (ESPHome native API)
                  │  mapped reads/writes only                   │
                  ▼                                             ▼
    ┌──────────── hub: HA access via mapping (§10.1), freshness, command dispatch ─────────────┐
@@ -220,6 +223,31 @@ alone.
 - **The hub owns shared state:** registry, incidents, plan, intents, verdicts, history. A
   connector can crash or be removed without losing any of it.
 - **Connectors never call each other.**
+
+### 5.1 Sources: direct ESPHome first, HA as fallback
+
+Verified 2026-12-01: the Sun Peaks board (`econet-hpwh`, 192.168.10.28, ESPHome 2025.7.4,
+esphome-econet v3.0.2) answers the ESPHome native API on TCP 6053. A second client connected
+from builder.mi alongside HA and got 42 entities, 6 services and 38 states within 5 s. The web
+server (port 80) is off.
+
+- **The hub owns the device connection**, not the connector. A mapping can bind a role to a
+  native-API entity (by ESPHome object id) as well as to an HA entity; the same enforcement,
+  freshness and command dispatch apply to both.
+- **Primary = direct, fallback = HA.** Reads come from the native API while it's connected. If it
+  drops for more than 60 s, the hub switches the mapping's reads to the HA entities and marks the
+  source on every observation (`obs.source = esphome | ha`). Commands always go to one path per
+  appliance at a time, with readback on whichever source is live; a command is never sent on
+  both.
+- **Why direct:** sub-second updates, no dependency on HA restarts or upgrades (the EcoNet cloud
+  integration has already broken on an HA upgrade), and every value the firmware publishes rather
+  than what an integration chose to expose.
+- **Encryption is a prerequisite.** The board has no API encryption key today, so anything on the
+  BDL LAN can read and control it. Before Beta 1 the board is reflashed (OTA) with an
+  `api: encryption: key:` from the hub's secret store, and HA's ESPHome entry is updated with the
+  same key. The hub refuses unencrypted native-API mappings unless the owner explicitly accepts the
+  risk.
+- ESPHome supports several API clients at once, so HA keeps working unchanged.
 
 ## 6. SDK surface (sketch)
 
@@ -314,7 +342,9 @@ and every delivery belong to the hub.
     *check* incident "Not hearing from the water heater since 14:05".
   - Stale data never counts as good and never authorizes a write.
 - **Deterministic floor.** Alarm codes decode through the pack's catalogue:
-  `{class: reminder | warning | fault, meaning, action}`.
+  `{class: reminder | warning | fault, meaning, action, howto?}`.
+  - A *reminder* (routine maintenance such as S131) never raises the verdict above *check* and
+    is shown as maintenance, not as a problem (§8.5).
   - An active *fault* sets the verdict floor to *problem*.
   - An open incident from a rule sets the floor to its severity.
   - Nothing else (AI included) can lower the verdict below the floor.
@@ -341,6 +371,24 @@ and every delivery belong to the hub.
 - Acknowledging stops repeats but **doesn't resolve**. A hazard stays visible on the page and
   card until its condition clears, and it is re-notified if it worsens.
 
+**Grouping** (keeps one problem from turning into a stream of alerts)
+- **One open incident per appliance per condition family**: `offline`, `not_heating`,
+  `vendor_alarm`, `maintenance`, `readiness`, … New symptoms in the same family attach to the
+  open incident as evidence instead of opening new ones.
+- **Root causes absorb their symptoms.** The pack declares precedence: `offline` hides every
+  other family for that appliance; a vendor alarm (e.g. T132) hides the derived symptoms it
+  explains ("tank cold", "element running a lot"). The hidden symptoms stay in the incident's
+  timeline.
+- **Shared causes across appliances.** When ≥2 appliances open `offline` within 2 min, the hub
+  looks for a shared dependency it can prove: the same source (HA instance, ESPHome network
+  segment), or a `generator` / utility signal (UC3). If it finds one it opens a single parent
+  incident and links the children; otherwise the parent says "cause unknown". Explicit dependency
+  modelling (switch, circuit) waits until we have a second appliance that needs it.
+- **Phone pushes happen only on open, on a severity increase, or as a 24 h reminder** for an
+  unacknowledged *problem*. Attaching evidence or a child only updates the card.
+- **Closing needs 30 min clear** (per-family override in the pack), so a flapping sensor doesn't
+  open and close incidents.
+
 **Deliveries** are rows in a durable outbox, with one idempotency key per scheduled send:
 `(incident, channel, sequence)`.
 - They survive restarts and have bounded retries.
@@ -350,6 +398,7 @@ and every delivery belong to the hub.
 
 | Severity | Where it shows | Phone | Repeats until acknowledged |
 |---|---|---|---|
+| maintenance | page + card note (not a warning colour) | no; weekly summary only | none |
 | check | page + card badge | once per incident | none (weekly summary lists it) |
 | problem | page + screen alert when someone's home | yes | every 4 h |
 | critical (freeze, leak) | everything, spoken, night window ignored | yes | every 30 min |
@@ -365,11 +414,17 @@ and every delivery belong to the hub.
 
 Only measurements whose physics hold up are used:
 
-- **Tank energy proxy:** heat stored is estimated from the upper and lower probes with a
-  stratification model calibrated on this unit (fit against full-recovery events).
-  - The model's uncertainty is reported with the estimate.
-  - Two probes can't give exact whole-tank energy, so all claims are stated as trends, not
-    absolutes.
+- **Tank energy proxy ("% hot water"):** heat stored is estimated from the upper and lower
+  probes and shown to people as a **percentage** (0% = tank at inlet temperature, 100% = whole
+  tank at setpoint). Never "showers left": usage varies too much per person to promise that.
+  - Start: a weighted blend of the two probes, `E = m·c·(w·T_upper + (1−w)·T_lower − T_inlet)`,
+    with `w` initially 0.5.
+  - Calibrate `w` per unit against energy we *know* went in: element runs (≈5.4 kW, efficiency
+    ≈1) and compressor-only, no-draw windows. Fit `w` so ΔE matches input; refit monthly.
+  - No vendor curve is assumed (Rheem doesn't publish one).
+  - The model's uncertainty is reported with the estimate (e.g. "about 60%").
+  - Two probes can't give exact whole-tank energy, so baselines use it as a trend, not an
+    absolute.
 - **Recovery COP:** measured only in **qualifying windows**: compressor on, element off, no
   draw (proxy not falling), fresh data throughout, ≥30 min. It's computed as Δproxy ÷ the
   integrated electrical energy over the same window, binned by room temperature.
@@ -409,6 +464,36 @@ Only measurements whose physics hold up are used:
   synthetic element-failure and stale-sensor cases must not read as healthy.
 
 ### 8.5 Maintenance
+
+**Routine maintenance is not an emergency.** The goal is that an owner who knows nothing about
+heat pump water heaters reads it, isn't worried, and knows exactly what to do.
+- **Tone:** maintenance items use their own `maintenance` severity: neutral colour, no alert
+  sound, no phone push (the weekly summary mentions them), and wording that says the appliance is
+  fine: "Routine maintenance: the air filter is due for a rinse. The heater is working normally."
+  The verdict stays *good* unless there's evidence of an effect.
+- **Escalate on evidence, not on time.** A reminder only becomes a *check* if data shows an effect
+  (UC6: COP drifting with the filter overdue), and then the text says what changed.
+- **Explain the code.** Each catalogue entry says what the code is and isn't ("S131 is a runtime
+  timer, not a sensor; it appears every few months whether or not the filter is dirty").
+- **How-to links with a QR code.** Each maintenance entry in the pack carries `howto`: a title,
+  a short in-app step list, and a URL (the manufacturer's manual page or video). The card shows
+  the steps and a QR code so the owner can open the guide on their phone at the appliance. Packs
+  are reviewed; links are checked in CI (HTTP 200) and fall back to the in-app steps if dead.
+- **First test case:** the Sun Peaks heater's active S131 is left in place on purpose. When the
+  connector comes online it should show as a calm maintenance card with the filter how-to and QR.
+
+```yaml
+S131:
+  class: reminder
+  meaning: "Clean filter reminder (runtime timer)"
+  verdict_text: "Routine maintenance: the air filter is due for a rinse. The heater is working normally."
+  howto:
+    title: "Clean the air filter"
+    steps: ["Pull the filter out of the top of the unit", "Rinse with water, let it dry",
+            "Slide it back in", "Tap 'I cleaned the filter' below"]
+    url: "<Rheem ProTerra manual: filter cleaning>"
+  clears_with: alarm_reset   # owner action, verified (below)
+```
 
 **Logging maintenance and resetting the device are separate actions.**
 1. **I cleaned the filter** records the date in the maintenance log.
@@ -532,7 +617,9 @@ electric, vacation) and each revert rule needs a hardware test on the real unit 
 ## 11. UI and assistant
 
 - **Appliances page:** one card per appliance with the verdict colour, headline and "checked
-  14:05".
+  14:05". Water heaters also show **% hot water**.
+  - Maintenance items appear as a neutral "Maintenance" row with the how-to steps and QR code
+    (§8.5), separate from problems.
   - `unknown` shows as grey with "not hearing from it".
   - Tapping a card opens the explanation, the allowlisted actions (Clear reminder, Resume, Yes
     leave it…) and a collapsed *Details* with sensors, 7-day sparklines and the incident and
@@ -550,13 +637,18 @@ electric, vacation) and each revert rule needs a hardware test on the real unit 
 - SDK `appliances` and `water_heater/1`, plus `kind="connector"`.
 - Hub registry, the mapping picker and enforcement, freshness and `unknown`, the `bdh_history`
   DB with `obs` / aggregates / events / retention and backfill.
-- Rules engine with the deterministic floor; incidents with the delivery outbox (a tested phone
-  push and the weekly summary); the Appliances page.
-- Connector: decode, alarm catalogue, element-response check, draws.
+- Direct ESPHome source with HA fallback (§5.1), after the board is reflashed with an API
+  encryption key.
+- Rules engine with the deterministic floor; incidents with grouping and the delivery outbox (a
+  tested phone push and the weekly summary); the Appliances page.
+- Connector: decode, alarm catalogue with maintenance how-tos and QR, element-response check,
+  draws, uncalibrated % hot water (w = 0.5).
+- The existing S131 shows as a calm maintenance card (§8.5).
 - **Gates:**
   - replay Nov 27–29 → "good, heavy use";
   - a synthetic element failure → *problem*;
   - stale sensor → `unknown`;
+  - ESPHome drop → HA fallback within 60 s and back, with `obs.source` recorded;
   - HA restart and connector crash handled;
   - restore of the history DB tested;
   - backfill under live load.
@@ -575,21 +667,29 @@ electric, vacation) and each revert rule needs a hardware test on the real unit 
   - a second writer.
 
 **Beta 3: baselines and AI**
-- Calibrated tank proxy, qualifying windows, drift signals (UC6).
+- Calibrated tank proxy (fitted `w`), qualifying windows, drift signals (UC6).
 - Advisory AI review with replay tests; assistant tools.
 
-Later: other connectors (Arctic heat pumps, Generac, a freezer), incident grouping (UC3), freeze
-projection (UC4), guest boost (UC7).
+Later: other connectors (Arctic heat pumps, Generac, a freezer), cross-appliance grouping (UC3),
+freeze projection (UC4), guest boost (UC7).
 
-Everything ships as betas on BDL first; MI has no ESPHome water heater.
+Everything ships as betas on BDL (Sun Peaks) only. MI is out of scope for now.
 
-## 13. Open questions
+## 13. Decisions and open questions
 
-1. **Direct ESPHome API** as a fallback when HA is down: first check whether ESPHome accepts a
-   second native-API client alongside HA. Either way it's a second control path to keep
-   consistent with the mapping.
-2. **Incident grouping:** model shared dependencies (HA instance, network switch, power circuit)
-   explicitly, or start with "same HA instance unreachable" plus a generator or utility signal?
-3. **MI:** which appliances there have data worth a connector?
-4. **Stratification model:** fit per unit from data, or use a vendor-published curve if Rheem has
-   one?
+Decided in v3:
+1. **Direct ESPHome:** yes, as the primary source with HA as fallback; verified working; needs
+   an API encryption key first (§5.1).
+2. **Incident grouping:** per-appliance condition families with pack-declared precedence; across
+   appliances, only provable shared sources (same HA / ESPHome path, generator signal) (§8.2).
+3. **MI:** out of scope; focus on Sun Peaks.
+4. **Hot water estimate:** shown as a percentage, never "showers"; a two-probe blend calibrated
+   per unit against known energy input; no vendor curve (§8.3).
+5. **Maintenance:** calm `maintenance` severity, escalation only on evidence, how-to steps plus a
+   QR link per item (§8.5).
+
+Still open:
+- The exact Rheem manual / video URLs for each maintenance item (filter, anode, condensate
+  drain), to be collected while writing the pack.
+- Whether the 60 s ESPHome → HA failover is too eager over Wi-Fi (RSSI −59 today); tune after a
+  week of logs.
