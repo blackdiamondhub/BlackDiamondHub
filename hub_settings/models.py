@@ -196,3 +196,31 @@ class AssistantSwitch(models.Model):
 
     def __str__(self):
         return f"{'on' if self.enabled else 'off'} by {self.source} at {self.at:%Y-%m-%d %H:%M}"
+
+class Preference(models.Model):
+    """A standing household preference (Settings → Preferences, ``hub_settings.prefs``).
+
+    Only :mod:`hub_settings.prefs` and the staff Settings views touch this
+    model (a test enforces it). ``scope`` is ``household`` for now (guest or
+    stay preferences later) and every read filters on it. ``source`` says who
+    added it: ``settings:<owner>`` or ``voice:<owner>@<screen>``.
+    """
+
+    DIET = "diet"
+    LIKES = "likes"
+    GENERAL = "general"
+    KINDS = [(DIET, "Diet & allergies"), (LIKES, "Likes & dislikes"), (GENERAL, "General")]
+    HOUSEHOLD = "household"
+
+    text = models.CharField(max_length=120)
+    kind = models.CharField(max_length=16, choices=KINDS, default=GENERAL)
+    scope = models.CharField(max_length=64, default=HOUSEHOLD, db_index=True)
+    source = models.CharField(max_length=200, blank=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ["kind", "created_at", "id"]
+
+    def __str__(self):
+        return f"{self.kind}: {self.text}"

@@ -103,6 +103,7 @@ def _lodge_sections():
         {"id": "assistant", "label": "Voice assistant", "icon": "fa-microphone",
          "url": reverse("hub_settings_assistant")},
     ] if assistant_switch.installed() else []) + [
+        {"id": "prefs", "label": "Preferences", "icon": "fa-heart", "url": reverse("hub_settings_prefs")},
         {"id": "apps", "label": "Apps", "icon": "fa-puzzle-piece", "url": reverse("hub_settings_apps"),
          "count": len(plugins())},
         {"id": "occupancy", "label": "Away & home", "icon": "fa-suitcase-rolling",

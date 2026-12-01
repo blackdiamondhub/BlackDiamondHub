@@ -280,6 +280,24 @@ Sonos only, refused at night). announce can also return per-speaker results
 (`detail`). The speaker connections close at exit, or with
 `HubSpeakers().close()` after one-off use (e.g. in `manage.py shell`).
 
+### Preferences
+
+Settings → Preferences (/settings/preferences/, staff only) keeps the
+household's standing preferences: short one-line statements such as "nut
+allergy (Stefan)" or "no olives on pizza", tagged diet & allergies, likes &
+dislikes, or general. They are **off by default**; while off the assistant
+gets nothing, nothing can be added or changed, and existing entries are kept
+("Delete all" removes them).
+
+When on, they are released only to the voice assistant in a conversation at a
+screen where an admin is signed in (owner mode) — never to guests, the
+dashboard or other callers. The assistant can read them and, after reading
+back what it will save, remember or forget one. Apps holding the
+**`prefs.read`** permission (approved at install, SDK 0.56+) receive them with
+their assistant tool calls in those conversations only (`run_tool(...,
+prefs=)`); the page lists those apps. If the admin signs out mid-conversation
+the hub ends it, and the assistant audit events never contain preference text.
+
 ### Phone notifications
 
 Apps with the `notify.phone` permission (`bdh_sdk.notify.phone`, SDK 0.55+;
