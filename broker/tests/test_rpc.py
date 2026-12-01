@@ -517,6 +517,54 @@ class AssistantSwitchOpTests(RpcTestCase):
             self.refused("assistant.set", bad, code="invalid", status=400)
 
 
+class NotifyPhoneOpTests(RpcTestCase):
+    def setUp(self):
+        super().setUp()
+        from hub_settings import phone
+
+        phone.reset()
+        self.addCleanup(phone.reset)
+        patcher = mock.patch("hub_settings.phone.send", return_value=(True, None))
+        self.send = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def grant(self):
+        self.app.granted_permissions = self.app.requested_permissions = [g.NOTIFY_PHONE]
+        self.app.save()
+
+    def test_needs_the_permission(self):
+        self.refused("notify.phone", {"title": "Backup failed", "message": "Disk full"})
+        self.send.assert_not_called()
+        self.assertTrue(AuditEntry.objects.filter(op="notify.phone", allowed=False).exists())
+
+    def test_sends_as_the_app_with_its_name_and_a_hub_link(self):
+        self.grant()
+        got = self.ok("notify.phone", {"title": "Backup failed", "message": "Disk full", "key": "disk",
+                                       "priority": "high", "click": "/status/?x=1"})
+        self.assertEqual(got, {"delivered": True, "reason": None})
+        app_id, title, note, click = self.send.call_args.args
+        self.assertEqual((app_id, title, click), ("cams", "Cameras", "/apps/cams/status/?x=1"))
+        self.assertEqual(note, {"title": "Backup failed", "message": "Disk full", "key": "disk",
+                                "priority": "high", "click": "/status/?x=1"})
+        self.assertTrue(AuditEntry.objects.filter(op="notify.phone", allowed=True).exists())
+
+    def test_not_sent_is_reported(self):
+        self.grant()
+        self.send.return_value = (False, "no_topic")
+        self.assertEqual(self.ok("notify.phone", {"title": "t", "message": "m"}),
+                         {"delivered": False, "reason": "no_topic"})
+
+    def test_bad_payload(self):
+        self.grant()
+        for bad in ({}, {"title": "t"}, {"title": "x" * 121, "message": "m"},
+                    {"title": "t", "message": "m" * 2001}, {"title": "t", "message": "m", "priority": "max"},
+                    {"title": "t", "message": "m", "click": "https://evil.example/"},
+                    {"title": "t", "message": "m", "click": "/_bare/x"}):
+            with self.subTest(bad=bad):
+                self.refused("notify.phone", bad, code="invalid", status=400)
+        self.send.assert_not_called()
+
+
 class EventOpTests(RpcTestCase):
     def test_publish_own_namespace_and_grants(self):
         with mock.patch("broker.events_bridge.publish") as pub:

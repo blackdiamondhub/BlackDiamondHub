@@ -1,0 +1,204 @@
+"""Phone notifications: apps tell the owner something needs them, through ntfy.
+
+Apps call ``bdh_sdk.notify.phone`` (the ``notify.phone`` broker op for
+container apps, :class:`HubNotifyBackend` in-process). The hub POSTs the
+message to ``<server>/<topic>`` on `ntfy <https://ntfy.sh>`_, titled
+``"<hub>: <app>: <title>"``. The topic works like a password (anyone who
+knows it can read and send), so it is a write-only secret in the vault and is
+never logged or put in an error. Without a topic nothing is sent.
+
+The same app's ``key`` goes out at most once every :data:`DEDUPE_SECONDS`
+and each app at most :data:`RATE_LIMIT` an hour; this state is per process
+and in memory. Sending happens on a short-lived thread so the caller never
+waits on ntfy.
+"""
+import base64
+import logging
+import re
+import threading
+import time
+from collections import deque
+from urllib.parse import quote
+
+import requests
+
+log = logging.getLogger(__name__)
+
+VAULT_OWNER = "hub"
+TOPIC_KEY = "ntfy_topic"
+SERVER_KEY = "ntfy_server"
+LINK_BASE_KEY = "notify_link_base"
+DEFAULT_SERVER = "https://ntfy.sh"
+DEDUPE_SECONDS = 6 * 3600
+RATE_LIMIT = 20
+RATE_WINDOW = 3600
+TIMEOUT = 10
+TAGS = "house"
+
+TOPIC_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+SERVER_RE = re.compile(r"^https?://[A-Za-z0-9.\-\[\]:]+(/[A-Za-z0-9._~/-]*)?$")
+LINK_BASE_RE = re.compile(r"^https?://[A-Za-z0-9.\-\[\]:]+$")
+
+_lock = threading.Lock()
+_last_sent = {}  # (app_id, key) -> monotonic time it was sent
+_recent = {}  # app_id -> deque of monotonic send times in the last RATE_WINDOW
+_no_topic_logged = False
+
+
+def _thread(fn, *args):
+    threading.Thread(target=fn, args=args, name="ntfy", daemon=True).start()
+
+
+# How a send runs; tests swap in a synchronous one.
+runner = _thread
+
+
+def reset():
+    """Forget dedupe and rate-limit state (tests)."""
+    global _no_topic_logged
+    with _lock:
+        _last_sent.clear()
+        _recent.clear()
+        _no_topic_logged = False
+
+
+def server():
+    from bdh_sdk.settings import app_setting
+
+    return (app_setting("hub", SERVER_KEY, "") or "").strip().rstrip("/") or DEFAULT_SERVER
+
+
+def link_base():
+    """The hub's address for links in notifications (``https://hub.example``), or ``""``."""
+    from bdh_sdk.settings import app_setting
+
+    return (app_setting("hub", LINK_BASE_KEY, "") or "").strip().rstrip("/")
+
+
+def topic_saved():
+    from . import vault
+
+    return TOPIC_KEY in vault.names(VAULT_OWNER)
+
+
+def _topic():
+    from . import vault
+
+    try:
+        return vault.get_secret(VAULT_OWNER, TOPIC_KEY)
+    except (KeyError, vault.SecretStoreError):
+        return None
+
+
+def hub_name():
+    from bdh_sdk.branding import brand
+
+    return brand()["name"]
+
+
+def _header(value):
+    """``value`` as a header: one line, RFC 2047 encoded (which ntfy reads) unless plain ASCII."""
+    value = " ".join(value.split())
+    if value.isascii():
+        return value
+    return "=?UTF-8?B?" + base64.b64encode(value.encode()).decode() + "?="
+
+
+def _request(topic, title, message, priority, click):
+    url = f"{server()}/{quote(topic, safe='')}"
+    headers = {"Title": _header(title), "Priority": priority, "Tags": TAGS,
+               "Content-Type": "text/plain; charset=utf-8"}
+    if click:
+        headers["Click"] = click
+    return url, headers, message.encode()
+
+
+def _post(url, headers, body, who):
+    """POST to ntfy. ``url`` holds the topic, so only ``who`` and the outcome are logged."""
+    try:
+        response = requests.post(url, data=body, headers=headers, timeout=TIMEOUT)
+    except requests.RequestException as exc:
+        log.warning("phone notification from %s not sent: %s", who, type(exc).__name__)
+        return False
+    if response.status_code >= 400:
+        log.warning("phone notification from %s refused by ntfy: HTTP %s", who, response.status_code)
+        return False
+    return True
+
+
+def _click(path):
+    base = link_base()
+    return f"{base}{path}" if base and path else None
+
+
+def send(app_id, app_title, note, click_path=None):
+    """Queue ``note`` (``bdh_sdk.notify.check``'s dict) from ``app_id``.
+
+    ``click_path`` is the hub path the notification opens. Returns
+    ``(delivered, reason)``: ``(True, None)`` when it was handed to the sender,
+    else ``(False, "no_topic" | "duplicate" | "rate_limited")``.
+    """
+    global _no_topic_logged
+    topic = _topic()
+    if not topic:
+        with _lock:
+            first, _no_topic_logged = not _no_topic_logged, True
+        if first:
+            log.info("phone notifications are off: no ntfy topic in Settings → Phone notifications")
+        return False, "no_topic"
+    now = time.monotonic()
+    key = note.get("key")
+    with _lock:
+        if key is not None:
+            last = _last_sent.get((app_id, key))
+            if last is not None and now - last < DEDUPE_SECONDS:
+                log.debug("phone notification %s/%s skipped: sent recently", app_id, key)
+                return False, "duplicate"
+        sent = _recent.setdefault(app_id, deque())
+        while sent and now - sent[0] >= RATE_WINDOW:
+            sent.popleft()
+        if len(sent) >= RATE_LIMIT:
+            log.warning("phone notification from %s dropped: over %d an hour", app_id, RATE_LIMIT)
+            return False, "rate_limited"
+        sent.append(now)
+        if key is not None:
+            _last_sent[(app_id, key)] = now
+    title = f"{hub_name()}: {app_title or app_id}: {note['title']}"
+    url, headers, body = _request(topic, title, note["message"], note.get("priority") or "default",
+                                  _click(click_path))
+    runner(_post, url, headers, body, app_id)
+    return True, None
+
+
+def send_test():
+    """Send a test notification now, ignoring dedupe and limits: ``(ok, message)`` for the page."""
+    topic = _topic()
+    if not topic:
+        return False, "Save a topic first."
+    name = hub_name()
+    url, headers, body = _request(topic, f"{name}: Test notification",
+                                  f"Phone notifications from {name} work.", "default", _click("/"))
+    if _post(url, headers, body, "the Settings test"):
+        return True, "Sent. It should be on your phone in a few seconds."
+    return False, "ntfy didn't take it; check the server and see the hub log."
+
+
+def _app_title(app_id):
+    try:
+        from hub.modes import plugins
+        from hub.quick import app_label
+
+        for spec in plugins():
+            if spec.id == app_id:
+                return app_label(spec)
+    except Exception:  # noqa: BLE001 - a title is cosmetic; never block a notification on it
+        pass
+    return app_id
+
+
+class HubNotifyBackend:
+    """``bdh_sdk.notify`` backend for in-process apps; their paths are already hub paths."""
+
+    def phone(self, app_id, note):
+        delivered, _reason = send(app_id, _app_title(app_id), note, note.get("click"))
+        return delivered

@@ -43,3 +43,9 @@ class HubSettingsConfig(AppConfig):
 
         speakers.set_synth(speech.synth)
         speakers.set_backend(HubSpeakers())
+
+        from bdh_sdk import notify
+
+        from .phone import HubNotifyBackend
+
+        notify.set_backend(HubNotifyBackend())

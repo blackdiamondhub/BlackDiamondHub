@@ -280,6 +280,28 @@ Sonos only, refused at night). announce can also return per-speaker results
 (`detail`). The speaker connections close at exit, or with
 `HubSpeakers().close()` after one-off use (e.g. in `manage.py shell`).
 
+### Phone notifications
+
+Apps with the `notify.phone` permission (`bdh_sdk.notify.phone`, SDK 0.55+;
+broker op `notify.phone`) can push a message to the owner's phone through
+[ntfy](https://ntfy.sh). Settings → Phone notifications (/settings/phone/,
+staff only) holds:
+
+- **Server**: the ntfy server (AppSetting `hub`/`ntfy_server`, blank =
+  `https://ntfy.sh`).
+- **Topic**: write-only, kept in the vault (`hub`/`ntfy_topic`) like the Azure
+  Speech key; anyone who knows it can read the notifications. Without one
+  nothing is sent (`delivered: false`, `reason: "no_topic"`).
+- **Hub address for links** (`hub`/`notify_link_base`, e.g.
+  `https://hub.example.com`): with it, an app's `click` path becomes the
+  notification's link to the app's page; blank sends no link.
+- **Send test notification** sends one now with the saved settings.
+
+Titles read `<hub name>: <app>: <title>`. An app's repeated `key` goes out at
+most once every 6 hours and each app at most 20 an hour (in memory, per
+process); sending runs on a background thread with a 10 s timeout, and the
+topic is never logged.
+
 ### Secrets
 
 App passwords, API keys and tokens live in an encrypted secret store
