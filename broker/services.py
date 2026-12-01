@@ -16,7 +16,7 @@ from django.utils import timezone
 from packaging.version import InvalidVersion, Version
 
 from . import catalog, remote, supervisor
-from .models import AppInstall
+from .models import AppInstall, is_reserved
 from .tokens import token_for
 
 log = logging.getLogger(__name__)
@@ -201,6 +201,8 @@ def install(app_id, version=None, *, network=None, allow_lan=None, approve=False
     """
     if network is not None and network not in NETWORKS:
         raise ServiceError(f"network must be one of {', '.join(NETWORKS)}")
+    if is_reserved(app_id):
+        raise ServiceError(f"{app_id} is reserved for the hub and can't be installed")
     if app_id in _local_ids():
         raise ServiceError(f"{app_id} runs in-process on this hub; set runtime = \"container\" "
                            f"in its [apps.{app_id}] site table to run it in a container")
