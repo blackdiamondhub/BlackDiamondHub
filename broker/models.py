@@ -6,6 +6,19 @@ from . import conf
 AUDIT_KEEP = 2000
 AUDIT_TRIM_EVERY = 100
 
+# Ids the hub itself owns data under (vault secrets, AppSetting rows, Django app
+# labels). An app installed as one of these would read the hub's secrets and
+# settings, so no install may use them.
+RESERVED_APP_IDS = frozenset({
+    "hub", "settings", "hub_settings", "display", "broker", "hub_mcp",
+    "admin", "auth", "contenttypes", "sessions", "messages", "staticfiles",
+    "channels", "daphne", "social_django",
+})
+
+
+def is_reserved(app_id):
+    return str(app_id or "").strip().lower().replace("-", "_") in RESERVED_APP_IDS
+
 
 class AppInstall(models.Model):
     """One container app. Its token is derived from SECRET_KEY, ``app_id`` and
@@ -99,6 +112,8 @@ class AppInstall(models.Model):
         raise ValueError("no free app port; raise APP_PORTS")
 
     def save(self, *args, **kwargs):
+        if is_reserved(self.app_id):
+            raise ValueError(f"{self.app_id!r} is reserved for the hub")
         if not self.port:
             self.port = self.free_port()
         super().save(*args, **kwargs)

@@ -35,6 +35,23 @@ class SecretsRpcTests(RpcTestCase):
         self.assertEqual(vault.get_secret("other", "pw"), "theirs")
         self.assertEqual(self.ok("secrets.get", {"name": "pw"}, install=self.other)["value"], "theirs")
 
+    def test_no_app_can_be_the_hub(self):
+        from broker import services
+        from broker.models import AppInstall
+
+        for app_id in ("hub", "Hub", "settings", "hub-settings", "display", "hub_mcp", "auth"):
+            with self.subTest(app_id=app_id):
+                with self.assertRaises(ValueError):
+                    make_install(app_id, upstream="http://127.0.0.1:9299")
+                with self.assertRaises(services.ServiceError):
+                    services.install(app_id)
+        # A row that got the id anyway (bypassing save) is never authenticated,
+        # so its token can't read the hub's own secrets (e.g. the speech key).
+        vault.set_secret("hub", "speech_azure_key", VALUE)
+        AppInstall.objects.filter(pk=self.other.pk).update(app_id="hub")
+        self.other.refresh_from_db()
+        self.refused("secrets.get", {"name": "speech_azure_key"}, install=self.other)
+
     def test_audit_has_the_name_never_the_value(self):
         self.ok("secrets.set", {"name": "pw", "value": VALUE})
         self.ok("secrets.get", {"name": "pw"})
