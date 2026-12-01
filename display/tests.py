@@ -1263,10 +1263,28 @@ class DisplaySettingsSeleniumTest(SeleniumTestCase):
         scrollers = "[document.documentElement, document.body]"
         self.assertTrue(b.execute_script(f"return {scrollers}.some(e => e.scrollHeight > e.clientHeight)"))
         self.assertEqual(b.execute_script(f"return {scrollers}.map(e => e.offsetWidth - e.clientWidth)"), [0, 0])
-        hint = (By.CSS_SELECTOR, ".hub-scroll-hint")
+        hint = (By.CSS_SELECTOR, "body > .hub-scroll-hint")  # the page's (the sidebar has its own)
         WebDriverWait(b, 5).until(lambda d: "on" in d.find_element(*hint).get_attribute("class").split())
         b.execute_script(f"{scrollers}.forEach(e => e.scrollTop = e.scrollHeight)")
         WebDriverWait(b, 5).until(lambda d: "on" not in d.find_element(*hint).get_attribute("class").split())
+
+    def test_sidebar_scrolls_without_the_page(self):
+        # A sidebar taller than the screen used to only reach its lower links
+        # once the whole page had been scrolled to the end.
+        self.browser.set_window_size(1280, 500)
+        self.open()
+        b = self.browser
+        nav = b.find_element(By.CSS_SELECTOR, ".hst-nav")
+        self.assertGreater(b.execute_script("return arguments[0].scrollHeight - arguments[0].clientHeight", nav), 0)
+        self.assertLessEqual(nav.rect["y"] + nav.rect["height"], b.execute_script("return innerHeight"))
+        on = b.find_element(By.CSS_SELECTOR, ".hst-nav a.on")
+        self.assertTrue(b.execute_script(
+            "const r = arguments[0].getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight", on))
+        b.execute_script("arguments[0].scrollTop = arguments[0].scrollHeight", nav)
+        self.assertEqual(b.execute_script("return scrollY"), 0)
+        last = b.find_elements(By.CSS_SELECTOR, ".hst-nav a")[-1]
+        self.assertTrue(b.execute_script(
+            "const r = arguments[0].getBoundingClientRect(); return r.bottom <= innerHeight", last))
 
     def test_my_photos_open_in_the_viewer(self):
         SaverPhoto.objects.create(image=self.GOOD, thumb=self.GOOD)
