@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import os
 from importlib import resources
@@ -45,14 +46,17 @@ else:
     if V.get("title"):
         tiles = (Tile(title=V["title"], url_name="e2e_probe_index", icon="e2e_probe/icon.svg",
                       section="mountain", subtitle=V["id"]),)
+    # Assistant tools need an SDK (in the runtime the probe is built on) that has them.
+    tool_hooks = {}
+    if V.get("tools") and "run_tool" in {f.name for f in dataclasses.fields(PluginSpec)}:
+        tool_hooks = {"tools": "e2e_probe.views.tools", "run_tool": "e2e_probe.views.run_tool"}
     spec = PluginSpec(
+        **tool_hooks,
         id=V["id"],
         app="e2e_probe.apps.E2eProbeConfig",
         urls="e2e_probe.urls",
         tiles=tiles,
         status="e2e_probe.views.status" if V.get("status") else None,
-        tools="e2e_probe.views.tools" if V.get("tools") else None,
-        run_tool="e2e_probe.views.run_tool" if V.get("tools") else None,
         api_version=2,
         permissions=tuple(V.get("permissions", ())),
         network=V.get("network", NETWORK_NONE),
