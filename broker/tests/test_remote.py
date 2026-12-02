@@ -19,7 +19,7 @@ STATUS = {"text": "2 cameras", "level": "info",
                     "dimmed": False, "actions": [{"id": "snap", "icon": "fas fa-camera", "label": "Snap",
                                                    "primary": True}]}]}
 SHORTCUTS = [{"id": "lights", "title": "Lights", "icon": "fas fa-lightbulb", "order": 1,
-              "modes": ["dashboard", "guest", "owner"]}]
+              "modes": ["admin", "guest"]}]
 
 
 class FakeApp:
@@ -74,18 +74,19 @@ class RemoteSpecTests(TestCase):
         self.assertEqual(tile["icon_on"], "")
         self.assertFalse(any("evil" in t["url"] for t in lodge))
 
-    def test_old_sdk_mode_names_are_read_as_roles(self):
+    def test_tile_modes_are_roles_and_unknown_names_hide_the_tile(self):
         def shown(mode):
             return any(t["plugin"] == "cams" for t in modes._catalog(mode).get("lodge", ()))
 
         m = manifest()
-        for listed, guest in ((["owner"], False), (["dashboard"], True), (["guest"], True)):
+        # The pre-0.57 names are no longer translated: a tile listing only them is shown to nobody.
+        for listed, guest, admin in ((["admin"], False, True), (["guest"], True, False), (None, True, True),
+                                     (["owner"], False, False), (["dashboard"], False, False)):
             m["tiles"][0]["modes"] = listed
             self.install.manifest = m
             self.install.save()
             remote.installs_changed()
-            self.assertEqual(shown("guest"), guest, listed)
-            self.assertEqual(shown("admin"), listed == ["owner"], listed)
+            self.assertEqual((shown("guest"), shown("admin")), (guest, admin), listed)
 
     def test_identity_sends_roles(self):
         from django.contrib.auth.models import AnonymousUser, User
@@ -153,12 +154,12 @@ class RemoteSpecTests(TestCase):
         self.install.save()
         remote.installs_changed()
         reply = [{"id": "snap", "title": "Snap", "description": "Take a snapshot.", "params": {},
-                  "modes": ["guest", "owner"], "confirm": False, "readonly": False}]
+                  "modes": ["guest"], "confirm": False, "readonly": False}]
         app = FakeApp(self.install, {"tools": reply, "run_tool": {"saved": 1}})
         with mock.patch("broker.remote.requests.request", side_effect=app), \
                 mock.patch("hub.status.current_stay", return_value=object()):
             self.assertIn("cams__snap", [t["name"] for t in tools.listing("guest")])
-            self.assertNotIn("cams__snap", [t["name"] for t in tools.listing("dashboard")])
+            self.assertNotIn("cams__snap", [t["name"] for t in tools.listing("admin")])
             session = {"sid": "s1", "kind": "voice", "app": "x", "display": ""}
             self.assertEqual(tools.call(session, "cams__snap", {}), {"ok": True, "result": {"saved": 1}})
         self.assertIn({"hook": "run_tool", "tool_id": "snap", "args": {}, "mode": "guest"},
@@ -310,7 +311,7 @@ class SleepingAppTests(TestCase):
 
 def _tool(tool_id):
     return {"id": tool_id, "title": tool_id.title(), "description": f"{tool_id} things.", "params": {},
-            "modes": ["guest", "dashboard", "owner"], "confirm": False, "readonly": False}
+            "modes": ["admin", "guest"], "confirm": False, "readonly": False}
 
 
 @override_settings(HUB_PLUGINS=())

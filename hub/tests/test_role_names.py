@@ -2,8 +2,7 @@
 
 The hub once had an "owner" mode (now admin) and a "dashboard" mode (now
 guest with no stay in progress). Nothing in the hub's code, pages or docs may
-use those names again, except to accept them from apps on SDKs before 0.57
-(such lines mention 0.57 or LEGACY) and unrelated owners: of a shared blob, a
+use those names again, except for unrelated owners: of a shared blob, a
 display stat, a database table or a socket directory.
 """
 import re
@@ -34,7 +33,7 @@ def offending_lines():
             if "/tests/" in f"/{rel}" or path.name.startswith("test") or "/migrations/" in rel:
                 continue
             for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                if FORBIDDEN.search(line) and "0.57" not in line and "LEGACY" not in line:
+                if FORBIDDEN.search(line):
                     yield f"{rel}:{number}: {line.strip()}"
 
 

@@ -21,12 +21,11 @@ from dataclasses import dataclass, field
 
 import requests
 from bdh_sdk.identity import signed_headers
-from bdh_sdk.plugins import ALL_MODES, CHOICE, MULTI, Setting
+from bdh_sdk.plugins import ALL_MODES, CHOICE, MULTI, Setting, stay_is_admin
 from bdh_sdk.provides import MAX_SAVER_SOURCES, SAVER_TEXT_MAX, SaverSource
 from bdh_sdk.tools import ToolError
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
-from hub.legacy_roles import normalize_modes, stay_is_admin
 
 from . import conf
 from .paths import app_url
@@ -320,7 +319,6 @@ def _fix_stay(_app_id, value):
         if "id" in value and not valid_stay_id(value["id"]):
             del value["id"]
         value["admin"] = stay_is_admin(value)
-        value.pop("owner", None)  # the copy SDK 0.57 apps still send (LEGACY_STAY_KEY)
     return value
 
 
@@ -492,8 +490,8 @@ def _tiles(app_id, manifest):
         url = page_url(app_id, t.get("url"))
         if not url or t.get("section") not in SECTIONS or not t.get("title"):
             continue
-        # Apps on SDKs before 0.57 list "owner" and "dashboard".
-        modes = frozenset(m for m in normalize_modes(t.get("modes") or ()) if m in ALL_MODES) or ALL_MODES
+        # No modes: every role. Only unknown roles: nobody (a newer SDK's role this hub can't grant).
+        modes = frozenset(m for m in t["modes"] if m in ALL_MODES) if t.get("modes") else ALL_MODES
         tiles.append(RemoteTile(
             title=str(t["title"]), url_name=str(t.get("url_name") or t["url"]), url=url,
             icon=static_url(app_id, t.get("icon")), section=t["section"],

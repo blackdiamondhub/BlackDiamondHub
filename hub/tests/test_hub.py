@@ -246,9 +246,9 @@ class StayKeyTests(SimpleTestCase):
         from hub.status import _stay_value
         from bdh_sdk.stays import Stay
 
-        # Apps on SDK 0.57 send the flag twice; the hub keeps "admin" only.
-        value = _fix_stay("stays", {**self.stay(), "admin": True, "owner": True})
-        self.assertEqual((value["admin"], "owner" in value), (True, False))
+        self.assertTrue(_fix_stay("stays", {**self.stay(), "admin": True})["admin"])
+        # The pre-0.57 key no longer makes a stay an admin stay.
+        self.assertFalse(_fix_stay("stays", {**self.stay(), "owner": True})["admin"])
         value = _stay_value(Stay(guest="Stefan", arrival=self.stay()["arrival"], admin=True))
         self.assertEqual((value["admin"], "owner" in value), (True, False))
 
