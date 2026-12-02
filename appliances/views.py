@@ -122,6 +122,8 @@ def appliances_page(request):
     appliances = Appliance.objects.select_related("install", "mapping").prefetch_related("values")
     return render(request, "appliances/appliances.html", {
         "cards": [_card(a, now) for a in appliances],
+        "hub_alerts": list(Incident.objects.filter(appliance__isnull=True, family=rules.HISTORY,
+                                                   state__in=LIVE_STATES).order_by("-opened_at")),
         "acked": request.GET.get("acked") == "1",
     })
 

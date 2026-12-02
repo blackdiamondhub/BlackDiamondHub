@@ -16,8 +16,8 @@ from django.conf import settings
 
 MIN_LEN = 8
 CACHE_TTL = 60.0
-ENV_SECRETS = ("SECRET_KEY", "DB_PASSWORD", "DB_MIGRATE_PASSWORD", "ADMIN_PASSWORD", "BDH_SUPERVISOR_TOKEN",
-               "HUB_REMOTE_TOKEN", "SPOTIFY_CLIENT_SECRET")
+ENV_SECRETS = ("SECRET_KEY", "DB_PASSWORD", "DB_MIGRATE_PASSWORD", "HISTORY_DB_PASSWORD", "ADMIN_PASSWORD",
+               "BDH_SUPERVISOR_TOKEN", "HUB_REMOTE_TOKEN", "SPOTIFY_CLIENT_SECRET")
 
 PATTERNS = (
     (re.compile(r"(?i)\bauthorization:\s*\S+(\s+\S+)?"), "authorization: «redacted»"),
@@ -59,6 +59,7 @@ def _gather():
         add(os.environ.get(name, ""), name)
     add(getattr(settings, "SECRET_KEY", ""), "SECRET_KEY")
     add((settings.DATABASES.get("default") or {}).get("PASSWORD", ""), "DB_PASSWORD")
+    add((settings.DATABASES.get("history") or {}).get("PASSWORD", ""), "HISTORY_DB_PASSWORD")
     exempt = set(getattr(settings, "MCP_SCRUB_EXEMPT", ()) or ())
     try:
         from hub_settings import vault
