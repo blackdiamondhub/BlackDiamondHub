@@ -32,6 +32,8 @@ urlpatterns = [
     path('auth/', include('social_django.urls', namespace='social')),
     # Container apps: the hub's shell around each app's own origin.
     path('apps/', include('broker.urls')),
+    # Appliances read by connector apps (appliances/), and their settings.
+    path('appliances/', include('appliances.urls')),
 ]
 
 # Hub apps are mounted from their PluginSpec (see settings.HUB_PLUGINS).

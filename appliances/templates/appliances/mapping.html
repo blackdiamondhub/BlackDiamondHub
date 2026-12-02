@@ -1,0 +1,117 @@
+{% extends 'hub_settings/_layout.html' %}
+
+{% block section %}
+<style>
+    .ap-map .hst-row .lbl small { display: block; color: var(--mut); font-size: 13px; }
+    .ap-map .hst-row .lbl small.err { color: var(--red); }
+    .ap-map .role .ctl { display: flex; flex-direction: column; gap: 6px; align-items: flex-end; }
+    .ap-map .role select { width: 360px; max-width: 100%; }
+    .ap-map .oid { display: flex; align-items: center; gap: 8px; color: var(--mut); font-size: 13px; }
+    .ap-map .oid input { width: 250px; }
+    .ap-map .tag { font-size: 11.5px; color: var(--dim); border: 1px solid var(--line); border-radius: 8px; padding: 1px 6px; }
+    .ap-map .req { color: var(--acc2); font-size: 12px; }
+    .ap-map a.back { color: var(--mut); text-decoration: none; font-size: 14px; }
+    .ap-map .hst-note.bad { margin: 0 0 16px; }
+</style>
+<div class="ap-map">
+    <p><a class="back" href="{% url 'appliances_connectors' %}"><i class="fas fa-arrow-left" aria-hidden="true"></i> Connectors</a></p>
+    <div class="hst-head">
+        <div>
+            <h2>{{ appliance.name }}</h2>
+            <p>{{ type_title }}, read by {{ appliance.install.app_id }}. Pick its Home Assistant device, check the entity for each role, and approve. The hub reads the ESPHome board directly and falls back to Home Assistant when the board doesn't answer.</p>
+        </div>
+    </div>
+    {% if approved %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Approved (version {{ mapping.version }}). The hub starts reading it now.</div>{% endif %}
+    {% if spec_error %}<div class="hst-note bad" role="alert">The connector didn't answer: {{ spec_error }}</div>{% endif %}
+    {% if registry_error %}<div class="hst-note bad" role="alert">{{ registry_error }}</div>{% endif %}
+    {% if errors %}<div class="hst-note bad" role="alert">{% for k, e in errors.items %}{{ e }} {% endfor %}</div>{% endif %}
+
+    {% if mapping.approved %}
+    <section class="hst-card">
+        <h3>Status</h3>
+        <div class="hst-row"><div class="lbl"><b>Approved</b><small>Version {{ mapping.version }}, {{ mapping.approved_at|date:"M j, H:i" }}{% if mapping.approved_by %} by {{ mapping.approved_by.get_username }}{% endif %}</small></div></div>
+        <div class="hst-row"><div class="lbl"><b>Reading from</b><small>{% if mapping.source == 'esphome' %}ESPHome ({{ mapping.esphome_host }}){% elif mapping.source == 'ha' %}Home Assistant (ESPHome isn't answering){% elif mapping.source_down_since %}Nothing: neither ESPHome nor Home Assistant is answering{% else %}Connecting…{% endif %}</small>{% if mapping.last_error %}<small class="err">{{ mapping.last_error }}</small>{% endif %}</div></div>
+    </section>
+    {% endif %}
+
+    <form method="get" id="ap-pick">
+        <section class="hst-card">
+            <h3>Device</h3>
+            {% if instances|length > 1 %}
+            <div class="hst-row">
+                <label class="lbl" for="ap-inst"><b>Home Assistant</b></label>
+                <div class="ctl">
+                    <select class="hst-in" id="ap-inst" name="ha_instance" onchange="this.form.submit()">
+                        {% for i in instances %}<option value="{{ i.id }}"{% if i.id == instance %} selected{% endif %}>{{ i.name }}</option>{% endfor %}
+                    </select>
+                </div>
+            </div>
+            {% else %}<input type="hidden" name="ha_instance" value="{{ instance }}">{% endif %}
+            <div class="hst-row">
+                <label class="lbl" for="ap-dev">
+                    <b>Device</b>
+                    {% if errors.ha_device %}<small class="err">{{ errors.ha_device }}</small>{% elif spec %}<small>Devices with entities a {{ spec.device_model }} has.</small>{% endif %}
+                </label>
+                <div class="ctl">
+                    {% if devices %}
+                    <select class="hst-in" id="ap-dev" name="ha_device" onchange="this.form.submit()">
+                        {% for d in devices %}<option value="{{ d.id }}"{% if d.id == device_id %} selected{% endif %}>{{ d.label }} &middot; {{ d.matches }} match{{ d.matches|pluralize:"es" }}</option>{% endfor %}
+                    </select>
+                    {% else %}<span class="hst-none">No matching devices{% if not instance %}: add Home Assistant first{% endif %}.</span>{% endif %}
+                </div>
+            </div>
+        </section>
+    </form>
+
+    {% if spec %}
+    <form method="post" autocomplete="off">
+        {% csrf_token %}
+        <input type="hidden" name="ha_instance" value="{{ instance }}">
+        <input type="hidden" name="ha_device" value="{{ device_id }}">
+        <section class="hst-card">
+            <h3>Roles</h3>
+            {% if errors.roles %}<div class="hst-row"><small class="err" style="color: var(--red)">{{ errors.roles }}</small></div>{% endif %}
+            {% for r in roles %}
+            <div class="hst-row role">
+                <label class="lbl" for="ap-role-{{ r.id }}">
+                    <b>{{ r.id }}</b> {% if r.role.required %}<span class="req">required</span>{% endif %}
+                    <small>{{ r.role.help|default:r.role.domain }}</small>
+                </label>
+                <div class="ctl">
+                    <select class="hst-in" id="ap-role-{{ r.id }}" name="role_{{ r.id }}">
+                        <option value="">—</option>
+                        {% for e in r.options %}<option value="{{ e }}"{% if e == r.entity %} selected{% endif %}>{{ e }}</option>{% endfor %}
+                    </select>
+                    <span class="oid">ESPHome <input type="text" class="hst-in" name="oid_{{ r.id }}" value="{{ r.object_id }}" spellcheck="false" autocapitalize="off" aria-label="ESPHome id for {{ r.id }}">{% if r.auto %}<span class="tag">matched</span>{% endif %}</span>
+                </div>
+            </div>
+            {% endfor %}
+        </section>
+
+        <section class="hst-card">
+            <h3>ESPHome board</h3>
+            <div class="hst-row">
+                <label class="lbl" for="ap-host"><b>Address</b>{% if errors.esphome_host %}<small class="err">{{ errors.esphome_host }}</small>{% else %}<small>The board's IP address or host name. Blank reads only from Home Assistant.</small>{% endif %}</label>
+                <div class="ctl"><input type="text" class="hst-in txt" id="ap-host" name="esphome_host" value="{{ host }}" maxlength="200" spellcheck="false" autocapitalize="off" placeholder="192.168.10.28"></div>
+            </div>
+            <div class="hst-row">
+                <label class="lbl" for="ap-port"><b>Port</b>{% if errors.esphome_port %}<small class="err">{{ errors.esphome_port }}</small>{% endif %}</label>
+                <div class="ctl"><input type="number" class="hst-in num" id="ap-port" name="esphome_port" value="{{ port }}" min="1" max="65535"></div>
+            </div>
+            <div class="hst-row secret">
+                <label class="lbl" for="ap-key"><b>API encryption key</b>{% if errors.esphome_key %}<small class="err">{{ errors.esphome_key }}</small>{% else %}<small>From the board's YAML (api: encryption: key). Never shown again once saved.</small>{% endif %}</label>
+                <div class="ctl">
+                    <span class="hst-secret" data-key-state>{% if key_set %}<i class="fas fa-lock" aria-hidden="true"></i> &bull;&bull;&bull;&bull; saved{% else %}Not encrypted{% endif %}</span>
+                    {% if key_set %}<label class="hst-secret"><input type="checkbox" name="clear_key" value="1"> Clear</label>{% endif %}
+                    {% if vault_ok %}
+                    <input type="password" class="hst-in txt" id="ap-key" name="esphome_key" value="" maxlength="200" autocomplete="new-password" spellcheck="false"
+                           placeholder="{% if key_set %}Replace (blank keeps it){% else %}Blank if not encrypted{% endif %}">
+                    {% endif %}
+                </div>
+            </div>
+        </section>
+        <div class="hst-head"><div class="act"><button type="submit" class="hst-btn" id="ap-approve">Approve{% if mapping.approved %} changes{% endif %}</button></div></div>
+    </form>
+    {% endif %}
+</div>
+{% endblock %}

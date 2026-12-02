@@ -170,6 +170,28 @@ def send(app_id, app_title, note, click_path=None):
     return True, None
 
 
+def deliver(title, message, priority="default", click_path=None, who="appliances"):
+    """POST one message to ntfy now, without dedupe or rate limits.
+
+    For senders that keep their own schedule (the appliances outbox). Returns
+    ``(ok, detail)``: ok only when ntfy answered 2xx; ``detail`` is
+    ``"no_topic"``, ``"HTTP <code>"`` or the exception's name, never the topic.
+    """
+    topic = _topic()
+    if not topic:
+        return False, "no_topic"
+    url, headers, body = _request(topic, f"{hub_name()}: {title}", message, priority, _click(click_path))
+    try:
+        response = requests.post(url, data=body, headers=headers, timeout=TIMEOUT)
+    except requests.RequestException as exc:
+        log.warning("phone notification from %s not sent: %s", who, type(exc).__name__)
+        return False, type(exc).__name__
+    if not 200 <= response.status_code < 300:
+        log.warning("phone notification from %s refused by ntfy: HTTP %s", who, response.status_code)
+        return False, f"HTTP {response.status_code}"
+    return True, f"HTTP {response.status_code}"
+
+
 def send_test():
     """Send a test notification now, ignoring dedupe and limits: ``(ok, message)`` for the page."""
     topic = _topic()

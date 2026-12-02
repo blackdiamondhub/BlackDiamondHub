@@ -4,7 +4,7 @@ Grants use the manifest permission grammar (``bdh_sdk.plugins.valid_permission``
 ``ha.read:<entity glob>``, ``ha.call:<domain>.<service|*>``,
 ``events.publish:<topic pattern>``, ``events.subscribe:<topic pattern>``,
 ``alerts``, ``speakers``, ``media``, ``displays.read``, ``stays.read``, ``tools``,
-``assistant.control``, ``notify.phone``, ``prefs.read``, plus the admin-only ``ha.ws``.
+``assistant.control``, ``notify.phone``, ``prefs.read``, ``appliances.report``, plus the admin-only ``ha.ws``.
 """
 from fnmatch import fnmatchcase
 
@@ -18,6 +18,8 @@ STAYS_READ = "stays.read"
 TOOLS = "tools"
 ASSISTANT_CONTROL = "assistant.control"
 NOTIFY_PHONE = "notify.phone"
+# A connector reports its appliances' values, events and signals (appliances/).
+APPLIANCES_REPORT = "appliances.report"
 # Household preferences, pushed into run_tool (hub_settings.prefs); never pulled.
 PREFS_READ = "prefs.read"
 HA_WS = "ha.ws"

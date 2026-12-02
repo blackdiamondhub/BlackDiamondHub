@@ -1,0 +1,75 @@
+{% extends 'hub_settings/_layout.html' %}
+
+{% block section %}
+<style>
+    .ap-con .hst-row .lbl small { display: block; color: var(--mut); font-size: 13px; }
+    .ap-con .st { color: var(--mut); font-size: 13.5px; white-space: nowrap; }
+    .ap-con .st.ok { color: var(--ok); }
+    .ap-con a.hst-btn { display: inline-flex; align-items: center; text-decoration: none; height: 38px; padding: 0 16px; font-size: 14px; }
+    .ap-new { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-start; padding: 14px 22px 18px; }
+    .ap-new .fld { display: flex; flex-direction: column; gap: 4px; }
+    .ap-new .fld small { color: var(--mut); font-size: 12.5px; }
+    .ap-new .fld small.err { color: var(--red); }
+    .ap-new .hst-btn { height: 40px; }
+</style>
+<div class="ap-con">
+    <div class="hst-head">
+        <div>
+            <h2>Connectors</h2>
+            <p>Connector apps read an appliance, like the water heater, so the hub can tell you how it's doing. Add the appliance here, then map it to its Home Assistant device and ESPHome board.</p>
+        </div>
+    </div>
+    {% if created %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Added.</div>{% endif %}
+    {% if deleted %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Removed.</div>{% endif %}
+
+    {% for row in rows %}
+    <section class="hst-card" id="connector-{{ row.install.app_id }}">
+        <h3>{{ row.name }}</h3>
+        {% for item in row.appliances %}
+        <div class="hst-row">
+            <div class="lbl">
+                <b>{{ item.appliance.name }}</b>
+                <small>{{ item.type_title }} &middot; id {{ item.appliance.key }}</small>
+            </div>
+            <span class="st{% if item.approved %} ok{% endif %}">{{ item.status }}</span>
+            <a class="hst-btn ghost" href="{% url 'appliances_mapping' item.appliance.key %}">Mapping</a>
+            <form method="post" action="{% url 'appliances_delete' item.appliance.key %}" onsubmit="return confirm('Remove {{ item.appliance.name|escapejs }}? Its readings and incidents go too.');">
+                {% csrf_token %}
+                <button type="submit" class="hst-reset" title="Remove this appliance">Remove</button>
+            </form>
+        </div>
+        {% empty %}
+        <div class="hst-row"><span class="hst-none">No appliances yet.</span></div>
+        {% endfor %}
+        <form method="post" action="{% url 'appliances_new' row.install.app_id %}" class="ap-new">
+            {% csrf_token %}
+            {% if row.types %}
+            <div class="fld">
+                <input type="text" class="hst-in txt" name="name" maxlength="80" placeholder="Name, like Water heater" aria-label="Name"
+                       value="{% if form.app_id == row.install.app_id %}{{ form.name }}{% endif %}" required>
+                {% if form.app_id == row.install.app_id and errors_for.name %}<small class="err">{{ errors_for.name }}</small>{% endif %}
+            </div>
+            <div class="fld">
+                <input type="text" class="hst-in" name="key" maxlength="64" placeholder="id (optional)" aria-label="Id" autocapitalize="off" spellcheck="false"
+                       value="{% if form.app_id == row.install.app_id %}{{ form.key }}{% endif %}" style="width: 170px">
+                {% if form.app_id == row.install.app_id and errors_for.key %}<small class="err">{{ errors_for.key }}</small>{% else %}<small>Stable; blank makes one from the name.</small>{% endif %}
+            </div>
+            <div class="fld">
+                <select class="hst-in" name="type" aria-label="Type">
+                    {% for type_id, title in row.types %}<option value="{{ type_id }}"{% if form.type == type_id %} selected{% endif %}>{{ title }}</option>{% endfor %}
+                </select>
+                {% if form.app_id == row.install.app_id and errors_for.type %}<small class="err">{{ errors_for.type }}</small>{% endif %}
+            </div>
+            <button type="submit" class="hst-btn">Add appliance</button>
+            {% else %}
+            <span class="hst-none">This connector doesn't say which appliance types it reads.</span>
+            {% endif %}
+        </form>
+    </section>
+    {% empty %}
+    <section class="hst-card">
+        <div class="hst-row"><span class="hst-none">No connector apps are installed. Install one from <a href="{% url 'hub_settings_apps' %}">Apps</a>.</span></div>
+    </section>
+    {% endfor %}
+</div>
+{% endblock %}

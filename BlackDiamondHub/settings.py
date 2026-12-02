@@ -92,6 +92,7 @@ INSTALLED_APPS = [
     'hub',
     'broker',
     'hub_mcp',
+    'appliances',
 ]
 
 # Hub apps. Each one describes itself in <app>/plugin.py; apps installed from
@@ -187,6 +188,7 @@ TEMPLATES = [
                 'hub.context_processors.clock',
                 'hub.context_processors.remote',
                 'hub_settings.context_processors.settings_nav',
+                'appliances.context_processors.nav',
             ],
         },
     },

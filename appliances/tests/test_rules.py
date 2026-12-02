@@ -1,0 +1,250 @@
+from datetime import timedelta
+from datetime import timezone as dt_timezone
+from unittest import mock
+
+from django.test import TestCase
+from django.utils import timezone
+
+from bdh_sdk import appliances as ap
+from appliances import apply, rules
+from appliances.models import CANCELLED, DELIVERED, OPEN, RESOLVED, Delivery, Incident
+
+from .base import GOOD_VALUES, appliance, approved_mapping, connector_install, signal
+
+
+def push(heater, *signals, values=None, now=None):
+    decoded = ap.Decoded(values=values or {}, signals=tuple(ap.Signal.from_dict(s) for s in signals))
+    apply.apply(heater, decoded, "esphome", evaluate=False)
+    return rules.evaluate(heater, now)
+
+
+class RulesTests(TestCase):
+    def setUp(self):
+        self.install = connector_install()
+        self.heater = appliance(self.install)
+
+    def test_not_set_up_is_unknown_without_incidents(self):
+        self.assertEqual(rules.evaluate(self.heater), ap.UNKNOWN)
+        self.heater.refresh_from_db()
+        self.assertIn("Not set up yet", self.heater.headline)
+        self.assertFalse(Incident.objects.exists())
+
+    def test_fresh_mapping_is_good(self):
+        approved_mapping(self.heater)
+        self.assertEqual(push(self.heater, values=GOOD_VALUES), ap.GOOD)
+        self.heater.refresh_from_db()
+        self.assertEqual(self.heater.headline, "Working normally.")
+
+    def test_stale_is_unknown_with_a_check_incident(self):
+        old = (timezone.now() - timedelta(hours=1)).timestamp()
+        approved_mapping(self.heater, approved_at=timezone.now() - timedelta(hours=2), alive_at=old,
+                         role_seen={"upper_temp": {"at": old, "ok": True}})
+        self.assertEqual(rules.evaluate(self.heater), ap.UNKNOWN)
+        inc = Incident.objects.get(family=ap.STALE)
+        self.assertEqual(inc.severity, ap.CHECK)
+        self.heater.refresh_from_db()
+        self.assertTrue(self.heater.headline.startswith("Not hearing from the Water heater"))
+        self.assertTrue(Delivery.objects.filter(incident=inc).exists())
+
+    def test_offline_turns_into_a_problem_after_two_hours(self):
+        approved_mapping(self.heater, source="", source_down_since=timezone.now() - timedelta(minutes=5))
+        self.assertEqual(rules.evaluate(self.heater), ap.UNKNOWN)
+        self.assertEqual(Incident.objects.get(family=ap.OFFLINE).severity, ap.CHECK)
+        self.assertEqual(rules.evaluate(self.heater, timezone.now() + timedelta(hours=2)), ap.PROBLEM)
+        inc = Incident.objects.get(family=ap.OFFLINE)
+        self.assertEqual(inc.severity, ap.PROBLEM)
+        self.assertEqual(sorted(d.reason for d in inc.deliveries.all()), ["open", "worse"])
+
+    def test_maintenance_stays_good_and_doesnt_push(self):
+        approved_mapping(self.heater)
+        howto = {"title": "Clean the air filter", "steps": ["Open the top cover.", "Rinse the filter."],
+                 "url": "https://example.com/filter"}
+        verdict = push(self.heater, signal("filter", ap.MAINTENANCE, ap.MAINTENANCE, text="Clean the air filter",
+                                           howto=howto), values=GOOD_VALUES)
+        self.assertEqual(verdict, ap.GOOD)
+        self.heater.refresh_from_db()
+        self.assertEqual(self.heater.headline,
+                         "Routine maintenance: clean the air filter. The heater is working normally.")
+        inc = Incident.objects.get(family=ap.MAINTENANCE)
+        self.assertEqual(inc.howto["title"], "Clean the air filter")
+        self.assertFalse(Delivery.objects.exists())
+
+    def test_root_cause_hides_what_it_explains(self):
+        approved_mapping(self.heater)
+        verdict = push(self.heater,
+                       signal("T132", ap.VENDOR_ALARM, ap.PROBLEM, text="The heat pump has a fault (T132).",
+                              explains=[ap.NOT_HEATING]),
+                       signal("slow", ap.NOT_HEATING, ap.CHECK, text="Water isn't heating."))
+        self.assertEqual(verdict, ap.PROBLEM)
+        self.heater.refresh_from_db()
+        self.assertIn("T132", self.heater.headline)
+        hidden = Incident.objects.get(family=ap.NOT_HEATING)
+        self.assertTrue(hidden.hidden)
+        self.assertEqual(hidden.hidden_by, ap.VENDOR_ALARM)
+        self.assertFalse(hidden.deliveries.exists())
+        root = Incident.objects.get(family=ap.VENDOR_ALARM)
+        self.assertEqual(root.deliveries.count(), 1)
+        self.assertTrue(any(e["what"] == "absorbed" and e["family"] == ap.NOT_HEATING for e in root.evidence))
+
+    def test_severity_increase_reopens_with_a_new_delivery(self):
+        from appliances import outbox
+
+        approved_mapping(self.heater)
+        push(self.heater, signal("A1", ap.VENDOR_ALARM, ap.CHECK))
+        inc = Incident.objects.get(family=ap.VENDOR_ALARM)
+        outbox.acknowledge(inc)
+        self.assertEqual(inc.deliveries.get().status, CANCELLED)
+        push(self.heater, signal("A1", ap.VENDOR_ALARM, ap.PROBLEM))
+        inc.refresh_from_db()
+        self.assertEqual((inc.state, inc.severity), (OPEN, ap.PROBLEM))
+        latest = inc.deliveries.order_by("-seq").first()
+        self.assertEqual((latest.seq, latest.reason), (2, "worse"))
+        self.assertEqual(Incident.objects.filter(family=ap.VENDOR_ALARM).count(), 1)
+
+    def test_clears_only_after_thirty_minutes(self):
+        now = timezone.now()
+        push(self.heater, signal("A1", ap.VENDOR_ALARM, ap.CHECK), now=now)
+        push(self.heater, signal("A1", ap.VENDOR_ALARM, ap.CHECK, active=False), now=now)
+        inc = Incident.objects.get(family=ap.VENDOR_ALARM)
+        self.assertEqual(inc.state, OPEN)
+        self.assertIsNotNone(inc.clear_since)
+        rules.evaluate(self.heater, now + timedelta(minutes=29))
+        inc.refresh_from_db()
+        self.assertEqual(inc.state, OPEN)
+        # Back within the window: the same incident carries on.
+        push(self.heater, signal("A1", ap.VENDOR_ALARM, ap.CHECK), now=now + timedelta(minutes=29))
+        push(self.heater, signal("A1", ap.VENDOR_ALARM, ap.CHECK, active=False), now=now + timedelta(minutes=30))
+        rules.evaluate(self.heater, now + timedelta(minutes=59))
+        inc.refresh_from_db()
+        self.assertEqual(inc.state, OPEN)
+        rules.evaluate(self.heater, now + timedelta(minutes=61))
+        inc.refresh_from_db()
+        self.assertEqual(inc.state, RESOLVED)
+        self.assertEqual(Incident.objects.filter(family=ap.VENDOR_ALARM).count(), 1)
+
+    def test_offline_together_on_one_network_groups_under_a_parent(self):
+        now = timezone.now()
+        other = appliance(self.install, key="heater-2", name="Second heater")
+        approved_mapping(self.heater, host="192.168.10.28", source_down_since=now)
+        approved_mapping(other, host="192.168.10.29", source_down_since=now)
+        rules.evaluate(self.heater, now)
+        rules.evaluate(other, now + timedelta(seconds=30))
+        parent = Incident.objects.get(appliance__isnull=True)
+        self.assertEqual(parent.children.count(), 2)
+        self.assertEqual(Delivery.objects.filter(incident__appliance__isnull=False, status="pending").count(), 0)
+        self.assertEqual(parent.deliveries.count(), 1)
+
+    def test_offline_apart_doesnt_group(self):
+        now = timezone.now()
+        other = appliance(self.install, key="heater-2", name="Second heater")
+        approved_mapping(self.heater, host="192.168.10.28", ha_instance="", source_down_since=now)
+        approved_mapping(other, host="10.0.0.5", ha_instance="", source_down_since=now)
+        rules.evaluate(self.heater, now)
+        rules.evaluate(other, now)
+        self.assertFalse(Incident.objects.filter(appliance__isnull=True).exists())
+
+
+class OutboxTests(TestCase):
+    def setUp(self):
+        from appliances import outbox
+
+        self.outbox = outbox
+        self.install = connector_install()
+        self.heater = appliance(self.install)
+        patcher = mock.patch.object(outbox, "site_tz", return_value=dt_timezone.utc)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(outbox, "night_window", return_value=(22 * 60, 7 * 60))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def incident(self, severity=ap.PROBLEM, family=ap.VENDOR_ALARM, now=None):
+        return Incident.objects.create(appliance=self.heater, family=family, severity=severity, headline="Fault.",
+                                       opened_at=now or timezone.now())
+
+    def at(self, hour, minute=0):
+        return timezone.now().replace(hour=hour, minute=minute, second=0, microsecond=0)
+
+    def test_night_holds_problems_until_morning(self):
+        night = self.at(23)
+        inc = self.incident()
+        d = self.outbox.on_open(inc, night)
+        sender = mock.Mock(return_value=(True, "HTTP 200"))
+        self.assertEqual(self.outbox.run_due(night, sender), 0)
+        sender.assert_not_called()
+        d.refresh_from_db()
+        self.assertEqual(d.status, "pending")
+        self.assertEqual(d.due_at.hour, 7)
+        self.assertEqual(d.due_at.date(), (night + timedelta(days=1)).date())
+
+    def test_night_never_holds_critical(self):
+        night = self.at(23)
+        self.outbox.on_open(self.incident(ap.CRITICAL), night)
+        sender = mock.Mock(return_value=(True, "HTTP 200"))
+        self.assertEqual(self.outbox.run_due(night, sender), 1)
+        self.assertEqual(sender.call_args[0][2], "urgent")
+
+    def test_not_delivered_until_ntfy_says_2xx(self):
+        noon = self.at(12)
+        d = self.outbox.on_open(self.incident(), noon)
+        self.outbox.run_due(noon, mock.Mock(return_value=(False, "HTTP 500")))
+        d.refresh_from_db()
+        self.assertEqual((d.status, d.attempts, d.last_error), ("pending", 1, "HTTP 500"))
+        self.assertGreater(d.due_at, noon)
+        self.outbox.run_due(d.due_at, mock.Mock(return_value=(True, "HTTP 200")))
+        d.refresh_from_db()
+        self.assertEqual((d.status, d.attempts), (DELIVERED, 2))
+
+    def test_gives_up_after_bounded_retries(self):
+        noon = self.at(12)
+        d = self.outbox.on_open(self.incident(ap.CRITICAL), noon)
+        fail = mock.Mock(return_value=(False, "no_topic"))
+        for _ in range(self.outbox.MAX_ATTEMPTS):
+            d.refresh_from_db()
+            self.outbox.run_due(d.due_at, fail)
+        d.refresh_from_db()
+        self.assertEqual(d.status, "failed")
+
+    def test_reminds_unacknowledged_problems_daily(self):
+        noon = self.at(12)
+        inc = self.incident()
+        self.outbox.on_open(inc, noon)
+        self.outbox.run_due(noon, mock.Mock(return_value=(True, "HTTP 200")))
+        self.outbox.reminders(noon + timedelta(hours=23))
+        self.assertEqual(inc.deliveries.count(), 1)
+        self.outbox.reminders(noon + timedelta(hours=24))
+        self.assertEqual(inc.deliveries.order_by("-seq").first().reason, "reminder")
+        self.outbox.acknowledge(inc)
+        self.assertEqual(inc.deliveries.filter(status="pending").count(), 0)
+        self.outbox.reminders(noon + timedelta(hours=72))
+        self.assertEqual(inc.deliveries.exclude(status=CANCELLED).count(), 1)
+
+    def test_weekly_summary_once_on_sunday_evening(self):
+        self.heater.verdict = ap.GOOD
+        self.heater.save()
+        sunday = self.at(18, 30)
+        sunday -= timedelta(days=(sunday.weekday() - 6) % 7)
+        self.assertIsNone(self.outbox.weekly_summary(sunday - timedelta(hours=1)))
+        d = self.outbox.weekly_summary(sunday)
+        self.assertEqual(d.message, "All 1 appliance good.")
+        self.assertIsNone(self.outbox.weekly_summary(sunday + timedelta(hours=2)))
+
+    def test_no_summary_without_appliances(self):
+        self.heater.delete()
+        sunday = self.at(19)
+        sunday -= timedelta(days=(sunday.weekday() - 6) % 7)
+        self.assertIsNone(self.outbox.weekly_summary(sunday))
+
+
+class PhoneDeliverTests(TestCase):
+    def test_only_2xx_counts(self):
+        from hub_settings import phone
+
+        with mock.patch.object(phone, "_topic", return_value="t0p1c"), \
+                mock.patch.object(phone.requests, "post") as post:
+            post.return_value.status_code = 502
+            self.assertEqual(phone.deliver("T", "M"), (False, "HTTP 502"))
+            post.return_value.status_code = 200
+            self.assertEqual(phone.deliver("T", "M"), (True, "HTTP 200"))
+        with mock.patch.object(phone, "_topic", return_value=None):
+            self.assertEqual(phone.deliver("T", "M"), (False, "no_topic"))

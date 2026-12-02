@@ -1,0 +1,374 @@
+"""The rules: an appliance's freshness, source and signals → incidents → verdict.
+
+Deterministic (design §8.1, §8.2). Runs after every applied reading and on the
+worker's 30 s tick, in the server process. One live incident per
+(appliance, family); the root cause hides what it explains; closing needs
+:data:`CLEAR_AFTER` of clear; deliveries go through :mod:`.outbox`.
+"""
+import ipaddress
+import logging
+import threading
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from datetime import timezone as dt_timezone
+
+from bdh_sdk import appliances as ap
+from django.db import transaction
+from django.utils import timezone
+
+from .models import LIVE_STATES, OPEN, RESOLVED, ActiveSignal, Appliance, CurrentValue, Incident, Mapping
+
+log = logging.getLogger(__name__)
+
+CLEAR_AFTER = timedelta(minutes=30)
+OFFLINE_PROBLEM_AFTER = timedelta(hours=2)
+GROUP_WINDOW = timedelta(minutes=2)
+MAX_EVIDENCE = 50
+# Without an approved mapping (values pushed by the connector only), how fresh its values must be.
+PUSH_FRESHNESS = 600
+
+NOUNS = {"water_heater": "heater"}
+
+# Rules run from the worker, the tick and broker requests: one at a time.
+_lock = threading.RLock()
+
+
+def noun(appliance):
+    return NOUNS.get(appliance.type.split("/")[0], "appliance")
+
+
+def local_hhmm(dt):
+    from bdh_sdk.location import tzinfo
+
+    try:
+        tz = tzinfo()
+    except Exception:  # noqa: BLE001 - no location set: UTC
+        tz = dt_timezone.utc
+    return timezone.localtime(dt, tz).strftime("%H:%M")
+
+
+@dataclass
+class Condition:
+    family: str
+    severity: str
+    headline: str
+    text: str = ""
+    howto: dict | None = None
+    codes: list = field(default_factory=list)
+    explains: tuple = ()
+    source_key: str = ""
+
+
+def source_key(mapping):
+    """What this appliance depends on, as space-separated keys: its ESPHome network and HA instance."""
+    keys = []
+    host = (mapping.esphome_host or "").strip().lower()
+    if host:
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            keys.append(f"host:{host}")
+        else:
+            keys.append(f"net:{ipaddress.ip_network(f'{ip}/24', strict=False)}" if ip.version == 4
+                        else f"host:{ip}")
+    if mapping.ha_instance:
+        keys.append(f"ha:{mapping.ha_instance}")
+    return " ".join(keys)
+
+
+def _spec(mapping):
+    try:
+        return ap.MappingSpec.from_dict(mapping.spec)
+    except (TypeError, ValueError):
+        return None
+
+
+def stale_roles(mapping, now_ts):
+    """Required, bound roles not heard from within their freshness: ``[(role, last_ok_epoch|None)]``."""
+    spec = _spec(mapping)
+    if spec is None:
+        return []
+    approved = mapping.approved_at.timestamp() if mapping.approved_at else 0.0
+    out = []
+    for role, r in spec.roles.items():
+        if not r.required or role not in (mapping.roles or {}):
+            continue
+        seen = (mapping.role_seen or {}).get(role) or {}
+        at = seen.get("at")
+        last = at or 0.0
+        if seen.get("ok") and mapping.alive_at:
+            # A live stream only sends changes: while it's up, an unchanged state is current.
+            last = max(last, mapping.alive_at)
+        if now_ts - max(last, approved) > spec.freshness_for(role):
+            out.append((role, at))
+    return out
+
+
+def _since(at_ts, fallback):
+    if at_ts:
+        return datetime.fromtimestamp(at_ts, tz=dt_timezone.utc)
+    return fallback
+
+
+def maintenance_headline(appliance, text):
+    text = " ".join((text or "").split()).rstrip(".")
+    if not text:
+        text = "Routine maintenance is due"
+    if not text.lower().startswith("routine maintenance"):
+        text = f"Routine maintenance: {text[0].lower()}{text[1:]}"
+    text += "."
+    if "working normally" not in text.lower():
+        text += f" The {noun(appliance)} is working normally."
+    return text
+
+
+def _signal_condition(appliance, family, signals):
+    top = max(signals, key=lambda s: ap.severity_rank(s.severity))
+    explains = tuple(sorted({f for s in signals for f in (s.explains or ())}))
+    if top.severity == ap.MAINTENANCE:
+        headline = maintenance_headline(appliance, top.text)
+    else:
+        headline = top.text or f"{appliance.name} reports {top.code}."
+    return Condition(family, top.severity, headline[:400], text=top.text, howto=top.howto,
+                     codes=sorted(s.code for s in signals), explains=explains)
+
+
+def conditions(appliance, now):
+    """What holds right now: ``({family: Condition}, verdict_is_unknown, unknown_headline)``."""
+    conds, unknown, unknown_headline = {}, False, ""
+    name = appliance.name
+    mapping = Mapping.objects.filter(appliance=appliance).first()
+    if mapping is not None and mapping.approved:
+        key = source_key(mapping)
+        if mapping.source_down_since:
+            down = mapping.source_down_since
+            severity = ap.PROBLEM if now - down >= OFFLINE_PROBLEM_AFTER else ap.CHECK
+            conds[ap.OFFLINE] = Condition(
+                ap.OFFLINE, severity,
+                f"Not hearing from the {name} since {local_hhmm(down)}: its board and Home Assistant are "
+                f"both unreachable.", source_key=key)
+        else:
+            stale = stale_roles(mapping, now.timestamp())
+            if stale:
+                last = [at for _role, at in stale if at]
+                since = _since(min(last) if last else None, mapping.approved_at)
+                conds[ap.STALE] = Condition(
+                    ap.STALE, ap.CHECK, f"Not hearing from the {name} since {local_hhmm(since)}.",
+                    text="No fresh reading for: " + ", ".join(role for role, _at in stale), source_key=key)
+    else:
+        values = list(CurrentValue.objects.filter(appliance=appliance))
+        if not values:
+            unknown = True
+            unknown_headline = ("Not set up yet: map it in Settings → Connectors." if mapping is None
+                                else "Not set up yet: approve its mapping in Settings → Connectors.")
+        else:
+            newest = max(v.observed_at for v in values)
+            if (now - newest).total_seconds() > PUSH_FRESHNESS:
+                conds[ap.STALE] = Condition(ap.STALE, ap.CHECK,
+                                            f"Not hearing from the {name} since {local_hhmm(newest)}.")
+    by_family = {}
+    for s in ActiveSignal.objects.filter(appliance=appliance):
+        by_family.setdefault(s.family, []).append(s)
+    for family, signals in by_family.items():
+        if family in conds:
+            continue  # the hub's own offline/stale wins over a connector's signal of the same family
+        conds[family] = _signal_condition(appliance, family, signals)
+    return conds, unknown, unknown_headline
+
+
+def hidden_families(conds):
+    """``{family: the family that explains it}``. ``offline`` hides everything else."""
+    hidden = {}
+    if ap.OFFLINE in conds:
+        return {f: ap.OFFLINE for f in conds if f != ap.OFFLINE}
+    for c in sorted(conds.values(), key=lambda c: -ap.severity_rank(c.severity)):
+        if c.family in hidden:
+            continue
+        for f in c.explains:
+            if f in conds and f != c.family and f not in hidden:
+                hidden[f] = c.family
+    return hidden
+
+
+def verdict(appliance, conds, hidden, unknown, unknown_headline):
+    if ap.OFFLINE in conds:
+        c = conds[ap.OFFLINE]
+        return (ap.PROBLEM if ap.severity_rank(c.severity) >= ap.severity_rank(ap.PROBLEM) else ap.UNKNOWN,
+                c.headline)
+    if ap.STALE in conds:
+        return ap.UNKNOWN, conds[ap.STALE].headline
+    if unknown:
+        return ap.UNKNOWN, unknown_headline
+    visible = [c for f, c in conds.items() if f not in hidden]
+    ranked = [c for c in visible if c.severity != ap.MAINTENANCE]
+    if ranked:
+        top = max(ranked, key=lambda c: ap.severity_rank(c.severity))
+        return ap.verdict_for(top.severity), top.headline
+    maintenance = [c for c in visible if c.severity == ap.MAINTENANCE]
+    if maintenance:
+        return ap.GOOD, maintenance[0].headline
+    return ap.GOOD, "Working normally."
+
+
+def _evidence(incident, now, what, text="", **extra):
+    entry = {"at": now.isoformat(), "what": what, "text": text[:300], **extra}
+    incident.evidence = (list(incident.evidence or []) + [entry])[-MAX_EVIDENCE:]
+
+
+def evaluate(appliance, now=None):
+    """Re-run the rules for one appliance; returns its verdict."""
+    from . import outbox
+
+    now = now or timezone.now()
+    with _lock, transaction.atomic():
+        appliance = Appliance.objects.select_for_update().get(pk=appliance.pk)
+        conds, unknown, unknown_headline = conditions(appliance, now)
+        hidden = hidden_families(conds)
+        live = {i.family: i for i in Incident.objects.filter(appliance=appliance, state__in=LIVE_STATES)}
+        opened = []
+        for family, c in conds.items():
+            is_hidden = family in hidden
+            inc = live.get(family)
+            if inc is None:
+                inc = Incident.objects.create(
+                    appliance=appliance, family=family, severity=c.severity, headline=c.headline, text=c.text,
+                    howto=c.howto, hidden=is_hidden, hidden_by=hidden.get(family, ""), opened_at=now,
+                    source_key=c.source_key,
+                    evidence=[{"at": now.isoformat(), "what": "opened", "text": c.headline[:300],
+                               "severity": c.severity, "codes": c.codes}])
+                live[family] = inc
+                opened.append(inc)
+                continue
+            was_hidden, old_rank, new_rank = inc.hidden, ap.severity_rank(inc.severity), ap.severity_rank(c.severity)
+            if inc.clear_since is not None:
+                inc.clear_since = None
+                _evidence(inc, now, "back", c.headline)
+            inc.headline, inc.text, inc.howto, inc.source_key = c.headline, c.text, c.howto, c.source_key
+            inc.hidden, inc.hidden_by = is_hidden, hidden.get(family, "")
+            if is_hidden and not was_hidden:
+                _evidence(inc, now, "explained", f"Explained by {inc.hidden_by}", by=inc.hidden_by)
+            worse = new_rank > old_rank
+            if worse:
+                inc.severity = c.severity
+                _evidence(inc, now, "worse", c.headline, severity=c.severity)
+                if inc.state != OPEN:
+                    inc.state, inc.acknowledged_at = OPEN, None
+            elif new_rank < old_rank:
+                inc.severity = c.severity
+                _evidence(inc, now, "better", c.headline, severity=c.severity)
+            inc.save()
+            if worse and not is_hidden:
+                outbox.on_worse(inc, now)
+            elif was_hidden and not is_hidden and not inc.deliveries.exists():
+                outbox.on_open(inc, now)
+        for inc in opened:
+            if inc.family == ap.OFFLINE:
+                group(inc, now)
+            if not inc.hidden:
+                outbox.on_open(inc, now)
+        # Root causes keep the symptoms they hide in their timeline.
+        for family, by in hidden.items():
+            root = live.get(by)
+            if root is not None and not any(e.get("what") == "absorbed" and e.get("family") == family
+                                            for e in root.evidence or []):
+                _evidence(root, now, "absorbed", conds[family].headline, family=family)
+                root.save(update_fields=["evidence"])
+        for family, inc in live.items():
+            if family in conds:
+                continue
+            if inc.clear_since is None:
+                inc.clear_since = now
+                _evidence(inc, now, "clear")
+                inc.save()
+            elif now - inc.clear_since >= CLEAR_AFTER:
+                inc.state, inc.resolved_at = RESOLVED, now
+                _evidence(inc, now, "resolved")
+                inc.save()
+                outbox.cancel_pending(inc)
+        appliance.verdict, appliance.headline = verdict(appliance, conds, hidden, unknown, unknown_headline)
+        appliance.headline = appliance.headline[:400]
+        appliance.verdict_at = now
+        appliance.save(update_fields=["verdict", "headline", "verdict_at"])
+        _settle_parents(now)
+    return appliance.verdict
+
+
+def group(incident, now):
+    """Link offline incidents that opened together and share a source under one parent."""
+    from . import outbox
+
+    keys = set(incident.source_key.split())
+    if not keys:
+        return None
+    others = Incident.objects.filter(
+        family=ap.OFFLINE, state__in=LIVE_STATES, appliance__isnull=False,
+        opened_at__gte=incident.opened_at - GROUP_WINDOW).exclude(pk=incident.pk).select_related("appliance")
+    shared = [o for o in others if keys & set(o.source_key.split())]
+    if not shared:
+        return None
+    common = set.intersection(keys, *(set(o.source_key.split()) for o in shared))
+    parent = next((o.parent for o in shared if o.parent_id and o.parent.live), None)
+    if parent is None:
+        parent = Incident.objects.create(appliance=None, family=ap.OFFLINE, severity=ap.CHECK, headline="",
+                                         opened_at=now, source_key=" ".join(sorted(common or keys)))
+        fresh = True
+    else:
+        fresh = False
+    for child in shared + [incident]:
+        if child.parent_id != parent.pk:
+            child.parent = parent
+            child.save(update_fields=["parent"])
+            outbox.cancel_pending(child)
+    children = list(parent.children.filter(state__in=LIVE_STATES).select_related("appliance"))
+    parent.headline = parent_headline(children, parent.source_key)[:400]
+    _evidence(parent, now, "child", incident.appliance.name if incident.appliance else "")
+    parent.save()
+    if fresh:
+        outbox.on_open(parent, now)
+    return parent
+
+
+def _describe(source_key):
+    parts = []
+    for key in source_key.split():
+        kind, _, value = key.partition(":")
+        parts.append({"net": f"the network {value}", "host": f"the board at {value}",
+                      "ha": f"Home Assistant ({value})"}.get(kind, value))
+    return " and ".join(parts) or "an unknown cause"
+
+
+def parent_headline(children, source_key):
+    names = sorted({c.appliance.name for c in children if c.appliance})
+    return (f"{len(names)} appliances stopped reporting together ({', '.join(names)}). "
+            f"They share {_describe(source_key)}.")
+
+
+def _settle_parents(now):
+    from . import outbox
+
+    for parent in Incident.objects.filter(appliance__isnull=True, state__in=LIVE_STATES):
+        children = list(parent.children.filter(state__in=LIVE_STATES).select_related("appliance"))
+        if not children:
+            parent.state, parent.resolved_at = RESOLVED, now
+            _evidence(parent, now, "resolved")
+            parent.save()
+            outbox.cancel_pending(parent)
+            continue
+        top = max(children, key=lambda c: ap.severity_rank(c.severity)).severity
+        if ap.severity_rank(top) > ap.severity_rank(parent.severity):
+            parent.severity = top
+            if parent.state != OPEN:
+                parent.state, parent.acknowledged_at = OPEN, None
+            _evidence(parent, now, "worse", severity=top)
+            parent.save()
+            outbox.on_worse(parent, now)
+
+
+def tick(now=None):
+    """Re-run every appliance's rules; never raises."""
+    for appliance in Appliance.objects.all():
+        try:
+            evaluate(appliance, now)
+        except Exception:  # noqa: BLE001 - one bad appliance mustn't stop the others
+            log.exception("appliances: rules failed for %s", appliance.key)
+

@@ -1,0 +1,136 @@
+{% extends 'base.html' %}
+
+{% block navbar_title %}Appliances{% endblock %}
+
+{% block body_class %}ap-page{% endblock %}
+
+{% block extra_head %}
+<style>
+    body.ap-page { background: linear-gradient(180deg, #121c2c, #0d1420); background-attachment: fixed; min-height: 100vh; }
+    .ap { --card: #18243a; --line: #26354f; --fg: #eef3fa; --mut: #8fa3bd; --dim: #6f86a3; --acc: #5ba4e6;
+          --good: #7fd8a4; --check: #f2c46d; --problem: #ff8f8f; --unknown: #9aa7b8;
+          max-width: 980px; margin: 0 auto; padding: 22px 12px 40px; color: var(--fg); }
+    .ap h1 { font-size: 34px; font-weight: 300; margin: 0 0 18px; }
+    .ap-note { padding: 12px 18px; border-radius: 14px; margin-bottom: 16px; background: rgba(127,216,164,.10); color: var(--good); }
+    .ap-card { background: var(--card); border: 1px solid var(--line); border-radius: 22px; margin-bottom: 18px; overflow: hidden;
+               border-left: 8px solid var(--unknown); }
+    .ap-card.good { border-left-color: var(--good); } .ap-card.check { border-left-color: var(--check); }
+    .ap-card.problem { border-left-color: var(--problem); }
+    .ap-top { display: flex; gap: 18px; align-items: center; padding: 18px 22px; }
+    .ap-top .who { flex: 1; min-width: 0; }
+    .ap-top h2 { font-size: 22px; margin: 0 0 4px; font-weight: 600; }
+    .ap-top .head { font-size: 16px; color: var(--fg); }
+    .ap-top .meta { font-size: 13px; color: var(--mut); margin-top: 4px; }
+    .ap-pill { font-size: 13px; font-weight: 700; padding: 4px 12px; border-radius: 999px; background: rgba(154,167,184,.15); color: var(--unknown); white-space: nowrap; }
+    .ap-card.good .ap-pill { background: rgba(127,216,164,.14); color: var(--good); }
+    .ap-card.check .ap-pill { background: rgba(242,196,109,.14); color: var(--check); }
+    .ap-card.problem .ap-pill { background: rgba(255,143,143,.14); color: var(--problem); }
+    .ap-pct { text-align: center; min-width: 86px; }
+    .ap-pct b { display: block; font-size: 30px; font-weight: 300; }
+    .ap-pct small { color: var(--mut); font-size: 12px; }
+    .ap-row { display: flex; gap: 16px; align-items: flex-start; padding: 14px 22px; border-top: 1px solid rgba(255,255,255,.06); }
+    .ap-row .what { flex: 1; min-width: 0; }
+    .ap-row .what b { display: block; font-size: 15px; }
+    .ap-row .what small, .ap-row .what li { color: var(--mut); font-size: 14px; }
+    .ap-row ol { margin: 6px 0 0; padding-left: 20px; }
+    .ap-row .tag { font-size: 11.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--dim); }
+    .ap-row.alert .tag { color: var(--check); } .ap-row.alert.problem .tag, .ap-row.alert.critical .tag { color: var(--problem); }
+    .ap-qr svg { width: 120px; height: 120px; background: #fff; border-radius: 10px; padding: 4px; }
+    .ap-btn { height: 38px; padding: 0 16px; border-radius: 12px; border: 0; font-size: 14px; font-weight: 600; background: rgba(255,255,255,.07); color: var(--fg); cursor: pointer; }
+    .ap-btn:hover { background: rgba(91,164,230,.2); }
+    .ap details { border-top: 1px solid rgba(255,255,255,.06); }
+    .ap summary { padding: 12px 22px; color: var(--mut); cursor: pointer; font-size: 14px; }
+    .ap .det { padding: 0 22px 16px; font-size: 13.5px; color: var(--mut); }
+    .ap .det table { width: 100%; border-collapse: collapse; margin-bottom: 12px; }
+    .ap .det td, .ap .det th { padding: 4px 8px 4px 0; border-bottom: 1px solid rgba(255,255,255,.05); text-align: left; vertical-align: top; }
+    .ap .det th { color: var(--dim); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .08em; }
+    .ap .det h4 { font-size: 12px; letter-spacing: .12em; text-transform: uppercase; color: var(--dim); margin: 12px 0 6px; }
+    .ap .det .err { color: var(--problem); }
+    .ap-empty { color: var(--mut); }
+    .ap-empty a { color: var(--acc); }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="ap">
+    <h1>Appliances</h1>
+    {% if acked %}<div class="ap-note" role="status"><i class="fas fa-check" aria-hidden="true"></i> Acknowledged. No more reminders unless it gets worse.</div>{% endif %}
+    {% for c in cards %}
+    <section class="ap-card {{ c.verdict }}" id="appliance-{{ c.appliance.key }}" data-verdict="{{ c.verdict }}">
+        <div class="ap-top">
+            <div class="who">
+                <h2>{{ c.appliance.name }}</h2>
+                <div class="head">{{ c.appliance.headline|default:"Waiting for its first reading." }}</div>
+                <div class="meta">{% if c.checked %}checked {{ c.checked }}{% endif %}{% if c.source %} &middot; via {% if c.source == 'esphome' %}ESPHome{% elif c.source == 'ha' %}Home Assistant{% else %}{{ c.source }}{% endif %}{% endif %}</div>
+            </div>
+            {% if c.pct is not None %}<div class="ap-pct"><b>{{ c.pct }}%</b><small>hot water</small></div>{% endif %}
+            <span class="ap-pill">{{ c.verdict_label }}</span>
+        </div>
+
+        {% for i in c.alerts %}
+        <div class="ap-row alert {{ i.severity }}">
+            <div class="what">
+                <span class="tag">{{ i.severity }}{% if i.state == 'acknowledged' %} &middot; acknowledged{% endif %}</span>
+                <b>{{ i.headline }}</b>
+                {% if i.text and i.text != i.headline %}<small>{{ i.text }}</small>{% endif %}
+                {% if i.howto %}<ol>{% for s in i.howto.steps %}<li>{{ s }}</li>{% endfor %}</ol>{% endif %}
+            </div>
+            {% if i.state == 'open' %}
+            <form method="post" action="{% url 'appliances_ack' i.pk %}">{% csrf_token %}<button type="submit" class="ap-btn">Acknowledge</button></form>
+            {% endif %}
+        </div>
+        {% endfor %}
+
+        {% for m in c.maintenance %}
+        <div class="ap-row maint">
+            <div class="what">
+                <span class="tag">Maintenance</span>
+                <b>{% if m.incident.howto.title %}{{ m.incident.howto.title }}{% else %}{{ m.incident.headline }}{% endif %}</b>
+                {% if m.incident.text %}<small>{{ m.incident.text }}</small>{% endif %}
+                {% if m.incident.howto.steps %}<ol>{% for s in m.incident.howto.steps %}<li>{{ s }}</li>{% endfor %}</ol>{% endif %}
+                {% if m.incident.howto.url %}<small><a href="{{ m.incident.howto.url }}" target="_blank" rel="noopener">How-to</a></small>{% endif %}
+            </div>
+            {% if m.qr %}<div class="ap-qr" title="Scan for the how-to">{{ m.qr|safe }}</div>{% endif %}
+            {% if m.incident.state == 'open' %}
+            <form method="post" action="{% url 'appliances_ack' m.incident.pk %}">{% csrf_token %}<button type="submit" class="ap-btn">Acknowledge</button></form>
+            {% endif %}
+        </div>
+        {% endfor %}
+
+        <details>
+            <summary>Details</summary>
+            <div class="det">
+                {% if c.error %}<p class="err">{{ c.error }}</p>{% endif %}
+                {% if c.values %}
+                <table>
+                    <tr><th>Reading</th><th>Value</th><th>From</th><th>Age</th></tr>
+                    {% for v in c.values %}<tr><td>{{ v.sensor }}</td><td>{{ v.text }}{% if v.unit %} {{ v.unit }}{% endif %}</td><td>{{ v.source }}</td><td>{{ v.age }}</td></tr>{% endfor %}
+                </table>
+                {% else %}<p>No readings yet.</p>{% endif %}
+                {% if c.incidents %}
+                <h4>Open incidents</h4>
+                <table>
+                    {% for i in c.incidents %}<tr><td>{{ i.family }}</td><td>{{ i.severity }}</td><td>{{ i.headline }}{% if i.hidden %} <em>(explained by {{ i.hidden_by }})</em>{% endif %}</td><td>{{ i.opened_at|date:"M j, H:i" }}</td></tr>{% endfor %}
+                </table>
+                {% endif %}
+                {% if c.events %}
+                <h4>Recent events</h4>
+                <table>
+                    {% for e in c.events %}<tr><td>{{ e.kind }}</td><td>{{ e.data }}</td><td>{{ e.at_text }}</td></tr>{% endfor %}
+                </table>
+                {% endif %}
+                {% if c.deliveries %}
+                <h4>Phone notifications not delivered</h4>
+                <table>
+                    {% for d in c.deliveries %}<tr><td>{{ d.title }}</td><td>{{ d.status }}</td><td class="err">{{ d.last_error }}</td><td>{{ d.attempts }} tr{{ d.attempts|pluralize:"y,ies" }}</td></tr>{% endfor %}
+                </table>
+                {% endif %}
+                <p><a href="{% url 'appliances_mapping' c.appliance.key %}">Mapping</a></p>
+            </div>
+        </details>
+    </section>
+    {% empty %}
+    <p class="ap-empty">No appliances yet. Add one under <a href="{% url 'appliances_connectors' %}">Settings &rsaquo; Connectors</a>.</p>
+    {% endfor %}
+</div>
+{% endblock %}

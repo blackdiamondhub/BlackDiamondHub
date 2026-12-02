@@ -1,0 +1,576 @@
+"""The source worker: reads mapped appliances' entities and feeds their connectors.
+
+Runs only in the server process (``apps.py``), and does nothing but a few
+queries until a mapping is approved. Per approved mapping a :class:`Runner`
+owns one asyncio loop in a daemon thread:
+
+- ESPHome's native API (``aioesphomeapi``) is the primary source, with the
+  optional API encryption key read from the vault. It reconnects with backoff.
+- When ESPHome has been down for :data:`FALLBACK_AFTER`, the mapped Home
+  Assistant entities (the hub's HA websocket events, seeded over REST) take
+  over and readings are recorded with ``source="ha"``; ESPHome takes back
+  over as soon as it reconnects. Only the active source is ever decoded.
+- Changes are debounced (:data:`DEBOUNCE`) and the connector gets the full
+  snapshot plus the changed roles; the result is applied (:mod:`.apply`).
+
+A separate manager thread keeps the runners in step with the approved
+mappings and runs the rules and outbox every :data:`TICK` seconds.
+"""
+import asyncio
+import enum
+import hashlib
+import logging
+import math
+import re
+import threading
+import time
+from datetime import datetime
+from datetime import timezone as dt_timezone
+
+from bdh_sdk import appliances as ap
+
+log = logging.getLogger(__name__)
+
+FALLBACK_AFTER = 60
+DEBOUNCE = 2.0
+HEARTBEAT = 30
+TICK = 30
+START_DELAY = 10
+CONNECT_TIMEOUT = 30
+BACKOFF = (5, 10, 30, 60, 120)
+HA_ATTRIBUTES = ("unit_of_measurement", "device_class", "state_class", "current_temperature", "temperature",
+                 "operation_mode", "hvac_action")
+BAD_HA_STATES = ("unavailable", "unknown", "")
+VAULT_OWNER = "hub"
+
+_lock = threading.Lock()
+_manager = None
+
+
+def secret_name(appliance_key):
+    """The vault name for an appliance's ESPHome API key (vault names are [a-z0-9_], at most 64)."""
+    digest = hashlib.sha1(appliance_key.encode()).hexdigest()[:8]
+    return f"esphome_{appliance_key.replace('-', '_')[:40]}_{digest}"
+
+
+def slug(name):
+    return re.sub(r"[^a-z0-9_-]", "", (name or "").strip().lower().replace(" ", "_"))
+
+
+def _epoch_dt(epoch):
+    return datetime.fromtimestamp(epoch, tz=dt_timezone.utc)
+
+
+# -- turning source states into RoleStates -----------------------------------------------------------
+
+def _plain(value):
+    if isinstance(value, enum.Enum):
+        return value.name.lower()
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    return str(value)
+
+
+def esphome_role_state(state, unit, now):
+    """An aioesphomeapi state as a RoleState (raw units, named in the attributes)."""
+    attrs = {"unit_of_measurement": unit} if unit else {}
+    if getattr(state, "missing_state", False):
+        value = None
+    elif hasattr(state, "mode") and hasattr(state, "current_temperature"):
+        # Climate / water heater: the mode is the state, temperatures are attributes.
+        value = _plain(state.mode)
+        for attr, name in (("current_temperature", "current_temperature"), ("target_temperature", "temperature")):
+            v = _plain(getattr(state, attr, None))
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                attrs[name] = v
+    else:
+        value = _plain(getattr(state, "state", None))
+    return ap.RoleState(value, attrs, now)
+
+
+def ha_role_state(state, attributes, observed_at):
+    value = None if state is None or state in BAD_HA_STATES else state
+    attrs = {k: attributes[k] for k in HA_ATTRIBUTES if isinstance(attributes, dict) and k in attributes}
+    try:
+        return ap.RoleState(value, attrs, observed_at)
+    except ValueError:
+        return ap.RoleState(value, {k: v for k, v in attrs.items() if k == "unit_of_measurement"}, observed_at)
+
+
+def _ha_time(state):
+    for key in ("last_reported", "last_updated", "last_changed"):
+        raw = state.get(key)
+        if isinstance(raw, str):
+            try:
+                return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                continue
+    return time.time()
+
+
+def _usable(rs):
+    return rs is not None and rs.state is not None
+
+
+# -- which source is live -----------------------------------------------------------------------------
+
+class SourceState:
+    """ESPHome first; HA once ESPHome has been down :data:`FALLBACK_AFTER`; offline when neither works."""
+
+    def __init__(self, now, has_esphome=True):
+        self.has_esphome = has_esphome
+        self.esphome_connected = False
+        self.esphome_down_since = now
+        self.ha_ok = False
+
+    def esphome_up(self):
+        self.esphome_connected = True
+        self.esphome_down_since = None
+
+    def esphome_down(self, now):
+        if self.esphome_connected or self.esphome_down_since is None:
+            self.esphome_down_since = now
+        self.esphome_connected = False
+
+    def fallback_due(self, now):
+        if self.esphome_connected:
+            return False
+        return not self.has_esphome or now - self.esphome_down_since >= FALLBACK_AFTER
+
+    def active(self, now):
+        if self.esphome_connected:
+            return ap.ESPHOME
+        if self.fallback_due(now) and self.ha_ok:
+            return ap.HA
+        return None
+
+    def offline(self, now):
+        return self.fallback_due(now) and not self.ha_ok
+
+
+# -- one mapping ----------------------------------------------------------------------------------------
+
+def _default_client_factory(host, port, noise_psk):
+    from aioesphomeapi import APIClient
+
+    return APIClient(host, port, "", noise_psk=noise_psk or None, client_info="BlackDiamondHub")
+
+
+class Runner:
+    """Reads one approved mapping's sources in its own thread and asyncio loop."""
+
+    def __init__(self, mapping, client_factory=None, clock=time.time, decode_apply=None, ha_states=None,
+                 ha_status=None, write_status=None):
+        self.mapping_id = mapping.pk
+        self.version = mapping.version
+        self.appliance_id = mapping.appliance_id
+        self.appliance_key = mapping.appliance.key
+        self.host = (mapping.esphome_host or "").strip()
+        self.port = mapping.esphome_port or 6053
+        self.key_secret = mapping.esphome_key_secret
+        self.ha_instance = mapping.ha_instance
+        roles = mapping.roles or {}
+        self.roles = sorted(roles)
+        self.by_object = {r["esphome_object_id"]: role for role, r in roles.items() if r.get("esphome_object_id")}
+        self.by_entity = {r["ha_entity"]: role for role, r in roles.items() if r.get("ha_entity")}
+        self.client_factory = client_factory or _default_client_factory
+        self.clock = clock
+        self._decode_apply = decode_apply or self._default_decode_apply
+        self._ha_states = ha_states or self._default_ha_states
+        self._ha_status = ha_status or self._default_ha_status
+        self._write_status = write_status or self._default_write_status
+        self.sources = SourceState(clock(), has_esphome=bool(self.host))
+        self.states = {ap.ESPHOME: {}, ap.HA: {}}
+        self.seen = {ap.ESPHOME: {}, ap.HA: {}}
+        self.changed = set()
+        self.sent_source = None
+        self.was_offline = False
+        self.error = ""
+        self.keys = {}
+        self.units = {}
+        self.loop = None
+        self.thread = None
+        self._stop = threading.Event()
+        self._stop_event = None
+        self._flush_handle = None
+        self._subs = []
+
+    # lifecycle
+    def start(self):
+        self.thread = threading.Thread(target=self._thread_main, name=f"appliance-{self.appliance_key}", daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self._stop.set()
+        loop, event = self.loop, self._stop_event
+        if loop is not None and event is not None:
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                pass
+        for sub in self._subs:
+            sub.cancel()
+        self._subs = []
+
+    def _thread_main(self):
+        try:
+            asyncio.run(self.main())
+        except Exception:  # noqa: BLE001 - never take the hub down
+            log.exception("appliance %s: source worker stopped", self.appliance_key)
+
+    async def main(self):
+        self.loop = asyncio.get_running_loop()
+        self._stop_event = asyncio.Event()
+        if self._stop.is_set():
+            return
+        self._subscribe_ha()
+        heartbeat = asyncio.create_task(self._heartbeat())
+        try:
+            attempt = 0
+            while not self._stop.is_set():
+                if not self.host:
+                    await self._wait(None)
+                    break
+                try:
+                    await self._session()
+                    attempt = 0
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - logged, retried
+                    self.error = f"ESPHome {self.host}: {type(exc).__name__}: {exc}"[:300]
+                    log.info("appliance %s: %s", self.appliance_key, self.error)
+                self.sources.esphome_down(self.clock())
+                await self._status_changed()
+                if self._stop.is_set():
+                    break
+                await self._wait(BACKOFF[min(attempt, len(BACKOFF) - 1)])
+                attempt += 1
+        finally:
+            heartbeat.cancel()
+            for sub in self._subs:
+                sub.cancel()
+
+    async def _wait(self, timeout):
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout)
+        except asyncio.TimeoutError:
+            pass
+
+    # ESPHome
+    def _noise_key(self):
+        if not self.key_secret:
+            return None
+        from django.db import close_old_connections
+
+        from hub_settings import vault
+
+        try:
+            return vault.get_secret(VAULT_OWNER, self.key_secret)
+        except Exception:  # noqa: BLE001 - unset, or the vault can't decrypt it
+            log.warning("appliance %s: ESPHome key %s isn't in the vault", self.appliance_key, self.key_secret)
+            return None
+        finally:
+            close_old_connections()
+
+    async def _session(self):
+        key = await asyncio.to_thread(self._noise_key)
+        client = self.client_factory(self.host, self.port, key)
+        disconnected = asyncio.Event()
+
+        async def on_stop(_expected):
+            disconnected.set()
+
+        await asyncio.wait_for(client.connect(on_stop=on_stop, login=True), CONNECT_TIMEOUT)
+        try:
+            entities, _services = await asyncio.wait_for(client.list_entities_services(), CONNECT_TIMEOUT)
+            self.keys, self.units = {}, {}
+            for info in entities:
+                role = self.by_object.get(getattr(info, "object_id", "") or slug(getattr(info, "name", "")))
+                if role:
+                    self.keys[info.key] = role
+                    self.units[role] = getattr(info, "unit_of_measurement", "") or ""
+            self.states[ap.ESPHOME] = {}
+            self.sources.esphome_up()
+            self.error = ""
+            result = client.subscribe_states(self._on_esphome_state)
+            if asyncio.iscoroutine(result):
+                await result
+            await self._status_changed()
+            stop = asyncio.ensure_future(self._stop_event.wait())
+            gone = asyncio.ensure_future(disconnected.wait())
+            try:
+                await asyncio.wait({stop, gone}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                stop.cancel()
+                gone.cancel()
+        finally:
+            try:
+                await asyncio.wait_for(client.disconnect(), 5)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _on_esphome_state(self, state):
+        role = self.keys.get(getattr(state, "key", None))
+        if role is None:
+            return
+        try:
+            rs = esphome_role_state(state, self.units.get(role, ""), self.clock())
+        except ValueError:
+            return
+        self._record(ap.ESPHOME, role, rs)
+
+    # Home Assistant
+    def _subscribe_ha(self):
+        if not self.ha_instance or not self.by_entity:
+            return
+        from bdh_sdk import events as bus
+
+        loop = self.loop
+        for entity_id in self.by_entity:
+            def handler(event, entity_id=entity_id):
+                data = event.data or {}
+                try:
+                    loop.call_soon_threadsafe(self._on_ha_state, entity_id, data.get("new"),
+                                              data.get("attributes") or {}, event.time)
+                except RuntimeError:
+                    pass  # the loop is gone
+            try:
+                self._subs.append(bus.subscribe(f"{self.ha_instance}/state/{entity_id}", handler))
+            except (TypeError, ValueError):
+                log.warning("appliance %s: can't watch %s", self.appliance_key, entity_id)
+
+    def _on_ha_state(self, entity_id, state, attributes, observed_at):
+        role = self.by_entity.get(entity_id)
+        if role is not None:
+            self._record(ap.HA, role, ha_role_state(state, attributes, observed_at))
+
+    def _default_ha_status(self):
+        from hub import events
+
+        return events.instance_status(self.ha_instance)
+
+    def _default_ha_states(self):
+        from django.db import close_old_connections
+
+        from bdh_sdk import ha
+
+        try:
+            return ha.get_entity_states(list(self.by_entity), instance=self.ha_instance) or {}
+        except Exception:  # noqa: BLE001
+            return {}
+        finally:
+            close_old_connections()
+
+    async def _refresh_ha(self):
+        """Seed or refresh the HA states over REST (only while ESPHome is down)."""
+        if not self.ha_instance or not self.by_entity:
+            self.sources.ha_ok = False
+            return
+        status = self._ha_status()
+        states = await asyncio.to_thread(self._ha_states)
+        for entity_id, st in (states or {}).items():
+            role = self.by_entity.get(entity_id)
+            if role is None or not isinstance(st, dict):
+                continue
+            rs = ha_role_state(st.get("state"), st.get("attributes") or {}, _ha_time(st))
+            old = self.states[ap.HA].get(role)
+            if old is None or old.state != rs.state or old.attributes != rs.attributes:
+                self._record(ap.HA, role, rs)
+            else:
+                self._mark_seen(ap.HA, role, rs)
+        usable = any(_usable(self.states[ap.HA].get(r)) for r in self.by_entity.values())
+        self.sources.ha_ok = bool(states) and usable and status in (None, "connected")
+
+    # shared
+    def _mark_seen(self, source, role, rs):
+        entry = self.seen[source].setdefault(role, {"at": None, "ok": False})
+        entry["ok"] = _usable(rs)
+        if entry["ok"]:
+            entry["at"] = max(entry["at"] or 0.0, rs.observed_at)
+
+    def _record(self, source, role, rs):
+        self.states[source][role] = rs
+        self._mark_seen(source, role, rs)
+        if self.sources.active(self.clock()) != source:
+            return
+        self.changed.add(role)
+        self._schedule_flush()
+
+    def _schedule_flush(self, delay=DEBOUNCE):
+        if self._flush_handle is None and self.loop is not None:
+            self._flush_handle = self.loop.call_later(delay, lambda: asyncio.ensure_future(self._flush()))
+
+    def snapshot(self, source):
+        states = dict(self.states[source])
+        if not states:
+            return None
+        changed = tuple(sorted(r for r in self.changed if r in states))
+        return ap.Snapshot(source, states, changed)
+
+    async def _flush(self):
+        self._flush_handle = None
+        source = self.sources.active(self.clock())
+        if source is None:
+            self.changed.clear()
+            return
+        snapshot = self.snapshot(source)
+        self.changed.clear()
+        if snapshot is None:
+            return
+        await asyncio.to_thread(self._decode_apply, snapshot, source)
+
+    def _default_decode_apply(self, snapshot, source):
+        from django.db import close_old_connections
+
+        from . import apply, connector
+        from .models import Appliance, Mapping
+
+        close_old_connections()
+        try:
+            appliance = Appliance.objects.select_related("install").get(pk=self.appliance_id)
+            decoded = connector.decode(appliance, snapshot)
+            apply.apply(appliance, decoded, source)
+            if self.error.startswith("connector"):
+                self.error = ""
+        except connector.ConnectorError as exc:
+            self.error = f"connector: {exc}"[:300]
+            log.info("appliance %s: %s", self.appliance_key, self.error)
+            Mapping.objects.filter(pk=self.mapping_id).update(last_error=self.error)
+        except Exception:  # noqa: BLE001 - never kill the loop
+            log.exception("appliance %s: applying a reading failed", self.appliance_key)
+        finally:
+            close_old_connections()
+
+    async def _status_changed(self):
+        """Note a source switch (sending the new source's full snapshot) and save the status."""
+        now = self.clock()
+        if self.sources.fallback_due(now):
+            await self._refresh_ha()
+        active = self.sources.active(now)
+        if active != self.sent_source:
+            log.info("appliance %s: source %s -> %s", self.appliance_key, self.sent_source or "none",
+                     active or "none")
+            self.sent_source = active
+            if active is not None:
+                self.changed = set(self.states[active])
+                self._schedule_flush(0.1)
+        offline = self.sources.offline(now)
+        evaluate = offline != self.was_offline
+        self.was_offline = offline
+        status = {
+            "source": active or "",
+            "alive_at": now if active else None,
+            "role_seen": dict(self.seen[active]) if active else None,
+            "source_down_since": _epoch_dt(self.sources.esphome_down_since or now) if offline else None,
+            "last_error": self.error,
+        }
+        await asyncio.to_thread(self._write_status, status, evaluate)
+
+    def _default_write_status(self, status, evaluate):
+        from django.db import close_old_connections
+
+        from . import rules
+        from .models import Appliance, Mapping
+
+        close_old_connections()
+        try:
+            fields = {k: v for k, v in status.items() if v is not None or k == "source_down_since"}
+            Mapping.objects.filter(pk=self.mapping_id, version=self.version).update(**fields)
+            if evaluate:
+                rules.evaluate(Appliance.objects.get(pk=self.appliance_id))
+        except Exception:  # noqa: BLE001
+            log.exception("appliance %s: saving the source status failed", self.appliance_key)
+        finally:
+            close_old_connections()
+
+    async def _heartbeat(self):
+        while not self._stop.is_set():
+            try:
+                await self._status_changed()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                log.exception("appliance %s: heartbeat failed", self.appliance_key)
+            await self._wait(HEARTBEAT)
+
+
+# -- the manager ------------------------------------------------------------------------------------------
+
+class Manager:
+    def __init__(self, runner=Runner):
+        self.runner = runner
+        self.runners = {}  # mapping pk -> Runner
+
+    def sync(self):
+        from .models import Mapping
+
+        wanted = {m.pk: m for m in Mapping.objects.filter(approved_at__isnull=False, version__gt=0,
+                                                           appliance__install__enabled=True)
+                  .select_related("appliance")}
+        for pk, runner in list(self.runners.items()):
+            mapping = wanted.get(pk)
+            if mapping is None or mapping.version != runner.version:
+                runner.stop()
+                del self.runners[pk]
+        for pk, mapping in wanted.items():
+            if pk not in self.runners:
+                runner = self.runner(mapping)
+                self.runners[pk] = runner
+                runner.start()
+
+    def once(self):
+        from django.db import close_old_connections
+
+        from . import outbox, rules
+
+        close_old_connections()
+        try:
+            self.sync()
+        except Exception:  # noqa: BLE001
+            log.exception("appliances: syncing the source workers failed")
+        rules.tick()
+        outbox.tick()
+        close_old_connections()
+
+    def run(self):
+        while True:
+            try:
+                self.once()
+            except Exception:  # noqa: BLE001 - the loop must survive anything
+                log.exception("appliances: tick failed")
+            time.sleep(TICK)
+
+
+def start():
+    """Start the manager (once, in the server process) after the app has settled."""
+    global _manager
+    with _lock:
+        if _manager is not None:
+            return
+        _manager = Manager()
+    timer = threading.Timer(START_DELAY, _manager.run)
+    timer.daemon = True
+    timer.name = "appliances"
+    timer.start()
+
+
+def nudge():
+    """Pick up a just-approved mapping now instead of on the next tick."""
+    manager = _manager
+    if manager is None:
+        return
+    threading.Thread(target=_sync_quietly, args=(manager,), name="appliances-sync", daemon=True).start()
+
+
+def _sync_quietly(manager):
+    from django.db import close_old_connections
+
+    try:
+        with _lock:
+            manager.sync()
+    except Exception:  # noqa: BLE001
+        log.exception("appliances: syncing the source workers failed")
+    finally:
+        close_old_connections()
