@@ -61,6 +61,16 @@ class LoaderValidationTests(SimpleTestCase):
         eps.assert_called_once_with(group="blackdiamondhub.plugins")
         self.assertEqual([s.id for s in specs], ["radiant", "external"])
 
+    def test_excluded_entry_points_are_not_imported(self):
+        # A container app's old in-process wheel may not import on this SDK.
+        stale = MagicMock()
+        stale.name = "cameras"
+        stale.load.side_effect = ImportError("cannot import name 'OWNER'")
+        with patch("hub.loader.entry_points", return_value=[stale]):
+            specs = load_plugins(["radiant.plugin.spec"], exclude={"cameras"})
+        stale.load.assert_not_called()
+        self.assertEqual([s.id for s in specs], ["radiant"])
+
 
 class TileModeTests(TestCase):
     plugins = (
