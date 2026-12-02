@@ -867,22 +867,38 @@ class StayModeTests(TestCase):
             self.assertEqual(importlib.reload(hub_settings).HUB_ADMIN_STAY_USER, "house")
         importlib.reload(hub_settings)
 
-    def test_production_databases_keep_connections_open(self):
-        # A new Postgres connection per request cost ~40 ms on every broker call.
+    def test_production_databases_pool_connections(self):
+        # A new Postgres connection per request cost ~40 ms on every broker call, and
+        # CONN_MAX_AGE can't fix that under daphne (a fresh thread per request).
         import importlib
         import os
         from unittest import mock
 
         from BlackDiamondHub import settings as hub_settings
-        with mock.patch.dict(os.environ, {"HISTORY_DB_NAME": "bdh_history"}), \
-                mock.patch("sys.argv", ["daphne", "BlackDiamondHub.asgi:application"]):
-            databases = importlib.reload(hub_settings).DATABASES
-        importlib.reload(hub_settings)
-        self.assertIn("history", databases)
-        for alias, db in databases.items():
+
+        def databases(**env):
+            with mock.patch.dict(os.environ, {"HISTORY_DB_NAME": "bdh_history", **env}), \
+                    mock.patch("sys.argv", ["daphne", "BlackDiamondHub.asgi:application"]):
+                return importlib.reload(hub_settings).DATABASES
+
+        self.addCleanup(importlib.reload, hub_settings)
+        pooled = databases()
+        self.assertIn("history", pooled)
+        for alias, db in pooled.items():
             with self.subTest(alias=alias):
-                self.assertGreater(db.get("CONN_MAX_AGE", 0), 0)
-                self.assertTrue(db.get("CONN_HEALTH_CHECKS"))
+                self.assertIn("pool", db["OPTIONS"])
+                self.assertFalse(db.get("CONN_MAX_AGE"))  # Django refuses both
+        self.assertEqual(pooled["history"]["OPTIONS"]["connect_timeout"], 5)
+        # Have Django build the pool (no connection is made until first use), so
+        # options Django also passes (e.g. check) can't break startup.
+        from django.db.utils import ConnectionHandler
+
+        wrapper = ConnectionHandler({"default": pooled["default"]})["default"]
+        self.addCleanup(wrapper.close_pool)
+        self.assertEqual(wrapper.pool.max_size, 20)
+        for alias, db in databases(DB_POOL="0").items():
+            with self.subTest("off", alias=alias):
+                self.assertNotIn("pool", db["OPTIONS"])
 
 
 def demo_card():
