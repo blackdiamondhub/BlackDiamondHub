@@ -8,23 +8,28 @@
 <style>
     body.ap-page { background: linear-gradient(180deg, #121c2c, #0d1420); background-attachment: fixed; min-height: 100vh; }
     .ap { --card: #18243a; --line: #26354f; --fg: #eef3fa; --mut: #8fa3bd; --dim: #6f86a3; --acc: #5ba4e6;
-          --good: #7fd8a4; --check: #f2c46d; --problem: #ff8f8f; --unknown: #9aa7b8;
+          --good: #7fd8a4; --check: #f2c46d; --problem: #ffa45c; --critical: #ff6b6b; --unknown: #9aa7b8;
           max-width: 980px; margin: 0 auto; padding: 22px 12px 40px; color: var(--fg); }
     .ap h1 { font-size: 34px; font-weight: 300; margin: 0 0 18px; }
     .ap-note { padding: 12px 18px; border-radius: 14px; margin-bottom: 16px; background: rgba(127,216,164,.10); color: var(--good); }
     .ap-card { background: var(--card); border: 1px solid var(--line); border-radius: 22px; margin-bottom: 18px; overflow: hidden;
                border-left: 8px solid var(--unknown); }
     .ap-card.good { border-left-color: var(--good); } .ap-card.check { border-left-color: var(--check); }
-    .ap-card.problem { border-left-color: var(--problem); }
+    .ap-card.problem { border-left-color: var(--problem); } .ap-card.critical { border-left-color: var(--critical); }
     .ap-top { display: flex; gap: 18px; align-items: center; padding: 18px 22px; }
     .ap-top .who { flex: 1; min-width: 0; }
     .ap-top h2 { font-size: 22px; margin: 0 0 4px; font-weight: 600; }
     .ap-top .head { font-size: 16px; color: var(--fg); }
     .ap-top .meta { font-size: 13px; color: var(--mut); margin-top: 4px; }
-    .ap-pill { font-size: 13px; font-weight: 700; padding: 4px 12px; border-radius: 999px; background: rgba(154,167,184,.15); color: var(--unknown); white-space: nowrap; }
+    .ap-pill { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; font-weight: 700; padding: 5px 12px 5px 8px; border-radius: 999px; background: rgba(154,167,184,.15); color: var(--unknown); white-space: nowrap; }
+    .ap-pill svg { width: 18px; height: 18px; flex: none; }
     .ap-card.good .ap-pill { background: rgba(127,216,164,.14); color: var(--good); }
     .ap-card.check .ap-pill { background: rgba(242,196,109,.14); color: var(--check); }
-    .ap-card.problem .ap-pill { background: rgba(255,143,143,.14); color: var(--problem); }
+    .ap-card.problem .ap-pill { background: rgba(255,164,92,.15); color: var(--problem); }
+    .ap-card.critical .ap-pill { background: rgba(255,107,107,.15); color: var(--critical); animation: ap-pulse 1.6s ease-in-out infinite; }
+    @keyframes ap-pulse { 50% { opacity: .45; } }
+    @media (prefers-reduced-motion: reduce) { .ap-card.critical .ap-pill { animation: none; } }
+    .ap-ic { flex: none; width: 34px; height: 34px; margin-top: 2px; }
     .ap-pct { text-align: center; min-width: 86px; }
     .ap-pct b { display: block; font-size: 30px; font-weight: 300; }
     .ap-pct small { color: var(--mut); font-size: 12px; }
@@ -34,7 +39,8 @@
     .ap-row .what small, .ap-row .what li { color: var(--mut); font-size: 14px; }
     .ap-row ol { margin: 6px 0 0; padding-left: 20px; }
     .ap-row .tag { font-size: 11.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--dim); }
-    .ap-row.alert .tag { color: var(--check); } .ap-row.alert.problem .tag, .ap-row.alert.critical .tag { color: var(--problem); }
+    .ap-row.alert .tag { color: var(--check); } .ap-row.alert.problem .tag { color: var(--problem); }
+    .ap-row.alert.critical .tag { color: var(--critical); } .ap-row.maint .tag { color: #8fb8e6; }
     .ap-qr svg { width: 120px; height: 120px; background: #fff; border-radius: 10px; padding: 4px; }
     .ap-btn { height: 38px; padding: 0 16px; border-radius: 12px; border: 0; font-size: 14px; font-weight: 600; background: rgba(255,255,255,.07); color: var(--fg); cursor: pointer; }
     .ap-btn:hover { background: rgba(91,164,230,.2); }
@@ -67,10 +73,18 @@
 
 {% block content %}
 <div class="ap">
+    <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+        <symbol id="ap-i-good" viewBox="0 0 24 24"><circle cx="12" cy="12" r="11" fill="#7fd8a4"/><path d="M7 12.5l3.2 3.2L17.5 8.5" fill="none" stroke="#10301f" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+        <symbol id="ap-i-maint" viewBox="0 0 24 24"><circle cx="12" cy="12" r="11" fill="#2b4466"/><path d="M15.6 5.2a4 4 0 0 0-4.9 5.1L5.6 15.4a1.6 1.6 0 0 0 2.3 2.3l5.1-5.1a4 4 0 0 0 5.1-4.9l-2.3 2.3-2.1-.5-.5-2.1z" fill="#8fb8e6"/></symbol>
+        <symbol id="ap-i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="11" fill="#f2c46d"/><circle cx="10.6" cy="10.6" r="4.4" fill="none" stroke="#3a2a07" stroke-width="2.2"/><path d="M13.8 13.8l3.6 3.6" stroke="#3a2a07" stroke-width="2.6" stroke-linecap="round"/></symbol>
+        <symbol id="ap-i-warn" viewBox="0 0 24 24"><path d="M12 1.8l11 19.4H1z" fill="#ffa45c" stroke="#ffa45c" stroke-width="1.5" stroke-linejoin="round"/><path d="M12 8.5v6" stroke="#3d1d04" stroke-width="2.6" stroke-linecap="round"/><circle cx="12" cy="18" r="1.5" fill="#3d1d04"/></symbol>
+        <symbol id="ap-i-error" viewBox="0 0 24 24"><path d="M7.6 1h8.8L23 7.6v8.8L16.4 23H7.6L1 16.4V7.6z" fill="#ff6b6b"/><path d="M8.2 8.2l7.6 7.6M15.8 8.2l-7.6 7.6" stroke="#3d0b0b" stroke-width="2.8" stroke-linecap="round"/></symbol>
+        <symbol id="ap-i-unknown" viewBox="0 0 24 24"><circle cx="12" cy="12" r="11" fill="#5d6b7e"/><path d="M6 10.2a9 9 0 0 1 12 0M8.4 13.2a5.4 5.4 0 0 1 7.2 0" fill="none" stroke="#dfe6ef" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="16.6" r="1.6" fill="#dfe6ef"/><path d="M5 19L19 5" stroke="#dfe6ef" stroke-width="2" stroke-linecap="round"/></symbol>
+    </svg>
     <h1>Appliances</h1>
     {% if acked %}<div class="ap-note" role="status"><i class="fas fa-check" aria-hidden="true"></i> Acknowledged. No more reminders unless it gets worse.</div>{% endif %}
     {% for c in cards %}
-    <section class="ap-card {{ c.verdict }}" id="appliance-{{ c.appliance.key }}" data-verdict="{{ c.verdict }}">
+    <section class="ap-card {{ c.level }}" id="appliance-{{ c.appliance.key }}" data-verdict="{{ c.verdict }}">
         <div class="ap-top">
             <div class="who">
                 <h2>{{ c.appliance.name }}</h2>
@@ -78,11 +92,12 @@
                 <div class="meta">{% if c.checked %}checked {{ c.checked }}{% endif %}{% if c.source %} &middot; via {% if c.source == 'esphome' %}ESPHome{% elif c.source == 'ha' %}Home Assistant{% else %}{{ c.source }}{% endif %}{% endif %}</div>
             </div>
             {% if c.pct is not None %}<div class="ap-pct"><b>{{ c.pct }}%</b><small>hot water</small></div>{% endif %}
-            <span class="ap-pill">{{ c.verdict_label }}</span>
+            <span class="ap-pill"><svg aria-hidden="true"><use href="#ap-i-{{ c.icon }}"/></svg>{{ c.verdict_label }}</span>
         </div>
 
         {% for i in c.alerts %}
         <div class="ap-row alert {{ i.severity }}">
+            <svg class="ap-ic" aria-hidden="true"><use href="#ap-i-{{ i.icon }}"/></svg>
             <div class="what">
                 <span class="tag">{{ i.severity }}{% if i.state == 'acknowledged' %} &middot; acknowledged{% endif %}</span>
                 <b>{{ i.headline }}</b>
@@ -100,6 +115,7 @@
 
         {% for m in c.maintenance %}
         <div class="ap-row maint">
+            <svg class="ap-ic" aria-hidden="true"><use href="#ap-i-maint"/></svg>
             <div class="what">
                 <span class="tag">Maintenance</span>
                 <b>{% if m.incident.howto.title %}{{ m.incident.howto.title }}{% else %}{{ m.incident.headline }}{% endif %}</b>

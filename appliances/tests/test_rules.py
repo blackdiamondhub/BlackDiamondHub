@@ -43,7 +43,7 @@ class RulesTests(TestCase):
         inc = Incident.objects.get(family=ap.STALE)
         self.assertEqual(inc.severity, ap.CHECK)
         self.heater.refresh_from_db()
-        self.assertTrue(self.heater.headline.startswith("Not hearing from the Water heater"))
+        self.assertTrue(self.heater.headline.startswith("No data since "))
         self.assertTrue(Delivery.objects.filter(incident=inc).exists())
 
     def test_offline_turns_into_a_problem_after_two_hours(self):

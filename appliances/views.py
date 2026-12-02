@@ -19,8 +19,11 @@ from hub_settings.views import _render, staff_page
 from . import connector, howto, outbox, rules, worker
 from .models import FAILED, LIVE_STATES, OPEN, PENDING, Appliance, Delivery, Incident, Mapping
 
-VERDICT_LABELS = {ap.GOOD: "Good", ap.CHECK: "Worth a look", ap.PROBLEM: "Problem",
-                  ap.UNKNOWN: "Not hearing from it"}
+VERDICT_LABELS = {ap.GOOD: "Good", ap.CHECK: "Worth a look", ap.PROBLEM: "Problem", ap.CRITICAL: "Urgent",
+                  ap.UNKNOWN: "No data"}
+# The icon (an <svg><symbol> id in the template) for each verdict and incident severity.
+ICONS = {ap.GOOD: "good", ap.MAINTENANCE: "maint", ap.CHECK: "check", ap.PROBLEM: "warn", ap.CRITICAL: "error",
+         ap.UNKNOWN: "unknown"}
 HOST_RE = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,252})")
 
 
@@ -86,10 +89,18 @@ def _card(appliance, now):
     deliveries = list(Delivery.objects.filter(incident__appliance=appliance, status__in=[PENDING, FAILED])
                       .exclude(last_error="").order_by("-created")[:5])
     mapping = getattr(appliance, "mapping", None)
+    # A critical alert keeps the "problem" verdict but shows as its own, louder level.
+    level = appliance.verdict
+    if level == ap.PROBLEM and any(i.severity == ap.CRITICAL for i in alerts):
+        level = ap.CRITICAL
+    for i in alerts:
+        i.icon = ICONS.get(i.severity, "check")
     return {
         "appliance": appliance,
         "verdict": appliance.verdict,
-        "verdict_label": VERDICT_LABELS.get(appliance.verdict, appliance.verdict),
+        "level": level,
+        "icon": ICONS.get(level, "unknown"),
+        "verdict_label": VERDICT_LABELS.get(level, level),
         "checked": rules.local_hhmm(appliance.verdict_at) if appliance.verdict_at else "",
         "pct": round(pct) if isinstance(pct, (int, float)) and not isinstance(pct, bool) else None,
         "maintenance": maintenance,
