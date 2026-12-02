@@ -152,7 +152,7 @@ def conditions(appliance, now):
                 last = [at for _role, at in stale if at]
                 since = _since(min(last) if last else None, mapping.approved_at)
                 conds[ap.STALE] = Condition(
-                    ap.STALE, ap.CHECK, f"No data since {local_hhmm(since)}.",
+                    ap.STALE, ap.CHECK, f"Offline since {local_hhmm(since)}.",
                     text="No fresh reading for: " + ", ".join(role for role, _at in stale), source_key=key)
     else:
         values = list(CurrentValue.objects.filter(appliance=appliance))
@@ -164,7 +164,7 @@ def conditions(appliance, now):
             newest = max(v.observed_at for v in values)
             if (now - newest).total_seconds() > PUSH_FRESHNESS:
                 conds[ap.STALE] = Condition(ap.STALE, ap.CHECK,
-                                            f"No data since {local_hhmm(newest)}.")
+                                            f"Offline since {local_hhmm(newest)}.")
     by_family = {}
     for s in ActiveSignal.objects.filter(appliance=appliance):
         by_family.setdefault(s.family, []).append(s)

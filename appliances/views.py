@@ -20,7 +20,7 @@ from . import connector, howto, outbox, rules, worker
 from .models import FAILED, LIVE_STATES, OPEN, PENDING, Appliance, Delivery, Incident, Mapping
 
 VERDICT_LABELS = {ap.GOOD: "Good", ap.CHECK: "Worth a look", ap.PROBLEM: "Problem", ap.CRITICAL: "Urgent",
-                  ap.UNKNOWN: "No data"}
+                  ap.UNKNOWN: "Offline"}
 # The icon (an <svg><symbol> id in the template) for each verdict and incident severity.
 ICONS = {ap.GOOD: "good", ap.MAINTENANCE: "maint", ap.CHECK: "check", ap.PROBLEM: "warn", ap.CRITICAL: "error",
          ap.UNKNOWN: "unknown"}
@@ -100,7 +100,8 @@ def _card(appliance, now):
         "verdict": appliance.verdict,
         "level": level,
         "icon": ICONS.get(level, "unknown"),
-        "verdict_label": VERDICT_LABELS.get(level, level),
+        "verdict_label": ("Not set up" if level == ap.UNKNOWN and not (mapping and mapping.approved)
+                          else VERDICT_LABELS.get(level, level)),
         "checked": rules.local_hhmm(appliance.verdict_at) if appliance.verdict_at else "",
         "pct": round(pct) if isinstance(pct, (int, float)) and not isinstance(pct, bool) else None,
         "maintenance": maintenance,
