@@ -16,7 +16,7 @@ from bdh_sdk import appliances as ap
 from broker.models import AppInstall
 from hub_settings.views import _render, staff_page
 
-from . import connector, howto, outbox, rules, worker
+from . import connector, howto, identity, outbox, rules, worker
 from .models import FAILED, LIVE_STATES, OPEN, PENDING, Appliance, Delivery, Incident, Mapping
 
 VERDICT_LABELS = {ap.GOOD: "Good", ap.CHECK: "Worth a look", ap.PROBLEM: "Problem", ap.CRITICAL: "Urgent",
@@ -113,6 +113,7 @@ def _card(appliance, now):
         "mapping": mapping,
         "source": (mapping.source if mapping else "") or "",
         "error": mapping.last_error if mapping else "",
+        "identity": identity.header(appliance),
     }
 
 
@@ -335,6 +336,22 @@ def _registry(instance):
 
 
 @staff_page
+def details_page(request, key):
+    """What the appliance is: reported, known by its connector, or entered here. Staff only."""
+    appliance = get_object_or_404(Appliance.objects.select_related("install", "mapping"), key=key)
+    if request.method == "POST":
+        reset = [request.POST["reset"]] if request.POST.get("reset") in identity.NAMES else []
+        posted = {} if reset else {n: request.POST[n] for n in identity.NAMES if n in request.POST}
+        staff = identity.edit(appliance, posted, reset)
+        if staff != (appliance.identity_staff or {}):
+            Appliance.objects.filter(pk=appliance.pk).update(identity_staff=staff)
+        return redirect(reverse("appliances_details", args=[appliance.key]) + "?saved=1")
+    return _render(request, "appliances/details.html", "connectors", appliance=appliance,
+                   fields=identity.fields(appliance), type_title=_type_title(appliance.type),
+                   saved=request.GET.get("saved") == "1")
+
+
+@staff_page
 @sensitive_post_parameters("esphome_key")
 def mapping_page(request, key):
     from hub_settings import ha as ha_settings
@@ -424,7 +441,7 @@ def mapping_page(request, key):
                 mapping.version += 1
                 mapping.approved_at, mapping.approved_by = timezone.now(), request.user
                 mapping.source, mapping.alive_at, mapping.source_down_since = "", None, None
-                mapping.role_seen, mapping.last_error = {}, ""
+                mapping.role_seen, mapping.last_error, mapping.device_info = {}, "", {}
                 mapping.save()
             transaction.on_commit(worker.nudge)
             return redirect(reverse("appliances_mapping", args=[appliance.key]) + "?approved=1")
