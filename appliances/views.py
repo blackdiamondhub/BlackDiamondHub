@@ -4,7 +4,8 @@ import time
 from datetime import datetime
 
 from django.db import transaction
-from django.http import Http404
+import requests
+from django.http import Http404, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils import timezone
@@ -15,7 +16,7 @@ from bdh_sdk import appliances as ap
 from broker.models import AppInstall
 from hub_settings.views import _render, staff_page
 
-from . import connector, outbox, rules, worker
+from . import connector, howto, outbox, rules, worker
 from .models import FAILED, LIVE_STATES, OPEN, PENDING, Appliance, Delivery, Incident, Mapping
 
 VERDICT_LABELS = {ap.GOOD: "Good", ap.CHECK: "Worth a look", ap.PROBLEM: "Problem",
@@ -111,6 +112,34 @@ def appliances_page(request):
         "cards": [_card(a, now) for a in appliances],
         "acked": request.GET.get("acked") == "1",
     })
+
+
+def _howto_url(pk):
+    url = ((get_object_or_404(Incident, pk=pk).howto or {}).get("url") or "")
+    if not url:
+        raise Http404("no how-to link")
+    return url
+
+
+@staff_page
+def howto_info(request, pk):
+    try:
+        return JsonResponse(howto.info(_howto_url(pk)))
+    except howto.HowtoError as exc:
+        return JsonResponse({"error": str(exc)}, status=502)
+    except requests.RequestException:
+        return JsonResponse({"error": "couldn't fetch the guide"}, status=502)
+
+
+@staff_page
+def howto_page(request, pk, page):
+    try:
+        data = howto.page_png(_howto_url(pk), page)
+    except (howto.HowtoError, requests.RequestException):
+        raise Http404("page unavailable")
+    response = HttpResponse(data, content_type="image/png")
+    response["Cache-Control"] = "private, max-age=86400"
+    return response
 
 
 @staff_page
