@@ -5,7 +5,8 @@ open questions (direct ESPHome source, incident grouping, % hot water) and adds 
 maintenance handling with how-to QR links. Not yet implemented.
 Author: Stefan.
 Repos: bdh-sdk, BlackDiamondHub (hub/broker), bdh-app-catalog, bdh-app-stays,
-bdh-app-vacation-mode, new `bdh-connector-rheem-hpwh`.
+bdh-app-vacation-mode, new `bdh-connector-rheem-hpwh`, `bdh-connector-arctic` and
+`bdh-connector-hbx-eco` (§5.2–5.4).
 
 ## 1. Why
 
@@ -57,6 +58,7 @@ Non-goals (for now)
 |---|---|
 | **Connector** | An installable package (a BDH app of `kind="connector"`) that knows a vendor or model family: how to read it, how to control it, and what its data means. One connector can serve many appliances. |
 | **Appliance** | One physical thing (water heater, freezer, generator, heat pump, valve). Belongs to exactly one connector. |
+| **Plant** | A hub-owned grouping of appliances that work as one system (two heat pumps, their staging controller and the buffer tank). Cross-appliance signals and the Inspector read across it (§5.3). |
 | **Appliance type** | A versioned SDK schema (`water_heater/1`, …) listing standard sensors and controls, so other code can use any water heater without knowing the vendor. |
 | **Mapping** | The hub-owned, admin-approved binding from an appliance to exact HA entities and/or ESPHome native-API entities (§5.1, §10.1). It is the authorization boundary. |
 | **Sensor / control** | A typed value or typed action with a stable id within the appliance. |
@@ -251,6 +253,111 @@ server (port 80) is off.
     key:` and updating HA's ESPHome entry with the same key; no code change.
   - The settings page shows "Not encrypted" next to an empty key so it isn't forgotten.
 - ESPHome supports several API clients at once, so HA keeps working unchanged.
+
+### 5.2 Sources: vendor APIs the hub doesn't speak
+
+Some devices have a better local API than HA exposes, but it is vendor-specific (the Arctic
+Controller's integration WebSocket, §5.4). Teaching the hub every vendor protocol doesn't scale,
+so for these the **connector holds the read connection**:
+
+- **Reads:** the connector connects directly, decodes, and reports with `obs.source = <vendor>`
+  (e.g. `arctic`). Credentials are connector secrets, never logged.
+- **Fallback:** if the direct link is down for more than 60 s, or the credential is rejected,
+  the connector reports from the mapped HA entities instead (read through the hub as in §5.1),
+  and raises a `source_degraded` signal so it isn't silent.
+- **Writes still go through the hub.** The connector never sends a control command on its
+  vendor connection, even if the credential would allow it. Control intents (§9) go out through
+  the hub over the mapped HA entities, with the hub's usual enforcement and readback. A vendor
+  write path is only added if the hub can enforce it (a scoped credential the connector can't
+  use for writes, or the hub speaking the protocol itself).
+- **Code review gate:** vendor-API connectors are first-party, and a test asserts they never
+  call a write endpoint.
+
+### 5.3 Plants
+
+Some appliances only make sense together. At Sun Peaks, the ECO-0600 decides when each heat
+pump runs, both heat pumps feed one 160 gal buffer tank, and the Thermux sensors measure the
+loop they share.
+
+- A **plant** is a hub-owned grouping (admin-defined, like a mapping): a name, its member
+  appliances, and optional plant-level sensors (the buffer tank temperature).
+- Members stay separate appliances with their own verdicts, so one unit failing doesn't mark
+  the other down. The plant has its own verdict, which is the worst of what it can still
+  deliver ("heating OK on one unit").
+- **Plant signals** compare members: lead/lag run-hour balance, one unit's COP lagging its twin
+  at the same outdoor temperature, both units short-cycling because the staging controller
+  calls too often.
+- Members can come from different connectors (`arctic` and `hbx_eco`). Connectors still never
+  call each other; the hub evaluates plant rules over their reports, and the Inspector reads
+  across the plant (§8.6).
+
+### 5.4 Arctic heat pumps and the HBX ECO-0600
+
+**Equipment (Sun Peaks):** two Arctic 060ZA/BE inverter heat pumps (HP1 192.168.10.199, HP2
+192.168.10.19), each run by our own Arctic Controller (`sslivins/arctic-controller`), on a
+shared 160 gal (606 L) buffer tank with about 30 % propylene glycol. An HBX ECO-0600 (AECO-1988)
+stages them. Thermux BACnet sensors measure each unit's supply and the shared return.
+
+**`bdh-connector-arctic`** (headless, one install for both units):
+
+- **Settings:** a list of controllers, each with address, integration token and certificate
+  fingerprint (secrets). Each controller is its own appliance (`hp1`, `hp2`) with its own
+  online state, freshness, faults, verdict and history; one being unreachable never affects the
+  other.
+- **Source:** the controller's integration WebSocket (`/api/v1/events`, TLS on 8443, pinned
+  self-signed certificate). It's a plain WebSocket with JSON messages: `hello`, a full state
+  snapshot on every change and periodically, ping/pong. The controller accepts three
+  integration clients, so HA and the connector fit side by side. Fallback: the hass-macon
+  entities in HA (§5.2).
+- **Credential, interim:** the controller has one integration-token slot, and re-pairing
+  rotates it. Until the firmware supports more, the connector reuses HA's token and pinned
+  fingerprint, copied from the hass-macon config entry. If HA is re-paired, the connector gets
+  a 401, falls back to HA and raises "credential rotated".
+- **Credential, end state:** firmware supports several named pairings ("Home Assistant", "BDH
+  hub"), each with its own token, revocable on its own and listed on the controller's screen,
+  ideally with a read-only scope so §5.2's write rule is enforced by the device. Tracked in
+  arctic-controller.
+- **Events and backfill** come from the controller's REST API with its X-API-Key, polled
+  slowly (every few minutes for `/api/events`), never for live values. The controller keeps
+  about 14 days of 30 s telemetry, its event log and an energy ledger; the connector backfills
+  those once (`/api/heatpump/temperature-history`, `/api/energy/daily`, `/api/energy/runs`,
+  `/api/events`), and HA long-term statistics cover the time before.
+
+**`heat_pump/1`** (new SDK type):
+
+| Sensor | Kind | Notes |
+|---|---|---|
+| `online` | bool | required |
+| `working_mode` | str | required: `cooling`, `floor_heating`, `hot_water`, `auto`, `freeze_protection`, … |
+| `operation` | str | required: `heating`, `cooling`, `defrost`, `freeze_protection`, `idle`; uses the live direction, not the stale mode register |
+| `compressor_on`, `compressor_hz` | bool, num | |
+| `supply_temp`, `return_temp`, `delta_t` | num °C | from the external sensors when configured |
+| `inlet_temp`, `outlet_temp`, `tank_temp`, `outdoor_temp` | num °C | the unit's own probes (whole degrees) |
+| `setpoint` | num °C | the active setpoint |
+| `power_w`, `heat_out_w`, `cop`, `cop_source` | num, num, num, str | `cop_source` says whether COP came from external sensors or the unit |
+| `flow_lpm`, `fan_rpm`, `eev_steps` | num | |
+| `defrost_on` | bool | |
+| `fault_codes` | list | |
+
+Identity: brand Arctic, model 060ZA/BE, controller firmware version, controller device id.
+
+**Events:** compressor start / stop, defrost start / end, fault raised / cleared, working-mode
+change, freeze-protection run.
+
+**Signals and knowledge pack:**
+- From the start: active fault (with Arctic's troubleshooting link per code), offline, starts
+  per hour above the pack's limit (short-cycling), defrost much more often than the outdoor
+  conditions explain, freeze-protection runs getting more frequent.
+- Baseline milestone: COP against the published 060 curves at the same outdoor and supply
+  temperature, and against the twin unit (a plant signal).
+
+**`bdh-connector-hbx-eco`** (separate connector): the ECO-0600 is a different vendor, reached
+through HBX's cloud with its own credentials, so it fails independently of the controllers and
+can be reused on sites with other heat pumps. It reports the call for heat and per-stage
+demand, lead/lag and rotation, stage run hours, and the precise buffer tank temperature
+(0.1 °F; the Arctic units' own tank probe reads about 3 K high). Its tank temperature is the
+plant-level sensor. Whether its local TCP 2000 interface can serve reads without the cloud is
+to be checked.
 
 ## 6. SDK surface (sketch)
 
@@ -848,6 +955,14 @@ electric, vacation) and each revert rule needs a hardware test on the real unit 
   - restore of the history DB tested;
   - backfill under live load.
 
+**Beta 1b: Arctic heat pumps, read-only** (Sun Peaks HP1 and HP2)
+- SDK `heat_pump/1`; vendor-API source support (§5.2); plants (§5.3).
+- `bdh-connector-arctic` with the interim shared token; `bdh-connector-hbx-eco`.
+- Knowledge pack: fault codes and links, short-cycling and defrost limits.
+- **Gates:** one controller offline → only that unit `unknown`; HA re-paired → fallback to HA
+  plus a "credential rotated" signal; WebSocket drop → HA within 60 s and back; backfill from the
+  controller's history; a test proves the connector never calls a control endpoint.
+
 **Beta 2: control**
 - The plan (with `stays.upcoming`), intents, and the reconciler with readback and local
   override.
@@ -866,7 +981,8 @@ electric, vacation) and each revert rule needs a hardware test on the real unit 
 - Advisory AI review with replay tests; assistant tools.
 - The Inspector, internal-only (§8.6 build order 2–8).
 
-Later: Inspector fix plans (§8.6), other connectors (Arctic heat pumps, Generac, a freezer), cross-appliance grouping (UC3),
+Later: Inspector fix plans (§8.6), the Arctic controllers' named read-only pairings (§5.4),
+other connectors (Generac, a freezer), cross-appliance grouping (UC3),
 freeze projection (UC4), guest boost (UC7).
 
 Everything ships as betas on BDL (Sun Peaks) only. MI is out of scope for now.
@@ -889,8 +1005,13 @@ Decided in v3:
    tiered approvals, and hub-executed, approval-bound fix plans (§8.6).
 7. **History backfill:** HA recorder and long-term statistics are backfilled once per appliance;
    HA retention is not raised.
+8. **Arctic heat pumps:** one connector, one appliance per controller, read from the
+   controller's integration WebSocket with HA as fallback; writes only through the hub. The
+   connector shares HA's token for now; named pairings in the firmware are the end state (§5.4).
+9. **ECO-0600:** its own connector, linked to the heat pumps through a hub-owned plant (§5.3).
 
 Still open:
+- Whether the ECO-0600's local TCP 2000 interface can serve reads without HBX's cloud.
 - Whether other roles (property manager, technician) get read-only access to Inspector reports.
 - Model provider data handling (retention, training use, region) before sensitive evidence is
   sent.
