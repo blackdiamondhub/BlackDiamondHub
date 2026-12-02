@@ -230,6 +230,8 @@ SOCIAL_AUTH_DISCONNECT_PIPELINE = (
 # views share one thread, so this is one connection per thread, not per request.
 # Not under `manage.py test`: a thread's leftover connection would stop the test
 # database being dropped.
+import sys  # noqa: E402
+
 DB_CONN_MAX_AGE = int(os.getenv('DB_CONN_MAX_AGE', '0' if 'test' in sys.argv[1:2] else '60'))
 
 DATABASES = {
@@ -248,8 +250,6 @@ DATABASES = {
 # Appliance history (appliance_history/): its own database and role, so the hub's
 # live state never depends on it. Off unless HISTORY_DB_NAME is set; test runs
 # always get one so the history tests have somewhere to write.
-import sys  # noqa: E402
-
 HISTORY_DB_NAME = os.getenv('HISTORY_DB_NAME') or ('bdh_history' if 'test' in sys.argv[1:2] else '')
 if HISTORY_DB_NAME:
     DATABASES['history'] = {
