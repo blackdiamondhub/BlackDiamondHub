@@ -36,6 +36,10 @@ class ServiceError(Exception):
     pass
 
 
+class InstallFailed(ServiceError):
+    """The supervisor reported the install as failed (not merely slow)."""
+
+
 class ReapprovalRequired(ServiceError):
     """The new version wants more than the admin approved; ``widened`` says what."""
 
@@ -132,7 +136,7 @@ def wait_installed(app_id, timeout=INSTALL_TIMEOUT):
         if view.get("status") == "installed":
             return view
         if view.get("status") == "failed":
-            raise ServiceError(f"{app_id} install failed: {view.get('error') or 'unknown error'}")
+            raise InstallFailed(f"{app_id} install failed: {view.get('error') or 'unknown error'}")
         if time.monotonic() >= deadline:
             raise ServiceError(f"{app_id} is still {view.get('status')} after {int(timeout)}s")
         sleep(POLL)
@@ -279,6 +283,7 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
     if extra and not approve:
         raise ReapprovalRequired(record.app_id, entry["version"], extra)
     want = requested(entry)
+    before = {f: getattr(record, f) for f in _UPGRADE_FIELDS}
     if approve:
         if permissions is None:
             skip = declined(record)
@@ -302,10 +307,40 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
     # The old manifest stays until the new version's is fetched: clearing it
     # took the app's pages down (404) for the whole update.
     record.save()
-    _put(record)
+    try:
+        _put(record)
+    except supervisor.SupervisorError:
+        _restore(record, before, reput=False)
+        raise
     if wait:
-        _finish(record, timeout)
+        try:
+            _finish(record, timeout)
+        except InstallFailed:
+            # The supervisor kept (and restarts) the old version; say so, or
+            # the app would look current and never be offered the update again.
+            _restore(record, before, reput=True)
+            raise
     return record
+
+
+# What upgrade() changes on the record, put back when the new version fails.
+_UPGRADE_FIELDS = ("version", "version_changed", "requested_permissions", "granted_permissions",
+                   "approved_companions", "approved_network", "allow_lan")
+
+
+def _restore(record, before, *, reput):
+    log.warning("%s: upgrade to %s failed; staying on %s", record.app_id, record.version, before["version"])
+    for name, value in before.items():
+        setattr(record, name, value)
+    record.save()
+    remote.installs_changed()
+    if reput:
+        # Point the supervisor back at the version that is still installed,
+        # which clears its failed state without pulling anything.
+        try:
+            _put(record)
+        except supervisor.SupervisorError as exc:
+            log.warning("%s: couldn't point the supervisor back at %s: %s", record.app_id, record.version, exc)
 
 
 def set_permissions(app_id, permissions):
