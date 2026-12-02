@@ -1200,17 +1200,40 @@ class SaverSleepSeleniumTest(SeleniumTestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def saver_after_sleep(self, asleep):
-        with mock.patch("display.connect.sleep", return_value=asleep) as sleep:
+    # Holds animation frames until releaseFrames(), so a test can make the sleep answer beat the fade-in.
+    HOLD_FRAMES = """(() => {
+        const queue = [], raf = window.requestAnimationFrame.bind(window);
+        window.requestAnimationFrame = cb => queue.push(cb);
+        window.releaseFrames = () => {
+            window.requestAnimationFrame = raf;
+            queue.splice(0).forEach(cb => cb(performance.now()));
+        };
+    })();"""
+
+    def saver_after_sleep(self, asleep, hold_frames=False):
+        if hold_frames:
+            script = self.browser.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": self.HOLD_FRAMES})
+            self.addCleanup(self.browser.execute_cdp_cmd, "Page.removeScriptToEvaluateOnNewDocument",
+                            {"identifier": script["identifier"]})
+        with mock.patch("display.connect.sleep", return_value=asleep):
             self.browser.get(self.live_server_url + "/?saver=1&saver_night=1&saver_season=summer")
-            WebDriverWait(self.browser, 20).until(lambda d: sleep.called)
+            # The page records the answer once it has acted on it.
             WebDriverWait(self.browser, 20).until(lambda d: d.execute_script(
-                "return document.readyState === 'complete'"))
-            time.sleep(2)  # let the answer arrive and the saver react
+                "const r = document.querySelector('.bdh-saver'); return r && r.dataset.sleep"))
+        if hold_frames:
+            self.browser.execute_script("window.releaseFrames()")
+        # Let any fade-in still pending run before looking.
+        self.browser.execute_async_script(
+            "const done = arguments[arguments.length - 1];"
+            "requestAnimationFrame(() => requestAnimationFrame(() => done()));")
         return self.browser.execute_script("return document.querySelector('.bdh-saver').classList.contains('on')")
 
     def test_saver_closes_once_the_screen_is_off(self):
         self.assertFalse(self.saver_after_sleep(True))
+
+    def test_saver_closes_even_if_the_answer_beats_the_fade_in(self):
+        """Regression: an answer before the fade-in's frame found the saver not 'on' yet and left it up."""
+        self.assertFalse(self.saver_after_sleep(True, hold_frames=True))
 
     def test_saver_stays_when_the_screen_cant_go_off(self):
         self.assertTrue(self.saver_after_sleep(False))
