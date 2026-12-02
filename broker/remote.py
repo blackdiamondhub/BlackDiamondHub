@@ -21,11 +21,12 @@ from dataclasses import dataclass, field
 
 import requests
 from bdh_sdk.identity import signed_headers
-from bdh_sdk.plugins import ALL_MODES, CHOICE, MULTI, Setting, normalize_modes, stay_is_admin
+from bdh_sdk.plugins import ALL_MODES, CHOICE, MULTI, Setting
 from bdh_sdk.provides import MAX_SAVER_SOURCES, SAVER_TEXT_MAX, SaverSource
 from bdh_sdk.tools import ToolError
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
+from hub.legacy_roles import normalize_modes, stay_is_admin
 
 from . import conf
 from .paths import app_url
