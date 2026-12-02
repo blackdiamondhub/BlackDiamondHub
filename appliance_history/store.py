@@ -1,0 +1,454 @@
+"""Writing and reading appliance history (design §7).
+
+Live health and control never depend on this: :func:`ingest` only appends to an
+in-memory buffer, a background thread flushes it to the history database in
+batches, and while that database is unreachable rows stay buffered (up to
+:data:`MAX_BUFFER`) and :func:`down_since` reports the outage so the rules can
+raise a check-level incident.
+
+What is stored:
+
+- ``obs``: each value when it changes, plus a heartbeat copy at most every
+  :data:`HEARTBEAT` seconds while the source is alive, so flat stretches are
+  known rather than missing. Kept :data:`RETENTION`.
+- ``agg_1m`` / ``agg_15m``: time-weighted mean, min, max, last and coverage of
+  numeric series (bools count as 0/1, so a mean is a duty cycle). A value holds
+  until the next observation, for at most :data:`MAX_HOLD`. Buckets are
+  recomputed when late rows land, until :data:`WATERMARK` has passed. 1m is kept
+  :data:`RETENTION`, 15m forever.
+- ``events``: forever.
+"""
+import logging
+import math
+import threading
+import time
+from collections import deque
+from datetime import datetime, timedelta
+from datetime import timezone as dt_timezone
+
+from django.db import close_old_connections, connections, transaction
+
+from .router import ALIAS, configured
+
+log = logging.getLogger(__name__)
+
+FLUSH_EVERY = 2.0
+BATCH_ROWS = 500
+BATCH_AGE = 10.0
+WRITE_ROWS = 5000
+HEARTBEAT = 300
+ALIVE_WITHIN = 90
+MAX_HOLD = 900
+WATERMARK = 2 * 3600
+RETENTION = timedelta(days=90)
+MAX_BUFFER = 200_000
+DOWN_GRACE = 300
+RETRY_EVERY = 30
+ROLLUP_EVERY = 60
+RETENTION_EVERY = 3600
+DELETE_BATCH = 5000
+MAX_OBS_RANGE = timedelta(days=31)
+STEPS = {"1m": 60, "15m": 900}
+
+
+def _drop_connection():
+    conn = connections[ALIAS]
+    if not conn.in_atomic_block:  # never inside a caller's transaction (tests)
+        conn.close()
+
+
+def _dt(epoch):
+    return datetime.fromtimestamp(epoch, tz=dt_timezone.utc)
+
+
+def _floor(epoch, size):
+    return int(epoch // size) * size
+
+
+def kind_of(value):
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, (int, float)):
+        return "num"
+    if isinstance(value, (list, tuple)):
+        return "list"
+    return "str"
+
+
+def number(value):
+    """The value as a finite float for aggregates, or None."""
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        return float(value)
+    return None
+
+
+class _State:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.flush_lock = threading.Lock()
+        self.obs = deque()  # (identity, epoch, value, num, source, provenance)
+        self.events = deque()  # (appliance_key, kind, epoch, data, source, provenance)
+        self.first_at = None
+        self.last = {}  # (appliance_key, sensor) -> (value, epoch, kind)
+        self.series_ids = {}  # identity -> Series.id
+        self.dirty = {}  # Series.id -> earliest epoch written since the last rollup
+        self.rolled = {}  # (Series.id, step) -> epoch rolled up to
+        self.seeded = False
+        self.down_since = None
+        self.dropped = 0
+        self.started = False
+        self.last_rollup = 0.0
+        self.last_retention = 0.0
+        self.last_attempt = 0.0
+
+
+_state = _State()
+
+
+def reset():
+    """Forget all in-memory state (tests)."""
+    global _state
+    _state = _State()
+
+
+def enabled():
+    return _state.started and configured()
+
+
+def start():
+    """Accept writes and start the flusher (once, in the server process)."""
+    if not configured():
+        return
+    with _state.lock:
+        if _state.started:
+            return
+        _state.started = True
+    threading.Thread(target=_flusher, name="appliance-history", daemon=True).start()
+
+
+def _flusher():
+    while True:
+        time.sleep(FLUSH_EVERY)
+        try:
+            flush()
+        except Exception:  # noqa: BLE001 - the thread must survive anything
+            log.exception("history: flush failed")
+        finally:
+            close_old_connections()
+
+
+# -- writing --------------------------------------------------------------------------------------
+
+def _append(queue, row):
+    queue.append(row)
+    if _state.first_at is None:
+        _state.first_at = time.monotonic()
+    while len(_state.obs) + len(_state.events) > MAX_BUFFER:
+        (_state.obs if _state.obs else _state.events).popleft()
+        _state.dropped += 1
+
+
+def ingest(appliance_key, values, observed_at, source, units=None, mapping_version=0, provenance="live"):
+    """Buffer ``values`` (``{sensor: value}``) observed at epoch ``observed_at``.
+
+    Unchanged values are skipped until :data:`HEARTBEAT` has passed. ``None``
+    (unknown) is recorded under the sensor's last known kind, ending its hold.
+    """
+    if not enabled():
+        return
+    units = units or {}
+    with _state.lock:
+        for sensor, value in values.items():
+            last = _state.last.get((appliance_key, sensor))
+            if value is None:
+                if last is None or last[0] is None:
+                    continue
+                kind = last[2]
+            else:
+                kind = kind_of(value)
+            if last is not None and observed_at >= last[1]:
+                if last[0] == value and observed_at - last[1] < HEARTBEAT:
+                    continue
+            if last is None or observed_at >= last[1]:
+                _state.last[(appliance_key, sensor)] = (value, observed_at, kind)
+            identity = (appliance_key, sensor, kind, units.get(sensor, "") or "", int(mapping_version or 0))
+            stored = list(value) if isinstance(value, tuple) else value
+            _append(_state.obs, (identity, observed_at, stored, number(value), source, provenance))
+
+
+def ingest_event(appliance_key, kind, observed_at, data, source, provenance="live"):
+    if not enabled():
+        return
+    with _state.lock:
+        _append(_state.events, (appliance_key, kind, observed_at, dict(data or {}), source, provenance))
+
+
+def _series_id(identity):
+    from .models import Series
+
+    sid = _state.series_ids.get(identity)
+    if sid is None:
+        key, sensor, kind, unit, version = identity
+        sid = Series.objects.get_or_create(appliance_key=key, sensor=sensor, kind=kind, unit=unit,
+                                           mapping_version=version)[0].pk
+        _state.series_ids[identity] = sid
+    return sid
+
+
+def flush(force=False):
+    """Write a batch if one is due (or ``force``). Returns the number of rows written."""
+    from .models import Event, Obs
+
+    if not configured():
+        return 0
+    with _state.flush_lock:
+        with _state.lock:
+            pending = len(_state.obs) + len(_state.events)
+            if not pending:
+                return 0
+            due = (pending >= BATCH_ROWS or _state.first_at is None
+                   or time.monotonic() - _state.first_at >= BATCH_AGE)
+            if not (force or due):
+                return 0
+            if _state.down_since is not None and time.monotonic() - _state.last_attempt < RETRY_EVERY:
+                return 0
+            _state.last_attempt = time.monotonic()
+            obs = [_state.obs.popleft() for _ in range(min(WRITE_ROWS, len(_state.obs)))]
+            events = [_state.events.popleft() for _ in range(min(WRITE_ROWS, len(_state.events)))]
+            _state.first_at = None if not (_state.obs or _state.events) else 0.0
+        try:
+            dirty = {}
+            with transaction.atomic(using=ALIAS):
+                rows = []
+                for identity, epoch, value, num, source, provenance in obs:
+                    sid = _series_id(identity)
+                    dirty[sid] = min(dirty.get(sid, epoch), epoch)
+                    rows.append(Obs(series_id=sid, observed_at=_dt(epoch), value=value, num=num, source=source,
+                                    provenance=provenance))
+                Obs.objects.bulk_create(rows, ignore_conflicts=True, batch_size=1000)
+                Event.objects.bulk_create(
+                    [Event(appliance_key=k, kind=kind, observed_at=_dt(epoch), data=data, source=source,
+                           provenance=provenance) for k, kind, epoch, data, source, provenance in events],
+                    ignore_conflicts=True, batch_size=1000)
+        except Exception as exc:  # noqa: BLE001 - keep the rows and try again later
+            with _state.lock:
+                _state.obs.extendleft(reversed(obs))
+                _state.events.extendleft(reversed(events))
+                _state.first_at = 0.0
+                was_up = _state.down_since is None
+                if was_up:
+                    _state.down_since = time.time()
+            _state.series_ids.clear()  # a restored database may have new ids
+            _drop_connection()
+            (log.warning if was_up else log.debug)("history: database unreachable, %d rows buffered: %s",
+                                                    len(_state.obs) + len(_state.events), exc)
+            return 0
+        with _state.lock:
+            if _state.down_since is not None:
+                log.info("history: database reachable again after %.0f s", time.time() - _state.down_since)
+            _state.down_since = None
+            for sid, epoch in dirty.items():
+                _state.dirty[sid] = min(_state.dirty.get(sid, epoch), epoch)
+        return len(obs) + len(events)
+
+
+def down_since(now=None):
+    """When the history database became unreachable, once that has lasted :data:`DOWN_GRACE`; else None."""
+    since = _state.down_since
+    if since is None or not enabled():
+        return None
+    if (now or time.time()) - since < DOWN_GRACE:
+        return None
+    return _dt(since)
+
+
+def status():
+    return {"enabled": enabled(), "buffered": len(_state.obs) + len(_state.events), "dropped": _state.dropped,
+            "down_since": _dt(_state.down_since) if _state.down_since else None}
+
+
+# -- rollups and retention ----------------------------------------------------------------------------
+
+def _aggregates(points, start, end, size):
+    """Time-weighted aggregates per bucket from ``points`` ([(epoch, num or None)], sorted)."""
+    out = []
+    for b in range(start, end, size):
+        be = b + size
+        total = cov = 0.0
+        lo = hi = last = None
+        for i, (t, v) in enumerate(points):
+            if t >= be:
+                break
+            if v is None:
+                continue
+            nxt = points[i + 1][0] if i + 1 < len(points) else math.inf
+            s, e = max(t, b), min(nxt, t + MAX_HOLD, be)
+            if e <= s:
+                continue
+            total += v * (e - s)
+            cov += e - s
+            lo = v if lo is None else min(lo, v)
+            hi = v if hi is None else max(hi, v)
+            last = v
+        if cov > 0:
+            out.append((b, total / cov, lo, hi, last, round(cov), cov < size - 0.5))
+    return out
+
+
+def _rollup_series(sid, step, start, end):
+    from .models import Agg1m, Agg15m, Obs
+
+    size = STEPS[step]
+    points = [(at.timestamp(), num) for at, num in
+              Obs.objects.filter(series_id=sid, observed_at__gte=_dt(start - MAX_HOLD), observed_at__lt=_dt(end))
+              .order_by("observed_at").values_list("observed_at", "num")]
+    if not points:
+        return False
+    model = Agg1m if step == "1m" else Agg15m
+    rows = [model(series_id=sid, bucket=_dt(b), mean=mean, min=lo, max=hi, last=last, coverage=cov, gap=gap)
+            for b, mean, lo, hi, last, cov, gap in _aggregates(points, start, end, size)]
+    if rows:
+        model.objects.bulk_create(rows, update_conflicts=True, unique_fields=["series", "bucket"],
+                                  update_fields=["mean", "min", "max", "last", "coverage", "gap"])
+    return True
+
+
+def rollup(now=None):
+    """Bring the 1m and 15m aggregates up to the last closed bucket."""
+    from .models import Obs, Series
+
+    now = now or time.time()
+    if not _state.seeded:
+        recent = (Obs.objects.filter(observed_at__gte=_dt(now - WATERMARK - MAX_HOLD))
+                  .values_list("series_id", flat=True).distinct())
+        with _state.lock:
+            for sid in recent:
+                _state.dirty[sid] = min(_state.dirty.get(sid, now), now - WATERMARK)
+        _state.seeded = True
+    with _state.lock:
+        dirty, _state.dirty = _state.dirty, {}
+    numeric = set(Series.objects.filter(pk__in=set(dirty) | {sid for sid, _ in _state.rolled},
+                                        kind__in=["num", "bool"]).values_list("pk", flat=True))
+    for sid in numeric:
+        for step, size in STEPS.items():
+            end = _floor(now, size)
+            floor_start = end - WATERMARK
+            start = _state.rolled.get((sid, step), floor_start)
+            if sid in dirty:
+                start = min(start, _floor(dirty[sid], size))
+            start = max(start, floor_start)
+            if start >= end:
+                continue
+            if _rollup_series(sid, step, start, end):
+                _state.rolled[(sid, step)] = end
+            else:
+                _state.rolled.pop((sid, step), None)
+
+
+def retention(now=None):
+    """Delete ``obs`` and ``agg_1m`` rows older than :data:`RETENTION`. Returns rows deleted."""
+    from .models import Agg1m, Obs
+
+    cut = _dt(now or time.time()) - RETENTION
+    deleted = 0
+    for model, field in ((Obs, "observed_at"), (Agg1m, "bucket")):
+        while True:
+            ids = list(model.objects.filter(**{f"{field}__lt": cut}).values_list("pk", flat=True)[:DELETE_BATCH])
+            if not ids:
+                break
+            deleted += model.objects.filter(pk__in=ids).delete()[0]
+    return deleted
+
+
+def heartbeats(now=None):
+    """Re-record unchanged current values of appliances whose source is alive, every :data:`HEARTBEAT`."""
+    from appliances.models import CurrentValue, Mapping
+
+    now = now or time.time()
+    alive = {m.appliance_id: m for m in Mapping.objects.filter(approved_at__isnull=False, version__gt=0,
+                                                               alive_at__gte=now - ALIVE_WITHIN)
+             .exclude(source="").select_related("appliance")}
+    by_appliance = {}
+    for cv in CurrentValue.objects.filter(appliance_id__in=list(alive)):
+        by_appliance.setdefault(cv.appliance_id, {})[cv.sensor] = cv.value
+    for pk, values in by_appliance.items():
+        m = alive[pk]
+        due = {s: v for s, v in values.items()
+               if now - (_state.last.get((m.appliance.key, s)) or (None, 0.0))[1] >= HEARTBEAT}
+        if due:
+            ingest(m.appliance.key, due, now, m.source, units=units_for(m.appliance.type),
+                   mapping_version=m.version)
+
+
+def units_for(type_id):
+    from bdh_sdk import appliances as ap
+
+    try:
+        return {s: d.unit or "" for s, d in ap.get_type(type_id).sensors.items()}
+    except ValueError:
+        return {}
+
+
+def tick(now=None):
+    """Heartbeats every call; rollups every :data:`ROLLUP_EVERY`, retention every :data:`RETENTION_EVERY`."""
+    if not enabled():
+        return
+    now = now or time.time()
+    _guarded("heartbeats", heartbeats, now)
+    if _state.down_since is not None:
+        return
+    if now - _state.last_rollup >= ROLLUP_EVERY:
+        _state.last_rollup = now
+        _guarded("flush", lambda _now: flush(force=True), now)
+        _guarded("rollup", rollup, now)
+    if now - _state.last_retention >= RETENTION_EVERY:
+        _state.last_retention = now
+        n = _guarded("retention", retention, now)
+        if n:
+            log.info("history: retention deleted %d rows", n)
+
+
+def _guarded(name, job, now):
+    try:
+        return job(now)
+    except Exception:  # noqa: BLE001 - one job failing mustn't stop the others
+        log.exception("history: %s failed", name)
+        _drop_connection()
+        return None
+
+
+# -- reading ----------------------------------------------------------------------------------------
+
+def series_values(appliance_key, sensor, since, until, step=None):
+    """One sensor's history between ``since`` and ``until`` (datetimes).
+
+    ``step=None`` returns raw observations ``[(observed_at, value)]`` and is
+    capped at :data:`MAX_OBS_RANGE`; ``"1m"``/``"15m"`` return aggregate dicts.
+    """
+    from .models import Agg1m, Agg15m, Obs
+
+    if until <= since:
+        return []
+    if step is None:
+        if until - since > MAX_OBS_RANGE:
+            raise ValueError(f"raw history is limited to {MAX_OBS_RANGE.days} days per query")
+        return list(Obs.objects.filter(series__appliance_key=appliance_key, series__sensor=sensor,
+                                       observed_at__gte=since, observed_at__lt=until)
+                    .order_by("observed_at").values_list("observed_at", "value"))
+    if step not in STEPS:
+        raise ValueError(f"step must be one of {', '.join(STEPS)}")
+    model = Agg1m if step == "1m" else Agg15m
+    return list(model.objects.filter(series__appliance_key=appliance_key, series__sensor=sensor,
+                                     bucket__gte=since, bucket__lt=until).order_by("bucket")
+                .values("bucket", "mean", "min", "max", "last", "coverage", "gap", "low_res"))
+
+
+def events(appliance_key, since, until, kinds=None):
+    from .models import Event
+
+    q = Event.objects.filter(appliance_key=appliance_key, observed_at__gte=since, observed_at__lt=until)
+    if kinds:
+        q = q.filter(kind__in=list(kinds))
+    return list(q.order_by("observed_at").values("kind", "observed_at", "data", "source", "provenance"))

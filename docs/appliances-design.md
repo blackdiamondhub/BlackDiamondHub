@@ -295,10 +295,19 @@ ap.context()   # plan (away / preparing from / stay window, guest count), outdoo
 ### 7.1 Store
 
 - A separate database `bdh_history` on the site's Postgres (BDL: postgresql.bdl), with its own
-  role. Only the hub has credentials.
-- It's provisioned and migrated by the hub's normal migration step, with a database router.
+  role. Only the hub has credentials (`HISTORY_DB_NAME`, `HISTORY_DB_USER`, `HISTORY_DB_PASSWORD`,
+  `HISTORY_DB_HOST`; unset = history off).
+- It's migrated by the hub's entrypoint (`migrate --database history`) with a database router
+  (`appliance_history.router`). A failed history migrate only logs; the hub still starts.
 - **Live health and control never depend on it.** Current values, freshness and intents live in
-  the hub. If the history DB is down, the hub raises a check-level incident and keeps buffering.
+  the hub. If the history DB is down, the hub keeps buffering in memory (up to 200k rows, oldest
+  dropped first) and after 5 minutes raises one hub-level check incident ("Not recording
+  appliance history since HH:MM"), shown as a banner on the Appliances page. Appliance verdicts
+  are unaffected.
+- *As built:* `obs` is a plain table with batched deletes rather than daily partitions; at
+  ≈260k rows per series per 90 days that's cheap, and partitions can come later if needed.
+  Unchanged values are written only as 5-minute heartbeats; a value holds for at most 15 minutes
+  in the aggregates, so a silent source shows up as a gap.
 
 | Table | Content | Retention |
 |---|---|---|
@@ -651,8 +660,9 @@ electric, vacation) and each revert rule needs a hardware test on the real unit 
   draws, uncalibrated % hot water (w = 0.5).
 - The existing S131 shows as a calm maintenance card (§8.5).
 - *Status:* the hub slice (registry, mapping picker, ESPHome/HA source worker, rules, incidents,
-  outbox, Appliances page; `appliances/`) is in. The `bdh_history` DB is still to come: the worker
-  calls the no-op `appliances.history.ingest` where observations will be written.
+  outbox, Appliances page; `appliances/`) is in. The `bdh_history` store (`appliance_history/`:
+  `series`, `obs`, `agg_1m`, `agg_15m`, `events`, rollups, retention, heartbeats, the hub-level
+  outage incident) is in. Still to come: HA backfill, history backups and the gates below.
 - **Gates:**
   - replay Nov 27–29 → "good, heavy use";
   - a synthetic element failure → *problem*;

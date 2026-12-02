@@ -549,6 +549,8 @@ class Manager:
     def once(self):
         from django.db import close_old_connections
 
+        from appliance_history import store as history_store
+
         from . import outbox, rules
         from .models import PENDING, Appliance, Delivery
 
@@ -563,6 +565,7 @@ class Manager:
         if busy:
             rules.tick()
             outbox.tick()
+            history_store.tick()
         close_old_connections()
 
     def run(self):
@@ -581,6 +584,9 @@ def start():
         if _manager is not None:
             return
         _manager = Manager()
+    from appliance_history import store as history_store
+
+    history_store.start()
     timer = threading.Timer(START_DELAY, _manager.run)
     timer.daemon = True
     timer.name = "appliances"

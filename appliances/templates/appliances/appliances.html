@@ -16,6 +16,7 @@
                border-left: 8px solid var(--unknown); }
     .ap-card.good { border-left-color: var(--good); } .ap-card.check { border-left-color: var(--check); }
     .ap-card.problem { border-left-color: var(--problem); } .ap-card.critical { border-left-color: var(--critical); }
+    .ap-hub .ap-row { border-top: 0; }
     .ap-top { display: flex; gap: 18px; align-items: center; padding: 18px 22px; }
     .ap-top .who { flex: 1; min-width: 0; }
     .ap-top h2 { font-size: 22px; margin: 0 0 4px; font-weight: 600; }
@@ -83,6 +84,22 @@
     </svg>
     <h1>Appliances</h1>
     {% if acked %}<div class="ap-note" role="status"><i class="fas fa-check" aria-hidden="true"></i> Acknowledged. No more reminders unless it gets worse.</div>{% endif %}
+    {% for i in hub_alerts %}
+    <section class="ap-card check ap-hub" id="hub-incident-{{ i.pk }}">
+        <div class="ap-row alert check">
+            <svg class="ap-ic" aria-hidden="true"><use href="#ap-i-check"/></svg>
+            <div class="what">
+                <span class="tag">Hub{% if i.state == 'acknowledged' %} &middot; acknowledged{% endif %}</span>
+                <b>{{ i.headline }}</b>
+            </div>
+            {% if i.state == 'open' %}
+            <div class="ap-acts">
+                <form method="post" action="{% url 'appliances_ack' i.pk %}">{% csrf_token %}<button type="submit" class="ap-btn">Acknowledge</button></form>
+            </div>
+            {% endif %}
+        </div>
+    </section>
+    {% endfor %}
     {% for c in cards %}
     <section class="ap-card {{ c.level }}" id="appliance-{{ c.appliance.key }}" data-verdict="{{ c.verdict }}">
         <div class="ap-top">

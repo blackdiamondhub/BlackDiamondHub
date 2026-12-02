@@ -46,6 +46,12 @@ else
     as_migrator python manage.py migrate --noinput || { log "ERROR: migrate failed"; exit 1; }
 fi
 
+# The appliance history database (HISTORY_DB_*, its own role) is optional: the hub runs
+# without it, so a failed history migrate only logs and the hub still starts.
+if [ -n "${HISTORY_DB_NAME:-}" ]; then
+    python manage.py migrate --database history --noinput || log "WARNING: history database migrate failed"
+fi
+
 unset MIGRATE_USER MIGRATE_PASSWORD
 # One daphne, several listeners (broker/proxy.py routes by port):
 #   PORT (8000)        the hub, on every interface

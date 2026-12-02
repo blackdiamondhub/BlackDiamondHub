@@ -24,6 +24,12 @@ services:
       # falls back to DB_USER). Not visible to the running site.
       DB_MIGRATE_USER: ${DB_MIGRATE_USER:-}
       DB_MIGRATE_PASSWORD: ${DB_MIGRATE_PASSWORD:-}
+      # Appliance history database (optional; unset = no history). Its own role;
+      # user/password/host fall back to DB_*.
+      HISTORY_DB_NAME: ${HISTORY_DB_NAME:-}
+      HISTORY_DB_USER: ${HISTORY_DB_USER:-}
+      HISTORY_DB_PASSWORD: ${HISTORY_DB_PASSWORD:-}
+      HISTORY_DB_HOST: ${HISTORY_DB_HOST:-}
       ADMIN_USER: ${ADMIN_USER}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD}
       # Spotify API credentials

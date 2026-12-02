@@ -93,6 +93,7 @@ INSTALLED_APPS = [
     'broker',
     'hub_mcp',
     'appliances',
+    'appliance_history',
 ]
 
 # Hub apps. Each one describes itself in <app>/plugin.py; apps installed from
@@ -234,6 +235,24 @@ DATABASES = {
         'PORT': '5432',
     }
 }
+
+# Appliance history (appliance_history/): its own database and role, so the hub's
+# live state never depends on it. Off unless HISTORY_DB_NAME is set; test runs
+# always get one so the history tests have somewhere to write.
+import sys  # noqa: E402
+
+HISTORY_DB_NAME = os.getenv('HISTORY_DB_NAME') or ('bdh_history' if 'test' in sys.argv[1:2] else '')
+if HISTORY_DB_NAME:
+    DATABASES['history'] = {
+        'ENGINE': 'django.db.backends.postgresql',
+        'NAME': HISTORY_DB_NAME,
+        'USER': os.getenv('HISTORY_DB_USER') or os.getenv('DB_USER'),
+        'PASSWORD': os.getenv('HISTORY_DB_PASSWORD') or os.getenv('DB_PASSWORD'),
+        'HOST': os.getenv('HISTORY_DB_HOST') or os.getenv('DB_HOST'),
+        'PORT': '5432',
+        'OPTIONS': {'connect_timeout': 5},
+    }
+DATABASE_ROUTERS = ['appliance_history.router.HistoryRouter']
 
 
 

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
 
+from appliance_history import store as history_store
 from bdh_sdk import appliances as ap
 from django.db import transaction
 from django.utils import timezone
@@ -20,6 +21,7 @@ from .models import LIVE_STATES, OPEN, RESOLVED, ActiveSignal, Appliance, Curren
 
 log = logging.getLogger(__name__)
 
+HISTORY = "history"  # the hub's own family: its history database is unreachable
 CLEAR_AFTER = timedelta(minutes=30)
 OFFLINE_PROBLEM_AFTER = timedelta(hours=2)
 GROUP_WINDOW = timedelta(minutes=2)
@@ -345,7 +347,7 @@ def parent_headline(children, source_key):
 def _settle_parents(now):
     from . import outbox
 
-    for parent in Incident.objects.filter(appliance__isnull=True, state__in=LIVE_STATES):
+    for parent in Incident.objects.filter(appliance__isnull=True, family=ap.OFFLINE, state__in=LIVE_STATES):
         children = list(parent.children.filter(state__in=LIVE_STATES).select_related("appliance"))
         if not children:
             parent.state, parent.resolved_at = RESOLVED, now
@@ -363,6 +365,45 @@ def _settle_parents(now):
             outbox.on_worse(parent, now)
 
 
+def history_headline(down):
+    return (f"Not recording appliance history since {local_hhmm(down)}: its database is unreachable. "
+            f"Live status is unaffected.")
+
+
+def settle_history(now=None):
+    """One hub-level check incident while the history database is unreachable (design §7.1)."""
+    from . import outbox
+
+    now = now or timezone.now()
+    down = history_store.down_since(now.timestamp())
+    with _lock, transaction.atomic():
+        inc = Incident.objects.filter(appliance__isnull=True, family=HISTORY, state__in=LIVE_STATES).first()
+        if down is not None:
+            headline = history_headline(down)
+            if inc is None:
+                inc = Incident.objects.create(appliance=None, family=HISTORY, severity=ap.CHECK, headline=headline,
+                                              opened_at=now, evidence=[{"at": now.isoformat(), "what": "opened",
+                                                                        "text": headline, "severity": ap.CHECK}])
+                outbox.on_open(inc, now)
+            elif inc.clear_since is not None:
+                inc.clear_since, inc.headline = None, headline
+                _evidence(inc, now, "back", headline)
+                inc.save()
+            return inc
+        if inc is None:
+            return None
+        if inc.clear_since is None:
+            inc.clear_since = now
+            _evidence(inc, now, "clear")
+            inc.save()
+        elif now - inc.clear_since >= CLEAR_AFTER:
+            inc.state, inc.resolved_at = RESOLVED, now
+            _evidence(inc, now, "resolved")
+            inc.save()
+            outbox.cancel_pending(inc)
+        return inc
+
+
 def tick(now=None):
     """Re-run every appliance's rules; never raises."""
     for appliance in Appliance.objects.all():
@@ -370,4 +411,8 @@ def tick(now=None):
             evaluate(appliance, now)
         except Exception:  # noqa: BLE001 - one bad appliance mustn't stop the others
             log.exception("appliances: rules failed for %s", appliance.key)
+    try:
+        settle_history(now)
+    except Exception:  # noqa: BLE001
+        log.exception("appliances: history incident failed")
 
