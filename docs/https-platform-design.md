@@ -148,8 +148,8 @@ never routable through public hosts.
 - **Apps open only inside the hub shell.** A top-level app URL redirects to
   `https://D/apps/<id>/?path=...`. Shell popups for apps open a new shell window, so platform
   mic controls are always present.
-- Dashboard/guest visitors get an **explicitly saved** anonymous hub session (an untouched
-  Django session isn't persisted), so one flow covers every mode.
+- Guest (signed-out) visitors get an **explicitly saved** anonymous hub session (an untouched
+  Django session isn't persisted), so one flow covers every role.
 
 ### Revocation contract (one rule for HTTP, push, app WS, media, audio)
 - An app session is valid only if the hub session exists, is unexpired, and its auth hash still
