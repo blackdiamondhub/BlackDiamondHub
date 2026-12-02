@@ -102,3 +102,16 @@ class PagesTests(TestCase):
         self.assertEqual(r.status_code, 302)
         incident.refresh_from_db()
         self.assertIsNotNone(incident.acknowledged_at)
+
+
+class EsphomeObjectIdTests(TestCase):
+    def test_renamed_device_strips_the_node_prefix(self):
+        # Seen at Sun Peaks: the HA device is "Water Heater" but entities carry the node name.
+        from appliances.views import esphome_object_id
+
+        device = {"name": "Water Heater"}
+        entities = ["sensor.econet_hpwh_upper_tank_temperature", "sensor.econet_hpwh_alarm_1",
+                    "climate.econet_hpwh"]
+        self.assertEqual(esphome_object_id(entities[0], device, entities), "upper_tank_temperature")
+        self.assertEqual(esphome_object_id(entities[2], device, entities, "water_heater"), "water_heater")
+        self.assertEqual(esphome_object_id("sensor.water_heater_power", device), "power")
