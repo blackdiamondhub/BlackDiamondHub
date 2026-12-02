@@ -476,8 +476,8 @@ Only measurements whose physics hold up are used:
   - It writes the *explanation* of a verdict the rules decided.
   - If its suggested tone conflicts with the floor ("everything's fine" with an open fault), the
     output is discarded and logged.
-- **Later**, once replay tests and a few months of comparisons show it adds signal, it may
-  propose a *check* that the admin confirms.
+- **Scope:** this review only explains verdicts. Finding problems the rules don't know about is
+  the Inspector's job (§8.6).
 - **Tests:** recorded scenarios replay through it: Nov 27–29 must explain "heavy use", and
   synthetic element-failure and stale-sensor cases must not read as healthy.
 
@@ -523,6 +523,160 @@ S131:
      Anything else is reported.
 
 The pack defines the intervals. The hub's reminders come from the log, not the device timer.
+
+### 8.6 The Inspector (admin-only health analyst)
+
+The Inspector looks for degradation before something fails and, when it is sure, writes a
+report a technician can act on. It is separate from the guest voice assistant and is
+**admin-only**: its findings, reports and proposals never appear on guest screens, in guest
+voice or in guest-facing fields.
+
+**False positives are the main risk.** Silence must mean "assessed and healthy", not "no data".
+
+#### Who does what
+- **Code** extracts windows, computes features, checks confounders and proposes candidates.
+  It does all arithmetic.
+- **The AI** matches candidates to failure modes, reads free-text context (site facts,
+  maintenance notes) and writes the report. It never "rules out" anything by itself: a
+  confounder it couldn't check is *unknown*, never *ruled out*.
+- **Verification** is code: the hub replays every query and program a finding cites before the
+  finding is shown. There's no second model.
+
+#### Signals (direct ones first, COP supporting)
+- Water heater:
+  - evaporator gap in steady compressor runs vs room and tank temperature (airflow, filter,
+    refrigerant);
+  - compressor power vs tank temperature;
+  - tank energy lost while the lodge is empty and the heater is on (T&P drip, leaks), and
+    standby loss rate;
+  - element response (§8.3);
+  - recovery COP as a regression on room temperature, starting lower-tank temperature and
+    setpoint, tracking residuals.
+- Windows with a source switch (ESPHome→HA), a mapping or firmware change, or gaps are excluded.
+- Detectable early on the HPWH: airflow/filter, refrigerant loss, fan wear, leaks/T&P, element
+  failure. Not detectable with these sensors: capacitor, control board, anode/tank corrosion,
+  condensate clog. A failure-mode catalogue records this per mode.
+
+#### Influences and site facts
+- Each appliance has **influences**: things that drive it. For example, heat pump demand ←
+  ECO-0600 call signal, outdoor temperature, thermostat setpoints. They can come from HA, any
+  connector, or another appliance.
+- Code normalises for influences first (e.g. degree-days, setpoint changes), so "the heat pumps
+  ran 40% more because it was colder" never reaches the AI. The AI only looks at what's left.
+- The AI may **propose** a new influence; the admin approves it. Approved influences are recorded
+  into `bdh_history` like appliance values, so long baselines exist. Influence definitions are
+  versioned, and a new one is checked against held-out periods and injected faults first, so
+  normalising can't explain away the fault itself.
+- **Site facts** are structured and dated (effective from/to), optionally linked to series. A
+  fact without linked data can only raise questions, never rule something out. Suppressions are
+  structured (appliance, condition, metric range, expiry); free text is a note only.
+
+#### Data access (read)
+- The Inspector can read nearly everything at the site (appliance history, HA entities,
+  connector data, camera events, door and lock history) through **hub-owned, typed, read-only
+  tools**. It never holds an HA or connector token, and no write tool exists. HA has no reliable
+  read-only token scope, so the hub is the boundary; the hub may additionally use a separate HA
+  user in the read-only group.
+- **Reading is not sending.** A hub-enforced evidence projection filters everything before it
+  goes to the model provider: appliance measurements and coarse occupancy by default; no
+  credentials, door codes, guest identities or audio. Raw footage is exceptional and scoped to a
+  camera, a time window and a purpose. Provider retention and training use must be settled
+  before sensitive data is sent.
+- **Prompt injection:** retrieved content (entity names, logs, notes, connector data, text in
+  camera events) is evidence, never instructions. Tools are allowlisted and typed (no arbitrary
+  HTTP, SQL, shell or HA service calls); the model can't choose destinations; report content is
+  escaped and can't load external resources.
+- Budgets limit queries, rows and runtime per run. Every query is logged.
+- v1 starts from a fixed evidence bundle built by code plus a deterministic influence resolver
+  (reproducible, CI-testable). Bounded follow-up read tools come once replays show it needs them.
+
+#### Analysis sandbox
+The model runs in the cloud and writes code; the code runs **on the hub**:
+- an ephemeral container with no network, a read-only filesystem, non-root, no credentials,
+  and CPU, memory, time and process limits; it writes only to its output directory;
+- input is a hub-built data snapshot that has passed the evidence projection; there's no live
+  tool access from inside;
+- output is numbers, tables and chart specs (Vega-Lite) that the hub renders; no raw HTML;
+- the code and the input snapshot's hash are stored with the finding, so the verifier can rerun
+  them and every number is reproducible.
+
+Bulk data never leaves the hub; only filtered results go back to the model.
+
+#### Changing things (approval without fatigue)
+
+| Tier | Examples | Approval |
+|---|---|---|
+| Investigation | queries, analysis, sandbox programs, drafting reports | never |
+| Internal operations | rerunning analysis, refreshing telemetry within limits | automatic, logged |
+| Standing policy | one reviewed low-risk action on named equipment under stated conditions | an admin approves the policy once; runs appear in a digest |
+| Fix plan | change a setting, observe, conditionally restore | an admin approves the whole bounded plan once |
+| Privilege or privacy change | wider sensitive access, raw footage, new report recipient, policy changes | always explicit |
+
+- "Reversible" isn't "safe": comfort, sanitation, freeze protection and equipment cycling can
+  suffer even if a setting is restored. v1 has **no** standing policies for physical changes.
+- A standing policy names the device, operation, absolute and cumulative limits, frequency,
+  duration, prerequisites, expiry and a kill switch. The hub, not the model, decides
+  eligibility.
+- A plan is immutable: steps, allowed branches, stop conditions, observation periods and the
+  restore. Rechecking state needs no prompt; a different target, a larger change or an exceeded
+  bound needs a new approval.
+- **The hub executes, never the model.** An approval is bound to canonical typed fields (admin,
+  site, stable device id, mapping version, operation, units, parameters, preconditions, expiry,
+  nonce), rendered from those fields rather than the AI's prose, and consumed atomically. The
+  hub rechecks state and authorisation at execution. A timeout means "outcome unknown", never a
+  blind retry.
+- Execution is a durable state machine with readback. Restores happen only if the device is
+  still in the state the plan set (so a later manual change is never overwritten); device-native
+  timed overrides are preferred. Failed or uncertain recovery escalates to the admin.
+- **Admin proof:** `is_staff`, the synthetic admin of an admin stay and a kiosk session are
+  **not** proof that a real admin approved. Each approval needs fresh admin proof: by default a phone
+  push that opens the admin approval page; a shared lodge screen only with the admin's PIN,
+  which authorises that one approval and leaves no session behind.
+- **Permissions** are one shared mechanism with separate authority: actor × agent × site ×
+  resource × operation, default deny, with broad read bundles granted explicitly. The voice
+  assistant and the Inspector keep separate histories, caches and audiences.
+
+#### Findings and reports
+- States: *no issue*, *watching*, *check recommended*, *insufficient evidence*. Acknowledged is
+  not resolved. No uncalibrated confidence percentages.
+- A finding answers: what changed, where and since when; the likely consequence; which
+  alternatives were checked and which are unknown; what to do and by when.
+- **Persistence:** the pattern must hold in N new qualifying windows since first seen.
+- **Notifications:** only when a finding becomes actionable or materially worsens. *Watching*
+  stays on the page; unchanged findings and coverage gaps go in a weekly digest; snoozes expire.
+  Push previews are generic. Deterministic leak and freeze alarms (§8.1) stay independent: the
+  Inspector can neither suppress them nor borrow their urgency.
+- **Technician report:** a separate sanitised export (hub page + PDF; short-lived signed link):
+  identity, timeline, hub-drawn charts, measurements vs baseline, confounders checked, maintenance
+  history, alarm codes, suggested checks and data coverage. No guest routines, camera material,
+  access history or stay details. Downloaded PDFs can't be revoked; the UI says so.
+
+#### Evaluation
+- Fault injection into replayed real data: false-alarm rate per appliance-year and
+  days-to-detection, plus healthy confounder scenarios (cold snaps, setpoint changes, full
+  houses). Feedback precision alone is useless: real faults are rare.
+- Security tests: injection through entity names and logs, approval replay and substitution,
+  cross-site isolation, a crash mid-plan, a manual change during a plan.
+- Internal-only (no notifications) until it has run clean for weeks. "Clean for weeks" shows
+  stability, not a low annual false-alarm rate.
+
+#### Build order
+1. ~~HA recorder backfill into `bdh_history`~~ (done; HA retention stays as is).
+2. Window extraction (recovery, element runs, draws, steady compressor runs), stored forever with
+   data-quality flags.
+3. Maintenance log (§8.5).
+4. Measure noise: evaporator gap, power, COP residuals.
+5. Deterministic candidates with confounders, the coverage view and the fault-injection replay
+   harness.
+6. Failure-mode catalogue; structured site facts; influences and the resolver.
+7. Evidence projection, analysis sandbox and the Inspector (single call over a bundle),
+   internal-only.
+8. Findings page, reports and feedback; admin notifications.
+9. Arctic heat pumps (measured COP; likely the biggest payoff) with the ECO-0600 demand signal.
+10. Approval-bound fix plans (after Beta 2's intents and reconciler exist).
+
+Expectations: winter-only drift detection around Feb–Mar 2027; full seasonal coverage after a
+year.
 
 ## 9. Plan, intents and control
 
@@ -710,8 +864,9 @@ electric, vacation) and each revert rule needs a hardware test on the real unit 
 **Beta 3: baselines and AI**
 - Calibrated tank proxy (fitted `w`), qualifying windows, drift signals (UC6).
 - Advisory AI review with replay tests; assistant tools.
+- The Inspector, internal-only (§8.6 build order 2–8).
 
-Later: other connectors (Arctic heat pumps, Generac, a freezer), cross-appliance grouping (UC3),
+Later: Inspector fix plans (§8.6), other connectors (Arctic heat pumps, Generac, a freezer), cross-appliance grouping (UC3),
 freeze projection (UC4), guest boost (UC7).
 
 Everything ships as betas on BDL (Sun Peaks) only. MI is out of scope for now.
@@ -729,8 +884,16 @@ Decided in v3:
    per unit against known energy input; no vendor curve (§8.3).
 5. **Maintenance:** calm `maintenance` severity, escalation only on evidence, how-to steps plus a
    QR link per item (§8.5).
+6. **The Inspector:** an admin-only analyst with broad read access through hub-owned read-only
+   tools, an evidence projection before anything goes to the model, a local analysis sandbox,
+   tiered approvals, and hub-executed, approval-bound fix plans (§8.6).
+7. **History backfill:** HA recorder and long-term statistics are backfilled once per appliance;
+   HA retention is not raised.
 
 Still open:
+- Whether other roles (property manager, technician) get read-only access to Inspector reports.
+- Model provider data handling (retention, training use, region) before sensitive evidence is
+  sent.
 - The exact Rheem manual / video URLs for each maintenance item (filter, anode, condensate
   drain), to be collected while writing the pack.
 - Whether the 60 s ESPHome → HA failover is too eager over Wi-Fi (RSSI −59 today); tune after a
