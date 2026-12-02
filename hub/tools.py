@@ -64,7 +64,6 @@ from concurrent.futures import TimeoutError as FutureTimeout
 
 from bdh_sdk import events as bus
 from bdh_sdk.hooks import tool_result, tools_value
-from hub.legacy_roles import allows, normalize_modes
 from bdh_sdk.settings import app_setting
 from bdh_sdk.tools import (
     BAD_SESSION, KINDS, NEEDS_TOUCH, RESERVED, SESSION_SECONDS, TOUCH_ERROR, VOICE, InvalidArgs, Tool,
@@ -217,7 +216,7 @@ def _tools_value(result):
         tools = []
         for raw in result.value or ():
             try:
-                tools.append(Tool(**{**raw, "modes": normalize_modes(raw.get("modes") or ())}))
+                tools.append(Tool(**{**raw, "modes": frozenset(raw.get("modes") or ())}))
             except (AttributeError, TypeError, ValueError) as exc:
                 log.warning("skipping bad tool %r: %s", raw, exc)
         return tools_value(tools)
@@ -477,7 +476,7 @@ def catalog(mode, timeout=LIST_TIMEOUT, session=None):
                      ["status"], readonly=True))
     for spec in tooled:
         for tool in value("tools", spec.id):
-            if allows(tool["modes"], mode):
+            if mode in tool["modes"]:
                 _add(out, _entry(tool_name(spec.id, tool["id"]), tool["title"], tool["description"],
                                  ["tool", spec.id, tool["id"]], tool["params"], tool["readonly"],
                                  tool["confirm"], bool(tool.get("touch"))))

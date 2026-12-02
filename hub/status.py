@@ -17,7 +17,6 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from importlib import import_module
 
 from bdh_sdk.hooks import countdown
-from hub.legacy_roles import allows, normalize_modes
 from django.core.cache import cache
 from django.db import close_old_connections
 from django.urls import NoReverseMatch, reverse
@@ -146,12 +145,7 @@ def _status_ttl(value):
 
 def _shortcuts_value(result):
     if _converted(result):
-        items = result.value or []
-        for sc in items:
-            # Apps on SDKs before 0.57 list "owner" and "dashboard".
-            if isinstance(sc, dict) and isinstance(sc.get("modes"), list):
-                sc["modes"] = sorted(normalize_modes(sc["modes"]))
-        return items
+        return result.value or []
     items = []
     for sc in result or ():
         if not isinstance(sc, Shortcut):
@@ -374,8 +368,7 @@ def _visible(spec, mode):
 
 
 def _offered(shortcuts, mode):
-    # allows(): a shortcut cached before 0.57 may still say "owner" or "dashboard".
-    return [sc for sc in shortcuts if allows(sc["modes"], mode)]
+    return [sc for sc in shortcuts if mode in sc["modes"]]
 
 
 def _status_job(spec, mode):

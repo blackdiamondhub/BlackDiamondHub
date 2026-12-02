@@ -12,7 +12,7 @@ MANIFEST = {
     "version": "1.2.0",
     "tiles": [
         {"title": "Cameras", "url": "/cameras/", "url_name": "cameras:index", "icon": "cams/icon.png",
-         "section": "lodge", "subtitle": "Live", "order": 5, "modes": ["owner", "guest", "dashboard"]},
+         "section": "lodge", "subtitle": "Live", "order": 5, "modes": ["admin", "guest"]},
         {"title": "Not a tile", "url": "//evil.example/", "url_name": "x", "icon": "", "section": "lodge"},
     ],
     "hooks": ["status", "shortcuts", "run_shortcut", "run_action"],
