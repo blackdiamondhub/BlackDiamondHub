@@ -106,6 +106,7 @@ def _lodge_sections():
         {"id": "prefs", "label": "Preferences", "icon": "fa-heart", "url": reverse("hub_settings_prefs")},
         {"id": "apps", "label": "Apps", "icon": "fa-puzzle-piece", "url": reverse("hub_settings_apps"),
          "count": len(plugins())},
+        {"id": "connectors", "label": "Connectors", "icon": "fa-plug", "url": reverse("appliances_connectors")},
         {"id": "occupancy", "label": "Away & home", "icon": "fa-suitcase-rolling",
          "url": reverse("hub_settings_occupancy")},
         {"id": "push", "label": "Push internals", "icon": "fa-broadcast-tower",

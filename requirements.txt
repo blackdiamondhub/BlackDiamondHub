@@ -107,5 +107,12 @@ pygemstone==0.0.3
 icalendar==7.3.0
 recurring-ical-events==3.8.2
 x-wr-timezone==2.0.1
+# Appliances: ESPHome native API (appliances/worker.py). Newer aioesphomeapi needs cryptography>=46.
+aioesphomeapi==44.19.0
+async-interrupt==1.2.2
+chacha20poly1305-reuseable==0.13.2
+noiseprotocol==0.3.1
+protobuf==7.36.2
+tzlocal==5.4.5
 # Hub plugin contract; apps in their own repos depend on it too.
-bdh-sdk @ https://github.com/blackdiamondhub/bdh-sdk/releases/download/v0.57.0/bdh_sdk-0.57.0-py3-none-any.whl#sha256=17f1f7d565502a025caa160d55cdb49d09031213545d6cfd9f8ebf381f6f64f3
+bdh-sdk @ https://github.com/blackdiamondhub/bdh-sdk/releases/download/v0.58.0/bdh_sdk-0.58.0-py3-none-any.whl#sha256=576722a0df5e4681d85d850e6a102971ebb6d6dc001f1e5931cd573ecc63fcb3

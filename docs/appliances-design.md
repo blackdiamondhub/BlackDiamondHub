@@ -647,6 +647,9 @@ electric, vacation) and each revert rule needs a hardware test on the real unit 
 - Connector: decode, alarm catalogue with maintenance how-tos and QR, element-response check,
   draws, uncalibrated % hot water (w = 0.5).
 - The existing S131 shows as a calm maintenance card (§8.5).
+- *Status:* the hub slice (registry, mapping picker, ESPHome/HA source worker, rules, incidents,
+  outbox, Appliances page; `appliances/`) is in. The `bdh_history` DB is still to come: the worker
+  calls the no-op `appliances.history.ingest` where observations will be written.
 - **Gates:**
   - replay Nov 27–29 → "good, heavy use";
   - a synthetic element failure → *problem*;

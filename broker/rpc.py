@@ -27,6 +27,7 @@ AUDITED = frozenset({
     "secrets.get", "secrets.set", "secrets.delete",
     "shares.missing", "shares.put_blob", "shares.publish", "shares.list", "shares.open",
     "tools.open", "tools.call", "tools.close", "assistant.set", "notify.phone",
+    "appliances.signal",
 })
 
 # Ops whose audit entry records only the secret's name, never the payload.
@@ -290,6 +291,82 @@ def notify_phone(install, grants, payload):
             raise invalid("click must be a path within the app")
     delivered, reason = phone.send(install.app_id, catalog.display_name(install), note, click)
     return {"delivered": delivered, "reason": reason}
+
+
+# --- appliances (connectors) ----------------------------------------------------
+
+def _appliance(install, grants, payload):
+    from bdh_sdk import appliances as ap
+
+    from appliances.models import Appliance
+
+    _require(grants, g.APPLIANCES_REPORT)
+    key = payload.get("key")
+    try:
+        ap._name("appliance key", key, ap._KEY_RE)
+    except ValueError as exc:
+        raise invalid(str(exc)) from None
+    appliance = Appliance.objects.filter(key=key, install=install).first()
+    if appliance is None:
+        raise OpError("not_found", f"no appliance {key!r} for this app")
+    return appliance
+
+
+def _observed_at(payload):
+    from bdh_sdk import appliances as ap
+
+    value = payload.get("observed_at")
+    if value is None:
+        return None
+    try:
+        return ap._time("observed_at", value)
+    except ValueError as exc:
+        raise invalid(str(exc)) from None
+
+
+def appliances_report(install, grants, payload):
+    """A connector's current values for one of its appliances."""
+    from bdh_sdk import appliances as ap
+
+    from appliances import apply
+
+    appliance = _appliance(install, grants, payload)
+    values = payload.get("values")
+    try:
+        ap.check_values(values, appliance.type)
+    except ValueError as exc:
+        raise invalid(str(exc)) from None
+    observed_at = _observed_at(payload)
+    apply.apply(appliance, ap.Decoded(values=values, observed_at=observed_at), source="connector")
+    return {"accepted": True}
+
+
+def appliances_event(install, grants, payload):
+    from bdh_sdk import appliances as ap
+
+    from appliances import apply
+
+    appliance = _appliance(install, grants, payload)
+    try:
+        event = ap.Event.from_dict({k: v for k, v in payload.items() if k != "key"})
+    except (TypeError, ValueError) as exc:
+        raise invalid(str(exc)) from None
+    apply.apply(appliance, ap.Decoded(events=(event,)), source="connector")
+    return {"accepted": True}
+
+
+def appliances_signal(install, grants, payload):
+    from bdh_sdk import appliances as ap
+
+    from appliances import apply
+
+    appliance = _appliance(install, grants, payload)
+    try:
+        signal = ap.Signal.from_dict(payload.get("signal"))
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise invalid(str(exc)) from None
+    apply.apply(appliance, ap.Decoded(signals=(signal,)), source="connector")
+    return {"accepted": True}
 
 
 # --- events -------------------------------------------------------------------
@@ -789,6 +866,9 @@ OPS = {
     "assistant.status": assistant_status,
     "assistant.set": assistant_set,
     "notify.phone": notify_phone,
+    "appliances.report": appliances_report,
+    "appliances.event": appliances_event,
+    "appliances.signal": appliances_signal,
     "shares.missing": shares_missing,
     "shares.put_blob": shares_put_blob,
     "shares.publish": shares_publish,

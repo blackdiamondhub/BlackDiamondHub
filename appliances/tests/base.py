@@ -1,0 +1,52 @@
+"""Shared fixtures for the appliances tests."""
+from datetime import timedelta
+
+from django.utils import timezone
+
+from broker.tests.base import make_install, manifest
+from appliances.models import Appliance, Mapping
+
+TYPE = "water_heater/1"
+
+SPEC = {
+    "integration": "econet",
+    "device_model": "Rheem heat pump water heater",
+    "roles": {
+        "upper_temp": {"domain": "sensor", "match": "upper_tank_temperature", "required": True, "help": ""},
+        "alarm": {"domain": "sensor", "match": "alarm_1", "required": False, "help": ""},
+    },
+    "freshness": {"upper_temp": 600},
+    "default_freshness": 900,
+}
+
+GOOD_VALUES = {"online": True, "mode": "heat_pump", "hot_water_pct": 80, "upper_tank_temp": 51.0}
+
+
+def connector_install(app_id="econet", grants=None):
+    m = manifest(id=app_id, name="EcoNet", kind="connector", appliance_types=[TYPE], tiles=[], hooks=[],
+                 settings=[], settings_pages=[], permissions=["appliances.report"])
+    return make_install(app_id, grants=grants, manifest=m)
+
+
+def appliance(install, key="heater", name="Water heater"):
+    return Appliance.objects.create(key=key, install=install, type=TYPE, name=name)
+
+
+def approved_mapping(appliance, host="192.168.10.28", ha_instance="ha", **kw):
+    fields = dict(
+        version=1, esphome_host=host, ha_instance=ha_instance, ha_device="dev1",
+        roles={"upper_temp": {"ha_entity": "sensor.econet_hpwh_upper_tank_temperature",
+                              "esphome_object_id": "upper_tank_temperature"},
+               "alarm": {"ha_entity": "sensor.econet_hpwh_alarm_1", "esphome_object_id": "alarm_1"}},
+        spec=SPEC, approved_at=timezone.now() - timedelta(minutes=1), source="esphome",
+        alive_at=timezone.now().timestamp(),
+        role_seen={"upper_temp": {"at": timezone.now().timestamp(), "ok": True}},
+    )
+    fields.update(kw)
+    return Mapping.objects.create(appliance=appliance, **fields)
+
+
+def signal(code, family, severity, active=True, text=None, explains=(), howto=None):
+    return {"code": code, "family": family, "severity": severity, "active": active,
+            "text": text if text is not None else f"{code} reported", "guest_text": "", "howto": howto,
+            "facts": {}, "explains": list(explains)}

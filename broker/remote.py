@@ -470,6 +470,9 @@ class RemoteSpec:
     stat_keys: tuple = ()
     saver_sources: tuple = ()
     permissions: tuple = ()
+    # "connector" apps read vendor appliances for the hub (appliances/).
+    kind: str = "app"
+    appliance_types: tuple = ()
     app: None = None
     urls: None = None
     websocket_routes: None = None
@@ -548,6 +551,16 @@ def _saver_sources(app_id, manifest):
     return tuple(out)
 
 
+def _kind(manifest):
+    return "connector" if manifest.get("kind") == "connector" else "app"
+
+
+def _appliance_types(manifest):
+    if _kind(manifest) != "connector":
+        return ()
+    return tuple(t for t in manifest.get("appliance_types") or () if isinstance(t, str))
+
+
 def spec_from_manifest(install, manifest):
     app_id = install.app_id
     hooks = set(manifest.get("hooks") or ())
@@ -572,7 +585,8 @@ def spec_from_manifest(install, manifest):
         settings_pages=_pages(app_id, manifest), provides=provides, stat_keys=stat_keys,
         saver_sources=_saver_sources(app_id, manifest),
         permissions=tuple(manifest.get("permissions") or ()), assistant=assistant,
-        occupancy_label=occupancy_label, **markers)
+        occupancy_label=occupancy_label, kind=_kind(manifest),
+        appliance_types=_appliance_types(manifest), **markers)
 
 
 _lock = threading.Lock()
