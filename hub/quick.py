@@ -10,7 +10,6 @@ alphabetically). ``modes`` narrows the modes (roles) an app's buttons appear
 in; an app it doesn't mention keeps each shortcut's own modes. Pinned buttons stay
 one tap when the bar is too busy for every button.
 """
-from bdh_sdk.plugins import normalize_mode
 from bdh_sdk.settings import app_setting
 
 from .plugins import ADMIN, GUEST
@@ -44,10 +43,8 @@ def clean(raw):
 
 
 def _modes(allowed):
-    # Saved before 0.57, a list may hold "owner" and "dashboard".
     out = []
     for m in allowed:
-        m = normalize_mode(m)
         if m in _MODE_IDS and m not in out:
             out.append(m)
     return out

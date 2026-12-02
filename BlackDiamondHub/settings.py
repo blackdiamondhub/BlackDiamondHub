@@ -329,9 +329,8 @@ SPOTIFY_SCOPE= ['user-read-recently-played', 'user-top-read', 'user-library-read
 
 # During an admin stay (a stay its app marks admin) the hub acts as signed in
 # as this user. Blank turns automatic sign-in off. Use a non-staff account:
-# anyone on the LAN gets its access for the stay. HUB_OWNER_VISIT_USER is the
-# old name, still read when the new one isn't set.
-HUB_ADMIN_STAY_USER = os.environ.get('HUB_ADMIN_STAY_USER') or os.environ.get('HUB_OWNER_VISIT_USER', '')
+# anyone on the LAN gets its access for the stay.
+HUB_ADMIN_STAY_USER = os.environ.get('HUB_ADMIN_STAY_USER', '')
 
 ############################################
 ### Security headers (internal LAN app)  ###

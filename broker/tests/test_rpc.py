@@ -450,7 +450,7 @@ class StaysCurrentTests(RpcTestCase):
             page_key = stay_key(RequestFactory().get("/"))["hub_stay_key"]()
         self.assertEqual(result, {"stay": {
             "guest": "The Smiths", "arrival": "2027-01-04T16:00:00-07:00",
-            "checkout": "2027-01-08T11:00:00-07:00", "admin": False, "owner": False, "key": page_key}})
+            "checkout": "2027-01-08T11:00:00-07:00", "admin": False, "key": page_key}})
         self.assertEqual(len(page_key), 12)
 
     def test_stay_key_follows_the_stay_id_through_edits(self):
@@ -481,11 +481,8 @@ class StaysCurrentTests(RpcTestCase):
         household = {"guest": "Household", "arrival": None, "checkout": None, "admin": True}
         with mock.patch("hub.status.current_stay", return_value=household):
             stay = self.ok("stays.current")["stay"]
-        # "owner" too, for apps on SDKs before 0.57.
-        self.assertEqual((stay["arrival"], stay["checkout"], stay["admin"], stay["owner"]), (None, None, True, True))
-        legacy = {"guest": "Household", "arrival": None, "checkout": None, "owner": True}
-        with mock.patch("hub.status.current_stay", return_value=legacy):
-            self.assertTrue(self.ok("stays.current")["stay"]["admin"])
+        self.assertEqual((stay["arrival"], stay["checkout"], stay["admin"]), (None, None, True))
+        self.assertEqual(set(stay), {"guest", "arrival", "checkout", "admin", "key"})
 
 
 class AssistantSwitchOpTests(RpcTestCase):

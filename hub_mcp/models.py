@@ -38,10 +38,8 @@ class McpClient(models.Model):
         return f"<McpClient {self.public_id}>"
 
     def save(self, *args, **kwargs):
-        from .tokens import LEGACY_TOOLS_ADMIN, SCOPES, TOOLS_ADMIN
+        from .tokens import SCOPES
 
-        if isinstance(self.scopes, list):
-            self.scopes = [TOOLS_ADMIN if s == LEGACY_TOOLS_ADMIN else s for s in self.scopes]
         unknown = set(self.scopes or ()) - set(SCOPES)
         if unknown or not isinstance(self.scopes, list):
             raise ValueError(f"unknown MCP scopes: {sorted(unknown)}")

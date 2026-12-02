@@ -3,7 +3,6 @@ import threading
 import time
 from types import SimpleNamespace
 
-from bdh_sdk.plugins import wire_mode
 from django.conf import settings
 from django.contrib.auth import get_user
 from django.contrib.auth.models import AnonymousUser
@@ -16,12 +15,8 @@ _lock = threading.Lock()
 
 
 def identity(user, mode, stay, host):
-    """The ``X-BDH-Identity`` dict for ``user`` seen through ``host``.
-
-    The mode goes by its name before SDK 0.57 (``wire_mode``) while apps on
-    older SDKs still compare with those names.
-    """
-    ident = {"mode": wire_mode(mode, stay=bool(stay)), "stay": stay or "", "o": hub_origin(host)}
+    """The ``X-BDH-Identity`` dict for ``user`` seen through ``host``."""
+    ident = {"mode": mode, "stay": stay or "", "o": hub_origin(host)}
     if user is not None and user.is_authenticated:
         ident.update(u=user.get_username(), n=user.first_name or "", staff=bool(user.is_staff))
     return ident
