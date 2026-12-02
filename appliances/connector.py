@@ -37,9 +37,13 @@ def mapping(install):
         raise ConnectorError(f"{install.app_id}: bad mapping: {exc}") from None
 
 
-def decode(appliance, snapshot):
-    """``snapshot`` decoded by ``appliance``'s connector, checked against its type; raises ConnectorError."""
-    ref = ap.ApplianceRef(appliance.key, appliance.type, appliance.name)
+def decode(appliance, snapshot, key=None):
+    """``snapshot`` decoded by ``appliance``'s connector, checked against its type; raises ConnectorError.
+
+    ``key`` replaces the appliance key the connector sees, so a replay of old
+    readings keeps its own connector state (``appliances.backfill``).
+    """
+    ref = ap.ApplianceRef(key or appliance.key, appliance.type, appliance.name)
     body = _call(appliance.install, "POST", DECODE_PATH, {"appliance": ref.to_dict(), "snapshot": snapshot.to_dict()})
     try:
         return ap.Decoded.from_dict(body, type_id=appliance.type)
