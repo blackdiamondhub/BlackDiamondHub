@@ -6,7 +6,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from bdh_sdk import appliances as ap
-from appliances import worker
+from appliances import views, worker
 from appliances.models import Appliance, Incident, Mapping
 from hub_settings import vault
 
@@ -102,6 +102,24 @@ class PagesTests(TestCase):
         self.assertEqual(r.status_code, 302)
         incident.refresh_from_db()
         self.assertIsNotNone(incident.acknowledged_at)
+
+    def test_every_level_has_a_label_and_an_icon_the_page_defines(self):
+        page = self.client.get(reverse("appliances")).content.decode()
+        for level in (*ap.VERDICTS, *ap.SEVERITIES):
+            self.assertIn(f'<symbol id="ap-i-{views.ICONS[level]}"', page, level)
+        for level in (*ap.VERDICTS, ap.CRITICAL):
+            self.assertIn(level, views.VERDICT_LABELS)
+
+    def test_a_critical_alert_shows_urgent_with_the_error_icon(self):
+        heater = appliance(self.install)
+        approved_mapping(heater)
+        heater.verdict = ap.PROBLEM
+        heater.save(update_fields=["verdict"])
+        Incident.objects.create(appliance=heater, family="leak", severity=ap.CRITICAL,
+                                headline="Leak detected", opened_at=timezone.now())
+        page = self.client.get(reverse("appliances"))
+        self.assertContains(page, 'class="ap-card critical"')
+        self.assertContains(page, '<use href="#ap-i-error"/></svg>Urgent')
 
 
 class EsphomeObjectIdTests(TestCase):

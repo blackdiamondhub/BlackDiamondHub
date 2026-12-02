@@ -342,7 +342,7 @@ and every delivery belong to the hub.
 - **Freshness first.** Every mapped sensor has an expected cadence: its heartbeat, or HA's
   `last_reported`.
   - A required sensor that's stale or unavailable makes the verdict `unknown` and opens a
-    *check* incident "Not hearing from the water heater since 14:05".
+    *check* incident "Offline since 14:05".
   - Stale data never counts as good and never authorizes a write.
 - **Deterministic floor.** Alarm codes decode through the pack's catalogue:
   `{class: reminder | warning | fault, meaning, action, howto?}`.
@@ -623,7 +623,10 @@ electric, vacation) and each revert rule needs a hardware test on the real unit 
   14:05". Water heaters also show **% hot water**.
   - Maintenance items appear as a neutral "Maintenance" row with the how-to steps and QR code
     (§8.5), separate from problems.
-  - `unknown` shows as grey with "not hearing from it".
+  - Each level has its own icon (shape and colour) in the status pill and on each alert row:
+    good = green tick, maintenance = blue wrench, check = amber magnifier, problem = orange
+    triangle, critical = red octagon with a pulsing "Urgent" pill.
+  - `unknown` shows as grey "Offline" (or "Not set up" before its mapping is approved) with a crossed-out signal icon.
   - Tapping a card opens the explanation, the allowlisted actions (Clear reminder, Resume, Yes
     leave it…) and a collapsed *Details* with sensors, 7-day sparklines and the incident and
     command history.
