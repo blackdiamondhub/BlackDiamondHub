@@ -163,7 +163,13 @@
             askedSleep = true;
             fetch(cfg.sleep, {method: 'POST', keepalive: true})
                 .then(r => r.json())
-                .then(d => { if (d && d.asleep && root && root.classList.contains('on')) hide(false); })
+                .then(d => {
+                    const asleep = !!(d && d.asleep);
+                    if (root) root.dataset.sleep = asleep ? 'asleep' : 'awake';
+                    // Up = begun and not hidden; the 'on' class only lands on the next frame, which
+                    // the answer can beat (a saver that faded in after it stayed up behind the dark screen).
+                    if (asleep && timers.length) hide(false);
+                })
                 .catch(() => {});
         }
     }
@@ -543,7 +549,7 @@
         timers.push(setInterval(rotate, rotateSeconds() * 1000));
         timers.push(setInterval(tick, 10 * 1000), setInterval(drift, 120 * 1000), setInterval(load, 5 * 60 * 1000),
             setInterval(sleepAtNight, 30 * 1000));
-        requestAnimationFrame(() => root.classList.add('on'));
+        requestAnimationFrame(() => { if (timers.length) root.classList.add('on'); });
     }
 
     function hide(swallow = true) {
