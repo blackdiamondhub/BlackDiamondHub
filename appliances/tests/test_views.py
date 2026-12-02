@@ -6,7 +6,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from bdh_sdk import appliances as ap
-from appliances import views, worker
+from appliances import apply, identity, views, worker
 from appliances.models import Appliance, Incident, Mapping
 from hub_settings import vault
 
@@ -210,3 +210,62 @@ class HowtoTests(TestCase):
             self.assertEqual(self.client.get(url).status_code, 502)
         self.assertEqual(self.client.get(reverse("appliances_howto_page", args=[self.incident.pk, 9])).status_code,
                          404)
+
+class IdentityTests(TestCase):
+    """What an appliance is: staff > reported > connector, nothing guessed, and staff only."""
+
+    def setUp(self):
+        self.staff = get_user_model().objects.create_user("staff", password="pw", is_staff=True)
+        self.client.force_login(self.staff)
+        self.heater = appliance(connector_install())
+        approved_mapping(self.heater, spec={**SPEC, "identity": {"brand": "Rheem", "model": "from connector"}},
+                         device_info={"project_name": "esphome-econet.esphome-econet", "project_version": "v3.0.2",
+                                      "model": "esp32-s3-devkitc-1", "esphome_version": "2025.7.4"})
+
+    def values(self):
+        self.heater.refresh_from_db()
+        return {f["name"]: (f["value"], f["source"]) for f in identity.fields(self.heater)}
+
+    def decode(self, **reported):
+        apply.apply(self.heater, ap.Decoded(identity=reported), "esphome", evaluate=False)
+
+    def test_reported_beats_connector_and_a_blank_report_erases_nothing(self):
+        self.decode(model="CPROPH80 T2 RH375-SO", serial="S123", size="80 Gallon")
+        self.decode(model="", firmware="WH-HPW5-H6-01-04")
+        v = self.values()
+        self.assertEqual(v["brand"], ("Rheem", "connector"))
+        self.assertEqual(v["model"], ("CPROPH80 T2 RH375-SO", "reported"))
+        self.assertEqual(v["firmware"], ("WH-HPW5-H6-01-04", "reported"))
+        self.assertEqual(v["installed"], ("", ""))
+        self.assertEqual(v["interface"], ("esphome-econet v3.0.2 · esp32-s3-devkitc-1 · ESPHome 2025.7.4",
+                                          "reported"))
+        self.assertEqual(identity.header(self.heater), ["Rheem", "CPROPH80 T2 RH375-SO", "80 Gallon"])
+
+    def test_staff_edits_win_until_reset(self):
+        self.decode(model="CPROPH80")
+        url = reverse("appliances_details", args=["heater"])
+        self.client.post(url, {"brand": "Rheem", "model": "ProTerra 80", "size": "", "installer": "Acme Plumbing"})
+        self.heater.refresh_from_db()
+        # Unchanged fields aren't pinned, so a later report still lands.
+        self.assertEqual(self.heater.identity_staff, {"model": "ProTerra 80", "installer": "Acme Plumbing"})
+        self.decode(model="CPROPH80 v2")
+        self.assertEqual(self.values()["model"], ("ProTerra 80", "staff"))
+        self.client.post(url, {"brand": "", "model": "ProTerra 80", "installer": "Acme Plumbing"})
+        self.assertEqual(self.values()["brand"], ("", ""))  # a blank edit hides what the connector said
+        self.client.post(url, {"reset": "model"})
+        self.assertEqual(self.values()["model"], ("CPROPH80 v2", "reported"))
+
+    def test_details_page_and_card_header(self):
+        self.decode(model="CPROPH80", serial="SERIAL-SECRET", size="80 Gallon")
+        page = self.client.get(reverse("appliances"))
+        self.assertContains(page, "Rheem · CPROPH80 · 80 Gallon")
+        self.assertContains(page, reverse("appliances_details", args=["heater"]))
+        self.assertNotContains(page, "SERIAL-SECRET")
+        page = self.client.get(reverse("appliances_details", args=["heater"]))
+        self.assertContains(page, 'type="password" class="hst-in txt" id="ap-id-serial"')
+        self.client.logout()
+        self.client.force_login(get_user_model().objects.create_user("guest", password="pw"))
+        self.assertNotEqual(self.client.get(reverse("appliances_details", args=["heater"])).status_code, 200)
+        self.client.post(reverse("appliances_details", args=["heater"]), {"model": "x"})
+        self.heater.refresh_from_db()
+        self.assertEqual(self.heater.identity_staff, {})

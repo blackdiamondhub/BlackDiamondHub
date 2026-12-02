@@ -38,6 +38,8 @@ TICK = 30
 START_DELAY = 10
 CONNECT_TIMEOUT = 30
 BACKOFF = (5, 10, 30, 60, 120)
+DEVICE_INFO_FIELDS = ("name", "friendly_name", "manufacturer", "model", "project_name", "project_version",
+                      "esphome_version", "mac_address")
 HA_ATTRIBUTES = ("unit_of_measurement", "device_class", "state_class", "current_temperature", "temperature",
                  "operation_mode", "hvac_action")
 BAD_HA_STATES = ("unavailable", "unknown", "")
@@ -213,6 +215,7 @@ class Runner:
         self.sent_source = None
         self.was_offline = False
         self.error = ""
+        self.device_info = None
         self.keys = {}
         self.units = {}
         self.loop = None
@@ -317,6 +320,7 @@ class Runner:
             unbound = sorted(set(self.by_object.values()) - set(self.keys.values()))
             if unbound:
                 log.warning("appliance %s: not on the board: %s", self.appliance_key, ", ".join(unbound))
+            self.device_info = await self._read_device_info(client)
             self.states[ap.ESPHOME] = {}
             self.sources.esphome_up()
             self.error = ""
@@ -336,6 +340,17 @@ class Runner:
                 await asyncio.wait_for(client.disconnect(), 5)
             except Exception:  # noqa: BLE001
                 pass
+
+    async def _read_device_info(self, client):
+        """The board's own DeviceInfo (name, model, project...), or the last one if it won't say."""
+        try:
+            info = await asyncio.wait_for(client.device_info(), 10)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - a nicety; never drop the session for it
+            return self.device_info
+        return {k: str(v)[:200] for k in DEVICE_INFO_FIELDS
+                if isinstance(v := getattr(info, k, None), (str, int, float)) and str(v)}
 
     def _on_esphome_state(self, state):
         role = self.keys.get(getattr(state, "key", None))
@@ -491,6 +506,7 @@ class Runner:
             "role_seen": dict(self.seen[active]) if active else None,
             "source_down_since": _epoch_dt(self.sources.esphome_down_since or now) if offline else None,
             "last_error": self.error,
+            "device_info": self.device_info or None,
         }
         await asyncio.to_thread(self._write_status, status, evaluate)
 

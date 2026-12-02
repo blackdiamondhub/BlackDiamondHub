@@ -26,6 +26,10 @@ class Appliance(models.Model):
     verdict_at = models.DateTimeField(null=True, blank=True)
     # Newest first, at most RECENT_EVENTS; the full stream goes to history later.
     recent_events = models.JSONField(default=list, blank=True)
+    # What the device last said about itself (bdh_sdk IDENTITY_FIELDS) and the staff's edits, which win
+    # (a blank edit hides the field). See appliances.identity.
+    identity = models.JSONField(default=dict, blank=True)
+    identity_staff = models.JSONField(default=dict, blank=True)
 
     class Meta:
         ordering = ["name", "key"]
@@ -54,6 +58,7 @@ class Mapping(models.Model):
     source_down_since = models.DateTimeField(null=True, blank=True)  # neither ESPHome nor HA usable
     role_seen = models.JSONField(default=dict, blank=True)  # role -> {"at": epoch, "ok": bool}
     last_error = models.CharField(max_length=300, blank=True)
+    device_info = models.JSONField(default=dict, blank=True)  # the ESPHome board's own DeviceInfo
 
     @property
     def approved(self):

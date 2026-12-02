@@ -7,7 +7,7 @@ from datetime import timezone as dt_timezone
 from django.db import transaction
 from django.utils import timezone
 
-from . import history
+from . import history, identity
 from .models import RECENT_EVENTS, ActiveSignal, Appliance, CurrentValue
 
 log = logging.getLogger(__name__)
@@ -37,6 +37,13 @@ def apply(appliance, decoded, source, evaluate=True):
                       for e in sorted(decoded.events, key=lambda e: -e.observed_at)]
             locked.recent_events = (recent + list(locked.recent_events or []))[:RECENT_EVENTS]
             locked.save(update_fields=["recent_events"])
+        reported = getattr(decoded, "identity", None)  # bdh-sdk >= 0.60
+        if reported:
+            locked = Appliance.objects.select_for_update().get(pk=appliance.pk)
+            merged = identity.merge_reported(locked.identity, reported)
+            if merged is not None:
+                locked.identity = appliance.identity = merged
+                locked.save(update_fields=["identity"])
         for s in decoded.signals:
             if not s.active:
                 ActiveSignal.objects.filter(appliance=appliance, code=s.code).delete()

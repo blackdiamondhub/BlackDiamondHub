@@ -624,7 +624,8 @@ electric, vacation) and each revert rule needs a hardware test on the real unit 
   each needs its own approval.
 - **Audit:** other apps' reads are counted per day and shown on the provider's page. Intents and
   commands are logged with requested / accepted / observed.
-- **Guests** get the guest projection only: a headline written for guests, not the admin one.
+- **Guests** get the guest projection only: a headline written for guests, not the admin one, and
+  only for appliances staff chose to share (off by default; §11).
 
 ## 11. UI and assistant
 
@@ -640,6 +641,21 @@ electric, vacation) and each revert rule needs a hardware test on the real unit 
     leave it…) and a collapsed *Details* with sensors, 7-day sparklines and the incident and
     command history.
 - **Hub card:** "All appliances good", or the worst verdict.
+- **Identity (staff only):** under the name, brand · model · size where known, and a *Details ›*
+  page listing brand, model, size, serial, firmware, installed, installed by and interface.
+  - Sources, in order of precedence: what staff enter > what the device reports (the connector's
+    `Decoded.identity`, kept when a later report is blank) > what the connector knows
+    (`MappingSpec.identity`, e.g. the brand). Nothing is guessed or hardcoded: an unknown field
+    stays blank. Each row shows its source; a staff edit can be reset to the reported value, and a
+    blank edit hides a field.
+  - *Interface* is the board the hub reads (ESPHome `DeviceInfo`: project, version, board,
+    ESPHome version), so staff can tell the heater's firmware from the interface's.
+  - The serial is masked with a show toggle; installed and installed by are staff-entered only.
+- **Guest visibility (after Beta 1):** sharing is per appliance and **off by default**: with it
+  off, guests (screens and the assistant) don't learn the appliance exists. When on, staff pick
+  which readings to share, from only those the appliance reports (a water heater: % hot water,
+  maybe power), and separately whether to share its status, which guests only ever see as a calm
+  "Working normally" or a guest-written line. Identity is never shared.
 - **Assistant tools:**
   - `appliance_status` (guest-safe);
   - `appliance_details` (admin);
