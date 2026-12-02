@@ -197,15 +197,19 @@ class TileIconOnTest(SeleniumTestCase):
             self.browser.get(self.live_server_url)
             img = WebDriverWait(self.browser, 20).until(EC.presence_of_element_located(
                 (By.CSS_SELECTOR, '.hub-tile[data-plugin="settings"] img')))
-            return img.get_attribute("src")
+            return [img.get_attribute(a) for a in ("src", "data-icon", "data-icon-on")]
 
     def test_on_icon_while_on(self):
-        self.assertTrue(self._src("on").endswith("/" + self.ON))
+        src, off, on = self._src("on")
+        self.assertNotEqual(off, on)
+        self.assertTrue(on.startswith("data:image/png;base64,"), on[:40])  # inlined, no pop-in
+        self.assertEqual(src, on)
 
     def test_normal_icon_otherwise(self):
         for level in ("info", "warn"):
             with self.subTest(level=level):
-                self.assertTrue(self._src(level).endswith("/" + self.OFF))
+                src, off, _ = self._src(level)
+                self.assertEqual(src, off)
 
 
 @tag('selenium')

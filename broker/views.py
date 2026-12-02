@@ -191,7 +191,7 @@ def raw(request, app_id, path):
     # An app's /static/ files (tile icons) don't change within a version, so the
     # hub keeps a copy: the home page can show them while an on-demand app sleeps.
     static = path.startswith("/static/")
-    key = f"broker:raw:{spec.id}:{install.version}:{full}"
+    key = _raw_key(spec.id, install.version, full)
     if static:
         hit = cache.get(key)
         if hit is not None:
@@ -228,6 +228,34 @@ def raw(request, app_id, path):
         cache.set(key, {"body": body, "type": content_type, "headers": kept}, RAW_CACHE_SECONDS)
         return _raw_response(HttpResponse(body, content_type=content_type), kept)
     return _raw_response(StreamingHttpResponse(resp.iter_content(64 * 1024), content_type=content_type), kept)
+
+
+def _raw_key(app_id, version, full):
+    return f"broker:raw:{app_id}:{version}:{full}"
+
+
+def cached_static(url):
+    """The hub's copy of an app's static file (``/apps/<app>/_raw/static/...``)
+    as ``(body, content_type)``, or None if it isn't cached yet. Never fetches."""
+    prefix = "/apps/"
+    if not url.startswith(prefix) or "?" in url or "#" in url:
+        return None
+    app_id, sep, rest = url[len(prefix):].partition("/_raw/")
+    if not sep or not rest.startswith("static/") or "/" in app_id:
+        return None
+    try:
+        spec = remote.spec_for(app_id)
+        if spec is None:
+            return None
+        install = remote._install(spec.id)
+    except Exception:
+        return None
+    from urllib.parse import unquote
+
+    hit = cache.get(_raw_key(spec.id, install.version, escape_uri_path("/" + unquote(rest))))
+    if not hit:
+        return None
+    return hit["body"], hit["type"]
 
 
 def _raw_response(out, headers):
