@@ -317,6 +317,29 @@ class ServiceTests(SupervisorMixin, CatalogTestCase, TestCase):
                 services.install("hello")
         self.assertFalse(AppInstall.objects.exists())
 
+    def test_failed_update_keeps_the_old_version_and_offers_it_again(self):
+        self.install(version())
+        self.served = catalog_data(version("1.1.0", permissions=["alerts"]), version())
+        catalog.refresh(force=True)
+        self.sup.status = "failed"
+        self.assertTrue(services.update_all()["hello"].startswith("failed: hello install failed"))
+        record = AppInstall.objects.get()
+        self.assertEqual((record.version, record.version_changed), ("1.0.0", None))
+        self.assertEqual(self.sup.apps["hello"]["version"], "1.0.0")  # supervisor pointed back
+        self.assertEqual([(r.app_id, e["version"]) for r, e in services.pending_updates()], [("hello", "1.1.0")])
+        self.sup.status = "installed"
+        self.assertEqual(services.update_all(), {"hello": "updated 1.1.0"})
+        self.assertEqual(AppInstall.objects.get().version, "1.1.0")
+
+    def test_update_the_supervisor_refuses_keeps_the_old_version(self):
+        self.install(version())
+        self.served = catalog_data(version("1.1.0"), version())
+        catalog.refresh(force=True)
+        with patch.object(supervisor, "transport", httpx.MockTransport(lambda r: httpx.Response(502, json={"detail": "docker"}))):
+            with self.assertRaisesMessage(supervisor.SupervisorError, "docker"):
+                services.update_to("hello")
+        self.assertEqual(AppInstall.objects.get().version, "1.0.0")
+
     def test_update_that_widens_needs_reapproval(self):
         self.install(version())
         self.served = catalog_data(version("2.0.0", permissions=["alerts", "ha.call:light.turn_on"],
