@@ -867,6 +867,23 @@ class StayModeTests(TestCase):
             self.assertEqual(importlib.reload(hub_settings).HUB_ADMIN_STAY_USER, "house")
         importlib.reload(hub_settings)
 
+    def test_production_databases_keep_connections_open(self):
+        # A new Postgres connection per request cost ~40 ms on every broker call.
+        import importlib
+        import os
+        from unittest import mock
+
+        from BlackDiamondHub import settings as hub_settings
+        with mock.patch.dict(os.environ, {"HISTORY_DB_NAME": "bdh_history"}), \
+                mock.patch("sys.argv", ["daphne", "BlackDiamondHub.asgi:application"]):
+            databases = importlib.reload(hub_settings).DATABASES
+        importlib.reload(hub_settings)
+        self.assertIn("history", databases)
+        for alias, db in databases.items():
+            with self.subTest(alias=alias):
+                self.assertGreater(db.get("CONN_MAX_AGE", 0), 0)
+                self.assertTrue(db.get("CONN_HEALTH_CHECKS"))
+
 
 def demo_card():
     return HOOK_STATE.get("card")

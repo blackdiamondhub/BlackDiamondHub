@@ -225,6 +225,15 @@ SOCIAL_AUTH_DISCONNECT_PIPELINE = (
 #     }
 # }
 
+# Keep connections open between requests. A new one costs ~35-50 ms (TLS +
+# SCRAM), which was most of every broker call and hub page. Under daphne the sync
+# views share one thread, so this is one connection per thread, not per request.
+# Not under `manage.py test`: a thread's leftover connection would stop the test
+# database being dropped.
+import sys  # noqa: E402
+
+DB_CONN_MAX_AGE = int(os.getenv('DB_CONN_MAX_AGE', '0' if 'test' in sys.argv[1:2] else '60'))
+
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.postgresql',
@@ -233,14 +242,14 @@ DATABASES = {
         'PASSWORD': os.getenv('DB_PASSWORD'),
         'HOST': os.getenv('DB_HOST'),
         'PORT': '5432',
+        'CONN_MAX_AGE': DB_CONN_MAX_AGE,
+        'CONN_HEALTH_CHECKS': True,
     }
 }
 
 # Appliance history (appliance_history/): its own database and role, so the hub's
 # live state never depends on it. Off unless HISTORY_DB_NAME is set; test runs
 # always get one so the history tests have somewhere to write.
-import sys  # noqa: E402
-
 HISTORY_DB_NAME = os.getenv('HISTORY_DB_NAME') or ('bdh_history' if 'test' in sys.argv[1:2] else '')
 if HISTORY_DB_NAME:
     DATABASES['history'] = {
@@ -251,6 +260,8 @@ if HISTORY_DB_NAME:
         'HOST': os.getenv('HISTORY_DB_HOST') or os.getenv('DB_HOST'),
         'PORT': '5432',
         'OPTIONS': {'connect_timeout': 5},
+        'CONN_MAX_AGE': DB_CONN_MAX_AGE,
+        'CONN_HEALTH_CHECKS': True,
     }
 DATABASE_ROUTERS = ['appliance_history.router.HistoryRouter']
 
