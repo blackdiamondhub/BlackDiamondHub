@@ -182,6 +182,17 @@ class ManagerTests(TestCase):
         manager.sync()
         self.assertEqual(manager.runners, {})
 
+    def test_tick_does_nothing_without_appliances(self):
+        with mock.patch("appliances.rules.tick") as rules_tick, mock.patch("appliances.outbox.tick") as outbox_tick, \
+                mock.patch("django.db.close_old_connections"):
+            worker.Manager(runner=mock.Mock()).once()
+            rules_tick.assert_not_called()
+            outbox_tick.assert_not_called()
+            appliance(connector_install())
+            worker.Manager(runner=mock.Mock()).once()
+            rules_tick.assert_called_once()
+            outbox_tick.assert_called_once()
+
     def test_runs_one_runner_per_approved_mapping_version(self):
         heater = appliance(connector_install())
         mapping = approved_mapping(heater)

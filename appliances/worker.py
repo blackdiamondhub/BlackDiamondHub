@@ -524,14 +524,19 @@ class Manager:
         from django.db import close_old_connections
 
         from . import outbox, rules
+        from .models import PENDING, Appliance, Delivery
 
         close_old_connections()
         try:
             self.sync()
+            # Inert on hubs without appliances: no settings reads, no sends.
+            busy = Appliance.objects.exists() or Delivery.objects.filter(status=PENDING).exists()
         except Exception:  # noqa: BLE001
             log.exception("appliances: syncing the source workers failed")
-        rules.tick()
-        outbox.tick()
+            busy = False
+        if busy:
+            rules.tick()
+            outbox.tick()
         close_old_connections()
 
     def run(self):
