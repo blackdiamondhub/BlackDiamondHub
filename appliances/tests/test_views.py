@@ -115,3 +115,80 @@ class EsphomeObjectIdTests(TestCase):
         self.assertEqual(esphome_object_id(entities[0], device, entities), "upper_tank_temperature")
         self.assertEqual(esphome_object_id(entities[2], device, entities, "water_heater"), "water_heater")
         self.assertEqual(esphome_object_id("sensor.water_heater_power", device), "power")
+
+
+def _pdf(pages=3):
+    import io
+
+    from PIL import Image
+
+    images = [Image.new("RGB", (200, 260), (255, 255, 255)) for _ in range(pages)]
+    buf = io.BytesIO()
+    images[0].save(buf, "PDF", save_all=True, append_images=images[1:])
+    return buf.getvalue()
+
+
+class FakeResponse:
+    def __init__(self, body, status=200):
+        self.body, self.status_code, self.is_redirect, self.headers = body, status, False, {}
+
+    def iter_content(self, _size):
+        yield self.body
+
+    def close(self):
+        pass
+
+
+class HowtoTests(TestCase):
+    URL = "https://files.example.com/manual.pdf#page=2"
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+
+        from appliances import howto
+
+        self.staff = get_user_model().objects.create_user("staff", password="pw", is_staff=True)
+        self.client.force_login(self.staff)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for patcher in (mock.patch.object(howto, "CACHE_DIR", Path(tmp.name)),
+                        mock.patch("appliances.howto.socket.getaddrinfo",
+                                   return_value=[(2, 1, 6, "", ("93.184.216.34", 443))])):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        heater = appliance(connector_install())
+        self.incident = Incident.objects.create(
+            appliance=heater, family="maintenance", severity="maintenance", headline="Filter due.",
+            opened_at=timezone.now(),
+            howto={"title": "Clean the air filter", "steps": ["Lift it out.", "Rinse it."], "url": self.URL})
+
+    def test_card_is_short_and_opens_in_the_page(self):
+        page = self.client.get(reverse("appliances"))
+        self.assertContains(page, "Clean the air filter")
+        self.assertNotContains(page, "Lift it out.")
+        self.assertNotContains(page, 'href="https://files.example.com')
+        self.assertContains(page, f'data-howto="{reverse("appliances_howto", args=[self.incident.pk])}"')
+
+    def test_pdf_pages_render_from_the_linked_page(self):
+        with mock.patch("appliances.howto.requests.get", return_value=FakeResponse(_pdf())) as get:
+            info = self.client.get(reverse("appliances_howto", args=[self.incident.pk])).json()
+            png = self.client.get(reverse("appliances_howto_page", args=[self.incident.pk, 2]))
+            self.client.get(reverse("appliances_howto_page", args=[self.incident.pk, 3]))
+        self.assertEqual(info, {"pages": 3, "start": 2})
+        self.assertEqual(png["Content-Type"], "image/png")
+        self.assertTrue(png.content.startswith(b"\x89PNG"))
+        self.assertEqual(get.call_count, 1)  # fetched once, then cached
+        self.assertEqual(get.call_args.args[0], "https://files.example.com/manual.pdf")
+
+    def test_refuses_links_into_the_network_and_non_pdfs(self):
+        url = reverse("appliances_howto", args=[self.incident.pk])
+        with mock.patch("appliances.howto.socket.getaddrinfo",
+                        return_value=[(2, 1, 6, "", ("192.168.10.1", 443))]), \
+                mock.patch("appliances.howto.requests.get") as get:
+            self.assertEqual(self.client.get(url).status_code, 502)
+        get.assert_not_called()
+        with mock.patch("appliances.howto.requests.get", return_value=FakeResponse(b"<html>")):
+            self.assertEqual(self.client.get(url).status_code, 502)
+        self.assertEqual(self.client.get(reverse("appliances_howto_page", args=[self.incident.pk, 9])).status_code,
+                         404)

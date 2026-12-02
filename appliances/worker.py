@@ -164,15 +164,16 @@ def bind_entities(entities, by_object):
     An exact object id wins; otherwise a mapped id that ends with ``_<board id>`` binds (an HA
     node-name prefix left on it), the longest board id first, each role once.
     """
-    ids = {info: getattr(info, "object_id", "") or slug(getattr(info, "name", "")) for info in entities}
-    out, used = [], set()
-    for info, oid in ids.items():
+    ids = [(info, getattr(info, "object_id", "") or slug(getattr(info, "name", ""))) for info in entities]
+    out, used, taken = [], set(), set()
+    for n, (info, oid) in enumerate(ids):
         role = by_object.get(oid)
         if role and role not in used:
             out.append((info, role))
             used.add(role)
-    for info, oid in sorted(ids.items(), key=lambda kv: -len(kv[1])):
-        if not oid or any(i is info for i, _r in out):
+            taken.add(n)
+    for n, (info, oid) in sorted(enumerate(ids), key=lambda t: -len(t[1][1])):
+        if not oid or n in taken:
             continue
         for mapped, role in by_object.items():
             if role not in used and mapped.endswith("_" + oid):
