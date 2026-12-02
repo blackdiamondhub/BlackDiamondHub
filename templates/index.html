@@ -503,7 +503,7 @@
             {% else %}
             <a class="hub-cell hub-tile hub-tile-{{ tile.size }}" href="{{ tile.url }}" data-plugin="{{ tile.plugin }}">
                 <span class="hub-tile-in">
-                    <img src="{{ tile.icon|tile_icon }}" alt=""{% if tile.icon_on %} data-icon="{{ tile.icon|tile_icon }}" data-icon-on="{{ tile.icon_on|tile_icon }}"{% endif %}>
+                    <img src="{{ tile.icon|tile_icon_inline }}" alt=""{% if tile.icon_on %} data-icon="{{ tile.icon|tile_icon_inline }}" data-icon-on="{{ tile.icon_on|tile_icon_inline }}"{% endif %}>
                     <span class="hub-tile-txt">
                         <span class="hub-tile-title">{{ tile.title }}</span>
                         <span class="hub-tile-sub" data-subtitle="{{ tile.subtitle }}">{{ tile.subtitle }}</span>

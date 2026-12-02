@@ -155,6 +155,30 @@ class RawTests(TestCase):
         wake.assert_called_once()
         self.assertTrue(calls[-1].endswith("/latest/peak.jpg?t=5"), calls[-1])
 
+    def test_home_page_inlines_cached_icons(self):
+        # Icons as separate requests popped in after the rest of the home page.
+        from broker.templatetags.broker_tags import tile_icon_inline
+
+        url = "/apps/cams/_raw/static/cams/icon.svg"
+        self.assertEqual(tile_icon_inline(url), url)  # not cached yet: never fetches
+        patch, _ = self.upstream(self.reply(b"<svg/>"))
+        with patch:
+            self.client.get(url)
+        self.assertEqual(tile_icon_inline(url), "data:image/svg+xml;base64,PHN2Zy8+")
+        type(self.install).objects.filter(pk=self.install.pk).update(
+            version="1.3.0", manifest=manifest(id="cams", version="1.3.0"))
+        reset_broker()
+        self.assertEqual(tile_icon_inline(url), url)  # the old version's copy isn't used
+
+    def test_big_icons_stay_links(self):
+        from broker.templatetags.broker_tags import INLINE_MAX, tile_icon_inline
+
+        url = "/apps/cams/_raw/static/cams/icon.svg"
+        patch, _ = self.upstream(self.reply(b"x" * (INLINE_MAX + 1)))
+        with patch:
+            self.client.get(url)
+        self.assertEqual(tile_icon_inline(url), url)
+
     def test_new_version_refetches(self):
         patch, _ = self.upstream(self.reply(b"old"), self.reply(b"new"))
         with patch:
