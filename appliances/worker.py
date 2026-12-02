@@ -158,6 +158,30 @@ def _default_client_factory(host, port, noise_psk):
     return APIClient(host, port, "", noise_psk=noise_psk or None, client_info="BlackDiamondHub")
 
 
+def bind_entities(entities, by_object):
+    """``[(info, role)]`` for the board's entities the mapping names.
+
+    An exact object id wins; otherwise a mapped id that ends with ``_<board id>`` binds (an HA
+    node-name prefix left on it), the longest board id first, each role once.
+    """
+    ids = {info: getattr(info, "object_id", "") or slug(getattr(info, "name", "")) for info in entities}
+    out, used = [], set()
+    for info, oid in ids.items():
+        role = by_object.get(oid)
+        if role and role not in used:
+            out.append((info, role))
+            used.add(role)
+    for info, oid in sorted(ids.items(), key=lambda kv: -len(kv[1])):
+        if not oid or any(i is info for i, _r in out):
+            continue
+        for mapped, role in by_object.items():
+            if role not in used and mapped.endswith("_" + oid):
+                out.append((info, role))
+                used.add(role)
+                break
+    return out
+
+
 class Runner:
     """Reads one approved mapping's sources in its own thread and asyncio loop."""
 
@@ -286,11 +310,12 @@ class Runner:
         try:
             entities, _services = await asyncio.wait_for(client.list_entities_services(), CONNECT_TIMEOUT)
             self.keys, self.units = {}, {}
-            for info in entities:
-                role = self.by_object.get(getattr(info, "object_id", "") or slug(getattr(info, "name", "")))
-                if role:
-                    self.keys[info.key] = role
-                    self.units[role] = getattr(info, "unit_of_measurement", "") or ""
+            for info, role in bind_entities(entities, self.by_object):
+                self.keys[info.key] = role
+                self.units[role] = getattr(info, "unit_of_measurement", "") or ""
+            unbound = sorted(set(self.by_object.values()) - set(self.keys.values()))
+            if unbound:
+                log.warning("appliance %s: not on the board: %s", self.appliance_key, ", ".join(unbound))
             self.states[ap.ESPHOME] = {}
             self.sources.esphome_up()
             self.error = ""

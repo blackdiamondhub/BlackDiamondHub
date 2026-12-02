@@ -70,6 +70,25 @@ class SourceStateTests(SimpleTestCase):
         self.assertEqual(rs.attributes, {"unit_of_measurement": "°F"})
         self.assertIsNone(worker.ha_role_state("unavailable", {"unit_of_measurement": "°C"}, 5.0).state)
 
+    def test_binds_ids_with_an_ha_prefix_left_on(self):
+        infos = [Info(1, "upper_tank_temperature"), Info(2, "tank_temperature"), Info(3, "alarm_1")]
+        bound = worker.bind_entities(infos, {"econet_hpwh_upper_tank_temperature": "upper",
+                                             "tank_temperature": "tank", "alarm_9": "alarm"})
+        self.assertEqual({i.key: r for i, r in bound}, {1: "upper", 2: "tank"})
+
+
+class StartupTests(SimpleTestCase):
+    def test_only_the_web_daphne_runs_the_worker(self):
+        from django.apps import apps
+
+        config = apps.get_app_config("appliances")
+        for process, runs in (("web", True), ("", True), ("mcp", False)):
+            with mock.patch("hub.events.is_server", return_value=True), \
+                    mock.patch.dict("os.environ", {"BDH_PROCESS": process}), \
+                    mock.patch.object(worker, "start") as start:
+                config.ready()
+            self.assertEqual(start.called, runs, process)
+
 
 @mock.patch.multiple(worker, DEBOUNCE=0.02, HEARTBEAT=0.05, BACKOFF=(0.05,), FALLBACK_AFTER=60)
 class RunnerTests(TestCase):
