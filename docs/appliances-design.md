@@ -524,11 +524,11 @@ S131:
 
 The pack defines the intervals. The hub's reminders come from the log, not the device timer.
 
-### 8.6 The Inspector (owner-only health analyst)
+### 8.6 The Inspector (admin-only health analyst)
 
 The Inspector looks for degradation before something fails and, when it is sure, writes a
 report a technician can act on. It is separate from the guest voice assistant and is
-**owner-only**: its findings, reports and proposals never appear on guest screens, in guest
+**admin-only**: its findings, reports and proposals never appear on guest screens, in guest
 voice or in guest-facing fields.
 
 **False positives are the main risk.** Silence must mean "assessed and healthy", not "no data".
@@ -563,7 +563,7 @@ voice or in guest-facing fields.
   connector, or another appliance.
 - Code normalises for influences first (e.g. degree-days, setpoint changes), so "the heat pumps
   ran 40% more because it was colder" never reaches the AI. The AI only looks at what's left.
-- The AI may **propose** a new influence; the owner approves it. Approved influences are recorded
+- The AI may **propose** a new influence; the admin approves it. Approved influences are recorded
   into `bdh_history` like appliance values, so long baselines exist. Influence definitions are
   versioned, and a new one is checked against held-out periods and injected faults first, so
   normalising can't explain away the fault itself.
@@ -608,8 +608,8 @@ Bulk data never leaves the hub; only filtered results go back to the model.
 |---|---|---|
 | Investigation | queries, analysis, sandbox programs, drafting reports | never |
 | Internal operations | rerunning analysis, refreshing telemetry within limits | automatic, logged |
-| Standing policy | one reviewed low-risk action on named equipment under stated conditions | owner approves the policy once; runs appear in a digest |
-| Fix plan | change a setting, observe, conditionally restore | owner approves the whole bounded plan once |
+| Standing policy | one reviewed low-risk action on named equipment under stated conditions | an admin approves the policy once; runs appear in a digest |
+| Fix plan | change a setting, observe, conditionally restore | an admin approves the whole bounded plan once |
 | Privilege or privacy change | wider sensitive access, raw footage, new report recipient, policy changes | always explicit |
 
 - "Reversible" isn't "safe": comfort, sanitation, freeze protection and equipment cycling can
@@ -620,17 +620,17 @@ Bulk data never leaves the hub; only filtered results go back to the model.
 - A plan is immutable: steps, allowed branches, stop conditions, observation periods and the
   restore. Rechecking state needs no prompt; a different target, a larger change or an exceeded
   bound needs a new approval.
-- **The hub executes, never the model.** An approval is bound to canonical typed fields (owner,
+- **The hub executes, never the model.** An approval is bound to canonical typed fields (admin,
   site, stable device id, mapping version, operation, units, parameters, preconditions, expiry,
   nonce), rendered from those fields rather than the AI's prose, and consumed atomically. The
   hub rechecks state and authorisation at execution. A timeout means "outcome unknown", never a
   blind retry.
 - Execution is a durable state machine with readback. Restores happen only if the device is
-  still in the state the plan set (so a later owner change is never overwritten); device-native
-  timed overrides are preferred. Failed or uncertain recovery escalates to the owner.
-- **Owner proof:** `is_staff`, the synthetic admin of an admin stay and a kiosk session are
-  **not** proof the owner approved. Each approval needs fresh owner proof: by default a phone
-  push that opens the owner approval page; a shared lodge screen only with the owner's PIN,
+  still in the state the plan set (so a later manual change is never overwritten); device-native
+  timed overrides are preferred. Failed or uncertain recovery escalates to the admin.
+- **Admin proof:** `is_staff`, the synthetic admin of an admin stay and a kiosk session are
+  **not** proof that a real admin approved. Each approval needs fresh admin proof: by default a phone
+  push that opens the admin approval page; a shared lodge screen only with the admin's PIN,
   which authorises that one approval and leaves no session behind.
 - **Permissions** are one shared mechanism with separate authority: actor × agent × site ×
   resource × operation, default deny, with broad read bundles granted explicitly. The voice
@@ -656,7 +656,7 @@ Bulk data never leaves the hub; only filtered results go back to the model.
   days-to-detection, plus healthy confounder scenarios (cold snaps, setpoint changes, full
   houses). Feedback precision alone is useless: real faults are rare.
 - Security tests: injection through entity names and logs, approval replay and substitution,
-  cross-site isolation, a crash mid-plan, an owner change during a plan.
+  cross-site isolation, a crash mid-plan, a manual change during a plan.
 - Internal-only (no notifications) until it has run clean for weeks. "Clean for weeks" shows
   stability, not a low annual false-alarm rate.
 
@@ -671,7 +671,7 @@ Bulk data never leaves the hub; only filtered results go back to the model.
 6. Failure-mode catalogue; structured site facts; influences and the resolver.
 7. Evidence projection, analysis sandbox and the Inspector (single call over a bundle),
    internal-only.
-8. Findings page, reports and feedback; owner notifications.
+8. Findings page, reports and feedback; admin notifications.
 9. Arctic heat pumps (measured COP; likely the biggest payoff) with the ECO-0600 demand signal.
 10. Approval-bound fix plans (after Beta 2's intents and reconciler exist).
 
@@ -884,7 +884,7 @@ Decided in v3:
    per unit against known energy input; no vendor curve (§8.3).
 5. **Maintenance:** calm `maintenance` severity, escalation only on evidence, how-to steps plus a
    QR link per item (§8.5).
-6. **The Inspector:** an owner-only analyst with broad read access through hub-owned read-only
+6. **The Inspector:** an admin-only analyst with broad read access through hub-owned read-only
    tools, an evidence projection before anything goes to the model, a local analysis sandbox,
    tiered approvals, and hub-executed, approval-bound fix plans (§8.6).
 7. **History backfill:** HA recorder and long-term statistics are backfilled once per appliance;
