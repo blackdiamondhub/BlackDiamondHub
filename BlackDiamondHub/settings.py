@@ -228,7 +228,9 @@ SOCIAL_AUTH_DISCONNECT_PIPELINE = (
 # Keep connections open between requests. A new one costs ~35-50 ms (TLS +
 # SCRAM), which was most of every broker call and hub page. Under daphne the sync
 # views share one thread, so this is one connection per thread, not per request.
-DB_CONN_MAX_AGE = int(os.getenv('DB_CONN_MAX_AGE', '60'))
+# Not under `manage.py test`: a thread's leftover connection would stop the test
+# database being dropped.
+DB_CONN_MAX_AGE = int(os.getenv('DB_CONN_MAX_AGE', '0' if 'test' in sys.argv[1:2] else '60'))
 
 DATABASES = {
     'default': {

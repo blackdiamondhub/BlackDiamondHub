@@ -874,7 +874,8 @@ class StayModeTests(TestCase):
         from unittest import mock
 
         from BlackDiamondHub import settings as hub_settings
-        with mock.patch.dict(os.environ, {"HISTORY_DB_NAME": "bdh_history"}):
+        with mock.patch.dict(os.environ, {"HISTORY_DB_NAME": "bdh_history"}), \
+                mock.patch("sys.argv", ["daphne", "BlackDiamondHub.asgi:application"]):
             databases = importlib.reload(hub_settings).DATABASES
         importlib.reload(hub_settings)
         self.assertIn("history", databases)
