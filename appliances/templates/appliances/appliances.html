@@ -48,6 +48,20 @@
     .ap .det .err { color: var(--problem); }
     .ap-empty { color: var(--mut); }
     .ap-empty a { color: var(--acc); }
+    .ap-acts { display: flex; flex-direction: column; gap: 8px; }
+    .ap-hw { width: min(1000px, 96vw); height: 92vh; max-height: 92vh; padding: 0; border: 1px solid #26354f; border-radius: 18px;
+             background: #0d1420; color: #eef3fa; overflow: hidden; }
+    .ap-hw[open] { display: flex; flex-direction: column; }
+    .ap-hw::backdrop { background: rgba(0,0,0,.65); }
+    .ap-hw header { display: flex; gap: 10px; align-items: center; padding: 10px 14px; border-bottom: 1px solid #26354f; }
+    .ap-hw header b { flex: 1; font-size: 18px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ap-hw header span { color: #8fa3bd; font-size: 14px; white-space: nowrap; }
+    .ap-hw .ap-btn { height: 46px; min-width: 56px; font-size: 16px; }
+    .ap-hw .ap-btn:disabled { opacity: .35; cursor: default; }
+    .ap-hw .body { flex: 1; overflow: auto; -webkit-overflow-scrolling: touch; text-align: center; background: #fff; }
+    .ap-hw .body img { width: 100%; display: block; }
+    .ap-hw .msg { padding: 40px 20px; color: #333; font-size: 17px; }
+    .ap-hw .msg svg { width: 260px; height: 260px; display: block; margin: 20px auto 0; }
 </style>
 {% endblock %}
 
@@ -75,9 +89,12 @@
                 {% if i.text and i.text != i.headline %}<small>{{ i.text }}</small>{% endif %}
                 {% if i.howto %}<ol>{% for s in i.howto.steps %}<li>{{ s }}</li>{% endfor %}</ol>{% endif %}
             </div>
-            {% if i.state == 'open' %}
-            <form method="post" action="{% url 'appliances_ack' i.pk %}">{% csrf_token %}<button type="submit" class="ap-btn">Acknowledge</button></form>
-            {% endif %}
+            <div class="ap-acts">
+                {% if i.howto.url %}<button type="button" class="ap-btn" data-howto="{% url 'appliances_howto' i.pk %}" data-title="{{ i.howto.title|default:i.headline }}">How-to</button>{% endif %}
+                {% if i.state == 'open' %}
+                <form method="post" action="{% url 'appliances_ack' i.pk %}">{% csrf_token %}<button type="submit" class="ap-btn">Acknowledge</button></form>
+                {% endif %}
+            </div>
         </div>
         {% endfor %}
 
@@ -86,14 +103,14 @@
             <div class="what">
                 <span class="tag">Maintenance</span>
                 <b>{% if m.incident.howto.title %}{{ m.incident.howto.title }}{% else %}{{ m.incident.headline }}{% endif %}</b>
-                {% if m.incident.text %}<small>{{ m.incident.text }}</small>{% endif %}
-                {% if m.incident.howto.steps %}<ol>{% for s in m.incident.howto.steps %}<li>{{ s }}</li>{% endfor %}</ol>{% endif %}
-                {% if m.incident.howto.url %}<small><a href="{{ m.incident.howto.url }}" target="_blank" rel="noopener">How-to</a></small>{% endif %}
             </div>
             {% if m.qr %}<div class="ap-qr" title="Scan for the how-to">{{ m.qr|safe }}</div>{% endif %}
-            {% if m.incident.state == 'open' %}
-            <form method="post" action="{% url 'appliances_ack' m.incident.pk %}">{% csrf_token %}<button type="submit" class="ap-btn">Acknowledge</button></form>
-            {% endif %}
+            <div class="ap-acts">
+                {% if m.incident.howto.url %}<button type="button" class="ap-btn" data-howto="{% url 'appliances_howto' m.incident.pk %}" data-title="{{ m.incident.howto.title|default:m.incident.headline }}">How-to</button>{% endif %}
+                {% if m.incident.state == 'open' %}
+                <form method="post" action="{% url 'appliances_ack' m.incident.pk %}">{% csrf_token %}<button type="submit" class="ap-btn">Acknowledge</button></form>
+                {% endif %}
+            </div>
         </div>
         {% endfor %}
 
@@ -133,4 +150,58 @@
     <p class="ap-empty">No appliances yet. Add one under <a href="{% url 'appliances_connectors' %}">Settings &rsaquo; Connectors</a>.</p>
     {% endfor %}
 </div>
+
+<dialog class="ap-hw" id="ap-howto">
+    <header>
+        <b id="ap-hw-title"></b>
+        <span id="ap-hw-page"></span>
+        <button type="button" class="ap-btn" id="ap-hw-prev" aria-label="Previous page">&lsaquo;</button>
+        <button type="button" class="ap-btn" id="ap-hw-next" aria-label="Next page">&rsaquo;</button>
+        <button type="button" class="ap-btn" id="ap-hw-close">Close</button>
+    </header>
+    <div class="body" id="ap-hw-body"><div class="msg" id="ap-hw-msg"></div><img id="ap-hw-img" alt=""></div>
+</dialog>
+<script>
+(function () {
+    var dlg = document.getElementById("ap-howto"), img = document.getElementById("ap-hw-img"),
+        msg = document.getElementById("ap-hw-msg"), body = document.getElementById("ap-hw-body"),
+        pageEl = document.getElementById("ap-hw-page"), prev = document.getElementById("ap-hw-prev"),
+        next = document.getElementById("ap-hw-next"), base = "", pages = 0, cur = 0, token = 0;
+    function nav(on) { prev.hidden = next.hidden = pageEl.hidden = !on; }
+    function show(n) {
+        cur = n; img.hidden = true; msg.hidden = false; msg.textContent = "Loading page " + n + "…";
+        img.src = base + n + "/";
+        pageEl.textContent = n + " / " + pages; prev.disabled = n <= 1; next.disabled = n >= pages;
+        body.scrollTop = 0;
+    }
+    function fail(button) {
+        nav(false); img.hidden = true; msg.hidden = false;
+        msg.textContent = "The guide couldn't be opened here. Scan the code to open it on your phone.";
+        var qr = button.closest(".ap-row").querySelector(".ap-qr");
+        if (qr) msg.insertAdjacentHTML("beforeend", qr.innerHTML);
+    }
+    img.addEventListener("load", function () { msg.hidden = true; img.hidden = false; });
+    img.addEventListener("error", function () { msg.textContent = "This page couldn't be shown."; });
+    prev.addEventListener("click", function () { if (cur > 1) show(cur - 1); });
+    next.addEventListener("click", function () { if (cur < pages) show(cur + 1); });
+    document.getElementById("ap-hw-close").addEventListener("click", function () { dlg.close(); });
+    dlg.addEventListener("click", function (e) { if (e.target === dlg) dlg.close(); });
+    dlg.addEventListener("close", function () { token++; img.removeAttribute("src"); });
+    document.querySelectorAll("[data-howto]").forEach(function (button) {
+        button.addEventListener("click", function () {
+            var mine = ++token;
+            base = button.dataset.howto;
+            document.getElementById("ap-hw-title").textContent = button.dataset.title || "How-to";
+            nav(false); img.hidden = true; msg.hidden = false; msg.textContent = "Opening the guide…";
+            dlg.showModal();
+            fetch(base, {credentials: "same-origin"}).then(function (r) {
+                return r.ok ? r.json() : Promise.reject(r.status);
+            }).then(function (j) {
+                if (mine !== token) return;
+                pages = j.pages; nav(true); show(j.start);
+            }).catch(function () { if (mine === token) fail(button); });
+        });
+    });
+})();
+</script>
 {% endblock %}

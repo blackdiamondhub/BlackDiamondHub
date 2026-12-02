@@ -10,6 +10,8 @@ from .base import appliance, approved_mapping, connector_install
 
 
 class Info:
+    __hash__ = None  # like aioesphomeapi's frozen dataclasses with list fields (ClimateInfo)
+
     def __init__(self, key, object_id, unit=""):
         self.key, self.object_id, self.name, self.unit_of_measurement = key, object_id, object_id, unit
 
@@ -75,6 +77,14 @@ class SourceStateTests(SimpleTestCase):
         bound = worker.bind_entities(infos, {"econet_hpwh_upper_tank_temperature": "upper",
                                              "tank_temperature": "tank", "alarm_9": "alarm"})
         self.assertEqual({i.key: r for i, r in bound}, {1: "upper", 2: "tank"})
+
+    def test_binds_real_esphome_infos(self):
+        from aioesphomeapi import ClimateInfo, SensorInfo
+
+        infos = [ClimateInfo(key=9, object_id="water_heater", supported_modes=[1, 2]),
+                 SensorInfo(key=8, object_id="power")]
+        bound = worker.bind_entities(infos, {"water_heater": "climate", "econet_hpwh_power": "power"})
+        self.assertEqual({i.key: r for i, r in bound}, {9: "climate", 8: "power"})
 
 
 class StartupTests(SimpleTestCase):
