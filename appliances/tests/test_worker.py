@@ -1,4 +1,5 @@
 import asyncio
+import types
 from unittest import mock
 
 from django.test import SimpleTestCase, TestCase
@@ -41,6 +42,12 @@ class FakeClient:
 
     def subscribe_states(self, on_state):
         self.on_state = on_state
+
+    async def device_info(self):
+        return types.SimpleNamespace(
+            name="econet-hpwh", model="esp32-s3-devkitc-1", project_name="esphome-econet.esphome-econet",
+            project_version="v3.0.2", esphome_version="2025.7.4", friendly_name="Water Heater",
+            manufacturer="Espressif", mac_address="AA:BB:CC:DD:EE:FF", has_deep_sleep=False)
 
     async def disconnect(self):
         pass
@@ -156,6 +163,8 @@ class RunnerTests(TestCase):
         self.assertEqual(set(snap.changed), {"upper_temp", "alarm"})
         self.assertTrue(all(s.source == ap.ESPHOME for _src, s in self.decoded))
         self.assertIn(ap.ESPHOME, {s["source"] for s in self.statuses})
+        info = next(s["device_info"] for s in self.statuses if s["device_info"])
+        self.assertEqual((info["model"], info["project_version"]), ("esp32-s3-devkitc-1", "v3.0.2"))
 
     def test_falls_back_to_ha_and_back_to_esphome(self):
         fail = [True]

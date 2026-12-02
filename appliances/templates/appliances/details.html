@@ -1,0 +1,46 @@
+{% extends 'hub_settings/_layout.html' %}
+
+{% block section %}
+<style>
+    .ap-det .hst-row .lbl small { display: block; color: var(--mut); font-size: 13px; }
+    .ap-det .ctl { display: flex; align-items: center; gap: 8px; }
+    .ap-det .ctl input { width: 320px; max-width: 100%; }
+    .ap-det .src { font-size: 11.5px; color: var(--dim); border: 1px solid var(--line); border-radius: 8px; padding: 1px 6px; white-space: nowrap; }
+    .ap-det .src.staff { color: var(--acc2); }
+    .ap-det .rst { background: none; border: 0; color: var(--mut); font-size: 13px; cursor: pointer; text-decoration: underline; padding: 0; }
+    .ap-det .eye { background: none; border: 0; color: var(--mut); cursor: pointer; padding: 0 4px; }
+    .ap-det a.back { color: var(--mut); text-decoration: none; font-size: 14px; }
+</style>
+<div class="ap-det">
+    <p><a class="back" href="{% url 'appliances' %}#appliance-{{ appliance.key }}"><i class="fas fa-arrow-left" aria-hidden="true"></i> Appliances</a></p>
+    <div class="hst-head">
+        <div>
+            <h2>{{ appliance.name }}</h2>
+            <p>{{ type_title }}, read by {{ appliance.install.app_id }}. What the device reports fills in on its own; anything you enter here wins. Staff only: guests never see these.</p>
+        </div>
+    </div>
+    {% if saved %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Saved.</div>{% endif %}
+    <form method="post" autocomplete="off">
+        {% csrf_token %}
+        <section class="hst-card">
+            <h3>Details</h3>
+            {% for f in fields %}
+            <div class="hst-row" data-field="{{ f.name }}">
+                <label class="lbl" for="ap-id-{{ f.name }}">
+                    <b>{{ f.label }}</b>
+                    {% if f.source == 'staff' and f.known %}<small>Reported: {% if f.masked %}&bull;&bull;&bull;&bull;{% else %}{{ f.known }}{% endif %}</small>{% endif %}
+                </label>
+                <div class="ctl">
+                    {% if f.source %}<span class="src {{ f.source }}">{% if f.source == 'staff' %}entered{% else %}{{ f.source }}{% endif %}</span>{% endif %}
+                    <input type="{% if f.masked %}password{% else %}text{% endif %}" class="hst-in txt" id="ap-id-{{ f.name }}" name="{{ f.name }}" value="{{ f.value }}" maxlength="200" spellcheck="false" placeholder="—">
+                    {% if f.masked %}<button type="button" class="eye" aria-label="Show {{ f.label|lower }}" onclick="var i=document.getElementById('ap-id-{{ f.name }}');i.type=i.type==='password'?'text':'password'"><i class="fas fa-eye" aria-hidden="true"></i></button>{% endif %}
+                    {% if f.source == 'staff' and f.known_source %}<button type="submit" class="rst" form="ap-reset" name="reset" value="{{ f.name }}">reset to {{ f.known_source }}</button>{% endif %}
+                </div>
+            </div>
+            {% endfor %}
+        </section>
+        <div class="hst-head"><div class="act"><button type="submit" class="hst-btn" id="ap-save">Save</button></div></div>
+    </form>
+    <form method="post" id="ap-reset">{% csrf_token %}</form>
+</div>
+{% endblock %}

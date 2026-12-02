@@ -10,5 +10,6 @@ urlpatterns = [
     path("connectors/", views.connectors, name="appliances_connectors"),
     path("connectors/<slug:app_id>/new/", views.appliance_new, name="appliances_new"),
     path("<slug:key>/mapping/", views.mapping_page, name="appliances_mapping"),
+    path("<slug:key>/details/", views.details_page, name="appliances_details"),
     path("<slug:key>/delete/", views.appliance_delete, name="appliances_delete"),
 ]
