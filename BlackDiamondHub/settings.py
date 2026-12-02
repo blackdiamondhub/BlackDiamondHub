@@ -225,6 +225,11 @@ SOCIAL_AUTH_DISCONNECT_PIPELINE = (
 #     }
 # }
 
+# Keep connections open between requests. A new one costs ~35-50 ms (TLS +
+# SCRAM), which was most of every broker call and hub page. Under daphne the sync
+# views share one thread, so this is one connection per thread, not per request.
+DB_CONN_MAX_AGE = int(os.getenv('DB_CONN_MAX_AGE', '60'))
+
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.postgresql',
@@ -233,6 +238,8 @@ DATABASES = {
         'PASSWORD': os.getenv('DB_PASSWORD'),
         'HOST': os.getenv('DB_HOST'),
         'PORT': '5432',
+        'CONN_MAX_AGE': DB_CONN_MAX_AGE,
+        'CONN_HEALTH_CHECKS': True,
     }
 }
 
@@ -251,6 +258,8 @@ if HISTORY_DB_NAME:
         'HOST': os.getenv('HISTORY_DB_HOST') or os.getenv('DB_HOST'),
         'PORT': '5432',
         'OPTIONS': {'connect_timeout': 5},
+        'CONN_MAX_AGE': DB_CONN_MAX_AGE,
+        'CONN_HEALTH_CHECKS': True,
     }
 DATABASE_ROUTERS = ['appliance_history.router.HistoryRouter']
 
