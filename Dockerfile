@@ -5,7 +5,7 @@ FROM python:3.12.9-slim
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 
-# psycopg2 build deps, plus a pg_dump that matches the production server
+# Build deps (libpq for psycopg), plus a pg_dump that matches the production server
 # (Postgres 16; Debian's own client is too old, so use the PGDG repo).
 RUN apt-get update && \
     apt-get install -y --no-install-recommends libpq-dev gcc libc6-dev curl ca-certificates tzdata && \

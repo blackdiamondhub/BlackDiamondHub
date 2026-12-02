@@ -1,12 +1,12 @@
 import os
-import psycopg2
+import psycopg
 from pathlib import Path
 from dotenv import load_dotenv
 
 load_dotenv()
 MEDIA_ROOT = "J:\\blackdiamondlodge\\BlackDiamondHub\\media"
 
-conn = psycopg2.connect(database=os.getenv('DB_NAME'), user=os.getenv('DB_USER'), password=os.getenv('DB_PASSWORD'), host='postgresql.mi', port='5432')
+conn = psycopg.connect(dbname=os.getenv('DB_NAME'), user=os.getenv('DB_USER'), password=os.getenv('DB_PASSWORD'), host='postgresql.mi', port='5432')
 cur = conn.cursor()
 cur.execute("SELECT id, picture FROM items")
 
