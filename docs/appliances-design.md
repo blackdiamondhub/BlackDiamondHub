@@ -327,6 +327,12 @@ ap.context()   # plan (away / preparing from / stay window, guest count), outdoo
     marked low-resolution.
   - Features that need sub-hour timing (draws, element runs, recovery windows) are computed only
     where `obs` exists.
+  - *As built:* `manage.py appliance_backfill <key> [--days 30] [--no-stats]`
+    (`appliances/backfill.py`). The recorder is replayed through the connector like live HA
+    readings (own replay key, so the live connector state is untouched), up to the first live
+    observation, with heartbeats for held values; 1m/15m are rebuilt over that range. Statistics
+    fill the hours before the recorder starts, only for numeric sensors the connector shows to
+    follow a single statistics role. Re-running adds nothing.
 - **Load:**
   - About 20 numeric series per appliance. One series changing every 30 s is ≈260k `obs` rows
     per 90 days, and the per-series volume of the 1m aggregates is similar.
@@ -678,7 +684,7 @@ electric, vacation) and each revert rule needs a hardware test on the real unit 
 - *Status:* the hub slice (registry, mapping picker, ESPHome/HA source worker, rules, incidents,
   outbox, Appliances page; `appliances/`) is in. The `bdh_history` store (`appliance_history/`:
   `series`, `obs`, `agg_1m`, `agg_15m`, `events`, rollups, retention, heartbeats, the hub-level
-  outage incident) is in. Still to come: HA backfill, history backups and the gates below.
+  outage incident) and the HA backfill command are in. Still to come: history backups and the gates below.
 - **Gates:**
   - replay Nov 27–29 → "good, heavy use";
   - a synthetic element failure → *problem*;
