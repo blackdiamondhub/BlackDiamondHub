@@ -1,15 +1,15 @@
 {
   "supervisor": {
-    "image": "ghcr.io/blackdiamondhub/bdh-supervisor@sha256:2dd09c9ad3cf1a18a445aac02b6159cdf18b0465df3a238e786694bc27803113",
+    "image": "ghcr.io/blackdiamondhub/bdh-supervisor@sha256:4e728cd3c18c4d3a59ff329b9d98d2ef7b3aedbeacc77f5e4a6673d6324332b0",
     "tracks": "ghcr.io/blackdiamondhub/bdh-supervisor:latest"
   },
   "runtime": {
-    "image": "ghcr.io/blackdiamondhub/bdh-app-runtime@sha256:d239175e2c7fd5e029c8fb423b2a6c601322a45fcdedd36ded2a5e1ab9d1c5ef",
+    "image": "ghcr.io/blackdiamondhub/bdh-app-runtime@sha256:05aa2ed6d227f5698336a4ee62ba408602bf571d506571f09e3db1235da2c52e",
     "tracks": "ghcr.io/blackdiamondhub/bdh-app-runtime:hub-api-2"
   },
   "sdk": {
     "repo": "blackdiamondhub/bdh-sdk",
-    "commit": "d677220179b0387d9f7c91654191749c7aa3db99",
+    "commit": "8ffd7a9e28e140f8decd1f45668413efa36b8c84",
     "tracks": "v0"
   }
 }
