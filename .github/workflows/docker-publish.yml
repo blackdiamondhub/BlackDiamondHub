@@ -3,6 +3,8 @@ name: Build and Push to GHCR
 on:
   push:
     branches: [ "main" ]  # or any other branches you want to build on
+  # Manual rebuild of main, e.g. when a push build is stuck or failed on a registry outage.
+  workflow_dispatch:
   # You can also add tags: [ "*" ] for building on any git tag.
 
 jobs:
