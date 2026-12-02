@@ -220,13 +220,33 @@ def _ha_slug(text):
     return re.sub(r"_+", "_", re.sub(r"[^a-z0-9]+", "_", (text or "").lower())).strip("_")
 
 
-def esphome_object_id(entity_id, device):
-    """The ESPHome object id behind an HA entity: its object id without the device-name prefix."""
+def shared_prefix(entities):
+    """The ``_``-bounded prefix every entity's object id starts with (HA's node-name prefix), or ''."""
+    ids = [e.partition(".")[2] for e in entities]
+    if len(ids) < 2:
+        return ""
+    words = ids[0].split("_")
+    for n in range(len(words) - 1, 0, -1):
+        prefix = "_".join(words[:n])
+        if all(i == prefix or i.startswith(prefix + "_") for i in ids):
+            return prefix
+    return ""
+
+
+def esphome_object_id(entity_id, device, entities=(), role_id=""):
+    """The ESPHome object id behind an HA entity: its object id without the device-name prefix.
+
+    HA prefixes entity ids with the ESPHome node name, which isn't always the device's (renamed)
+    name, so the prefix all of the device's entities share counts too. A nameless entity is just
+    the prefix; the role id is the best guess for it.
+    """
     object_id = entity_id.partition(".")[2]
-    for name in (device.get("name"), device.get("name_by_user")):
-        prefix = _ha_slug(name)
+    prefixes = [_ha_slug(device.get("name")), _ha_slug(device.get("name_by_user")), shared_prefix(entities)]
+    for prefix in prefixes:
         if prefix and object_id.startswith(prefix + "_") and len(object_id) > len(prefix) + 1:
             return object_id[len(prefix) + 1:]
+    if role_id and object_id in prefixes:
+        return role_id
     return object_id
 
 
@@ -312,7 +332,7 @@ def mapping_page(request, key):
             object_id = (data.get(f"oid_{role_id}") or "").strip() if request.method == "POST" else ""
             if not object_id:
                 object_id = (saved.get("esphome_object_id") if saved.get("ha_entity") == entity else "") or (
-                    esphome_object_id(entity, device) if entity else "")
+                    esphome_object_id(entity, device, entities, role_id) if entity else "")
             roles.append({"id": role_id, "role": role, "entity": entity, "object_id": object_id,
                           "options": [e for e in entities if e.split(".", 1)[0] == role.domain],
                           "auto": auto.get(role_id) == entity and bool(entity)})
