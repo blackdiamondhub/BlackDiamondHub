@@ -27,8 +27,10 @@ def _import_spec(path: str) -> PluginSpec:
     return getattr(import_module(module_path), attr)
 
 
-def _entry_point_specs():
-    return [ep.load() for ep in entry_points(group=ENTRY_POINT_GROUP)]
+def _entry_point_specs(exclude=()):
+    # An entry point is named after its app id; skip excluded ones unimported,
+    # so a stale wheel baked in the image can't break the hub's startup.
+    return [ep.load() for ep in entry_points(group=ENTRY_POINT_GROUP) if ep.name not in exclude]
 
 
 def _validate_provides(spec):
@@ -96,7 +98,7 @@ def load_plugins(builtin_paths, include_entry_points=True, exclude=()):
     """The in-process apps; ``exclude`` drops ids the site runs in containers."""
     specs = [_import_spec(p) for p in builtin_paths]
     if include_entry_points:
-        specs += _entry_point_specs()
+        specs += _entry_point_specs(exclude)
     return tuple(validate([spec for spec in specs if spec.id not in exclude]))
 
 

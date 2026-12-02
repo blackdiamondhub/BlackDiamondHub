@@ -89,10 +89,12 @@ def status(mode=None):
 
 
 def tools(mode=None):
+    from bdh_sdk.plugins import ALL_MODES
     from bdh_sdk.tools import Tool
 
+    # Every role, under whichever names the runtime's SDK uses.
     return [Tool("show_probe", "Show the probe", "Pop the probe page up on the screen.", readonly=True,
-                 modes={"owner", "guest", "dashboard"})]
+                 modes=ALL_MODES)]
 
 
 def run_tool(tool_id, args):
