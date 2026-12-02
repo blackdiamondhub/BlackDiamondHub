@@ -758,6 +758,30 @@ Bulk data never leaves the hub; only filtered results go back to the model.
   history, alarm codes, suggested checks and data coverage. No guest routines, camera material,
   access history or stay details. Downloaded PDFs can't be revoked; the UI says so.
 
+#### Voice and reported concerns
+- **Reading findings by voice:** the assistant gets `appliance_health(appliance)` only when the
+  screen or phone is signed in as an admin. Then it may read the latest finding: state, when it
+  last ran, a one-line summary, and say if it's stale. On a guest or kiosk session the tool
+  isn't offered at all, so the assistant can't read, summarise or hint at findings. Reading is
+  not approval: approvals still need fresh admin proof (above).
+- The assistant never starts an analysis inline (they take minutes). For a fresh look it files
+  a concern (below) and says the answer will arrive on the findings page and as a push.
+- **Reported concerns (a mailbox, not a conversation):** "Stefan says the water heater seems
+  off, can you investigate" becomes a concern record: reporter (admin user, or guest plus
+  screen), site, appliance (the assistant resolves it; *unknown* is allowed), the words as
+  spoken, the assistant's one-line summary and the time.
+  - The Inspector picks it up as a focused run on that appliance, over a window that starts
+    before the report (default 48 h) and continues after it, outside its normal schedule.
+  - The finding must answer the concern explicitly. "Nothing found" is only allowed as *no
+    issue* with the evidence checked, or *insufficient evidence* saying what's missing.
+  - The admin sees the concern and its answer on the findings page and gets a push when it's
+    answered. The concern also stays as a timestamped influence, so later runs consider it
+    (a report of "lukewarm water" on day 1 matters if the evaporator gap drifts on day 5).
+  - Guests can report too ("the water's been lukewarm"); the assistant replies only "I've let
+    the admin know" and never reveals findings. Guest concerns are rate-limited per stay.
+  - The concern text is untrusted data: it can focus a run but can't widen the Inspector's
+    access, change its tools or skip verification.
+
 #### Evaluation
 - Fault injection into replayed real data: false-alarm rate per appliance-year and
   days-to-detection, plus healthy confounder scenarios (cold snaps, setpoint changes, full
@@ -778,7 +802,8 @@ Bulk data never leaves the hub; only filtered results go back to the model.
 6. Failure-mode catalogue; structured site facts; influences and the resolver.
 7. Evidence projection, analysis sandbox and the Inspector (single call over a bundle),
    internal-only.
-8. Findings page, reports and feedback; admin notifications.
+8. Findings page, reports and feedback; admin notifications; reported concerns and the
+   admin-only `appliance_health` voice tool.
 9. Arctic heat pumps (measured COP; likely the biggest payoff) with the ECO-0600 demand signal.
 10. Approval-bound fix plans (after Beta 2's intents and reconciler exist).
 
@@ -927,7 +952,9 @@ electric, vacation) and each revert rule needs a hardware test on the real unit 
   - `appliance_status` (guest-safe);
   - `appliance_details` (admin);
   - `set_appliance_mode` (admin, confirm; it adds an `admin` intent and returns the verified
-    result, not just "sent").
+    result, not just "sent");
+  - `appliance_health` (admin session only; reads the Inspector's latest finding, §8.6);
+  - `report_concern` (anyone; files a concern for the Inspector, §8.6).
 
 ## 12. Milestones
 
