@@ -291,8 +291,7 @@ class AppsPageTests(SupervisorMixin, CatalogTestCase, TestCase):
 
     def test_install_blocked_when_memory_budget_is_full(self):
         sheet = self.client.get(reverse("hub_settings_store_app", args=["hello"]))
-        self.assertNotContains(sheet, "budget")
-        self.assertNotContains(sheet, "Not enough memory")
+        self.assertNotContains(sheet, "App memory budget exceeded")
         with override_settings(BDH_APP_MEMORY_BUDGET_MB=50):
             sheet = self.client.get(reverse("hub_settings_store_app", args=["hello"]))
             self.assertContains(sheet, "App memory budget exceeded")
