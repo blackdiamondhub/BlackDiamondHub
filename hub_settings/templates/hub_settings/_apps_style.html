@@ -8,6 +8,27 @@
     .ap-mem { width: 130px; font-size: 12.5px; color: var(--mut); }
     .ap-bar { height: 6px; border-radius: 3px; background: #26354f; margin-top: 5px; overflow: hidden; }
     .ap-bar i { display: block; height: 100%; background: var(--acc); border-radius: 3px; }
+    .ap-resource-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; padding: 20px 22px; }
+    .ap-resource { min-width: 0; }
+    .ap-resource h4 { font-size: 15px; margin: 0 0 10px; }
+    .ap-resource h4 small { display: block; margin-top: 4px; font-size: 12px; color: var(--dim); }
+    .ap-resource > small { color: var(--mut); font-size: 12.5px; line-height: 1.4; display: block; }
+    .ap-resource progress { display: block; width: 100%; height: 10px; border: 0; border-radius: 5px; overflow: hidden; background: var(--line); accent-color: var(--acc); }
+    .ap-resource progress[hidden] { display: none; }
+    .ap-resource progress::-webkit-progress-bar { background: var(--line); }
+    .ap-resource progress::-webkit-progress-value { background: var(--acc); }
+    .ap-resource progress::-moz-progress-bar { background: var(--acc); }
+    .ap-resource.over .ap-reading { color: var(--red); }
+    .ap-resource.over progress::-webkit-progress-value { background: var(--red); }
+    .ap-resource.over progress::-moz-progress-bar { background: var(--red); }
+    .ap-reading { font-size: 14px; margin: 10px 0 8px; overflow-wrap: anywhere; }
+    .ap-budget-settings { padding: 0 22px 18px; }
+    .ap-budget-settings summary { cursor: pointer; color: var(--acc2); min-height: 44px; align-content: center; }
+    .ap-budget-settings form { margin-top: 12px; }
+    .ap-budget-settings label { display: block; margin-bottom: 8px; font-size: 14px; }
+    .ap-budget-controls { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 10px; }
+    .ap-budget-controls input { width: 140px; }
+    .ap-resource-note { padding: 0 22px; color: var(--red); font-size: 14px; }
     .ap-pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; vertical-align: 1px; margin-left: 6px; }
     .ap-pill.upd { background: rgba(91,164,230,.18); color: var(--acc2); }
 .ap-pill.new { background: rgba(110,207,140,.16); color: #6ecf8c; }
@@ -50,5 +71,5 @@
     .ap-prog i { display: block; height: 100%; width: 40%; background: var(--acc); border-radius: 3px; animation: ap-slide 1.4s ease-in-out infinite; }
     @keyframes ap-slide { from { margin-left: -40%; } to { margin-left: 100%; } }
     @media (max-width: 1100px) { .ap-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-    @media (max-width: 760px) { .ap-grid { grid-template-columns: 1fr; } .ap-mem { display: none; } }
+    @media (max-width: 760px) { .ap-grid, .ap-resource-grid { grid-template-columns: 1fr; } .ap-mem { display: none; } }
 </style>
