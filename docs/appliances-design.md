@@ -7,6 +7,9 @@ Author: Stefan.
 Repos: bdh-sdk, BlackDiamondHub (hub/broker), bdh-app-catalog, bdh-app-stays,
 bdh-app-vacation-mode, new `bdh-connector-rheem-hpwh`, `bdh-connector-arctic` and
 `bdh-connector-hbx-eco` (§5.2–5.4).
+See also [apps-and-connectors-design.md](apps-and-connectors-design.md): connectors as an app
+capability, control, bridges, bindings and egress. It supersedes the parts of this document
+listed in its §13.
 
 ## 1. Why
 
