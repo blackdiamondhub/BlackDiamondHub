@@ -337,7 +337,15 @@ def appliances_report(install, grants, payload):
     except ValueError as exc:
         raise invalid(str(exc)) from None
     observed_at = _observed_at(payload)
-    apply.apply(appliance, ap.Decoded(values=values, observed_at=observed_at), source="connector")
+    source = payload.get("source")
+    if source is None:
+        source = "connector"
+    else:
+        try:
+            ap.check_source(source)  # a vendor connection the connector holds itself (design §5.2)
+        except ValueError as exc:
+            raise invalid(str(exc)) from None
+    apply.apply(appliance, ap.Decoded(values=values, observed_at=observed_at), source=source)
     return {"accepted": True}
 
 

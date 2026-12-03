@@ -29,7 +29,7 @@ MAX_EVIDENCE = 50
 # Without an approved mapping (values pushed by the connector only), how fresh its values must be.
 PUSH_FRESHNESS = 600
 
-NOUNS = {"water_heater": "heater"}
+NOUNS = {"water_heater": "heater", "heat_pump": "heat pump"}
 
 # Rules run from the worker, the tick and broker requests: one at a time.
 _lock = threading.RLock()
