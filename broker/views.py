@@ -204,6 +204,7 @@ def raw(request, app_id, path):
 
     try:
         try:
+            remote._ready(install, static or waking)
             resp = fetch()
         except requests.ConnectionError:
             # Asleep: wake it for a static file (once per version, then cached)

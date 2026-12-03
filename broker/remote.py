@@ -154,6 +154,7 @@ def signed_request(install, method, path, payload=None, timeout=HOOK_TIMEOUT, id
     if payload is not None:
         headers["Content-Type"] = "application/json"
     url = _upstream(install) + path
+    _ready(install, wake)
     try:
         return requests.request(method, url, data=body or None, headers=headers, timeout=timeout)
     except requests.ConnectionError:
@@ -179,6 +180,10 @@ def post_form(app_id, path, data, identity=None, timeout=HOOK_TIMEOUT):
     except ObjectDoesNotExist as exc:
         raise RemoteError(f"{app_id} isn't installed") from exc
     url = _upstream(install) + path
+    try:
+        _ready(install, True)
+    except requests.ConnectionError as exc:
+        raise RemoteError(f"{app_id} {path}: {exc}") from exc
     for attempt in (0, 1):
         headers = signed_headers(_token(install), "POST", path, identity=identity)
         try:
@@ -191,8 +196,29 @@ def post_form(app_id, path, data, identity=None, timeout=HOOK_TIMEOUT):
             raise RemoteError(f"{app_id} {path}: {exc}") from exc
 
 
+def _ready(install, wake):
+    """Start a stopped on-demand app before calling it, or raise ConnectionError if it may not wake.
+
+    A stopped container's address doesn't refuse connections, it goes unanswered
+    until ARP gives up (up to the connect timeout, and twice when a tile then
+    wakes it), so ask the supervisor first unless the hub saw the app up just now.
+    """
+    from . import lifecycle, supervisor
+
+    if not can_sleep(install) or lifecycle.known_running(install.app_id):
+        return
+    try:
+        running = supervisor.get_app(install.app_id).get("running")
+    except supervisor.SupervisorError:
+        return  # unknown: just try the connection
+    if running is True:
+        lifecycle.seen(install)
+    elif running is False and (not wake or not _wake(install)):
+        raise requests.ConnectionError(f"{install.app_id} is stopped")
+
+
 def _wake(install):
-    from . import supervisor
+    from . import lifecycle, supervisor
 
     if not getattr(install, "is_container", False) or not supervisor.enabled():
         return False
@@ -201,7 +227,10 @@ def _wake(install):
     except supervisor.SupervisorError as exc:
         log.info("%s: couldn't start it: %s", install.app_id, exc)
         return False
-    return view.get("healthy") is not False
+    if view.get("healthy") is False:
+        return False
+    lifecycle.seen(install)
+    return True
 
 
 def call_hook(app_id, hook, timeout=HOOK_TIMEOUT, *, wake=True, **args):
