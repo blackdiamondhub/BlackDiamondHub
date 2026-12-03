@@ -437,7 +437,7 @@ The broker is request/response (~20 ms per call). Bridges need a stream:
   incident naming the bridge, not N offline appliances, and planned restarts (SDK pin bumps)
   get a grace period that doesn't trip the 60 s failover.
 - **Handover from the hub worker:** each mapping gets a `source_owner` (`hub` |
-  `bridge:<install>`). Both sides check it on every connect; only the owner connects. Ingest
+  `bridge:<install>`). Both sides check it on every connect; only the named side connects. Ingest
   de-duplicates on (appliance, role, observed_at). Rollback is flipping the field back. The
   in-hub worker (`APPLIANCES_WORKER`) stays for at least one stable release after the bridge
   is promoted.
