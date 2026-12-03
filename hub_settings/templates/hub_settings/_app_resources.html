@@ -34,10 +34,12 @@
                 <button class="hst-btn" type="submit"{% if not resources.allocation.maximum_mb %} disabled{% endif %}>Apply budget</button>
             </div>
             <p id="ap-budget-help" class="ap-sub">
+                <span id="ap-budget-bounds">
                 {% if resources.allocation.maximum_mb %}
                 Maximum {{ resources.allocation.maximum_mb }} MB. Keeps at least {{ resources.allocation.reserved_mb }} MB
                 (1 GB or one-third of RAM, whichever is larger) outside the app budget for the hub and system services.
                 {% else %}RAM capacity is unavailable; budget changes are disabled.{% endif %}
+                </span>
                 Saved changes apply immediately and survive restarts and updates. This doesn't change individual apps' container limits.
             </p>
         </form>

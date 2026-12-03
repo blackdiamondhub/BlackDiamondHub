@@ -33,6 +33,10 @@
         input.max = a.maximum_mb === null ? 0 : a.maximum_mb;
         input.disabled = !a.maximum_mb;
         input.form.querySelector("button").disabled = input.disabled;
+        document.getElementById("ap-budget-bounds").textContent = a.maximum_mb ?
+            "Maximum " + mb(a.maximum_mb) + ". Keeps at least " + mb(a.reserved_mb) +
+            " (1 GB or one-third of RAM, whichever is larger) outside the app budget for the hub and system services. " :
+            "RAM capacity is unavailable; budget changes are disabled. ";
     }
     function each(sel, id, fn) {
         document.querySelectorAll(sel + '[data-app="' + id + '"]').forEach(fn);
