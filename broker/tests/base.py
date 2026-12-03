@@ -1,7 +1,7 @@
 """Shared fixtures for the broker tests."""
 import copy
 
-from broker import events_bridge, remote, visitor
+from broker import events_bridge, lifecycle, remote, visitor
 from broker.models import AppInstall
 from broker.ratelimit import limiter
 from broker.tokens import token_for
@@ -49,6 +49,7 @@ def auth(install):
 
 def reset_broker():
     remote.installs_changed()
+    lifecycle.reset()
     events_bridge.reset()
     limiter.reset()
     visitor.clear()

@@ -8,7 +8,7 @@ from bdh_sdk.identity import verify
 from django.core.cache import cache
 from django.test import TestCase, override_settings
 
-from broker import remote
+from broker import lifecycle, remote
 from broker.tokens import token_for
 from hub import modes, provides, status
 
@@ -260,6 +260,37 @@ class SleepingAppTests(TestCase):
         self.awake = False
         self.assertEqual(status.run_shortcut("cams", "lights", "guest"), "Done")
         self.assertEqual(self.starts, 1)
+
+    def test_stopped_app_is_never_connected_to(self):
+        # A stopped container's address hangs until the connect timeout (seconds
+        # per wake), so the hub asks the supervisor instead of trying it.
+        tried = []
+
+        def request(*args, **kwargs):
+            if not self.awake:
+                tried.append(args)
+            return self.request(*args, **kwargs)
+
+        # The status hook alone (home_data also runs the shortcuts hook, and both
+        # may wake the app at once), on the hook pool: it closes its thread's DB connection.
+        job = status._status_job(next(s for s in status.plugins() if s.id == "cams"), "guest")
+
+        def tile():
+            return status._executor.submit(status._run_hook, *job).result()["value"]
+
+        running = mock.patch("broker.supervisor.get_app", side_effect=lambda _id: {"running": self.awake})
+        with running as get_app, mock.patch("broker.remote.requests.request", side_effect=request):
+            self.awake = False
+            self.assertEqual(tile()["text"], "2 cameras")  # nothing cached: wake it
+            self.assertEqual(self.starts, 1)
+            asks = get_app.call_count
+            tile()  # just seen running: no need to ask
+            self.assertEqual(get_app.call_count, asks)
+            lifecycle.forget("cams")
+            self.awake = False
+            self.assertEqual(tile()["text"], "2 cameras")  # recent result: it stays asleep
+            self.assertEqual(self.starts, 1)
+        self.assertEqual(tried, [])
 
     def test_always_on_app_is_still_woken(self):
         self.install.lifecycle = "always"

@@ -42,6 +42,11 @@ def reset():
     _background.clear()
 
 
+def known_running(app_id):
+    """True while the hub recently saw ``app_id`` up (so calls can skip asking the supervisor)."""
+    return _running_until.get(app_id, 0.0) > time.monotonic()
+
+
 def forget(app_id):
     """Assume ``app_id`` is stopped (its upstream refused a connection)."""
     _running_until.pop(app_id, None)
