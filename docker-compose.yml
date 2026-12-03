@@ -52,7 +52,7 @@ services:
       # and the LAN does not. App UIs are proxied on 9100..9100+APP_PORTS-1.
       BROKER_BIND: ${BROKER_BIND:-172.17.0.1}
       BROKER_PORT: ${BROKER_PORT:-8099}
-      APP_PORTS: ${APP_PORTS:-24}
+      APP_PORTS: ${APP_PORTS:-48}
       BDH_BROKER_URL: ${BDH_BROKER_URL:-http://172.17.0.1:8099/_broker}
       # bdh-supervisor (below) runs the container apps; the hub talks to it
       # over this socket. BDH_SUPERVISOR_TOKEN is a shared secret (openssl rand -hex 32).

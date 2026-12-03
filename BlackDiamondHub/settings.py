@@ -122,7 +122,7 @@ WSGI_APPLICATION = 'BlackDiamondHub.wsgi.application'
 HUB_PORT = int(os.getenv('PORT', '8000'))
 BROKER_PORT = int(os.getenv('BROKER_PORT', '8099'))
 APP_PORT_BASE = int(os.getenv('APP_PORT_BASE', '9100'))
-APP_PORTS = int(os.getenv('APP_PORTS', '24'))
+APP_PORTS = int(os.getenv('APP_PORTS', '48'))
 # What app containers are told to use as BDH_BROKER_URL.
 BDH_BROKER_URL = os.getenv('BDH_BROKER_URL', f'http://172.17.0.1:{BROKER_PORT}/_broker')
 # bdh-supervisor runs container apps (broker/supervisor.py); unset = no container apps.
