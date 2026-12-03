@@ -15,7 +15,7 @@ def app_port_base():
 
 
 def app_port_count():
-    return int(getattr(settings, "APP_PORTS", 24))
+    return int(getattr(settings, "APP_PORTS", 48))
 
 
 def is_app_port(port):
