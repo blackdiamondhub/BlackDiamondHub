@@ -4,6 +4,7 @@ from django.contrib.auth import get_user_model
 from django.test import override_settings, tag
 from django.urls import reverse
 from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
 from broker.models import AppInstall
@@ -37,8 +38,8 @@ class AppResourcesBrowserTests(SeleniumTestCase):
             with self.subTest(width=width):
                 browser.set_window_size(width, 950)
                 browser.get(self.live_server_url + reverse("hub_settings_apps"))
-                WebDriverWait(browser, 15).until(
-                    lambda b: "72 MB over budget" in b.find_element(By.ID, "ap-allocation").text)
+                WebDriverWait(browser, 15).until(EC.text_to_be_present_in_element(
+                    (By.ID, "ap-allocation"), "72 MB over budget"))
                 self.assertIn("1.0 GB used of 4.0 GB", browser.find_element(By.ID, "ap-ram").text)
                 self.assertIn("23.0 GB available", browser.find_element(By.ID, "ap-disk").text)
                 self.assertEqual(len(browser.find_elements(By.CSS_SELECTOR, ".ap-resource progress:not([hidden])")), 3)
@@ -51,7 +52,7 @@ class AppResourcesBrowserTests(SeleniumTestCase):
         field.clear()
         field.send_keys("2048")
         browser.find_element(By.CSS_SELECTOR, ".ap-budget-controls button").click()
-        WebDriverWait(browser, 15).until(
-            lambda b: "576 MB left" in b.find_element(By.ID, "ap-allocation").text)
+        WebDriverWait(browser, 15).until(EC.text_to_be_present_in_element(
+            (By.ID, "ap-allocation"), "576 MB left"))
         self.assertIn("takes effect immediately", browser.find_element(By.TAG_NAME, "body").text)
         self.assertEqual(AppSetting.objects.get(app_id="hub", key=BUDGET_KEY).value, 2048)
