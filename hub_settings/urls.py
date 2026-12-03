@@ -22,6 +22,7 @@ urlpatterns = [
     path("preferences/", prefs_views.preferences, name="hub_settings_prefs"),
     path("apps/", apps_views.installed, name="hub_settings_apps"),
     path("apps/live/", apps_views.installed_live, name="hub_settings_apps_live"),
+    path("apps/budget/", apps_views.memory_budget, name="hub_settings_apps_budget"),
     path("apps/update-all/", apps_views.update_all, name="hub_settings_apps_update_all"),
     path("apps/store/", apps_views.store, name="hub_settings_store"),
     path("apps/store/<str:app_id>/", apps_views.store_app, name="hub_settings_store_app"),

@@ -11,6 +11,7 @@ lodge = "In the home"
 
 [store]  # Settings → Apps
 channel = "beta"  # install and auto-update beta versions (X.Y.ZbN) too
+memory_budget_mb = 2048  # editable in Settings -> Apps without redeploying
 
 # Event sources for bdh_sdk.events (see the README). "ha" topics look like
 # ha/state/<entity_id>; nothing is watched until an app subscribes.

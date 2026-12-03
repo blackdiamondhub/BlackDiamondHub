@@ -13,7 +13,9 @@ from broker.models import AppInstall
 from broker.tests.base import reset_broker
 from broker.tests.test_supervisor import SUPERVISOR, CatalogTestCase, SupervisorMixin, catalog_data, version
 
-from .apps_views import describe
+from . import resources, store
+from .apps_views import _fits, describe
+from .models import AppSetting
 
 
 @override_settings(**SUPERVISOR)
@@ -293,10 +295,86 @@ class AppsPageTests(SupervisorMixin, CatalogTestCase, TestCase):
         self.assertNotContains(sheet, "Not enough memory")
         with override_settings(BDH_APP_MEMORY_BUDGET_MB=50):
             sheet = self.client.get(reverse("hub_settings_store_app", args=["hello"]))
-            self.assertContains(sheet, "Not enough memory")
+            self.assertContains(sheet, "App memory budget exceeded")
+            self.assertContains(sheet, "This app needs 128 MB")
+            self.assertContains(sheet, "not the free disk space")
             self.assertContains(sheet, 'type="submit" disabled')
             self.install(perm=["alerts"])
         self.assertFalse(AppInstall.objects.exists())
+
+    @override_settings(BDH_APP_MEMORY_BUDGET_MB=1400)
+    def test_resource_summary_separates_actual_ram_allocation_and_disk(self):
+        AppInstall.objects.create(app_id="big", runtime="container", memory_mb=1472)
+        AppInstall.objects.create(app_id="external", runtime="external", memory_mb=900)
+        live = {"big": {"running": True, "memory_bytes": 458 * resources.MB}}
+        with patch("hub_settings.apps_views._live_all", return_value=live):
+            data = self.client.get(reverse("hub_settings_apps_live")).json()
+        allocation = data["resources"]["allocation"]
+        self.assertEqual(data["used_mb"], 458)
+        self.assertEqual(allocation["allocated_mb"], 1472)
+        self.assertEqual((allocation["budget_mb"], allocation["remaining_mb"], allocation["over_mb"]),
+                         (1400, 0, 72))
+        page = self.client.get(reverse("hub_settings_apps"))
+        self.assertContains(page, 'aria-label="Physical RAM usage"')
+        self.assertContains(page, 'aria-label="Disk storage usage"')
+        self.assertContains(page, 'aria-label="App memory allocated"')
+        self.assertNotContains(page, "of 1400 MB app budget")
+
+    @override_settings(BDH_APP_MEMORY_BUDGET_MB=1400)
+    def test_budget_is_persistent_and_admission_reads_other_workers_edits(self):
+        AppInstall.objects.create(app_id="big", runtime="container", memory_mb=1472)
+        ram = {"total_mb": 4096, "available_mb": 3000, "used_mb": 1096}
+        self.assertFalse(_fits({"memory_mb": 192}))
+        with patch.object(resources, "memory", return_value=ram):
+            response = self.client.post(reverse("hub_settings_apps_budget"), {"memory_budget_mb": "2048"})
+        self.assertRedirects(response, reverse("hub_settings_apps"), fetch_redirect_response=False)
+        saved = AppSetting.objects.get(app_id="hub", key=resources.BUDGET_KEY)
+        self.assertEqual((saved.value, saved.updated_by), (2048, self.staff))
+        self.assertTrue(_fits({"memory_mb": 192}))
+        self.assertEqual(self.client.get(reverse("hub_settings_apps_live")).json()["budget_mb"], 2048)
+        # A separate worker can have a warm SDK cache while another saves.
+        store.lookup("hub", resources.BUDGET_KEY)
+        AppSetting.objects.filter(pk=saved.pk).update(value=1500)
+        self.assertEqual(resources.budget_mb(), 1500)
+        self.assertFalse(_fits({"memory_mb": 192}))
+
+    def test_invalid_budget_edits_preserve_settings_and_reserve_hub_headroom(self):
+        AppInstall.objects.create(app_id="big", runtime="container", memory_mb=1472)
+        ram = {"total_mb": 4096, "available_mb": 3000, "used_mb": 1096}
+        with patch.object(resources, "memory", return_value=ram):
+            for value, error in (("bad", "whole number"), ("2048.5", "whole number"),
+                                  ("0", "already allocated"), ("-1", "already allocated"),
+                                  ("1471", "already allocated"), ("2731", "maximum app budget")):
+                with self.subTest(value=value):
+                    page = self.client.post(reverse("hub_settings_apps_budget"),
+                                            {"memory_budget_mb": value}, follow=True)
+                    self.assertContains(page, error)
+                    self.assertFalse(AppSetting.objects.filter(key=resources.BUDGET_KEY).exists())
+            allocation = resources.snapshot([])["allocation"]
+        self.assertEqual((allocation["reserved_mb"], allocation["maximum_mb"]), (1366, 2730))
+
+    def test_budget_edits_require_admin_post_and_csrf(self):
+        from django.test import Client
+
+        url = reverse("hub_settings_apps_budget")
+        self.assertEqual(self.client.get(url).status_code, 405)
+        csrf = Client(enforce_csrf_checks=True)
+        csrf.force_login(self.staff)
+        self.assertEqual(csrf.post(url, {"memory_budget_mb": "2048"}).status_code, 403)
+        guest = get_user_model().objects.create_user("guest", password="pw")
+        self.client.force_login(guest)
+        self.assertEqual(self.client.post(url, {"memory_budget_mb": "2048"}).status_code, 302)
+        self.assertFalse(AppSetting.objects.filter(key=resources.BUDGET_KEY).exists())
+
+    def test_unknown_ram_disables_budget_edits_without_hiding_disk_readings(self):
+        with patch.object(resources, "memory", return_value=None):
+            page = self.client.post(reverse("hub_settings_apps_budget"),
+                                    {"memory_budget_mb": "2048"}, follow=True)
+            self.assertContains(page, "RAM capacity is unavailable")
+            allocation = page.context["resources"]["allocation"]
+            self.assertIsNone(allocation["maximum_mb"])
+            self.assertIsNotNone(page.context["resources"]["disk"])
+        self.assertFalse(AppSetting.objects.filter(key=resources.BUDGET_KEY).exists())
 
     def test_app_needing_home_assistant_is_blocked_until_it_is_set_up(self):
         self.ha_instances.return_value = []

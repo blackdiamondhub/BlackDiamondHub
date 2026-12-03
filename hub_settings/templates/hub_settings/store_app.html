@@ -39,7 +39,10 @@
     {% if not fits %}
     <div class="hst-row ap-perm">
         <i class="fa-solid fa-triangle-exclamation" aria-hidden="true" style="color:#ffd36b"></i>
-        <div class="lbl"><b>Not enough memory</b><small>{{ no_room }}</small></div>
+        <div class="lbl"><b>App memory budget exceeded</b><small>{{ no_room }}</small>
+            <small>This app needs {{ memory_mb }} MB; {{ allocation.allocated_mb }} MB is allocated of a {{ allocation.budget_mb }} MB budget ({{ allocation.remaining_mb }} MB left).</small>
+            <a href="{% url 'hub_settings_apps' %}">Review resource usage and adjust the budget</a>
+        </div>
     </div>
     {% endif %}
     {% if no_ha %}

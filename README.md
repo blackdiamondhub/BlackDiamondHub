@@ -154,6 +154,23 @@ unless the hub also sets `allow_lan`. The command line needs `--allow-lan`;
 installing from Settings → Apps → Store, or approving an update that newly asks
 for the local network, grants it, because the admin has just been shown it.
 
+#### App resource budget
+
+Settings → Apps shows separate bars for actual RAM usage, installed store apps'
+memory allowances, and disk storage on the hub filesystem. RAM availability
+includes reclaimable cache; disk availability excludes filesystem-reserved space.
+The store checks the sum of app allowances, including sleeping apps, not live RAM
+usage. Helper services and the hub use RAM outside that budget.
+
+Admins can adjust the app memory budget there without restarting or redeploying.
+The saved value overrides `[store] memory_budget_mb` and
+`BDH_APP_MEMORY_BUDGET_MB`, survives updates, and takes effect immediately across
+hub workers. A budget must cover installed app allowances and leave at least
+1 GB or one-third of physical RAM (whichever is larger) outside the app budget
+for the hub and system services. If RAM capacity can't be read, editing is
+disabled rather than guessing a safe maximum. Individual container limits are
+unchanged.
+
 #### Release channels
 
 An app version is a **beta** when its version is a PEP 440 pre-release

@@ -10,7 +10,6 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
-from django.conf import settings
 from django.contrib import messages
 from django.http import Http404, JsonResponse
 from django.shortcuts import redirect
@@ -22,7 +21,8 @@ from broker import catalog, grants, jobs, services, shares, supervisor
 from broker.models import AppInstall, AuditEntry, ShareBlob, ShareGrant
 from hub.modes import plugins
 
-from . import ha as ha_config
+from . import ha as ha_config, resources
+from .resources import DEFAULT_MEMORY_MB, budget_mb
 from .views import _icon, _label, _render, _settings_url, _version, saved_redirect, staff_page
 
 log = logging.getLogger(__name__)
@@ -56,10 +56,6 @@ NETWORK_INFO = {
     "outbound": ("fa-globe", "Internet access", "Can reach the internet, not your local network"),
     "lan": ("fa-network-wired", "Local network", "Can reach devices on your local network"),
 }
-
-
-def budget_mb():
-    return int(getattr(settings, "BDH_APP_MEMORY_BUDGET_MB", 1400) or 1400)
 
 
 def describe(permission):
@@ -245,7 +241,7 @@ def installed(request):
     return _render(request, "hub_settings/apps.html", "apps",
                    tabs=_tabs("installed"), rows=[r for r in rows if r not in approval],
                    approval=approval, builtin=builtin,
-                   total=len(rows) + len(builtin), budget_mb=budget_mb(),
+                   total=len(rows) + len(builtin), resources=resources.snapshot(records),
                    updates=sum(1 for r in rows if r["update"] and not r["approval"]),
                    busy=any(r["busy"] for r in rows) or jobs.running("*"),
                    enabled=supervisor.enabled(), catalog_ok=data is not None)
@@ -257,8 +253,21 @@ def installed_live(request):
     records = _container_records()
     live = _live_all([r.app_id for r in records])
     apps = {r.app_id: _live_fields(r, live.get(r.app_id, {}), jobs.get(r.app_id)) for r in records}
+    capacity = resources.snapshot(records)
     return JsonResponse({"apps": apps, "used_mb": sum(a["used_mb"] or 0 for a in apps.values()),
-                         "budget_mb": budget_mb()})
+                         "budget_mb": capacity["allocation"]["budget_mb"], "resources": capacity})
+
+
+@staff_page
+@require_POST
+def memory_budget(request):
+    try:
+        resources.save_budget(request.POST.get("memory_budget_mb"), _container_records(), user=request.user)
+    except ValueError as exc:
+        messages.error(request, str(exc))
+    else:
+        messages.success(request, "App memory budget saved. It takes effect immediately; no restart is needed.")
+    return redirect("hub_settings_apps")
 
 
 @staff_page
@@ -284,16 +293,14 @@ def store(request):
                    enabled=supervisor.enabled(), catalog_ok=data is not None)
 
 
-DEFAULT_MEMORY_MB = 96  # the supervisor's limit when a manifest doesn't set one
-
-
 def _fits(entry):
     """Whether ``entry``'s memory limit fits in what's left of the app budget."""
-    used = sum(r.memory_mb or DEFAULT_MEMORY_MB for r in _container_records())
+    used = resources.allocated_mb(_container_records())
     return (entry.get("memory_mb") or DEFAULT_MEMORY_MB) <= budget_mb() - used
 
 
-NO_ROOM = "There isn't enough memory for this app. Uninstall another app first."
+NO_ROOM = ("This app's memory allowance exceeds the remaining app budget, not the free disk space. "
+           "Adjust the app memory budget in Settings > Apps, or uninstall another app.")
 NO_HA = "This app works through Home Assistant. Set it up under Settings › Home Assistant first."
 
 
@@ -343,6 +350,8 @@ def store_app(request, app_id):
                    perms=[{"value": p, **describe(p)} for p in want["permissions"]],
                    network=NETWORK_INFO.get(want["network"]), lan=want["network"] == "lan",
                    companions=want["companions"], fits=_fits(entry), no_room=NO_ROOM,
+                   memory_mb=entry.get("memory_mb") or DEFAULT_MEMORY_MB,
+                   allocation=resources.snapshot(_container_records())["allocation"],
                    no_ha=no_ha, no_ha_text=NO_HA, enabled=supervisor.enabled())
 
 

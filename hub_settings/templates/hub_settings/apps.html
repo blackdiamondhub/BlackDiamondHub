@@ -7,7 +7,7 @@
 <div class="hst-head">
     <div>
         <h2>Apps</h2>
-        <p>{{ total }} installed{% if rows %}<span id="ap-usage"></span>{% endif %}</p>
+        <p>{{ total }} installed</p>
     </div>
     {% if updates %}
     <div class="act">
@@ -19,6 +19,7 @@
 </div>
 <nav class="ap-tabs">{% for t in tabs %}<a href="{{ t.url }}" class="{% if t.on %}on{% endif %}">{{ t.label }}</a>{% endfor %}</nav>
 {% include 'hub_settings/_apps_messages.html' %}
+{% include 'hub_settings/_app_resources.html' %}
 {% if not catalog_ok and rows %}<div class="hst-note bad">The app catalog can't be reached; updates aren't shown.</div>{% endif %}
 {% if approval %}
 <section class="hst-card appr" id="needs-approval">
@@ -56,37 +57,6 @@
     </div>
     {% endfor %}
 </section>
-<script>
-(function () {
-    function each(sel, id, fn) { document.querySelectorAll(sel + '[data-app="' + id + '"]').forEach(fn); }
-    fetch("{% url 'hub_settings_apps_live' %}", {credentials: "same-origin"})
-        .then(function (r) { if (!r.ok) throw r; return r.json(); })
-        .then(function (d) {
-            document.getElementById("ap-usage").textContent =
-                " · using " + d.used_mb + " MB of " + d.budget_mb + " MB app budget";
-            Object.keys(d.apps).forEach(function (id) {
-                var a = d.apps[id];
-                each(".ap-st", id, function (el) {
-                    el.querySelector(".ap-dot").className = "ap-dot " + a.dot;
-                    el.querySelector(".t").textContent = a.status;
-                });
-                each(".ap-mem", id, function (el) {
-                    if (a.used_mb) {
-                        el.textContent = a.used_mb + " / " + a.limit_mb + " MB";
-                        var bar = document.createElement("div"), fill = document.createElement("i");
-                        bar.className = "ap-bar"; fill.style.width = a.pct + "%";
-                        bar.appendChild(fill); el.appendChild(bar);
-                    } else if (a.limit_mb) {
-                        el.textContent = "up to " + a.limit_mb + " MB";
-                    }
-                });
-            });
-        })
-        .catch(function () {
-            document.querySelectorAll('.ap-st[data-app]:not([data-job]) .t').forEach(function (t) { t.textContent = "Unavailable"; });
-        });
-})();
-</script>
 {% endif %}
 {% if builtin %}
 <section class="hst-card">
@@ -101,4 +71,6 @@
 </section>
 {% endif %}
 {% if not rows and not approval and not builtin %}<section class="hst-card"><div class="ap-empty">No apps yet. Browse the <a href="{% url 'hub_settings_store' %}">Store</a>.</div></section>{% endif %}
+{{ resources|json_script:"ap-resources-data" }}
+<script src="{% static 'hub_settings/app_resources.js' %}" defer></script>
 {% endblock %}

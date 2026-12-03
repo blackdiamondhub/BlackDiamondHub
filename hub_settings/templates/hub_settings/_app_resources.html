@@ -1,0 +1,45 @@
+<section class="hst-card ap-resources" aria-label="Hub resources" data-live-url="{% url 'hub_settings_apps_live' %}">
+    <h3>Hub resources</h3>
+    <div class="ap-resource-grid">
+        <div class="ap-resource" id="ap-ram">
+            <h4>RAM <small>Actual usage</small></h4>
+            <progress max="100" aria-label="Physical RAM usage" hidden></progress>
+            <p class="ap-reading">Reading RAM usage...</p>
+            <small>Includes the hub, apps and system services. Available RAM includes reclaimable cache.</small>
+        </div>
+        <div class="ap-resource" id="ap-allocation">
+            <h4>App memory budget <small>Allowances</small></h4>
+            <progress max="100" aria-label="App memory allocated" hidden></progress>
+            <p class="ap-reading">{{ resources.allocation.allocated_mb }} MB allocated; {{ resources.allocation.remaining_mb }} MB left</p>
+            <small>Maximum allowances for installed store apps, including sleeping apps. This is the install limit, not current RAM usage.</small>
+        </div>
+        <div class="ap-resource" id="ap-disk">
+            <h4>Disk storage <small>Hub filesystem</small></h4>
+            <progress max="100" aria-label="Disk storage usage" hidden></progress>
+            <p class="ap-reading">Reading disk usage...</p>
+            <small>Storage capacity, separate from RAM. Space reserved by the filesystem isn't available.</small>
+        </div>
+    </div>
+    <p id="ap-resources-error" class="ap-resource-note" role="status" hidden></p>
+    <details class="ap-budget-settings">
+        <summary>Adjust app memory budget</summary>
+        <form method="post" action="{% url 'hub_settings_apps_budget' %}">
+            {% csrf_token %}
+            <label for="ap-budget">App memory budget (MB)</label>
+            <div class="ap-budget-controls">
+                <input class="hst-in" id="ap-budget" type="number" name="memory_budget_mb" required
+                       min="{{ resources.allocation.allocated_mb|default:1 }}" max="{{ resources.allocation.maximum_mb|default:0 }}"
+                       step="1" value="{{ resources.allocation.budget_mb }}" aria-describedby="ap-budget-help"
+                       {% if not resources.allocation.maximum_mb %}disabled{% endif %}>
+                <button class="hst-btn" type="submit"{% if not resources.allocation.maximum_mb %} disabled{% endif %}>Apply budget</button>
+            </div>
+            <p id="ap-budget-help" class="ap-sub">
+                {% if resources.allocation.maximum_mb %}
+                Maximum {{ resources.allocation.maximum_mb }} MB. Keeps at least {{ resources.allocation.reserved_mb }} MB
+                (1 GB or one-third of RAM, whichever is larger) outside the app budget for the hub and system services.
+                {% else %}RAM capacity is unavailable; budget changes are disabled.{% endif %}
+                Saved changes apply immediately and survive restarts and updates. This doesn't change individual apps' container limits.
+            </p>
+        </form>
+    </details>
+</section>
