@@ -388,6 +388,7 @@ def manage(request, app_id):
     granted = set(record.granted_permissions or ())
     settings_url = _settings_url(spec) if spec else ""
     return _render(request, "hub_settings/app_manage.html", "apps", app=row, record=record,
+                   appliances=[a.name for a in record.appliances.order_by("name")],
                    job=job, error=(live.get("error") if live.get("status") == "failed" else ""),
                    logs=logs, settings_url=settings_url,
                    perms=[{"value": p, "on": p in granted, **describe(p)}

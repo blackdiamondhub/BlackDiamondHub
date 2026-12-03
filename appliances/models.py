@@ -17,7 +17,8 @@ RECENT_EVENTS = 20
 
 class Appliance(models.Model):
     key = models.SlugField(max_length=64, unique=True, help_text="Stable id the connector reports under.")
-    install = models.ForeignKey("broker.AppInstall", on_delete=models.CASCADE, related_name="appliances")
+    # PROTECT: an appliance only goes through appliances.remove (it's the hub's, not the connector's).
+    install = models.ForeignKey("broker.AppInstall", on_delete=models.PROTECT, related_name="appliances")
     type = models.CharField(max_length=48)
     name = models.CharField(max_length=80)
     created = models.DateTimeField(auto_now_add=True)

@@ -431,9 +431,16 @@ def install_site_apps(*, timeout=INSTALL_TIMEOUT):
 
 
 def uninstall(app_id, purge=False):
-    """Remove ``app_id``: its container (and with ``purge`` its data) and its record."""
+    """Remove ``app_id``: the appliances it serves, its container (and with ``purge`` its data) and its record."""
+    from appliances import remove
+
     record = AppInstall.objects.filter(app_id=app_id).first()
     result = {"deleted": False, "purged_data": False}
+    if record is not None:
+        try:  # first: if history can't be cleared, nothing else is touched
+            remove.remove_all(record)
+        except Exception as exc:  # noqa: BLE001 - usually the history database being unreachable
+            raise ServiceError(f"couldn't remove its appliances ({exc}); nothing was uninstalled") from exc
     if record is None or record.is_container:
         # With no record it may still be a container the supervisor knows of.
         try:

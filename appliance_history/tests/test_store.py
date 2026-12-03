@@ -159,6 +159,22 @@ class StoreTests(TestCase):
         with self.assertRaises(ValueError):
             store.series_values("heater", "temp", store._dt(T0), store._dt(T0) + timedelta(days=32))
 
+    def test_forget_deletes_one_appliances_stored_and_buffered_history(self):
+        for key in ("heater", "boiler"):
+            store.ingest(key, {"temp": 40.0}, T0, "esphome")
+            store.ingest_event(key, "alarm", T0, {}, "esphome")
+        store.flush(force=True)
+        store.rollup(T0 + 1800)
+        store.ingest("heater", {"temp": 45.0}, T0 + 600, "esphome")  # still buffered
+        store.forget("heater")
+        store.flush(force=True)
+        self.assertEqual(set(Series.objects.values_list("appliance_key", flat=True)), {"boiler"})
+        self.assertEqual(set(Event.objects.values_list("appliance_key", flat=True)), {"boiler"})
+        self.assertFalse(Agg1m.objects.exclude(series__appliance_key="boiler").exists())
+        store.ingest("heater", {"temp": 40.0}, T0 + 1200, "esphome")  # a new appliance with the old key
+        store.flush(force=True)
+        self.assertEqual(Obs.objects.filter(series__appliance_key="heater").count(), 1)
+
 
 class OutageTests(TestCase):
     databases = {"default", "history"}

@@ -289,6 +289,17 @@ class AppsPageTests(SupervisorMixin, CatalogTestCase, TestCase):
         delete = next(r for r in self.sup.requests if r.method == "DELETE")
         self.assertEqual(delete.url.params["purge_data"], "true")
 
+    def test_manage_page_warns_which_appliances_go_with_the_app(self):
+        from appliances.models import Appliance
+
+        self.install(perm=["alerts"])
+        record = AppInstall.objects.get(app_id="hello")
+        page = self.client.get(reverse("hub_settings_app_manage", args=["hello"]))
+        self.assertNotContains(page, "Uninstalling also removes")
+        Appliance.objects.create(key="heater", install=record, type="water_heater/1", name="Water heater")
+        page = self.client.get(reverse("hub_settings_app_manage", args=["hello"]))
+        self.assertContains(page, "Uninstalling also removes Water heater with its readings, incidents and history.")
+
     def test_install_blocked_when_memory_budget_is_full(self):
         sheet = self.client.get(reverse("hub_settings_store_app", args=["hello"]))
         self.assertNotContains(sheet, "App memory budget exceeded")

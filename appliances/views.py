@@ -1,4 +1,5 @@
 """The admin's Appliances page, and the Connectors section of hub settings."""
+import logging
 import re
 import time
 from datetime import datetime
@@ -209,7 +210,8 @@ def connectors(request, errors=None, form=None, status=200):
     form = form or {}
     return _render(request, "appliances/connectors.html", "connectors", rows=rows,
                    errors_for=(errors or {}).get(form.get("app_id"), {}), form=form, created=request.GET.get("created", ""),
-                   deleted=request.GET.get("deleted") == "1", status=status)
+                   deleted=request.GET.get("deleted") == "1", remove_failed=request.GET.get("remove_failed") == "1",
+                   status=status)
 
 
 def _key_from(name):
@@ -247,14 +249,14 @@ def appliance_new(request, app_id):
 @staff_page
 @require_POST
 def appliance_delete(request, key):
-    appliance = get_object_or_404(Appliance, key=key)
-    mapping = getattr(appliance, "mapping", None)
-    if mapping is not None and mapping.esphome_key_secret:
-        from hub_settings import vault
+    from . import remove
 
-        vault.delete_secret(worker.VAULT_OWNER, mapping.esphome_key_secret)
-    appliance.delete()
-    worker.nudge()
+    appliance = get_object_or_404(Appliance, key=key)
+    try:
+        remove.remove(appliance)
+    except Exception:  # noqa: BLE001 - usually the history database being unreachable
+        logging.getLogger(__name__).warning("couldn't remove appliance %s", key, exc_info=True)
+        return redirect(reverse("appliances_connectors") + "?remove_failed=1")
     return redirect(reverse("appliances_connectors") + "?deleted=1")
 
 

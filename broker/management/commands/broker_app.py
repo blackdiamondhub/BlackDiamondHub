@@ -31,6 +31,9 @@ class Command(BaseCommand):
         if opts["remove"]:
             if install is None:
                 raise CommandError(f"no app {app_id}")
+            from appliances import remove
+
+            remove.remove_all(install)
             install.delete()
             self.stdout.write(f"removed {app_id}")
             return
