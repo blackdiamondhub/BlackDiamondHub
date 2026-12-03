@@ -21,6 +21,7 @@
     </div>
     {% if created %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Added.</div>{% endif %}
     {% if deleted %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Removed.</div>{% endif %}
+    {% if remove_failed %}<div class="hst-note" role="alert"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Couldn't remove it: the history database didn't answer. Nothing was deleted; try again.</div>{% endif %}
 
     {% for row in rows %}
     <section class="hst-card" id="connector-{{ row.install.app_id }}">
@@ -33,7 +34,7 @@
             </div>
             <span class="st{% if item.approved %} ok{% endif %}">{{ item.status }}</span>
             <a class="hst-btn ghost" href="{% url 'appliances_mapping' item.appliance.key %}">Mapping</a>
-            <form method="post" action="{% url 'appliances_delete' item.appliance.key %}" onsubmit="return confirm('Remove {{ item.appliance.name|escapejs }}? Its readings and incidents go too.');">
+            <form method="post" action="{% url 'appliances_delete' item.appliance.key %}" onsubmit="return confirm('Remove {{ item.appliance.name|escapejs }}? Its readings, incidents and history go too.');">
                 {% csrf_token %}
                 <button type="submit" class="hst-reset" title="Remove this appliance">Remove</button>
             </form>

@@ -254,6 +254,30 @@ def flush(force=False):
         return len(obs) + len(events)
 
 
+def forget(appliance_key):
+    """Delete all of ``appliance_key``'s history, stored and buffered. Raises if the database is unreachable."""
+    from .models import Event, Series
+
+    with _state.flush_lock:
+        with _state.lock:
+            _state.obs = deque(row for row in _state.obs if row[0][0] != appliance_key)
+            _state.events = deque(row for row in _state.events if row[0] != appliance_key)
+            for key in [k for k in _state.last if k[0] == appliance_key]:
+                del _state.last[key]
+            gone = set()
+            for identity in [i for i in _state.series_ids if i[0] == appliance_key]:
+                gone.add(_state.series_ids.pop(identity))
+            for sid in gone:
+                _state.dirty.pop(sid, None)
+            for key in [k for k in _state.rolled if k[0] in gone]:
+                del _state.rolled[key]
+        if not configured():
+            return
+        with transaction.atomic(using=ALIAS):
+            Series.objects.filter(appliance_key=appliance_key).delete()
+            Event.objects.filter(appliance_key=appliance_key).delete()
+
+
 def down_since(now=None):
     """When the history database became unreachable, once that has lasted :data:`DOWN_GRACE`; else None."""
     since = _state.down_since

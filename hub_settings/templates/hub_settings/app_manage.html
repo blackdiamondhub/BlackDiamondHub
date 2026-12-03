@@ -102,7 +102,8 @@
     <h3>Recent log</h3>
     <pre class="ap-logs" id="ap-logs">{{ logs|default:"(no output yet)" }}</pre>
 </section>
-<form method="post" action="{% url 'hub_settings_app_uninstall' app.id %}" id="ap-uninstall" style="display:flex;align-items:center;gap:18px;margin-bottom:24px">{% csrf_token %}
+<form method="post" action="{% url 'hub_settings_app_uninstall' app.id %}" id="ap-uninstall" style="display:flex;flex-wrap:wrap;align-items:center;gap:18px;margin-bottom:24px">{% csrf_token %}
+    {% if appliances %}<p class="ap-sub" style="margin:0;flex-basis:100%">Uninstalling also removes {{ appliances|join:", " }} with {% if appliances|length > 1 %}their{% else %}its{% endif %} readings, incidents and history.</p>{% endif %}
     <button class="hst-btn ap-hold" type="button" id="ap-hold"{% if app.busy %} disabled{% endif %}><span><i class="fas fa-trash" aria-hidden="true"></i> Hold to uninstall</span></button>
     <label class="ap-sub" style="display:flex;align-items:center;gap:8px"><input type="checkbox" name="purge" style="width:20px;height:20px;accent-color:#ff6b6b"> Also delete its data</label>
 </form>

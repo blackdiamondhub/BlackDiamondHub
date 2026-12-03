@@ -483,9 +483,12 @@ or asking Stefan about VM RAM.
 
 ### 12.2 New model
 
-- **Immediately (before anything else):** change `Appliance.install` to `PROTECT`, so an
-  uninstall or reinstall can't wipe an appliance. Uninstalling a connector with appliances
-  then asks staff to unbind or delete them first.
+- **Immediately (before anything else), shipped:** `Appliance.install` is `PROTECT`, so no
+  implicit delete (a reinstall, a raw row delete) can wipe an appliance. Removing an appliance
+  and uninstalling its connector both go through `appliances.remove`, which deletes the
+  appliance, its mapping, ESPHome key, readings, incidents **and its history**, in one step
+  (the uninstall page names the appliances that go). If the history database can't be
+  cleared, nothing is deleted. Keeping appliances unbound comes with bindings, below.
 - **`Binding(appliance, install, contract, sources, since, until, approved_by)`**; at most one
   active. Additive migration: keep `install`, write both for one stable release, then drop the
   column (so an image rollback still works).
@@ -521,7 +524,7 @@ or asking Stefan about VM RAM.
 
 ## 14. Milestones (in value order)
 
-1. **`PROTECT` on `Appliance.install`** (one-line migration, ship now).
+1. **`PROTECT` on `Appliance.install`, full removal** (shipped; §12.2).
 2. **Bindings:** additive `Binding`, unbound state, staff rebinding, explicit delete.
 3. **Control for Rheem** (with v3 Beta 2): command pipeline over a **transport interface**
    with an in-hub adapter (so bridge dispatch isn't written twice), principal tickets, consumer
