@@ -32,6 +32,14 @@ class OpsTests(TestCase):
         self.assertEqual(CurrentValue.objects.get(appliance=self.heater, sensor="hot_water_pct").value, 80)
         self.assertEqual(CurrentValue.objects.get(appliance=self.heater, sensor="mode").source, "connector")
 
+    def test_report_records_a_vendor_source(self):
+        resp = self.call("appliances.report", {"key": "heater", "values": GOOD_VALUES, "source": "arctic"})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(CurrentValue.objects.get(appliance=self.heater, sensor="mode").source, "arctic")
+        for bad in ("ha", "esphome", "Arctic", "a" * 13, 7):
+            resp = self.call("appliances.report", {"key": "heater", "values": GOOD_VALUES, "source": bad})
+            self.assertEqual(resp.status_code, 400, bad)
+
     def test_report_needs_the_grant(self):
         other = connector_install("econet2", grants=[])
         appliance(other, key="heater2")
