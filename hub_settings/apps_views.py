@@ -399,12 +399,13 @@ def store_app(request, app_id):
         chosen = [p for p in request.POST.getlist("perm") if p in want["permissions"] and contracts.grantable(p)]
         try:
             # The sheet shows local network as required, so installing is the admin's LAN grant.
-            services.install(app_id, entry["version"], permissions=chosen,
-                             allow_lan=want["network"] == "lan", wait=False)
+            record = services.install(app_id, entry["version"], permissions=chosen,
+                                      allow_lan=want["network"] == "lan", wait=False,
+                                      show_to_guests=request.POST.get("guests") == "on")
         except (catalog.CatalogError, services.ServiceError, supervisor.SupervisorError) as exc:
             messages.error(request, f"Couldn't install: {exc}")
             return redirect("hub_settings_store_app", app_id)
-        jobs.start(app_id, "Installing", services.finish, app_id)
+        jobs.start(app_id, "Installing", services.finish, app_id, record.install_attempt)
         return redirect("hub_settings_app_manage", app_id)
     meta = _meta(app_id, data)
     return _render(request, "hub_settings/store_app.html", "apps", app=meta, app_id=app_id,
@@ -416,7 +417,15 @@ def store_app(request, app_id):
                    companions=want["companions"], fits=_fits(entry), no_room=NO_ROOM,
                    memory_mb=entry.get("memory_mb") or DEFAULT_MEMORY_MB,
                    allocation=resources.snapshot(_container_records())["allocation"],
-                   no_ha=no_ha, no_ha_text=NO_HA, enabled=supervisor.enabled())
+                   no_ha=no_ha, no_ha_text=NO_HA, enabled=supervisor.enabled(),
+                   connector=_is_connector(catalog.app(app_id, data)))
+
+
+def _is_connector(entry):
+    """Whether a catalog app is a connector. The catalog doesn't say, so this
+    goes by its repo; it only picks the install screen's GUESTS copy (a connector's
+    manifest is what really keeps it from guests)."""
+    return str((entry or {}).get("repo") or "").split("/")[-1].startswith("bdh-connector-")
 
 
 def _record(app_id):
@@ -430,7 +439,7 @@ def _heal(record, live):
     """Finish an install the hub lost track of (it restarted mid-install)."""
     if (not record.enabled and live.get("status") == "installed" and not jobs.running(record.app_id)
             and not jobs.get(record.app_id)):
-        jobs.start(record.app_id, "Finishing install", services.finish, record.app_id)
+        jobs.start(record.app_id, "Finishing install", services.finish, record.app_id, record.install_attempt)
 
 
 @staff_page
@@ -451,9 +460,12 @@ def manage(request, app_id):
     granted = set(record.granted_permissions or ())
     reads = _reads_of(record, _catalog_entry(app_id, record.version, data))
     settings_url = _settings_url(spec) if spec else ""
+    # The install screen's "nothing for guests" line: shown once, then gone (UX 7).
+    note = jobs.take_note(app_id) if job and job.get("state") == jobs.DONE else ""
     return _render(request, "hub_settings/app_manage.html", "apps", app=row, record=record,
                    appliances=[a.name for a in record.appliances.order_by("name")],
-                   job=job, error=(live.get("error") if live.get("status") == "failed" else ""),
+                   job=job, note=note, guests=_guests_row(record),
+                   error=(live.get("error") if live.get("status") == "failed" else ""),
                    logs=logs, settings_url=settings_url,
                    perms=_perm_rows(record.requested_permissions or (), reads, on=lambda p: p in granted),
                    granted=sorted(granted & set(record.requested_permissions or ())),
@@ -463,6 +475,26 @@ def manage(request, app_id):
                    changelog=_changelog(record, data),
                    sharing=_sharing(record), receives=_receives(record),
                    review=_review(record, data), done=_done(record, job, settings_url))
+
+
+def _guests_row(record):
+    """The Manage page's DETAILS "Guests" row (UX 10), on every app's page:
+    ``{value, link, locked}``. ``link`` goes to the app's row on What guests
+    see; an app nothing can change has none (round 3, UX 1 and 3): a locked
+    one (a connector, or nothing for guests) shows the lock, and the voice
+    app follows the voice assistant switch on the home screen."""
+    from hub import guest_access
+
+    from .assistant_switch import VOICE_APP
+    from .guests_views import describe
+
+    if record.app_id == VOICE_APP:
+        return {"value": "Follows the Voice assistant switch on the home screen", "link": "", "locked": False}
+    row = describe(record)
+    if row["connector"] or not row["eligible"]:
+        return {"value": "Always needs sign-in", "link": "", "locked": True}
+    value = "Shown" if record.app_id in guest_access.saved()[0] else "Hidden"
+    return {"value": value, "link": f"{reverse('hub_settings_guests')}#app-{record.app_id}", "locked": False}
 
 
 def _reads_lines(record, granted):

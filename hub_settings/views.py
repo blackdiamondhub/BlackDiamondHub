@@ -106,6 +106,7 @@ def _lodge_sections():
         {"id": "prefs", "label": "Preferences", "icon": "fa-heart", "url": reverse("hub_settings_prefs")},
         {"id": "apps", "label": "Apps", "icon": "fa-puzzle-piece", "url": reverse("hub_settings_apps"),
          "count": len(plugins())},
+        {"id": "guests", "label": "What guests see", "icon": "fa-eye", "url": reverse("hub_settings_guests")},
         {"id": "connectors", "label": "Connectors", "icon": "fa-plug", "url": reverse("appliances_connectors")},
         {"id": "occupancy", "label": "Away & home", "icon": "fa-suitcase-rolling",
          "url": reverse("hub_settings_occupancy")},
@@ -248,17 +249,31 @@ def _quick_apps(prefs):
     specs = {s.id: s for s in plugins() if s.id in found}
     labels = {app_id: _label(spec) for app_id, spec in specs.items()}
     pinned = set(prefs["pinned"])
+    from hub import guest_access
+
+    # Guests never get an app's buttons while the app is hidden from them; its
+    # Guest box keeps its saved value but can't be changed here (#469).
+    for_guests = set(guest_access.saved()[0]) | guest_access.local_ids()
     apps = []
     for app_id in sorted(specs, key=quick.app_rank(prefs, labels)):
         buttons = sorted(found[app_id], key=lambda sc: (sc["order"], sc["title"]))
         offered = {m for sc in buttons for m in sc["modes"]}
+        hidden = app_id not in for_guests
         apps.append({
             "id": app_id, "label": labels[app_id], "img": _icon(specs[app_id]),
-            "buttons": [{**sc, "key": f"{app_id}/{sc['id']}", "pinned": f"{app_id}/{sc['id']}" in pinned}
+            # "shown": the modes that get each button now (no Guest while hidden).
+            "buttons": [{**sc, "key": f"{app_id}/{sc['id']}", "pinned": f"{app_id}/{sc['id']}" in pinned,
+                         "shown": [m for m in sc["modes"] if not (hidden and m == quick.GUEST)]}
                         for sc in buttons],
+            # A hidden app's Guest box shows what guests get (nothing): unchecked
+            # and locked, with the saved choice kept for when it's shared again.
             "modes": [{"id": m, "label": label, "offered": m in offered,
-                       "on": m in offered and quick.app_allows(prefs, app_id, m)}
+                       "on": m in offered and quick.app_allows(prefs, app_id, m)
+                       and not (hidden and m == quick.GUEST),
+                       "kept": hidden and m == quick.GUEST and m in offered and quick.app_allows(prefs, app_id, m),
+                       "hidden": hidden and m == quick.GUEST}
                       for m, label in quick.MODES],
+            "hidden": hidden and any(m == quick.GUEST for m in offered),
         })
     return apps
 
@@ -393,6 +408,9 @@ def app_settings(request, app_id):
         return redirect(_custom_url(app_id))
     spec = _spec(app_id)
     saved = store.saved(spec.id)
+    from .guests_views import card as guest_card, save_app_switch
+
+    guests = guest_card(spec.id)
 
     if request.method == "POST":
         reset = request.POST.get("reset")
@@ -440,17 +458,22 @@ def app_settings(request, app_id):
                 errors[setting.key] = str(exc)
         if not errors:
             _save(request, spec, saved, values)
+            if guests is not None and guests["eligible"]:
+                # The GUESTS card's switch saves with the rest of the page.
+                save_app_switch(request, spec.id)
             return saved_redirect(request, f"{request.path}?saved=1")
+        if guests is not None and request.POST.get("guests_card") == "1":
+            guests["shared"] = request.POST.get("guests") == "on"
         return _render(request, "hub_settings/app.html", spec.id, spec=spec, label=_label(spec),
                        rows=_rows(spec, saved, raw, errors), pages=_pages(spec), has_errors=True,
-                       status=400)
+                       guests=guests, status=400)
 
     pages = _pages(spec)
-    if not spec.settings and len(pages) == 1:
+    if not spec.settings and len(pages) == 1 and guests is None:
         # Nothing to show here but one link: skip straight to the page.
         return redirect(pages[0]["url"])
     return _render(request, "hub_settings/app.html", spec.id, spec=spec, label=_label(spec),
-                   rows=_rows(spec, saved), pages=pages,
+                   rows=_rows(spec, saved), pages=pages, guests=guests,
                    just_saved=request.GET.get("saved") == "1")
 
 

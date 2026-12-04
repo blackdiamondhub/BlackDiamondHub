@@ -25,6 +25,7 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.select import Select
 from selenium.webdriver.support.ui import WebDriverWait
 
+from broker.tests.base import open_to_guests
 from hub.plugins import PluginSpec
 from hub_settings import store
 from tests.selenium_helpers import SeleniumTestCase, login_via_browser
@@ -695,6 +696,7 @@ class HeartbeatTests(TestCase):
 
 class KioskApiTests(TestCase):
     def setUp(self):
+        open_to_guests(self)
         from broker.tests.base import make_install, reset_broker
 
         reset_broker()

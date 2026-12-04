@@ -128,13 +128,17 @@ def _share(layers, total):
 
 @require_GET
 def saver_api(request):
+    from hub.modes import resolve_mode
+
+    # Guests get only sources, stats and captions from apps they may use.
+    mode = resolve_mode(request)
     today = lodge_today()
     starts = options.starts()
     signal, opens = season_info(today)
     season = request.GET.get("season")
     if season not in SEASON_IDS:
         season = current_season(today, signal)
-    sources = provides.saver_sources()
+    sources = provides.saver_sources(mode)
     by_id = {s["id"]: s for s in sources}
     preview = _preview(request, set(BUILTIN_SOURCES) | set(by_id))
 
@@ -146,7 +150,7 @@ def saver_api(request):
     app_ids = [w for w in wanted if w in by_id]
     captions = preview.get("caption", value("photo_caption"))
     pick = preview["pick"] if "pick" in preview else catalog.resolve_pick(sources)
-    images = provides.saver_images(app_ids) if app_ids else {}
+    images = provides.saver_images(app_ids, mode=mode) if app_ids else {}
     layers = [layer for layer in (_layer(by_id[i], images.get(i) or (), pick, captions) for i in app_ids)
               if layer["items"]]
     if chosen == "mix":
@@ -167,7 +171,7 @@ def saver_api(request):
         "burn_in": value("burn_in"),
         "idle_minutes": value("idle_minutes"),
         "night": window(),
-        "stats": collect(keys, today, starts, signal, opens),
+        "stats": collect(keys, today, starts, signal, opens, mode=mode),
     })
     response["Cache-Control"] = "no-store"
     return response
@@ -198,14 +202,19 @@ def kiosk_api(request):
     apps (camera talk-back) stay listed.
     """
     from broker import remote
-    from hub.modes import plugins
+    from hub.guest_access import allowed
+    from hub.modes import plugins, resolve_mode
     from hub_settings import assistant_switch
 
+    # Only apps this client may use are listed (hub.guest_access); the voice
+    # app, never shown to guests, is listed for its listen socket alone.
     host = request.get_host()
+    mode = resolve_mode(request)
     assistant_on = assistant_switch.enabled()
     apps = {spec.id: remote.app_origin(spec.port, host)
             for spec in plugins() if getattr(spec, "remote", False)
-            and (assistant_on or spec.id != assistant_switch.VOICE_APP)}
+            and (assistant_on or spec.id != assistant_switch.VOICE_APP)
+            and (spec.id == assistant_switch.VOICE_APP or allowed(spec.id, mode))}
     response = JsonResponse({"apps": apps, "assistant": {"enabled": assistant_on}})
     response["Cache-Control"] = "no-store"
     return response

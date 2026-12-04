@@ -492,6 +492,24 @@ class AppsPageTests(SupervisorMixin, CatalogTestCase, TestCase):
         self.assertEqual(self.client.get(reverse("hub_settings_store_app", args=["nope"])).status_code, 404)
         self.assertEqual(self.client.get(reverse("hub_settings_app_manage", args=["nope"])).status_code, 404)
 
+    def test_r3_ux4_connector_install_card_says_guests_never_see_it_and_links_nowhere(self):
+        import re
+
+        def card():
+            html = self.client.get(reverse("hub_settings_store_app", args=["hello"])).content.decode()
+            return re.search(r'<section class="hst-card" id="ap-guests">.*?</section>', html, re.S).group(0)
+
+        with patch("hub_settings.apps_views._is_connector", return_value=True):
+            got = card()
+        self.assertIn("<b>Not shown to guests</b>", got)
+        self.assertIn("Connectors have no screens of their own, so guests never see them.", got)
+        self.assertNotIn("<a ", got)
+        self.assertNotIn("checkbox", got)
+        with patch("hub_settings.apps_views._is_connector", return_value=False):
+            got = card()
+        self.assertIn("Show to guests", got)
+        self.assertIn('name="guests"', got)
+
     def test_describe(self):
         self.assertEqual(describe("ha.read:sensor.*")["detail"], "sensor.*")
         self.assertEqual(describe("events.subscribe:#")["detail"], "everything")

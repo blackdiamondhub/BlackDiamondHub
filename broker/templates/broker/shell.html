@@ -6,6 +6,7 @@
   #bdh-app-frame { display: block; width: 100%; border: 0; background: transparent; }
 </style>
 {% include "broker/_theme.html" %}
+{% include "hub/_not_available_style.html" %}
 {% endblock %}
 {% block navbar_title %}<span id="bdh-app-title">{{ title }}</span>{% endblock %}
 {% block content %}
@@ -13,5 +14,8 @@
         sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
         allow="autoplay; fullscreen" data-app-origin="{{ app_origin }}"
         data-app-id="{{ spec.id }}" data-nav-url="{% url 'broker:navigate' %}"></iframe>
+<template id="bdh-not-available">{% include "hub/_not_available.html" %}</template>
 <script src="{% static 'broker/embed-host.js' %}"></script>
+<script src="{% static 'broker/guard.js' %}" data-access-url="{% url 'broker:access' spec.id %}"
+        data-view-url="{% url 'hub_view' %}"></script>
 {% endblock %}

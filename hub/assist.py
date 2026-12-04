@@ -123,8 +123,13 @@ def page(session, app_id, action, path, title=""):
 
 
 def push(session, action, url, app_id, title=""):
-    """Send ``url`` (already checked) to ``session``'s screen; ``(shown, reason)``."""
-    from .tools import VOICE
+    """Send ``url`` (already checked) to ``session``'s screen; ``(shown, reason)``.
+
+    Nothing about an app the session can't use (``hub.guest_access``) reaches
+    the screen: no message, no wake.
+    """
+    from .guest_access import allowed
+    from .tools import VOICE, session_mode
 
     reason = None
     screen = None
@@ -132,6 +137,8 @@ def push(session, action, url, app_id, title=""):
         reason = "not_voice"
     elif is_closed(session["sid"]):
         reason = "ended"
+    elif not allowed(app_id, session_mode(session)):
+        reason = "not_available"
     else:
         screen = bound_screen(session.get("bind"))
         if not session.get("bind"):

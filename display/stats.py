@@ -26,19 +26,20 @@ def days_until_lifts(today, starts, opened, opens=None):
     return {"label": "Until lifts open", "value": "1 day" if days == 1 else f"{days} days"}
 
 
-def collect(keys, today, starts, opened=None, opens=None):
+def collect(keys, today, starts, opened=None, opens=None, mode=None):
     """The info strip for stat ids ``keys`` (see ``display.catalog``), in order, skipping gaps.
 
     ``opened`` is whether an app says winter has come (None: no app knows);
-    ``opens`` is the opening day an app announced, if any.
+    ``opens`` is the opening day an app announced, if any. With ``mode``, only
+    apps a viewer in that mode may use give stats (``hub.guest_access``).
     """
     from hub import provides
 
     from .catalog import owner
 
-    owners = provides.stat_owners()
+    owners = provides.stat_owners(mode)
     wanted = {owner(k) for k in keys if owner(k) in owners}
-    provided = provides.stats(wanted) if wanted else {}
+    provided = provides.stats(wanted, mode=mode) if wanted else {}
     out = []
     for key in keys:
         try:

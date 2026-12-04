@@ -58,6 +58,16 @@ class Refused(RemoteError):
     """The app turned an occupancy request down (bdh_sdk.occupancy.OccupancyError)."""
 
 
+class Stale(RemoteError):
+    """The install moved on (a newer install attempt or version, or a newer
+    fetch) while its manifest was being fetched; nothing was written."""
+
+
+class Unverified(RemoteError):
+    """The manifest couldn't be tied to the image running now (the supervisor
+    couldn't say, or the image changed during the fetch); nothing was written."""
+
+
 class Asleep(RemoteError):
     """An on-demand app is stopped and the hook may not wake it: serve what the
     hub has cached, or call again inside :func:`waking`."""
@@ -287,10 +297,51 @@ def _requested(install, manifest):
     return [p for p in asked if p not in extra]
 
 
-def fetch_manifest(install, timeout=MANIFEST_TIMEOUT, wake=True):
-    """Fetch and save ``install``'s manifest; returns it (raises RemoteError)."""
+def running_image(install):
+    """The image the supervisor runs for ``install``'s version right now: "" for
+    a genuinely external app (not a container the supervisor runs), None when
+    it can't be told (installing, mid-upgrade, another version, supervisor
+    down, or the supervisor off or half-configured for a catalog container:
+    that fails closed rather than passing as unmanaged)."""
+    from hub import guest_access
+
+    from . import supervisor
+
+    if not getattr(install, "is_container", False):
+        return ""
+    if not supervisor.enabled():
+        log.info("%s: image not verified: the supervisor is not configured", install.app_id)
+        return None
+    try:
+        view = supervisor.get_app(install.app_id)
+    except supervisor.SupervisorError as exc:
+        log.info("%s: image not verified: %s", install.app_id, exc)
+        return None
+    return guest_access.running_image(view, install.version)
+
+
+def fetch_manifest(install, timeout=MANIFEST_TIMEOUT, wake=True, attempt=None):
+    """Fetch and save ``install``'s manifest; returns it (raises RemoteError).
+
+    The write is bound to ``attempt`` (by default the install attempt the row
+    had when it was read) and to its version, and never replaces a fetch that
+    started later, so a slow fetch for an older install or version writes
+    nothing (:class:`Stale`). The image the supervisor ran just before and just
+    after the fetch is stored with the manifest (``manifest_image``) when both
+    agree. Otherwise the fetch is unverified and writes nothing at all
+    (:class:`Unverified`, R-5): not the manifest, its time, the permissions or
+    the runtime fields, and no guest opt-in or drop is applied from it.
+    """
+    from django.db import transaction
+    from django.db.models import Q
+
+    from hub import guest_access
+
     from .models import AppInstall
 
+    attempt = attempt or install.install_attempt
+    started = timezone.now()
+    before = running_image(install)
     try:
         resp = signed_request(install, "GET", "/_bdh/manifest", timeout=timeout, wake=wake)
     except requests.RequestException as exc:
@@ -303,10 +354,20 @@ def fetch_manifest(install, timeout=MANIFEST_TIMEOUT, wake=True):
         raise RemoteError(f"{install.app_id} manifest: not JSON") from exc
     if not isinstance(manifest, dict) or manifest.get("id") != install.app_id:
         raise RemoteError(f"{install.app_id} manifest: wrong app id")
+    after = running_image(install) if before else before
+    # "" before and after: no supervisor runs it, so there's no image to check.
+    unmanaged = before == ""
+    if not (unmanaged or (before and before == after)):
+        # R-5: nothing is written from a fetch that can't be tied to the image
+        # running now (the supervisor couldn't say, or the image changed during
+        # it): what was verified before stays as it was, and a later fetch tries again.
+        log.info("%s: manifest not verified against the running image; nothing saved", install.app_id)
+        raise Unverified(f"{install.app_id} manifest: not verified against the running image")
     now = timezone.now()
     fields = {
         "manifest": manifest,
         "manifest_fetched_at": now,
+        "manifest_image": None if unmanaged else before,
         "requested_permissions": _requested(install, manifest),
     }
     for name in ("network", "lifecycle"):
@@ -315,10 +376,61 @@ def fetch_manifest(install, timeout=MANIFEST_TIMEOUT, wake=True):
     if isinstance(manifest.get("memory_mb"), int):
         fields["memory_mb"] = manifest["memory_mb"]
     # update() skips post_save, so the spec cache isn't thrown away mid-build.
-    AppInstall.objects.filter(pk=install.pk).update(**fields)
+    with transaction.atomic():
+        written = (AppInstall.objects
+                   .filter(pk=install.pk, install_attempt=attempt, version=install.version)
+                   .filter(Q(manifest_fetched_at__isnull=True) | Q(manifest_fetched_at__lt=started))
+                   .update(**fields))
+        if not written:
+            raise Stale(f"{install.app_id} manifest: the install changed while it was fetched")
+        result = guest_access.on_manifest(install, manifest, attempt)
     for name, value in fields.items():
         setattr(install, name, value)
+    install.guest_result = result
     return manifest
+
+
+VERIFY_EVERY = 60.0
+_verify_last = {}
+
+
+def verify_later(app_id):
+    """In the background, fetch ``app_id``'s manifest again if it isn't
+    verified against the image it runs (``hub.guest_access.needs_verify``).
+    Called when the hub sees the app up, so it never wakes the app; at most
+    once a minute per app."""
+    from . import supervisor
+
+    if not supervisor.enabled():
+        return
+    now = time.monotonic()
+    with _lock:
+        if now - _verify_last.get(app_id, -VERIFY_EVERY) < VERIFY_EVERY:
+            return
+        _verify_last[app_id] = now
+    threading.Thread(target=_verify, args=(app_id,), daemon=True, name=f"guest-verify-{app_id}").start()
+
+
+def _verify(app_id):
+    from django.db import connections
+
+    from hub import guest_access
+
+    from .models import AppInstall
+
+    try:
+        if app_id not in guest_access.needs_verify():
+            return
+        install = AppInstall.objects.filter(app_id=app_id, enabled=True).first()
+        if install is not None:
+            fetch_manifest(install, wake=False)
+            installs_changed()
+    except RemoteError as exc:
+        log.info("%s: not verified yet: %s", app_id, exc)
+    except Exception:
+        log.exception("%s: verify failed", app_id)
+    finally:
+        connections.close_all()
 
 
 # --- URL rewriting -----------------------------------------------------------
@@ -646,11 +758,14 @@ def installs_changed(instance=None, signal=None, **_kwargs):
 
     from . import events_bridge
 
+    from hub import guest_access
+
     global _specs
     with _lock:
         _specs = None
         _installs.clear()
         _last_attempt.clear()
+    guest_access.invalidate()
     if instance is not None and signal is post_delete:
         events_bridge.forget(instance.app_id)
     elif instance is not None and not instance.enabled:

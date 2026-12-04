@@ -1,0 +1,19 @@
+{% comment %}
+The "Not available here" box (#469): the same words for a hidden, a missing
+and an unknown app. Used by hub/not_available.html and, in place of a page
+whose app was just hidden, by the app shell (broker/shell.html).
+{% endcomment %}
+{% url 'landing_page' as na_home %}
+<div class="na-wrap" role="main">
+  <div class="na-box">
+    <div class="na-ico" aria-hidden="true"><i class="fas fa-eye-slash"></i></div>
+    <h1 class="na-title">Not available here</h1>
+    <p class="na-sub">This page is only for signed-in admins.</p>
+    <div class="na-acts">
+      <a class="na-btn na-pri" href="{{ na_home }}"><i class="fas fa-house" aria-hidden="true"></i> Home</a>
+      {% if not user.is_authenticated %}
+      <a class="na-btn na-sec" href="{% url 'login' %}?next={{ request.path|urlencode }}"><i class="fas fa-right-to-bracket" aria-hidden="true"></i> Sign in</a>
+      {% endif %}
+    </div>
+  </div>
+</div>

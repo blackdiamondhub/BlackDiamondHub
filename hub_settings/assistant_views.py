@@ -45,4 +45,4 @@ def assistant(request):
     rows = [{"row": r, "who": describe(r)} for r in assistant_switch.history()]
     return _render(request, "hub_settings/assistant.html", "assistant",
                    state=assistant_switch.state(), last=rows[0] if rows else None, rows=rows,
-                   touch=touch_confirm())
+                   touch=touch_confirm(), wake=assistant_switch.wake_phrase())

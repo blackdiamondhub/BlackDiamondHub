@@ -50,11 +50,14 @@ def _when(t):
 
 
 def resolve_mode(request) -> str:
-    """The viewer's role: ADMIN when signed in, else GUEST.
+    """The viewer's role: ADMIN for an active staff account signed in, else
+    GUEST (anyone else, signed in or not: see ``hub.guest_access``).
 
     Whether a stay is in progress isn't a role: see :func:`stay_active`.
     """
-    if request.user.is_authenticated:
+    from .guest_access import is_admin
+
+    if is_admin(request.user):
         return ADMIN
     return GUEST
 
@@ -128,11 +131,15 @@ def layout_groups(layout=None):
 
 
 def _catalog(mode=None):
-    """Every tile per section, in default order, optionally only those shown in ``mode``."""
+    """Every tile per section, in default order, optionally only those shown in
+    ``mode`` (and, for guests, only from apps they may use)."""
+    from .guest_access import visible
+
     grouped = {key: [] for key in SECTIONS}
     for tile in builtin_tiles():
         grouped[tile["section"]].append({**tile, "plugin": "", "subtitle": "", "url": ""})
-    for spec in plugins():
+    specs = plugins() if mode is None else visible(plugins(), mode)
+    for spec in specs:
         for tile in spec.tiles:
             if mode is not None and mode not in tile.modes:
                 continue

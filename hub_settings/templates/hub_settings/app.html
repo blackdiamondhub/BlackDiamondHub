@@ -1,21 +1,24 @@
 {% extends 'hub_settings/_layout.html' %}
 
 {% block section %}
-{% if not rows %}
+{% if not rows and not guests %}
 <div class="hst-head"><div><h2>{{ label }}</h2></div></div>
 {% include 'hub_settings/_app_pages.html' %}
 {% else %}
+{% if guests %}{% include 'hub_settings/_guests_style.html' %}{% endif %}
 <form method="post" novalidate{% if has_errors %} data-dirty{% endif %}>
     {% csrf_token %}
     <div class="hst-head">
         <div>
             <h2>{{ label }}</h2>
-            <p>Saved here, these override the server's environment.</p>
+            {% if rows %}<p>Saved here, these override the server's environment.</p>{% endif %}
         </div>
-        <div class="act"><button type="submit" class="hst-btn" data-save>Save</button></div>
+        {% if rows %}<div class="act"><button type="submit" class="hst-btn" data-save>Save</button></div>{% endif %}
     </div>
     {% if just_saved %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Saved.</div>{% endif %}
     {% if has_errors %}<div class="hst-note bad" role="alert">Some values need fixing.</div>{% endif %}
+    {% if guests %}{% include 'hub_settings/_guests_card.html' with own_save=rows|yesno:",1" %}{% endif %}
+    {% if rows %}
     <section class="hst-card">
         <h3>{{ label }}</h3>
         {% for r in rows %}
@@ -93,6 +96,7 @@
         {% endif %}
         {% endfor %}
     </section>
+    {% endif %}
     {% include 'hub_settings/_app_pages.html' %}
 </form>
 {% endif %}

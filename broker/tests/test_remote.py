@@ -12,7 +12,7 @@ from broker import lifecycle, remote
 from broker.tokens import token_for
 from hub import modes, provides, status
 
-from .base import make_install, manifest, reset_broker
+from .base import make_install, manifest, open_to_guests, reset_broker
 
 STATUS = {"text": "2 cameras", "level": "info",
           "rows": [{"id": "front", "title": "Front", "detail": "", "image": "/cameras/snap/front.jpg",
@@ -47,6 +47,7 @@ class FakeApp:
 @override_settings(HUB_PLUGINS=())
 class RemoteSpecTests(TestCase):
     def setUp(self):
+        open_to_guests(self)
         reset_broker()
         cache.clear()
         self.addCleanup(reset_broker)
@@ -193,6 +194,7 @@ class SleepingAppTests(TestCase):
     """On-demand apps stay asleep for tile polls and show their last results."""
 
     def setUp(self):
+        open_to_guests(self)
         reset_broker()
         cache.clear()
         self.addCleanup(reset_broker)
@@ -355,6 +357,7 @@ class UpgradeTests(TestCase):
     NEW = [_tool("heat"), _tool("heaters")]
 
     def setUp(self):
+        open_to_guests(self)
         from hub import tools
         from hub_settings.models import AppSetting
 

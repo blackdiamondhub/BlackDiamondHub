@@ -67,6 +67,33 @@ def history(limit=50):
 
 
 VOICE_APP = "voice"
+WAKE_SETTING = "wake_word"
+
+
+def _voice_spec():
+    from hub.modes import plugins
+
+    return next((s for s in plugins() if s.id == VOICE_APP), None)
+
+
+def wake_phrase():
+    """The wake word the voice app is set to, as its settings label it
+    ("Hey Juniper"), read the way the app reads it (the saved value, else the
+    environment or the setting's default). "" when the hub can't tell: no
+    voice app, no such setting, or a value its choices don't name."""
+    from bdh_sdk.settings import app_setting
+
+    spec = _voice_spec()
+    setting = next((s for s in (getattr(spec, "settings", None) or ()) if s.key == WAKE_SETTING), None)
+    if setting is None:
+        return ""
+    try:
+        labels = {str(c[0]): str(c[1]) for c in setting.choices or () if isinstance(c, (list, tuple)) and len(c) == 2}
+        value = app_setting(VOICE_APP, WAKE_SETTING, setting.default)
+    except Exception:  # noqa: BLE001 - leave the line out rather than guess
+        log.debug("wake word unreadable", exc_info=True)
+        return ""
+    return labels.get(str(value), "")
 
 
 def installed():

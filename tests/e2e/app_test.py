@@ -4,9 +4,8 @@ import re
 import subprocess
 
 import pytest
-import requests
 
-from stack_test import ARTIFACTS, ENV, WORK, assert_image, get, poll
+from stack_test import ARTIFACTS, ENV, HTTP, WORK, assert_image, get, poll
 
 APP_ID = ENV.get("EXTRA_APP_ID")
 pytestmark = pytest.mark.skipif(not APP_ID, reason="no app under test (EXTRA_APP_DIR)")
@@ -45,7 +44,7 @@ def test_page_through_hub(tile):
     path = href.removeprefix(f"/apps/{APP_ID}")
 
     def served():
-        resp = requests.get(f"http://localhost:{port}{path}", timeout=60)
+        resp = HTTP.get(f"http://localhost:{port}{path}", timeout=60)
         return None if resp.status_code == 503 else resp  # "Starting…" while it wakes
     resp = poll(f"{APP_ID}'s page", served, timeout=180, interval=2)
     assert resp.status_code == 200, f"{path}: {resp.status_code}"

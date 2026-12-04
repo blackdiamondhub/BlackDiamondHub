@@ -4,7 +4,7 @@
 
 {% block title %}{{ hub_brand.name }}{% endblock %}
 
-{% block body_class %}hub-home mode-{{ hub_mode }} tiles-{{ hub_theme.tiles|default:'solid' }}{% if hub_theme.bg %} has-bg{% endif %}{% endblock %}
+{% block body_class %}hub-home mode-{{ hub_mode }}{% if hub_empty %} is-empty{% endif %} tiles-{{ hub_theme.tiles|default:'solid' }}{% if hub_theme.bg %} has-bg{% endif %}{% endblock %}
 
 {% block extra_head %}
 <style>
@@ -108,6 +108,25 @@
     .hub-tile-l { grid-row: span 2; grid-column: span 2; }
 
     .hub-tile { display: block; transition: transform .15s ease, background .15s ease; }
+    /* An app hidden from guests while the page is open: its tile fades to an
+       empty slot of the same size (no reflow) until the page reloads (#469). */
+    .hub-tile.is-gone { pointer-events: none; transition: opacity .2s ease; opacity: 0; }
+    .hub-quick-btn.is-gone, .hub-quick-grp.is-gone, .hub-quick-sep.is-gone { pointer-events: none; transition: opacity .2s ease; opacity: 0; }
+    /* A guest with nothing to tap and no lodge card (#469): a welcome,
+       centred in the content area, no bars. */
+    .hub-empty {
+        position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center;
+        justify-content: center; gap: 16px; min-height: calc(100vh - 62px); min-height: calc(100dvh - 62px);
+        padding: 24px; text-align: center; box-sizing: border-box; color: var(--fg);
+    }
+    .hub-empty img { width: 96px; height: 96px; }
+    .hub-empty h1 { margin: 0; font-size: 28px; font-weight: 600; color: var(--fg); }
+    .hub-empty p { margin: 0; font-size: 20px; color: var(--mut); }
+    body.hub-home.is-empty .hub-bar, body.hub-home.is-empty .hub-view { display: none; }
+    @media (max-width: 600px) {
+        .hub-empty h1 { font-size: 24px; }
+        .hub-empty p { font-size: 17px; }
+    }
     .hub-tile:hover, .hub-tile:focus-visible { color: var(--fg); background: var(--card2); }
     .hub-tile:active { transform: scale(.97); }
     /* The layout lives on the inner box so the container queries below,
@@ -368,6 +387,10 @@
     @media (max-width: 1100px) {
         body.hub-home .navbar.fixed-top { position: sticky; }
         body.hub-home .content-wrapper { height: auto; overflow: visible; padding: 0 14px 20px; margin-top: 0; }
+        /* The empty home fills the screen below the bar exactly: no bottom
+           padding under it, so there's nothing to scroll (and no chevron). */
+        body.hub-home.is-empty .content-wrapper { padding-bottom: 0; }
+        .hub-empty { min-height: calc(100vh - var(--hub-nav-h, 62px)); min-height: calc(100dvh - var(--hub-nav-h, 62px)); }
         .hub-sky, .hub-nav { display: none; }
         .hub-view { position: static; overflow: visible; }
         .hub-sections { flex-direction: column; gap: 8px; padding: 0; width: auto; height: auto; }
@@ -469,7 +492,7 @@
             aria-label="{% if hub_assistant.enabled %}Voice assistant on. Tap to turn it off{% else %}Voice assistant off. Tap to turn it on{% endif %}">
         <i class="fas fa-microphone va-on" aria-hidden="true"></i><i class="fas fa-microphone-slash va-off" aria-hidden="true"></i>
         <span class="va-text">Voice assistant
-            <small class="va-on">Listening for “Hey Juniper”</small><small class="va-off">Off, not listening</small></span>
+            <small class="va-on">{% if hub_wake %}Listening for “{{ hub_wake }}”{% else %}Listening{% endif %}</small><small class="va-off">Off, not listening</small></span>
         <span class="va-sw" aria-hidden="true"></span>
     </button>
     {% endif %}
@@ -489,6 +512,13 @@
     <path class="r2" d="M0 1020 L0 820 L300 700 L520 780 L760 650 L1000 790 L1240 690 L1500 800 L1760 680 L2000 800 L2300 700 L2560 810 L2840 690 L3200 800 L3200 1020Z"/>
 </svg>
 
+{% if hub_empty %}
+<section class="hub-empty" id="hub-empty" aria-label="Welcome">
+    <img src="{{ hub_brand.monogram_light }}" alt="">
+    <h1>Welcome to {{ hub_brand.name }}</h1>
+    {% if hub_empty.wake %}<p>Say “{{ hub_empty.wake }}” to ask a question.</p>{% endif %}
+</section>
+{% endif %}
 <div class="hub-view" id="hub-view">
 <main class="hub-sections" id="hub-sections">
     {% for key, title, tiles in hub_sections %}
@@ -906,6 +936,10 @@
         function openPop(chip, sections) {
             if (openChip === chip) { closePop(); return; }
             closePop();
+            if (allowedApps) {
+                sections = sections.filter(function (s) { return s.items.some(function (sc) { return allowedApps[sc.plugin]; }); });
+                if (!sections.length) return;
+            }
             sections.forEach(function (s) {
                 if (s.title) pop.appendChild(el('div', 'hub-pop-h', s.title));
                 s.items.forEach(function (sc) {
@@ -935,6 +969,9 @@
             c.setAttribute('data-title', text);
             c.setAttribute('aria-haspopup', 'menu');
             c.setAttribute('aria-expanded', 'false');
+            c.setAttribute('data-plugins', sections.map(function (s) {
+                return s.items.length ? s.items[0].plugin : '';
+            }).join(' '));
             c.appendChild(el('i', 'fa-solid fa-ellipsis'));
             c.appendChild(el('span', '', text));
             c.appendChild(el('i', 'fa-solid fa-chevron-up car'));
@@ -942,8 +979,9 @@
             return c;
         }
 
-        function groupEl(caption, buttons) {
+        function groupEl(caption, buttons, plugin) {
             var g = el('div', 'hub-quick-grp');
+            if (plugin) g.setAttribute('data-plugin', plugin);
             if (shown.grouped) g.appendChild(el('div', 'hub-quick-cap', caption));
             var row = el('div', 'hub-quick-row');
             buttons.forEach(function (b) { row.appendChild(b); });
@@ -974,7 +1012,7 @@
                     var label = shown.grouped || buttons.length ? rest.length + ' more' : g.app;
                     buttons.push(chip(label, [{ title: g.app, items: rest }]));
                 }
-                parts.push(groupEl(g.app, buttons));
+                parts.push(groupEl(g.app, buttons, g.plugin));
             });
             if (other.length) {
                 var count = other.reduce(function (n, g) { return n + g.items.length; }, 0);
@@ -986,6 +1024,7 @@
                 if (i && shown.grouped) quick.appendChild(el('div', 'hub-quick-sep'));
                 quick.appendChild(p);
             });
+            markGone();  // a resize redraws: keep the empty slots
         }
 
         function overflowing() { return quick.scrollWidth > quick.clientWidth + 1; }
@@ -1020,7 +1059,48 @@
             }
         }
 
+        // Apps this viewer may still use (#469); null until the view changes.
+        // Then the bar stays as drawn until the page reloads: a gone app's
+        // buttons (or its whole group) become empty, untappable slots, so
+        // nothing slides under a finger; merged "Other apps" menus drop them.
+        var allowedApps = null;
+        window.hubAllowApps = function (ok) {
+            allowedApps = ok;
+            closePop();
+            markGone();
+        };
+
+        function markGone() {
+            if (!allowedApps) return;
+            var ok = allowedApps;
+            quick.querySelectorAll('.hub-quick-grp[data-plugin], .hub-quick-btn[data-id], .hub-quick-btn[data-plugins]').forEach(function (n) {
+                var plugins = n.hasAttribute('data-plugins') ? n.getAttribute('data-plugins').split(' ').filter(Boolean)
+                    : [n.getAttribute('data-plugin') || n.getAttribute('data-id').split('/')[0]];
+                if (plugins.some(function (p) { return ok[p]; })) return;
+                n.classList.add('is-gone');
+                n.setAttribute('aria-hidden', 'true');
+                n.querySelectorAll('button').forEach(function (b) { b.disabled = true; });
+                if (n.tagName === 'BUTTON') n.disabled = true;
+            });
+            // A group left with nothing (the merged "Other apps" one too) is an
+            // empty slot as well, and so is a divider next to one: the slot
+            // keeps its width, but no line is drawn beside nothing (UX).
+            quick.querySelectorAll('.hub-quick-grp').forEach(function (g) {
+                var b = g.querySelectorAll('.hub-quick-btn');
+                if (b.length && Array.prototype.every.call(b, function (x) { return x.classList.contains('is-gone'); })) {
+                    g.classList.add('is-gone');
+                    g.setAttribute('aria-hidden', 'true');
+                }
+            });
+            quick.querySelectorAll('.hub-quick-sep').forEach(function (s) {
+                [s.previousElementSibling, s.nextElementSibling].forEach(function (g) {
+                    if (g && g.classList.contains('hub-quick-grp') && g.classList.contains('is-gone')) s.classList.add('is-gone');
+                });
+            });
+        }
+
         function renderShortcuts(shortcuts, grouped) {
+            if (allowedApps) return;  // frozen until the reload (see hubAllowApps)
             grouped = grouped !== false;
             var key = JSON.stringify([shortcuts, grouped]);
             if (quick.getAttribute('data-key') === key) return;
@@ -1089,6 +1169,57 @@
 
         // The page arrives with status and shortcuts; polling keeps them current.
         apply(JSON.parse(document.getElementById('hub-home-data').textContent));
+    })();
+
+    // What guests see (#469): every 20 s, ask whether the apps this viewer may
+    // use changed. Tiles and quick actions of an app that went away fade out at
+    // once; the page reloads (for new tiles and order) only when the view really
+    // changed, no pop-up is open and nobody touched the screen for 10 s.
+    (function () {
+        var VIEW_URL = "{% url 'hub_view' %}";
+        var sig = "{{ hub_view_sig }}";
+        var POLL_MS = 20000, IDLE_MS = 10000;
+        var lastTouch = 0, waiting = null;
+        ['pointerdown', 'touchstart', 'keydown', 'wheel'].forEach(function (ev) {
+            document.addEventListener(ev, function () { lastTouch = Date.now(); }, { capture: true, passive: true });
+        });
+        function prune(apps) {
+            var ok = {};
+            apps.forEach(function (a) { ok[a] = true; });
+            document.querySelectorAll('.hub-tile[data-plugin]').forEach(function (t) {
+                if (ok[t.getAttribute('data-plugin')] || t.classList.contains('is-gone')) return;
+                t.classList.add('is-gone');
+                t.setAttribute('aria-hidden', 'true');
+                t.setAttribute('tabindex', '-1');
+                t.removeAttribute('href');
+            });
+            if (window.hubAllowApps) window.hubAllowApps(ok);
+        }
+        function reloadWhenIdle() {
+            if (waiting) return;
+            waiting = setInterval(function () {
+                var open = window.BDHAlerts && window.BDHAlerts.isOpen && window.BDHAlerts.isOpen();
+                if (open || Date.now() - lastTouch < IDLE_MS) return;
+                clearInterval(waiting);
+                window.location.reload();
+            }, 1000);
+        }
+        function poll() {
+            fetch(VIEW_URL, { credentials: 'same-origin', cache: 'no-store' })
+                .then(function (r) { return r.ok ? r.json() : null; })
+                .then(function (d) {
+                    if (!d || typeof d.sig !== 'string' || d.sig === sig) return;
+                    sig = d.sig;
+                    if (Array.isArray(d.apps)) prune(d.apps);
+                    reloadWhenIdle();
+                })
+                .catch(function () { /* offline: keep what's shown */ });
+        }
+        setInterval(poll, POLL_MS);
+        document.addEventListener('visibilitychange', function () {
+            if (document.visibilityState === 'visible') poll();
+        });
+        window.hubViewPoll = poll;
     })();
 
     // The lodge card: rendered from the page's JSON, then on every poll.

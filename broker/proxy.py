@@ -11,6 +11,13 @@ The proxy is the only way in to an app. It forwards only the app's own cookies,
 drops ``Authorization`` and any ``X-BDH-*`` headers, and signs who the visitor
 is (from the hub's session cookie) with the app's token. Responses may only
 set the app's own cookies and may only be framed by the hub.
+
+Before anything reaches an app (or wakes it), the visitor is resolved once,
+fresh, and checked with ``hub.guest_access.allowed`` (#469): a guest asking
+for an app that isn't shared with guests gets a plain 404 (a websocket is
+closed before it is accepted). That same principal signs the request. Open
+websockets and streaming responses are re-checked every
+``guest_access.RECHECK_EVERY`` seconds and closed (4403) once access is gone.
 """
 import asyncio
 import logging
@@ -22,6 +29,8 @@ from bdh_sdk.identity import signed_headers
 from django.conf import settings
 from django.http.request import validate_host
 from django.utils.encoding import escape_uri_path, iri_to_uri
+
+from hub import guest_access
 
 from . import conf, lifecycle, push, remote, starting
 
@@ -61,12 +70,31 @@ async def _plain(send, status, body=b"", content_type=b"text/plain; charset=utf-
     await send({"type": "http.response.body", "body": body})
 
 
+NO_STORE = (b"cache-control", b"private, no-store")
+
+
+PRE_ACCEPT_REFUSED = 4404  # every refusal before accept (R-1); 4403 is only for revocation after it
+
+
 async def _refuse(scope, receive, send, status=404, body=b"Not found"):
     if scope["type"] == "websocket":
         await receive()  # websocket.connect
-        await send({"type": "websocket.close", "code": 4404 if status == 404 else 4403})
+        await send({"type": "websocket.close", "code": PRE_ACCEPT_REFUSED})
         return
-    await _plain(send, status, body)
+    await _plain(send, status, body, extra=[NO_STORE])
+
+
+async def _deny(scope, receive, send):
+    """Not for this visitor: the same answer as no app at all (404; a
+    websocket is closed with 4404 before it is accepted, like a missing app's
+    or a missing push socket's). Every other refusal before accept (a wrong
+    Origin, the app refusing the handshake) is 4404 too; only a connection
+    revoked after accept is closed with 4403."""
+    if scope["type"] == "websocket":
+        await receive()  # websocket.connect
+        await send({"type": "websocket.close", "code": PRE_ACCEPT_REFUSED})
+        return
+    await _plain(send, 404, b"Not found", extra=[NO_STORE])
 
 
 MCP_PATHS = ("/mcp", "/mcp/")
@@ -136,11 +164,71 @@ def signed_path(scope):
     return path + ("?" + iri_to_uri(query) if query else "")
 
 
-async def _identity(scope, headers):
-    from .visitor import for_session
+async def _principal(scope, headers, native=False):
+    """Who is asking, resolved now (``broker.visitor.principal``): the gate and
+    the signed identity both use this one value."""
+    from .visitor import principal
 
-    return await sync_to_async(for_session)(hub_session(_header(headers, "cookie")),
-                                            _header(headers, "host"))
+    return await sync_to_async(principal)(hub_session(_header(headers, "cookie")),
+                                          _header(headers, "host"), native=native)
+
+
+LISTEN_PATH = "/voice/api/listen"
+
+
+def listen_exception(app_id, path, native):
+    """The one way in for a guest to an app that is never shared: a wall
+    screen's microphone, a native (no Origin) websocket to the voice app's
+    listen path, while the assistant switch is on (#469)."""
+    from hub_settings import assistant_switch
+
+    return bool(native and path == LISTEN_PATH and app_id == assistant_switch.VOICE_APP
+                and assistant_switch.enabled())
+
+
+def admit(app_id, who, path=""):
+    """The gate, for the principal the request will be signed with (R1)."""
+    return guest_access.allowed(app_id, who) or listen_exception(app_id, path, who.native)
+
+
+def gate(app_id, who, path=""):
+    """``(admitted, cacheable)`` for one request: the gate, and whether the
+    response may keep the app's own caching (``guest_access.caching_allowed``)."""
+    ok = admit(app_id, who, path)
+    return ok, ok and guest_access.caching_allowed(app_id, who)
+
+
+def lost_authority(who, now):
+    """Whether a connection opened as admin ``who`` has lost that: signed out,
+    demoted, or another account. It closes even if ``now`` may still use the
+    app as a guest (R-2): the app was told it's talking to an admin."""
+    return bool(who.admin and (not now.admin or now.user_id != who.user_id))
+
+
+def _still_allowed(app_id, who, host, path=""):
+    """Re-resolve ``who`` (a sign-out or a lost staff flag shows) and ask again."""
+    from .visitor import principal
+
+    now = principal(who.session_key, host, native=who.native)
+    if lost_authority(who, now):
+        return False
+    return admit(app_id, now, path)
+
+
+async def watch(app_id, who, host, path=""):
+    """Returns once ``who`` may no longer use ``app_id`` (checked every
+    ``guest_access.RECHECK_EVERY`` seconds). A failed check closes a guest's
+    connection and keeps an admin's."""
+    while True:
+        await asyncio.sleep(guest_access.RECHECK_EVERY)
+        try:
+            ok = await sync_to_async(_still_allowed)(app_id, who, host, path)
+        except Exception:
+            log.exception("guest re-check for %s failed", app_id)
+            ok = who.admin
+        if not ok:
+            log.info("%s: access ended for an open connection (%s)", app_id, who.mode)
+            return
 
 
 def _client_ip(scope):
@@ -155,8 +243,8 @@ def _forwardable(name):
     return "_" not in name and name not in DROP_REQUEST and not name.startswith("x-bdh-")
 
 
-async def _request_headers(scope, headers, install, method):
-    ident = await _identity(scope, headers)
+async def _request_headers(scope, headers, install, method, who):
+    ident = who.ident
     out = [(k, v) for k, v in headers if _forwardable(k)]
     cookies = app_cookies(_header(headers, "cookie"), install.cookie_names)
     if cookies:
@@ -171,9 +259,33 @@ async def _request_headers(scope, headers, install, method):
     return out
 
 
-def response_headers(raw_headers, install, host):
+def cache_rule(who, cacheable):
+    """How a response for ``who`` is cached (:func:`private_cache`): "keep" the
+    app's own caching only when ``cacheable`` (``guest_access.caching_allowed``:
+    an admin on an app guests can use too); an admin's copy of an app guests
+    can't see is never stored ("no-store"), so a sign-out can't leave it in
+    the browser; a guest's browser asks again every time ("revalidate")."""
+    if cacheable:
+        return "keep"
+    return "no-store" if who.admin else "revalidate"
+
+
+def private_cache(value, rule):
+    """The Cache-Control for an app response under ``rule`` (:func:`cache_rule`),
+    never a shared cache: what you see depends on who you are (#469)."""
+    if rule == "revalidate":
+        return "private, no-cache"
+    if rule != "keep":
+        return "private, no-store"
+    parts = [p.strip() for p in (value or "").split(",") if p.strip()]
+    parts = [p for p in parts if p.lower() not in ("public", "private")]
+    return ", ".join(["private", *parts])
+
+
+def response_headers(raw_headers, install, host, who=None, cacheable=False):
     """Upstream response headers made safe to hand to the visitor."""
     out = []
+    cache_control, vary = "", []
     for key, value in raw_headers:
         name = key.decode("latin1").lower() if isinstance(key, bytes) else key.lower()
         raw = value if isinstance(value, bytes) else value.encode("latin1")
@@ -184,7 +296,18 @@ def response_headers(raw_headers, install, host):
             continue
         if name in DROP_RESPONSE:
             continue
+        if who is not None and name == "cache-control":
+            cache_control = raw.decode("latin1")
+            continue
+        if who is not None and name == "vary":
+            vary += [v.strip() for v in raw.decode("latin1").split(",") if v.strip()]
+            continue
         out.append((name.encode("latin1"), raw))
+    if who is not None:
+        out.append((b"cache-control", private_cache(cache_control, cache_rule(who, cacheable)).encode("latin1")))
+        if "*" not in vary and "cookie" not in (v.lower() for v in vary):
+            vary.append("Cookie")
+        out.append((b"vary", ", ".join(vary).encode("latin1")))
     out.append((b"content-security-policy",
                 f"frame-ancestors {remote.hub_origin(host)}".encode("latin1")))
     return out
@@ -208,25 +331,40 @@ async def _read_body(receive):
 async def app_proxy(scope, receive, send):
     port = scope["server"][1]
     path = scope.get("path") or "/"
-    # The hub answers these itself; they don't wake or keep the app awake.
-    if scope["type"] == "http" and path == push.INFO_PATH:
-        return await push.info(scope, receive, send, _headers(scope))
-    if scope["type"] == "websocket" and path == push.WS_PATH:
-        return await push.websocket(scope, receive, send, _headers(scope))
-    if _is_internal_path(path):
+    headers = _headers(scope)
+    kind = scope["type"]
+    push_info = kind == "http" and path == push.INFO_PATH
+    push_ws = kind == "websocket" and path == push.WS_PATH
+    if _is_internal_path(path) and not (push_info or push_ws):
         return await _refuse(scope, receive, send, 403, b"Forbidden")
     # The hub port gets this from Django; without it a DNS-rebinding page could drive apps.
-    if not validate_host(remote.hostname(_header(_headers(scope), "host")), settings.ALLOWED_HOSTS):
+    if not validate_host(remote.hostname(_header(headers, "host")), settings.ALLOWED_HOSTS):
+        if push_ws:
+            return await push.websocket(scope, receive, send, headers, None)
         return await _refuse(scope, receive, send, 400, b"Bad Request")
     install = await sync_to_async(remote.install_for_port)(port)
     if install is None or not install.upstream:
-        return await _refuse(scope, receive, send)
+        # The same answer as a hidden app (R-1): 404, or 4404 before accept.
+        return await _deny(scope, receive, send)
+    # Browsers always send Origin on a websocket; without one it's a native
+    # client (the kiosk's talk button), which is an anonymous guest.
+    native = kind == "websocket" and not _header(headers, "origin")
+    who = await _principal(scope, headers, native=native)
+    admitted, cacheable = await sync_to_async(gate)(install.app_id, who, path)
+    if not admitted:
+        # Before waking or touching the app: a hidden app stays asleep.
+        return await _deny(scope, receive, send)
+    # The hub answers these itself; they don't wake or keep the app awake.
+    if push_info:
+        return await push.info(scope, receive, send, headers)
+    if push_ws:
+        return await push.websocket(scope, receive, send, headers, who)
     if not await lifecycle.ensure_running(install):
         return await _starting(scope, receive, send, install)
     lifecycle.touch(install)
-    if scope["type"] == "websocket":
-        return await _websocket(scope, receive, send, install)
-    return await _http(scope, receive, send, install)
+    if kind == "websocket":
+        return await _websocket(scope, receive, send, install, who)
+    return await _http(scope, receive, send, install, who, cacheable)
 
 
 def display_name(install):
@@ -244,10 +382,16 @@ async def _starting(scope, receive, send, install):
         return
     body = starting.page(display_name(install), STARTING_RETRY).encode()
     await _plain(send, 503, body, b"text/html; charset=utf-8",
-                 [(b"retry-after", str(STARTING_RETRY).encode())])
+                 [(b"retry-after", str(STARTING_RETRY).encode()), NO_STORE])
 
 
-async def _http(scope, receive, send, install):
+async def _pump(resp, send):
+    async for chunk in resp.aiter_raw():
+        if chunk:
+            await send({"type": "http.response.body", "body": chunk, "more_body": True})
+
+
+async def _http(scope, receive, send, install, who, cacheable=False):
     headers = _headers(scope)
     method = scope.get("method") or "GET"
     body = await _read_body(receive)
@@ -255,7 +399,7 @@ async def _http(scope, receive, send, install):
         return
     if body is False:
         return await _plain(send, 413, b"Request too large")
-    out = await _request_headers(scope, headers, install, method)
+    out = await _request_headers(scope, headers, install, method, who)
     url = install.upstream.rstrip("/") + signed_path(scope)
     host = _header(headers, "host")
     try:
@@ -264,10 +408,18 @@ async def _http(scope, receive, send, install):
             resp = await client.send(request, stream=True)
             try:
                 await send({"type": "http.response.start", "status": resp.status_code,
-                            "headers": response_headers(resp.headers.raw, install, host)})
-                async for chunk in resp.aiter_raw():
-                    if chunk:
-                        await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                            "headers": response_headers(resp.headers.raw, install, host, who, cacheable)})
+                # A long response (a stream) ends when the visitor loses access.
+                pump = asyncio.ensure_future(_pump(resp, send))
+                guard = asyncio.ensure_future(watch(install.app_id, who, host))
+                try:
+                    await asyncio.wait({pump, guard}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for task in (pump, guard):
+                        if not task.done():
+                            task.cancel()
+                if pump.done() and not pump.cancelled():
+                    pump.result()  # an upstream error is handled below
                 await send({"type": "http.response.body", "body": b""})
             finally:
                 await resp.aclose()
@@ -300,7 +452,7 @@ def _refused_status(exc):
     return status if isinstance(status, int) and 400 <= status < 500 else None
 
 
-async def _websocket(scope, receive, send, install):
+async def _websocket(scope, receive, send, install, who):
     headers = _headers(scope)
     message = await receive()
     if message["type"] != "websocket.connect":
@@ -308,13 +460,12 @@ async def _websocket(scope, receive, send, install):
     host = _header(headers, "host")
     origin = _header(headers, "origin")
     if origin and origin != remote.app_origin(scope["server"][1], host):
-        await send({"type": "websocket.close", "code": 4403})
+        await send({"type": "websocket.close", "code": PRE_ACCEPT_REFUSED})
         return
     if not origin:
-        # Browsers always send Origin on a websocket; without one it's a native
-        # client (the kiosk's talk button). Proxy it, but as an anonymous visitor.
+        # A native client (see app_proxy): proxied as an anonymous visitor.
         headers = [(k, v) for k, v in headers if k != "cookie"]
-    out = [(k, v) for k, v in await _request_headers(scope, headers, install, "GET")
+    out = [(k, v) for k, v in await _request_headers(scope, headers, install, "GET", who)
            if k not in WS_HANDSHAKE]
     if origin:
         out.append(("origin", origin))
@@ -325,14 +476,15 @@ async def _websocket(scope, receive, send, install):
     except Exception as exc:
         if _refused_status(exc):
             # The app answered and closed the handshake (e.g. a guest asking for
-            # something they may not see): pass the refusal on, the app is up.
-            await send({"type": "websocket.close", "code": 4403})
+            # something they may not see): refused before accept, so 4404 (R-1).
+            await send({"type": "websocket.close", "code": PRE_ACCEPT_REFUSED})
             return
         log.info("%s websocket refused: %s", install.app_id, exc)
         lifecycle.forget(install.app_id)
         await send({"type": "websocket.close", "code": 1013})
         return
     client_gone = False
+    revoked = False
     try:
         await send({"type": "websocket.accept", "subprotocol": upstream.subprotocol})
 
@@ -355,10 +507,12 @@ async def _websocket(scope, receive, send, install):
                 else:
                     await send({"type": "websocket.send", "text": data})
 
-        tasks = [asyncio.ensure_future(client_to_app()), asyncio.ensure_future(app_to_client())]
+        guard = asyncio.ensure_future(watch(install.app_id, who, host, scope.get("path") or ""))
+        tasks = [asyncio.ensure_future(client_to_app()), asyncio.ensure_future(app_to_client()), guard]
         done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in pending:
             task.cancel()
+        revoked = guard in done and not guard.cancelled() and guard.exception() is None
         for task in done:
             if not task.cancelled() and task.exception() is not None:
                 log.info("%s websocket ended: %r", install.app_id, task.exception())
@@ -370,7 +524,8 @@ async def _websocket(scope, receive, send, install):
             # failed send), close the client's too: daphne leaves it open when the
             # app returns without closing, and the client would talk to nobody.
             try:
-                await send({"type": "websocket.close", "code": _client_close_code(upstream)})
+                code = 4403 if revoked else _client_close_code(upstream)
+                await send({"type": "websocket.close", "code": code})
             except Exception:
                 pass
         await upstream.close()

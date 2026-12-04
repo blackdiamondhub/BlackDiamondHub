@@ -1,5 +1,8 @@
 import asyncio
+import http.server
 import json
+import socket
+import threading
 from types import SimpleNamespace
 from unittest import mock
 
@@ -131,8 +134,10 @@ class PushTests(ProxyTestCase):
     def test_refusals(self):
         cases = [
             (reply(404), push.NO_PUSH),
-            (reply(403), push.REFUSED),
-            (reply(200, {"patterns": ["other/#"]}), push.REFUSED),
+            (reply(403), push.NO_PUSH),
+            (reply(401), push.NO_PUSH),
+            (reply(429), push.NO_PUSH),
+            (reply(200, {"patterns": ["other/#"]}), push.NO_PUSH),
             (reply(500), push.APP_DOWN),
             (ConnectionError("down"), push.APP_DOWN),
         ]
@@ -142,8 +147,8 @@ class PushTests(ProxyTestCase):
             self.assertEqual(sent, [{"type": "websocket.close", "code": code}], answer)
         sent = run(proxy.app_proxy, scope(self.port, push.WS_PATH, kind="websocket",
                                           headers=self.headers(origin="http://evil.example")))
-        self.assertEqual(sent, [{"type": "websocket.close", "code": push.REFUSED}])
-        self.assertEqual(push.stats()["totals"]["refused"], 6)
+        self.assertEqual(sent, [{"type": "websocket.close", "code": push.NO_PUSH}])
+        self.assertEqual(push.stats()["totals"]["refused"], 8)
 
     def test_caps_connections_per_address(self):
         async def go():
@@ -197,3 +202,73 @@ class PushTests(ProxyTestCase):
         self.assertEqual(self.client.get(url + "?live=1").json()["proto"], 1)
         self.assertEqual(self.client.post(url, {"action": "resync", "conn": "99"}).json(), {"ok": False})
         self.assertEqual(self.client.post(url, {"action": "nope", "conn": "1"}).status_code, 400)
+
+
+class _Authorize(http.server.BaseHTTPRequestHandler):
+    """A fake app answering ``/_bdh/push/authorize`` with ``status``."""
+    status = 200
+    seen = []
+
+    def do_GET(self):
+        type(self).seen.append(self.path)
+        body = json.dumps({"patterns": ["cams/#"]}).encode() if self.status == 200 else b"{}"
+        self.send_response(self.status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+@override_settings(ALLOWED_HOSTS=["hub.local"])
+class RealAuthorizeTests(ProxyTestCase):
+    """Round 3 delta, item 1: through the real ``_authorize`` and
+    ``remote.signed_request`` (nothing mocked between the hub and a fake app
+    over HTTP), every upstream 4xx is a pre-accept refusal (4404); only an
+    outage (5xx, no connection) is APP_DOWN."""
+
+    def setUp(self):
+        super().setUp()
+        push.reset()
+        self.addCleanup(push.reset)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Authorize)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.live = f"http://127.0.0.1:{server.server_address[1]}"
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.dead = f"http://127.0.0.1:{s.getsockname()[1]}"  # closed again: refuses
+        ensure = mock.patch.object(proxy.lifecycle, "ensure_running")
+        ensure.start()
+        self.addCleanup(ensure.stop)
+
+    def close_code(self, upstream, status=200):
+        from broker.tests.base import reset_broker
+
+        type(self.install).objects.filter(pk=self.install.pk).update(upstream=upstream)
+        reset_broker()
+        _Authorize.status, _Authorize.seen = status, []
+        sent = run(proxy.app_proxy, scope(self.port, push.WS_PATH, kind="websocket",
+                                          headers=[("origin", f"http://hub.local:{self.port}")]))
+        self.assertEqual(sent[-1]["type"], "websocket.close", sent)
+        self.assertNotIn({"type": "websocket.accept"}, sent)
+        return sent[-1]["code"]
+
+    def test_r1_every_upstream_4xx_is_4404_and_only_an_outage_is_1013(self):
+        for status in (401, 403, 404, 429):
+            with self.subTest(status):
+                self.assertEqual(self.close_code(self.live, status), push.NO_PUSH)
+                self.assertEqual([p.split("?")[0] for p in _Authorize.seen], [push.AUTHORIZE_PATH],
+                                 "the real request reached the app")
+        with self.subTest(502):
+            self.assertEqual(self.close_code(self.live, 502), push.APP_DOWN)
+        with self.subTest("connect error"):
+            self.assertEqual(self.close_code(self.dead), push.APP_DOWN)
+        with self.subTest("control: allowed"):
+            _Authorize.status = 200
+            type(self.install).objects.filter(pk=self.install.pk).update(upstream=self.live)
+            install = type(self.install).objects.get(pk=self.install.pk)
+            self.assertEqual(push._authorize(install, None), ["cams/#"])

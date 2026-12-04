@@ -9,6 +9,7 @@ asks for more than was approved (permissions, network, companions) raises
 import logging
 import re
 import time
+import uuid
 
 from django.conf import settings
 from django.db import transaction
@@ -123,7 +124,19 @@ def _local_ids():
     return {spec.id for spec in getattr(settings, "HUB_PLUGINS", ())}
 
 
-def _put(install):
+def _put(install, opt_in=False):
+    """Send ``install`` to the supervisor as a new install attempt: a finish or a
+    manifest fetch still running for an earlier attempt then writes nothing.
+
+    The install screen's "show to guests" (``opt_in``) is written in the same
+    update as the new attempt, bound to it (R-5); any new attempt drops an
+    earlier attempt's opt-in."""
+    install.install_attempt = uuid.uuid4()
+    install.guest_opt_in = bool(opt_in)
+    install.guest_opt_in_attempt = install.install_attempt if opt_in else None
+    AppInstall.objects.filter(pk=install.pk).update(
+        install_attempt=install.install_attempt, guest_opt_in=install.guest_opt_in,
+        guest_opt_in_attempt=install.guest_opt_in_attempt)
     return supervisor.put_app(
         install.app_id, version=install.version, token=token_for(install), slot=install.slot,
         network=install.approved_network or "none", allow_lan=install.allow_lan,
@@ -144,37 +157,52 @@ def wait_installed(app_id, timeout=INSTALL_TIMEOUT):
         sleep(POLL)
 
 
-def _apply_view(install, view):
+def _apply_view(install, view, attempt):
+    """Take the supervisor's view of ``install``; False (nothing written) when
+    ``attempt`` isn't the row's current install attempt any more."""
     fields = {"upstream": view.get("upstream") or "", "enabled": True}
     for name in ("network", "lifecycle"):
         if isinstance(view.get(name), str):
             fields[name] = view[name]
     if isinstance(view.get("memory_mb"), int):
         fields["memory_mb"] = view["memory_mb"]
+    # A conditional update, not save(): a finish for an older attempt mustn't
+    # overwrite what a newer install or update wrote (so no post_save either:
+    # installs_changed is called by hand).
+    written = AppInstall.objects.filter(pk=install.pk, install_attempt=attempt).update(
+        updated=timezone.now(), **fields)
+    if not written:
+        log.info("%s: install attempt %s was superseded; not finishing it", install.app_id, attempt)
+        return False
     for name, value in fields.items():
         setattr(install, name, value)
-    install.save()
+    remote.installs_changed(instance=install)
+    return True
 
 
-def _load_manifest(install, tries=MANIFEST_TRIES):
+def _load_manifest(install, tries=MANIFEST_TRIES, attempt=None):
     """Start the app and fetch its manifest (its tiles, settings and permissions).
 
     A just-recreated app can take a few seconds to answer, so keep trying.
+    Returns VERIFIED, PENDING (not fetched or not verified yet) or SUPERSEDED.
     """
     try:
-        for attempt in range(tries):
+        for n in range(tries):
             try:
                 supervisor.start(install.app_id, wait=True)
-                remote.fetch_manifest(install)
-                return True
+                remote.fetch_manifest(install, attempt=attempt)
+                return VERIFIED
+            except remote.Stale as exc:
+                log.info("%s", exc)
+                return SUPERSEDED
             except (supervisor.SupervisorError, remote.RemoteError) as exc:
-                if attempt == tries - 1:
+                if n == tries - 1:
                     log.warning("%s: manifest not fetched yet: %s", install.app_id, exc)
-                    return False
+                    return PENDING
             sleep(POLL)
     finally:
         remote.installs_changed()
-    return False
+    return PENDING
 
 
 def _entry(app_id, version):
@@ -208,13 +236,17 @@ def _by_default(asked, have=()):
 
 
 def install(app_id, version=None, *, network=None, allow_lan=None, approve=False, permissions=None,
-            wait=True, timeout=INSTALL_TIMEOUT):
+            wait=True, timeout=INSTALL_TIMEOUT, show_to_guests=False):
     """Install ``app_id`` from the catalog, or update it when it is installed.
 
     A fresh install approves what the version asks for, narrowed by
     ``network`` and ``permissions`` (``allow_lan`` None means off). An
     installed app goes through :func:`update_to`, so its LAN access and grants
     are kept unless asked otherwise.
+
+    ``show_to_guests`` (a fresh install only) puts the app on Settings -> What
+    guests see once this install's manifest is verified and says it has
+    something for guests (``hub.guest_access.on_manifest``).
     """
     if network is not None and network not in NETWORKS:
         raise ServiceError(f"network must be one of {', '.join(NETWORKS)}")
@@ -251,7 +283,7 @@ def install(app_id, version=None, *, network=None, allow_lan=None, approve=False
         record.full_clean(exclude=["port"])
         record.save()
     try:
-        _put(record)
+        _put(record, opt_in=show_to_guests)
     except supervisor.SupervisorError:
         record.delete()
         raise
@@ -260,10 +292,27 @@ def install(app_id, version=None, *, network=None, allow_lan=None, approve=False
     return record
 
 
-def _finish(record, timeout):
+VERIFIED, PENDING, SUPERSEDED = "verified", "pending", "superseded"
+
+
+def _finish(record, timeout, attempt=None):
+    """Wait for the supervisor, then take its view and the manifest, both bound
+    to ``attempt`` (default: the record's current one).
+
+    Returns ``(state, guest)``: ``state`` is VERIFIED (a manifest verified
+    against the running image was saved), PENDING (none could be yet; the hub
+    tries again when it next sees the app up) or SUPERSEDED (a newer install or
+    update took over; nothing more was written); ``guest`` is the manifest's
+    guest result (``hub.guest_access.on_manifest``) or None."""
+    attempt = attempt or record.install_attempt
     view = wait_installed(record.app_id, timeout)
-    _apply_view(record, view)
-    _load_manifest(record)
+    # The supervisor's own view (where the app is, its network and lifecycle):
+    # not from the app, so it doesn't wait for the manifest's verification.
+    if not _apply_view(record, view, attempt):
+        return SUPERSEDED, None
+    record.guest_result = None
+    state = _load_manifest(record, attempt=attempt)
+    return state, getattr(record, "guest_result", None)
 
 
 def update_to(app_id, version=None, *, approve=False, network=None, allow_lan=None, permissions=None,
@@ -379,10 +428,33 @@ def _reads_changed(shares, app_id, before):
         log.exception("couldn't notify %s of its changed reads", app_id)
 
 
-def finish(app_id, timeout=INSTALL_TIMEOUT):
-    """Finish an install or update started with ``wait=False``."""
-    record = AppInstall.objects.get(app_id=app_id)
-    _finish(record, timeout)
+NOTHING_FOR_GUESTS = "{name} has nothing for guests, so it always needs sign-in."
+
+
+def finish(app_id, attempt=None, timeout=INSTALL_TIMEOUT):
+    """Finish an install or update started with ``wait=False``.
+
+    ``attempt`` is the install attempt the caller started; when the app has
+    been reinstalled or updated since, this does nothing.
+    """
+    from . import jobs
+
+    record = AppInstall.objects.filter(app_id=app_id).first()
+    if record is None:
+        if attempt is None:
+            raise AppInstall.DoesNotExist(app_id)
+        log.info("%s: uninstalled before its install attempt %s finished", app_id, attempt)
+        return None
+    if attempt is not None and str(record.install_attempt) != str(attempt):
+        log.info("%s: install attempt %s was superseded; not finishing it", app_id, attempt)
+        jobs.set_info(app_id, result=SUPERSEDED)
+        return record
+    state, guest = _finish(record, timeout, attempt)
+    jobs.set_info(app_id, result=state)
+    if state == PENDING:
+        log.info("%s: installed; its manifest isn't verified yet (guests can't use it until it is)", app_id)
+    if guest == "nothing":
+        jobs.note(app_id, NOTHING_FOR_GUESTS.format(name=catalog.display_name(record)))
     return record
 
 
@@ -476,7 +548,11 @@ def uninstall(app_id, purge=False):
             if record is None:
                 raise ServiceError(f"{app_id} isn't installed") from None
     if record is not None:
-        record.delete()
+        from hub import guest_access
+
+        with transaction.atomic():
+            guest_access.on_uninstall(app_id)
+            record.delete()
     return result
 
 

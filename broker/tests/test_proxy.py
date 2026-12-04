@@ -10,7 +10,7 @@ from broker import proxy
 from broker.models import AppInstall
 from broker.tokens import token_for
 
-from .base import make_install, reset_broker
+from .base import make_install, open_to_guests, reset_broker
 
 
 async def _run(app, scope, body=b""):
@@ -78,6 +78,7 @@ class FakeUpstream:
 @override_settings(ALLOWED_HOSTS=["hub.local", "h"])
 class ProxyTestCase(TestCase):
     def setUp(self):
+        open_to_guests(self)
         reset_broker()
         self.addCleanup(reset_broker)
         self.install = make_install()
@@ -199,7 +200,7 @@ class AppProxyTests(ProxyTestCase):
         sent = run(proxy.app_proxy, scope(self.port, "/ws/", headers=[("host", "hub.local:9100"),
                                                                       ("origin", "http://hub.local:8000")],
                                           kind="websocket"))
-        self.assertEqual(sent, [{"type": "websocket.close", "code": 4403}])
+        self.assertEqual(sent, [{"type": "websocket.close", "code": 4404}])
         sent = run(proxy.app_proxy, scope(self.port, "/_bdh/x", kind="websocket"))
         self.assertEqual(sent[-1]["type"], "websocket.close")
 
@@ -268,7 +269,7 @@ class AppProxyTests(ProxyTestCase):
         self.addCleanup(lifecycle._running_until.pop, self.install.app_id, None)
         sent = run(proxy.app_proxy, scope(self.port, "/cams/live", kind="websocket", headers=[
             ("host", "hub.local:9100"), ("origin", "http://hub.local:9100")]))
-        self.assertEqual(sent[-1], {"type": "websocket.close", "code": 4403})
+        self.assertEqual(sent[-1], {"type": "websocket.close", "code": 4404})
         self.assertIn(self.install.app_id, lifecycle._running_until, "a refusal isn't the app being down")
 
     def test_websocket_closed_for_the_client_when_the_app_goes_away(self):

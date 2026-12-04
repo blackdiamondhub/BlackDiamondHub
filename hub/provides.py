@@ -31,10 +31,13 @@ def app_label(spec):
     return spec.tiles[0].title if spec.tiles else spec.id.replace("_", " ").title()
 
 
-def providers(capability):
-    """Installed specs providing ``capability``, in plugin order."""
+def providers(capability, mode=None):
+    """Installed specs providing ``capability``, in plugin order (with ``mode``,
+    only apps a viewer in that mode may use: ``hub.guest_access``)."""
+    from .guest_access import visible
+
     out = []
-    for spec in plugins():
+    for spec in (plugins() if mode is None else visible(plugins(), mode)):
         provides = getattr(spec, "provides", None) or {}
         for name in provides:
             if name not in CAPABILITIES and (spec.id, name) not in _warned:
@@ -128,17 +131,17 @@ def stat_catalogue():
             for s in providers(STATS) for key, label in s.stat_keys]
 
 
-def stat_owners():
+def stat_owners(mode=None):
     """Plugin ids that provide stats."""
-    return {s.id for s in providers(STATS)}
+    return {s.id for s in providers(STATS, mode)}
 
 
-def stats(plugin_ids=None, timeout=TIMEOUT):
+def stats(plugin_ids=None, timeout=TIMEOUT, mode=None):
     """``{"<plugin>.<key>": {"label", "value" | "time", "order"}}`` from stat providers.
 
     With ``plugin_ids``, only those providers are called.
     """
-    specs = [s for s in providers(STATS) if plugin_ids is None or s.id in plugin_ids]
+    specs = [s for s in providers(STATS, mode) if plugin_ids is None or s.id in plugin_ids]
     allowed = lambda s: partial(_stats_value, frozenset(k for k, _ in s.stat_keys))  # noqa: E731
     out = {}
     for spec, value in _run(STATS, specs, allowed, timeout):
@@ -147,23 +150,23 @@ def stats(plugin_ids=None, timeout=TIMEOUT):
     return out
 
 
-def saver_sources():
+def saver_sources(mode=None):
     """Every declared screen saver source, in plugin order, without calling providers.
 
     ``[{"id": "<plugin>.<key>", "app", "app_label", "key", "title", "description", "kind"}]``
     """
     return [{"id": f"{s.id}.{src.key}", "app": s.id, "app_label": app_label(s), "key": src.key,
              "title": src.title, "description": src.description, "kind": src.kind}
-            for s in providers(SAVER) for src in getattr(s, "saver_sources", None) or ()]
+            for s in providers(SAVER, mode) for src in getattr(s, "saver_sources", None) or ()]
 
 
-def saver_images(source_ids=None, timeout=TIMEOUT):
+def saver_images(source_ids=None, timeout=TIMEOUT, mode=None):
     """``{"<plugin>.<key>": [{"id", "url", "label", "caption"[, "refresh_seconds"]}]}``.
 
     With ``source_ids``, only the apps offering those sources are called.
     """
     wanted = None if source_ids is None else set(source_ids)
-    specs = [s for s in providers(SAVER)
+    specs = [s for s in providers(SAVER, mode)
              if wanted is None or any(f"{s.id}.{src.key}" in wanted for src in s.saver_sources or ())]
     convert = lambda s: partial(_saver_value, tuple(s.saver_sources or ()))  # noqa: E731
     out = {}

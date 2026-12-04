@@ -1,4 +1,6 @@
 """Apps that run in their own container, and what the broker let them do."""
+import uuid
+
 from django.db import models, transaction
 
 from . import conf
@@ -54,6 +56,15 @@ class AppInstall(models.Model):
     manifest = models.JSONField(null=True, blank=True)
     manifest_fetched_at = models.DateTimeField(null=True, blank=True)
     version_changed = models.DateTimeField(null=True, blank=True, help_text="When an update last changed the version.")
+    # Each install or update of the container is a new attempt: a finish or a
+    # manifest fetch for an older attempt never writes to this row.
+    install_attempt = models.UUIDField(default=uuid.uuid4)
+    # The supervisor's image ref the stored manifest was fetched from. Guests
+    # only see the app while it matches the running image (hub.guest_access).
+    manifest_image = models.CharField(max_length=300, null=True, blank=True)
+    # "Show to guests" ticked on the install screen, for that attempt only.
+    guest_opt_in = models.BooleanField(default=False)
+    guest_opt_in_attempt = models.UUIDField(null=True, blank=True)
     created = models.DateTimeField(auto_now_add=True)
     updated = models.DateTimeField(auto_now=True)
 

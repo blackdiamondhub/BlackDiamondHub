@@ -98,6 +98,9 @@ OPEN_APP_TOOL = "hub__open_app"
 ASSISTANT_APPS = "assistant_apps"
 DEFAULT_APPS = ("scenes", "fireplace")
 STATUS_TOOL = "hub__status"
+# A tool from an app this session can't use (hidden from guests, removed or
+# unknown): one answer for all, and a line the assistant can say as is.
+NOT_AVAILABLE = {"ok": False, "error": "not_available", "say": "Sorry, I can't help with that here."}
 
 _executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="hub-tool")
 # Tools hooks get their own pool so a listing never queues behind homepage
@@ -204,10 +207,16 @@ def chosen_apps():
     return {v for v in value if isinstance(v, str) and v}
 
 
-def usable_specs():
-    """The installed apps the assistant may use: allowlisted and not opted out."""
+def usable_specs(mode=None):
+    """The installed apps the assistant may use: allowlisted and not opted out
+    (and, with ``mode``, only those a viewer in that mode may use)."""
     chosen = chosen_apps()
-    return [s for s in plugins() if s.id in chosen and opted_in(s)]
+    specs = [s for s in plugins() if s.id in chosen and opted_in(s)]
+    if mode is None:
+        return specs
+    from .guest_access import visible
+
+    return visible(specs, mode)
 
 
 def _tools_value(result):
@@ -446,6 +455,9 @@ def catalog(mode, timeout=LIST_TIMEOUT, session=None):
     ``session`` bound to a screen also gets ``hub__open_app``.
     """
     specs = _current_specs()
+    from .guest_access import visible
+
+    specs = visible(specs, mode)
     labels = {s.id: quick.app_label(s) for s in specs}
     bar = quick.prefs()
     tooled = _tooled(specs, mode)
@@ -517,7 +529,7 @@ def listing(mode, timeout=LIST_TIMEOUT, session=None):
 def home_summary(mode):
     """A compact, model-friendly view of the homepage in ``mode``."""
     data = status.home_data(mode)
-    labels = {s.id: quick.app_label(s) for s in usable_specs()}
+    labels = {s.id: quick.app_label(s) for s in usable_specs(mode)}
     apps = []
     for plugin_id, st in sorted(data["status"].items()):
         if plugin_id not in labels:
@@ -635,7 +647,8 @@ def call(session, name, args, timeout=CALL_TIMEOUT):
     entry = catalog(mode, session=session).get(name) if isinstance(name, str) else None
     clean = None
     if entry is None:
-        answer = {"ok": False, "error": f"no tool {name!r} is available"}
+        # Hidden, missing or unknown: the same answer, so nothing is given away.
+        answer = dict(NOT_AVAILABLE)
     else:
         try:
             clean = validate_args(entry["parameters"], args)
@@ -690,8 +703,8 @@ def _page(session, entry, page):
 
 def _run(entry, args, mode, timeout, session=None):
     target = entry["target"]
-    if target[0] not in ("status", "open_app", "prefs") and target[1] not in {s.id for s in usable_specs()}:
-        return {"ok": False, "error": "that isn't available any more"}
+    if target[0] not in ("status", "open_app", "prefs") and target[1] not in {s.id for s in usable_specs(mode)}:
+        return dict(NOT_AVAILABLE)
     prefs = _prefs().for_app(session, mode, target[1]) if target[0] == "tool" and session else None
     if target[0] == "prefs":
         # A quick database read or write: runs here, not in the pool.
@@ -709,7 +722,7 @@ def _run(entry, args, mode, timeout, session=None):
         log.warning("assistant tool %s timed out", entry["name"])
         return {"ok": False, "error": "the tool took too long"}
     except (status.ShortcutNotFound, status.ActionNotFound):
-        return {"ok": False, "error": "that isn't available any more"}
+        return dict(NOT_AVAILABLE)
     except ToolError as exc:
         return {"ok": False, "error": str(exc)[:300] or "the tool failed"}
     except Exception:

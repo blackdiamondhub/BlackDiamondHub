@@ -13,7 +13,17 @@
  * kiosk app (BDHDisplay.screenId) for the voice assistant. The assistant's
  * pages come only to this connection, as single-use tickets: "show" pops the
  * page up like an alert, "open" goes to it (hub/assist.py). While the kiosk
- * says a conversation is on, the screensaver stays off. */
+ * says a conversation is on, the screensaver stays off.
+ *
+ * Who may see a pop-up is checked again after it shows (hub/alerts.py, #469):
+ * the page sends {type: 'sync', ids} every 20 s, when it (re)connects and when
+ * it comes back to the foreground, and closes any id the reply ('clear') names.
+ * Only a reply to a sync (reply: true) counts as one; a clear the hub pushes by
+ * itself closes what it names but doesn't move the deadline. Without a reply,
+ * a restricted pop-up (guest_ok false) closes 60 s after the later of the last
+ * reply and its own delivery, and any pop-up at 90 s: a timer set for exactly
+ * then (re-set on each show, reply and return to the foreground), with a 1 s
+ * check as a backstop. These closes are silent and nothing re-opens by itself. */
 (function () {
     'use strict';
     const isDisplay = () => window.innerWidth >= 1280;
@@ -22,6 +32,8 @@
     let root = null, current = null, closeTimer = null, closesAt = 0, kept = false, held = false, stopVoice = null;
     let talking = false;
     const SCREEN_KEY = 'bdh.screen', TICKET = /^[A-Za-z0-9_-]{16,64}$/;
+    const SYNC_MS = 20000, RESTRICTED_MS = 60000, ALL_MS = 90000;
+    let lastSync = Date.now(), deadlineTimer = null;
 
     function el(tag, cls) {
         const e = document.createElement(tag);
@@ -118,6 +130,8 @@
         }
         const same = current && current.key === alert.key && current.embed_url === alert.embed_url;
         current = alert;
+        // Delivered just now, so the hub checked its audience just now.
+        current.checked = Date.now();
         // A new alert chimes; repeats (another ring) stay quiet unless they ask to
         // resound, and the night window is always quiet.
         if ((!same || alert.resound) && !alert.quiet && !(saver && saver.isNight && saver.isNight())) sound(alert);
@@ -138,12 +152,15 @@
         if (!same) { setKept(false); held = false; root.classList.remove('held'); }
         // A repeat of a kept or held alert (e.g. another ring) leaves it open.
         if (!kept && !held) startTimer(Math.max(1, Math.min(600, alert.ttl || 60)), same);
+        armDeadline();
     }
 
     function close() {
         if (!root || !current) return;
         clearTimeout(closeTimer);
         closeTimer = null;
+        clearTimeout(deadlineTimer);
+        deadlineTimer = null;
         hush();
         current = null;
         setKept(false);
@@ -187,7 +204,8 @@
             location.assign(url + '?nav=1');
         } else if (msg.action === 'show') {
             show({app: 'hub', key: 'assist:' + String(msg.sid || ''), title: String(msg.title || ''),
-                  embed_url: url, ttl: msg.ttl || 120, quiet: true});
+                  embed_url: url, ttl: msg.ttl || 120, quiet: true,
+                  id: typeof msg.id === 'string' ? msg.id : undefined, guest_ok: msg.guest_ok === true});
         }
     }
 
@@ -209,6 +227,40 @@
         return p;
     }
 
+    /* Ask whether the open pop-up may still show (see the header). */
+    function sync() {
+        if (!ws || ws.readyState !== 1) return;
+        const ids = current && typeof current.id === 'string' ? [current.id] : [];
+        try { ws.send(JSON.stringify({type: 'sync', ids: ids})); } catch (err) { /* closing */ }
+    }
+
+    function cleared(msg) {
+        if (msg.reply === true) lastSync = Date.now();
+        if (current && typeof current.id === 'string' && Array.isArray(msg.ids)
+            && msg.ids.indexOf(current.id) >= 0) close();
+        armDeadline();
+    }
+
+    /* When the open pop-up must close without a sync reply (see the header). */
+    function dueAt() {
+        if (!current || typeof current.id !== 'string') return null;
+        const since = Math.max(lastSync, current.checked || 0);
+        return since + (current.guest_ok === true ? ALL_MS : RESTRICTED_MS);
+    }
+
+    /* No sync reply for a while: close what may not be ours to show any more. */
+    function deadline() {
+        const due = dueAt();
+        if (due !== null && Date.now() >= due) close();
+    }
+
+    function armDeadline() {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = null;
+        const due = dueAt();
+        if (due !== null) deadlineTimer = setTimeout(deadline, Math.max(0, due - Date.now()));
+    }
+
     function connect() {
         clearTimeout(retry);
         if (ws || !isDisplay()) return;
@@ -218,6 +270,7 @@
             backoff = 1000;
             ws.send(JSON.stringify({type: 'hello', screen: storedScreen(), kiosk: !!window.BDHDisplay,
                                     w: window.innerWidth, h: window.innerHeight}));
+            sync();
         };
         ws.onmessage = e => {
             let msg;
@@ -226,6 +279,7 @@
             else if (msg && msg.type === 'assist') assist(msg);
             else if (msg && msg.type === 'assist_end') conversation(false);
             else if (msg && msg.type === 'alert' && alertUrl(msg)) show(msg);
+            else if (msg && msg.type === 'clear') cleared(msg);
             else if (msg && msg.type === 'dismiss' && current
                 && current.app === msg.app && current.key === msg.key) close();
         };
@@ -261,6 +315,11 @@
         if (d.type === 'state' && typeof d.state === 'string') conversation(d.state !== 'idle');
         else if (d.type === 'conversation_end') conversation(false);
     });
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') { sync(); deadline(); armDeadline(); }
+    });
+    setInterval(sync, SYNC_MS);
+    setInterval(deadline, 1000);
     // isOpen: base.html holds an update reload while a pop-up is showing.
     window.BDHAlerts = {show, close, keepOpen, isOpen: () => !!current};
     connect();

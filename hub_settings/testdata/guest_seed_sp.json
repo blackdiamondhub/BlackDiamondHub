@@ -1,0 +1,649 @@
+{
+ "assistant_apps": [
+  "device_control",
+  "fireplace",
+  "lift_status",
+  "snow_report",
+  "timers",
+  "weather",
+  "shuttle",
+  "wifi",
+  "restaurants",
+  "sunpeaks_events",
+  "radiant",
+  "speakers",
+  "gemstone",
+  "stays"
+ ],
+ "installs": [
+  {
+   "app_id": "announcements",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "shortcuts",
+     "run_shortcut"
+    ],
+    "id": "announcements",
+    "kind": "app",
+    "tiles": []
+   },
+   "manifest_fetched_at": "2026-12-04T10:05:41.977998+00:00",
+   "runtime": "container",
+   "version": "2.1.0b5",
+   "version_changed": "2026-12-04T10:05:34.407131+00:00"
+  },
+  {
+   "app_id": "arctic",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [],
+    "id": "arctic",
+    "kind": "connector",
+    "tiles": []
+   },
+   "manifest_fetched_at": "2026-12-03T01:35:20.413491+00:00",
+   "runtime": "container",
+   "version": "0.1.0b2",
+   "version_changed": null
+  },
+  {
+   "app_id": "cameras",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "status"
+    ],
+    "id": "cameras",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "more",
+      "title": "Cameras",
+      "url": "/cameras/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-03T10:05:09.229808+00:00",
+   "runtime": "container",
+   "version": "2.8.0b14",
+   "version_changed": "2026-12-03T10:04:55.313113+00:00"
+  },
+  {
+   "app_id": "device_control",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "status",
+     "shortcuts",
+     "run_shortcut",
+     "tools",
+     "run_tool"
+    ],
+    "id": "device_control",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "lodge",
+      "title": "Controls",
+      "url": "/device_control/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-02T03:06:43.079886+00:00",
+   "runtime": "container",
+   "version": "2.6.0b4",
+   "version_changed": "2026-12-02T03:06:35.964851+00:00"
+  },
+  {
+   "app_id": "feedback",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [],
+    "id": "feedback",
+    "kind": "app",
+    "tiles": []
+   },
+   "manifest_fetched_at": "2026-12-02T02:11:47.976104+00:00",
+   "runtime": "container",
+   "version": "1.0.1b1",
+   "version_changed": "2026-12-02T00:10:43.402617+00:00"
+  },
+  {
+   "app_id": "fireplace",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "status",
+     "shortcuts",
+     "run_shortcut",
+     "tools",
+     "run_tool"
+    ],
+    "id": "fireplace",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "lodge",
+      "title": "Fireplace",
+      "url": "/fireplace/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-02T02:10:25.866941+00:00",
+   "runtime": "container",
+   "version": "1.2.0b5",
+   "version_changed": "2026-12-02T00:58:43.424875+00:00"
+  },
+  {
+   "app_id": "frame",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "status",
+     "occupancy",
+     "occupancy_status"
+    ],
+    "id": "frame",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "lodge",
+      "title": "Frame TV",
+      "url": "/frame/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-02T02:12:33.783533+00:00",
+   "runtime": "container",
+   "version": "1.0.0b26",
+   "version_changed": "2026-12-01T19:47:10.970789+00:00"
+  },
+  {
+   "app_id": "gemstone",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "status",
+     "tools",
+     "run_tool"
+    ],
+    "id": "gemstone",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "lodge",
+      "title": "Gemstone",
+      "url": "/gemstone/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-02T02:10:12.582917+00:00",
+   "runtime": "container",
+   "version": "0.2.0b3",
+   "version_changed": "2026-12-02T00:58:52.157776+00:00"
+  },
+  {
+   "app_id": "hub_calendar",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "status"
+    ],
+    "id": "hub_calendar",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "lodge",
+      "title": "Calendar",
+      "url": "/calendar/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-04T10:05:50.644524+00:00",
+   "runtime": "container",
+   "version": "2.4.0b1",
+   "version_changed": "2026-12-04T10:05:41.992706+00:00"
+  },
+  {
+   "app_id": "lift_status",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "status",
+     "tools",
+     "run_tool"
+    ],
+    "id": "lift_status",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "mountain",
+      "title": "Lift Status",
+      "url": "/lift_status/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-02T02:08:56.121307+00:00",
+   "runtime": "container",
+   "version": "2.1.0b2",
+   "version_changed": "2026-12-02T00:10:50.280704+00:00"
+  },
+  {
+   "app_id": "radiant",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "status",
+     "tools",
+     "run_tool"
+    ],
+    "id": "radiant",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "lodge",
+      "title": "Radiant Heat",
+      "url": "/radiant/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-02T02:08:11.724986+00:00",
+   "runtime": "container",
+   "version": "2.1.0b3",
+   "version_changed": "2026-12-02T00:59:04.653636+00:00"
+  },
+  {
+   "app_id": "restaurants",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "status",
+     "tools",
+     "run_tool"
+    ],
+    "id": "restaurants",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "mountain",
+      "title": "Restaurants",
+      "url": "/restaurants/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-02T02:08:44.577368+00:00",
+   "runtime": "container",
+   "version": "2.1.0b3",
+   "version_changed": "2026-12-02T00:59:11.372382+00:00"
+  },
+  {
+   "app_id": "rheem_hpwh",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [],
+    "id": "rheem_hpwh",
+    "kind": "connector",
+    "tiles": []
+   },
+   "manifest_fetched_at": "2026-12-02T23:19:51.140327+00:00",
+   "runtime": "container",
+   "version": "0.1.0b3",
+   "version_changed": "2026-12-02T23:19:35.947295+00:00"
+  },
+  {
+   "app_id": "sentinel",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [],
+    "id": "sentinel",
+    "kind": "app",
+    "tiles": []
+   },
+   "manifest_fetched_at": "2026-12-02T02:09:56.711279+00:00",
+   "runtime": "container",
+   "version": "0.1.0b4",
+   "version_changed": "2026-12-02T00:59:11.678290+00:00"
+  },
+  {
+   "app_id": "shuttle",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "status",
+     "tools",
+     "run_tool"
+    ],
+    "id": "shuttle",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "mountain",
+      "title": "Shuttle",
+      "url": "/shuttle/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-02T02:11:37.100504+00:00",
+   "runtime": "container",
+   "version": "2.2.0b3",
+   "version_changed": "2026-12-02T00:10:57.183283+00:00"
+  },
+  {
+   "app_id": "snow_report",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "status",
+     "tools",
+     "run_tool"
+    ],
+    "id": "snow_report",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "mountain",
+      "title": "Mountain Conditions",
+      "url": "/snow_report/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-02T02:08:23.150537+00:00",
+   "runtime": "container",
+   "version": "3.3.0b2",
+   "version_changed": "2026-12-02T00:11:04.410402+00:00"
+  },
+  {
+   "app_id": "speakers",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "status",
+     "run_action",
+     "tools",
+     "run_tool"
+    ],
+    "id": "speakers",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "lodge",
+      "title": "Speakers",
+      "url": "/speakers/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-02T02:09:46.569384+00:00",
+   "runtime": "container",
+   "version": "3.3.0b4",
+   "version_changed": "2026-12-02T00:59:18.586132+00:00"
+  },
+  {
+   "app_id": "stays",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "stay",
+     "card",
+     "tools",
+     "run_tool"
+    ],
+    "id": "stays",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin"
+      ],
+      "section": "more",
+      "title": "Stays",
+      "url": "/stays/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-02T03:06:59.716183+00:00",
+   "runtime": "container",
+   "version": "3.0.0b6",
+   "version_changed": "2026-12-02T03:06:52.645998+00:00"
+  },
+  {
+   "app_id": "sunpeaks_events",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "status",
+     "tools",
+     "run_tool"
+    ],
+    "id": "sunpeaks_events",
+    "kind": "app",
+    "tiles": []
+   },
+   "manifest_fetched_at": "2026-12-02T02:09:09.138014+00:00",
+   "runtime": "container",
+   "version": "1.2.0b2",
+   "version_changed": "2026-12-02T00:11:11.611215+00:00"
+  },
+  {
+   "app_id": "sunpeaks_webcams",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [],
+    "id": "sunpeaks_webcams",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "mountain",
+      "title": "Webcams",
+      "url": "/sunpeaks_webcams/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-02T02:07:38.960987+00:00",
+   "runtime": "container",
+   "version": "2.1.0b2",
+   "version_changed": "2026-12-02T00:11:21.933102+00:00"
+  },
+  {
+   "app_id": "timers",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "status",
+     "shortcuts",
+     "run_shortcut",
+     "run_action",
+     "tools",
+     "run_tool"
+    ],
+    "id": "timers",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "lodge",
+      "title": "Timers",
+      "url": "/timers/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-04T10:05:58.013129+00:00",
+   "runtime": "container",
+   "version": "2.2.0b1",
+   "version_changed": "2026-12-04T10:05:50.657432+00:00"
+  },
+  {
+   "app_id": "vacation_mode",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [],
+    "id": "vacation_mode",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin"
+      ],
+      "section": "more",
+      "title": "Vacation Mode",
+      "url": "/vacation_mode/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-02T02:12:09.911745+00:00",
+   "runtime": "container",
+   "version": "2.0.2b1",
+   "version_changed": "2026-12-01T19:48:19.560628+00:00"
+  },
+  {
+   "app_id": "voice",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [],
+    "id": "voice",
+    "kind": "app",
+    "tiles": []
+   },
+   "manifest_fetched_at": "2026-12-02T22:17:41.115622+00:00",
+   "runtime": "container",
+   "version": "0.3.0b11",
+   "version_changed": "2026-12-02T22:17:26.805516+00:00"
+  },
+  {
+   "app_id": "weather",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "status",
+     "tools",
+     "run_tool"
+    ],
+    "id": "weather",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "more",
+      "title": "Weather",
+      "url": "/weather/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-04T10:06:04.737433+00:00",
+   "runtime": "container",
+   "version": "2.1.0b4",
+   "version_changed": "2026-12-04T10:05:58.027896+00:00"
+  },
+  {
+   "app_id": "wifi",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "tools",
+     "run_tool"
+    ],
+    "id": "wifi",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "more",
+      "title": "WiFi",
+      "url": "/wifi/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-02T02:08:02.097822+00:00",
+   "runtime": "container",
+   "version": "2.3.0b2",
+   "version_changed": "2026-12-02T00:11:42.134779+00:00"
+  }
+ ],
+ "quick": null
+}

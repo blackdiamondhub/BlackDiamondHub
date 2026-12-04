@@ -40,6 +40,20 @@ CAM_RGB = (30, 90, 160)
 # Hub requests that refresh (or bypass) the trust window for the app.
 APP_TRAFFIC = re.compile(rf"/_broker/|/apps/{APP_ID}[/?]|supervisor/apps/{APP_ID}/")
 
+# The suite browses as a signed-in admin (run_stack.sh makes the session):
+# guests only get the apps an admin shared with them (#469), and the fixture
+# apps aren't shared. test_guest_gate covers what guests get.
+SESSION = ENV.get("HUB_SESSION", "")
+HTTP = requests.Session()
+if SESSION:
+    HTTP.headers["Cookie"] = f"sessionid={SESSION}"
+
+
+def sign_in(driver):
+    """Give ``driver`` the admin session; cookies ignore the port, so app ports get it too."""
+    if SESSION:
+        driver.execute_cdp_cmd("Network.enable", {})
+        driver.execute_cdp_cmd("Network.setCookie", {"name": "sessionid", "value": SESSION, "url": HUB})
 
 
 def poll(what, check, timeout, interval=1.0):
@@ -61,7 +75,7 @@ def poll(what, check, timeout, interval=1.0):
 
 def get(url, **kwargs):
     kwargs.setdefault("timeout", 60)
-    return requests.get(urljoin(HUB, url), **kwargs)
+    return HTTP.get(urljoin(HUB, url), **kwargs)
 
 
 def container():
@@ -119,7 +133,7 @@ def assert_probe_cam(url, resp=None):
 def open_app():
     """GET the app's page through the hub's proxy port, riding out the "Starting…" page."""
     def ok():
-        resp = requests.get(APP + PAGE, timeout=60)
+        resp = HTTP.get(APP + PAGE, timeout=60)
         if resp.status_code == 503:
             return None
         assert resp.status_code == 200, resp.status_code
@@ -193,6 +207,7 @@ def test_shell_page_shows_the_app():
     # test is about the hub and the app, so keep third-party hosts out of it.
     driver.execute_cdp_cmd("Network.enable", {})
     driver.execute_cdp_cmd("Network.setBlockedURLs", {"urls": ["*cdn.jsdelivr.net*", "*cdnjs.cloudflare.com*"]})
+    sign_in(driver)
     try:
         driver.get(urljoin(HUB, f"/apps/{APP_ID}{PAGE}"))
         frame = WebDriverWait(driver, 30).until(EC.presence_of_element_located((By.TAG_NAME, "iframe")))
@@ -207,6 +222,153 @@ def test_shell_page_shows_the_app():
         raise
     finally:
         driver.quit()
+
+
+def as_guest(url, **kwargs):
+    """A request with no session: a guest."""
+    kwargs.setdefault("timeout", 60)
+    return requests.get(urljoin(HUB, url), **kwargs)
+
+
+def share(on):
+    manage(f"from hub import guest_access; guest_access.share({APP_ID!r}, {bool(on)!r}, by='e2e')")
+
+
+def _ws_session(path, timeout):
+    """Open ``path`` on the app port as a guest browser would (Origin, no
+    cookie). ``{"refused": status}`` if the handshake is refused, else
+    ``{"first": text}``; with ``timeout``, the probe is then hidden from guests
+    and ``"code"``/``"closed_after"`` say how the hub closed the open socket."""
+    import asyncio
+
+    import aiohttp
+
+    async def run():
+        url = APP.replace("http", "ws", 1) + path
+        async with aiohttp.ClientSession() as session:
+            try:
+                ws = await session.ws_connect(url, origin=APP, timeout=10)
+            except aiohttp.WSServerHandshakeError as exc:
+                return {"refused": exc.status}
+            if path.endswith("/echo"):
+                await ws.send_str("hi")
+            first = await ws.receive(timeout=10)
+            out = {"first": first.data if first.type == aiohttp.WSMsgType.TEXT else None}
+            if timeout:
+                if out["first"] is not None:
+                    # Unshare while the socket is open; the hub must close it.
+                    await asyncio.to_thread(share, False)
+                    started = time.monotonic()
+                    while True:
+                        msg = await ws.receive(timeout=timeout)
+                        if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED):
+                            break
+                    out["closed_after"] = time.monotonic() - started
+                    out["code"] = ws.close_code
+            await ws.close()
+            return out
+
+    return asyncio.run(run())
+
+
+def test_guest_gate():
+    """Without a session (a guest), the unshared probe is gone everywhere."""
+    shell = f"/apps/{APP_ID}{PAGE}"
+    assert as_guest(shell).status_code == 404
+    assert as_guest(APP + PAGE).status_code == 404
+    assert as_guest(APP + "/_bdh/push/info").status_code == 404
+    assert TILE_TITLE not in as_guest("/").text
+    assert as_guest(f"/apps/{APP_ID}/_raw/{APP_ID}/bg.png").status_code == 404
+    saver = as_guest("/display/api/saver/").json()
+    assert not [layer for layer in saver.get("layers") or () if layer["id"].startswith(APP_ID + ".")]
+    # A hidden app's sockets are refused before accept, like a missing app's.
+    assert _ws_session(f"/{APP_ID}/echo", timeout=0) == {"refused": 403}
+    assert _ws_session("/_bdh/push", timeout=0) == {"refused": 403}
+
+
+class TestSharedWithGuests:
+    """The probe shared with guests: everything an anonymous visitor (a guest
+    screen) uses works for real, through the real stack (R-7): the iframe, the
+    saver's media, the app's websocket and push. The last test hides it again
+    with a guest socket open."""
+
+    @pytest.fixture(scope="class", autouse=True)
+    def shared(self):
+        share(True)
+        poll("guests to get the shared probe",
+             lambda: as_guest(f"/apps/{APP_ID}{PAGE}").status_code == 200, 30, interval=2)
+        yield
+        share(False)
+        poll("guests to lose the probe again",
+             lambda: as_guest(f"/apps/{APP_ID}{PAGE}").status_code == 404, 30, interval=2)
+
+    def test_tile_and_app_port(self):
+        poll("the probe tile for guests", lambda: TILE_TITLE in as_guest("/").text, 30, interval=2)
+
+        def page():
+            resp = as_guest(APP + PAGE)
+            if resp.status_code == 503:   # "Starting…" while it wakes; must end in 200
+                return None
+            assert resp.status_code == 200, resp.status_code
+            return resp
+        resp = poll("the probe page for a guest", page, timeout=120)
+        assert 'id="probe-header"' in resp.text
+        assert resp.headers["Cache-Control"].startswith("private, no-cache")
+
+    def test_iframe_renders_for_a_guest(self):
+        try:
+            from selenium import webdriver
+            from selenium.webdriver.common.by import By
+            from selenium.webdriver.support import expected_conditions as EC
+            from selenium.webdriver.support.ui import WebDriverWait
+        except ImportError:
+            pytest.skip("selenium not installed")
+        opts = webdriver.ChromeOptions()
+        for arg in ("--headless=new", "--no-sandbox", "--disable-dev-shm-usage", "--window-size=1280,800"):
+            opts.add_argument(arg)
+        driver = webdriver.Chrome(options=opts)
+        driver.set_page_load_timeout(60)
+        driver.execute_cdp_cmd("Network.enable", {})
+        driver.execute_cdp_cmd("Network.setBlockedURLs", {"urls": ["*cdn.jsdelivr.net*", "*cdnjs.cloudflare.com*"]})
+        try:
+            driver.get(urljoin(HUB, f"/apps/{APP_ID}{PAGE}"))
+            frame = WebDriverWait(driver, 30).until(EC.presence_of_element_located((By.TAG_NAME, "iframe")))
+            driver.switch_to.frame(frame)
+            header = WebDriverWait(driver, 120).until(EC.visibility_of_element_located((By.ID, "probe-header")))
+            assert header.text == TILE_TITLE
+            driver.switch_to.default_content()
+            driver.save_screenshot(str(ARTIFACTS / "shell-guest.png"))
+        except Exception:
+            driver.save_screenshot(str(ARTIFACTS / "shell-guest-failed.png"))
+            raise
+        finally:
+            driver.quit()
+
+    def test_saver_media_for_a_guest(self):
+        def with_cam():
+            body = as_guest("/display/api/saver/").json()
+            return body if body.get("layers") else None
+        cam = probe_cam(poll("the guest saver to list the probe cam", with_cam, timeout=90, interval=2))
+        resp = as_guest(cam["url"])
+        assert_probe_cam(cam["url"], resp)
+        assert resp.headers["Cache-Control"].startswith("private, no-cache")
+
+    def test_websocket_and_push_for_a_guest(self):
+        assert as_guest(APP + "/_bdh/push/info").status_code == 200
+        echo = poll("the probe's websocket for a guest",
+                    lambda: (r := _ws_session(f"/{APP_ID}/echo", timeout=0)).get("first") and r, 120, interval=3)
+        assert echo["first"] == "guest:hi"
+        push = _ws_session("/_bdh/push", timeout=0)
+        hello = json.loads(push["first"])
+        assert hello["t"] == "hello" and hello["patterns"] == [f"{APP_ID}/#"], hello
+
+    def test_hiding_closes_an_open_guest_socket(self):
+        # guest_access.RECHECK_EVERY (15 s) plus margin; 4403 after accept.
+        got = _ws_session(f"/{APP_ID}/echo", timeout=40)
+        assert got["first"] == "guest:hi"
+        assert got["code"] == 4403, got
+        assert got["closed_after"] < 25, got
+        assert as_guest(f"/apps/{APP_ID}{PAGE}").status_code == 404
 
 
 # --- (a) every image URL the hub hands out is an image --------------------------
