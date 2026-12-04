@@ -99,7 +99,9 @@ def _authorize(install, identity):
         raise Down(str(exc)) from exc
     if resp.status_code == 404:
         return None
-    if resp.status_code == 403:
+    if 400 <= resp.status_code < 500:
+        # Any other 4xx (401, 403, 429...) is the app saying no: a refusal,
+        # not an outage. Only 5xx and transport errors are Down.
         return []
     if resp.status_code != 200:
         raise Down(f"HTTP {resp.status_code}")

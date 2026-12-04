@@ -58,6 +58,8 @@ def landing_page(request):
         'hub_imperial': units().imperial,
         # The title-bar voice assistant switch; None hides it (no voice app).
         'hub_assistant': assistant_switch.for_page(),
+        # The word the voice app listens for, as the UX-2 wake line reads it ("" unknown).
+        'hub_wake': assistant_switch.wake_phrase(),
         # What this viewer may see; the page drops tiles when it changes (#469).
         'hub_view_sig': view_signature(mode),
     }

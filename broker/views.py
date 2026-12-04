@@ -271,12 +271,13 @@ def raw(request, app_id, path):
 
     ident = visitor.for_request(request)
     if static:
-        # Round 3, item 3: the hub's copy is served to every visitor, so it is
-        # only ever fetched as nobody. Bytes the app chose for staff are never
-        # stored, and a guest can't be given them.
-        from hub.modes import resolve_mode
+        # Round 3, item 3 (and its delta): the hub's copy is served to every
+        # visitor, so it is only ever fetched as an anonymous guest: no user,
+        # not staff, mode guest. Bytes the app chose for staff or for the admin
+        # mode are never stored, and a guest can't be given them.
+        from hub.plugins import GUEST
 
-        ident = visitor.identity(None, resolve_mode(request), "", request.get_host())
+        ident = visitor.identity(None, GUEST, "", request.get_host())
 
     def fetch():
         headers = signed_headers(remote._token(install), "GET", full, identity=ident)

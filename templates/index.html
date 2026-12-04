@@ -492,7 +492,7 @@
             aria-label="{% if hub_assistant.enabled %}Voice assistant on. Tap to turn it off{% else %}Voice assistant off. Tap to turn it on{% endif %}">
         <i class="fas fa-microphone va-on" aria-hidden="true"></i><i class="fas fa-microphone-slash va-off" aria-hidden="true"></i>
         <span class="va-text">Voice assistant
-            <small class="va-on">Listening for “Hey Juniper”</small><small class="va-off">Off, not listening</small></span>
+            <small class="va-on">{% if hub_wake %}Listening for “{{ hub_wake }}”{% else %}Listening{% endif %}</small><small class="va-off">Off, not listening</small></span>
         <span class="va-sw" aria-hidden="true"></span>
     </button>
     {% endif %}

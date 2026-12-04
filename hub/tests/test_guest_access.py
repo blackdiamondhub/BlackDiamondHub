@@ -21,6 +21,7 @@ from hub.plugins import ADMIN, GUEST
 from hub_settings.models import GuestShares
 
 SUPERVISOR = {"BDH_SUPERVISOR_SOCKET": "/run/test.sock", "BDH_SUPERVISOR_TOKEN": "t" * 64}
+REAL_ENABLED = supervisor.enabled  # some classes patch it; this reads the settings
 ADMIN_ONLY_TILE = [{"title": "Cams", "url": "/cams/", "url_name": "x", "icon": "", "section": "lodge",
                     "modes": ["admin"]}]
 
@@ -456,6 +457,42 @@ class FetchManifestTests(GuestTestCase):
             with self.assertRaises(remote.Stale):
                 remote.fetch_manifest(self.install)
         self.assertIsNone(AppInstall.objects.get().manifest)
+
+    def test_r3d_missing_supervisor_config_fetch_writes_nothing_and_keeps_the_opt_in(self):
+        """Round 3 delta, item 3: a catalog container is never treated as
+        unmanaged because the supervisor is off or half-configured. The fetch
+        is unverified: no stored field changes and the install opt-in is not
+        used up. A genuinely external app is still unmanaged (control)."""
+        self.served = manifest(id="cams", permissions=["alerts"], network="lan", lifecycle="always",
+                               memory_mb=200)
+        before = self.unchanged()
+        self.assertTrue(before["guest_opt_in"])
+        cases = {
+            "neither": {"BDH_SUPERVISOR_SOCKET": "", "BDH_SUPERVISOR_TOKEN": ""},
+            "socket only": {"BDH_SUPERVISOR_SOCKET": "/run/test.sock", "BDH_SUPERVISOR_TOKEN": ""},
+            "token only": {"BDH_SUPERVISOR_SOCKET": "", "BDH_SUPERVISOR_TOKEN": "t" * 64},
+        }
+        for name, conf in cases.items():
+            with self.subTest(name), override_settings(**conf), \
+                    mock.patch.object(supervisor, "enabled", new=REAL_ENABLED), \
+                    mock.patch.object(supervisor, "get_app") as get_app:
+                self.assertFalse(supervisor.enabled())
+                self.assertIsNone(remote.running_image(self.install))
+                with self.assertRaises(remote.Unverified):
+                    remote.fetch_manifest(self.install)
+                get_app.assert_not_called()
+                self.assertEqual(self.unchanged(), before)
+                self.assertEqual(guest_access.saved()[0], [])
+        # Control: an external app (not a supervisor container) is unmanaged.
+        AppInstall.objects.filter(pk=self.install.pk).update(runtime=AppInstall.EXTERNAL)
+        self.install.refresh_from_db()
+        with override_settings(BDH_SUPERVISOR_SOCKET="", BDH_SUPERVISOR_TOKEN=""), \
+                mock.patch.object(supervisor, "enabled", new=REAL_ENABLED):
+            self.assertEqual(remote.running_image(self.install), "")
+            remote.fetch_manifest(self.install)
+        row = AppInstall.objects.get(pk=self.install.pk)
+        self.assertIsNotNone(row.manifest)
+        self.assertIsNone(row.manifest_image)
 
 
 @override_settings(**SUPERVISOR)

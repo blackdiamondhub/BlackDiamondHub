@@ -729,18 +729,24 @@ class R3NoStoreTests(GateTestCase):
         self.assertEqual((first.content, second.content, third.content), (b"old", b"new", b"old"))
 
     def test_r3_raw_cache_primed_as_staff_never_serves_staff_bytes_to_a_guest(self):
-        """Round 3, item 3: the app answers staff and nobody differently. A
-        staff visitor primes the hub's copy first; a guest then gets the bytes
-        fetched as nobody, never the staff ones."""
+        """Round 3, item 3 and its delta: the app answers by signed mode and by
+        staff flag. A staff visitor (admin mode) primes the hub's copy first; a
+        guest then gets the bytes fetched as an anonymous guest (mode guest, no
+        user, not staff), never ones chosen for staff or for the admin mode."""
         set_shared("cams")
         url = "/apps/cams/_raw/static/cams/icon.svg"
         fetched_as = []
 
         def answer(upstream_url, headers=None, **kw):
             ident = verify(token_for(self.install), "GET", "/static/cams/icon.svg", headers)
-            staff = bool(ident.get("staff"))
-            fetched_as.append("staff" if staff else ("user" if "u" in ident else "nobody"))
-            return self.raw_reply(b"STAFF-ONLY" if staff else b"for-everyone")
+            fetched_as.append((ident.get("mode"), ident.get("u"), bool(ident.get("staff"))))
+            if ident.get("staff"):
+                return self.raw_reply(b"STAFF-ONLY")
+            if ident.get("mode") != "guest":
+                return self.raw_reply(b"ADMIN-MODE-ONLY")
+            if "u" in ident:
+                return self.raw_reply(b"SIGNED-IN-ONLY")
+            return self.raw_reply(b"for-everyone")
 
         with mock.patch("broker.views.requests.get", side_effect=answer):
             primed = self.client.get(url)  # as staff (setUp)
@@ -749,8 +755,10 @@ class R3NoStoreTests(GateTestCase):
         self.assertEqual(primed.status_code, 200)
         self.assertEqual(guest.status_code, 200)
         self.assertEqual(guest.content, b"for-everyone")
-        self.assertNotIn(b"STAFF-ONLY", primed.content + guest.content)
-        self.assertEqual(fetched_as, ["nobody"], "one fetch, as nobody; the guest got the copy")
+        for other in (b"STAFF-ONLY", b"ADMIN-MODE-ONLY", b"SIGNED-IN-ONLY"):
+            self.assertNotIn(other, primed.content + guest.content)
+        self.assertEqual(fetched_as, [("guest", None, False)],
+                         "one fetch, as an anonymous guest; the guest got the copy")
 
 
 @override_settings(ALLOWED_HOSTS=[HOST, "testserver"], HUB_ADMIN_STAY_USER="household")

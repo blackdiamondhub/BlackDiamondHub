@@ -557,6 +557,71 @@ class UXHomeTests(SurfaceTestCase):
             self.admin()
             self.assertNotContains(self.client.get("/"), 'id="hub-empty"')
 
+    # Every wake word the voice app offers, by label or id. None may be written
+    # into the hub's own templates or scripts; each page names the configured one.
+    WAKE_WORDS = re.compile(r"hey[\s_-]*(juniper|jarvis|mycroft)|\balexa\b", re.I)
+
+    def test_ux2_no_wake_word_is_hardcoded_in_any_hub_template_or_script(self):
+        from django.apps import apps as registry
+        from django.conf import settings
+
+        base = Path(settings.BASE_DIR).resolve()
+        roots = [Path(d) for t in settings.TEMPLATES for d in t.get("DIRS", ())]
+        roots += [Path(d) for d in settings.STATICFILES_DIRS]
+        for config in registry.get_app_configs():
+            for sub in ("templates", "static"):
+                path = Path(config.path) / sub
+                if path.resolve().is_relative_to(base):  # the hub's code, not installed packages
+                    roots.append(path)
+        checked, found = 0, []
+        for root in roots:
+            for path in root.rglob("*"):
+                if path.suffix not in (".html", ".js", ".txt") or "site-packages" in path.parts:
+                    continue
+                checked += 1
+                text = path.read_text(errors="ignore")
+                # "Alexa speaks the text" is Amazon's speakers on the Speech page, not a wake word.
+                text = text.replace("Alexa speaks", "")
+                found += [f"{path.relative_to(base)}: {m.group(0)}" for m in self.WAKE_WORDS.finditer(text)]
+        self.assertGreater(checked, 20, "the scan found the hub's templates")
+        self.assertEqual(found, [], "a wake word is hardcoded; read it with assistant_switch.wake_phrase()")
+
+    def test_ux2_every_page_names_the_configured_wake_word(self):
+        """Set to Alexa: the home switch (guest and admin), the empty guest
+        home and Settings -> Voice assistant say "Alexa" and no other word.
+        With no word the hub can read, they name none (never a fallback)."""
+        from BlackDiamondHub import views
+
+        self.with_voice(self.voice_spec())
+        AppSetting.objects.update_or_create(app_id="voice", key="wake_word", defaults={"value": "alexa"})
+
+        def words(html):
+            return {m.group(0).lower() for m in self.WAKE_WORDS.finditer(html)}
+
+        def pages():
+            guest = Client()
+            out = {"guest home": guest.get("/").content.decode()}
+            with mock.patch.object(views, "tiles_for_mode", return_value=[]), \
+                    mock.patch.object(views, "lodge_card", return_value=None):
+                out["empty guest home"] = guest.get("/").content.decode()
+            self.client.force_login(User.objects.get_or_create(username="stefan", defaults={"is_staff": True})[0])
+            out["admin home"] = self.client.get("/").content.decode()
+            out["settings"] = self.client.get(reverse("hub_settings_assistant")).content.decode()
+            return out
+
+        for name, html in pages().items():
+            with self.subTest(name):
+                self.assertEqual(words(html), {"alexa"})
+        self.assertIn("Listening for “Alexa”", pages()["guest home"])
+        self.assertIn("Turn the “Alexa” assistant on or off", pages()["settings"])
+
+        AppSetting.objects.update_or_create(app_id="voice", key="wake_word", defaults={"value": "nonsense"})
+        for name, html in pages().items():
+            with self.subTest(f"{name}, unreadable"):
+                self.assertEqual(words(html), set())
+        self.assertIn('<small class="va-on">Listening</small>', pages()["guest home"])
+        self.assertIn("Turn the assistant on or off", pages()["settings"])
+
 
 class UXQuickActionsTests(SurfaceTestCase):
     """UX 6: a hidden app's Guest box shows what guests get and keeps the saved choice."""

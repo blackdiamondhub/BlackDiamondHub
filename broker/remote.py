@@ -298,15 +298,20 @@ def _requested(install, manifest):
 
 
 def running_image(install):
-    """The image the supervisor runs for ``install``'s version right now: "" when
-    the supervisor doesn't run it (no supervisor, an external app), None when it
-    can't be told (installing, mid-upgrade, another version, supervisor down)."""
+    """The image the supervisor runs for ``install``'s version right now: "" for
+    a genuinely external app (not a container the supervisor runs), None when
+    it can't be told (installing, mid-upgrade, another version, supervisor
+    down, or the supervisor off or half-configured for a catalog container:
+    that fails closed rather than passing as unmanaged)."""
     from hub import guest_access
 
     from . import supervisor
 
-    if not getattr(install, "is_container", False) or not supervisor.enabled():
+    if not getattr(install, "is_container", False):
         return ""
+    if not supervisor.enabled():
+        log.info("%s: image not verified: the supervisor is not configured", install.app_id)
+        return None
     try:
         view = supervisor.get_app(install.app_id)
     except supervisor.SupervisorError as exc:
