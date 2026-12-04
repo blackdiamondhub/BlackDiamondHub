@@ -47,6 +47,18 @@
     .gv-card .hst-row { min-height: 68px; cursor: pointer; margin: 0; }
     .gv-card .hst-row.locked { cursor: default; }
     .gv-card .lock { color: var(--dim); font-size: 18px; width: 58px; text-align: center; }
+    /* The unsaved-changes bar (about 88 px from the bottom edge) must not cover the last row. */
+    #gv-form { padding-bottom: 104px; }
+    /* A row reached from an app's Manage page (#app-<id>) is pointed out for 2 s. */
+    .gv-app.is-target, .gv-lock.is-target { animation: gv-target 2s ease-out; }
+    @keyframes gv-target { 0%, 60% { background: rgba(91,164,230,.18); } 100% { background: transparent; } }
+    @media (max-width: 600px) {
+        /* Title and subtitle get the full width; the buttons go on their own row. */
+        #gv-form .hst-head { flex-wrap: wrap; }
+        #gv-form .hst-head > div:first-child { flex: 1 1 100%; }
+        #gv-form .hst-head .act { margin-left: 0; }
+        #gv-form .hst-head .act .hst-btn { white-space: nowrap; min-height: 48px; }
+    }
     @media (max-width: 760px) {
         .gv-row { padding: 8px 6px 8px 16px; gap: 12px; }
         .gv-row img, .gv-row .ph { width: 36px; height: 36px; }

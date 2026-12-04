@@ -27,7 +27,7 @@ from hub import guest_access
 from hub.tests.test_tools import PLUGINS
 from hub_settings import store as hub_store
 from hub_settings.models import GuestShares
-from tests.selenium_helpers import SeleniumTestCase, wait_for_paint
+from tests.selenium_helpers import SeleniumTestCase, login_via_browser, wait_for_paint
 
 
 def set_shared(*ids):
@@ -121,11 +121,120 @@ class ShellTeardownTest(SeleniumTestCase):
         self.assertTrue(self.browser.find_elements(*self.FRAME))
         self.assertFalse(self.browser.find_elements(*self.GONE))
 
+    def test_r7_failed_access_retries_then_tears_down(self):
+        # The view changes, but the app check fails once (a blip): the page
+        # stays, and the very next poll (same signature, no foreground event)
+        # asks again and tears it down.
+        self.open_shell()
+        self.browser.execute_script(
+            "window.__realFetch = window.fetch; window.__failed = 0;"
+            "window.fetch = function (url, opts) {"
+            "  if (String(url).indexOf('/_access') !== -1 && window.__failed === 0) {"
+            "    window.__failed = 1; return Promise.reject(new Error('blip')); }"
+            "  return window.__realFetch(url, opts); };")
+        set_shared("timers")
+        self.poll()
+        self.assertEqual(self.browser.execute_script("return window.__failed"), 1)
+        self.assertTrue(self.browser.find_elements(*self.FRAME))
+        self.poll()
+        WebDriverWait(self.browser, 10).until(EC.visibility_of_element_located(self.GONE))
+        self.assertFalse(self.browser.find_elements(*self.FRAME))
+
     def test_coming_back_to_the_foreground_rechecks(self):
         self.open_shell()
         set_shared("timers")
         self.browser.execute_script("document.dispatchEvent(new Event('visibilitychange'))")
         WebDriverWait(self.browser, 10).until(EC.visibility_of_element_located(self.GONE))
+
+
+@tag("selenium")
+class BrowserCacheTest(SeleniumTestCase):
+    """R-3 / T7 in a real browser: an admin's copy of an app's media is cached
+    only while guests may use that app too, and never outlives a sign-out.
+
+    The app sends ``Cache-Control: max-age=600``; the hub's answer decides what
+    Chrome keeps. Fetches use the browser's default cache mode, so a reused
+    copy never reaches the app (``hits`` stays the same)."""
+    URL = "/apps/cams/_raw/pic.png"
+
+    def setUp(self):
+        super().setUp()
+        hits = self.hits = []
+
+        class Pic(BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.path)
+                body = f"png {len(hits)}".encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "max-age=600")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.app = ThreadingHTTPServer(("127.0.0.1", 0), Pic)
+        threading.Thread(target=self.app.serve_forever, daemon=True).start()
+        self.addCleanup(self.app.server_close)
+        self.addCleanup(self.app.shutdown)
+        port = self.app.server_address[1]
+        make_install(port=port, upstream=f"http://127.0.0.1:{port}")
+        reset_broker()
+        self.addCleanup(reset_broker)
+        shares_decide(self)
+        self.addCleanup(guest_access.invalidate)
+        from django.contrib.auth.models import User
+
+        User.objects.create_user("stefan", password="testpassword", is_staff=True)
+
+    def fetch(self):
+        """(status, body) of a plain fetch() of the media from the hub page."""
+        return self.browser.execute_async_script(
+            "var done = arguments[arguments.length - 1];"
+            "fetch(arguments[0], {credentials: 'same-origin'}).then(function (r) {"
+            "  return r.text().then(function (t) { done([r.status, t]); }); })"
+            ".catch(function (e) { done([0, String(e)]); });", self.URL)
+
+    def sign_out(self):
+        """The hub's own sign-out form (the CSRF token lives in the session)."""
+        self.browser.get(self.live_server_url + "/")
+        old = self.browser.get_cookie("sessionid")
+        self.assertIsNotNone(old)
+        self.browser.execute_script("document.getElementById('logout-button').closest('form').submit();")
+        WebDriverWait(self.browser, 10).until(
+            lambda b: (b.get_cookie("sessionid") or {}).get("value") != old["value"]
+            and b.execute_script("return document.readyState") == "complete")
+
+    def test_r3_t7_hidden_app_media_is_never_kept_for_staff(self):
+        set_shared()
+        login_via_browser(self.browser, self.live_server_url, "stefan")
+        self.browser.get(self.live_server_url + "/")
+        before = len(self.hits)
+        first, second = self.fetch(), self.fetch()
+        self.assertEqual((first[0], second[0]), (200, 200))
+        self.assertNotEqual(first[1], second[1])            # no-store: asked again
+        self.assertEqual(len(self.hits), before + 2)
+        self.sign_out()
+        self.assertEqual(self.fetch()[0], 404)
+        self.assertEqual(len(self.hits), before + 2)
+
+    def test_r3_t7_shared_copy_is_dropped_by_unshare_and_sign_out(self):
+        set_shared("cams")
+        login_via_browser(self.browser, self.live_server_url, "stefan")
+        self.browser.get(self.live_server_url + "/")
+        first = self.fetch()
+        before = len(self.hits)
+        self.assertEqual(first[0], 200)
+        self.assertEqual(self.fetch(), first)               # kept: guests may see it too
+        self.assertEqual(len(self.hits), before)
+        set_shared()
+        self.sign_out()
+        # Vary: Cookie, and the session cookie changed: the browser asks the
+        # hub, which says no; the admin's copy isn't shown to the guest.
+        self.assertEqual(self.fetch()[0], 404)
+        self.assertEqual(len(self.hits), before)
 
 
 @tag("selenium")
@@ -215,11 +324,19 @@ class HomeReloadTest(SeleniumTestCase):
             lambda b: b.execute_script("return document.readyState") == "complete")
         self.assertFalse(self.browser.find_elements(By.CSS_SELECTOR, '.hub-tile[data-plugin="heat"]'))
 
+    def gone_at_once(self, plugin="heat"):
+        """R-7: the hidden app's tile goes right away, even while the reload waits."""
+        tile = self.browser.find_element(By.CSS_SELECTOR, f'.hub-tile[data-plugin="{plugin}"]')
+        WebDriverWait(self.browser, 3).until(lambda b: "is-gone" in tile.get_attribute("class"))
+        self.assertIsNone(tile.get_attribute("href"))
+        self.assertTrue(self.still_here())
+
     def test_a_recent_touch_defers_the_reload(self):
         self.open_home()
         self.touch()
         set_shared("lights")
         self.browser.execute_script("hubViewPoll()")
+        self.gone_at_once()
         for _ in range(7):  # keep touching for ~7 s: no reload
             time.sleep(1)
             self.touch()
@@ -234,6 +351,7 @@ class HomeReloadTest(SeleniumTestCase):
             "BDHAlerts.show({key: 'k', title: 'Door', embed_url: '/hub/api/alerts/sample/', ttl: 120})")
         set_shared("lights")
         self.browser.execute_script("hubViewPoll()")
+        self.gone_at_once()
         time.sleep(13)  # past the 10 s idle wait
         self.assertTrue(self.still_here())
         self.browser.execute_script("BDHAlerts.close()")

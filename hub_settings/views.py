@@ -258,15 +258,22 @@ def _quick_apps(prefs):
     for app_id in sorted(specs, key=quick.app_rank(prefs, labels)):
         buttons = sorted(found[app_id], key=lambda sc: (sc["order"], sc["title"]))
         offered = {m for sc in buttons for m in sc["modes"]}
+        hidden = app_id not in for_guests
         apps.append({
             "id": app_id, "label": labels[app_id], "img": _icon(specs[app_id]),
-            "buttons": [{**sc, "key": f"{app_id}/{sc['id']}", "pinned": f"{app_id}/{sc['id']}" in pinned}
+            # "shown": the modes that get each button now (no Guest while hidden).
+            "buttons": [{**sc, "key": f"{app_id}/{sc['id']}", "pinned": f"{app_id}/{sc['id']}" in pinned,
+                         "shown": [m for m in sc["modes"] if not (hidden and m == quick.GUEST)]}
                         for sc in buttons],
+            # A hidden app's Guest box shows what guests get (nothing): unchecked
+            # and locked, with the saved choice kept for when it's shared again.
             "modes": [{"id": m, "label": label, "offered": m in offered,
-                       "on": m in offered and quick.app_allows(prefs, app_id, m),
-                       "hidden": m == quick.GUEST and app_id not in for_guests}
+                       "on": m in offered and quick.app_allows(prefs, app_id, m)
+                       and not (hidden and m == quick.GUEST),
+                       "kept": hidden and m == quick.GUEST and m in offered and quick.app_allows(prefs, app_id, m),
+                       "hidden": hidden and m == quick.GUEST}
                       for m, label in quick.MODES],
-            "hidden": app_id not in for_guests and any(m == quick.GUEST for m in offered),
+            "hidden": hidden and any(m == quick.GUEST for m in offered),
         })
     return apps
 

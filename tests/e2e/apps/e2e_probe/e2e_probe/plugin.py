@@ -18,10 +18,15 @@ def _variant():
 VARIANT = _variant()
 
 if VARIANT is None:
+    # A websocket (an echo) when the runtime's SDK takes app websockets.
+    ws_hooks = {}
+    if "websocket_routes" in {f.name for f in dataclasses.fields(PluginSpec)}:
+        ws_hooks = {"websocket_routes": "e2e_probe.routing.websocket_urlpatterns"}
     # No background work, wake_every or status hooks: past the SDK runtime's one
     # events.subscribe at boot the app never calls the broker, which would refresh
     # the hub's trust window and hide the bug the lifecycle test looks for.
     spec = PluginSpec(
+        **ws_hooks,
         id="e2e_probe",
         app="e2e_probe.apps.E2eProbeConfig",
         urls="e2e_probe.urls",

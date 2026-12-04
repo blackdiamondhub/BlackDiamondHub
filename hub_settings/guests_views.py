@@ -42,8 +42,6 @@ def describe(install):
         parts.append("Quick actions")
     if "tools" in hooks and manifest.get("assistant", True) is not False:
         parts.append("Voice")
-    if hooks & {"card", "stay"}:
-        parts.append("Lodge card")
     if manifest.get("saver_sources"):
         parts.append("Screensaver")
     if "alerts" in (install.granted_permissions or ()):
@@ -93,11 +91,22 @@ def _page(request, *, error="", status=200, posted=None):
     if posted is not None:
         for r in shareable:
             r["shared"] = r["id"] in posted
-    shown = sum(1 for r in shareable if r["shared"])
+    # What guests see now: a disabled app counts as neither (UX 3).
+    shown = sum(1 for r in shareable if r["shared"] and r["enabled"])
+    disabled = sum(1 for r in shareable if not r["enabled"])
     return _render(request, "hub_settings/guests.html", "guests", apps=shareable, locked=locked,
-                   revision=revision, shown=shown, hidden=len(shareable) - shown,
+                   revision=revision, shown=shown, hidden=len(shareable) - shown - disabled, disabled=disabled,
+                   only=guests_only_get(),
                    upgraded=bool(row and row.updated_by == "migration"), error=error,
                    just_saved=request.GET.get("saved") == "1", status=status)
+
+
+def guests_only_get():
+    """What a guest's home shows with nothing shared: the lodge card when an
+    app provides one, else the welcome message (UX 9)."""
+    from hub.modes import plugins
+
+    return "the lodge card" if any(s.card for s in plugins()) else "a welcome message"
 
 
 @staff_page

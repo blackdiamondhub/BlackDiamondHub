@@ -19,16 +19,16 @@
     </div>
     {% if error %}<div class="hst-note bad" role="alert">{{ error }}</div>{% endif %}
     <section class="hst-card">
-        <h3>Apps <span class="gv-count">· {{ shown }} shown · {{ hidden }} hidden</span></h3>
+        <h3>Apps <span class="gv-count">· {{ shown }} shown · {{ hidden }} hidden{% if disabled %} · {{ disabled }} disabled{% endif %}</span></h3>
         {% if upgraded %}
         <div class="gv-up"><i class="fas fa-clock-rotate-left" aria-hidden="true"></i><span>The apps guests could already see were shared when this page arrived, so nothing changed for them. New apps start hidden.</span></div>
         {% endif %}
         {% if not shown %}
         <div class="gv-empty"><span class="ic"><i class="fas fa-eye-slash" aria-hidden="true"></i></span><span>
             <b>Guests can't see any apps yet</b>
-            <small>Until you share some, guests get a home screen with only the lodge card. Switch on the apps they should see, then Save.</small></span></div>
+            <small>Until you share some, guests see only {{ only }}. Switch on the apps they should see, then Save.</small></span></div>
         {% endif %}
-        <p class="gv-tip"><i class="fas fa-circle-info" aria-hidden="true"></i>A hidden app disappears for guests everywhere: its tile, quick-action buttons, the voice assistant, the lodge card, pop-ups and the screensaver.</p>
+        <p class="gv-tip"><i class="fas fa-circle-info" aria-hidden="true"></i>A hidden app disappears for guests everywhere: its tile, quick-action buttons, the voice assistant, pop-ups and the screensaver.</p>
         {% if apps %}
         <div class="gv-colhead" aria-hidden="true"><span></span><span class="gv-hit">Show</span></div>
         {% for a in apps %}
@@ -49,13 +49,13 @@
         <p class="gv-tip">No installed app has anything for guests.</p>
         {% endif %}
         <p class="gv-foot">A shared app can still show information from a hidden app if you let it read that app's data (Apps → Manage → Permissions).</p>
-        <p class="gv-foot">Screens that are already open stop showing a hidden app within a minute.</p>
+        <p class="gv-foot">Open screens drop a hidden app's tiles and pages within about 20 seconds. A live camera view that's already playing may keep running until that screen is reloaded.</p>
     </section>
     {% if locked %}
     <section class="hst-card">
         <h3>Always need sign-in</h3>
         {% for a in locked %}
-        <div class="gv-lock">{% if a.img %}<img src="{{ a.img|tile_icon }}" alt="">{% else %}<span class="ph"><i class="fas fa-puzzle-piece" aria-hidden="true"></i></span>{% endif %}<span class="lbl"><b>{{ a.label }}</b>
+        <div class="gv-lock" id="app-{{ a.id }}">{% if a.img %}<img src="{{ a.img|tile_icon }}" alt="">{% else %}<span class="ph"><i class="fas fa-puzzle-piece" aria-hidden="true"></i></span>{% endif %}<span class="lbl"><b>{{ a.label }}</b>
             <small>Has nothing for guests, so it can't be shared.</small></span><span class="st"><i class="fas fa-lock" role="img" aria-label="Sign-in only"></i></span></div>
         {% endfor %}
     </section>
@@ -64,7 +64,7 @@
 <div class="hst-modal" id="gv-confirm" role="dialog" aria-modal="true" aria-labelledby="gv-confirm-t">
     <div class="box">
         <h2 id="gv-confirm-t">Hide all apps from guests?</h2>
-        <p>Guests will see only the lodge card until you share apps again.</p>
+        <p>Guests will see only {{ only }} until you share apps again.</p>
         <div class="acts">
             <button type="button" class="hst-btn ghost" data-act="cancel">Cancel</button>
             <button type="button" class="hst-btn" data-act="hide">Hide all</button>
@@ -112,6 +112,15 @@
     document.addEventListener('keydown', function (e) {
         if (e.key === 'Escape' && modal.classList.contains('on')) close();
     });
+})();
+(function () {
+    // From an app's Manage page ("Change ›"): scroll to its row and point it out.
+    var id = decodeURIComponent((location.hash || '').slice(1));
+    var row = id && /^app-[\w-]+$/.test(id) && document.getElementById(id);
+    if (!row) return;
+    row.scrollIntoView({ block: 'center' });
+    row.classList.add('is-target');
+    setTimeout(function () { row.classList.remove('is-target'); }, 2000);
 })();
 </script>
 {% endblock %}

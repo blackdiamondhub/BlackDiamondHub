@@ -82,11 +82,13 @@ async def _refuse(scope, receive, send, status=404, body=b"Not found"):
 
 
 async def _deny(scope, receive, send):
-    """Not for this visitor: the same 404 as no app at all; a websocket is
-    closed (4403) before it is accepted."""
+    """Not for this visitor: the same answer as no app at all (404; a
+    websocket is closed with 4404 before it is accepted, like a missing app's
+    or a missing push socket's). Closes after admission (a revoked connection,
+    a wrong Origin, the app refusing the handshake) use 4403."""
     if scope["type"] == "websocket":
         await receive()  # websocket.connect
-        await send({"type": "websocket.close", "code": 4403})
+        await send({"type": "websocket.close", "code": 4404})
         return
     await _plain(send, 404, b"Not found", extra=[NO_STORE])
 
@@ -185,11 +187,27 @@ def admit(app_id, who, path=""):
     return guest_access.allowed(app_id, who) or listen_exception(app_id, path, who.native)
 
 
+def gate(app_id, who, path=""):
+    """``(admitted, cacheable)`` for one request: the gate, and whether the
+    response may keep the app's own caching (``guest_access.caching_allowed``)."""
+    ok = admit(app_id, who, path)
+    return ok, ok and guest_access.caching_allowed(app_id, who)
+
+
+def lost_authority(who, now):
+    """Whether a connection opened as admin ``who`` has lost that: signed out,
+    demoted, or another account. It closes even if ``now`` may still use the
+    app as a guest (R-2): the app was told it's talking to an admin."""
+    return bool(who.admin and (not now.admin or now.user_id != who.user_id))
+
+
 def _still_allowed(app_id, who, host, path=""):
     """Re-resolve ``who`` (a sign-out or a lost staff flag shows) and ask again."""
     from .visitor import principal
 
     now = principal(who.session_key, host, native=who.native)
+    if lost_authority(who, now):
+        return False
     return admit(app_id, now, path)
 
 
@@ -237,19 +255,30 @@ async def _request_headers(scope, headers, install, method, who):
     return out
 
 
-def private_cache(value, admin):
-    """The Cache-Control to hand a visitor for an app response (#469): a guest's
-    browser must ask again every time (``private, no-cache``, ETags still work),
-    so a hidden app isn't served from cache; an admin keeps the app's own
-    caching, made private (never a shared cache: what you see depends on who you are)."""
-    if not admin:
+def cache_rule(who, cacheable):
+    """How a response for ``who`` is cached (:func:`private_cache`): "keep" the
+    app's own caching only when ``cacheable`` (``guest_access.caching_allowed``:
+    an admin on an app guests can use too); an admin's copy of an app guests
+    can't see is never stored ("no-store"), so a sign-out can't leave it in
+    the browser; a guest's browser asks again every time ("revalidate")."""
+    if cacheable:
+        return "keep"
+    return "no-store" if who.admin else "revalidate"
+
+
+def private_cache(value, rule):
+    """The Cache-Control for an app response under ``rule`` (:func:`cache_rule`),
+    never a shared cache: what you see depends on who you are (#469)."""
+    if rule == "revalidate":
         return "private, no-cache"
+    if rule != "keep":
+        return "private, no-store"
     parts = [p.strip() for p in (value or "").split(",") if p.strip()]
     parts = [p for p in parts if p.lower() not in ("public", "private")]
     return ", ".join(["private", *parts])
 
 
-def response_headers(raw_headers, install, host, who=None):
+def response_headers(raw_headers, install, host, who=None, cacheable=False):
     """Upstream response headers made safe to hand to the visitor."""
     out = []
     cache_control, vary = "", []
@@ -271,7 +300,7 @@ def response_headers(raw_headers, install, host, who=None):
             continue
         out.append((name.encode("latin1"), raw))
     if who is not None:
-        out.append((b"cache-control", private_cache(cache_control, who.admin).encode("latin1")))
+        out.append((b"cache-control", private_cache(cache_control, cache_rule(who, cacheable)).encode("latin1")))
         if "*" not in vary and "cookie" not in (v.lower() for v in vary):
             vary.append("Cookie")
         out.append((b"vary", ", ".join(vary).encode("latin1")))
@@ -311,14 +340,14 @@ async def app_proxy(scope, receive, send):
         return await _refuse(scope, receive, send, 400, b"Bad Request")
     install = await sync_to_async(remote.install_for_port)(port)
     if install is None or not install.upstream:
-        if push_ws:
-            return await push.websocket(scope, receive, send, headers, None)
-        return await _refuse(scope, receive, send)
+        # The same answer as a hidden app (R-1): 404, or 4404 before accept.
+        return await _deny(scope, receive, send)
     # Browsers always send Origin on a websocket; without one it's a native
     # client (the kiosk's talk button), which is an anonymous guest.
     native = kind == "websocket" and not _header(headers, "origin")
     who = await _principal(scope, headers, native=native)
-    if not await sync_to_async(admit)(install.app_id, who, path):
+    admitted, cacheable = await sync_to_async(gate)(install.app_id, who, path)
+    if not admitted:
         # Before waking or touching the app: a hidden app stays asleep.
         return await _deny(scope, receive, send)
     # The hub answers these itself; they don't wake or keep the app awake.
@@ -331,7 +360,7 @@ async def app_proxy(scope, receive, send):
     lifecycle.touch(install)
     if kind == "websocket":
         return await _websocket(scope, receive, send, install, who)
-    return await _http(scope, receive, send, install, who)
+    return await _http(scope, receive, send, install, who, cacheable)
 
 
 def display_name(install):
@@ -349,7 +378,7 @@ async def _starting(scope, receive, send, install):
         return
     body = starting.page(display_name(install), STARTING_RETRY).encode()
     await _plain(send, 503, body, b"text/html; charset=utf-8",
-                 [(b"retry-after", str(STARTING_RETRY).encode())])
+                 [(b"retry-after", str(STARTING_RETRY).encode()), NO_STORE])
 
 
 async def _pump(resp, send):
@@ -358,7 +387,7 @@ async def _pump(resp, send):
             await send({"type": "http.response.body", "body": chunk, "more_body": True})
 
 
-async def _http(scope, receive, send, install, who):
+async def _http(scope, receive, send, install, who, cacheable=False):
     headers = _headers(scope)
     method = scope.get("method") or "GET"
     body = await _read_body(receive)
@@ -375,7 +404,7 @@ async def _http(scope, receive, send, install, who):
             resp = await client.send(request, stream=True)
             try:
                 await send({"type": "http.response.start", "status": resp.status_code,
-                            "headers": response_headers(resp.headers.raw, install, host, who)})
+                            "headers": response_headers(resp.headers.raw, install, host, who, cacheable)})
                 # A long response (a stream) ends when the visitor loses access.
                 pump = asyncio.ensure_future(_pump(resp, send))
                 guard = asyncio.ensure_future(watch(install.app_id, who, host))

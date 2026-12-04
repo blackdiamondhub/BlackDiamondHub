@@ -65,9 +65,10 @@
 <section class="hst-card" id="ap-guests">
     <h3>Guests</h3>
     {% if connector %}
+    {# Only a guess from the catalog name (#469 Phase 1): say nothing about what the app has. #}
     <div class="hst-row ap-perm">
-        <i class="fa-solid fa-lock" aria-hidden="true"></i>
-        <div class="lbl"><b>Always needs sign-in</b><small>This app has nothing for guests.</small></div>
+        <i class="fa-solid fa-circle-info" aria-hidden="true"></i>
+        <div class="lbl"><b>Not shown to guests</b><small>After it's installed, you can check what guests see on <a href="{% url 'hub_settings_guests' %}">What guests see</a>.</small></div>
     </div>
     {% else %}
     <label class="hst-row ap-perm">

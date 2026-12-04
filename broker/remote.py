@@ -63,6 +63,11 @@ class Stale(RemoteError):
     fetch) while its manifest was being fetched; nothing was written."""
 
 
+class Unverified(RemoteError):
+    """The manifest couldn't be tied to the image running now (the supervisor
+    couldn't say, or the image changed during the fetch); nothing was written."""
+
+
 class Asleep(RemoteError):
     """An on-demand app is stopped and the hook may not wake it: serve what the
     hub has cached, or call again inside :func:`waking`."""
@@ -317,11 +322,10 @@ def fetch_manifest(install, timeout=MANIFEST_TIMEOUT, wake=True, attempt=None):
     had when it was read) and to its version, and never replaces a fetch that
     started later, so a slow fetch for an older install or version writes
     nothing (:class:`Stale`). The image the supervisor ran just before and just
-    after the fetch is stored with the manifest when both agree. Otherwise the
-    fetch is unverified: ``manifest_image`` is set to "" (guests don't see the
-    app until a later fetch verifies it, ``hub.guest_access``) and neither the
-    install screen's opt-in nor dropping an app that lost its guest features
-    is applied from it.
+    after the fetch is stored with the manifest (``manifest_image``) when both
+    agree. Otherwise the fetch is unverified and writes nothing at all
+    (:class:`Unverified`, R-5): not the manifest, its time, the permissions or
+    the runtime fields, and no guest opt-in or drop is applied from it.
     """
     from django.db import transaction
     from django.db.models import Q
@@ -348,12 +352,17 @@ def fetch_manifest(install, timeout=MANIFEST_TIMEOUT, wake=True, attempt=None):
     after = running_image(install) if before else before
     # "" before and after: no supervisor runs it, so there's no image to check.
     unmanaged = before == ""
-    ok = unmanaged or bool(before and before == after)
+    if not (unmanaged or (before and before == after)):
+        # R-5: nothing is written from a fetch that can't be tied to the image
+        # running now (the supervisor couldn't say, or the image changed during
+        # it): what was verified before stays as it was, and a later fetch tries again.
+        log.info("%s: manifest not verified against the running image; nothing saved", install.app_id)
+        raise Unverified(f"{install.app_id} manifest: not verified against the running image")
     now = timezone.now()
     fields = {
         "manifest": manifest,
         "manifest_fetched_at": now,
-        "manifest_image": None if unmanaged else (before if ok else ""),
+        "manifest_image": None if unmanaged else before,
         "requested_permissions": _requested(install, manifest),
     }
     for name in ("network", "lifecycle"):
@@ -369,9 +378,7 @@ def fetch_manifest(install, timeout=MANIFEST_TIMEOUT, wake=True, attempt=None):
                    .update(**fields))
         if not written:
             raise Stale(f"{install.app_id} manifest: the install changed while it was fetched")
-        result = guest_access.on_manifest(install, manifest, attempt) if ok else None
-    if not ok:
-        log.info("%s: manifest saved but not verified against the running image", install.app_id)
+        result = guest_access.on_manifest(install, manifest, attempt)
     for name, value in fields.items():
         setattr(install, name, value)
     install.guest_result = result
@@ -383,9 +390,10 @@ _verify_last = {}
 
 
 def verify_later(app_id):
-    """In the background, fetch ``app_id``'s manifest again if guests are waiting
-    on it being verified (``hub.guest_access.needs_verify``). Called when the hub
-    sees the app up, so it never wakes the app; at most once a minute per app."""
+    """In the background, fetch ``app_id``'s manifest again if it isn't
+    verified against the image it runs (``hub.guest_access.needs_verify``).
+    Called when the hub sees the app up, so it never wakes the app; at most
+    once a minute per app."""
     from . import supervisor
 
     if not supervisor.enabled():

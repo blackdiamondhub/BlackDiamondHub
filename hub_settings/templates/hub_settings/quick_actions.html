@@ -107,7 +107,7 @@
                         {% for m in app.modes %}
                         <label><input type="checkbox" class="qa-chk qa-mode" data-mode="{{ m.id }}"
                                      aria-label="Show {{ app.label }} in {{ m.label }} mode"
-                                     {% if m.on %} checked{% endif %}{% if not m.offered %} disabled title="{{ app.label }} has no buttons for {{ m.label }} mode"{% elif m.hidden %} disabled title="{{ app.label }} is hidden from guests"{% endif %}><span class="qa-mlbl" aria-hidden="true">{{ m.label }}</span></label>
+                                     {% if m.on %} checked{% endif %}{% if m.kept %} data-kept="1"{% endif %}{% if not m.offered %} disabled title="{{ app.label }} has no buttons for {{ m.label }} mode"{% elif m.hidden %} disabled title="{{ app.label }} is hidden from guests"{% endif %}><span class="qa-mlbl" aria-hidden="true">{{ m.label }}</span></label>
                         {% endfor %}
                     </span>
                 </div>
@@ -118,7 +118,7 @@
                         <span aria-hidden="true"><i class="fas fa-thumbtack"></i></span>
                     </span>
                     <span class="lbl"><i class="{{ b.icon }}" aria-hidden="true"></i> {{ b.title }}</span>
-                    <span class="modes">{% for m in b.modes %}{{ m|capfirst }}{% if not forloop.last %} · {% endif %}{% endfor %}</span>
+                    <span class="modes">{% for m in b.shown %}{{ m|capfirst }}{% if not forloop.last %} · {% endif %}{% endfor %}</span>
                 </div>
                 {% endfor %}
             </div>
@@ -151,7 +151,7 @@
             apps().forEach(function (g) {
                 g.querySelectorAll('.qa-pinchk:checked').forEach(function (c) { pinned.push(c.getAttribute('data-key')); });
                 modes[g.getAttribute('data-id')] = Array.prototype.map.call(
-                    g.querySelectorAll('.qa-mode:checked'), function (c) { return c.getAttribute('data-mode'); });
+                    g.querySelectorAll('.qa-mode:checked, .qa-mode[data-kept]'), function (c) { return c.getAttribute('data-mode'); });
             });
             return {
                 grouped: document.getElementById('qa-grouped').checked,

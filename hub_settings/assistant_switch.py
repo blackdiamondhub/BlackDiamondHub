@@ -67,6 +67,8 @@ def history(limit=50):
 
 
 VOICE_APP = "voice"
+# The phrase the hubs' voice app listens for (its "hey_juniper" model).
+WAKE_PHRASE = "Hey Juniper"
 
 
 def installed():

@@ -12,11 +12,31 @@ from hub.views import PAGE_TIMEOUT, home_data
 from hub_settings import assistant_switch
 
 
+def _guest_sections(mode, sections, card):
+    """A guest's sections, with the lodge card's own section kept when the card
+    has something to show even if no shared app shares it (#469: the card is
+    always shown to guests)."""
+    if mode != GUEST or not card or any(t['kind'] == 'lodge' for _, _, tiles in sections for t in tiles):
+        return sections
+    keep = {key for key, _, _ in sections}
+    return [(key, title, tiles) for key, title, tiles in tiles_for_mode(mode, include_empty=True)
+            if key in keep or any(t['kind'] == 'lodge' for t in tiles)]
+
+
+def _empty_home(mode, sections, card):
+    """What a guest gets when there's nothing to tap and no card (#469, UX):
+    a welcome, and the wake phrase only while the voice assistant is on."""
+    if mode != GUEST or card or any(tiles for _, _, tiles in sections):
+        return None
+    assistant = assistant_switch.for_page()
+    return {'wake': assistant_switch.WAKE_PHRASE if assistant and assistant['enabled'] else ''}
+
+
 def landing_page(request):
     mode = resolve_mode(request)
     card = lodge_card(mode)
-    sections = tiles_for_mode(mode)
     stay = current_stay(request)
+    sections = _guest_sections(mode, tiles_for_mode(mode), card)
 
     def holding(kind):
         return next((key for key, _, tiles in sections if any(t['kind'] == kind for t in tiles)), None)
@@ -25,6 +45,8 @@ def landing_page(request):
         'hub_mode': mode,
         'hub_sections': sections,
         'hub_card': card,
+        # A guest with nothing to tap and no card: the welcome screen instead.
+        'hub_empty': _empty_home(mode, sections, card),
         # Status lines and quick actions, so they show without waiting on a poll.
         'hub_home': home_data(mode, timeout=PAGE_TIMEOUT),
         # Without a card app, staying guests still get the plain welcome line.

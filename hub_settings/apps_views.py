@@ -460,9 +460,12 @@ def manage(request, app_id):
     granted = set(record.granted_permissions or ())
     reads = _reads_of(record, _catalog_entry(app_id, record.version, data))
     settings_url = _settings_url(spec) if spec else ""
+    # The install screen's "nothing for guests" line: shown once, then gone (UX 7).
+    note = jobs.take_note(app_id) if job and job.get("state") == jobs.DONE else ""
     return _render(request, "hub_settings/app_manage.html", "apps", app=row, record=record,
                    appliances=[a.name for a in record.appliances.order_by("name")],
-                   job=job, error=(live.get("error") if live.get("status") == "failed" else ""),
+                   job=job, note=note, guests=_guests_row(record),
+                   error=(live.get("error") if live.get("status") == "failed" else ""),
                    logs=logs, settings_url=settings_url,
                    perms=_perm_rows(record.requested_permissions or (), reads, on=lambda p: p in granted),
                    granted=sorted(granted & set(record.requested_permissions or ())),
@@ -472,6 +475,26 @@ def manage(request, app_id):
                    changelog=_changelog(record, data),
                    sharing=_sharing(record), receives=_receives(record),
                    review=_review(record, data), done=_done(record, job, settings_url))
+
+
+def _guests_row(record):
+    """The Manage page's DETAILS "Guests" row (UX 10): ``{value, link}``, or
+    None for the voice app (the voice assistant switch decides that one).
+    ``link`` goes to the app's row on What guests see; a connector has none."""
+    from hub import guest_access
+
+    from .assistant_switch import VOICE_APP
+    from .guests_views import describe
+
+    if record.app_id == VOICE_APP:
+        return None
+    row = describe(record)
+    if row["connector"] or not row["eligible"]:
+        value = "Always needs sign-in"
+    else:
+        value = "Shown" if record.app_id in guest_access.saved()[0] else "Hidden"
+    link = "" if row["connector"] else f"{reverse('hub_settings_guests')}#app-{record.app_id}"
+    return {"value": value, "link": link}
 
 
 def _reads_lines(record, granted):

@@ -4,7 +4,7 @@
 
 {% block title %}{{ hub_brand.name }}{% endblock %}
 
-{% block body_class %}hub-home mode-{{ hub_mode }} tiles-{{ hub_theme.tiles|default:'solid' }}{% if hub_theme.bg %} has-bg{% endif %}{% endblock %}
+{% block body_class %}hub-home mode-{{ hub_mode }}{% if hub_empty %} is-empty{% endif %} tiles-{{ hub_theme.tiles|default:'solid' }}{% if hub_theme.bg %} has-bg{% endif %}{% endblock %}
 
 {% block extra_head %}
 <style>
@@ -112,6 +112,21 @@
        empty slot of the same size (no reflow) until the page reloads (#469). */
     .hub-tile.is-gone { pointer-events: none; transition: opacity .2s ease; opacity: 0; }
     .hub-quick-btn.is-gone, .hub-quick-grp.is-gone { pointer-events: none; transition: opacity .2s ease; opacity: 0; }
+    /* A guest with nothing to tap and no lodge card (#469): a welcome,
+       centred in the content area, no bars. */
+    .hub-empty {
+        position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center;
+        justify-content: center; gap: 16px; min-height: calc(100vh - 62px); padding: 24px; text-align: center;
+        color: var(--fg);
+    }
+    .hub-empty img { width: 96px; height: 96px; }
+    .hub-empty h1 { margin: 0; font-size: 28px; font-weight: 600; color: var(--fg); }
+    .hub-empty p { margin: 0; font-size: 20px; color: var(--mut); }
+    body.hub-home.is-empty .hub-bar, body.hub-home.is-empty .hub-view { display: none; }
+    @media (max-width: 600px) {
+        .hub-empty h1 { font-size: 24px; }
+        .hub-empty p { font-size: 17px; }
+    }
     .hub-tile:hover, .hub-tile:focus-visible { color: var(--fg); background: var(--card2); }
     .hub-tile:active { transform: scale(.97); }
     /* The layout lives on the inner box so the container queries below,
@@ -493,6 +508,13 @@
     <path class="r2" d="M0 1020 L0 820 L300 700 L520 780 L760 650 L1000 790 L1240 690 L1500 800 L1760 680 L2000 800 L2300 700 L2560 810 L2840 690 L3200 800 L3200 1020Z"/>
 </svg>
 
+{% if hub_empty %}
+<section class="hub-empty" id="hub-empty" aria-label="Welcome">
+    <img src="{{ hub_brand.monogram_light }}" alt="">
+    <h1>Welcome to {{ hub_brand.name }}</h1>
+    {% if hub_empty.wake %}<p>Say “{{ hub_empty.wake }}” to ask a question.</p>{% endif %}
+</section>
+{% endif %}
 <div class="hub-view" id="hub-view">
 <main class="hub-sections" id="hub-sections">
     {% for key, title, tiles in hub_sections %}

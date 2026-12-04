@@ -27,7 +27,7 @@ from broker.models import AppInstall
 from broker.tests.base import make_install, manifest, reset_broker
 from hub import guest_access, tools
 from hub.plugins import ADMIN, GUEST
-from hub.status import home_data, lodge_card
+from hub.status import lodge_card
 from hub.tests import test_tools
 from hub.tests.test_tools import PLUGINS
 from hub_settings import store as hub_store
@@ -336,9 +336,16 @@ class SeedTests(TestCase):
         self.assertEqual(MIGRATION.v1_sha256(), V1_SHA256)
 
     def test_live_snapshots(self):
-        # Inputs read from both hubs (read-only) while planning #469.
-        self.assertEqual(len(seed_of(load_fixture("guest_seed_mi.json"))["apps"]), 10)
-        self.assertEqual(len(seed_of(load_fixture("guest_seed_sp.json"))["apps"]), 18)
+        # Inputs read from both hubs (read-only) while planning #469; R-4: the
+        # exact lists reviewed on the issue, not just their sizes.
+        self.assertEqual(seed_of(load_fixture("guest_seed_mi.json"))["apps"], [
+            "announcements", "cameras", "flights", "hub_calendar", "pagliacci", "petkit", "speakers", "timers",
+            "weather", "wifi"])
+        self.assertEqual(seed_of(load_fixture("guest_seed_sp.json"))["apps"], [
+            "announcements", "cameras", "device_control", "fireplace", "frame", "gemstone", "hub_calendar",
+            "lift_status", "radiant", "restaurants", "shuttle", "snow_report", "speakers", "sunpeaks_events",
+            "sunpeaks_webcams", "timers", "weather", "wifi"])
+        self.assertNotIn("stays", seed_of(load_fixture("guest_seed_sp.json"))["apps"])
 
     def test_saved_quick_action_prefs(self):
         # A non-empty Quick actions setting (``modes``): an app limited to
@@ -452,3 +459,153 @@ class DryRunTests(TransactionTestCase):
     def test_refuses_without_dry_run(self):
         with self.assertRaises(CommandError):
             call_command("guest_seed", stdout=io.StringIO())
+
+
+class UXHomeTests(SurfaceTestCase):
+    """UX 8 (the lodge card keeps its section) and UX 11 (the empty guest home)."""
+
+    def test_ux8_lodge_section_kept_for_a_guest_with_a_card(self):
+        from BlackDiamondHub import views
+
+        lodge = {"kind": "lodge", "id": "hub:lodge"}
+        everything = [("main", "Main", [{"kind": "app", "id": "heat"}]), ("mountain", "Outside", [lodge])]
+        card = {"title": "The Smiths"}
+        with mock.patch.object(views, "tiles_for_mode", return_value=everything) as every:
+            # Nothing shared lives in the lodge's section: it's added back, alone.
+            self.assertEqual(views._guest_sections(GUEST, [], card), [("mountain", "Outside", [lodge])])
+            every.assert_called_with(GUEST, include_empty=True)
+            # Without a card, or for an admin, the sections are left alone.
+            self.assertEqual(views._guest_sections(GUEST, [], None), [])
+            self.assertEqual(views._guest_sections(ADMIN, [], card), [])
+            shown = [("main", "Main", [{"kind": "app", "id": "heat"}])]
+            self.assertEqual(views._guest_sections(GUEST, shown, card), everything)
+
+    def test_ux11_empty_home_has_the_wake_line_only_while_the_assistant_is_on(self):
+        from BlackDiamondHub import views
+        from hub_settings import assistant_switch
+
+        with mock.patch.object(assistant_switch, "installed", return_value=True):
+            self.assertEqual(views._empty_home(GUEST, [], None), {"wake": assistant_switch.WAKE_PHRASE})
+            assistant_switch.set_enabled(False, "admin")
+            self.assertEqual(views._empty_home(GUEST, [], None), {"wake": ""})
+        with mock.patch.object(assistant_switch, "installed", return_value=False):
+            self.assertEqual(views._empty_home(GUEST, [], None), {"wake": ""})
+        # Not empty: a card, or anything to tap; an admin never gets it.
+        self.assertIsNone(views._empty_home(GUEST, [], {"title": "x"}))
+        self.assertIsNone(views._empty_home(GUEST, [("main", "Main", [{"kind": "app"}])], None))
+        self.assertIsNone(views._empty_home(ADMIN, [], None))
+
+    def test_ux11_empty_home_page(self):
+        from BlackDiamondHub import views
+        from hub_settings import assistant_switch
+
+        with mock.patch.object(views, "tiles_for_mode", return_value=[]), \
+                mock.patch.object(views, "lodge_card", return_value=None), \
+                mock.patch.object(assistant_switch, "installed", return_value=True):
+            resp = self.client.get("/")
+            self.assertContains(resp, 'id="hub-empty"')
+            self.assertContains(resp, "Say “Hey Juniper” to ask a question.")
+            assistant_switch.set_enabled(False, "admin")
+            resp = self.client.get("/")
+            self.assertContains(resp, 'id="hub-empty"')
+            self.assertNotContains(resp, "to ask a question")
+            self.admin()
+            self.assertNotContains(self.client.get("/"), 'id="hub-empty"')
+
+
+class UXQuickActionsTests(SurfaceTestCase):
+    """UX 6: a hidden app's Guest box shows what guests get and keeps the saved choice."""
+
+    def setUp(self):
+        super().setUp()
+        # The test plugins have no install rows; treat none as hub-local.
+        patcher = mock.patch.object(guest_access, "local_ids", return_value=set())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def lights(self):
+        from hub import quick
+        from hub_settings import views
+
+        return next(a for a in views._quick_apps(quick.prefs()) if a["id"] == "lights")
+
+    def guest_box(self, app):
+        return next(m for m in app["modes"] if m["id"] == GUEST)
+
+    def test_ux6_hidden_app_guest_box_unchecked_and_kept(self):
+        app = self.lights()
+        box = self.guest_box(app)
+        self.assertEqual((box["on"], box["kept"], box["hidden"]), (False, True, True))
+        movie = next(b for b in app["buttons"] if b["id"] == "movie")
+        self.assertNotIn(GUEST, movie["shown"])
+        self.assertIn(GUEST, movie["modes"])
+        set_shared("lights")
+        box = self.guest_box(self.lights())
+        self.assertEqual((box["on"], box["kept"], box["hidden"]), (True, False, False))
+        self.assertIn(GUEST, next(b for b in self.lights()["buttons"] if b["id"] == "movie")["shown"])
+
+    def test_ux6_guest_turned_off_is_not_kept(self):
+        from hub import quick
+
+        AppSetting.objects.update_or_create(
+            app_id=quick.QUICK_APP, key=quick.QUICK_KEY,
+            defaults={"value": {"grouped": False, "pinned": [], "order": [], "modes": {"lights": [ADMIN]}}})
+        box = self.guest_box(self.lights())
+        self.assertEqual((box["on"], box["kept"]), (False, False))
+
+    def test_ux6_page_and_save_keep_the_stored_choice(self):
+        from hub import quick
+
+        self.admin()
+        url = reverse("hub_settings_quick")
+        self.assertContains(self.client.get(url), 'data-kept="1"')
+        # What the page's state() posts for a hidden app: the kept Guest box too.
+        posted = {"grouped": False, "pinned": [], "order": [], "modes": {"lights": [GUEST, ADMIN]}}
+        self.client.post(url, {"quick": json.dumps(posted)})
+        set_shared("lights")
+        self.assertTrue(quick.app_allows(quick.prefs(), "lights", GUEST))
+
+
+class UXSettingsTests(GuestsPageTests):
+    """UX 3 (counts), UX 9 (what guests get with nothing shared), UX 10 (the Manage Guests row)."""
+
+    def test_ux3_counts_leave_disabled_apps_out(self):
+        make_install("flights", runtime=AppInstall.CONTAINER, manifest_fetched_at=timezone.now(),
+                     manifest=manifest(id="flights"), enabled=False)
+        set_shared("cams", "flights")
+        self.client.force_login(self.staff)
+        ctx = self.client.get(self.url()).context
+        self.assertEqual((ctx["shown"], ctx["hidden"], ctx["disabled"]), (1, 1, 1))
+
+    def test_ux9_what_guests_get_with_nothing_shared(self):
+        from hub.plugins import PluginSpec
+        from hub_settings import guests_views
+
+        self.assertEqual(guests_views.guests_only_get(), "a welcome message")
+        self.client.force_login(self.staff)
+        self.assertContains(self.client.get(self.url()), "a welcome message")
+        lodge = PluginSpec(id="lodge", app="lodge", card="hub.tests.test_hub.demo_card")
+        with override_settings(HUB_PLUGINS=(lodge,)):
+            self.assertEqual(guests_views.guests_only_get(), "the lodge card")
+
+    def test_ux10_manage_guests_row(self):
+        from hub_settings.apps_views import _guests_row
+
+        link = reverse("hub_settings_guests")
+
+        def row(app_id):
+            return _guests_row(AppInstall.objects.get(app_id=app_id))
+
+        self.assertEqual(row("cams"), {"value": "Shown", "link": f"{link}#app-cams"})
+        self.assertEqual(row("timers"), {"value": "Hidden", "link": f"{link}#app-timers"})
+        self.assertEqual(row("ota"), {"value": "Always needs sign-in", "link": f"{link}#app-ota"})
+        self.assertEqual(row("arctic"), {"value": "Always needs sign-in", "link": ""})
+        make_install("voice", runtime=AppInstall.CONTAINER, manifest_fetched_at=timezone.now(),
+                     manifest=manifest(id="voice"))
+        self.assertIsNone(row("voice"))
+
+    def test_ux10_rows_link_to_their_anchor(self):
+        self.client.force_login(self.staff)
+        resp = self.client.get(self.url())
+        for app_id in ("cams", "timers", "ota"):
+            self.assertContains(resp, f'id="app-{app_id}"')

@@ -15,9 +15,12 @@ while each one is:
 * not waiting for an update's manifest, and
 * running the image its stored manifest was verified against
   (``AppInstall.manifest_image`` against the supervisor's view). A NULL
-  ``manifest_image`` is a manifest stored before this check existed: it is
-  trusted as it stands until the next fetch verifies it. "" is a fetch that
-  couldn't be verified: hidden until a later one is.
+  ``manifest_image`` (a manifest stored before this check existed) proves
+  nothing: the app stays hidden from guests until a fetch verifies it (the
+  migration's list is what the admin meant, not proof of the running image).
+  ``guest_verify --wake-legacy`` at start-up does that for each one; after
+  that a legitimate start (``broker.remote.verify_later``) does.
+  A guest's request never wakes an app to verify it.
 
 Every surface asks :func:`allowed` (or filters with :func:`visible`): tiles,
 status, quick actions, tools, kiosk, saver, stats, the app's port, its
@@ -269,10 +272,8 @@ def verified(app_id, info=None):
     views = supervisor_views()
     if views == "off":
         return True
-    if info.manifest_image is None:
-        return True  # stored before #469: trusted until the next fetch (see the module docstring)
-    if views is None:
-        return False
+    if not info.manifest_image or views is None:
+        return False  # never verified (see the module docstring), or the supervisor can't say
     image = running_image(views.get(app_id), info.version)
     return bool(image and info.manifest_image == image)
 
@@ -289,19 +290,44 @@ def guest_can_use(app_id):
 
 
 def needs_verify():
-    """Enabled catalog apps that are shared (or were opted in on the install
-    screen) whose manifest isn't verified against the running image yet,
-    including ones still trusted from before #469."""
+    """Enabled catalog apps whose manifest is pending or isn't verified against
+    the image they run now (including ones never verified, from before #469)."""
     if supervisor_views() == "off":
         return []
-    shared = shared_ids()
     out = []
     for app_id, info in sorted(installs().items()):
-        if not (info.enabled and info.container) or not (app_id in shared or info.opt_in):
+        if not (info.enabled and info.container):
             continue
-        if info.pending or info.manifest_image is None or not verified(app_id, info):
+        if info.pending or not verified(app_id, info):
             out.append(app_id)
     return out
+
+
+def legacy_shared():
+    """Shared, enabled catalog apps whose manifest was never verified (NULL
+    ``manifest_image``): the ones ``guest_verify --wake-legacy`` starts once."""
+    shared = shared_ids()
+    return sorted(app_id for app_id, info in installs().items()
+                  if app_id in shared and info.enabled and info.container and info.manifest_image is None)
+
+
+def exists(app_id):
+    """Whether ``app_id`` is something this hub serves: an in-process app or an
+    installed, enabled install (from the cached facts; never wakes it)."""
+    if not app_id:
+        return False
+    if app_id in local_ids():
+        return True
+    info = installs().get(app_id)
+    return bool(info and info.enabled)
+
+
+def caching_allowed(app_id, who):
+    """Whether a response for ``app_id`` may keep the app's own (private)
+    caching: only an admin, and only for an app guests can use too. Anything
+    a guest couldn't see is never stored (``private, no-store``), staff
+    included, so signing out can't leave it in the browser's cache."""
+    return _admin(who) and guest_can_use(app_id)
 
 
 # --- decisions -------------------------------------------------------------------

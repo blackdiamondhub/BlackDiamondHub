@@ -69,7 +69,10 @@ class GuestAlertTests(TransactionTestCase):
 
     async def sync(self, comm, ids):
         await comm.send_json_to({"type": "sync", "ids": ids})
-        return await comm.receive_json_from(timeout=2)
+        reply = await comm.receive_json_from(timeout=2)
+        # Only a reply to a sync is marked as one (R-6: alerts.js counts it).
+        self.assertIs(reply.pop("reply", None), True)
+        return reply
 
     def test_t9_audience(self):
         async def run():
@@ -203,6 +206,40 @@ class GuestAlertTests(TransactionTestCase):
         self.assertEqual(reply, {"type": "clear", "ids": ["f" * 32, live]})
         self.assertEqual(junk, {"type": "clear", "ids": []})
 
+    def test_r6_queued_open_rechecked(self):
+        """An assistant "open" queued for a screen is checked again when it is
+        delivered, like "show": hidden in between, or the viewer signed out,
+        and nothing reaches the page."""
+        headers = self.signed_in(User.objects.create_user("stefan", is_staff=True))
+        layer = alerts.get_channel_layer()
+
+        def opening(app):
+            return {"type": "hub.assist", "action": "open", "app": app, "ticket": "t" * 20,
+                    "sid": "s1", "title": "Cams", "ttl": 30}
+
+        async def run():
+            guest, staff = self.screen(), self.screen(headers)
+            await self.connect(guest, staff)
+            await layer.group_send(alerts.GROUP, opening("cams"))
+            shared = [await guest.receive_json_from(timeout=2), await staff.receive_json_from(timeout=2)]
+            await database_sync_to_async(set_shared)()
+            await layer.group_send(alerts.GROUP, opening("cams"))
+            staff_hidden = await staff.receive_json_from(timeout=2)
+            guest_quiet = await guest.receive_nothing(timeout=0.4)
+            await database_sync_to_async(self.clients[-1].logout)()
+            await staff.receive_nothing(timeout=0.3)      # the sign-out re-audit (nothing open)
+            await layer.group_send(alerts.GROUP, opening("cams"))
+            staff_quiet = await staff.receive_nothing(timeout=0.4)
+            await guest.disconnect()
+            await staff.disconnect()
+            return shared, staff_hidden, guest_quiet, staff_quiet
+
+        shared, staff_hidden, guest_quiet, staff_quiet = async_to_sync(run)()
+        self.assertEqual([m["action"] for m in shared], ["open", "open"])
+        self.assertEqual(staff_hidden["action"], "open")   # an admin still may
+        self.assertTrue(guest_quiet)
+        self.assertTrue(staff_quiet)
+
 
 class DeadlineJsTests(SimpleTestCase):
     """T22 (client): with no sync reply, a restricted pop-up closes after 60 s
@@ -243,9 +280,36 @@ class DeadlineJsTests(SimpleTestCase):
 
     def test_reply_resets_and_clear_closes(self):
         got = self.run_steps([
-            self.popup(False), {"at": 50000}, {"msg": {"type": "clear", "ids": []}},
+            self.popup(False), {"at": 50000}, {"msg": {"type": "clear", "ids": [], "reply": True}},
             {"at": 100000, "open": True},
             {"msg": {"type": "clear", "ids": ["a" * 32]}}, {"open": True},
+        ])
+        self.assertEqual(got["open"], [True, False])
+
+    def test_r6_pushed_clear_does_not_extend_deadline(self):
+        # A clear the hub pushes on its own (a re-audit naming other ids) is
+        # not a sync reply: the 60 s still counts from the last real one.
+        got = self.run_steps([
+            self.popup(False), {"at": 50000}, {"msg": {"type": "clear", "ids": ["b" * 32]}},
+            {"at": 59000, "open": True}, {"at": 60500, "open": True},
+        ])
+        self.assertEqual(got["open"], [True, False])
+
+    def test_r6_silent_socket_closes_at_60s(self):
+        # The socket stays open and the page keeps asking, but nothing answers:
+        # closed at 60 s (restricted) / 90 s (pass-through), to the timer, not
+        # up to a poll interval later.
+        got = self.run_steps([self.popup(False), {"at": 59900, "open": True}, {"at": 60100, "open": True}])
+        self.assertEqual(got["open"], [True, False])
+        self.assertGreaterEqual(sum(1 for m in got["sent"] if m["type"] == "sync"), 3)
+        got = self.run_steps([self.popup(True), {"at": 89900, "open": True}, {"at": 90100, "open": True}])
+        self.assertEqual(got["open"], [True, False])
+
+    def test_r6_deadline_counts_from_the_latest_delivery(self):
+        # Lost replies since long before: a fresh delivery was checked by the
+        # hub just now, so it gets its own full 60 s (and not more).
+        got = self.run_steps([
+            {"at": 200000}, self.popup(False), {"at": 259000, "open": True}, {"at": 260500, "open": True},
         ])
         self.assertEqual(got["open"], [True, False])
 

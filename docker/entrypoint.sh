@@ -69,10 +69,11 @@ if [ -n "${BDH_SUPERVISOR_SOCKET:-}" ]; then
     # Once the broker is listening, install site.toml apps that are missing.
     ( sleep 60; BDH_PROCESS=siteinstall python manage.py app_siteinstall || true ) &
     ( while sleep 1800; do BDH_PROCESS=autoupdate python manage.py app_autoupdate --nightly || true; done ) &
-    # Shared apps' manifests are checked against the image they run
-    # (hub/guest_access.py): shortly after start, then every 15 minutes, for
-    # running apps only (a stopped app is checked when it next starts).
-    ( sleep 90; BDH_PROCESS=guestverify python manage.py guest_verify || true
+    # Apps' manifests are checked against the image they run
+    # (hub/guest_access.py): shortly after start (also starting, once, shared
+    # apps never verified), then every 15 minutes for running apps only (a
+    # stopped app is checked when it next starts).
+    ( sleep 90; BDH_PROCESS=guestverify python manage.py guest_verify --wake-legacy || true
       while sleep 900; do BDH_PROCESS=guestverify python manage.py guest_verify || true; done ) &
 fi
 # Announce the hub over mDNS so displays can find it (BDH_MDNS=off to stop).

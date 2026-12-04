@@ -1,7 +1,9 @@
 """The broker's RPC endpoint and the hub pages that frame container apps."""
+import asyncio
+import hashlib
 import json
 import logging
-
+import socket
 import requests
 from django.core.cache import cache
 from django.core.serializers.json import DjangoJSONEncoder
@@ -130,6 +132,7 @@ def _starting(request, app_id):
     name = display_name(install) if install else app_id
     resp = HttpResponse(starting.page(name, STARTING_RETRY), status=503)
     resp["Retry-After"] = str(STARTING_RETRY)
+    resp["Cache-Control"] = "private, no-store"
     return resp
 
 
@@ -155,11 +158,15 @@ def _who(request):
     return principal_for(request.user, request.session.session_key or "")
 
 
-def _private(resp, who):
-    """Shell, pop-up and media responses depend on who is asking (#469)."""
-    from .proxy import private_cache
+def _private(resp, who, app_id):
+    """Shell, pop-up and media responses depend on who is asking (#469):
+    see ``broker.proxy.cache_rule``."""
+    from hub.guest_access import caching_allowed
 
-    resp["Cache-Control"] = private_cache(resp.get("Cache-Control", ""), who.admin)
+    from .proxy import cache_rule, private_cache
+
+    rule = cache_rule(who, caching_allowed(app_id, who))
+    resp["Cache-Control"] = private_cache(resp.get("Cache-Control", ""), rule)
     patch_vary_headers(resp, ("Cookie",))
     return resp
 
@@ -182,11 +189,13 @@ def _no_store_404():
 
 def access(request, app_id):
     """``/apps/<app>/_access``: 204 if this visitor may use the app, else the
-    same 404 as everything else they can't see. The shell asks before it
-    tears its frame down (#469)."""
-    from hub.guest_access import allowed
+    same 404 as everything else they can't see, staff included for an app
+    this hub doesn't serve (R-1). From cached facts: it never wakes the app.
+    The shell asks before it tears its frame down (#469)."""
+    from hub.guest_access import allowed, exists
 
-    resp = HttpResponse(status=204) if allowed(app_id, _who(request)) else _no_store_404()
+    ok = exists(app_id) and allowed(app_id, _who(request))
+    resp = HttpResponse(status=204) if ok else _no_store_404()
     resp["Cache-Control"] = "private, no-store"
     return resp
 
@@ -206,7 +215,7 @@ def shell(request, app_id, path=""):
     return _private(render(request, "broker/shell.html", {
         "spec": spec, "src": src, "app_origin": remote.app_origin(spec.port, request.get_host()),
         "title": _title(spec, request),
-    }), who)
+    }), who, app_id)
 
 
 def bare(request, app_id, path=""):
@@ -224,7 +233,7 @@ def bare(request, app_id, path=""):
         "spec": spec, "src": _app_src(request, spec, path),
         "app_origin": remote.app_origin(spec.port, request.get_host()),
         "title": _title(spec, request),
-    }), who)
+    }), who, app_id)
 
 
 def raw(request, app_id, path):
@@ -252,11 +261,11 @@ def raw(request, app_id, path):
     # An app's /static/ files (tile icons) don't change within a version, so the
     # hub keeps a copy: the home page can show them while an on-demand app sleeps.
     static = path.startswith("/static/")
-    key = _raw_key(spec.id, install.version, full)
+    key = _raw_key(spec.id, install.version, full, _image(spec.id, install.version))
     if static:
         hit = cache.get(key)
         if hit is not None:
-            return _private(_raw_response(HttpResponse(hit["body"], content_type=hit["type"]), hit["headers"]), who)
+            return _private(_raw_response(HttpResponse(hit["body"], content_type=hit["type"]), hit["headers"]), who, app_id)
 
     ident = visitor.for_request(request)
 
@@ -290,38 +299,86 @@ def raw(request, app_id, path):
         except requests.RequestException:
             raise Http404("App unavailable")
         cache.set(key, {"body": body, "type": content_type, "headers": kept}, RAW_CACHE_SECONDS)
-        return _private(_raw_response(HttpResponse(body, content_type=content_type), kept), who)
-    return _private(_raw_response(StreamingHttpResponse(_guarded(resp, app_id, who, request.get_host()), content_type=content_type),
-                                  kept), who)
+        return _private(_raw_response(HttpResponse(body, content_type=content_type), kept), who, app_id)
+    return _private(_raw_response(StreamingHttpResponse(_guarded(resp, app_id, who, request.get_host()),
+                                                        content_type=content_type), kept), who, app_id)
 
 
 def _guarded(resp, app_id, who, host, chunk=64 * 1024):
-    """A streamed ``_raw`` body that stops once the visitor may no longer use
-    the app (#469). It is checked when a chunk arrives, at most every
-    ``guest_access.RECHECK_EVERY`` seconds; a stalled app hits the read
-    timeout (``RAW_TIMEOUT``) instead, so the bound is the sum of the two."""
-    import time
+    """A streamed ``_raw`` body that ends once the visitor may no longer use
+    the app (#469), within ``guest_access.RECHECK_EVERY`` seconds whether or
+    not the app is sending anything (R-2).
 
-    from hub import guest_access
+    An async iterator, so Daphne streams it as it comes (Django's ASGI handler
+    runs a sync one chunk by chunk in a thread, and a blocked read there can't
+    be interrupted): each read runs in a worker thread and races
+    ``broker.proxy.watch``, which also ends an admin's stream once they sign
+    out or lose staff, even on a shared app. A read still blocked when access
+    ends is abandoned; ``resp.close()`` and the read timeout end it."""
+    from asgiref.sync import sync_to_async
 
-    from .visitor import principal
+    from .proxy import watch
 
-    checked = time.monotonic()
-    try:
-        for part in resp.iter_content(chunk):
-            now = time.monotonic()
-            if now - checked >= guest_access.RECHECK_EVERY:
-                checked = now
-                if not guest_access.allowed(app_id, principal(who.session_key, host, native=who.native)):
+    reader = resp.iter_content(chunk)
+
+    def read():
+        return next(reader, None)
+
+    async def body():
+        guard = asyncio.ensure_future(watch(app_id, who, host))
+        part = None
+        try:
+            while True:
+                part = asyncio.ensure_future(sync_to_async(read, thread_sensitive=False)())
+                done, _ = await asyncio.wait({part, guard}, return_when=asyncio.FIRST_COMPLETED)
+                if guard in done:
                     log.info("%s: media stream ended, access gone", app_id)
                     return
-            yield part
-    finally:
-        resp.close()
+                data = part.result()
+                if data is None:
+                    return
+                if data:
+                    yield data
+        finally:
+            guard.cancel()
+            # Never close on the event loop while a read is blocked in a worker
+            # thread: the socket's buffered reader holds its lock for the read,
+            # so close() would stall every connection until the upstream's read
+            # timeout. Shut the socket down (wakes the read), close off the loop.
+            if part is not None and not part.done():
+                _shutdown(resp)
+            await sync_to_async(resp.close, thread_sensitive=False)()
+
+    return body()
 
 
-def _raw_key(app_id, version, full):
-    return f"broker:raw:{app_id}:{version}:{full}"
+def _shutdown(resp):
+    """Wake a read blocked on ``resp``'s socket (urllib3 2: ``raw.connection.sock``)."""
+    sock = getattr(getattr(getattr(resp, "raw", None), "connection", None), "sock", None)
+    if sock is None:
+        return
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+def _image(app_id, version):
+    """The image the supervisor runs for ``app_id`` (from the cached view), so
+    the static copy of a replaced image (same version) isn't served again."""
+    from hub import guest_access
+
+    views = guest_access.supervisor_views()
+    if not isinstance(views, dict):
+        return ""
+    return guest_access.running_image(views.get(app_id), version) or ""
+
+
+def _raw_key(app_id, version, full, image=""):
+    # Only /static/ files are cached: the same bytes for every visitor (the
+    # gate runs before the cache, and the response is made private per visitor).
+    digest = hashlib.sha256(image.encode()).hexdigest()[:16] if image else "-"
+    return f"broker:raw:{app_id}:{version}:{digest}:{full}"
 
 
 def cached_static(url):
@@ -342,7 +399,8 @@ def cached_static(url):
         return None
     from urllib.parse import unquote
 
-    hit = cache.get(_raw_key(spec.id, install.version, escape_uri_path("/" + unquote(rest))))
+    hit = cache.get(_raw_key(spec.id, install.version, escape_uri_path("/" + unquote(rest)),
+                             _image(spec.id, install.version)))
     if not hit:
         return None
     return hit["body"], hit["type"]

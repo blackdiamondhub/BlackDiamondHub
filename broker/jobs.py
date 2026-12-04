@@ -71,6 +71,24 @@ def note(app_id, text):
             job["note"] = str(text)
 
 
+def take_note(app_id):
+    """``app_id``'s job note, cleared: a page shows it once."""
+    with _lock:
+        job = _jobs.get(app_id)
+        if job is None:
+            return ""
+        text, job["note"] = job.get("note") or "", ""
+        return text
+
+
+def set_info(app_id, **values):
+    """Add to the job's ``info`` (e.g. ``result``: verified, pending or superseded)."""
+    with _lock:
+        job = _jobs.get(app_id)
+        if job is not None:
+            job["info"].update(values)
+
+
 def _run(app_id, fn, args, kwargs):
     state, error = DONE, ""
     try:

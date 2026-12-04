@@ -18,9 +18,12 @@
  * Who may see a pop-up is checked again after it shows (hub/alerts.py, #469):
  * the page sends {type: 'sync', ids} every 20 s, when it (re)connects and when
  * it comes back to the foreground, and closes any id the reply ('clear') names.
- * Without a reply, a restricted pop-up (guest_ok false) closes 60 s after the
- * last one and any pop-up at 90 s. These closes are silent and nothing
- * re-opens by itself. */
+ * Only a reply to a sync (reply: true) counts as one; a clear the hub pushes by
+ * itself closes what it names but doesn't move the deadline. Without a reply,
+ * a restricted pop-up (guest_ok false) closes 60 s after the later of the last
+ * reply and its own delivery, and any pop-up at 90 s: a timer set for exactly
+ * then (re-set on each show, reply and return to the foreground), with a 1 s
+ * check as a backstop. These closes are silent and nothing re-opens by itself. */
 (function () {
     'use strict';
     const isDisplay = () => window.innerWidth >= 1280;
@@ -30,7 +33,7 @@
     let talking = false;
     const SCREEN_KEY = 'bdh.screen', TICKET = /^[A-Za-z0-9_-]{16,64}$/;
     const SYNC_MS = 20000, RESTRICTED_MS = 60000, ALL_MS = 90000;
-    let lastSync = Date.now();
+    let lastSync = Date.now(), deadlineTimer = null;
 
     function el(tag, cls) {
         const e = document.createElement(tag);
@@ -127,6 +130,8 @@
         }
         const same = current && current.key === alert.key && current.embed_url === alert.embed_url;
         current = alert;
+        // Delivered just now, so the hub checked its audience just now.
+        current.checked = Date.now();
         // A new alert chimes; repeats (another ring) stay quiet unless they ask to
         // resound, and the night window is always quiet.
         if ((!same || alert.resound) && !alert.quiet && !(saver && saver.isNight && saver.isNight())) sound(alert);
@@ -147,12 +152,15 @@
         if (!same) { setKept(false); held = false; root.classList.remove('held'); }
         // A repeat of a kept or held alert (e.g. another ring) leaves it open.
         if (!kept && !held) startTimer(Math.max(1, Math.min(600, alert.ttl || 60)), same);
+        armDeadline();
     }
 
     function close() {
         if (!root || !current) return;
         clearTimeout(closeTimer);
         closeTimer = null;
+        clearTimeout(deadlineTimer);
+        deadlineTimer = null;
         hush();
         current = null;
         setKept(false);
@@ -227,16 +235,30 @@
     }
 
     function cleared(msg) {
-        lastSync = Date.now();
+        if (msg.reply === true) lastSync = Date.now();
         if (current && typeof current.id === 'string' && Array.isArray(msg.ids)
             && msg.ids.indexOf(current.id) >= 0) close();
+        armDeadline();
+    }
+
+    /* When the open pop-up must close without a sync reply (see the header). */
+    function dueAt() {
+        if (!current || typeof current.id !== 'string') return null;
+        const since = Math.max(lastSync, current.checked || 0);
+        return since + (current.guest_ok === true ? ALL_MS : RESTRICTED_MS);
     }
 
     /* No sync reply for a while: close what may not be ours to show any more. */
     function deadline() {
-        if (!current || typeof current.id !== 'string') return;
-        const quiet = Date.now() - lastSync;
-        if (quiet > ALL_MS || (quiet > RESTRICTED_MS && current.guest_ok !== true)) close();
+        const due = dueAt();
+        if (due !== null && Date.now() >= due) close();
+    }
+
+    function armDeadline() {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = null;
+        const due = dueAt();
+        if (due !== null) deadlineTimer = setTimeout(deadline, Math.max(0, due - Date.now()));
     }
 
     function connect() {
@@ -294,10 +316,10 @@
         else if (d.type === 'conversation_end') conversation(false);
     });
     document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') { sync(); deadline(); }
+        if (document.visibilityState === 'visible') { sync(); deadline(); armDeadline(); }
     });
     setInterval(sync, SYNC_MS);
-    setInterval(deadline, 5000);
+    setInterval(deadline, 1000);
     // isOpen: base.html holds an update reload while a pop-up is showing.
     window.BDHAlerts = {show, close, keepOpen, isOpen: () => !!current};
     connect();

@@ -197,15 +197,66 @@ class VerifiedImageTests(GuestTestCase):
                 self.supervisor_says(v)
                 self.assertFalse(guest_access.allowed("cams", False))
 
-    def test_t29_a_manifest_from_before_the_check_is_trusted_until_refetched(self):
+    def test_r4_migration_replacement_denial_and_recovery_on_start(self):
+        # The seed is intent, not proof of the running image (R-4): a migrated
+        # (never verified) app is hidden while the supervisor is on, a guest
+        # never wakes it, and it comes back once a legitimate start verifies it.
+        from broker import lifecycle
+
         guest_app(manifest_image=None, manifest=manifest(id="cams", version=None))
         set_shared("cams")
         self.supervisor_says(view(image="img-a"))
-        self.assertTrue(guest_access.allowed("cams", False))
+        self.assertFalse(guest_access.allowed("cams", False), "migrated, not verified yet")
         self.assertEqual(guest_access.needs_verify(), ["cams"])
-        # The supervisor being down doesn't change a trusted baseline...
+        self.assertEqual(guest_access.legacy_shared(), ["cams"])
+        # Same-version replacement while unverified: still hidden, and the
+        # supervisor being down doesn't make it visible.
+        self.supervisor_says(view(image="img-b"))
+        self.assertFalse(guest_access.allowed("cams", False))
         self.supervisor_says(error=supervisor.SupervisorUnavailable("down"))
+        self.assertFalse(guest_access.allowed("cams", False))
+        # A guest's request is denied without a wake.
+        self.supervisor_says(view(image="img-b"))
+        with mock.patch.object(lifecycle, "ensure_running") as wake, \
+                mock.patch.object(remote, "verify_later") as verify:
+            self.assertFalse(guest_access.allowed("cams", False))
+        wake.assert_not_called()
+        verify.assert_not_called()
+        # A legitimate start: the hub fetches the manifest from the running image.
+        from django.db import connections
+
+        with mock.patch.object(supervisor, "get_app", return_value=view(image="img-b")), \
+                mock.patch.object(remote, "signed_request", return_value=Response(manifest(id="cams"))), \
+                mock.patch.object(connections, "close_all"):
+            remote._verify("cams")
+        guest_access.invalidate()
+        self.assertEqual(AppInstall.objects.get().manifest_image, "img-b")
         self.assertTrue(guest_access.allowed("cams", False))
+        self.assertEqual(guest_access.needs_verify(), [])
+
+    def test_r4_wake_legacy_wakes_only_legacy_shared_apps(self):
+        import io
+
+        from django.core.management import call_command
+
+        guest_app("legacy", manifest_image=None)
+        guest_app("hidden_legacy", manifest_image=None)
+        guest_app("replaced", manifest_image="img-old")
+        set_shared("legacy", "replaced")
+        self.supervisor_says(view("legacy"), view("hidden_legacy"), view("replaced"))
+        woke = {}
+
+        def fetch(install, wake=True, **kw):
+            woke[install.app_id] = wake
+            raise remote.RemoteError("asleep")
+
+        with mock.patch.object(remote, "fetch_manifest", side_effect=fetch):
+            call_command("guest_verify", "--wake-legacy", stdout=io.StringIO(), stderr=io.StringIO())
+        self.assertEqual(woke, {"legacy": True, "hidden_legacy": False, "replaced": False})
+        woke.clear()
+        with mock.patch.object(remote, "fetch_manifest", side_effect=fetch):
+            call_command("guest_verify", stdout=io.StringIO(), stderr=io.StringIO())
+        self.assertEqual(set(woke.values()), {False})
 
     def test_an_unverified_fetch_and_a_supervisor_error_hide(self):
         guest_app(manifest_image="")
@@ -216,14 +267,15 @@ class VerifiedImageTests(GuestTestCase):
         self.supervisor_says(error=supervisor.SupervisorUnavailable("down"))
         self.assertFalse(guest_access.allowed("cams", False))
 
-    def test_needs_verify_lists_shared_and_opted_in_apps_only(self):
+    def test_needs_verify_lists_every_unverified_enabled_app(self):
         guest_app("shared", manifest_image=None)
         guest_app("ok", manifest_image="img-a")
         guest_app("opted", manifest_image="", guest_opt_in=True)
         guest_app("other", manifest_image="")
+        guest_app("off", manifest_image=None, enabled=False)
         set_shared("shared", "ok")
-        self.supervisor_says(view("shared"), view("ok"), view("opted"), view("other"))
-        self.assertEqual(guest_access.needs_verify(), ["opted", "shared"])
+        self.supervisor_says(view("shared"), view("ok"), view("opted"), view("other"), view("off"))
+        self.assertEqual(guest_access.needs_verify(), ["opted", "other", "shared"])
 
 
 class Response:
@@ -273,19 +325,38 @@ class FetchManifestTests(GuestTestCase):
         self.assertEqual(self.install.guest_result, "shared")
         self.assertEqual(guest_access.saved()[0], ["cams"])
 
-    def test_t25_old_upstream_is_unverified(self):
-        for name, v in {"upgrade stage": view(upgrade_stage="pulled"), "other version": view(version="1.1.0")}.items():
-            with self.subTest(name):
-                row = self.fetch(v)
-                self.assertEqual(row.manifest_image, "")
-                self.assertTrue(row.guest_opt_in, "opt-in applied from an unverified fetch")
-                self.assertEqual(guest_access.saved()[0], [])
-                AppInstall.objects.filter(pk=row.pk).update(manifest_fetched_at=None)
+    def unchanged(self):
+        """The row's fields as the setUp left them: an unverified fetch writes none (R-5)."""
+        return dict(AppInstall.objects.filter(pk=self.install.pk).values(
+            "manifest", "manifest_fetched_at", "manifest_image", "requested_permissions", "network",
+            "lifecycle", "memory_mb", "guest_opt_in", "guest_opt_in_attempt").get())
 
-    def test_t26_image_changing_during_the_fetch_is_unverified(self):
-        row = self.fetch(view(image="img-a"), view(image="img-b"))
-        self.assertEqual(row.manifest_image, "")
-        self.assertTrue(row.guest_opt_in)
+    def test_r5_unverified_fetch_writes_nothing(self):
+        # T25 (old upstream) and T26 (image changed during the fetch), and the
+        # supervisor not answering: no field changes, no opt-in applied.
+        self.served = manifest(id="cams", permissions=["alerts"], network="lan", lifecycle="always",
+                               memory_mb=200)
+        before = self.unchanged()
+        cases = {"upgrade stage": [view(upgrade_stage="pulled")], "other version": [view(version="1.1.0")],
+                 "image changed": [view(image="img-a"), view(image="img-b")],
+                 "supervisor down": [supervisor.SupervisorUnavailable("down")]}
+        for name, views in cases.items():
+            with self.subTest(name):
+                def get_app(app_id, views=list(views)):
+                    item = views.pop(0)
+                    if isinstance(item, Exception):
+                        raise item
+                    return item
+
+                with mock.patch.object(supervisor, "get_app", side_effect=get_app), \
+                        self.assertRaises(remote.Unverified):
+                    remote.fetch_manifest(self.install)
+                self.assertEqual(self.unchanged(), before)
+                self.assertEqual(guest_access.saved()[0], [])
+
+    def test_t26_image_changing_during_the_fetch_keeps_it_hidden(self):
+        with self.assertRaises(remote.Unverified):
+            self.fetch(view(image="img-a"), view(image="img-b"))
         set_shared("cams")
         self.supervisor_views_now(view(image="img-b"))
         self.assertFalse(guest_access.allowed("cams", False))
@@ -298,7 +369,8 @@ class FetchManifestTests(GuestTestCase):
     def test_an_unverified_fetch_doesnt_drop_a_shared_app(self):
         set_shared("cams")
         self.served = manifest(id="cams", tiles=ADMIN_ONLY_TILE, hooks=["status"])
-        self.fetch(view(image="img-a"), view(image="img-b"))
+        with self.assertRaises(remote.Unverified):
+            self.fetch(view(image="img-a"), view(image="img-b"))
         self.assertEqual(guest_access.saved()[0], ["cams"])  # nothing applied from it
         self.fetch(view(image="img-a"), view(image="img-a"))
         self.assertEqual(guest_access.saved()[0], [], "a verified narrowing drops it")
@@ -368,7 +440,7 @@ class FinishTests(GuestTestCase):
         from broker import jobs
         jobs.clear()
         self.addCleanup(jobs.clear)
-        with mock.patch.object(services, "_finish", return_value="nothing"):
+        with mock.patch.object(services, "_finish", return_value=(services.VERIFIED, "nothing")):
             AppInstall.objects.filter(pk=self.install.pk).update(
                 manifest={"id": "cams", "tiles": [{"title": "Lodge cameras"}]})
             jobs.inline = True
@@ -376,6 +448,67 @@ class FinishTests(GuestTestCase):
             jobs.start("cams", "Installing", services.finish, "cams", self.attempt)
         self.assertEqual(jobs.get("cams")["note"],
                          "Lodge cameras has nothing for guests, so it always needs sign-in.")
+        self.assertEqual(jobs.get("cams")["info"]["result"], services.VERIFIED)
+        # Shown once (UX 7): the Manage page takes it.
+        self.assertEqual(jobs.take_note("cams"), "Lodge cameras has nothing for guests, so it always needs sign-in.")
+        self.assertEqual(jobs.take_note("cams"), "")
+
+    def run_job(self, attempt):
+        from broker import jobs
+
+        jobs.clear()
+        self.addCleanup(jobs.clear)
+        jobs.inline = True
+        self.addCleanup(setattr, jobs, "inline", False)
+        jobs.start("cams", "Installing", services.finish, "cams", attempt)
+        return jobs.get("cams")
+
+    def test_r5_finish_result_says_pending_until_verified(self):
+        with mock.patch.object(services, "_finish", return_value=(services.PENDING, None)):
+            job = self.run_job(self.attempt)
+        self.assertEqual(job["info"]["result"], services.PENDING)
+        self.assertFalse(job.get("note"))
+
+    def test_r5_stale_completion(self):
+        # Attempt A's finish arrives after attempt B started: it writes
+        # nothing (view or manifest) and says it was superseded.
+        newer = uuid.uuid4()
+        AppInstall.objects.filter(pk=self.install.pk).update(install_attempt=newer, upstream="http://b")
+        with mock.patch.object(services, "_load_manifest", side_effect=AssertionError("must not fetch")):
+            job = self.run_job(self.attempt)
+        self.assertEqual(job["info"]["result"], services.SUPERSEDED)
+        row = AppInstall.objects.get()
+        self.assertEqual((row.install_attempt, row.upstream, row.manifest), (newer, "http://b", None))
+        # And when the attempt advances during the finish (after the wait):
+        services.wait_installed.side_effect = None
+        services.wait_installed.return_value = {"upstream": "http://a"}
+        AppInstall.objects.filter(pk=self.install.pk).update(install_attempt=self.attempt)
+
+        def advance(app_id, timeout):
+            AppInstall.objects.filter(app_id=app_id).update(install_attempt=newer)
+            return {"upstream": "http://a"}
+
+        services.wait_installed.side_effect = advance
+        job = self.run_job(self.attempt)
+        self.assertEqual(job["info"]["result"], services.SUPERSEDED)
+        self.assertEqual(AppInstall.objects.get().upstream, "http://b")
+
+    def test_r5_late_opt_in_ignored(self):
+        # The opt-in is written with its own attempt (services._put); one
+        # recorded for an attempt the row has moved past is never applied.
+        with mock.patch.object(supervisor, "put_app", return_value={}):
+            services._put(self.install, opt_in=True)
+        a = AppInstall.objects.get()
+        self.assertEqual((a.guest_opt_in, a.guest_opt_in_attempt), (True, a.install_attempt))
+        with mock.patch.object(supervisor, "put_app", return_value={}):
+            services._put(self.install, opt_in=False)  # a reinstall without the opt-in
+        b = AppInstall.objects.get()
+        self.assertNotEqual(b.install_attempt, a.install_attempt)
+        self.assertEqual((b.guest_opt_in, b.guest_opt_in_attempt), (False, None))
+        # A late write of A's opt-in onto B's row is ignored by B's manifest.
+        AppInstall.objects.filter(pk=b.pk).update(guest_opt_in=True, guest_opt_in_attempt=a.install_attempt)
+        self.assertIsNone(guest_access.on_manifest(b, manifest(id="cams"), b.install_attempt))
+        self.assertEqual(guest_access.saved()[0], [])
 
     def test_finish_after_an_uninstall_doesnt_recreate_the_row(self):
         AppInstall.objects.all().delete()

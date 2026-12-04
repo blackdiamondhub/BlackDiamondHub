@@ -6,6 +6,7 @@ Test ids (T2, T19, ...) are the plan's on issue #469. Nothing here opens apps
 to guests with ``open_to_guests``: the real ``GuestShares`` row decides.
 """
 import asyncio
+from datetime import timedelta
 from unittest import mock
 
 import httpx
@@ -26,7 +27,7 @@ from hub_settings import assistant_switch
 from hub_settings.models import GuestShares
 
 HOST = "hub.local"
-DENIED_WS = [{"type": "websocket.close", "code": 4403}]
+DENIED_WS = [{"type": "websocket.close", "code": 4404}]  # before accept, like no app (R-1)
 
 
 def set_shared(*ids):
@@ -147,7 +148,17 @@ class PortGateTests(GateTestCase):
         self.assertIn("Cookie", headers["vary"][0])
         self.assertEqual(self.signed()["mode"], "guest")
 
-    def test_admin_reaches_a_hidden_app_with_private_caching(self):
+    def test_admin_reaches_a_hidden_app_never_stored(self):
+        # R-3: what a guest couldn't see is never kept, staff included.
+        self.upstream.headers = [("cache-control", "public, max-age=60"), ("vary", "Accept")]
+        session = self.session_for(self.user(is_staff=True))
+        status, headers, _body = self.get(session=session)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["cache-control"], ["private, no-store"])
+        self.assertEqual(headers["vary"], ["Accept, Cookie"])
+
+    def test_admin_keeps_private_caching_on_a_shared_app(self):
+        set_shared("cams")
         self.upstream.headers = [("cache-control", "public, max-age=60"), ("vary", "Accept")]
         session = self.session_for(self.user(is_staff=True))
         status, headers, _body = self.get(session=session)
@@ -406,6 +417,66 @@ class RevocationTests(GateTestCase):
         sent = async_to_sync(go)()
         self.assertEqual(sent[-1], {"type": "http.response.body", "body": b""})
 
+    def staff_change(self, name):
+        """A fresh staff session and the change that takes its authority away."""
+        staff = self.user(f"s-{name}-{self.id()[-6:]}", is_staff=True)
+        session = self.session_for(staff)
+        change = (lambda: Session.objects.filter(session_key=session).delete()) if name == "logout" \
+            else (lambda: User.objects.filter(pk=staff.pk).update(is_staff=False))
+        return session, change
+
+    def test_r2_shared_relay_closed_on_logout_and_demotion(self):
+        # A guest could open it again, but this socket was signed as staff.
+        set_shared("cams")
+        self.fake_ws()
+        for name in ("logout", "demotion"):
+            with self.subTest(name):
+                session, change = self.staff_change(name)
+                sent = self.ws_until(change, session=session)
+                self.assertEqual(sent[0]["type"], "websocket.accept")
+                self.assertEqual(sent[-1], {"type": "websocket.close", "code": 4403})
+
+    def test_r2_shared_push_closed_on_logout_and_demotion(self):
+        from broker import push
+
+        set_shared("cams")
+        with mock.patch.object(push, "_authorize", return_value=["cams/#"]):
+            for name in ("logout", "demotion"):
+                with self.subTest(name):
+                    session, change = self.staff_change(name)
+                    sent = self.ws_until(change, session=session, path=push.WS_PATH)
+                    self.assertEqual(sent[0]["type"], "websocket.accept")
+                    self.assertEqual(sent[-1], {"type": "websocket.close", "code": 4403})
+
+    def test_r2_shared_app_port_stream_ended_on_logout_and_demotion(self):
+        set_shared("cams")
+        proxy.transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=Stalled()))
+        for name in ("logout", "demotion"):
+            with self.subTest(name):
+                session, change = self.staff_change(name)
+                sent = async_to_sync(self._stream_until)(session, change)
+                self.assertEqual(sent[-1], {"type": "http.response.body", "body": b""})
+
+    async def _stream_until(self, session, change):
+        sent, started = [], asyncio.Event()
+
+        async def receive():
+            if not sent:
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await asyncio.Event().wait()
+
+        async def send(message):
+            sent.append(message)
+            if message.get("body") == b"first":
+                started.set()
+
+        headers = [("host", f"{HOST}:{self.port}"), ("cookie", f"sessionid={session}")]
+        task = asyncio.ensure_future(proxy.app_proxy(scope(self.port, "/stream", headers=headers), receive, send))
+        await asyncio.wait_for(started.wait(), 5)
+        await sync_to_async(change)()
+        await asyncio.wait_for(task, 5)
+        return sent
+
     def test_kept_while_still_allowed(self):
         set_shared("cams")
         with mock.patch.object(guest_access, "RECHECK_EVERY", 0.01):
@@ -470,4 +541,181 @@ class HubSurfaceTests(GateTestCase):
         self.assertEqual(self.client.get("/apps/cams/_access").status_code, 204)
         resp = self.client.get("/apps/cams/")
         self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp["Cache-Control"], "private, no-store")
+
+
+class R1MissingTests(GateTestCase):
+    """R-1: a hidden app and an app that isn't there answer the same at the
+    ASGI boundary (``PortDispatcher``), websockets and push included."""
+
+    def dispatch(self, path, kind="http", session=None):
+        headers = [("host", f"{HOST}:{self.port}")]
+        if kind == "websocket":
+            headers.append(("origin", f"http://{HOST}:{self.port}"))
+        if session:
+            headers.append(("cookie", f"sessionid={session}"))
+        return run(proxy.PortDispatcher(None), scope(self.port, path, kind=kind, headers=headers))
+
+    def both(self, path, kind):
+        hidden = self.dispatch(path, kind)
+        AppInstall.objects.filter(pk=self.install.pk).delete()
+        reset_broker()
+        missing = self.dispatch(path, kind)
+        self.install = guest_app()
+        reset_broker()
+        return hidden, missing
+
+    def test_r1_hidden_and_missing_ws_close_4404(self):
+        from broker import push
+
+        self.fake_ws()
+        for path in ("/live", push.WS_PATH):
+            with self.subTest(path):
+                hidden, missing = self.both(path, "websocket")
+                self.assertEqual(hidden, [{"type": "websocket.close", "code": 4404}])
+                self.assertEqual(missing, hidden)
+        self.assertEqual(self.ws_calls, [])
+
+    def test_r1_hidden_and_missing_http_match(self):
+        from broker import push
+
+        for path in ("/", push.INFO_PATH):
+            with self.subTest(path):
+                hidden, missing = self.both(path, "http")
+                self.assertEqual(response(hidden), response(missing))
+                self.assertEqual(response(hidden)[0], 404)
+
+    def test_r1_access_404_for_missing_app_even_for_staff(self):
+        self.session_for(self.user(is_staff=True))
+        with override_settings(ALLOWED_HOSTS=[HOST, "testserver"]):
+            self.assertEqual(self.client.get("/apps/cams/_access").status_code, 204)
+            for app_id in ("nosuchapp", "cams2"):
+                with self.subTest(app_id):
+                    resp = self.client.get(f"/apps/{app_id}/_access")
+                    self.assertEqual(resp.status_code, 404)
+            AppInstall.objects.filter(pk=self.install.pk).update(enabled=False)
+            reset_broker()
+            guest_access.invalidate()
+            resp = self.client.get("/apps/cams/_access")
+            self.assertEqual(resp.status_code, 404)
+            self.assertEqual(resp["Cache-Control"], "private, no-store")
+
+
+@override_settings(ALLOWED_HOSTS=[HOST, "testserver"])
+class R3NoStoreTests(GateTestCase):
+    """R-3: everything from an app guests can't use is ``private, no-store``
+    for staff too, on every surface; a shared app keeps private caching."""
+
+    def setUp(self):
+        super().setUp()
+        from django.core.cache import cache
+
+        cache.clear()
+        self.addCleanup(cache.clear)
+        self.session_for(self.user(is_staff=True))
+
+    def raw_reply(self, body=b"<svg/>", cache_control="public, max-age=600"):
+        resp = mock.Mock(status_code=200, content=body,
+                         headers={"Content-Type": "image/svg+xml", "Content-Length": str(len(body)),
+                                  "Cache-Control": cache_control})
+        resp.iter_content.return_value = iter([body])
+        return resp
+
+    def raw_get(self, path, *replies):
+        replies = list(replies)
+        with mock.patch("broker.views.requests.get", side_effect=lambda *a, **k: replies.pop(0)):
+            return self.client.get(path)
+
+    def test_r3_unshared_no_store_for_staff_shell_and_bare(self):
+        for path in ("/apps/cams/", "/apps/cams/x", "/apps/cams/_bare/x"):
+            with self.subTest(path):
+                resp = self.client.get(path)
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp["Cache-Control"], "private, no-store")
+                self.assertIn("Cookie", resp["Vary"])
+
+    def test_r3_unshared_no_store_for_staff_raw(self):
+        for path in ("/apps/cams/_raw/static/cams/icon.svg", "/apps/cams/_raw/snap/front.jpg"):
+            with self.subTest(path):
+                resp = self.raw_get(path, self.raw_reply())
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(resp["Cache-Control"], "private, no-store")
+        # A cached /static/ copy is made private for each visitor too.
+        resp = self.raw_get("/apps/cams/_raw/static/cams/icon.svg")
+        self.assertEqual(resp["Cache-Control"], "private, no-store")
+
+    def test_r3_unshared_no_store_for_staff_app_port(self):
+        self.upstream.headers = [("cache-control", "public, max-age=600")]
+        status, headers, _ = self.get(session=self.client.cookies["sessionid"].value)
+        self.assertEqual((status, headers["cache-control"]), (200, ["private, no-store"]))
+
+    def test_r3_unshared_no_store_for_staff_starting(self):
+        from broker import views
+
+        with mock.patch.object(views, "_spec", side_effect=views.AppStarting("cams")):
+            for path in ("/apps/cams/", "/apps/cams/_bare/x"):
+                with self.subTest(path):
+                    resp = self.client.get(path)
+                    self.assertEqual(resp.status_code, 503)
+                    self.assertEqual(resp["Cache-Control"], "private, no-store")
+        with mock.patch.object(lifecycle, "ensure_running", return_value=False):
+            status, headers, _ = self.get(session=self.client.cookies["sessionid"].value)
+        self.assertEqual((status, headers["cache-control"]), (503, ["private, no-store"]))
+
+    def test_r3_shared_app_keeps_private_caching_for_staff(self):
+        set_shared("cams")
+        resp = self.raw_get("/apps/cams/_raw/static/cams/icon.svg", self.raw_reply())
+        self.assertEqual(resp["Cache-Control"], "private, max-age=600")
+        resp = self.client.get("/apps/cams/")
         self.assertTrue(resp["Cache-Control"].startswith("private"))
+        self.assertNotIn("no-store", resp["Cache-Control"])
+
+    def test_r3_raw_cache_key_changes_with_image(self):
+        # A same-version replacement (a new image) must not be served the old copy.
+        views = {"cams": {"app_id": "cams", "status": "installed", "installed_version": "1.2.0",
+                          "image": "sha256:aaa"}}
+        url = "/apps/cams/_raw/static/cams/icon.svg"
+        with mock.patch.object(guest_access, "supervisor_views", lambda: views):
+            first = self.raw_get(url, self.raw_reply(b"old"))
+            views["cams"]["image"] = "sha256:bbb"
+            second = self.raw_get(url, self.raw_reply(b"new"))
+            views["cams"]["image"] = "sha256:aaa"
+            third = self.raw_get(url)  # the old image's copy, still cached under its own key
+        self.assertEqual((first.content, second.content, third.content), (b"old", b"new", b"old"))
+
+
+@override_settings(ALLOWED_HOSTS=[HOST, "testserver"], HUB_ADMIN_STAY_USER="household")
+class R8AdminStayTests(GateTestCase):
+    """R-8: an admin stay (Sun Peaks) signs anonymous LAN requests in as a
+    non-staff account. That must stay a guest at the app gate: no hidden app,
+    on the hub port or the app port."""
+
+    def setUp(self):
+        super().setUp()
+        from hub.tests import test_hub
+
+        self.household = User.objects.create_user("household", is_staff=False)
+        self.addCleanup(test_hub.HOOK_STATE.clear)
+        test_hub.HOOK_STATE["stay"] = test_hub.Stay("Household", checkout=timezone.now() + timedelta(days=2),
+                                                    admin=True)
+        from django.core.cache import cache
+
+        cache.clear()
+        self.addCleanup(cache.clear)
+
+    def test_r8_anonymous_request_during_admin_stay_is_non_staff(self):
+        from broker import views as broker_views
+        from hub.tests.test_hub import STAY_PLUGINS
+
+        with self.settings(HUB_PLUGINS=STAY_PLUGINS):
+            home = self.client.get("/")
+            self.assertEqual(home.context["user"].username, "household")  # the stay did sign in
+            request = home.wsgi_request
+            self.assertFalse(request.user.is_staff)
+            self.assertFalse(broker_views._who(request).admin)
+            shell = self.client.get("/apps/cams/")
+            self.assertEqual(shell.status_code, 404)
+            self.assertTemplateUsed(shell, "hub/not_available.html")
+            self.assertEqual(self.client.get("/apps/cams/_access").status_code, 404)
+            # The app port has no stay sign-in at all: anonymous, so a guest.
+            self.assertEqual(self.get()[0], 404)

@@ -124,11 +124,19 @@ def _local_ids():
     return {spec.id for spec in getattr(settings, "HUB_PLUGINS", ())}
 
 
-def _put(install):
+def _put(install, opt_in=False):
     """Send ``install`` to the supervisor as a new install attempt: a finish or a
-    manifest fetch still running for an earlier attempt then writes nothing."""
+    manifest fetch still running for an earlier attempt then writes nothing.
+
+    The install screen's "show to guests" (``opt_in``) is written in the same
+    update as the new attempt, bound to it (R-5); any new attempt drops an
+    earlier attempt's opt-in."""
     install.install_attempt = uuid.uuid4()
-    AppInstall.objects.filter(pk=install.pk).update(install_attempt=install.install_attempt)
+    install.guest_opt_in = bool(opt_in)
+    install.guest_opt_in_attempt = install.install_attempt if opt_in else None
+    AppInstall.objects.filter(pk=install.pk).update(
+        install_attempt=install.install_attempt, guest_opt_in=install.guest_opt_in,
+        guest_opt_in_attempt=install.guest_opt_in_attempt)
     return supervisor.put_app(
         install.app_id, version=install.version, token=token_for(install), slot=install.slot,
         network=install.approved_network or "none", allow_lan=install.allow_lan,
@@ -176,24 +184,25 @@ def _load_manifest(install, tries=MANIFEST_TRIES, attempt=None):
     """Start the app and fetch its manifest (its tiles, settings and permissions).
 
     A just-recreated app can take a few seconds to answer, so keep trying.
+    Returns VERIFIED, PENDING (not fetched or not verified yet) or SUPERSEDED.
     """
     try:
         for n in range(tries):
             try:
                 supervisor.start(install.app_id, wait=True)
                 remote.fetch_manifest(install, attempt=attempt)
-                return True
+                return VERIFIED
             except remote.Stale as exc:
                 log.info("%s", exc)
-                return False
+                return SUPERSEDED
             except (supervisor.SupervisorError, remote.RemoteError) as exc:
                 if n == tries - 1:
                     log.warning("%s: manifest not fetched yet: %s", install.app_id, exc)
-                    return False
+                    return PENDING
             sleep(POLL)
     finally:
         remote.installs_changed()
-    return False
+    return PENDING
 
 
 def _entry(app_id, version):
@@ -274,31 +283,36 @@ def install(app_id, version=None, *, network=None, allow_lan=None, approve=False
         record.full_clean(exclude=["port"])
         record.save()
     try:
-        _put(record)
+        _put(record, opt_in=show_to_guests)
     except supervisor.SupervisorError:
         record.delete()
         raise
-    if show_to_guests:
-        attempt = record.install_attempt
-        AppInstall.objects.filter(pk=record.pk, install_attempt=attempt).update(
-            guest_opt_in=True, guest_opt_in_attempt=attempt)
-        record.guest_opt_in, record.guest_opt_in_attempt = True, attempt
     if wait:
         _finish(record, timeout)
     return record
 
 
+VERIFIED, PENDING, SUPERSEDED = "verified", "pending", "superseded"
+
+
 def _finish(record, timeout, attempt=None):
     """Wait for the supervisor, then take its view and the manifest, both bound
-    to ``attempt`` (default: the record's current one). Returns the manifest's
+    to ``attempt`` (default: the record's current one).
+
+    Returns ``(state, guest)``: ``state`` is VERIFIED (a manifest verified
+    against the running image was saved), PENDING (none could be yet; the hub
+    tries again when it next sees the app up) or SUPERSEDED (a newer install or
+    update took over; nothing more was written); ``guest`` is the manifest's
     guest result (``hub.guest_access.on_manifest``) or None."""
     attempt = attempt or record.install_attempt
     view = wait_installed(record.app_id, timeout)
+    # The supervisor's own view (where the app is, its network and lifecycle):
+    # not from the app, so it doesn't wait for the manifest's verification.
     if not _apply_view(record, view, attempt):
-        return None
+        return SUPERSEDED, None
     record.guest_result = None
-    _load_manifest(record, attempt=attempt)
-    return getattr(record, "guest_result", None)
+    state = _load_manifest(record, attempt=attempt)
+    return state, getattr(record, "guest_result", None)
 
 
 def update_to(app_id, version=None, *, approve=False, network=None, allow_lan=None, permissions=None,
@@ -433,8 +447,13 @@ def finish(app_id, attempt=None, timeout=INSTALL_TIMEOUT):
         return None
     if attempt is not None and str(record.install_attempt) != str(attempt):
         log.info("%s: install attempt %s was superseded; not finishing it", app_id, attempt)
+        jobs.set_info(app_id, result=SUPERSEDED)
         return record
-    if _finish(record, timeout, attempt) == "nothing":
+    state, guest = _finish(record, timeout, attempt)
+    jobs.set_info(app_id, result=state)
+    if state == PENDING:
+        log.info("%s: installed; its manifest isn't verified yet (guests can't use it until it is)", app_id)
+    if guest == "nothing":
         jobs.note(app_id, NOTHING_FOR_GUESTS.format(name=catalog.display_name(record)))
     return record
 

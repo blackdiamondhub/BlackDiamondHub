@@ -5,7 +5,8 @@
 //
 // steps.json: a list of steps, each one of
 //   {"msg": {...}}   the hub sends this message
-//   {"at": ms}       the clock moves to ms after the start (intervals run)
+//   {"at": ms}       the clock moves to ms after the start (timers and intervals run in time order)
+//   {"sync": true}   the page's sync timer fires now (what it sends is recorded)
 //   {"open": true}   records whether a pop-up is open now, and the sounds so far
 // Prints the recorded values, the sync messages the page sent and the sounds
 // (chimes, speech, any toast) it made.
@@ -16,7 +17,8 @@ const vm = require('vm');
 const HUB = 'http://hub.local:8000';
 let now = 1000000;
 const start = now;
-const intervals = [];
+const timers = [];   // {fn, ms, next, repeat, id}
+let timerId = 0;
 
 function element(tag) {
     const cache = {};
@@ -51,8 +53,9 @@ const document = {body: element('body'), createElement: element, addEventListene
 
 vm.runInNewContext(fs.readFileSync(process.argv[2], 'utf8'), {
     window, document, location, WebSocket, URL, JSON, Math, Date: FakeDate,
-    setTimeout() { return 0; }, clearTimeout() {},
-    setInterval(fn, ms) { intervals.push({fn, ms, next: now + ms}); return intervals.length; },
+    setTimeout(fn, ms) { timers.push({fn, ms: 0, next: now + Math.max(0, ms || 0), repeat: false, id: ++timerId}); return timerId; },
+    clearTimeout(id) { const i = timers.findIndex(t => t.id === id); if (i >= 0) timers.splice(i, 1); },
+    setInterval(fn, ms) { timers.push({fn, ms, next: now + ms, repeat: true, id: ++timerId}); return timerId; },
 });
 if (socket.onopen) socket.onopen();
 
@@ -63,10 +66,11 @@ for (const step of JSON.parse(fs.readFileSync(0, 'utf8'))) {
     if (typeof step.at === 'number') {
         const until = start + step.at;
         for (;;) {
-            const due = intervals.filter(i => i.next <= until).sort((a, b) => a.next - b.next)[0];
+            const due = timers.filter(t => t.next <= until).sort((a, b) => a.next - b.next || a.id - b.id)[0];
             if (!due) break;
             now = due.next;
-            due.next += due.ms;
+            if (due.repeat) due.next += due.ms;
+            else timers.splice(timers.indexOf(due), 1);
             due.fn();
         }
         now = until;

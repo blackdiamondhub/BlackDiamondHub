@@ -7,7 +7,8 @@
  * /apps/<id>/_access again when it changes, and whenever the page comes back
  * to the foreground. Only a 404 from that check tears the frame down; the
  * page is then replaced in place by "Not available here". Anything else
- * (204, an error, no network) leaves the page alone.
+ * (204, an error, no network) leaves the page alone; after an error the same
+ * change is checked again at the next poll.
  *
  * This is a mitigation for foreground pages. Requests and sockets are gated
  * on the server; media a client already holds can't be recalled from here.
@@ -58,22 +59,27 @@
     }
   }
 
+  // Resolves true once the hub answered for this app (204 or 404), false
+  // otherwise (an error, no network, or a check already running).
   function check() {
-    if (done || checking || !accessUrl) return Promise.resolve();
+    if (done || checking || !accessUrl) return Promise.resolve(done);
     checking = true;
     return get(accessUrl).then(function (r) {
       if (r.status === 404) teardown();
-    }).catch(function () { /* offline: keep the page, ask again later */ })
-      .then(function () { checking = false; });
+      return r.status === 404 || r.status === 204;
+    }).catch(function () { return false; /* offline: keep the page, ask again later */ })
+      .then(function (answered) { checking = false; return answered; });
   }
 
   function poll() {
     if (done || !viewUrl) return;
     get(viewUrl).then(function (r) { return r.ok ? r.json() : null; }).then(function (d) {
-      if (!d || typeof d.sig !== 'string') return;
+      if (!d || typeof d.sig !== 'string' || d.sig === sig) return;
       // The first answer is checked too: the view may have changed since this page was served.
-      if (d.sig !== sig) check();
-      sig = d.sig;
+      // The new view is remembered only once the hub answered for this app, so a failed
+      // check is asked again at the next poll, not only at the next change.
+      var next = d.sig;
+      return check().then(function (answered) { if (answered) sig = next; });
     }).catch(function () { /* keep the last view */ });
   }
 

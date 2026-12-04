@@ -173,7 +173,18 @@ class AlertConsumer(AsyncJsonWebsocketConsumer):
                 return
             self._delivered(alert_id, meta)
             message.update(id=alert_id, guest_ok=guest_ok(meta))
+        elif not await self._may_use(event.get("app")):
+            # "open" (or anything else) is checked again at delivery too (R-6):
+            # it was queued for this screen before the app was hidden or the
+            # viewer signed out, and it would navigate to the app's page.
+            return
         await self.send_json(message)
+
+    @database_sync_to_async
+    def _may_use(self, app_id):
+        from .guest_access import allowed
+
+        return bool(app_id) and allowed(str(app_id), self._signed_in_admin_now())
 
     async def hub_assist_end(self, event):
         await self.send_json({"type": "assist_end", "sid": event.get("sid", "")})
@@ -240,7 +251,9 @@ class AlertConsumer(AsyncJsonWebsocketConsumer):
         if not isinstance(ids, list):
             ids = []
         ids = [i for i in ids if isinstance(i, str) and 0 < len(i) <= 64][:MAX_SYNC_IDS]
-        await self.send_json({"type": "clear", "ids": await self._stale(ids)})
+        # "reply": only this answer to a sync counts as one (alerts.js); an
+        # unsolicited clear (hub_reaudit) doesn't push the page's deadline back.
+        await self.send_json({"type": "clear", "ids": await self._stale(ids), "reply": True})
 
     async def hub_reaudit(self, event):
         """A share changed or this session signed out: close what may no longer show."""

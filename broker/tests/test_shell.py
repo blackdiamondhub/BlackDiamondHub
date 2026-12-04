@@ -7,6 +7,16 @@ from django.test import TestCase
 from .base import make_install, manifest, open_to_guests, reset_broker
 
 
+def _drain(resp):
+    """A streamed ``_raw`` body (an async iterator since #469 R-2) as bytes."""
+    from asgiref.sync import async_to_sync
+
+    async def read():
+        return b"".join([part async for part in resp.streaming_content])
+
+    return async_to_sync(read)()
+
+
 class ShellPageTests(TestCase):
     def setUp(self):
         open_to_guests(self)
@@ -153,7 +163,7 @@ class RawTests(TestCase):
         patch, calls = self.upstream(requests.ConnectionError(), jpeg)
         with patch, mock.patch("broker.remote._wake", return_value=True) as wake:
             resp = self.client.get("/apps/cams/_raw/latest/peak.jpg?t=5&_bdh_wake=1")
-        self.assertEqual((resp.status_code, b"".join(resp.streaming_content)), (200, b"jpg"))
+        self.assertEqual((resp.status_code, _drain(resp)), (200, b"jpg"))
         wake.assert_called_once()
         self.assertTrue(calls[-1].endswith("/latest/peak.jpg?t=5"), calls[-1])
 

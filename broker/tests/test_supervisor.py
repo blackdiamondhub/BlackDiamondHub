@@ -378,13 +378,13 @@ class ServiceTests(SupervisorMixin, CatalogTestCase, TestCase):
                 raise remote.RemoteError("connection refused")
 
         with patch("broker.remote.fetch_manifest", side_effect=flaky):
-            self.assertTrue(services._load_manifest(record))
+            self.assertEqual(services._load_manifest(record), services.VERIFIED)
         self.assertEqual(len(calls), 3)
 
     def test_manifest_fetch_gives_up(self):
         record = self.install()
         with patch("broker.remote.fetch_manifest", side_effect=remote.RemoteError("down")) as fetch:
-            self.assertFalse(services._load_manifest(record, tries=4))
+            self.assertEqual(services._load_manifest(record, tries=4), services.PENDING)
         self.assertEqual(fetch.call_count, 4)
 
     def test_rotate_token(self):
