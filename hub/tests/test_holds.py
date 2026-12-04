@@ -4,6 +4,7 @@ The browser behaviour (slide-off and pointercancel cancel) is in
 test_holds_ui.py; these checks need no browser.
 """
 import re
+import subprocess
 from pathlib import Path
 
 from django.conf import settings
@@ -12,8 +13,32 @@ from django.contrib.staticfiles import finders
 from django.test import SimpleTestCase, TestCase
 from django.urls import reverse
 
+from .hold_pages import HOLD_PAGES
+
 ROOT = Path(settings.BASE_DIR)
 LAYOUT = ROOT / "hub_settings" / "templates" / "hub_settings" / "_layout.html"
+SKIP_DIRS = {"tests", "vendor", "node_modules", "staticfiles", ".venv", "venv"}
+# Words a hold must not show: the press is the instruction (ui-surfaces rule 11).
+# Accessible names may say "Press and hold to ...", so aria-label values are skipped.
+BANNED_TEXT = re.compile(r"\b(?:Hold to\b|Keep holding|Tap again to\b)", re.I)
+# Hand-rolled holds the shared one replaced.
+BANNED_CODE = re.compile(r"\bap-hold\b|\bnv-hold\b|\bBDHHold\b|hub/hold\.js")
+ARIA_LABEL = re.compile(r"""aria-label\s*=\s*("[^"]*"|'[^']*')""")
+
+
+def ui_files():
+    """Hub templates and scripts (tracked files when git is there), not tests or vendored code."""
+    try:
+        out = subprocess.run(["git", "ls-files", "*.html", "*.js"], cwd=ROOT, capture_output=True,
+                             text=True, check=True).stdout.split()
+        paths = [ROOT / p for p in out]
+    except (OSError, subprocess.CalledProcessError):
+        paths = [p for ext in ("*.html", "*.js") for p in ROOT.rglob(ext)]
+    for path in paths:
+        rel = path.relative_to(ROOT)
+        if SKIP_DIRS & set(rel.parts[:-1]) or path.name.endswith(".min.js") or not path.is_file():
+            continue
+        yield rel.as_posix(), path.read_text(encoding="utf-8", errors="replace")
 
 
 def _rgb(text):
@@ -65,6 +90,29 @@ class SharedHoldStaticTests(SimpleTestCase):
             with self.subTest(surface=surface):
                 self.assertGreaterEqual(round(contrast(fg, bg), 2), 4.5, "label over the card")
                 self.assertGreaterEqual(round(contrast(fg, over(fill, alpha, bg)), 2), 4.5, "label over the full fill")
+
+
+class HoldGuardTests(SimpleTestCase):
+    def test_every_file_with_a_hold_has_a_browser_case(self):
+        from . import test_holds_ui
+
+        found = {rel for rel, text in ui_files() if "data-bdh-hold" in text}
+        self.assertTrue(found, "no holds found; is the scan looking in the right place?")
+        missing = sorted(found - set(HOLD_PAGES))
+        self.assertEqual(missing, [], "add these to hub/tests/hold_pages.py with a case in test_holds_ui.py")
+        self.assertEqual(sorted(set(HOLD_PAGES) - found), [], "HOLD_PAGES lists files with no hold")
+        for name in set(HOLD_PAGES.values()):
+            with self.subTest(case=name):
+                self.assertTrue(hasattr(test_holds_ui.HoldCancelTests, f"case_{name}"))
+
+    def test_no_hold_instructions_or_hand_rolled_holds(self):
+        bad = []
+        for rel, text in ui_files():
+            visible = ARIA_LABEL.sub('aria-label=""', text)
+            for n, line in enumerate(visible.splitlines(), 1):
+                if BANNED_TEXT.search(line) or BANNED_CODE.search(line):
+                    bad.append(f"{rel}:{n}: {line.strip()[:120]}")
+        self.assertEqual(bad, [], "use the shared hold (data-bdh-hold) with no visible instruction")
 
 
 class SharedHoldPageTests(TestCase):
