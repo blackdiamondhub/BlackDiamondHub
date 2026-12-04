@@ -6,8 +6,9 @@
 // steps.json: a list of steps, each one of
 //   {"msg": {...}}   the hub sends this message
 //   {"at": ms}       the clock moves to ms after the start (intervals run)
-//   {"open": true}   records whether a pop-up is open now
-// Prints the recorded values and the sync messages the page sent.
+//   {"open": true}   records whether a pop-up is open now, and the sounds so far
+// Prints the recorded values, the sync messages the page sent and the sounds
+// (chimes, speech, any toast) it made.
 'use strict';
 const fs = require('fs');
 const vm = require('vm');
@@ -40,7 +41,12 @@ class WebSocket {
 function FakeDate(...args) { return new Date(...args); }
 FakeDate.now = () => now;
 const location = {protocol: 'http:', host: 'hub.local:8000', origin: HUB, href: HUB + '/'};
-const window = {innerWidth: 1920, location, addEventListener() {}};
+const sounds = [];
+const window = {
+    innerWidth: 1920, location, addEventListener() {},
+    BDHChimes: {play(s) { sounds.push(['play', s]); }, say(t) { sounds.push(['say', t]); return () => {}; }},
+    bdh: {toast(t) { sounds.push(['toast', t]); }},
+};
 const document = {body: element('body'), createElement: element, addEventListener() {}, visibilityState: 'visible'};
 
 vm.runInNewContext(fs.readFileSync(process.argv[2], 'utf8'), {
@@ -51,6 +57,7 @@ vm.runInNewContext(fs.readFileSync(process.argv[2], 'utf8'), {
 if (socket.onopen) socket.onopen();
 
 const out = [];
+const heard = [];
 for (const step of JSON.parse(fs.readFileSync(0, 'utf8'))) {
     if (step.msg) socket.onmessage({data: JSON.stringify(step.msg)});
     if (typeof step.at === 'number') {
@@ -64,6 +71,6 @@ for (const step of JSON.parse(fs.readFileSync(0, 'utf8'))) {
         }
         now = until;
     }
-    if (step.open) out.push(window.BDHAlerts.isOpen());
+    if (step.open) { out.push(window.BDHAlerts.isOpen()); heard.push(sounds.length); }
 }
-process.stdout.write(JSON.stringify({open: out, sent}));
+process.stdout.write(JSON.stringify({open: out, sent, heard}));

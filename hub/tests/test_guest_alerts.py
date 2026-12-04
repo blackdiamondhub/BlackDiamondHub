@@ -228,6 +228,15 @@ class DeadlineJsTests(SimpleTestCase):
         self.assertEqual(got["open"], [True, False])
         self.assertIn({"type": "sync", "ids": ["a" * 32]}, got["sent"])
 
+    def test_ux2_the_close_is_silent(self):
+        # UX condition 2: losing the connection closes the pop-up with no
+        # toast, chime or speech; the open itself may chime.
+        got = self.run_steps([self.popup(False), {"at": 1000, "open": True}, {"at": 66000, "open": True},
+                              {"at": 120000, "open": True}])
+        self.assertEqual(got["open"], [True, False, False])
+        self.assertEqual(got["heard"][0], got["heard"][1])
+        self.assertEqual(got["heard"][1], got["heard"][2])
+
     def test_guest_ok_closes_after_90_s(self):
         got = self.run_steps([self.popup(True), {"at": 85000, "open": True}, {"at": 96000, "open": True}])
         self.assertEqual(got["open"], [True, False])

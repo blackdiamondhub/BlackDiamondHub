@@ -1,13 +1,16 @@
 """Open screens follow the guest list (#469) in a real browser.
 
 R6: an open app page is torn down to "Not available here" only after the hub
-says no for that app, never on a view change alone. The home screen reloads
+says no for that app, never on a view change alone, and at once when the
+page comes back to the foreground (UX condition 3). The home screen reloads
 only when the view changed, waits while a pop-up is open, and waits until the
-screen has been left alone for 10 s (UX conditions on #469).
+screen has been left alone for 10 s (the lead's screenshot notes); until then
+a gone app leaves empty slots and nothing moves (UX condition 1).
 
 The 20 s polls are driven by hand through ``BDHShellGuard.poll`` and
 ``hubViewPoll`` so the tests don't wait for them.
 """
+import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -53,7 +56,7 @@ class _AppPage(BaseHTTPRequestHandler):
 
 @tag("selenium")
 class ShellTeardownTest(SeleniumTestCase):
-    """R6 and UX condition 1: hide the open app and the page says so."""
+    """R6, and UX condition 3 (foreground recheck): hide the open app and the page says so."""
     FRAME = (By.ID, "bdh-app-frame")
     GONE = (By.CSS_SELECTOR, ".na-title")
 
@@ -128,8 +131,9 @@ class ShellTeardownTest(SeleniumTestCase):
 @tag("selenium")
 @override_settings(HUB_PLUGINS=PLUGINS)
 class HomeReloadTest(SeleniumTestCase):
-    """UX conditions 2-4: reload only on a change, never under a pop-up, and
-    only after 10 s without a touch. A hidden app's tile goes at once."""
+    """Reload only on a change, never under a pop-up, and only after 10 s
+    without a touch. A hidden app's tile and buttons go at once, as empty
+    slots (UX condition 1)."""
     MARK = "return window.__bdhNoReload === 1"
 
     def setUp(self):
@@ -160,6 +164,42 @@ class HomeReloadTest(SeleniumTestCase):
         self.open_home()
         self.browser.execute_script("hubViewPoll()")
         time.sleep(3)
+        self.assertTrue(self.still_here())
+
+    def rects(self, css):
+        return self.browser.execute_script(
+            "return Array.from(document.querySelectorAll(arguments[0])).map(function (n) {"
+            " var r = n.getBoundingClientRect(); return [n.getAttribute('data-plugin') || n.getAttribute('data-id'),"
+            " Math.round(r.left), Math.round(r.top), Math.round(r.width)]; })", css)
+
+    def test_ux1_a_hidden_app_leaves_empty_slots_and_nothing_moves(self):
+        # UX condition 1: the gone tile and quick-action button keep their
+        # space (empty, untappable) so nothing slides under a finger.
+        def sc(plugin, i, title):
+            return {"plugin": plugin, "app": plugin.title(), "id": i, "title": title, "icon": "fas fa-bolt",
+                    "order": 0, "pinned": False}
+        data = {"status": {}, "refreshing": False, "grouped": True,
+                "shortcuts": [sc("heat", "warm", "Warm up"), sc("lights", "on", "Lights on")]}
+        patcher = mock.patch("hub.status.home_data", lambda mode, timeout=None: json.loads(json.dumps(data)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.open_home()
+        self.touch()  # keep the reload off while we look
+        tiles, buttons = self.rects(".hub-tile[data-plugin]"), self.rects(".hub-quick-btn[data-id]")
+        self.assertIn("heat/warm", [b[0] for b in buttons])
+        set_shared("lights")
+        self.browser.execute_script("hubViewPoll()")
+        gone_tile = self.browser.find_element(By.CSS_SELECTOR, '.hub-tile[data-plugin="heat"]')
+        WebDriverWait(self.browser, 5).until(lambda b: "is-gone" in gone_tile.get_attribute("class"))
+        button = self.browser.find_element(By.CSS_SELECTOR, '.hub-quick-btn[data-id="heat/warm"]')
+        self.assertIn("is-gone", button.get_attribute("class"))
+        self.assertFalse(button.is_enabled())
+        self.assertEqual(self.browser.find_element(
+            By.CSS_SELECTOR, '.hub-quick-btn[data-id="lights/on"]').get_attribute("class").count("is-gone"), 0)
+        time.sleep(0.4)  # past the 200 ms fade
+        self.assertEqual(float(gone_tile.value_of_css_property("opacity")), 0)
+        self.assertEqual(self.rects(".hub-tile[data-plugin]"), tiles)
+        self.assertEqual(self.rects(".hub-quick-btn[data-id]"), buttons)
         self.assertTrue(self.still_here())
 
     def test_a_hidden_tile_goes_at_once_and_the_page_reloads_when_idle(self):
