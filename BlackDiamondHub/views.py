@@ -25,11 +25,12 @@ def _guest_sections(mode, sections, card):
 
 def _empty_home(mode, sections, card):
     """What a guest gets when there's nothing to tap and no card (#469, UX):
-    a welcome, and the wake phrase only while the voice assistant is on."""
+    a welcome, and the wake word only while the voice assistant is on and
+    the hub can read which word the voice app is set to (never a guess)."""
     if mode != GUEST or card or any(tiles for _, _, tiles in sections):
         return None
     assistant = assistant_switch.for_page()
-    return {'wake': assistant_switch.WAKE_PHRASE if assistant and assistant['enabled'] else ''}
+    return {'wake': assistant_switch.wake_phrase() if assistant and assistant['enabled'] else ''}
 
 
 def landing_page(request):

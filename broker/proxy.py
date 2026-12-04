@@ -73,10 +73,13 @@ async def _plain(send, status, body=b"", content_type=b"text/plain; charset=utf-
 NO_STORE = (b"cache-control", b"private, no-store")
 
 
+PRE_ACCEPT_REFUSED = 4404  # every refusal before accept (R-1); 4403 is only for revocation after it
+
+
 async def _refuse(scope, receive, send, status=404, body=b"Not found"):
     if scope["type"] == "websocket":
         await receive()  # websocket.connect
-        await send({"type": "websocket.close", "code": 4404 if status == 404 else 4403})
+        await send({"type": "websocket.close", "code": PRE_ACCEPT_REFUSED})
         return
     await _plain(send, status, body, extra=[NO_STORE])
 
@@ -84,11 +87,12 @@ async def _refuse(scope, receive, send, status=404, body=b"Not found"):
 async def _deny(scope, receive, send):
     """Not for this visitor: the same answer as no app at all (404; a
     websocket is closed with 4404 before it is accepted, like a missing app's
-    or a missing push socket's). Closes after admission (a revoked connection,
-    a wrong Origin, the app refusing the handshake) use 4403."""
+    or a missing push socket's). Every other refusal before accept (a wrong
+    Origin, the app refusing the handshake) is 4404 too; only a connection
+    revoked after accept is closed with 4403."""
     if scope["type"] == "websocket":
         await receive()  # websocket.connect
-        await send({"type": "websocket.close", "code": 4404})
+        await send({"type": "websocket.close", "code": PRE_ACCEPT_REFUSED})
         return
     await _plain(send, 404, b"Not found", extra=[NO_STORE])
 
@@ -456,7 +460,7 @@ async def _websocket(scope, receive, send, install, who):
     host = _header(headers, "host")
     origin = _header(headers, "origin")
     if origin and origin != remote.app_origin(scope["server"][1], host):
-        await send({"type": "websocket.close", "code": 4403})
+        await send({"type": "websocket.close", "code": PRE_ACCEPT_REFUSED})
         return
     if not origin:
         # A native client (see app_proxy): proxied as an anonymous visitor.
@@ -472,8 +476,8 @@ async def _websocket(scope, receive, send, install, who):
     except Exception as exc:
         if _refused_status(exc):
             # The app answered and closed the handshake (e.g. a guest asking for
-            # something they may not see): pass the refusal on, the app is up.
-            await send({"type": "websocket.close", "code": 4403})
+            # something they may not see): refused before accept, so 4404 (R-1).
+            await send({"type": "websocket.close", "code": PRE_ACCEPT_REFUSED})
             return
         log.info("%s websocket refused: %s", install.app_id, exc)
         lifecycle.forget(install.app_id)

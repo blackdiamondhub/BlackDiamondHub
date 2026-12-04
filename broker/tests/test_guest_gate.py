@@ -19,7 +19,7 @@ from django.utils import timezone
 
 from broker import lifecycle, proxy, visitor
 from broker.models import AppInstall
-from broker.tests.base import make_install, manifest, reset_broker
+from broker.tests.base import make_install, manifest, reset_broker, supervisor_runs_installs
 from broker.tests.test_proxy import FakeUpstream, response, run, scope
 from broker.tokens import token_for
 from hub import guest_access
@@ -75,6 +75,7 @@ class GateTestCase(TestCase):
         self.addCleanup(reset_broker)
         guest_access.invalidate()
         self.addCleanup(guest_access.invalidate)
+        supervisor_runs_installs(self)
         set_shared()
         self.install = guest_app()
         self.port = self.install.port
@@ -585,6 +586,50 @@ class R1MissingTests(GateTestCase):
                 self.assertEqual(response(hidden), response(missing))
                 self.assertEqual(response(hidden)[0], 404)
 
+    def test_r1_every_pre_accept_refusal_is_4404(self):
+        """Round 3, item 1: whatever the reason a websocket is refused before
+        accept (a hidden or missing app, a bad Host, a wrong Origin, an internal
+        path, the app refusing the handshake with any 4xx, push not allowed),
+        relay and push both close with 4404. 4403 is only for revocation."""
+        from broker import push
+
+        set_shared("cams")
+        port = self.port
+
+        def ws(path, host=f"{HOST}:{port}", origin=f"http://{HOST}:{port}"):
+            headers = [("host", host)]
+            if origin:
+                headers.append(("origin", origin))
+            return run(proxy.app_proxy, scope(port, path, kind="websocket", headers=headers))
+
+        class Refused(Exception):
+            def __init__(self, status):
+                super().__init__(f"HTTP {status}")
+                self.status_code = status
+
+        cases = {
+            "relay wrong origin": lambda: ws("/live", origin=f"http://{HOST}:8000"),
+            "relay bad host": lambda: ws("/live", host=f"evil.example:{port}",
+                                         origin=f"http://evil.example:{port}"),
+            "relay internal path": lambda: ws("/_bdh/x"),
+            "push wrong origin": lambda: ws(push.WS_PATH, origin="http://evil.example"),
+            "push bad host": lambda: ws(push.WS_PATH, host=f"evil.example:{port}",
+                                        origin=f"http://evil.example:{port}"),
+        }
+        for name, go in cases.items():
+            with self.subTest(name):
+                self.assertEqual(go(), DENIED_WS)
+        for status in (400, 401, 403, 404, 410, 429):
+            with self.subTest(f"relay upstream {status}"):
+                async def connect(url, headers, subprotocols, status=status):
+                    raise Refused(status)
+
+                with mock.patch.object(proxy, "_ws_connect", connect):
+                    self.assertEqual(ws("/live"), DENIED_WS)
+        for name, answer in (("push not allowed", []), ("push not offered", None)):
+            with self.subTest(name), mock.patch.object(push, "_authorize", return_value=answer):
+                self.assertEqual(ws(push.WS_PATH), DENIED_WS)
+
     def test_r1_access_404_for_missing_app_even_for_staff(self):
         self.session_for(self.user(is_staff=True))
         with override_settings(ALLOWED_HOSTS=[HOST, "testserver"]):
@@ -682,6 +727,30 @@ class R3NoStoreTests(GateTestCase):
             views["cams"]["image"] = "sha256:aaa"
             third = self.raw_get(url)  # the old image's copy, still cached under its own key
         self.assertEqual((first.content, second.content, third.content), (b"old", b"new", b"old"))
+
+    def test_r3_raw_cache_primed_as_staff_never_serves_staff_bytes_to_a_guest(self):
+        """Round 3, item 3: the app answers staff and nobody differently. A
+        staff visitor primes the hub's copy first; a guest then gets the bytes
+        fetched as nobody, never the staff ones."""
+        set_shared("cams")
+        url = "/apps/cams/_raw/static/cams/icon.svg"
+        fetched_as = []
+
+        def answer(upstream_url, headers=None, **kw):
+            ident = verify(token_for(self.install), "GET", "/static/cams/icon.svg", headers)
+            staff = bool(ident.get("staff"))
+            fetched_as.append("staff" if staff else ("user" if "u" in ident else "nobody"))
+            return self.raw_reply(b"STAFF-ONLY" if staff else b"for-everyone")
+
+        with mock.patch("broker.views.requests.get", side_effect=answer):
+            primed = self.client.get(url)  # as staff (setUp)
+            self.client.logout()
+            guest = self.client.get(url)
+        self.assertEqual(primed.status_code, 200)
+        self.assertEqual(guest.status_code, 200)
+        self.assertEqual(guest.content, b"for-everyone")
+        self.assertNotIn(b"STAFF-ONLY", primed.content + guest.content)
+        self.assertEqual(fetched_as, ["nobody"], "one fetch, as nobody; the guest got the copy")
 
 
 @override_settings(ALLOWED_HOSTS=[HOST, "testserver"], HUB_ADMIN_STAY_USER="household")

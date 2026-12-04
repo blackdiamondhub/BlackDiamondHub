@@ -478,23 +478,23 @@ def manage(request, app_id):
 
 
 def _guests_row(record):
-    """The Manage page's DETAILS "Guests" row (UX 10): ``{value, link}``, or
-    None for the voice app (the voice assistant switch decides that one).
-    ``link`` goes to the app's row on What guests see; a connector has none."""
+    """The Manage page's DETAILS "Guests" row (UX 10), on every app's page:
+    ``{value, link, locked}``. ``link`` goes to the app's row on What guests
+    see; an app nothing can change has none (round 3, UX 1 and 3): a locked
+    one (a connector, or nothing for guests) shows the lock, and the voice
+    app follows the voice assistant switch on the home screen."""
     from hub import guest_access
 
     from .assistant_switch import VOICE_APP
     from .guests_views import describe
 
     if record.app_id == VOICE_APP:
-        return None
+        return {"value": "Follows the Voice assistant switch on the home screen", "link": "", "locked": False}
     row = describe(record)
     if row["connector"] or not row["eligible"]:
-        value = "Always needs sign-in"
-    else:
-        value = "Shown" if record.app_id in guest_access.saved()[0] else "Hidden"
-    link = "" if row["connector"] else f"{reverse('hub_settings_guests')}#app-{record.app_id}"
-    return {"value": value, "link": link}
+        return {"value": "Always needs sign-in", "link": "", "locked": True}
+    value = "Shown" if record.app_id in guest_access.saved()[0] else "Hidden"
+    return {"value": value, "link": f"{reverse('hub_settings_guests')}#app-{record.app_id}", "locked": False}
 
 
 def _reads_lines(record, granted):

@@ -111,13 +111,13 @@
     /* An app hidden from guests while the page is open: its tile fades to an
        empty slot of the same size (no reflow) until the page reloads (#469). */
     .hub-tile.is-gone { pointer-events: none; transition: opacity .2s ease; opacity: 0; }
-    .hub-quick-btn.is-gone, .hub-quick-grp.is-gone { pointer-events: none; transition: opacity .2s ease; opacity: 0; }
+    .hub-quick-btn.is-gone, .hub-quick-grp.is-gone, .hub-quick-sep.is-gone { pointer-events: none; transition: opacity .2s ease; opacity: 0; }
     /* A guest with nothing to tap and no lodge card (#469): a welcome,
        centred in the content area, no bars. */
     .hub-empty {
         position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center;
-        justify-content: center; gap: 16px; min-height: calc(100vh - 62px); padding: 24px; text-align: center;
-        box-sizing: border-box; color: var(--fg);
+        justify-content: center; gap: 16px; min-height: calc(100vh - 62px); min-height: calc(100dvh - 62px);
+        padding: 24px; text-align: center; box-sizing: border-box; color: var(--fg);
     }
     .hub-empty img { width: 96px; height: 96px; }
     .hub-empty h1 { margin: 0; font-size: 28px; font-weight: 600; color: var(--fg); }
@@ -387,6 +387,10 @@
     @media (max-width: 1100px) {
         body.hub-home .navbar.fixed-top { position: sticky; }
         body.hub-home .content-wrapper { height: auto; overflow: visible; padding: 0 14px 20px; margin-top: 0; }
+        /* The empty home fills the screen below the bar exactly: no bottom
+           padding under it, so there's nothing to scroll (and no chevron). */
+        body.hub-home.is-empty .content-wrapper { padding-bottom: 0; }
+        .hub-empty { min-height: calc(100vh - var(--hub-nav-h, 62px)); min-height: calc(100dvh - var(--hub-nav-h, 62px)); }
         .hub-sky, .hub-nav { display: none; }
         .hub-view { position: static; overflow: visible; }
         .hub-sections { flex-direction: column; gap: 8px; padding: 0; width: auto; height: auto; }
@@ -1077,6 +1081,21 @@
                 n.setAttribute('aria-hidden', 'true');
                 n.querySelectorAll('button').forEach(function (b) { b.disabled = true; });
                 if (n.tagName === 'BUTTON') n.disabled = true;
+            });
+            // A group left with nothing (the merged "Other apps" one too) is an
+            // empty slot as well, and so is a divider next to one: the slot
+            // keeps its width, but no line is drawn beside nothing (UX).
+            quick.querySelectorAll('.hub-quick-grp').forEach(function (g) {
+                var b = g.querySelectorAll('.hub-quick-btn');
+                if (b.length && Array.prototype.every.call(b, function (x) { return x.classList.contains('is-gone'); })) {
+                    g.classList.add('is-gone');
+                    g.setAttribute('aria-hidden', 'true');
+                }
+            });
+            quick.querySelectorAll('.hub-quick-sep').forEach(function (s) {
+                [s.previousElementSibling, s.nextElementSibling].forEach(function (g) {
+                    if (g && g.classList.contains('hub-quick-grp') && g.classList.contains('is-gone')) s.classList.add('is-gone');
+                });
             });
         }
 

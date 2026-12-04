@@ -131,8 +131,8 @@ class PushTests(ProxyTestCase):
     def test_refusals(self):
         cases = [
             (reply(404), push.NO_PUSH),
-            (reply(403), push.REFUSED),
-            (reply(200, {"patterns": ["other/#"]}), push.REFUSED),
+            (reply(403), push.NO_PUSH),
+            (reply(200, {"patterns": ["other/#"]}), push.NO_PUSH),
             (reply(500), push.APP_DOWN),
             (ConnectionError("down"), push.APP_DOWN),
         ]
@@ -142,7 +142,7 @@ class PushTests(ProxyTestCase):
             self.assertEqual(sent, [{"type": "websocket.close", "code": code}], answer)
         sent = run(proxy.app_proxy, scope(self.port, push.WS_PATH, kind="websocket",
                                           headers=self.headers(origin="http://evil.example")))
-        self.assertEqual(sent, [{"type": "websocket.close", "code": push.REFUSED}])
+        self.assertEqual(sent, [{"type": "websocket.close", "code": push.NO_PUSH}])
         self.assertEqual(push.stats()["totals"]["refused"], 6)
 
     def test_caps_connections_per_address(self):

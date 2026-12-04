@@ -14,7 +14,9 @@ while each one is:
   shortcuts or assistant tools,
 * not waiting for an update's manifest, and
 * running the image its stored manifest was verified against
-  (``AppInstall.manifest_image`` against the supervisor's view). A NULL
+  (``AppInstall.manifest_image`` against the supervisor's view). With no
+  supervisor (unset, half set, or unreachable) nothing can vouch for the
+  image, so guests get no catalog app (fail closed). A NULL
   ``manifest_image`` (a manifest stored before this check existed) proves
   nothing: the app stays hidden from guests until a fetch verifies it (the
   migration's list is what the admin meant, not proof of the running image).
@@ -58,6 +60,7 @@ _shares = None      # (loaded_at, frozenset | None, revision)
 _installs = None    # (loaded_at, {app_id: Info})
 _views = None       # (loaded_at, {app_id: view} | None)
 _logged_missing = False
+_logged_off = False
 
 
 class NotEligible(Exception):
@@ -232,11 +235,15 @@ def installs():
 
 def supervisor_views():
     """``{app_id: view}`` from the supervisor (cached), None when it can't be
-    asked (guests then get no container app), or "off" without a supervisor."""
-    global _views
+    asked, or "off" when it isn't configured (socket or token unset). Guests
+    get no catalog app in either case (:func:`verified` fails closed)."""
+    global _views, _logged_off
     from broker import supervisor
 
     if not supervisor.enabled():
+        if not _logged_off:
+            _logged_off = True
+            log.warning("guest check: the supervisor isn't configured; guests get no catalog apps")
         return "off"
     now = time.monotonic()
     with _lock:
@@ -265,15 +272,16 @@ def running_image(view, version):
 
 
 def verified(app_id, info=None):
-    """Whether the stored manifest came from the image the app runs now."""
+    """Whether the stored manifest came from the image the app runs now.
+    Fails closed: with no supervisor (its settings unset or only half set)
+    nothing can say which image a catalog app runs, so it isn't verified.
+    (External installs have no image; guests never get them at all.)"""
     info = info or installs().get(app_id)
     if info is None:
         return False
     views = supervisor_views()
-    if views == "off":
-        return True
-    if not info.manifest_image or views is None:
-        return False  # never verified (see the module docstring), or the supervisor can't say
+    if views == "off" or views is None or not info.manifest_image:
+        return False  # no supervisor, it can't say, or never verified (see the module docstring)
     image = running_image(views.get(app_id), info.version)
     return bool(image and info.manifest_image == image)
 

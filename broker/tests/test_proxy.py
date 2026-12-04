@@ -200,7 +200,7 @@ class AppProxyTests(ProxyTestCase):
         sent = run(proxy.app_proxy, scope(self.port, "/ws/", headers=[("host", "hub.local:9100"),
                                                                       ("origin", "http://hub.local:8000")],
                                           kind="websocket"))
-        self.assertEqual(sent, [{"type": "websocket.close", "code": 4403}])
+        self.assertEqual(sent, [{"type": "websocket.close", "code": 4404}])
         sent = run(proxy.app_proxy, scope(self.port, "/_bdh/x", kind="websocket"))
         self.assertEqual(sent[-1]["type"], "websocket.close")
 
@@ -269,7 +269,7 @@ class AppProxyTests(ProxyTestCase):
         self.addCleanup(lifecycle._running_until.pop, self.install.app_id, None)
         sent = run(proxy.app_proxy, scope(self.port, "/cams/live", kind="websocket", headers=[
             ("host", "hub.local:9100"), ("origin", "http://hub.local:9100")]))
-        self.assertEqual(sent[-1], {"type": "websocket.close", "code": 4403})
+        self.assertEqual(sent[-1], {"type": "websocket.close", "code": 4404})
         self.assertIn(self.install.app_id, lifecycle._running_until, "a refusal isn't the app being down")
 
     def test_websocket_closed_for_the_client_when_the_app_goes_away(self):

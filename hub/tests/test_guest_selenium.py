@@ -281,9 +281,8 @@ class HomeReloadTest(SeleniumTestCase):
             " var r = n.getBoundingClientRect(); return [n.getAttribute('data-plugin') || n.getAttribute('data-id'),"
             " Math.round(r.left), Math.round(r.top), Math.round(r.width)]; })", css)
 
-    def test_ux1_a_hidden_app_leaves_empty_slots_and_nothing_moves(self):
-        # UX condition 1: the gone tile and quick-action button keep their
-        # space (empty, untappable) so nothing slides under a finger.
+    def two_groups(self):
+        """The quick bar: a "Heat" group, then a "Lights" one (grouped, so a divider between)."""
         def sc(plugin, i, title):
             return {"plugin": plugin, "app": plugin.title(), "id": i, "title": title, "icon": "fas fa-bolt",
                     "order": 0, "pinned": False}
@@ -292,6 +291,64 @@ class HomeReloadTest(SeleniumTestCase):
         patcher = mock.patch("hub.status.home_data", lambda mode, timeout=None: json.loads(json.dumps(data)))
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def test_r3_ux8_no_divider_beside_an_empty_slot(self):
+        # Round 3, UX 8: the hidden group's slot keeps its width, and the
+        # divider beside it goes too; nothing moves.
+        self.two_groups()
+        self.open_home()
+        self.touch()
+        seps = self.rects(".hub-quick-sep")
+        groups = self.rects(".hub-quick-grp")
+        self.assertEqual(len(seps), 1)
+        set_shared("lights")
+        self.browser.execute_script("hubViewPoll()")
+        sep = self.browser.find_element(By.CSS_SELECTOR, ".hub-quick-sep")
+        WebDriverWait(self.browser, 5).until(lambda b: "is-gone" in sep.get_attribute("class"))
+        time.sleep(0.4)
+        self.assertEqual(float(sep.value_of_css_property("opacity")), 0)
+        heat = self.browser.find_element(By.CSS_SELECTOR, '.hub-quick-grp[data-plugin="heat"]')
+        self.assertEqual(float(heat.value_of_css_property("opacity")), 0)
+        lights = self.browser.find_element(By.CSS_SELECTOR, '.hub-quick-grp[data-plugin="lights"]')
+        self.assertEqual(float(lights.value_of_css_property("opacity")), 1)
+        self.assertEqual(self.rects(".hub-quick-sep"), seps)
+        self.assertEqual(self.rects(".hub-quick-grp"), groups)
+
+    def empty_home_overflow(self, width, height):
+        from BlackDiamondHub import views
+
+        for name, value in (("tiles_for_mode", []), ("lodge_card", None)):
+            patcher = mock.patch.object(views, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride",
+                                     {"width": width, "height": height, "deviceScaleFactor": 1,
+                                      "mobile": width < 600})
+        self.addCleanup(self.browser.execute_cdp_cmd, "Emulation.clearDeviceMetricsOverride", {})
+        self.browser.get(f"{self.live_server_url}/")
+        wait_for_paint(self.browser)
+        self.browser.find_element(By.ID, "hub-empty")
+        time.sleep(1.5)  # scrollhint.js rescans every second
+        return self.browser.execute_script(
+            "var e = document.scrollingElement; return [e.scrollHeight - e.clientHeight,"
+            " document.querySelectorAll('.hub-scroll-hint.on').length, window.innerWidth]")
+
+    def test_r3_ux7_empty_home_has_no_scroll_chevron_on_a_phone(self):
+        # Round 3, UX 7: nothing to scroll on the empty guest home, so no chevron.
+        extra, hints, inner = self.empty_home_overflow(390, 844)
+        self.assertEqual(inner, 390)
+        self.assertLessEqual(extra, 0, "the empty home overflows the phone screen")
+        self.assertEqual(hints, 0)
+
+    def test_r3_ux7_empty_home_has_no_scroll_chevron_on_the_wall_screen(self):
+        extra, hints, _inner = self.empty_home_overflow(1920, 1080)
+        self.assertLessEqual(extra, 0)
+        self.assertEqual(hints, 0)
+
+    def test_ux1_a_hidden_app_leaves_empty_slots_and_nothing_moves(self):
+        # UX condition 1: the gone tile and quick-action button keep their
+        # space (empty, untappable) so nothing slides under a finger.
+        self.two_groups()
         self.open_home()
         self.touch()  # keep the reload off while we look
         tiles, buttons = self.rects(".hub-tile[data-plugin]"), self.rects(".hub-quick-btn[data-id]")

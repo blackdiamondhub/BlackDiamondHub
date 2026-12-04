@@ -26,7 +26,7 @@ from django.test import TransactionTestCase, override_settings, tag
 from django.utils import timezone
 
 from broker.models import AppInstall
-from broker.tests.base import manifest, reset_broker
+from broker.tests.base import TEST_IMAGE, manifest, reset_broker, supervisor_runs_installs
 from hub import guest_access
 from hub_settings.models import GuestShares
 
@@ -41,16 +41,23 @@ def _free_port():
 
 
 class _Stall(http.server.BaseHTTPRequestHandler):
-    """One chunk, then nothing until the test ends."""
+    """One chunk, then nothing until the test ends. A path with ``close`` in
+    it answers with ``Connection: close`` and no length (read to EOF): the
+    client's connection then has no socket of its own (round 3, item 2)."""
     protocol_version = "HTTP/1.1"
     stop = threading.Event()
 
     def do_GET(self):
         self.send_response(200)
         self.send_header("Content-Type", "image/jpeg")
-        self.send_header("Transfer-Encoding", "chunked")
-        self.end_headers()
-        self.wfile.write(b"5\r\nfirst\r\n")
+        if "close" in self.path:
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(b"first")
+        else:
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"5\r\nfirst\r\n")
         self.wfile.flush()
         self.stop.wait(30)
 
@@ -78,6 +85,7 @@ class DaphneRevocationTests(TransactionTestCase):
         self.upstream = http.server.ThreadingHTTPServer(("127.0.0.1", up_port), _Stall)
         _Stall.stop.clear()
         threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
+        self.upstream_url = f"http://127.0.0.1:{up_port}"
         self.addCleanup(self.upstream.server_close)
         self.addCleanup(self.upstream.shutdown)
         self.addCleanup(_Stall.stop.set)
@@ -89,9 +97,10 @@ class DaphneRevocationTests(TransactionTestCase):
         AppInstall.objects.create(
             app_id="cams", port=self.app_port, upstream=f"http://127.0.0.1:{up_port}",
             runtime=AppInstall.CONTAINER, version="1.2.0", manifest_fetched_at=timezone.now(),
-            manifest=manifest(id="cams"), requested_permissions=[], granted_permissions=[])
+            manifest=manifest(id="cams"), manifest_image=TEST_IMAGE, requested_permissions=[], granted_permissions=[])
         GuestShares.objects.update_or_create(pk=1, defaults={"apps": ["cams"], "revision": 1})
         reset_broker()
+        supervisor_runs_installs(self)  # before the fork: the child serves with it
         guest_access.invalidate()
         self.staff = User.objects.create_user("stefan", password="x", is_staff=True)
 
@@ -138,20 +147,38 @@ class DaphneRevocationTests(TransactionTestCase):
         try:
             self.assertEqual(resp.status_code, 200, resp.text if not resp.ok else "")
             self.assertEqual(resp.raw.read(5), b"first")
+            # Read to the end in a thread, and probe the hub while that EOF is
+            # still pending: a close stuck on the event loop would freeze it then.
+            got = {}
+
+            def read_rest():
+                try:
+                    got["rest"] = resp.raw.read(1024)
+                except ReadTimeoutError:
+                    got["timeout"] = True
+                got["at"] = time.monotonic()
+
+            reader = threading.Thread(target=read_rest, daemon=True)
             change(key)
             started = time.monotonic()
-            try:
-                rest = resp.raw.read(1024)
-            except ReadTimeoutError:
-                self.fail("the stream was still open")
-            took = time.monotonic() - started
-            self.assertEqual(rest, b"")
+            reader.start()
+            probes_pending = 0
+            while reader.is_alive() or time.monotonic() - got.get("at", started) < 0.3:
+                pending = reader.is_alive()
+                t0 = time.monotonic()
+                requests.get(f"http://127.0.0.1:{self.hub_port}/healthz", timeout=2,
+                             headers={"Host": f"127.0.0.1:{self.hub_port}"})
+                self.assertLess(time.monotonic() - t0, 1.0, "the hub stalled while a stream was ending")
+                probes_pending += pending
+                if time.monotonic() - started > BOUND + 3:
+                    break
+                time.sleep(0.05)
+            reader.join(1)
+            self.assertNotIn("timeout", got, "the stream was still open")
+            self.assertGreater(probes_pending, 0, "no probe ran while the EOF was pending")
+            took = got["at"] - started
+            self.assertEqual(got.get("rest"), b"")
             self.assertLess(took, BOUND)
-            # Ending it mustn't stall the server (a blocked read's socket lock).
-            t0 = time.monotonic()
-            requests.get(f"http://127.0.0.1:{self.hub_port}/healthz", timeout=2,
-                         headers={"Host": f"127.0.0.1:{self.hub_port}"})
-            self.assertLess(time.monotonic() - t0, 1.0, "the hub stalled after ending a stream")
             return took
         finally:
             resp.close()
@@ -161,6 +188,30 @@ class DaphneRevocationTests(TransactionTestCase):
         for name, change in self._changes().items():
             with self.subTest(name):
                 self._stream_ends(url, self.hub_port, change)
+
+    def test_r2_raw_connection_close_upstream_ends_without_stalling_the_hub(self):
+        """Round 3, item 2: the app answers ``Connection: close`` (no socket
+        on the connection object), the read is stalled mid-body when access
+        goes; EOF comes within the bound and ``/healthz`` answers while it's pending."""
+        url = f"http://127.0.0.1:{self.hub_port}/apps/cams/_raw/live/close.mjpg"
+        for name, change in self._changes().items():
+            with self.subTest(name):
+                self._stream_ends(url, self.hub_port, change)
+
+    def test_r2_sockets_found_for_a_connection_close_reply(self):
+        """The unit half of item 2: ``_sockets`` finds the body's socket when
+        ``raw.connection.sock`` is None."""
+        from broker.views import _shutdown, _sockets
+
+        resp = requests.get(f"{self.upstream_url}/live/close.mjpg", stream=True, timeout=(3, 5))
+        try:
+            self.assertIsNone(getattr(resp.raw.connection, "sock", None))
+            self.assertEqual(len(_sockets(resp)), 1)
+            self.assertEqual(resp.raw.read(5), b"first")
+            self.assertTrue(_shutdown(resp))
+            self.assertEqual(resp.raw.read(1024), b"")
+        finally:
+            resp.close()
 
     def test_r2_shared_app_port_stream_ends_on_logout_and_demotion_under_daphne(self):
         url = f"http://127.0.0.1:{self.app_port}/cams/live.mjpg"

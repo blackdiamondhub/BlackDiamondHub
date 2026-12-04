@@ -78,7 +78,7 @@
     </details>
     {% if guests %}
     {% if guests.link %}<a class="hst-row hst-link" href="{{ guests.link }}" id="ap-guests"><div class="lbl"><b>Guests</b><small>{{ guests.value }}</small></div><span class="hst-btn ghost" style="display:inline-flex;align-items:center;min-height:48px">Change ›</span></a>
-    {% else %}<div class="hst-row" id="ap-guests"><div class="lbl"><b>Guests</b><small>{{ guests.value }}</small></div></div>{% endif %}
+    {% else %}<div class="hst-row" id="ap-guests"><div class="lbl"><b>Guests</b><small>{{ guests.value }}</small></div>{% if guests.locked %}<span class="ap-guests-lock"><i class="fas fa-lock" role="img" aria-label="Sign-in only"></i></span>{% endif %}</div>{% endif %}
     {% endif %}
     {% if settings_url %}
     <a class="hst-row hst-link" href="{{ settings_url }}"><div class="lbl"><b>Settings</b><small>This app's own options</small></div><span class="hst-btn ghost" style="display:inline-flex;align-items:center">Open</span></a>

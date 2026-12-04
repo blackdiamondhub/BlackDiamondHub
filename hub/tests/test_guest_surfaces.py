@@ -11,6 +11,7 @@ import hashlib
 import importlib
 import io
 import json
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -24,7 +25,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from broker.models import AppInstall
-from broker.tests.base import make_install, manifest, reset_broker
+from broker.tests.base import make_install, manifest, reset_broker, supervisor_runs_installs
 from hub import guest_access, tools
 from hub.plugins import ADMIN, GUEST
 from hub.status import lodge_card
@@ -63,6 +64,7 @@ class SurfaceTestCase(TestCase):
         test_tools.STATE.clear()
         reset_broker()
         self.addCleanup(reset_broker)
+        supervisor_runs_installs(self)
         tools.forget()
         self.addCleanup(tools.forget)
         guest_access.invalidate()
@@ -239,6 +241,7 @@ class GuestsPageTests(TestCase):
         self.addCleanup(reset_broker)
         guest_access.invalidate()
         self.addCleanup(guest_access.invalidate)
+        supervisor_runs_installs(self)
         for app_id in ("cams", "timers"):
             make_install(app_id, runtime=AppInstall.CONTAINER, manifest_fetched_at=timezone.now(),
                          manifest=manifest(id=app_id))
@@ -480,14 +483,29 @@ class UXHomeTests(SurfaceTestCase):
             shown = [("main", "Main", [{"kind": "app", "id": "heat"}])]
             self.assertEqual(views._guest_sections(GUEST, shown, card), everything)
 
+    def voice_spec(self, default="hey_jarvis"):
+        from bdh_sdk.plugins import CHOICE, Setting
+
+        words = (("hey_jarvis", "Hey Jarvis"), ("alexa", "Alexa"), ("hey_juniper", "Hey Juniper"))
+        return mock.Mock(id="voice", settings=[Setting("wake_word", "Wake word", CHOICE, default, choices=words)])
+
+    def with_voice(self, spec):
+        from hub_settings import assistant_switch
+
+        for name, value in (("installed", True), ("_voice_spec", spec)):
+            patcher = mock.patch.object(assistant_switch, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_ux11_empty_home_has_the_wake_line_only_while_the_assistant_is_on(self):
         from BlackDiamondHub import views
         from hub_settings import assistant_switch
 
-        with mock.patch.object(assistant_switch, "installed", return_value=True):
-            self.assertEqual(views._empty_home(GUEST, [], None), {"wake": assistant_switch.WAKE_PHRASE})
-            assistant_switch.set_enabled(False, "admin")
-            self.assertEqual(views._empty_home(GUEST, [], None), {"wake": ""})
+        self.with_voice(self.voice_spec())
+        AppSetting.objects.update_or_create(app_id="voice", key="wake_word", defaults={"value": "hey_juniper"})
+        self.assertEqual(views._empty_home(GUEST, [], None), {"wake": "Hey Juniper"})
+        assistant_switch.set_enabled(False, "admin")
+        self.assertEqual(views._empty_home(GUEST, [], None), {"wake": ""})
         with mock.patch.object(assistant_switch, "installed", return_value=False):
             self.assertEqual(views._empty_home(GUEST, [], None), {"wake": ""})
         # Not empty: a card, or anything to tap; an admin never gets it.
@@ -495,16 +513,43 @@ class UXHomeTests(SurfaceTestCase):
         self.assertIsNone(views._empty_home(GUEST, [("main", "Main", [{"kind": "app"}])], None))
         self.assertIsNone(views._empty_home(ADMIN, [], None))
 
+    def test_r3_ux2_wake_line_shows_the_word_the_voice_app_is_set_to(self):
+        # Round 3, UX 2: never hardcoded. A non-default word is shown as set;
+        # with nothing saved, the setting's own default; and when the hub
+        # can't tell (no such setting, a value its choices don't name), no line.
+        from hub_settings import assistant_switch
+
+        self.with_voice(self.voice_spec())
+        self.assertEqual(assistant_switch.wake_phrase(), "Hey Jarvis", "the setting's default")
+        AppSetting.objects.update_or_create(app_id="voice", key="wake_word", defaults={"value": "alexa"})
+        self.assertEqual(assistant_switch.wake_phrase(), "Alexa")
+        AppSetting.objects.update_or_create(app_id="voice", key="wake_word", defaults={"value": "hey_unknown"})
+        self.assertEqual(assistant_switch.wake_phrase(), "")
+        with mock.patch.object(assistant_switch, "_voice_spec", return_value=mock.Mock(id="voice", settings=[])):
+            self.assertEqual(assistant_switch.wake_phrase(), "")
+        with mock.patch.object(assistant_switch, "_voice_spec", return_value=None):
+            self.assertEqual(assistant_switch.wake_phrase(), "")
+
     def test_ux11_empty_home_page(self):
         from BlackDiamondHub import views
         from hub_settings import assistant_switch
 
+        self.with_voice(self.voice_spec())
+        AppSetting.objects.update_or_create(app_id="voice", key="wake_word", defaults={"value": "alexa"})
         with mock.patch.object(views, "tiles_for_mode", return_value=[]), \
-                mock.patch.object(views, "lodge_card", return_value=None), \
-                mock.patch.object(assistant_switch, "installed", return_value=True):
+                mock.patch.object(views, "lodge_card", return_value=None):
             resp = self.client.get("/")
             self.assertContains(resp, 'id="hub-empty"')
-            self.assertContains(resp, "Say “Hey Juniper” to ask a question.")
+            self.assertContains(resp, "Say “Alexa” to ask a question.")
+            # The empty-home block itself names no other word. (The Voice switch's own
+            # "Listening for" label predates #469; raised with the lead separately.)
+            block = re.search(r'id="hub-empty".*?</section>', resp.content.decode(), re.S).group(0)
+            self.assertNotIn("Juniper", block)
+            AppSetting.objects.update_or_create(app_id="voice", key="wake_word", defaults={"value": "nonsense"})
+            resp = self.client.get("/")
+            self.assertContains(resp, 'id="hub-empty"')
+            self.assertNotContains(resp, "to ask a question", msg_prefix="an unreadable word: no line")
+            AppSetting.objects.update_or_create(app_id="voice", key="wake_word", defaults={"value": "alexa"})
             assistant_switch.set_enabled(False, "admin")
             resp = self.client.get("/")
             self.assertContains(resp, 'id="hub-empty"')
@@ -596,13 +641,46 @@ class UXSettingsTests(GuestsPageTests):
         def row(app_id):
             return _guests_row(AppInstall.objects.get(app_id=app_id))
 
-        self.assertEqual(row("cams"), {"value": "Shown", "link": f"{link}#app-cams"})
-        self.assertEqual(row("timers"), {"value": "Hidden", "link": f"{link}#app-timers"})
-        self.assertEqual(row("ota"), {"value": "Always needs sign-in", "link": f"{link}#app-ota"})
-        self.assertEqual(row("arctic"), {"value": "Always needs sign-in", "link": ""})
+        self.assertEqual(row("cams"), {"value": "Shown", "link": f"{link}#app-cams", "locked": False})
+        self.assertEqual(row("timers"), {"value": "Hidden", "link": f"{link}#app-timers", "locked": False})
+        self.assertEqual(row("ota"), {"value": "Always needs sign-in", "link": "", "locked": True})
+        self.assertEqual(row("arctic"), {"value": "Always needs sign-in", "link": "", "locked": True})
         make_install("voice", runtime=AppInstall.CONTAINER, manifest_fetched_at=timezone.now(),
                      manifest=manifest(id="voice"))
-        self.assertIsNone(row("voice"))
+        self.assertEqual(row("voice"), {"value": "Follows the Voice assistant switch on the home screen",
+                                        "link": "", "locked": False})
+
+    def manage_row(self, app_id):
+        """The rendered Guests row on the app's Manage page."""
+        import re
+
+        self.client.force_login(self.staff)
+        html = self.client.get(reverse("hub_settings_app_manage", args=[app_id])).content.decode()
+        found = re.search(r'<(?:a|div) class="hst-row[^"]*"[^>]*id="ap-guests"[^\n]*', html)
+        self.assertIsNotNone(found, f"no Guests row on {app_id}'s Manage page")
+        return found.group(0)
+
+    def test_r3_ux1_locked_app_row_has_the_lock_and_no_link(self):
+        for app_id in ("ota", "arctic"):
+            with self.subTest(app_id):
+                got = self.manage_row(app_id)
+                self.assertIn("Always needs sign-in", got)
+                self.assertIn("fa-lock", got)
+                self.assertNotIn("href", got)
+                self.assertNotIn("Change", got)
+        shared = self.manage_row("cams")
+        self.assertIn('href="', shared)
+        self.assertNotIn("fa-lock", shared)
+
+    def test_r3_reviewer6_ux3_voice_manage_page_has_a_static_guests_row(self):
+        make_install("voice", runtime=AppInstall.CONTAINER, manifest_fetched_at=timezone.now(),
+                     manifest=manifest(id="voice"))
+        got = self.manage_row("voice")
+        self.assertIn("<b>Guests</b>", got)
+        self.assertIn("Follows the Voice assistant switch on the home screen", got)
+        self.assertNotIn("href", got)
+        self.assertNotIn("checkbox", got)
+        self.assertNotIn("fa-lock", got)
 
     def test_ux10_rows_link_to_their_anchor(self):
         self.client.force_login(self.staff)

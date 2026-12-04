@@ -15,7 +15,7 @@ from django.utils import timezone
 
 from broker import remote, services, supervisor, visitor
 from broker.models import AppInstall
-from broker.tests.base import make_install, manifest, reset_broker
+from broker.tests.base import TEST_IMAGE, make_install, manifest, reset_broker, supervisor_runs_installs
 from hub import guest_access
 from hub.plugins import ADMIN, GUEST
 from hub_settings.models import GuestShares
@@ -49,6 +49,8 @@ class GuestTestCase(TestCase):
         self.addCleanup(reset_broker)
         guest_access.invalidate()
         self.addCleanup(guest_access.invalidate)
+        if not supervisor.enabled():
+            supervisor_runs_installs(self)  # classes about verification turn the real one on
 
     def supervisor_says(self, *views, error=None):
         """The supervisor is on and lists ``views`` (or raises ``error``)."""
@@ -284,6 +286,50 @@ class Response:
 
     def json(self):
         return self.body
+
+
+class NoSupervisorTests(TestCase):
+    """Round 3, reviewer 4: with the supervisor off or misconfigured nothing
+    can say which image a catalog app runs, so guests get none (fail closed).
+    The hub's own apps stay; admins keep every app."""
+
+    def setUp(self):
+        reset_broker()
+        self.addCleanup(reset_broker)
+        guest_access.invalidate()
+        self.addCleanup(guest_access.invalidate)
+        guest_app(manifest_image=TEST_IMAGE)
+        set_shared("cams")
+
+    def test_r4_fail_closed_when_the_supervisor_is_off_or_misconfigured(self):
+        cases = {
+            "neither": {"BDH_SUPERVISOR_SOCKET": "", "BDH_SUPERVISOR_TOKEN": ""},
+            "no socket": {"BDH_SUPERVISOR_SOCKET": "", "BDH_SUPERVISOR_TOKEN": "t" * 64},
+            "no token": {"BDH_SUPERVISOR_SOCKET": "/run/test.sock", "BDH_SUPERVISOR_TOKEN": ""},
+        }
+        for name, conf in cases.items():
+            with self.subTest(name), override_settings(**conf):
+                guest_access.invalidate()
+                self.assertEqual(guest_access.supervisor_views(), "off")
+                self.assertFalse(guest_access.verified("cams"))
+                self.assertFalse(guest_access.allowed("cams", False))
+                self.assertEqual(guest_access.visible([mock.Mock(id="cams")], GUEST), [])
+                self.assertTrue(guest_access.allowed("cams", True), "admins keep it")
+                local = sorted(guest_access.local_ids())
+                self.assertTrue(local and all(guest_access.allowed(a, False) for a in local))
+
+    def test_r4_fail_closed_when_the_supervisor_socket_is_wrong(self):
+        # Configured but unreachable (a wrong path): same as down.
+        with override_settings(BDH_SUPERVISOR_SOCKET="/nonexistent/bdh.sock", BDH_SUPERVISOR_TOKEN="t" * 64):
+            guest_access.invalidate()
+            self.assertIsNone(guest_access.supervisor_views())
+            self.assertFalse(guest_access.allowed("cams", False))
+
+    def test_r4_the_same_app_is_allowed_once_the_supervisor_vouches(self):
+        with override_settings(**SUPERVISOR), \
+                mock.patch.object(supervisor, "list_apps", return_value=[view(image=TEST_IMAGE)]):
+            guest_access.invalidate()
+            self.assertTrue(guest_access.allowed("cams", False))
 
 
 @override_settings(**SUPERVISOR)

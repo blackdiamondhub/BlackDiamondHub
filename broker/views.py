@@ -4,7 +4,9 @@ import hashlib
 import json
 import logging
 import socket
+
 import requests
+import urllib3.response
 from django.core.cache import cache
 from django.core.serializers.json import DjangoJSONEncoder
 from django.http import (
@@ -268,6 +270,13 @@ def raw(request, app_id, path):
             return _private(_raw_response(HttpResponse(hit["body"], content_type=hit["type"]), hit["headers"]), who, app_id)
 
     ident = visitor.for_request(request)
+    if static:
+        # Round 3, item 3: the hub's copy is served to every visitor, so it is
+        # only ever fetched as nobody. Bytes the app chose for staff are never
+        # stored, and a guest can't be given them.
+        from hub.modes import resolve_mode
+
+        ident = visitor.identity(None, resolve_mode(request), "", request.get_host())
 
     def fetch():
         headers = signed_headers(remote._token(install), "GET", full, identity=ident)
@@ -320,8 +329,15 @@ def _guarded(resp, app_id, who, host, chunk=64 * 1024):
     from .proxy import watch
 
     reader = resp.iter_content(chunk)
+    raw = getattr(resp, "raw", None)
+    partial = isinstance(raw, urllib3.response.HTTPResponse)
 
     def read():
+        if partial:
+            # Whatever has arrived, up to ``chunk``: a body read to EOF
+            # (``Connection: close``, no length) would otherwise wait for a
+            # whole chunk before the visitor saw a byte.
+            return raw.read1(chunk, decode_content=True) or None
         return next(reader, None)
 
     async def body():
@@ -345,22 +361,43 @@ def _guarded(resp, app_id, who, host, chunk=64 * 1024):
             # thread: the socket's buffered reader holds its lock for the read,
             # so close() would stall every connection until the upstream's read
             # timeout. Shut the socket down (wakes the read), close off the loop.
-            if part is not None and not part.done():
-                _shutdown(resp)
-            await sync_to_async(resp.close, thread_sensitive=False)()
+            if part is not None and not part.done() and not _shutdown(resp):
+                # No socket to wake: let the close wait out the read in a
+                # worker thread, and don't hold this response's task on it.
+                asyncio.get_running_loop().run_in_executor(None, resp.close)
+            else:
+                await sync_to_async(resp.close, thread_sensitive=False)()
 
     return body()
 
 
+def _sockets(resp):
+    """The socket(s) under ``resp``: the connection's (urllib3 2:
+    ``raw.connection.sock``) and the one the body is read from. A reply with
+    ``Connection: close`` has no connection socket (http.client drops it once
+    the headers are in), but its ``fp`` still reads from the socket."""
+    raw = getattr(resp, "raw", None)
+    found = []
+    sock = getattr(getattr(raw, "connection", None), "sock", None)
+    if sock is not None:
+        found.append(sock)
+    fp = getattr(getattr(raw, "_fp", None), "fp", None)   # http.client.HTTPResponse.fp
+    sock = getattr(getattr(fp, "raw", None), "_sock", None)  # BufferedReader -> SocketIO
+    if sock is not None and all(sock is not s for s in found):
+        found.append(sock)
+    return found
+
+
 def _shutdown(resp):
-    """Wake a read blocked on ``resp``'s socket (urllib3 2: ``raw.connection.sock``)."""
-    sock = getattr(getattr(getattr(resp, "raw", None), "connection", None), "sock", None)
-    if sock is None:
-        return
-    try:
-        sock.shutdown(socket.SHUT_RDWR)
-    except OSError:
-        pass
+    """Wake a read blocked on ``resp``'s socket. False if there was none to wake."""
+    woke = False
+    for sock in _sockets(resp):
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+            woke = True
+        except OSError:
+            pass
+    return woke
 
 
 def _image(app_id, version):
@@ -375,10 +412,11 @@ def _image(app_id, version):
 
 
 def _raw_key(app_id, version, full, image=""):
-    # Only /static/ files are cached: the same bytes for every visitor (the
-    # gate runs before the cache, and the response is made private per visitor).
+    # Only /static/ files are cached, fetched as nobody: the same bytes for
+    # every visitor (the gate runs before the cache, and the response is made
+    # private per visitor). "raw2": copies made before that rule aren't used.
     digest = hashlib.sha256(image.encode()).hexdigest()[:16] if image else "-"
-    return f"broker:raw:{app_id}:{version}:{digest}:{full}"
+    return f"broker:raw2:{app_id}:{version}:{digest}:{full}"
 
 
 def cached_static(url):

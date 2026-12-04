@@ -250,10 +250,12 @@ async def websocket(scope, receive, send, headers, who):
         log.debug("push refused on %s: %s", port, why)
         await send({"type": "websocket.close", "code": code})
 
+    # Every access refusal before accept is NO_PUSH (4404), whatever the reason,
+    # so it says nothing about the app; REFUSED (4403) is for revocation after it.
     if not validate_host(remote.hostname(host), settings.ALLOWED_HOSTS):
-        return await refuse(REFUSED, "host")
+        return await refuse(NO_PUSH, "host")
     if _header(headers, "origin") != remote.app_origin(port, host):
-        return await refuse(REFUSED, "origin")
+        return await refuse(NO_PUSH, "origin")
     install = await sync_to_async(remote.install_for_port)(port)
     if install is None or not install.upstream or who is None:
         return await refuse(NO_PUSH, "no app")
@@ -276,7 +278,7 @@ async def websocket(scope, receive, send, headers, who):
         if patterns is None:
             return await refuse(NO_PUSH, "app has no push")
         if not patterns:
-            return await refuse(REFUSED, "not allowed")
+            return await refuse(NO_PUSH, "not allowed")
         conn = Conn(install, port, ip, identity, patterns, _header(headers, "user-agent"))
         conn.who, conn.host = who, host
         _add(conn)

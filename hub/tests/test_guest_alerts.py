@@ -240,6 +240,52 @@ class GuestAlertTests(TransactionTestCase):
         self.assertTrue(guest_quiet)
         self.assertTrue(staff_quiet)
 
+    def test_r5_revoked_viewer_gets_no_delivery(self):
+        """Round 3, reviewer 5: a delivery renews a pop-up's deadline, so a
+        viewer who lost access must get none, neither the alert updated under
+        the same key nor a new one, or the page would keep it open past 60 s.
+        Two ways to lose it: the app is hidden (guest), or the admin signs
+        out (admins_only)."""
+        headers = self.signed_in(User.objects.create_user("stefan", is_staff=True))
+
+        async def run():
+            guest, staff = self.screen(), self.screen(headers)
+            await self.connect(guest, staff)
+            await self.push(alert(key="c"))
+            shown_guest = await guest.receive_json_from(timeout=2)
+            await staff.receive_json_from(timeout=2)
+            await self.push(alert(key="a", admins_only=True))
+            shown_staff = await staff.receive_json_from(timeout=2)
+            # Hidden from guests: the guest's pop-up is cleared ...
+            await database_sync_to_async(set_shared)()
+            await asyncio.to_thread(alerts.reaudit_all)
+            cleared_guest = await guest.receive_json_from(timeout=2)
+            await staff.receive_nothing(timeout=0.3)
+            # ... and the same alert updated, or a new one, reaches only the admin.
+            await self.push(alert(key="c", title="Front door, still there"))
+            await self.push(alert(key="c2"))
+            staff_got = [await staff.receive_json_from(timeout=2) for _ in range(2)]
+            guest_quiet = await guest.receive_nothing(timeout=0.4)
+            # Signed out: the admin-only pop-up is cleared, and its update isn't delivered.
+            await database_sync_to_async(self.clients[-1].logout)()
+            cleared_staff = await staff.receive_json_from(timeout=2)
+            await self.push(alert(key="a", admins_only=True, title="Front door, again"))
+            staff_quiet = await staff.receive_nothing(timeout=0.4)
+            guest_quiet_too = await guest.receive_nothing(timeout=0.1)
+            await guest.disconnect()
+            await staff.disconnect()
+            return (shown_guest, cleared_guest, staff_got, guest_quiet, shown_staff, cleared_staff,
+                    staff_quiet, guest_quiet_too)
+
+        (shown_guest, cleared_guest, staff_got, guest_quiet, shown_staff, cleared_staff,
+         staff_quiet, guest_quiet_too) = async_to_sync(run)()
+        self.assertEqual(cleared_guest, {"type": "clear", "ids": [shown_guest["id"]]})
+        self.assertEqual([m["type"] for m in staff_got], ["alert", "alert"])
+        self.assertTrue(guest_quiet, "a hidden app's update or new alert renewed the guest's deadline")
+        self.assertIn(shown_staff["id"], cleared_staff["ids"])
+        self.assertTrue(staff_quiet, "an admin-only update reached a signed-out screen")
+        self.assertTrue(guest_quiet_too)
+
 
 class DeadlineJsTests(SimpleTestCase):
     """T22 (client): with no sync reply, a restricted pop-up closes after 60 s
@@ -310,6 +356,16 @@ class DeadlineJsTests(SimpleTestCase):
         # hub just now, so it gets its own full 60 s (and not more).
         got = self.run_steps([
             {"at": 200000}, self.popup(False), {"at": 259000, "open": True}, {"at": 260500, "open": True},
+        ])
+        self.assertEqual(got["open"], [True, False])
+
+    def test_r5_without_further_deliveries_the_deadline_runs_out(self):
+        # The client half of reviewer 5: a delivery renews the deadline, but
+        # only a delivery; once the hub stops delivering (the viewer lost
+        # access) it closes 60 s after the last one.
+        got = self.run_steps([
+            self.popup(False), {"at": 30000}, self.popup(False),
+            {"at": 89000, "open": True}, {"at": 90500, "open": True},
         ])
         self.assertEqual(got["open"], [True, False])
 
