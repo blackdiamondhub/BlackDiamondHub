@@ -234,8 +234,10 @@ class _Close(Exception):
         self.reason = reason
 
 
-async def websocket(scope, receive, send, headers):
-    from .proxy import _client_ip, _header, _identity
+async def websocket(scope, receive, send, headers, who):
+    """``who``: the visitor the proxy resolved and admitted (``broker.visitor.principal``);
+    None when the proxy couldn't get that far (bad host, no app), which is refused here."""
+    from .proxy import _client_ip, _header
 
     message = await receive()
     if message["type"] != "websocket.connect":
@@ -253,7 +255,7 @@ async def websocket(scope, receive, send, headers):
     if _header(headers, "origin") != remote.app_origin(port, host):
         return await refuse(REFUSED, "origin")
     install = await sync_to_async(remote.install_for_port)(port)
-    if install is None or not install.upstream:
+    if install is None or not install.upstream or who is None:
         return await refuse(NO_PUSH, "no app")
     ip = _client_ip(scope)
     with _lock:
@@ -265,7 +267,7 @@ async def websocket(scope, receive, send, headers):
     if busy:
         return await refuse(BUSY, "busy")
     try:
-        identity = await _identity(scope, headers)
+        identity = who.ident
         try:
             patterns = await sync_to_async(_authorize, thread_sensitive=False)(install, identity)
         except Down as exc:
@@ -276,6 +278,7 @@ async def websocket(scope, receive, send, headers):
         if not patterns:
             return await refuse(REFUSED, "not allowed")
         conn = Conn(install, port, ip, identity, patterns, _header(headers, "user-agent"))
+        conn.who, conn.host = who, host
         _add(conn)
     finally:
         with _lock:
@@ -289,7 +292,7 @@ async def websocket(scope, receive, send, headers):
         await send({"type": "websocket.accept"})
         await _out(conn, send, {"t": "hello", "proto": PROTO, "patterns": conn.patterns})
         tasks = [asyncio.ensure_future(t) for t in
-                 (_reader(conn, receive), _writer(conn, send), _recheck(conn))]
+                 (_reader(conn, receive), _writer(conn, send), _recheck(conn), _guard(conn))]
         done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         exc = next(iter(done)).exception()
         if isinstance(exc, _Close):
@@ -398,6 +401,14 @@ async def _recheck(conn):
         if not patterns:
             raise _Close(REFUSED, "no longer allowed")
         conn.patterns = patterns
+
+
+async def _guard(conn):
+    """Close the socket once the visitor may no longer use the app (#469)."""
+    from .proxy import watch
+
+    await watch(conn.app_id, conn.who, conn.host)
+    raise _Close(REFUSED, "no longer shared with guests")
 
 
 # --- staff tools (the stats page) -----------------------------------------------

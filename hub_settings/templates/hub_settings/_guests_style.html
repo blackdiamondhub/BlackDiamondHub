@@ -1,0 +1,60 @@
+<style>
+    /* What guests see, and the GUESTS cards on the install and app settings pages. */
+    .gv-count { margin-left: 10px; color: var(--dim); font-weight: 600; letter-spacing: .08em; }
+    .gv-tip { color: var(--mut); font-size: 14.5px; margin: 0; padding: 14px 22px; line-height: 1.45; border-bottom: 1px solid var(--line); }
+    .gv-tip i { color: var(--acc2); margin-right: 6px; }
+    .gv-foot { color: var(--mut); font-size: 13.5px; margin: 0; padding: 12px 22px 0; line-height: 1.45; }
+    .gv-foot:last-child { padding-bottom: 16px; }
+    .gv-up { display: flex; gap: 10px; align-items: flex-start; padding: 12px 22px; color: var(--mut); font-size: 13.5px; line-height: 1.4; border-bottom: 1px solid var(--line); }
+    .gv-up i { margin-top: 2px; }
+    .gv-empty { display: flex; gap: 18px; align-items: center; padding: 22px; border-bottom: 1px solid var(--line); background: rgba(255,196,137,.06); }
+    .gv-empty .ic { width: 56px; height: 56px; border-radius: 16px; display: grid; place-items: center; background: rgba(255,196,137,.12); color: #ffc489; font-size: 24px; flex: none; }
+    .gv-empty b { display: block; font-size: 18px; font-weight: 600; }
+    .gv-empty small { display: block; color: var(--mut); font-size: 14.5px; margin-top: 4px; line-height: 1.4; }
+    .gv-colhead { display: flex; padding: 10px 14px 6px 22px; color: var(--dim); font-size: 12px; font-weight: 700; letter-spacing: .14em; text-transform: uppercase; }
+    .gv-colhead span:first-child { flex: 1; }
+    .gv-colhead .gv-hit { min-height: 0; }
+    .gv-app { border-bottom: 1px solid rgba(255,255,255,.05); }
+    .gv-row { display: flex; align-items: center; gap: 16px; min-height: 68px; padding: 8px 14px 8px 22px; cursor: pointer; margin: 0; }
+    .gv-row:hover { background: rgba(91,164,230,.05); }
+    .gv-row img, .gv-lock img { width: 40px; height: 40px; flex: none; object-fit: contain; }
+    .gv-row .ph, .gv-lock .ph { width: 40px; height: 40px; flex: none; display: grid; place-items: center; color: var(--dim); }
+    .gv-row .lbl { flex: 1; min-width: 0; }
+    .gv-row .lbl b { display: block; font-size: 17px; font-weight: 500; }
+    .gv-row .lbl small { display: block; color: var(--mut); font-size: 13.5px; margin-top: 3px; line-height: 1.35; }
+    .gv-row .off-txt, .gv-row.off .on-txt { display: none; }
+    .gv-row.off .off-txt { display: inline; }
+    .gv-row.off .lbl b { color: var(--mut); }
+    .gv-row .hid { color: #ffc489; }
+    .gv-sub { display: block; margin-top: 2px; }
+    /* Disabled: said in words, not only greyed (#bcc9da on the card is > 4.5:1). */
+    .gv-row .gv-dis { color: #bcc9da; }
+    .gv-row.dis { cursor: default; }
+    .gv-row.dis .hst-tog { opacity: .55; }
+    .gv-hit { width: 84px; min-height: 48px; display: grid; place-items: center; flex: none; text-align: center; }
+    .gv-lock { display: flex; align-items: center; gap: 16px; min-height: 64px; padding: 8px 22px; border-bottom: 1px solid rgba(255,255,255,.05); }
+    .gv-lock:last-child { border-bottom: 0; }
+    .gv-lock img { opacity: .6; }
+    .gv-lock .lbl { flex: 1; }
+    .gv-lock .lbl b { display: block; font-size: 16px; font-weight: 500; color: var(--mut); }
+    .gv-lock .lbl small { display: block; color: var(--mut); font-size: 13.5px; margin-top: 3px; }
+    .gv-lock .st { width: 84px; text-align: center; color: var(--dim); font-size: 18px; }
+    .gv-link { display: flex; align-items: center; gap: 16px; min-height: 56px; padding: 4px 22px; color: inherit; text-decoration: none; }
+    .gv-link:hover { background: rgba(91,164,230,.05); }
+    .gv-link .lbl { flex: 1; }
+    .gv-link .go2, .gv-inline { color: var(--acc2); font-size: 14.5px; text-decoration: none; }
+    .gv-link .go2 { min-height: 48px; display: inline-flex; align-items: center; gap: 8px; padding: 0 12px; }
+    .gv-card .hst-row { min-height: 68px; cursor: pointer; margin: 0; }
+    .gv-card .hst-row.locked { cursor: default; }
+    .gv-card .lock { color: var(--dim); font-size: 18px; width: 58px; text-align: center; }
+    @media (max-width: 760px) {
+        .gv-row { padding: 8px 6px 8px 16px; gap: 12px; }
+        .gv-row img, .gv-row .ph { width: 36px; height: 36px; }
+        .gv-hit { width: 72px; }
+        .gv-colhead { padding: 10px 6px 6px 16px; }
+        .gv-tip, .gv-up, .gv-lock, .gv-link { padding-left: 16px; padding-right: 16px; }
+        .gv-foot { padding-left: 16px; padding-right: 16px; }
+        .gv-empty { padding: 16px; }
+        .gv-card .hst-row { flex-wrap: nowrap; }
+    }
+</style>

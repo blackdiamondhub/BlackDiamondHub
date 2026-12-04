@@ -2,7 +2,7 @@
 
 The hub can't read its own ``docker logs`` and its processes are separate, so
 each long-running process the entrypoint starts sets ``BDH_PROCESS`` (``web``,
-``mcp``, ``autoupdate``, ``siteinstall``) and writes
+``mcp``, ``autoupdate``, ``siteinstall``, ``guestverify``) and writes
 ``<BDH_LOG_DIR>/hub-<process>.log`` (1 MB, two backups). Unset (tests,
 ``runserver``, one-off commands) means no file.
 
@@ -15,7 +15,7 @@ import time
 
 from django.conf import settings
 
-PROCESSES = ("web", "mcp", "autoupdate", "siteinstall")
+PROCESSES = ("web", "mcp", "autoupdate", "siteinstall", "guestverify")
 MAX_BYTES = 1024 * 1024
 BACKUPS = 2
 FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"

@@ -442,6 +442,10 @@ class SocketTests(TransactionTestCase):
     def setUp(self):
         import BlackDiamondHub.asgi as asgi
 
+        from broker.tests.base import open_to_guests
+
+        open_to_guests(self)
+
         self.application = importlib.reload(asgi).application
         self.addCleanup(setattr, alerts, "_loop", None)
         screens.reset()
@@ -465,7 +469,7 @@ class SocketTests(TransactionTestCase):
             await second.send_to(text_data="not json")
             a, b = screens.verify(one["id"]), screens.verify(two["id"])
             await asyncio.to_thread(alerts.send_to, a.channel, {"type": "hub.assist", "action": "show",
-                                                                "ticket": "t" * 20})
+                                                                "app": "cams", "ticket": "t" * 20})
             got = await first.receive_json_from(timeout=2)
             nothing = await second.receive_nothing(timeout=0.3)
             for c in (first, second):
@@ -477,7 +481,10 @@ class SocketTests(TransactionTestCase):
         self.assertNotEqual(a.key, b.key)
         # The peer address, never X-Forwarded-For.
         self.assertEqual((a.ip, b.ip), (KITCHEN, KITCHEN))
-        self.assertEqual(got, {"type": "assist", "action": "show", "ticket": "t" * 20})
+        # Every pop-up gets an id and its audience (#469).
+        self.assertRegex(got.pop("id"), r"^[0-9a-f]{32}$")
+        self.assertEqual(got, {"type": "assist", "action": "show", "app": "cams", "ticket": "t" * 20,
+                               "guest_ok": False})
         self.assertTrue(nothing)
         self.assertIsNone(screens.verify(one["id"]))
 

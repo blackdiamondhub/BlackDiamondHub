@@ -1,0 +1,454 @@
+"""Every listing and action a guest reaches through the hub asks
+``hub.guest_access`` (#469), the Settings -> What guests see page and the app
+card write through it, and the migration's seed is frozen.
+
+Test ids (T2, T5, T11, ...) are the plan's on issue #469. Here the hub's own
+test plugins (``HUB_PLUGINS``) stand in for catalog apps: ``shares_decide``
+makes the saved list the only thing that decides, so these tests are about the
+surfaces asking; the decision itself is tested in ``test_guest_access.py``.
+"""
+import hashlib
+import importlib
+import io
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest import mock
+
+from django.contrib.auth.models import User
+from django.core.management import CommandError, call_command
+from django.core.cache import cache
+from django.db import connection
+from django.test import Client, TestCase, TransactionTestCase, override_settings
+from django.urls import reverse
+from django.utils import timezone
+
+from broker.models import AppInstall
+from broker.tests.base import make_install, manifest, reset_broker
+from hub import guest_access, tools
+from hub.plugins import ADMIN, GUEST
+from hub.status import home_data, lodge_card
+from hub.tests import test_tools
+from hub.tests.test_tools import PLUGINS
+from hub_settings import store as hub_store
+from hub_settings.guest_seed import v1
+from hub_settings.models import AppSetting, GuestShares
+
+TESTDATA = Path(__file__).resolve().parents[2] / "hub_settings" / "testdata"
+# Pinned: v1 is frozen. A change here means the migration would compute a
+# different seed on a hub that hasn't migrated yet; write a v2 instead.
+V1_SHA256 = "74b9ccd97bbce673b9bfeea31d6a6c404542ddffc08ed2dfb7b241864aaacbb7"
+MIGRATION = importlib.import_module("hub_settings.migrations.0012_guest_shares")
+
+
+def set_shared(*ids):
+    GuestShares.objects.update_or_create(pk=1, defaults={"apps": sorted(ids), "revision": 1})
+    guest_access.invalidate()
+
+
+def shares_decide(test):
+    """The saved list alone decides for the hub's test plugins."""
+    patcher = mock.patch.object(guest_access, "guest_can_use", lambda app_id: app_id in guest_access.shared_ids())
+    patcher.start()
+    test.addCleanup(patcher.stop)
+
+
+@override_settings(HUB_PLUGINS=PLUGINS)
+class SurfaceTestCase(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+        hub_store.clear()
+        self.addCleanup(hub_store.clear)
+        test_tools.STATE.clear()
+        reset_broker()
+        self.addCleanup(reset_broker)
+        tools.forget()
+        self.addCleanup(tools.forget)
+        guest_access.invalidate()
+        self.addCleanup(guest_access.invalidate)
+        shares_decide(self)
+        AppSetting.objects.update_or_create(app_id="hub", key="assistant_apps",
+                                            defaults={"value": ["lights", "alarm", "heat"]})
+        hub_store.clear()
+        set_shared()
+
+    def admin(self):
+        self.client.force_login(User.objects.create_user("stefan", is_staff=True))
+
+
+class ListingTests(SurfaceTestCase):
+    """T2: listings leave hidden apps out for guests; admins see them all."""
+
+    def tile_apps(self, mode):
+        from hub.modes import tiles_for_mode
+
+        return {str(t.get("id") or "").split(":", 1)[0] for _k, _t, tiles in tiles_for_mode(mode) for t in tiles}
+
+    def test_tiles(self):
+        self.assertNotIn("lights", self.tile_apps(GUEST))
+        self.assertIn("lights", self.tile_apps(ADMIN))
+        set_shared("lights")
+        self.assertIn("lights", self.tile_apps(GUEST))
+
+    def test_status_and_quick_actions(self):
+        data = self.client.get("/hub/api/status/").json()
+        self.assertNotIn("lights", data["status"])
+        self.assertEqual(data["shortcuts"], [])
+        set_shared("lights")
+        cache.clear()
+        data = self.client.get("/hub/api/status/").json()
+        self.assertIn("lights", data["status"])
+        self.assertEqual([s["id"] for s in data["shortcuts"]], ["movie"])
+
+    def test_admin_sees_hidden_apps(self):
+        self.admin()
+        data = self.client.get("/hub/api/status/").json()
+        self.assertIn("lights", data["status"])
+
+    def test_tools_listing(self):
+        self.assertEqual(set(tools.catalog(GUEST)), {"hub__status"})
+        self.assertIn("heat__get_temp", tools.catalog(ADMIN))
+        set_shared("heat")
+        tools.forget()
+        self.assertIn("heat__get_temp", tools.catalog(GUEST))
+
+    def test_home_summary_leaves_hidden_apps_out(self):
+        session = tools.load_session(tools.open_session("voice", "voice")["token"], "voice")
+        answer = tools.call(session, "hub__status", {})
+        self.assertNotIn("Lights", [a["app"] for a in answer["result"]["apps"]])
+
+    def test_view_endpoint(self):
+        resp = self.client.get("/hub/api/view/")
+        self.assertEqual(resp["Cache-Control"], "private, no-store")
+        before = resp.json()
+        self.assertEqual(before["apps"], [])
+        set_shared("lights")
+        after = self.client.get("/hub/api/view/").json()
+        self.assertEqual(after["apps"], ["lights"])
+        self.assertNotEqual(before["sig"], after["sig"])
+        self.assertEqual(self.client.get("/hub/api/view/").json()["sig"], after["sig"])
+
+
+class ActionTests(SurfaceTestCase):
+    """T2: actions on a hidden app answer like an unknown one and never run."""
+
+    def test_shortcut(self):
+        hidden = self.client.post("/hub/api/shortcut/lights/movie/")
+        unknown = self.client.post("/hub/api/shortcut/nosuch/movie/")
+        self.assertEqual((hidden.status_code, hidden.json()), (unknown.status_code, unknown.json()))
+        self.assertEqual(hidden.status_code, 404)
+        self.assertNotIn("ran", test_tools.STATE)
+        set_shared("lights")
+        self.assertEqual(self.client.post("/hub/api/shortcut/lights/movie/").status_code, 200)
+
+    def test_action(self):
+        post = {"row": "", "action": "all_off"}
+        hidden = self.client.post("/hub/api/action/lights/", post)
+        unknown = self.client.post("/hub/api/action/nosuch/", post)
+        self.assertEqual((hidden.status_code, hidden.json()), (unknown.status_code, unknown.json()))
+        self.assertEqual(hidden.status_code, 404)
+        self.assertNotIn("acted", test_tools.STATE)
+
+    def test_tool_call(self):
+        session = tools.load_session(tools.open_session("voice", "voice")["token"], "voice")
+        hidden = tools.call(session, "heat__get_temp", {"room": "den"})
+        unknown = tools.call(session, "nosuch__tool", {})
+        self.assertEqual(hidden, tools.NOT_AVAILABLE)
+        self.assertEqual(unknown, tools.NOT_AVAILABLE)
+        self.assertNotIn("calls", test_tools.STATE)
+
+    def test_tool_hidden_mid_conversation(self):
+        # Continuing conversation: each call asks again.
+        set_shared("heat")
+        session = tools.load_session(tools.open_session("voice", "voice")["token"], "voice")
+        self.assertTrue(tools.call(session, "heat__get_temp", {"room": "den"})["ok"])
+        set_shared()
+        tools.forget()
+        self.assertEqual(tools.call(session, "heat__get_temp", {"room": "den"}), tools.NOT_AVAILABLE)
+
+    def test_assist_push_says_nothing_about_a_hidden_app(self):
+        from hub import assist
+
+        session = {"sid": "s1", "kind": tools.VOICE, "bind": None}
+        got = assist.push(session, "open", "/apps/lights/", "lights")
+        self.assertEqual(tuple(got)[-1], "not_available")
+        set_shared("lights")
+        self.assertNotEqual(tuple(assist.push(session, "open", "/apps/lights/", "lights"))[-1], "not_available")
+
+
+class NeverWidensTests(SurfaceTestCase):
+    """T5: sharing an app gives guests only what the app already offers guests."""
+
+    def test_share_keeps_admin_only_parts_admin_only(self):
+        set_shared("lights", "alarm", "heat")
+        names = set(tools.catalog(GUEST))
+        for admin_only in ("heat__unlock", "lights__shortcut__lock_up", "alarm__action__house__arm"):
+            self.assertNotIn(admin_only, names)
+        self.assertNotIn("alarm", self.client.get("/hub/api/status/").json()["status"])
+        resp = self.client.post("/hub/api/action/alarm/", {"row": "house", "action": "arm"})
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(self.client.post("/hub/api/shortcut/lights/lock_up/").status_code, 404)
+
+
+class LodgeCardTests(SurfaceTestCase):
+    """T10: the lodge card is always shown (its app needn't be shared); its
+    link only when the viewer may open the target."""
+
+    def card(self, mode):
+        from hub import status
+        from hub.plugins import PluginSpec
+
+        value = {"title": "The Smiths", "level": "info", "url": "/apps/lights/", "alerts": []}
+        lodge = PluginSpec(id="lodge", app="lodge", card="hub.tests.test_hub.demo_card")
+        with override_settings(HUB_PLUGINS=PLUGINS + (lodge,)), \
+                mock.patch.object(status, "_gather", return_value={("card", "lodge"): {"value": value, "stale": False}}), \
+                mock.patch.object(status, "current_stay", return_value=None):
+            return lodge_card(mode)
+
+    def test_card_link_follows_its_target(self):
+        card = self.card(GUEST)
+        self.assertEqual(card["title"], "The Smiths")
+        self.assertIsNone(card["url"])
+        self.assertEqual(self.card(ADMIN)["url"], "/apps/lights/")
+        set_shared("lights")
+        self.assertEqual(self.card(GUEST)["url"], "/apps/lights/")
+
+
+class IndirectSharingTests(TestCase):
+    """T15: the documented exception. A shared consumer may show data a hidden
+    producer feeds it through the hub (events, shared data); the hub doesn't
+    follow data, it gates apps."""
+
+    def test_hidden_producer_feeds_a_shared_consumer(self):
+        from broker import events_bridge  # noqa: F401  (the path the data takes)
+
+        guest_access.invalidate()
+        set_shared("consumer")
+        with mock.patch.object(guest_access, "guest_can_use", lambda a: a in guest_access.shared_ids()):
+            self.assertTrue(guest_access.allowed("consumer", GUEST))
+            self.assertFalse(guest_access.allowed("producer", GUEST))
+
+
+@override_settings(HUB_PLUGINS=())
+class GuestsPageTests(TestCase):
+    """The Settings page (T12) and the app card: writes go through the helper."""
+
+    def setUp(self):
+        reset_broker()
+        self.addCleanup(reset_broker)
+        guest_access.invalidate()
+        self.addCleanup(guest_access.invalidate)
+        for app_id in ("cams", "timers"):
+            make_install(app_id, runtime=AppInstall.CONTAINER, manifest_fetched_at=timezone.now(),
+                         manifest=manifest(id=app_id))
+        make_install("ota", runtime=AppInstall.CONTAINER, manifest_fetched_at=timezone.now(),
+                     manifest=manifest(id="ota", tiles=[], hooks=[]))
+        make_install("arctic", runtime=AppInstall.CONTAINER, manifest_fetched_at=timezone.now(),
+                     manifest=manifest(id="arctic", kind="connector", tiles=[], hooks=[]))
+        set_shared("cams")
+        self.staff = User.objects.create_user("stefan", is_staff=True)
+
+    def url(self):
+        return reverse("hub_settings_guests")
+
+    def revision(self):
+        return guest_access.saved()[1]
+
+    def test_non_staff_are_sent_to_sign_in(self):
+        self.assertEqual(self.client.get(self.url()).status_code, 302)
+        self.client.force_login(User.objects.create_user("guest"))
+        resp = self.client.post(self.url(), {"revision": self.revision(), "show": ["cams", "timers"]})
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(guest_access.saved()[0], ["cams"])
+
+    def test_page_lists_shareable_and_locked(self):
+        self.client.force_login(self.staff)
+        resp = self.client.get(self.url())
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual([r["id"] for r in resp.context["apps"]], ["cams", "timers"])
+        self.assertEqual([r["id"] for r in resp.context["locked"]], ["ota"])
+        # The connector has no row and no switch (the settings sidebar may still link it).
+        self.assertNotContains(resp, 'id="app-arctic"')
+        self.assertNotContains(resp, 'value="arctic"')
+
+    def test_save(self):
+        self.client.force_login(self.staff)
+        resp = self.client.post(self.url(), {"revision": self.revision(), "show": ["timers"]})
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(guest_access.saved()[0], ["timers"])
+
+    def test_hide_all(self):
+        self.client.force_login(self.staff)
+        self.client.post(self.url(), {"revision": self.revision()})
+        self.assertEqual(guest_access.saved()[0], [])
+
+    def test_stale_revision_is_a_conflict(self):
+        self.client.force_login(self.staff)
+        stale = self.revision()
+        guest_access.share("timers", True, by="other")
+        resp = self.client.post(self.url(), {"revision": stale, "show": []})
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(guest_access.saved()[0], ["cams", "timers"])
+
+    def test_ineligible_app_rejected(self):
+        self.client.force_login(self.staff)
+        resp = self.client.post(self.url(), {"revision": self.revision(), "show": ["ota"]})
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(guest_access.saved()[0], ["cams"])
+        resp = self.client.post(self.url(), {"revision": "x"})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_csrf_required(self):
+        strict = Client(enforce_csrf_checks=True)
+        strict.force_login(self.staff)
+        resp = strict.post(self.url(), {"revision": self.revision(), "show": []})
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(guest_access.saved()[0], ["cams"])
+
+    def test_app_card(self):
+        from hub_settings import guests_views
+
+        self.assertTrue(guests_views.card("cams")["shared"])
+        self.assertIsNone(guests_views.card("arctic"))
+        self.assertIsNone(guests_views.card("nosuch"))
+        self.assertFalse(guests_views.card("ota")["eligible"])
+
+
+def load_fixture(name):
+    data = json.loads((TESTDATA / name).read_text())
+    for row in data["installs"]:
+        for key in ("manifest_fetched_at", "version_changed"):
+            if row.get(key):
+                row[key] = datetime.fromisoformat(row[key])
+    return data
+
+
+def seed_of(data, quick=None):
+    return v1.compute(data["installs"], data["quick"] if quick is None else quick, data["assistant_apps"])
+
+
+class SeedTests(TestCase):
+    """T11: the migration's seed (frozen v1) and the read-only dry run."""
+
+    def test_v1_is_frozen(self):
+        self.assertEqual(hashlib.sha256(Path(v1.__file__).read_bytes()).hexdigest(), V1_SHA256)
+        self.assertEqual(MIGRATION.v1_sha256(), V1_SHA256)
+
+    def test_live_snapshots(self):
+        # Inputs read from both hubs (read-only) while planning #469.
+        self.assertEqual(len(seed_of(load_fixture("guest_seed_mi.json"))["apps"]), 10)
+        self.assertEqual(len(seed_of(load_fixture("guest_seed_sp.json"))["apps"]), 18)
+
+    def test_saved_quick_action_prefs(self):
+        # A non-empty Quick actions setting (``modes``): an app limited to
+        # admins loses its "quick" reason; one open to guests keeps it.
+        data = load_fixture("guest_seed_sp.json")
+        base = seed_of(data, quick={})
+        limited = seed_of(data, quick={"modes": {"fireplace": ["admin"], "device_control": ["admin", "guest"]}})
+        self.assertIn("quick", base["reasons"]["fireplace"])
+        self.assertNotIn("quick", limited["reasons"].get("fireplace", []))
+        self.assertIn("quick", limited["reasons"]["device_control"])
+
+    def row(self, app_id="cams", **kw):
+        out = {"app_id": app_id, "enabled": True, "runtime": "container", "version": "1.0",
+               "manifest": {"id": app_id, "version": "1.0", "hooks": [],
+                            "tiles": [{"title": "C", "url": "/c/", "section": "lodge", "modes": ["guest", "admin"]}]},
+               "manifest_fetched_at": timezone.now(), "version_changed": None}
+        out.update(kw)
+        return out
+
+    def test_skip_reasons(self):
+        now = timezone.now()
+        rows = [
+            self.row("ok"),
+            self.row("off", enabled=False),
+            self.row("local", runtime="local"),
+            self.row("none", manifest=None),
+            self.row("bad", manifest={"id": "other"}),
+            self.row("stale", version="2.0"),
+            self.row("updating", manifest_fetched_at=now, version_changed=now + timedelta(seconds=1)),
+            self.row("conn", manifest={"id": "conn", "kind": "connector", "hooks": [], "tiles": []}),
+        ]
+        got = v1.compute(rows)
+        self.assertEqual(got["apps"], ["ok"])
+        self.assertEqual(got["skipped"], {"off": "disabled", "local": "not a container app", "none": "no manifest",
+                                          "bad": "malformed manifest", "stale": "stale manifest",
+                                          "updating": "stale manifest", "conn": "connector"})
+
+    def test_legacy_manifest_without_a_version(self):
+        # T29: a manifest stored before versions were recorded is seeded.
+        row = self.row("old")
+        del row["manifest"]["version"]
+        self.assertEqual(v1.compute([row])["apps"], ["old"])
+
+    def test_settings_sources(self):
+        self.assertEqual(MIGRATION.raw_setting(AppSetting, "quick"), (None, "default"))
+        with mock.patch.dict("os.environ", {"BDH_HUB_QUICK": '{"modes": {}}'}):
+            self.assertEqual(MIGRATION.raw_setting(AppSetting, "quick")[1], "env")
+        with override_settings(BDH_HUB_ASSISTANT_APPS="timers"):
+            self.assertEqual(MIGRATION.raw_setting(AppSetting, "assistant_apps"), ("timers", "settings"))
+        AppSetting.objects.create(app_id="hub", key="quick", value={"modes": {}})
+        self.assertEqual(MIGRATION.raw_setting(AppSetting, "quick")[1], "db")
+
+    def test_migration_keeps_an_existing_row(self):
+        # The row is the marker: running forwards again changes nothing.
+        from django.apps import apps
+
+        set_shared("x")
+        MIGRATION.forwards(apps, None)
+        self.assertEqual(GuestShares.objects.get(pk=1).apps, ["x"])
+
+    def test_migration_seeds_when_there_is_no_row(self):
+        from django.apps import apps
+
+        GuestShares.objects.all().delete()
+        make_install("cams", runtime=AppInstall.CONTAINER, version="1.2.0", manifest_fetched_at=timezone.now())
+        MIGRATION.forwards(apps, None)
+        row = GuestShares.objects.get(pk=1)
+        self.assertEqual((row.apps, row.updated_by, row.seed["sha256"]), (["cams"], "migration", V1_SHA256))
+
+    def test_no_row_fails_closed(self):
+        GuestShares.objects.all().delete()
+        guest_access.invalidate()
+        self.assertEqual(guest_access.shared_ids(), frozenset())
+        self.assertFalse(guest_access.has_list())
+
+class DryRunTests(TransactionTestCase):
+    """T11: ``guest_seed --dry-run`` runs in a READ ONLY transaction (its own,
+    so not inside a TestCase's)."""
+
+    def setUp(self):
+        reset_broker()
+        self.addCleanup(reset_broker)
+        set_shared()
+
+    def test_dry_run_writes_nothing(self):
+        make_install("cams", runtime=AppInstall.CONTAINER, version="1.2.0", manifest_fetched_at=timezone.now())
+        before = list(GuestShares.objects.values())
+        out = io.StringIO()
+        call_command("guest_seed", "--dry-run", "--json", stdout=out)
+        got = json.loads(out.getvalue())
+        self.assertEqual(got["seed"], ["cams"])
+        self.assertEqual(got["only_in_seed"], ["cams"])
+        self.assertEqual(list(GuestShares.objects.values()), before)
+
+    def test_dry_run_transaction_is_read_only(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("READ ONLY is a Postgres transaction mode")
+        from django.db import DatabaseError
+
+        from hub_settings.management.commands import guest_seed
+
+        real = MIGRATION.seed_inputs
+
+        def writes(*args):
+            GuestShares.objects.update_or_create(pk=1, defaults={"apps": ["sneaky"]})
+            return real(*args)
+
+        with mock.patch.object(MIGRATION, "seed_inputs", writes), self.assertRaises(DatabaseError):
+            guest_seed.dry_run()
+
+    def test_refuses_without_dry_run(self):
+        with self.assertRaises(CommandError):
+            call_command("guest_seed", stdout=io.StringIO())

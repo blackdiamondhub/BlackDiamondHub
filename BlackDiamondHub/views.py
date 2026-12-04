@@ -6,6 +6,7 @@ from social_core.backends.spotify import SpotifyOAuth2
 from display.views import home_theme
 from hub.modes import current_stay, resolve_mode, tiles_for_mode, welcome
 from hub.plugins import GUEST
+from hub.guest_access import view_signature
 from hub.status import lodge_card
 from hub.views import PAGE_TIMEOUT, home_data
 from hub_settings import assistant_switch
@@ -34,6 +35,8 @@ def landing_page(request):
         'hub_imperial': units().imperial,
         # The title-bar voice assistant switch; None hides it (no voice app).
         'hub_assistant': assistant_switch.for_page(),
+        # What this viewer may see; the page drops tiles when it changes (#469).
+        'hub_view_sig': view_signature(mode),
     }
     return render(request, 'index.html', context)
 

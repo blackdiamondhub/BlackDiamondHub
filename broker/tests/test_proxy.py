@@ -10,7 +10,7 @@ from broker import proxy
 from broker.models import AppInstall
 from broker.tokens import token_for
 
-from .base import make_install, reset_broker
+from .base import make_install, open_to_guests, reset_broker
 
 
 async def _run(app, scope, body=b""):
@@ -78,6 +78,7 @@ class FakeUpstream:
 @override_settings(ALLOWED_HOSTS=["hub.local", "h"])
 class ProxyTestCase(TestCase):
     def setUp(self):
+        open_to_guests(self)
         reset_broker()
         self.addCleanup(reset_broker)
         self.install = make_install()

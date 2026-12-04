@@ -1,0 +1,117 @@
+{% extends 'hub_settings/_layout.html' %}
+{% load broker_tags %}
+
+{% block section %}
+{% include 'hub_settings/_guests_style.html' %}
+{% if just_saved %}<span hidden data-saved-text="Saved. Guests can see {{ shown }} app{{ shown|pluralize }}."></span>{% endif %}
+<form method="post" id="gv-form" novalidate{% if error %} data-dirty{% endif %}>
+    {% csrf_token %}
+    <input type="hidden" name="revision" value="{{ revision }}" data-clean>
+    <div class="hst-head">
+        <div>
+            <h2>What guests see</h2>
+            <p>Apps shared with anyone who isn't signed in: guests at this screen or on their phones. Apps start hidden.</p>
+        </div>
+        <div class="act">
+            {% if shown %}<button type="button" class="hst-btn ghost" id="gv-hide-all">Hide all</button>{% endif %}
+            <button type="submit" class="hst-btn" data-save>Save</button>
+        </div>
+    </div>
+    {% if error %}<div class="hst-note bad" role="alert">{{ error }}</div>{% endif %}
+    <section class="hst-card">
+        <h3>Apps <span class="gv-count">· {{ shown }} shown · {{ hidden }} hidden</span></h3>
+        {% if upgraded %}
+        <div class="gv-up"><i class="fas fa-clock-rotate-left" aria-hidden="true"></i><span>The apps guests could already see were shared when this page arrived, so nothing changed for them. New apps start hidden.</span></div>
+        {% endif %}
+        {% if not shown %}
+        <div class="gv-empty"><span class="ic"><i class="fas fa-eye-slash" aria-hidden="true"></i></span><span>
+            <b>Guests can't see any apps yet</b>
+            <small>Until you share some, guests get a home screen with only the lodge card. Switch on the apps they should see, then Save.</small></span></div>
+        {% endif %}
+        <p class="gv-tip"><i class="fas fa-circle-info" aria-hidden="true"></i>A hidden app disappears for guests everywhere: its tile, quick-action buttons, the voice assistant, the lodge card, pop-ups and the screensaver.</p>
+        {% if apps %}
+        <div class="gv-colhead" aria-hidden="true"><span></span><span class="gv-hit">Show</span></div>
+        {% for a in apps %}
+        <div class="gv-app" id="app-{{ a.id }}">
+            <label class="gv-row{% if not a.shared %} off{% endif %}{% if not a.enabled %} dis{% endif %}">
+                {% if a.img %}<img src="{{ a.img|tile_icon }}" alt="">{% else %}<span class="ph"><i class="fas fa-puzzle-piece" aria-hidden="true"></i></span>{% endif %}
+                <span class="lbl"><b>{{ a.label }}</b><small>
+                    <span class="on-txt">Guests get: {{ a.parts|join:" · "|default:"its pages" }}</span><span class="off-txt"><span class="hid"><i class="fas fa-eye-slash" aria-hidden="true"></i> Hidden from guests</span>{% if a.popups %} · its pop-ups too{% endif %}</span>
+                    {% if a.stay %}<span class="gv-sub">Its lodge card is always shown.</span>{% endif %}
+                    {% if not a.enabled %}<span class="gv-sub gv-dis">Disabled · applies when it's enabled again</span>{% endif %}
+                </small></span>
+                <span class="gv-hit"><span class="hst-tog"><input type="checkbox" role="switch" name="show" value="{{ a.id }}" aria-label="Show {{ a.label }} to guests"{% if a.shared %} checked{% endif %}{% if not a.enabled %} disabled{% endif %}><span></span></span></span>
+            </label>
+            {% if not a.enabled and a.shared %}<input type="hidden" name="show" value="{{ a.id }}">{% endif %}
+        </div>
+        {% endfor %}
+        {% else %}
+        <p class="gv-tip">No installed app has anything for guests.</p>
+        {% endif %}
+        <p class="gv-foot">A shared app can still show information from a hidden app if you let it read that app's data (Apps → Manage → Permissions).</p>
+        <p class="gv-foot">Screens that are already open stop showing a hidden app within a minute.</p>
+    </section>
+    {% if locked %}
+    <section class="hst-card">
+        <h3>Always need sign-in</h3>
+        {% for a in locked %}
+        <div class="gv-lock">{% if a.img %}<img src="{{ a.img|tile_icon }}" alt="">{% else %}<span class="ph"><i class="fas fa-puzzle-piece" aria-hidden="true"></i></span>{% endif %}<span class="lbl"><b>{{ a.label }}</b>
+            <small>Has nothing for guests, so it can't be shared.</small></span><span class="st"><i class="fas fa-lock" role="img" aria-label="Sign-in only"></i></span></div>
+        {% endfor %}
+    </section>
+    {% endif %}
+</form>
+<div class="hst-modal" id="gv-confirm" role="dialog" aria-modal="true" aria-labelledby="gv-confirm-t">
+    <div class="box">
+        <h2 id="gv-confirm-t">Hide all apps from guests?</h2>
+        <p>Guests will see only the lodge card until you share apps again.</p>
+        <div class="acts">
+            <button type="button" class="hst-btn ghost" data-act="cancel">Cancel</button>
+            <button type="button" class="hst-btn" data-act="hide">Hide all</button>
+        </div>
+    </div>
+</div>
+<script>
+(function () {
+    // Each row's sub line follows its switch; "Hide all" only flips the
+    // switches here (after a confirm), nothing is saved until Save.
+    var form = document.getElementById('gv-form');
+    function sync(input) {
+        var row = input.closest('.gv-row');
+        if (row) row.classList.toggle('off', !input.checked);
+    }
+    form.querySelectorAll('input[name="show"][type="checkbox"]').forEach(function (i) {
+        i.addEventListener('change', function () { sync(i); });
+    });
+    var btn = document.getElementById('gv-hide-all'), modal = document.getElementById('gv-confirm');
+    if (!btn) return;
+    function close() { modal.classList.remove('on'); btn.focus(); }
+    btn.addEventListener('click', function () {
+        modal.classList.add('on');
+        modal.querySelector('[data-act="cancel"]').focus();
+    });
+    modal.addEventListener('click', function (e) {
+        var act = e.target.closest('[data-act]');
+        if (e.target === modal || (act && act.dataset.act === 'cancel')) { close(); return; }
+        if (!act) return;
+        modal.classList.remove('on');
+        form.querySelectorAll('input[name="show"][type="checkbox"]:not(:disabled)').forEach(function (i) {
+            if (i.checked) {
+                i.checked = false;
+                sync(i);
+                i.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+        });
+        var t = document.createElement('div');
+        t.className = 'hst-toast'; t.setAttribute('role', 'status');
+        t.textContent = 'Hidden. Save to apply.';
+        document.body.appendChild(t);
+        setTimeout(function () { t.style.opacity = '0'; }, 2200);
+        setTimeout(function () { t.remove(); }, 2700);
+    });
+    document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape' && modal.classList.contains('on')) close();
+    });
+})();
+</script>
+{% endblock %}

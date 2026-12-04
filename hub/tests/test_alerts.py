@@ -17,7 +17,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
-from broker.tests.base import make_install, reset_broker
+from broker.tests.base import make_install, open_to_guests, reset_broker
 from hub import alerts
 from tests.selenium_helpers import SeleniumTestCase, wait_for_paint
 
@@ -32,6 +32,8 @@ def doorbell(**kw):
 class AlertSocketTests(SimpleTestCase):
     def setUp(self):
         import BlackDiamondHub.asgi as asgi
+
+        open_to_guests(self)
 
         self.application = importlib.reload(asgi).application
         self.addCleanup(setattr, alerts, "_loop", None)
@@ -51,7 +53,8 @@ class AlertSocketTests(SimpleTestCase):
             return received
 
         for msg in async_to_sync(run)():
-            self.assertEqual(msg, {
+            self.assertRegex(msg.pop("id"), r"^[0-9a-f]{32}$")
+            self.assertEqual(msg, {"guest_ok": False,
                 "type": "alert", "app": "cameras", "key": "doorbell:front", "title": "Front door",
                 "body": "Someone is at the door", "embed_url": "/cameras/popup/front/",
                 "ttl": 45, "wake": True, "sound": None, "speak": "", "resound": False,
@@ -62,6 +65,9 @@ class AlertSocketTests(SimpleTestCase):
         async def run():
             comm = WebsocketCommunicator(self.application, "/ws/hub/alerts/", headers=HEADERS)
             await comm.connect()
+            # A screen only hears dismisses for alerts it was shown (#469).
+            await asyncio.to_thread(push, Alert(app="timers", key="timer:3", title="Pasta", embed_url="/apps/timers/_bare/"))
+            await comm.receive_json_from(timeout=2)
             await asyncio.to_thread(dismiss, "timers", "timer:3")
             msg = await comm.receive_json_from(timeout=2)
             await comm.disconnect()
@@ -83,6 +89,7 @@ class AdminsOnlyAlertTests(TransactionTestCase):
     def setUp(self):
         import BlackDiamondHub.asgi as asgi
 
+        open_to_guests(self)
         self.application = importlib.reload(asgi).application
         self.addCleanup(setattr, alerts, "_loop", None)
         self.clients = []
@@ -391,6 +398,7 @@ class AlertHoldThroughAppFrameTest(SeleniumTestCase):
         make_install(port=port, upstream=f"http://127.0.0.1:{port}")
         reset_broker()
         self.addCleanup(reset_broker)
+        open_to_guests(self)
 
     def show(self, ttl):
         self.browser.execute_script(

@@ -197,6 +197,27 @@ class AssistantSwitch(models.Model):
     def __str__(self):
         return f"{'on' if self.enabled else 'off'} by {self.source} at {self.at:%Y-%m-%d %H:%M}"
 
+
+class GuestShares(models.Model):
+    """The apps guests can use (#469): one row, pk 1. Read and written only
+    through ``hub.guest_access``.
+
+    The row is also the marker that the guest list was seeded: with no row,
+    guests get no app at all (fail closed). ``revision`` goes up on every
+    change, so a stale Settings form can't undo someone else's save.
+    """
+
+    apps = models.JSONField(default=list)
+    revision = models.PositiveIntegerField(default=0)
+    seeded_at = models.DateTimeField(null=True, blank=True)
+    seed = models.JSONField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.CharField(max_length=150, blank=True)
+
+    def __str__(self):
+        return f"guests see {len(self.apps or ())} apps (revision {self.revision})"
+
+
 class Preference(models.Model):
     """A standing household preference (Settings → Preferences, ``hub_settings.prefs``).
 

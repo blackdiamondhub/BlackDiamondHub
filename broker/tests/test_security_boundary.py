@@ -22,7 +22,7 @@ from django.test import RequestFactory, TestCase
 
 from broker import proxy
 
-from .base import make_install, reset_broker
+from .base import make_install, open_to_guests, reset_broker
 from .test_proxy import ProxyTestCase, response, run, scope
 
 BROKER = Path(__file__).resolve().parents[1]
@@ -59,6 +59,7 @@ class SmuggledHeaderTests(ProxyTestCase):
 
 class FrameTests(TestCase):
     def setUp(self):
+        open_to_guests(self)
         reset_broker()
         self.addCleanup(reset_broker)
         make_install()

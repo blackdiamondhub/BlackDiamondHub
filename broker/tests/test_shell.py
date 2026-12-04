@@ -4,11 +4,12 @@ import requests
 from django.core.cache import cache
 from django.test import TestCase
 
-from .base import make_install, manifest, reset_broker
+from .base import make_install, manifest, open_to_guests, reset_broker
 
 
 class ShellPageTests(TestCase):
     def setUp(self):
+        open_to_guests(self)
         reset_broker()
         self.addCleanup(reset_broker)
         self.install = make_install()
@@ -95,6 +96,7 @@ class RawTests(TestCase):
     """``/apps/<app>/_raw/``: tile icons must show while an on-demand app sleeps."""
 
     def setUp(self):
+        open_to_guests(self)
         reset_broker()
         cache.clear()
         self.addCleanup(reset_broker)

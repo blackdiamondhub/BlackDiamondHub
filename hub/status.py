@@ -367,6 +367,13 @@ def _visible(spec, mode):
     return any(mode in tile.modes for tile in spec.tiles)
 
 
+def _usable(mode):
+    """The apps a viewer in ``mode`` may use (``hub.guest_access``)."""
+    from .guest_access import visible
+
+    return visible(plugins(), mode)
+
+
 def _offered(shortcuts, mode):
     return [sc for sc in shortcuts if mode in sc["modes"]]
 
@@ -382,7 +389,7 @@ def home_data(mode, timeout=TIMEOUT):
     ``refreshing`` is true when some hook is still running in the background,
     so asking again in a few seconds will get newer results.
     """
-    specs = plugins()
+    specs = _usable(mode)
     jobs = [
         _status_job(s, mode) for s in specs if s.status and _visible(s, mode)
     ] + [
@@ -471,7 +478,18 @@ def lodge_card(mode, timeout=STAY_TIMEOUT):
     if mode == GUEST and current_stay() is not None:
         card.update(alerts=[], url=None,
                     level=INFO if card["level"] == WARN else card["level"])
+    if card.get("url") and not _url_allowed(card["url"], mode):
+        # The card itself is always shown; its link only to someone who may open it.
+        card["url"] = None
     return card
+
+
+def _url_allowed(url, mode):
+    """Whether a viewer in ``mode`` may open ``url``: an app's page needs that app."""
+    from .guest_access import allowed
+
+    match = re.match(r"^/apps/([^/]+)/", url or "")
+    return match is None or allowed(match.group(1), mode)
 
 
 def current_stay(timeout=STAY_TIMEOUT, now=None):
@@ -504,7 +522,7 @@ def run_shortcut(plugin_id, shortcut_id, mode, timeout=TIMEOUT):
     Raises ShortcutNotFound when it isn't offered; anything the app's
     handler raises propagates.
     """
-    spec = next((s for s in plugins() if s.id == plugin_id and s.shortcuts), None)
+    spec = next((s for s in _usable(mode) if s.id == plugin_id and s.shortcuts), None)
     if spec is None or not quick.app_allows(quick.prefs(), plugin_id, mode):
         raise ShortcutNotFound(plugin_id)
     entry = _gather(
@@ -542,7 +560,7 @@ def run_action(plugin_id, row_id, action_id, mode, timeout=TIMEOUT):
     that button on a tile visible in ``mode``; anything the app's handler
     raises propagates.
     """
-    spec = next((s for s in plugins() if s.id == plugin_id), None)
+    spec = next((s for s in _usable(mode) if s.id == plugin_id), None)
     if spec is None or not (spec.status and spec.run_action) or not _visible(spec, mode):
         raise ActionNotFound(plugin_id)
     entry = _gather([_status_job(spec, mode)], timeout).get(("status", spec.id))

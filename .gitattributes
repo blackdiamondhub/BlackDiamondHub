@@ -1,1 +1,2 @@
 *.sh text eol=lf
+hub_settings/guest_seed/*.py text eol=lf

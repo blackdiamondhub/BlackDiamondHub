@@ -108,6 +108,9 @@
     .hub-tile-l { grid-row: span 2; grid-column: span 2; }
 
     .hub-tile { display: block; transition: transform .15s ease, background .15s ease; }
+    /* An app hidden from guests while the page is open: its tile fades to an
+       empty slot of the same size (no reflow) until the page reloads (#469). */
+    .hub-tile.is-gone { pointer-events: none; transition: opacity .2s ease; opacity: 0; }
     .hub-tile:hover, .hub-tile:focus-visible { color: var(--fg); background: var(--card2); }
     .hub-tile:active { transform: scale(.97); }
     /* The layout lives on the inner box so the container queries below,
@@ -1020,7 +1023,19 @@
             }
         }
 
+        // Apps this viewer may still use (#469); null until the view changes.
+        var allowedApps = null, lastShortcuts = [], lastGrouped = true;
+        window.hubAllowApps = function (ok) {
+            allowedApps = ok;
+            quick.removeAttribute('data-key');
+            renderShortcuts(lastShortcuts, lastGrouped);
+        };
+
         function renderShortcuts(shortcuts, grouped) {
+            lastShortcuts = shortcuts; lastGrouped = grouped;
+            if (allowedApps) {
+                shortcuts = shortcuts.filter(function (sc) { return allowedApps[sc.plugin]; });
+            }
             grouped = grouped !== false;
             var key = JSON.stringify([shortcuts, grouped]);
             if (quick.getAttribute('data-key') === key) return;
@@ -1089,6 +1104,57 @@
 
         // The page arrives with status and shortcuts; polling keeps them current.
         apply(JSON.parse(document.getElementById('hub-home-data').textContent));
+    })();
+
+    // What guests see (#469): every 20 s, ask whether the apps this viewer may
+    // use changed. Tiles and quick actions of an app that went away fade out at
+    // once; the page reloads (for new tiles and order) only when the view really
+    // changed, no pop-up is open and nobody touched the screen for 10 s.
+    (function () {
+        var VIEW_URL = "{% url 'hub_view' %}";
+        var sig = "{{ hub_view_sig }}";
+        var POLL_MS = 20000, IDLE_MS = 10000;
+        var lastTouch = 0, waiting = null;
+        ['pointerdown', 'touchstart', 'keydown', 'wheel'].forEach(function (ev) {
+            document.addEventListener(ev, function () { lastTouch = Date.now(); }, { capture: true, passive: true });
+        });
+        function prune(apps) {
+            var ok = {};
+            apps.forEach(function (a) { ok[a] = true; });
+            document.querySelectorAll('.hub-tile[data-plugin]').forEach(function (t) {
+                if (ok[t.getAttribute('data-plugin')] || t.classList.contains('is-gone')) return;
+                t.classList.add('is-gone');
+                t.setAttribute('aria-hidden', 'true');
+                t.setAttribute('tabindex', '-1');
+                t.removeAttribute('href');
+            });
+            if (window.hubAllowApps) window.hubAllowApps(ok);
+        }
+        function reloadWhenIdle() {
+            if (waiting) return;
+            waiting = setInterval(function () {
+                var open = window.BDHAlerts && window.BDHAlerts.isOpen && window.BDHAlerts.isOpen();
+                if (open || Date.now() - lastTouch < IDLE_MS) return;
+                clearInterval(waiting);
+                window.location.reload();
+            }, 1000);
+        }
+        function poll() {
+            fetch(VIEW_URL, { credentials: 'same-origin', cache: 'no-store' })
+                .then(function (r) { return r.ok ? r.json() : null; })
+                .then(function (d) {
+                    if (!d || typeof d.sig !== 'string' || d.sig === sig) return;
+                    sig = d.sig;
+                    if (Array.isArray(d.apps)) prune(d.apps);
+                    reloadWhenIdle();
+                })
+                .catch(function () { /* offline: keep what's shown */ });
+        }
+        setInterval(poll, POLL_MS);
+        document.addEventListener('visibilitychange', function () {
+            if (document.visibilityState === 'visible') poll();
+        });
+        window.hubViewPoll = poll;
     })();
 
     // The lodge card: rendered from the page's JSON, then on every poll.

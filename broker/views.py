@@ -5,9 +5,12 @@ import logging
 import requests
 from django.core.cache import cache
 from django.core.serializers.json import DjangoJSONEncoder
-from django.http import Http404, HttpResponse, HttpResponseRedirect, JsonResponse, StreamingHttpResponse
+from django.http import (
+    Http404, HttpResponse, HttpResponseNotFound, HttpResponseRedirect, JsonResponse, StreamingHttpResponse,
+)
 from django.shortcuts import render
 from django.urls import NoReverseMatch, reverse
+from django.utils.cache import patch_vary_headers
 from django.utils.encoding import escape_uri_path, iri_to_uri
 from django.views.decorators.csrf import csrf_exempt
 
@@ -146,34 +149,92 @@ def _title(spec, request):
     return tile.title if tile else spec.id
 
 
+def _who(request):
+    from hub.guest_access import principal_for
+
+    return principal_for(request.user, request.session.session_key or "")
+
+
+def _private(resp, who):
+    """Shell, pop-up and media responses depend on who is asking (#469)."""
+    from .proxy import private_cache
+
+    resp["Cache-Control"] = private_cache(resp.get("Cache-Control", ""), who.admin)
+    patch_vary_headers(resp, ("Cookie",))
+    return resp
+
+
+def not_available(request, status=404):
+    """The page for an app this visitor can't use: the same for a hidden, a
+    missing and an unknown app, so it tells a guest nothing (#469)."""
+    resp = render(request, "hub/not_available.html", {
+        "signed_in": request.user.is_authenticated,
+    }, status=status)
+    resp["Cache-Control"] = "private, no-store"
+    return resp
+
+
+def _no_store_404():
+    resp = HttpResponseNotFound(b"Not found", content_type="text/plain; charset=utf-8")
+    resp["Cache-Control"] = "private, no-store"
+    return resp
+
+
+def access(request, app_id):
+    """``/apps/<app>/_access``: 204 if this visitor may use the app, else the
+    same 404 as everything else they can't see. The shell asks before it
+    tears its frame down (#469)."""
+    from hub.guest_access import allowed
+
+    resp = HttpResponse(status=204) if allowed(app_id, _who(request)) else _no_store_404()
+    resp["Cache-Control"] = "private, no-store"
+    return resp
+
+
 def shell(request, app_id, path=""):
     """``/apps/<app>/<path>``: the hub's chrome around the app's page."""
+    from hub.guest_access import allowed
+
+    who = _who(request)
+    if not allowed(app_id, who):
+        return not_available(request)
     try:
         spec = _spec(app_id)
     except AppStarting:
         return _starting(request, app_id)
     src = _app_src(request, spec, path)
-    return render(request, "broker/shell.html", {
+    return _private(render(request, "broker/shell.html", {
         "spec": spec, "src": src, "app_origin": remote.app_origin(spec.port, request.get_host()),
         "title": _title(spec, request),
-    })
+    }), who)
 
 
 def bare(request, app_id, path=""):
     """``/apps/<app>/_bare/<path>``: the app's page alone (alert popups)."""
+    from hub.guest_access import allowed
+
+    who = _who(request)
+    if not allowed(app_id, who):
+        return _no_store_404()
     try:
         spec = _spec(app_id)
     except AppStarting:
         return _starting(request, app_id)
-    return render(request, "broker/bare.html", {
+    return _private(render(request, "broker/bare.html", {
         "spec": spec, "src": _app_src(request, spec, path),
         "app_origin": remote.app_origin(spec.port, request.get_host()),
         "title": _title(spec, request),
-    })
+    }), who)
 
 
 def raw(request, app_id, path):
     """``/apps/<app>/_raw/<path>``: an image or sound from the app, on the hub's origin."""
+    from hub.guest_access import allowed
+
+    # Before the app is woken and before the hub's static copy (#469).
+    who = _who(request)
+    if not allowed(app_id, who):
+        return _no_store_404()
     try:
         spec = _spec(app_id)
     except AppStarting:
@@ -195,10 +256,12 @@ def raw(request, app_id, path):
     if static:
         hit = cache.get(key)
         if hit is not None:
-            return _raw_response(HttpResponse(hit["body"], content_type=hit["type"]), hit["headers"])
+            return _private(_raw_response(HttpResponse(hit["body"], content_type=hit["type"]), hit["headers"]), who)
+
+    ident = visitor.for_request(request)
 
     def fetch():
-        headers = signed_headers(remote._token(install), "GET", full, identity=visitor.for_request(request))
+        headers = signed_headers(remote._token(install), "GET", full, identity=ident)
         return requests.get(remote._upstream(install) + full, headers=headers, timeout=RAW_TIMEOUT,
                             stream=True, allow_redirects=False)
 
@@ -227,8 +290,34 @@ def raw(request, app_id, path):
         except requests.RequestException:
             raise Http404("App unavailable")
         cache.set(key, {"body": body, "type": content_type, "headers": kept}, RAW_CACHE_SECONDS)
-        return _raw_response(HttpResponse(body, content_type=content_type), kept)
-    return _raw_response(StreamingHttpResponse(resp.iter_content(64 * 1024), content_type=content_type), kept)
+        return _private(_raw_response(HttpResponse(body, content_type=content_type), kept), who)
+    return _private(_raw_response(StreamingHttpResponse(_guarded(resp, app_id, who, request.get_host()), content_type=content_type),
+                                  kept), who)
+
+
+def _guarded(resp, app_id, who, host, chunk=64 * 1024):
+    """A streamed ``_raw`` body that stops once the visitor may no longer use
+    the app (#469). It is checked when a chunk arrives, at most every
+    ``guest_access.RECHECK_EVERY`` seconds; a stalled app hits the read
+    timeout (``RAW_TIMEOUT``) instead, so the bound is the sum of the two."""
+    import time
+
+    from hub import guest_access
+
+    from .visitor import principal
+
+    checked = time.monotonic()
+    try:
+        for part in resp.iter_content(chunk):
+            now = time.monotonic()
+            if now - checked >= guest_access.RECHECK_EVERY:
+                checked = now
+                if not guest_access.allowed(app_id, principal(who.session_key, host, native=who.native)):
+                    log.info("%s: media stream ended, access gone", app_id)
+                    return
+            yield part
+    finally:
+        resp.close()
 
 
 def _raw_key(app_id, version, full):

@@ -36,11 +36,26 @@ def manifest(**changes):
 
 
 def make_install(app_id="cams", grants=None, requested=None, upstream="http://127.0.0.1:9201", **kw):
-    m = kw.pop("manifest", None) or manifest(id=app_id)
-    requested = list(m["permissions"]) if requested is None else requested
+    m = kw.pop("manifest") if "manifest" in kw else manifest(id=app_id)
+    requested = list((m or {}).get("permissions") or ()) if requested is None else requested
     return AppInstall.objects.create(
         app_id=app_id, upstream=upstream, manifest=m, requested_permissions=requested,
         granted_permissions=list(requested if grants is None else grants), **kw)
+
+
+def open_to_guests(test, *app_ids):
+    """For suites about something else: guests may use ``app_ids`` (every app
+    when none are named) as if shared and verified. Guest access itself is
+    tested in ``hub/tests/test_guest_access.py`` and ``broker/tests/test_guest_gate.py``."""
+    from unittest.mock import patch
+
+    from hub import guest_access
+
+    real = guest_access.guest_can_use
+    patcher = patch.object(guest_access, "guest_can_use",
+                           lambda app_id: (not app_ids or app_id in app_ids) or real(app_id))
+    patcher.start()
+    test.addCleanup(patcher.stop)
 
 
 def auth(install):

@@ -1,0 +1,52 @@
+<style>
+  body.na-page { --na-bg: #0d1420; --na-bg2: #121c2c; --na-card: #1d2b45; --na-fg: #eef3fa; --na-mut: #a9bad0;
+                 --na-acc: #5ba4e6; --na-sec: #1b2536; --na-line: #26354f;
+                 background: radial-gradient(1200px 600px at 15% -10%, #1b2d4a 0%, transparent 60%),
+                             linear-gradient(180deg, var(--na-bg2), var(--na-bg)) fixed !important;
+                 color: var(--na-fg); }
+  /* !important: the app shell paints html and body with the app's colour. */
+  html.na-page { background: #0d1420 !important; }
+  html.na-page.theme-night { background: #0b0907 !important; }
+  body.na-page.theme-night { --na-bg: #0b0907; --na-bg2: #120e0a; --na-card: #2a2017; --na-fg: #f3e3cc;
+                             --na-mut: #c2ad90; --na-acc: #f2a65a; --na-sec: #231b13; --na-line: #30261b;
+                             background: radial-gradient(1200px 600px at 85% -10%, #2a1c10 0%, transparent 60%),
+                                         linear-gradient(180deg, var(--na-bg2), var(--na-bg)) fixed !important; }
+  body.na-page .navbar.bg-dark { background: var(--na-bg2) !important; border-bottom: 1px solid var(--na-line); }
+  body.na-page .content-wrapper { background: transparent !important; }
+  .na-wrap { min-height: calc(100vh - 62px); display: flex; align-items: center; justify-content: center; padding: 24px 16px; }
+  .na-box { text-align: center; max-width: 520px; }
+  .na-ico { width: 120px; height: 120px; margin: 0 auto 28px; border-radius: 28px; display: flex; align-items: center;
+            justify-content: center; background: var(--na-card); color: var(--na-acc); font-size: 52px; }
+  .na-title { font-size: 46px; font-weight: 500; margin: 0 0 14px; color: var(--na-fg); }
+  .na-sub { font-size: 21px; color: var(--na-mut); margin: 0 0 38px; }
+  .na-acts { display: flex; gap: 16px; justify-content: center; flex-wrap: wrap; }
+  .na-btn { min-width: 200px; min-height: 64px; padding: 0 28px; border-radius: 12px; display: inline-flex;
+            align-items: center; justify-content: center; gap: 12px; font-size: 20px; font-weight: 600;
+            text-decoration: none; }
+  .na-pri { background: var(--na-acc); color: #0c1622; }
+  .na-pri:hover { color: #0c1622; filter: brightness(1.08); }
+  .na-sec { background: var(--na-sec); color: var(--na-fg); border: 1px solid var(--na-line); }
+  .na-sec:hover { color: var(--na-fg); filter: brightness(1.15); }
+  @media (max-width: 600px) {
+    .na-ico { width: 88px; height: 88px; border-radius: 22px; font-size: 38px; margin-bottom: 22px; }
+    .na-title { font-size: 30px; }
+    .na-sub { font-size: 17px; margin-bottom: 28px; }
+    .na-acts { flex-direction: column; align-items: stretch; }
+    .na-btn { min-width: 0; min-height: 56px; font-size: 18px; }
+  }
+</style>
+<script>
+  // The hub's evening theme (18:00-06:00 hub time), like the home page.
+  (function () {
+    function tick() {
+      var c = window.bdhClock;
+      if (!c || !document.body) return;
+      var h = c.hours();
+      var night = h >= 18 || h < 6;
+      document.body.classList.toggle('theme-night', night);
+      document.documentElement.classList.toggle('theme-night', night);
+    }
+    document.addEventListener('DOMContentLoaded', tick);
+    setInterval(tick, 60000);
+  })();
+</script>

@@ -399,12 +399,13 @@ def store_app(request, app_id):
         chosen = [p for p in request.POST.getlist("perm") if p in want["permissions"] and contracts.grantable(p)]
         try:
             # The sheet shows local network as required, so installing is the admin's LAN grant.
-            services.install(app_id, entry["version"], permissions=chosen,
-                             allow_lan=want["network"] == "lan", wait=False)
+            record = services.install(app_id, entry["version"], permissions=chosen,
+                                      allow_lan=want["network"] == "lan", wait=False,
+                                      show_to_guests=request.POST.get("guests") == "on")
         except (catalog.CatalogError, services.ServiceError, supervisor.SupervisorError) as exc:
             messages.error(request, f"Couldn't install: {exc}")
             return redirect("hub_settings_store_app", app_id)
-        jobs.start(app_id, "Installing", services.finish, app_id)
+        jobs.start(app_id, "Installing", services.finish, app_id, record.install_attempt)
         return redirect("hub_settings_app_manage", app_id)
     meta = _meta(app_id, data)
     return _render(request, "hub_settings/store_app.html", "apps", app=meta, app_id=app_id,
@@ -416,7 +417,15 @@ def store_app(request, app_id):
                    companions=want["companions"], fits=_fits(entry), no_room=NO_ROOM,
                    memory_mb=entry.get("memory_mb") or DEFAULT_MEMORY_MB,
                    allocation=resources.snapshot(_container_records())["allocation"],
-                   no_ha=no_ha, no_ha_text=NO_HA, enabled=supervisor.enabled())
+                   no_ha=no_ha, no_ha_text=NO_HA, enabled=supervisor.enabled(),
+                   connector=_is_connector(catalog.app(app_id, data)))
+
+
+def _is_connector(entry):
+    """Whether a catalog app is a connector. The catalog doesn't say, so this
+    goes by its repo; it only picks the install screen's GUESTS copy (a connector's
+    manifest is what really keeps it from guests)."""
+    return str((entry or {}).get("repo") or "").split("/")[-1].startswith("bdh-connector-")
 
 
 def _record(app_id):
@@ -430,7 +439,7 @@ def _heal(record, live):
     """Finish an install the hub lost track of (it restarted mid-install)."""
     if (not record.enabled and live.get("status") == "installed" and not jobs.running(record.app_id)
             and not jobs.get(record.app_id)):
-        jobs.start(record.app_id, "Finishing install", services.finish, record.app_id)
+        jobs.start(record.app_id, "Finishing install", services.finish, record.app_id, record.install_attempt)
 
 
 @staff_page

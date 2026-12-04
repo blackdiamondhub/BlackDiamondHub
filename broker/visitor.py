@@ -44,6 +44,21 @@ def user_for_session(session_key):
         return AnonymousUser()
 
 
+def principal(session_key, host, *, native=False):
+    """Who a visitor of an app's port is, resolved now (no cache): a
+    :class:`hub.guest_access.Principal` whose ``ident`` is the identity the
+    app is sent. The proxy admits with it and signs with it, so the two can't
+    disagree (#469). ``native`` clients are anonymous guests."""
+    from hub.context_processors import stay_key
+    from hub.guest_access import principal_for
+    from hub.modes import resolve_mode
+
+    user = AnonymousUser() if native else user_for_session(session_key)
+    req = SimpleNamespace(user=user)
+    ident = identity(user, resolve_mode(req), stay_key(req)["hub_stay_key"](), host)
+    return principal_for(user, "" if native else session_key, native=native, ident=ident)
+
+
 def for_session(session_key, host):
     """Identity for a visitor with the hub session cookie ``session_key`` (sync;
     cached a few seconds, since every asset an app page loads asks)."""

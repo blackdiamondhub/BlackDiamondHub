@@ -1,0 +1,314 @@
+{
+ "assistant_apps": [
+  "pagliacci"
+ ],
+ "installs": [
+  {
+   "app_id": "announcements",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "shortcuts",
+     "run_shortcut"
+    ],
+    "id": "announcements",
+    "kind": "app",
+    "tiles": []
+   },
+   "manifest_fetched_at": "2026-12-03T23:37:53.406963+00:00",
+   "runtime": "container",
+   "version": "2.1.0b5",
+   "version_changed": "2026-12-03T23:37:41.759932+00:00"
+  },
+  {
+   "app_id": "cameras",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "status"
+    ],
+    "id": "cameras",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "more",
+      "title": "Cameras",
+      "url": "/cameras/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-04T18:03:08.191845+00:00",
+   "runtime": "container",
+   "version": "2.8.0b19",
+   "version_changed": "2026-12-04T18:02:58.927303+00:00"
+  },
+  {
+   "app_id": "flights",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "status",
+     "run_action"
+    ],
+    "id": "flights",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "lodge",
+      "title": "Flights",
+      "url": "/flights/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-04T04:30:55.111918+00:00",
+   "runtime": "container",
+   "version": "0.3.0b2",
+   "version_changed": "2026-12-04T04:30:49.020789+00:00"
+  },
+  {
+   "app_id": "hub_calendar",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "status"
+    ],
+    "id": "hub_calendar",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "lodge",
+      "title": "Calendar",
+      "url": "/calendar/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-04T02:54:09.154926+00:00",
+   "runtime": "container",
+   "version": "2.4.0b1",
+   "version_changed": "2026-12-04T02:54:03.756921+00:00"
+  },
+  {
+   "app_id": "pagliacci",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "tools",
+     "run_tool"
+    ],
+    "id": "pagliacci",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "lodge",
+      "title": "Pagliacci",
+      "url": "/pagliacci/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-02T02:05:26.203406+00:00",
+   "runtime": "container",
+   "version": "0.1.0b10",
+   "version_changed": "2026-12-02T00:57:51.158908+00:00"
+  },
+  {
+   "app_id": "petkit",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "status",
+     "tools",
+     "run_tool"
+    ],
+    "id": "petkit",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "lodge",
+      "title": "Petkit",
+      "url": "/petkit/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-04T14:04:07.454019+00:00",
+   "runtime": "container",
+   "version": "0.1.0b4",
+   "version_changed": "2026-12-04T14:03:59.644506+00:00"
+  },
+  {
+   "app_id": "speakers",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "status",
+     "run_action",
+     "tools",
+     "run_tool"
+    ],
+    "id": "speakers",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "lodge",
+      "title": "Speakers",
+      "url": "/speakers/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-02T02:06:06.791191+00:00",
+   "runtime": "container",
+   "version": "3.3.0b4",
+   "version_changed": "2026-12-02T00:57:53.385011+00:00"
+  },
+  {
+   "app_id": "timers",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "status",
+     "shortcuts",
+     "run_shortcut",
+     "run_action",
+     "tools",
+     "run_tool"
+    ],
+    "id": "timers",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "lodge",
+      "title": "Timers",
+      "url": "/timers/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-04T02:48:44.974129+00:00",
+   "runtime": "container",
+   "version": "2.2.0b1",
+   "version_changed": "2026-12-04T02:48:33.138608+00:00"
+  },
+  {
+   "app_id": "unifi_screens",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [],
+    "id": "unifi_screens",
+    "kind": "app",
+    "tiles": []
+   },
+   "manifest_fetched_at": "2026-12-02T02:06:38.775225+00:00",
+   "runtime": "container",
+   "version": "0.1.0b3",
+   "version_changed": "2026-12-02T00:10:11.817748+00:00"
+  },
+  {
+   "app_id": "voice",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [],
+    "id": "voice",
+    "kind": "app",
+    "tiles": []
+   },
+   "manifest_fetched_at": "2026-12-02T23:26:06.249846+00:00",
+   "runtime": "container",
+   "version": "0.3.0b11",
+   "version_changed": "2026-12-02T23:25:53.940595+00:00"
+  },
+  {
+   "app_id": "weather",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "status",
+     "tools",
+     "run_tool"
+    ],
+    "id": "weather",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "more",
+      "title": "Weather",
+      "url": "/weather/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-03T23:32:24.103437+00:00",
+   "runtime": "container",
+   "version": "2.1.0b4",
+   "version_changed": "2026-12-03T23:32:11.953045+00:00"
+  },
+  {
+   "app_id": "wifi",
+   "enabled": true,
+   "manifest": {
+    "assistant": true,
+    "hooks": [
+     "tools",
+     "run_tool"
+    ],
+    "id": "wifi",
+    "kind": "app",
+    "tiles": [
+     {
+      "modes": [
+       "admin",
+       "guest"
+      ],
+      "section": "more",
+      "title": "WiFi",
+      "url": "/wifi/"
+     }
+    ]
+   },
+   "manifest_fetched_at": "2026-12-02T02:05:16.887819+00:00",
+   "runtime": "container",
+   "version": "2.3.0b2",
+   "version_changed": "2026-12-02T00:10:22.682737+00:00"
+  }
+ ],
+ "quick": null
+}

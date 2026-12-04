@@ -53,13 +53,22 @@ def start(app_id, label, fn, *args, info=None, **kwargs):
         job = _jobs.get(app_id)
         if job and job["state"] == RUNNING:
             return False
-        _jobs[app_id] = {"label": label, "state": RUNNING, "error": "", "ended": 0.0, "info": dict(info or {})}
+        _jobs[app_id] = {"label": label, "state": RUNNING, "error": "", "ended": 0.0, "info": dict(info or {}),
+                         "note": ""}
     if inline:
         _run(app_id, fn, args, kwargs)
     else:
         threading.Thread(target=_run, args=(app_id, fn, args, kwargs), daemon=True,
                          name=f"app-job-{app_id}").start()
     return True
+
+
+def note(app_id, text):
+    """Add a line for the pages to show with ``app_id``'s job (e.g. after it's done)."""
+    with _lock:
+        job = _jobs.get(app_id)
+        if job is not None:
+            job["note"] = str(text)
 
 
 def _run(app_id, fn, args, kwargs):

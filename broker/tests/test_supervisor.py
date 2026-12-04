@@ -48,7 +48,8 @@ class FakeSupervisor:
         rec = self.apps[app_id]
         return {"app_id": app_id, "status": self.status, "desired": "running", "installed_version": rec["version"],
                 "error": "boom" if self.status == "failed" else "", "network": rec["network"],
-                "lifecycle": "on_demand", "memory_mb": 128, "upstream": f"http://10.213.{rec['slot']}.2:8000"}
+                "lifecycle": "on_demand", "memory_mb": 128, "upstream": f"http://10.213.{rec['slot']}.2:8000",
+                "image": f"ghcr.io/blackdiamondhub/bdh-app-{app_id}@sha256:{rec['version']}"}
 
     def __call__(self, request):
         self.requests.append(request)
@@ -265,7 +266,7 @@ class ServiceTests(SupervisorMixin, CatalogTestCase, TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.manifests = []
-        patcher = patch("broker.remote.fetch_manifest", side_effect=self.manifests.append)
+        patcher = patch("broker.remote.fetch_manifest", side_effect=lambda install, **kw: self.manifests.append(install))
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -371,7 +372,7 @@ class ServiceTests(SupervisorMixin, CatalogTestCase, TestCase):
         self.manifests.clear()
         calls = []
 
-        def flaky(install):
+        def flaky(install, **kw):
             calls.append(install)
             if len(calls) < 3:
                 raise remote.RemoteError("connection refused")

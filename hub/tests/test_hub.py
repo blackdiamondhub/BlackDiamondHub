@@ -8,6 +8,7 @@ from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.test import Client, RequestFactory, SimpleTestCase, TestCase, override_settings
 
+from broker.tests.base import open_to_guests
 from hub.context_processors import nav_title, stay_key
 from hub.loader import PluginError, load_plugins, validate
 from hub.modes import tiles_for_mode
@@ -302,7 +303,7 @@ class HomepageRegistryTests(TestCase):
         self.assertIn('class="hub-menu-fb"', app)
 
     def test_signed_in_user_gets_admin_mode(self):
-        self.client.force_login(User.objects.create_user("admin"))
+        self.client.force_login(User.objects.create_user("admin", is_staff=True))
         response = self.client.get("/")
         self.assertEqual(response.context["hub_mode"], ADMIN)
         self.assertContains(response, "mode-admin")
@@ -398,6 +399,7 @@ STATUS_PLUGINS = (
 @override_settings(HUB_PLUGINS=STATUS_PLUGINS)
 class HomeStatusTests(TestCase):
     def setUp(self):
+        open_to_guests(self)
         cache.clear()
         HOOK_STATE.clear()
 
@@ -410,7 +412,7 @@ class HomeStatusTests(TestCase):
         self.assertEqual([s["id"] for s in data["shortcuts"]], ["movie"])
         self.assertEqual(data["shortcuts"][0]["url"], "/hub/api/shortcut/lights/movie/")
 
-        self.client.force_login(User.objects.create_user("admin"))
+        self.client.force_login(User.objects.create_user("admin", is_staff=True))
         data = self.client.get("/hub/api/status/").json()
         self.assertIn("hidden", data["status"])
         self.assertEqual({s["id"] for s in data["shortcuts"]}, {"movie", "lock_up"})
@@ -503,6 +505,7 @@ class HomeStatusTests(TestCase):
 @override_settings(HUB_PLUGINS=STATUS_PLUGINS)
 class ShortcutApiTests(TestCase):
     def setUp(self):
+        open_to_guests(self)
         cache.clear()
         HOOK_STATE.clear()
 
@@ -523,7 +526,7 @@ class ShortcutApiTests(TestCase):
         self.assertEqual(response.status_code, 404)
         self.assertNotIn("ran", HOOK_STATE)
 
-        self.client.force_login(User.objects.create_user("admin"))
+        self.client.force_login(User.objects.create_user("admin", is_staff=True))
         response = self.client.post("/hub/api/shortcut/lights/lock_up/")
         self.assertEqual(response.status_code, 200)
 
@@ -560,6 +563,7 @@ QUICK_PLUGINS = STATUS_PLUGINS + (
 @override_settings(HUB_PLUGINS=QUICK_PLUGINS)
 class QuickBarPrefsTests(TestCase):
     def setUp(self):
+        open_to_guests(self)
         cache.clear()
         HOOK_STATE.clear()
         hub_store.clear()
@@ -590,7 +594,7 @@ class QuickBarPrefsTests(TestCase):
         self.assertEqual(self.client.post("/hub/api/shortcut/lights/movie/").status_code, 404)
         self.assertNotIn("ran", HOOK_STATE)
 
-        self.client.force_login(User.objects.create_user("admin"))
+        self.client.force_login(User.objects.create_user("admin", is_staff=True))
         self.assertEqual(self.client.post("/hub/api/shortcut/lights/movie/").status_code, 200)
 
     def test_malformed_saved_value_falls_back_to_defaults(self):
@@ -808,7 +812,7 @@ class StayModeTests(TestCase):
         self.assertNotContains(response, "hub-welcome\"")
 
     def test_admin_mode_wins_and_skips_welcome(self):
-        self.client.force_login(User.objects.create_user("admin"))
+        self.client.force_login(User.objects.create_user("admin", is_staff=True))
         response = self.client.get("/")
         self.assertEqual(response.context["hub_mode"], ADMIN)
         self.assertNotContains(response, "Welcome, The Smiths")
@@ -834,7 +838,7 @@ class StayModeTests(TestCase):
 
     @override_settings(HUB_ADMIN_STAY_USER="lodge")
     def test_admin_stay_signs_the_hub_in(self):
-        User.objects.create_user("lodge")
+        User.objects.create_user("lodge", is_staff=True)
         HOOK_STATE["stay"] = Stay("Household", checkout=self.checkout, admin=True)
         response = self.client.get("/")
         self.assertEqual(response.context["hub_mode"], ADMIN)
@@ -853,7 +857,7 @@ class StayModeTests(TestCase):
         self.assertEqual(self.client.get("/").context["hub_mode"], GUEST)
 
     def test_admin_stay_without_setting_is_guest_mode(self):
-        User.objects.create_user("lodge")
+        User.objects.create_user("lodge", is_staff=True)
         HOOK_STATE["stay"] = Stay("Household", checkout=self.checkout, admin=True)
         self.assertEqual(self.client.get("/").context["hub_mode"], GUEST)
 

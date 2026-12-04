@@ -35,7 +35,7 @@ const document = {body: element('body'), createElement: element, addEventListene
 
 vm.runInNewContext(fs.readFileSync(process.argv[2], 'utf8'), {
     window, document, location, WebSocket, URL, JSON, Math, Date,
-    setTimeout() { return 0; }, clearTimeout() {},
+    setTimeout() { return 0; }, clearTimeout() {}, setInterval() { return 0; },
 });
 
 const out = [];

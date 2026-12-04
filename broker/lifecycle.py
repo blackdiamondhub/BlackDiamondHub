@@ -93,7 +93,18 @@ async def _start(app_id):
         return False
     _running_until[app_id] = time.monotonic() + RUNNING_TTL
     _last_activity[app_id] = time.monotonic()
+    _verify_later(app_id)
     return True
+
+
+def _verify_later(app_id):
+    """The app is up: let guests have it back if it waits on a verified manifest."""
+    from . import remote
+
+    try:
+        remote.verify_later(app_id)
+    except Exception:
+        log.exception("%s: couldn't queue the guest check", app_id)
 
 
 def seen(install):
@@ -105,6 +116,7 @@ def seen(install):
     """
     if managed(install):
         _running_until[install.app_id] = time.monotonic() + RUNNING_TTL
+        _verify_later(install.app_id)
 
 
 async def ensure_running(install, hold=None):

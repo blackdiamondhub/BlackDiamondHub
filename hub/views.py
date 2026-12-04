@@ -53,10 +53,29 @@ def clock(request):
 def home_status(request):
     from hub_settings import assistant_switch
 
+    from .guest_access import view_signature
+
     mode = resolve_mode(request)
     return JsonResponse({"mode": mode, "stay": stay_key(request)["hub_stay_key"](),
                          "card": status.lodge_card(mode), **home_data(mode),
-                         "assistant": assistant_switch.for_page()})
+                         "assistant": assistant_switch.for_page(), "view": view_signature(mode)})
+
+
+@require_GET
+def view(request):
+    """What this viewer can see: ``{sig, apps}``, the ids of the apps they may
+    use and a signature that changes when that set does
+    (``hub.guest_access``). Pages poll it to drop hidden apps."""
+    from .guest_access import view_signature, visible_ids
+
+    mode = resolve_mode(request)
+    response = JsonResponse({"sig": view_signature(mode), "apps": visible_ids(mode)})
+    response["Cache-Control"] = "private, no-store"
+    return response
+
+
+def _url_allowed(request, url):
+    return status._url_allowed(url, resolve_mode(request))
 
 
 @never_cache
@@ -161,6 +180,8 @@ def assist_page(request, ticket):
     from . import assist
 
     url, why = assist.redeem(ticket, request.META.get("REMOTE_ADDR"), request.session.session_key)
+    if url is not None and not _url_allowed(request, url):
+        url, why = None, "unknown"
     if url is None:
         if request.GET.get("nav") != "1":
             return HttpResponse(status=410 if why in ("ended", "expired") else 404)

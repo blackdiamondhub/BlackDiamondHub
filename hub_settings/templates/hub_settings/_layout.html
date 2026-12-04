@@ -301,7 +301,9 @@
             document.querySelectorAll('.hst-note.ok[role="status"]').forEach(function (n) { n.remove(); });
             var t = document.createElement('div');
             t.className = 'hst-toast'; t.setAttribute('role', 'status');
-            t.textContent = 'Saved \u2713';
+            // A page can say more than "Saved" with a [data-saved-text] element.
+            var said = document.querySelector('[data-saved-text]');
+            t.textContent = said ? said.getAttribute('data-saved-text') : 'Saved \u2713';
             document.body.appendChild(t);
             setTimeout(function () { t.style.opacity = '0'; }, 1800);
             setTimeout(function () { t.remove(); }, 2300);

@@ -37,6 +37,8 @@
     .qa-empty { padding: 26px 22px; color: var(--mut); }
     .qa-cols > label { margin: 0; cursor: pointer; }
     .qa-mlbl { display: none; }
+    .qa-hid { color: #ffc489; }
+    .qa-gv { color: var(--acc2); text-decoration: none; display: inline-block; padding: 12px 4px; margin: -12px 0; }
     /* Phones: each app's mode checkboxes get their own labelled row. */
     @media (max-width: 700px) {
         .qa-head .qa-cols, .qa-btn .modes, .qa-mv { display: none; }
@@ -97,7 +99,7 @@
                     <span class="qa-ico">{% if app.img %}<img src="{{ app.img|tile_icon }}" alt="">{% else %}<i class="fas fa-bolt" aria-hidden="true"></i>{% endif %}</span>
                     <span class="lbl">
                         <b>{{ app.label }}</b>
-                        <small>{{ app.buttons|length }} button{{ app.buttons|length|pluralize }}</small>
+                        <small>{{ app.buttons|length }} button{{ app.buttons|length|pluralize }}{% if app.hidden %} · <span class="qa-hid"><i class="fas fa-eye-slash" aria-hidden="true"></i> Hidden from guests</span> · <a class="qa-gv" href="{% url 'hub_settings_guests' %}#app-{{ app.id }}">What guests see ›</a>{% endif %}</small>
                     </span>
                     <button type="button" class="qa-mv up" title="Move {{ app.label }} left" aria-label="Move {{ app.label }} earlier"><i class="fas fa-arrow-up"></i></button>
                     <button type="button" class="qa-mv down" title="Move {{ app.label }} right" aria-label="Move {{ app.label }} later"><i class="fas fa-arrow-down"></i></button>
@@ -105,7 +107,7 @@
                         {% for m in app.modes %}
                         <label><input type="checkbox" class="qa-chk qa-mode" data-mode="{{ m.id }}"
                                      aria-label="Show {{ app.label }} in {{ m.label }} mode"
-                                     {% if m.on %} checked{% endif %}{% if not m.offered %} disabled title="{{ app.label }} has no buttons for {{ m.label }} mode"{% endif %}><span class="qa-mlbl" aria-hidden="true">{{ m.label }}</span></label>
+                                     {% if m.on %} checked{% endif %}{% if not m.offered %} disabled title="{{ app.label }} has no buttons for {{ m.label }} mode"{% elif m.hidden %} disabled title="{{ app.label }} is hidden from guests"{% endif %}><span class="qa-mlbl" aria-hidden="true">{{ m.label }}</span></label>
                         {% endfor %}
                     </span>
                 </div>

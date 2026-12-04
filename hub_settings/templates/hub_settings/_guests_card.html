@@ -1,0 +1,20 @@
+{% load broker_tags %}<section class="hst-card gv-card" id="guests">
+    <h3>Guests</h3>
+    <input type="hidden" name="guests_card" value="1" data-clean>
+    {% if guests.eligible %}
+    <label class="hst-row" for="gv-show">
+        <span class="lbl">
+            <b>Show {{ label }} to guests</b>
+            <small>{% if guests.parts %}Guests get: {{ guests.parts|join:" · " }}. {% endif %}Same switch as on What guests see.{% if not guests.enabled %}<br><span class="gv-dis">Disabled · applies when it's enabled again</span>{% endif %}</small>
+        </span>
+        <span class="ctl"><span class="hst-tog"><input type="checkbox" role="switch" id="gv-show" name="guests"{% if guests.shared %} checked{% endif %}><span></span></span></span>
+    </label>
+    {% else %}
+    <div class="hst-row locked">
+        <span class="lbl"><b>Always needs sign-in</b><small>{{ label }} has nothing for guests, so it can't be shared.</small></span>
+        <span class="lock"><i class="fas fa-lock" role="img" aria-label="Sign-in only"></i></span>
+    </div>
+    {% endif %}
+    <a class="gv-link" href="{% url 'hub_settings_guests' %}"><span class="lbl">All apps guests see</span><span class="go2">What guests see <i class="fas fa-chevron-right" aria-hidden="true"></i></span></a>
+    {% if own_save and guests.eligible %}<div class="hst-row" style="justify-content:flex-end"><button type="submit" class="hst-btn" data-save>Save</button></div>{% endif %}
+</section>

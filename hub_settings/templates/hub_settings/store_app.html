@@ -62,6 +62,21 @@
     {% endfor %}
 </section>
 {% endif %}
+<section class="hst-card" id="ap-guests">
+    <h3>Guests</h3>
+    {% if connector %}
+    <div class="hst-row ap-perm">
+        <i class="fa-solid fa-lock" aria-hidden="true"></i>
+        <div class="lbl"><b>Always needs sign-in</b><small>This app has nothing for guests.</small></div>
+    </div>
+    {% else %}
+    <label class="hst-row ap-perm">
+        <i class="fa-solid fa-eye" aria-hidden="true"></i>
+        <div class="lbl"><b>Show to guests</b><small>Off: only signed-in admins see {{ app.name }}. You can change this later on <a href="{% url 'hub_settings_guests' %}">What guests see</a>.</small></div>
+        <span class="hst-tog"><input type="checkbox" role="switch" name="guests" aria-label="Show {{ app.name }} to guests"><span></span></span>
+    </label>
+    {% endif %}
+</section>
 {% if changelog %}<section class="hst-card"><h3>What's new</h3><div class="hst-row"><div class="lbl"><small>{{ changelog|linebreaksbr }}</small></div></div></section>{% endif %}
 <div style="display:flex;align-items:center;gap:16px">
     <button class="hst-btn" type="submit"{% if not enabled or not fits or no_ha %} disabled{% endif %}><i class="fas fa-download" aria-hidden="true"></i> Install</button>
