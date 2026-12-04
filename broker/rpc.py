@@ -456,17 +456,20 @@ def shares_publish(install, grants, payload):
 def shares_list(install, grants, payload):
     from . import shares
 
+    from . import contracts
+
     out = shares.list_for(install)
     for share in out:
         share["updated"] = share["updated"].isoformat() if share["updated"] else None
-    return {"shares": out}
+    # The contracts the caller may read, so it can tell "off" from "no provider yet".
+    return {"shares": out, "reads": sorted(contracts.readable(install))}
 
 
 def shares_open(install, grants, payload):
     from . import shares
 
     return _shares_call(shares.open_share, install, payload.get("provider"), payload.get("name"),
-                        payload.get("if_revision"))
+                        payload.get("if_revision"), payload.get("if_rev"))
 
 
 # --- Home Assistant -----------------------------------------------------------

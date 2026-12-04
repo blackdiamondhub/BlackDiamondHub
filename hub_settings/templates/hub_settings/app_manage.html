@@ -31,7 +31,7 @@
     <h3><i class="fas fa-shield-halved" aria-hidden="true"></i> Review update to v{{ review.version }}{% if review.beta %} · Beta{% endif %}</h3>
     {% if review.changelog %}<div class="hst-row"><div class="lbl"><b>What's new</b><small style="white-space:normal;line-height:1.5">{{ review.changelog|linebreaksbr }}</small></div></div>{% endif %}
     <div class="hst-row"><div class="lbl"><b>Access changes</b></div></div>
-    {% for p in review.items %}<div class="hst-row ap-perm"><i class="fa-solid {{ p.icon }}" aria-hidden="true"></i><div class="lbl"><b>{{ p.title }}{% if p.new %}<span class="new">NEW</span>{% elif p.less %}<span class="less">LESS</span>{% endif %}</b>{% if p.detail %}<small>{{ p.detail }}</small>{% endif %}</div></div>{% endfor %}
+    {% for p in review.items %}{% if p.read %}<label class="hst-row ap-perm"><i class="fa-solid {{ p.icon }}" aria-hidden="true"></i><div class="lbl"><b>{{ p.title }}<span class="new">NEW</span></b>{% if p.detail %}<small>{{ p.detail }}</small>{% endif %}{% include 'hub_settings/_perm_read.html' %}</div><span class="hst-tog"><input type="checkbox" name="perm" value="{{ p.value }}"{% if p.on %} checked{% endif %}{% if p.grantable == False %} disabled{% endif %} aria-label="{{ p.title }}"><span></span></span></label>{% else %}<div class="hst-row ap-perm"><i class="fa-solid {{ p.icon }}" aria-hidden="true"></i><div class="lbl"><b>{{ p.title }}{% if p.new %}<span class="new">NEW</span>{% elif p.less %}<span class="less">LESS</span>{% endif %}</b>{% if p.detail %}<small>{{ p.detail }}</small>{% endif %}</div></div>{% endif %}{% endfor %}
     <div class="hst-row"><div class="lbl"><small>Until you approve, it stays on v{{ app.version }} and won't auto-update.</small></div>
         <a class="hst-btn ghost" href="{% url 'hub_settings_apps' %}">Not now</a>
         <button class="hst-btn amber" type="submit">Approve and update</button>
@@ -68,8 +68,8 @@
             {% for p in perms %}
             <label class="hst-row ap-perm" style="padding-left:0;padding-right:0">
                 <i class="fa-solid {{ p.icon }}" aria-hidden="true"></i>
-                <div class="lbl"><b>{{ p.title }}</b>{% if p.detail %}<small>{{ p.detail }}</small>{% endif %}</div>
-                <span class="hst-tog"><input type="checkbox" name="perm" value="{{ p.value }}" {% if p.on %}checked{% endif %} aria-label="{{ p.title }}"><span></span></span>
+                <div class="lbl"><b>{{ p.title }}</b>{% if p.detail %}<small>{{ p.detail }}</small>{% endif %}{% include 'hub_settings/_perm_read.html' %}</div>
+                <span class="hst-tog"><input type="checkbox" name="perm" value="{{ p.value }}" {% if p.on %}checked{% endif %}{% if p.grantable == False %} disabled{% endif %} aria-label="{{ p.title }}"><span></span></span>
             </label>
             {% empty %}<p class="ap-sub">This app doesn't ask for any permissions.</p>{% endfor %}
             {% if perms %}<button class="hst-btn" type="submit" data-save>Save</button> <span class="ap-sub">Turning a permission off may limit features.</span>{% endif %}
@@ -78,6 +78,16 @@
     {% if settings_url %}
     <a class="hst-row hst-link" href="{{ settings_url }}"><div class="lbl"><b>Settings</b><small>This app's own options</small></div><span class="hst-btn ghost" style="display:inline-flex;align-items:center">Open</span></a>
     {% endif %}
+    {% for r in reads_lines %}
+    <form method="post" action="{% url 'hub_settings_app_permissions' app.id %}" class="hst-row ap-perm ap-reads">{% csrf_token %}
+        {% for g in granted %}{% if g != r.value %}<input type="hidden" name="perm" value="{{ g }}">{% endif %}{% endfor %}
+        <i class="fa-solid fa-database" aria-hidden="true"></i><div class="lbl"><b>Reads: {{ r.title }}</b><small>Shared by other apps on this hub</small></div>
+        <button class="hst-btn ghost" type="submit">Revoke</button>
+    </form>
+    {% endfor %}
+    {% for r in read_by %}
+    <div class="hst-row ap-perm ap-read-by"><i class="fa-solid fa-database" aria-hidden="true"></i><div class="lbl"><b>Read by: {{ r.apps|join:", " }}</b><small>{{ r.title }}</small></div></div>
+    {% endfor %}
     {% if receives %}
     <div class="hst-row ap-perm"><i class="fa-solid fa-share-nodes" aria-hidden="true"></i><div class="lbl"><b>Receives</b><small>{{ receives|join:", " }}</small></div></div>
     {% endif %}
@@ -103,6 +113,7 @@
     <pre class="ap-logs" id="ap-logs">{{ logs|default:"(no output yet)" }}</pre>
 </section>
 <form method="post" action="{% url 'hub_settings_app_uninstall' app.id %}" id="ap-uninstall" style="display:flex;flex-wrap:wrap;align-items:center;gap:18px;margin-bottom:24px">{% csrf_token %}
+    {% for r in read_by %}<p class="ap-sub ap-uninstall-readers" style="margin:0;flex-basis:100%">{{ r.text }}</p>{% endfor %}
     {% if appliances %}<p class="ap-sub" style="margin:0;flex-basis:100%">Uninstalling also removes {{ appliances|join:", " }} with {% if appliances|length > 1 %}their{% else %}its{% endif %} readings, incidents and history.</p>{% endif %}
     <button class="hst-btn ap-hold" type="button" id="ap-hold"{% if app.busy %} disabled{% endif %}><span><i class="fas fa-trash" aria-hidden="true"></i> Hold to uninstall</span></button>
     <label class="ap-sub" style="display:flex;align-items:center;gap:8px"><input type="checkbox" name="purge" style="width:20px;height:20px;accent-color:#ff6b6b"> Also delete its data</label>

@@ -1,4 +1,5 @@
 import base64
+import dataclasses
 import hashlib
 import io
 import json
@@ -144,8 +145,10 @@ class PublishTests(ShareTestCase):
         self.assertEqual(base64.b64decode(out["data_b64"]), ICS)
         self.assertEqual((out["type"], out["title"], out["attachments"]),
                          ("text/calendar", "Sun Peaks events", {}))
+        rev = ShareRevision.objects.get(revision=2).pk
+        self.assertEqual(out["rev"], rev)
         self.assertEqual(self.ok("shares.open", {"provider": "sunpeaks", "name": "events", "if_revision": 2},
-                                 self.reader), {"revision": 2, "not_modified": True})
+                                 self.reader), {"revision": 2, "rev": rev, "not_modified": True})
 
     def test_attachment_paths(self):
         photo = self.put(png(), "image/png")
@@ -211,8 +214,8 @@ class PublishTests(ShareTestCase):
     def test_list(self):
         self.assertEqual(self.ok("shares.list"), {"shares": [{
             "provider": "sunpeaks", "provider_title": "Cameras", "name": "events", "title": "Sun Peaks events",
-            "type": "text/calendar", "revision": 0, "updated": None}]})
-        self.assertEqual(self.ok("shares.list", install=self.reader), {"shares": []})
+            "type": "text/calendar", "contract": None, "revision": 0, "rev": 0, "updated": None}], "reads": []})
+        self.assertEqual(self.ok("shares.list", install=self.reader), {"shares": [], "reads": []})
         self.grant()
         self.publish()
         listed = self.ok("shares.list", install=self.reader)["shares"]
@@ -241,7 +244,7 @@ class PublishTests(ShareTestCase):
         AppInstall.objects.filter(app_id="sunpeaks").update(
             manifest={"id": "sunpeaks", "shares": [{"name": "Bad Name!", "type": "x", "title": ""}, "junk"],
                       "reads": "nope"})
-        self.assertEqual(self.ok("shares.list"), {"shares": []})
+        self.assertEqual(self.ok("shares.list"), {"shares": [], "reads": []})
         self.assertEqual(shares.declared(None), [])
         self.assertEqual(shares.reads({"id": "x"}), set())
 
@@ -381,3 +384,173 @@ class SharingScreenTests(ShareTestCase):
         resp = client.post(self.url, {"share": "events", "consumer": "calendar", "on": "on"})
         self.assertEqual(resp.status_code, 403)
         self.assertFalse(ShareGrant.objects.exists())
+
+
+UPCOMING = "calendar.upcoming/1"
+READ = "reads:" + UPCOMING
+CAL_SHARE = [{"name": "calendar-upcoming", "type": "application/json", "title": "Upcoming events",
+              "contract": UPCOMING}]
+
+
+def upcoming(**changes):
+    event = {"id": "evt-1", "occurrence": "", "title": "Ski lesson", "start": "2026-01-02T09:00:00-08:00",
+             "end": "2026-01-02T11:00:00-08:00", "all_day": False, "location": "Village"}
+    event.update(changes)
+    return json.dumps({"generated": "2026-01-01T00:00:00Z", "events": [event]}).encode()
+
+
+class ContractTests(ShareTestCase):
+    def setUp(self):
+        super().setUp()
+        self.cal = make_install("hub_calendar", manifest=manifest(id="hub_calendar", shares=CAL_SHARE))
+        self.flights = make_install("flights", requested=[READ],
+                                    manifest=manifest(id="flights", reads=[{"contract": UPCOMING, "why": "Trips"}]))
+
+    def publish_json(self, data=None, install=None, expected=None):
+        install = install or self.cal
+        main = self.put(data or upcoming(), "application/json", install)
+        with self.captureOnCommitCallbacks(execute=True):
+            return self.call("shares.publish", {"name": "calendar-upcoming", "main": main,
+                                                "expected_revision": expected}, install)
+
+    def age(self):
+        ShareRevision.objects.update(created=timezone.now() - timedelta(minutes=2))
+
+    def open(self, install, **extra):
+        return self.call("shares.open", {"provider": "hub_calendar", "name": "calendar-upcoming", **extra}, install)
+
+    def test_put_blob_checks_json(self):
+        self.put(upcoming(), "application/json", self.cal)
+        self.refused("shares.put_blob", {"mime": "application/json", "data_b64": base64.b64encode(b"{nope").decode()},
+                     "invalid", self.cal)
+        self.refused("shares.put_blob", {"mime": "application/json",
+                                         "data_b64": base64.b64encode(b"\xff\xfe").decode()}, "invalid", self.cal)
+
+    def test_schema_rejects(self):
+        for bad in (upcoming(extra="x"), upcoming(all_day="no"), upcoming(title="x" * 201),
+                    json.dumps({"generated": "2026-01-01T00:00:00Z", "events": []}).replace("}", ', "x": 1}').encode(),
+                    json.dumps({"generated": "yesterday", "events": []}).encode(), b"[]", b"NaN"):
+            resp = self.publish_json(bad)
+            self.assertEqual(resp.json()["error"]["code"], "invalid", bad)
+        with mock.patch.dict("broker.contracts.REGISTRY"):
+            from broker import contracts
+
+            small = dataclasses.replace(contracts.get(UPCOMING), max_bytes=50)
+            contracts.REGISTRY[UPCOMING] = small
+            self.assertIn("at most", self.publish_json().json()["error"]["message"])
+        self.assertFalse(ShareRevision.objects.exists())
+
+    def test_wrong_provider_forbidden(self):
+        # Declaring the share doesn't make an app an allowed provider; the token decides.
+        AppInstall.objects.filter(app_id="sunpeaks").update(manifest=manifest(id="sunpeaks", shares=CAL_SHARE))
+        provider = AppInstall.objects.get(app_id="sunpeaks")
+        main = self.put(upcoming(), "application/json", provider)
+        self.refused("shares.publish", {"name": "calendar-upcoming", "main": main, "provider": "hub_calendar"},
+                     "forbidden", provider)
+        self.assertFalse(ShareRevision.objects.exists())
+        self.refused("shares.open", {"provider": "sunpeaks", "name": "calendar-upcoming"}, "forbidden", self.flights)
+
+    def test_no_attachments(self):
+        main = self.put(upcoming(), "application/json", self.cal)
+        photo = self.put(png(), "image/png", self.cal)
+        self.refused("shares.publish", {"name": "calendar-upcoming", "main": main, "attachments": {"a.png": photo}},
+                     "invalid", self.cal)
+
+    def test_rate_limited(self):
+        self.assertEqual(self.publish_json().status_code, 200)
+        resp = self.publish_json(upcoming(title="Later"))
+        self.assertEqual((resp.status_code, resp.json()["error"]["code"]), (429, "rate_limited"))
+        self.assertEqual(ShareRevision.objects.count(), 1)
+        self.age()
+        self.assertEqual(self.publish_json(upcoming(title="Later")).json()["result"]["revision"], 2)
+
+    def test_granted_consumer_lists_and_opens(self):
+        self.publish_json()
+        rev = ShareRevision.objects.get().pk
+        listed = self.ok("shares.list", install=self.flights)
+        self.assertEqual(listed["reads"], [UPCOMING])
+        self.assertEqual([(s["provider"], s["name"], s["contract"], s["rev"]) for s in listed["shares"]],
+                         [("hub_calendar", "calendar-upcoming", UPCOMING, rev)])
+        out = self.open(self.flights).json()["result"]
+        self.assertEqual((out["rev"], out["contract"], base64.b64decode(out["data_b64"])), (rev, UPCOMING, upcoming()))
+        self.assertEqual(self.open(self.flights, if_rev=rev).json()["result"],
+                         {"revision": 1, "rev": rev, "not_modified": True})
+
+    def test_forbidden_without_permission(self):
+        self.publish_json()
+        AppInstall.objects.filter(app_id="flights").update(granted_permissions=[])
+        self.assertEqual(self.open(self.flights).json()["error"]["code"], "forbidden")
+        self.assertEqual(self.ok("shares.list", install=self.flights), {"shares": [], "reads": []})
+        self.assertEqual(self.open(self.reader).json()["error"]["code"], "forbidden")
+
+    def test_share_grant_never_authorises(self):
+        self.publish_json()
+        ShareGrant.objects.create(consumer="calendar", provider="hub_calendar", name="calendar-upcoming")
+        self.assertEqual(self.open(self.reader).json()["error"]["code"], "forbidden")
+        self.assertEqual(self.ok("shares.list", install=self.reader)["shares"], [])
+        self.sent.reset_mock()
+        self.age()
+        self.publish_json(upcoming(title="Again"))
+        self.assertNotIn("calendar", {c.args[0] for c in self.sent.call_args_list})
+
+    def test_rev_changes_after_forget_and_republish(self):
+        self.publish_json()
+        old = ShareRevision.objects.get().pk
+        shares.forget("hub_calendar")
+        self.assertEqual(self.open(self.flights).json()["error"]["code"], "not_found")
+        self.publish_json()
+        out = self.open(self.flights, if_rev=old).json()["result"]
+        self.assertEqual(out["revision"], 1)
+        self.assertNotEqual(out["rev"], old)
+        self.assertNotIn("not_modified", out)
+
+    def test_notifies_readers(self):
+        bystander = make_install("weather", requested=[READ], grants=[],
+                                 manifest=manifest(id="weather", reads=[{"contract": UPCOMING, "why": ""}]))
+        self.publish_json()
+        sent = {c.args[0]: c.args[1] for c in self.sent.call_args_list}
+        self.assertEqual(set(sent), {"hub_calendar", "flights"})
+        self.assertNotIn(bystander.app_id, sent)
+        self.assertEqual(sent["flights"]["topic"], "_shares/hub_calendar/calendar-upcoming")
+        self.assertEqual(sent["flights"]["data"], {"provider": "hub_calendar", "name": "calendar-upcoming",
+                                                   "revision": 1, "contract": UPCOMING,
+                                                   "rev": ShareRevision.objects.get().pk})
+
+    def test_consumer_installed_first(self):
+        AppInstall.objects.filter(app_id="hub_calendar").delete()
+        self.assertEqual(self.ok("shares.list", install=self.flights), {"shares": [], "reads": [UPCOMING]})
+        self.assertEqual(self.open(self.flights).json()["error"]["code"], "not_found")
+        self.cal = make_install("hub_calendar", manifest=manifest(id="hub_calendar", shares=CAL_SHARE))
+        self.publish_json()
+        self.assertEqual(self.open(self.flights).json()["result"]["revision"], 1)
+
+    def test_unknown_contract(self):
+        other = "weather.forecast/1"
+        AppInstall.objects.filter(app_id="flights").update(
+            requested_permissions=[READ, "reads:" + other], granted_permissions=[READ, "reads:" + other])
+        self.assertEqual(self.ok("shares.list", install=AppInstall.objects.get(app_id="flights"))["reads"],
+                         [UPCOMING])
+        self.assertEqual(shares.declared({"shares": [{"name": "x", "type": "text/calendar", "title": "X",
+                                                      "contract": UPCOMING},
+                                                     {"name": "y", "type": "application/json", "title": "Y"}]}), [])
+
+    def test_sharing_card_and_grant_screen_skip_contract_shares(self):
+        from hub_settings import apps_views
+
+        AppInstall.objects.update(runtime=AppInstall.CONTAINER)
+        self.assertEqual(apps_views._sharing(AppInstall.objects.get(app_id="hub_calendar")), [])
+        admin = User.objects.create_user("admin", password="pw", is_staff=True, is_superuser=True)
+        self.client.force_login(admin)
+        resp = self.client.post("/settings/apps/hub_calendar/share-grant/",
+                                {"share": "calendar-upcoming", "consumer": "flights", "on": "on"})
+        self.assertEqual(resp.status_code, 404)
+        self.assertFalse(ShareGrant.objects.exists())
+
+    def test_manifest_reads_not_in_catalog_are_dropped(self):
+        from broker import remote
+
+        app = make_install("notes", requested=["alerts", READ], runtime=AppInstall.CONTAINER)
+        with self.assertLogs("broker.remote", "WARNING"):
+            asked = remote._requested(app, {"permissions": ["alerts", READ, "reads:weather.forecast/1"],
+                                            "reads": [{"contract": "weather.forecast/1", "why": ""}]})
+        self.assertEqual(asked, ["alerts", READ])

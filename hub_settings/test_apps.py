@@ -227,6 +227,87 @@ class AppsPageTests(SupervisorMixin, CatalogTestCase, TestCase):
         self.assertContains(manage, 'Internet access only<span class="less">LESS</span>')
         self.assertContains(manage, "no longer needs local network")
 
+    READ = "reads:calendar.upcoming/1"
+    WHY = [{"contract": "calendar.upcoming/1", "why": "Shows your trips next to your plans"}]
+
+    def test_store_sheet_leaves_personal_reads_off(self):
+        self.served = catalog_data(version(permissions=["alerts", self.READ, "reads:weather.forecast/1"],
+                                           reads=self.WHY))
+        catalog.refresh(force=True)
+        sheet = self.client.get(reverse("hub_settings_store_app", args=["hello"]))
+        self.assertContains(sheet, 'value="alerts" checked')
+        self.assertContains(sheet, f'value="{self.READ}" aria-label="Read upcoming calendar events"')
+        self.assertContains(sheet, "Shows your trips next to your plans")
+        self.assertContains(sheet, "No app provides this yet.")
+        self.assertContains(sheet, 'value="reads:weather.forecast/1" disabled')
+        self.install(perm=["alerts", self.READ, "reads:weather.forecast/1"])
+        self.assertEqual(AppInstall.objects.get().granted_permissions, ["alerts", self.READ])
+
+    def test_reads_and_read_by_on_manage_pages(self):
+        self.served = catalog_data(version(permissions=["alerts", self.READ], reads=self.WHY))
+        catalog.refresh(force=True)
+        self.install(perm=["alerts", self.READ])
+        AppInstall.objects.create(app_id="hub_calendar", runtime=AppInstall.CONTAINER,
+                                  upstream="http://127.0.0.1:9202", manifest={
+                                      "id": "hub_calendar", "name": "Calendar", "shares": [{
+                                          "name": "calendar-upcoming", "type": "application/json",
+                                          "title": "Upcoming", "contract": "calendar.upcoming/1"}]})
+        manage = self.client.get(reverse("hub_settings_app_manage", args=["hello"]))
+        self.assertContains(manage, "Reads: Upcoming calendar events")
+        self.assertContains(manage, "Currently provided by: ")
+        provider = self.client.get(reverse("hub_settings_app_manage", args=["hub_calendar"]))
+        self.assertContains(provider, "Read by: Hello")
+        self.assertContains(provider, "Hello reads upcoming calendar events from this app.")
+        self.assertEqual(provider.context["sharing"], [])
+        # Revoke posts every other granted permission.
+        self.client.post(reverse("hub_settings_app_permissions", args=["hello"]), {"perm": ["alerts"]})
+        self.assertEqual(AppInstall.objects.get(app_id="hello").granted_permissions, ["alerts"])
+        self.assertNotContains(self.client.get(reverse("hub_settings_app_manage", args=["hub_calendar"])),
+                               "Read by:")
+
+    def test_provider_sheet_lists_apps_that_read_from_it(self):
+        AppInstall.objects.create(app_id="flights", runtime=AppInstall.CONTAINER, upstream="http://127.0.0.1:9202",
+                                  manifest={"id": "flights", "name": "Flights"}, requested_permissions=[self.READ],
+                                  granted_permissions=[])
+        self.served = catalog_data(version(), app_id="hub_calendar")
+        catalog.refresh(force=True)
+        sheet = self.client.get(reverse("hub_settings_store_app", args=["hub_calendar"]))
+        self.assertContains(sheet, "asked to read this")
+        AppInstall.objects.filter(app_id="flights").update(granted_permissions=[self.READ])
+        sheet = self.client.get(reverse("hub_settings_store_app", args=["hub_calendar"]))
+        self.assertContains(sheet, "will be able to read: upcoming calendar events")
+
+    def test_update_review_leaves_new_personal_read_off_and_declined_stays_declined(self):
+        self.install(perm=["alerts", "speakers"])
+        self.served = catalog_data(version("2.0.0", permissions=["alerts", "speakers", self.READ], network="lan",
+                                           reads=self.WHY),
+                                   version(permissions=["alerts", "speakers"], network="lan"))
+        catalog.refresh(force=True)
+        manage = self.client.get(reverse("hub_settings_app_manage", args=["hello"]))
+        self.assertContains(manage, f'value="{self.READ}" aria-label="Read upcoming calendar events"')
+        self.client.post(reverse("hub_settings_app_update", args=["hello"]), {"approve": "1"})
+        record = AppInstall.objects.get()
+        self.assertEqual(record.version, "2.0.0")
+        self.assertNotIn(self.READ, record.granted_permissions)
+        self.assertEqual(set(record.granted_permissions), {"alerts", "speakers"})
+        # The next update doesn't ask again: it stays declined.
+        self.served = catalog_data(version("3.0.0", permissions=["alerts", "speakers", self.READ], network="lan"),
+                                   version("2.0.0", permissions=["alerts", "speakers", self.READ], network="lan"))
+        catalog.refresh(force=True)
+        self.assertFalse(services.widened(AppInstall.objects.get(), catalog.app("hello")["versions"][0]))
+        self.client.post(reverse("hub_settings_app_update", args=["hello"]))
+        record = AppInstall.objects.get()
+        self.assertEqual(record.version, "3.0.0")
+        self.assertNotIn(self.READ, record.granted_permissions)
+
+    def test_update_review_grants_a_ticked_read(self):
+        self.install(perm=["alerts", "speakers"])
+        self.served = catalog_data(version("2.0.0", permissions=["alerts", "speakers", self.READ], network="lan"),
+                                   version(permissions=["alerts", "speakers"], network="lan"))
+        catalog.refresh(force=True)
+        self.client.post(reverse("hub_settings_app_update", args=["hello"]), {"approve": "1", "perm": [self.READ]})
+        self.assertEqual(set(AppInstall.objects.get().granted_permissions), {"alerts", "speakers", self.READ})
+
     def test_update_from_the_list(self):
         self.install(perm=["alerts", "speakers"])
         self.served = catalog_data(version("1.1.0", permissions=["alerts", "speakers"], network="lan"))

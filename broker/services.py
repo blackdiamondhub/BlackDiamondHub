@@ -15,7 +15,7 @@ from django.db import transaction
 from django.utils import timezone
 from packaging.version import InvalidVersion, Version
 
-from . import catalog, remote, supervisor
+from . import catalog, contracts, remote, supervisor
 from .models import AppInstall, is_reserved
 from .tokens import token_for
 
@@ -87,7 +87,9 @@ def widened(install, entry):
     asking again."""
     want = requested(entry)
     out = {}
-    perms = sorted(set(want["permissions"]) - set(install.granted_permissions or ()) - declined(install))
+    # Reads of contracts this hub doesn't know can't be granted, so there's nothing to approve.
+    perms = sorted(p for p in set(want["permissions"]) - set(install.granted_permissions or ()) - declined(install)
+                   if contracts.grantable(p))
     if perms:
         out["permissions"] = perms
     if _rank(want["network"]) > _rank(install.approved_network):
@@ -194,6 +196,17 @@ def _narrow(asked, permissions):
     return [p for p in asked if p in keep]
 
 
+def _grantable(permissions):
+    """``permissions`` minus reads of contracts this hub doesn't know (never granted)."""
+    return [p for p in permissions if contracts.grantable(p)]
+
+
+def _by_default(asked, have=()):
+    """What approving without choosing grants: personal reads stay off unless
+    already granted (design §5.4); the admin turns them on by hand."""
+    return [p for p in asked if not contracts.personal(p) or p in have]
+
+
 def install(app_id, version=None, *, network=None, allow_lan=None, approve=False, permissions=None,
             wait=True, timeout=INSTALL_TIMEOUT):
     """Install ``app_id`` from the catalog, or update it when it is installed.
@@ -230,7 +243,8 @@ def install(app_id, version=None, *, network=None, allow_lan=None, approve=False
         record = AppInstall(
             app_id=app_id, runtime=AppInstall.CONTAINER, version=entry["version"], enabled=False,
             requested_permissions=want["permissions"],
-            granted_permissions=_narrow(want["permissions"], permissions),
+            granted_permissions=_grantable(_by_default(want["permissions"]) if permissions is None
+                                           else _narrow(want["permissions"], permissions)),
             approved_network=approved, allow_lan=bool(allow_lan), approved_companions=want["companions"],
             network=want["network"], lifecycle=entry.get("lifecycle") or "",
             memory_mb=entry.get("memory_mb") if isinstance(entry.get("memory_mb"), int) else None)
@@ -287,7 +301,8 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
     if approve:
         if permissions is None:
             skip = declined(record)
-            record.granted_permissions = [p for p in want["permissions"] if p not in skip]
+            record.granted_permissions = _by_default([p for p in want["permissions"] if p not in skip],
+                                                     record.granted_permissions or ())
         record.approved_companions = want["companions"]
         record.approved_network = want["network"]
     if permissions is not None:
@@ -303,7 +318,8 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
         record.version_changed = timezone.now()
     record.version = entry["version"]
     record.requested_permissions = want["permissions"]
-    record.granted_permissions = [p for p in record.granted_permissions or () if p in want["permissions"]]
+    record.granted_permissions = _grantable(p for p in record.granted_permissions or ()
+                                            if p in want["permissions"])
     # The old manifest stays until the new version's is fetched: clearing it
     # took the app's pages down (404) for the whole update.
     record.save()
@@ -346,7 +362,7 @@ def _restore(record, before, *, reput):
 def set_permissions(app_id, permissions):
     """Grant ``app_id`` exactly ``permissions`` (only ones it asks for)."""
     record = AppInstall.objects.get(app_id=app_id)
-    record.granted_permissions = _narrow(record.requested_permissions or [], permissions)
+    record.granted_permissions = _grantable(_narrow(record.requested_permissions or [], permissions))
     record.save(update_fields=["granted_permissions", "updated"])
     remote.installs_changed()
     return record
