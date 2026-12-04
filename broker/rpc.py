@@ -6,6 +6,7 @@ in-process SDK functions. Ops raise :class:`OpError` to refuse.
 """
 import base64
 import binascii
+import re
 from datetime import datetime
 
 from bdh_sdk import events as bus
@@ -27,7 +28,8 @@ AUDITED = frozenset({
     "secrets.get", "secrets.set", "secrets.delete",
     "shares.missing", "shares.put_blob", "shares.publish", "shares.list", "shares.open",
     "tools.open", "tools.call", "tools.close", "assistant.set", "notify.phone",
-    "appliances.signal",
+    "appliances.signal", "lifecycle.hold", "lifecycle.release", "lifecycle.wake_at",
+    "lifecycle.cancel_wake",
 })
 
 # Ops whose audit entry records only the secret's name, never the payload.
@@ -37,7 +39,7 @@ SECRET_OPS = frozenset({"secrets.get", "secrets.set", "secrets.delete"})
 class OpError(Exception):
     STATUS = {"forbidden": 403, "invalid": 400, "unknown_op": 404, "not_found": 404,
               "rate_limited": 429, "too_large": 413, "bad_session": 400, "ha_error": 500,
-              "announce_error": 500, "error": 500}
+              "announce_error": 500, "unavailable": 503, "error": 500}
 
     def __init__(self, code, message):
         super().__init__(message)
@@ -839,6 +841,84 @@ def tools_close(install, grants, payload):
     return {"closed": True}
 
 
+# --- lifecycle ----------------------------------------------------------------
+# An on-demand app keeps itself awake with a hold ("until T") and asks to be
+# started at a time with a wake. It can only ever name its own: the app id is
+# the caller's.
+
+# The key goes into the supervisor's URL path, so it is checked here too.
+LIFECYCLE_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
+LIFECYCLE_REASON_MAX = 120
+
+
+def _lifecycle_key(payload):
+    key = _str(payload, "key")
+    if not LIFECYCLE_KEY_RE.fullmatch(key):
+        raise invalid("key must be 1-64 letters, digits or _.:- and start with a letter or digit")
+    return key
+
+
+def _lifecycle_reason(payload):
+    reason = payload.get("reason", "")
+    if not isinstance(reason, str):
+        raise invalid("reason must be a string")
+    return reason[:LIFECYCLE_REASON_MAX]
+
+
+def _lifecycle(install, fn, *args):
+    """Call the supervisor for the caller's own app; returns its live holds and wakes."""
+    from . import supervisor
+
+    if not install.is_container or not supervisor.enabled():
+        return {"supervised": False, "holds": {}, "wakes": {}}
+    try:
+        view = fn(install.app_id, *args)
+    except supervisor.Invalid as exc:
+        raise invalid(exc.detail) from None
+    except supervisor.Conflict as exc:
+        raise invalid(exc.detail) from None
+    except supervisor.NotFound:
+        raise OpError("not_found", f"{install.app_id} isn't installed on the supervisor") from None
+    except supervisor.SupervisorError as exc:
+        raise OpError("unavailable", str(exc)) from None
+    return {"supervised": True, "holds": view.get("holds") or {}, "wakes": view.get("wakes") or {}}
+
+
+def _timestamp(payload, key):
+    when = _when(payload.get(key), key)
+    if when is None:
+        raise invalid(f"{key} must be an ISO time with a timezone")
+    return when.timestamp()
+
+
+def lifecycle_hold(install, grants, payload):
+    """Stay awake until ``until`` (renew to go past 24 h); a past time ends the hold."""
+    from . import supervisor
+
+    return _lifecycle(install, supervisor.hold, _lifecycle_key(payload), _timestamp(payload, "until"),
+                      _lifecycle_reason(payload))
+
+
+def lifecycle_release(install, grants, payload):
+    from . import supervisor
+
+    return _lifecycle(install, supervisor.release, _lifecycle_key(payload))
+
+
+def lifecycle_wake_at(install, grants, payload):
+    """Be started at ``at`` if asleep then (at most 30 days ahead)."""
+    from . import supervisor
+
+    return _lifecycle(install, supervisor.wake_at, _lifecycle_key(payload), _timestamp(payload, "at"),
+                      _lifecycle_reason(payload))
+
+
+def lifecycle_cancel_wake(install, grants, payload):
+    from . import supervisor
+
+    return _lifecycle(install, supervisor.cancel_wake, _lifecycle_key(payload))
+
+
 OPS = {
     "settings.get": settings_get,
     "state.get": state_get,
@@ -886,6 +966,10 @@ OPS = {
     "tools.list": tools_list,
     "tools.call": tools_call,
     "tools.close": tools_close,
+    "lifecycle.hold": lifecycle_hold,
+    "lifecycle.release": lifecycle_release,
+    "lifecycle.wake_at": lifecycle_wake_at,
+    "lifecycle.cancel_wake": lifecycle_cancel_wake,
 }
 
 UPLOAD_OPS = frozenset({"ha.upload_media", "shares.put_blob", "speakers.play"})
