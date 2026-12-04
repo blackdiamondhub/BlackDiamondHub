@@ -40,6 +40,20 @@ CAM_RGB = (30, 90, 160)
 # Hub requests that refresh (or bypass) the trust window for the app.
 APP_TRAFFIC = re.compile(rf"/_broker/|/apps/{APP_ID}[/?]|supervisor/apps/{APP_ID}/")
 
+# The suite browses as a signed-in admin (run_stack.sh makes the session):
+# guests only get the apps an admin shared with them (#469), and the fixture
+# apps aren't shared. test_guest_gate covers what guests get.
+SESSION = ENV.get("HUB_SESSION", "")
+HTTP = requests.Session()
+if SESSION:
+    HTTP.headers["Cookie"] = f"sessionid={SESSION}"
+
+
+def sign_in(driver):
+    """Give ``driver`` the admin session; cookies ignore the port, so app ports get it too."""
+    if SESSION:
+        driver.execute_cdp_cmd("Network.enable", {})
+        driver.execute_cdp_cmd("Network.setCookie", {"name": "sessionid", "value": SESSION, "url": HUB})
 
 
 def poll(what, check, timeout, interval=1.0):
@@ -61,7 +75,7 @@ def poll(what, check, timeout, interval=1.0):
 
 def get(url, **kwargs):
     kwargs.setdefault("timeout", 60)
-    return requests.get(urljoin(HUB, url), **kwargs)
+    return HTTP.get(urljoin(HUB, url), **kwargs)
 
 
 def container():
@@ -119,7 +133,7 @@ def assert_probe_cam(url, resp=None):
 def open_app():
     """GET the app's page through the hub's proxy port, riding out the "Starting…" page."""
     def ok():
-        resp = requests.get(APP + PAGE, timeout=60)
+        resp = HTTP.get(APP + PAGE, timeout=60)
         if resp.status_code == 503:
             return None
         assert resp.status_code == 200, resp.status_code
@@ -193,6 +207,7 @@ def test_shell_page_shows_the_app():
     # test is about the hub and the app, so keep third-party hosts out of it.
     driver.execute_cdp_cmd("Network.enable", {})
     driver.execute_cdp_cmd("Network.setBlockedURLs", {"urls": ["*cdn.jsdelivr.net*", "*cdnjs.cloudflare.com*"]})
+    sign_in(driver)
     try:
         driver.get(urljoin(HUB, f"/apps/{APP_ID}{PAGE}"))
         frame = WebDriverWait(driver, 30).until(EC.presence_of_element_located((By.TAG_NAME, "iframe")))
@@ -207,6 +222,25 @@ def test_shell_page_shows_the_app():
         raise
     finally:
         driver.quit()
+
+
+def test_guest_gate():
+    """Without a session (a guest), the unshared probe is gone everywhere; sharing it brings it back."""
+    def as_guest(url):
+        return requests.get(url, timeout=60)
+
+    shell = urljoin(HUB, f"/apps/{APP_ID}{PAGE}")
+    assert as_guest(shell).status_code == 404
+    assert as_guest(APP + PAGE).status_code == 404
+    assert TILE_TITLE not in as_guest(urljoin(HUB, "/")).text
+    manage(f"from hub import guest_access; guest_access.share({APP_ID!r}, True, by='e2e')")
+    try:
+        poll("guests to get the shared probe", lambda: as_guest(shell).status_code == 200, 30, interval=2)
+        poll("the probe tile for guests", lambda: TILE_TITLE in as_guest(urljoin(HUB, "/")).text, 30, interval=2)
+        assert as_guest(APP + PAGE).status_code in (200, 503)  # 503: "Starting…" while it wakes
+    finally:
+        manage(f"from hub import guest_access; guest_access.share({APP_ID!r}, False, by='e2e')")
+    poll("guests to lose the probe again", lambda: as_guest(shell).status_code == 404, 30, interval=2)
 
 
 # --- (a) every image URL the hub hands out is an image --------------------------

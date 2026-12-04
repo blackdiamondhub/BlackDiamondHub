@@ -269,8 +269,18 @@ if [[ $suite == caps* ]]; then
     docker exec -i bdh-e2e-hub /app/.venv/bin/python manage.py shell < tests/e2e/install_caps.py | tee -a "$work/install.txt"
     grep -q '^caps installed$' "$work/install.txt" || { echo "capability fixtures not installed" >&2; exit 1; }
 fi
+# The tests browse as a signed-in admin: guests only get apps an admin shared (#469).
+hub_session=$(docker exec bdh-e2e-hub /app/.venv/bin/python manage.py shell -c "
+from django.contrib.auth.models import User
+from django.test import Client
+u, _ = User.objects.get_or_create(username='e2e-admin', defaults={'is_staff': True, 'is_superuser': True})
+c = Client()
+c.force_login(u)
+print('session', c.cookies['sessionid'].value)" | sed -n 's/^session //p')
+[ -n "$hub_session" ] || { echo "no admin session" >&2; exit 1; }
 cat > "$work/stack.env" <<EOF
 HUB_URL=http://localhost:$hub_port
+HUB_SESSION=$hub_session
 APP_URL=http://localhost:$app_port
 APP_ID=e2e_probe
 APP_CONTAINER=bdh-app-e2e_probe
@@ -282,7 +292,7 @@ BROKER_URL=http://172.17.0.1:8099/_broker
 WORK_DIR=$work
 E2E_ARTIFACTS=$work/artifacts
 EOF
-cat "$work/stack.env"
+grep -v '^HUB_SESSION=' "$work/stack.env"
 echo "::endgroup::"
 
 echo "::group::resolved components"

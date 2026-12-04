@@ -8,7 +8,7 @@ from urllib.parse import quote
 import pytest
 import requests
 
-from stack_test import ARTIFACTS, ENV, HUB_CONTAINER, poll
+from stack_test import ARTIFACTS, ENV, HTTP, HUB_CONTAINER, poll, sign_in
 
 PRODUCER, CONSUMER, DENIED, FEED, STORE = "e2e_producer", "e2e_consumer", "e2e_denied", "e2e_feed", "e2e_store"
 FAKE_HA = ENV.get("FAKE_HA_URL", "")
@@ -84,7 +84,7 @@ def app_url(app, path=""):
 def app_get(app, path="", timeout=120):
     """GET one of the app's own pages through its hub port (waking it), past start-up 5xx."""
     def once():
-        resp = requests.get(app_url(app, path), timeout=60)
+        resp = HTTP.get(app_url(app, path), timeout=60)
         return None if resp.status_code in (502, 503, 504) else (resp,)
 
     return poll(f"{app}/{path}", once, timeout, interval=2)[0]
@@ -157,6 +157,7 @@ def browser(width=1280, height=800):
     # The hub's pages pull fonts/icons from CDNs the test doesn't need.
     driver.execute_cdp_cmd("Network.enable", {})
     driver.execute_cdp_cmd("Network.setBlockedURLs", {"urls": ["*cdn.jsdelivr.net*", "*cdnjs.cloudflare.com*"]})
+    sign_in(driver)
     try:
         yield driver
     finally:

@@ -24,7 +24,7 @@ from caps import (
     django, gap, ha_calls, ha_reset, info, inspect, ok, poll, refused, rpc, screenshot, set_granted,
     subscription, token, wait_js,
 )
-from stack_test import ENV, HUB, get, hub_log
+from stack_test import ENV, HTTP, HUB, get, hub_log
 
 pytestmark = pytest.mark.skipif(ENV.get("SUITE") != "caps", reason="needs the caps stack (SUITE=caps)")
 
@@ -413,7 +413,7 @@ window.postMessage({bdh: 1, type: 'title', title: 'HACKED-top'}, '*');
 
 
 def test_app_refuses_to_be_framed_by_another_origin():
-    resp = requests.get(app_url(PRODUCER), timeout=60)
+    resp = HTTP.get(app_url(PRODUCER), timeout=60)
     csp = resp.headers.get("Content-Security-Policy", "")
     assert f"frame-ancestors {HUB}" in csp, csp
     script = """
