@@ -167,6 +167,24 @@ def activity(app_id):
     return request("POST", f"/apps/{app_id}/activity")
 
 
+def hold(app_id, key, until, reason=""):
+    """Keep ``app_id`` from idling until ``until`` (Unix time; a past time clears it)."""
+    return request("PUT", f"/apps/{app_id}/holds/{key}", json={"until": until, "reason": reason})
+
+
+def release(app_id, key):
+    return request("DELETE", f"/apps/{app_id}/holds/{key}")
+
+
+def wake_at(app_id, key, at, reason=""):
+    """Start ``app_id`` at ``at`` (Unix time) if it's asleep then."""
+    return request("PUT", f"/apps/{app_id}/wakes/{key}", json={"at": at, "reason": reason})
+
+
+def cancel_wake(app_id, key):
+    return request("DELETE", f"/apps/{app_id}/wakes/{key}")
+
+
 def health(app_id):
     return request("GET", f"/apps/{app_id}/health")
 

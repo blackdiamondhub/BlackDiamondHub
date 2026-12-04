@@ -518,6 +518,86 @@ class AssistantSwitchOpTests(RpcTestCase):
             self.refused("assistant.set", bad, code="invalid", status=400)
 
 
+class LifecycleOpTests(RpcTestCase):
+    """An app sets holds and wakes for itself only, through the supervisor."""
+
+    SUPERVISOR = {"BDH_SUPERVISOR_SOCKET": "/run/test.sock", "BDH_SUPERVISOR_TOKEN": "t" * 64}
+
+    def setUp(self):
+        super().setUp()
+        import httpx
+
+        from broker import supervisor
+
+        self.app.runtime = AppInstall.CONTAINER
+        self.app.save()
+        self.requests, self.reply = [], None
+        self.holds, self.wakes = {}, {}
+
+        def serve(request):
+            self.requests.append((request.method, request.url.path,
+                                  json.loads(request.content) if request.content else None))
+            if self.reply:
+                return self.reply
+            _, _, app_id, kind, key = request.url.path.split("/")
+            table = self.holds if kind == "holds" else self.wakes
+            if request.method == "PUT":
+                table[key] = json.loads(request.content)
+            else:
+                table.pop(key, None)
+            return httpx.Response(200, json={"app_id": app_id, "holds": self.holds, "wakes": self.wakes})
+
+        patcher = mock.patch.object(supervisor, "transport", httpx.MockTransport(serve))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        settings = override_settings(**self.SUPERVISOR)
+        settings.enable()
+        self.addCleanup(settings.disable)
+
+    def test_hold_and_release_are_scoped_to_the_caller(self):
+        got = self.ok("lifecycle.hold", {"key": "timer:1", "until": "2030-01-01T00:00:00+00:00",
+                                         "reason": "r" * 500, "app": "someone-else"})
+        self.assertTrue(got["supervised"])
+        self.assertEqual(got["holds"]["timer:1"], {"until": 1893456000.0, "reason": "r" * 120})
+        self.assertEqual(self.requests[-1][:2], ("PUT", f"/apps/{self.app.app_id}/holds/timer:1"))
+        self.ok("lifecycle.release", {"key": "timer:1"})
+        self.assertEqual(self.requests[-1][:2], ("DELETE", f"/apps/{self.app.app_id}/holds/timer:1"))
+        self.assertTrue(AuditEntry.objects.filter(op="lifecycle.hold", allowed=True).exists())
+
+    def test_wake_and_cancel(self):
+        got = self.ok("lifecycle.wake_at", {"key": "flight:AC1", "at": "2030-01-01T00:00:00Z"})
+        self.assertEqual(got["wakes"]["flight:AC1"]["at"], 1893456000.0)
+        self.assertEqual(self.requests[-1][:2], ("PUT", f"/apps/{self.app.app_id}/wakes/flight:AC1"))
+        self.ok("lifecycle.cancel_wake", {"key": "flight:AC1"})
+        self.assertEqual(self.requests[-1][:2], ("DELETE", f"/apps/{self.app.app_id}/wakes/flight:AC1"))
+
+    def test_bad_payloads_never_reach_the_supervisor(self):
+        for bad in ({}, {"key": "x"}, {"key": "x", "until": 5}, {"key": "x", "until": "2030-01-01T00:00:00"},
+                    {"key": "../other/holds/x", "until": "2030-01-01T00:00:00Z"},
+                    {"key": "_x", "until": "2030-01-01T00:00:00Z"}, {"key": "k" * 65, "until": "2030-01-01T00:00:00Z"},
+                    {"key": "x", "until": "2030-01-01T00:00:00Z", "reason": 3}):
+            self.refused("lifecycle.hold", bad, code="invalid", status=400)
+        self.refused("lifecycle.release", {"key": "a/b"}, code="invalid", status=400)
+        self.assertEqual(self.requests, [])
+
+    def test_supervisor_refusals(self):
+        import httpx
+
+        self.reply = httpx.Response(409, json={"detail": "too many holds"})
+        resp = self.refused("lifecycle.hold", {"key": "x", "until": "2030-01-01T00:00:00Z"},
+                            code="invalid", status=400)
+        self.assertIn("too many holds", resp.json()["error"]["message"])
+        self.reply = httpx.Response(502, json={"detail": "docker"})
+        self.refused("lifecycle.release", {"key": "x"}, code="unavailable", status=503)
+
+    def test_unsupervised_apps_get_a_harmless_answer(self):
+        self.app.runtime = AppInstall.EXTERNAL
+        self.app.save()
+        got = self.ok("lifecycle.hold", {"key": "x", "until": "2030-01-01T00:00:00Z"})
+        self.assertEqual(got, {"supervised": False, "holds": {}, "wakes": {}})
+        self.assertEqual(self.requests, [])
+
+
 class NotifyPhoneOpTests(RpcTestCase):
     def setUp(self):
         super().setUp()
