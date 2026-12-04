@@ -306,6 +306,29 @@ def readers(contract, provider, installs=None):
                   if app_id != provider and contract.id in contracts.readable(i))
 
 
+def reads_changed(app_id, before):
+    """Tell ``app_id`` about the contract shares it gained or lost (``before`` is
+    its :func:`contracts.readable` set before the change), so a running app
+    reacts to an approval or a revoke now instead of at its next wake."""
+    from . import events_bridge
+
+    installs = _installs()
+    install = installs.get(app_id)
+    changed = set(before) ^ contracts.readable(install)
+    if install is None or not changed:
+        return
+    for provider, other in installs.items():
+        if provider == app_id:
+            continue
+        for share in declared(other.manifest):
+            contract = contracts.get(share.get("contract"))
+            if contract is None or contract.id not in changed or not contract.allows(provider):
+                continue
+            row = latest(provider, share["name"])
+            if row is not None:
+                events_bridge.notify_share(provider, share["name"], row.revision, [app_id], contract.id, row.pk)
+
+
 def _contract_pairs(install, installs):
     """``(provider, name)`` of every contract share ``install`` may read."""
     wanted = contracts.readable(install)

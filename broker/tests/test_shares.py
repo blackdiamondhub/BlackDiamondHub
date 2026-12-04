@@ -464,6 +464,18 @@ class ContractTests(ShareTestCase):
         self.age()
         self.assertEqual(self.publish_json(upcoming(title="Later")).json()["result"]["revision"], 2)
 
+    def test_grant_and_revoke_tell_the_reader_now(self):
+        from broker import services
+
+        self.publish_json()
+        row = ShareRevision.objects.get()
+        expected = mock.call("hub_calendar", "calendar-upcoming", 1, ["flights"], UPCOMING, row.pk)
+        for perms, calls in (([], [expected]), ([READ], [expected]), ([READ], [])):
+            with mock.patch("broker.events_bridge.notify_share") as note, \
+                    self.captureOnCommitCallbacks(execute=True):
+                services.set_permissions("flights", perms)
+            self.assertEqual(note.call_args_list, calls, perms)
+
     def test_granted_consumer_lists_and_opens(self):
         self.publish_json()
         rev = ShareRevision.objects.get().pk
