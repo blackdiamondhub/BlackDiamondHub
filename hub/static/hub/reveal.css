@@ -1,0 +1,16 @@
+/* Eye button inside password fields (hub/reveal.js). */
+.hub-reveal { position: relative; display: inline-flex; align-items: center; max-width: 100%; vertical-align: middle; }
+.hub-reveal.block { display: flex; width: 100%; }
+.hub-reveal > input { padding-right: 48px !important; }
+.hub-reveal.block > input { flex: 1 1 auto; }
+.hub-reveal-btn {
+    position: absolute; right: 0; top: 50%; transform: translateY(-50%);
+    width: 48px; height: 48px; border: 0; background: transparent; padding: 0;
+    color: inherit; opacity: .65; font-size: 17px; cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+}
+.hub-reveal-btn:hover, .hub-reveal-btn[aria-pressed="true"] { opacity: 1; }
+.hub-reveal-btn:focus-visible { outline: 2px solid currentColor; outline-offset: -6px; border-radius: 12px; }
+@media (max-width: 760px) {
+    .hst-row .hub-reveal { width: 100%; }
+}
