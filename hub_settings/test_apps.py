@@ -130,8 +130,37 @@ class AppsPageTests(SupervisorMixin, CatalogTestCase, TestCase):
         self.assertContains(page, reverse("hub_settings_app_manage", args=["hello"]))
         manage = self.client.get(reverse("hub_settings_app_manage", args=["hello"]))
         self.assertContains(manage, "line1")
-        self.assertContains(manage, "Hold to uninstall")
+        self.assertContains(manage, '<span class="lbl">Uninstall Hello</span>', html=False)
+        self.assertContains(manage, 'aria-label="Press and hold to uninstall Hello"')
+        self.assertContains(manage, 'data-hold-pending="Uninstalling…"')
+        body = manage.content.decode()
+        # The data checkbox sits above the button, so nothing is under it to tap by mistake.
+        self.assertLess(body.index('name="purge"'), body.index('id="ap-uninstall-btn"'))
         self.assertContains(manage, 'value="speakers" checked')
+
+    def test_manage_uninstall_hold_is_disabled_while_busy(self):
+        self.install(perm=["alerts"])
+        jobs._jobs["hello"] = {"label": "Restarting", "state": jobs.RUNNING, "error": "", "ended": 0.0, "info": {}}
+        manage = self.client.get(reverse("hub_settings_app_manage", args=["hello"]))
+        self.assertContains(manage, 'disabled aria-label="Hello is updating"')
+        self.assertContains(manage, '<span class="lbl">Hello is updating</span>', html=False)
+
+    def test_uninstall_answers_json_for_the_hold(self):
+        self.install(perm=["alerts"])
+        url = reverse("hub_settings_app_uninstall", args=["hello"])
+        with patch("hub_settings.apps_views.jobs.running", return_value=True):
+            busy = self.client.post(url, HTTP_ACCEPT="application/json")
+        self.assertEqual(busy.status_code, 409)
+        self.assertEqual(busy.json(), {"ok": False, "error": "Wait for the current job to finish first."})
+        with patch.object(services, "uninstall", side_effect=services.ServiceError("supervisor is down")):
+            failed = self.client.post(url, HTTP_ACCEPT="application/json")
+        self.assertEqual(failed.status_code, 502)
+        self.assertEqual(failed.json()["error"], "Couldn't uninstall: supervisor is down")
+        self.assertTrue(AppInstall.objects.exists())
+        done = self.client.post(url, HTTP_ACCEPT="application/json")
+        self.assertEqual(done.json(), {"ok": True, "next": reverse("hub_settings_apps")})
+        self.assertFalse(AppInstall.objects.exists())
+        self.assertContains(self.client.get(reverse("hub_settings_apps")), "Uninstalled.")
 
     def test_sharing_card_and_receives_line(self):
         from broker.models import ShareGrant

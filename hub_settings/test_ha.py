@@ -192,6 +192,26 @@ class SettingsPageTests(HACase):
         with self.assertRaises(sdk_ha.HAError):
             ha.connection()
 
+    def test_delete_is_a_hold_named_for_the_server(self):
+        self.add("home", default=True, name="Lodge HA")
+        resp = self.client.get(self.url)
+        self.assertContains(resp, '<span class="lbl">Delete Lodge HA</span>', html=False)
+        self.assertContains(resp, 'aria-label="Press and hold to delete Lodge HA"')
+        self.assertContains(resp, 'data-hold-pending="Deleting…"')
+        self.assertNotContains(resp, "Tap again")
+
+    def test_remove_answers_json_for_the_hold(self):
+        self.add("home", default=True)
+        self.add("cabin", order=1)
+        resp = self.client.post(self.url, {"remove": "home"}, HTTP_ACCEPT="application/json")
+        self.assertEqual(resp.json(), {"ok": True, "next": f"{self.url}?saved=1"})
+        self.assertEqual(list(HAInstance.objects.values_list("id", flat=True)), ["cabin"])
+        with mock.patch.object(vault, "delete_secret", side_effect=RuntimeError("vault locked")), \
+                self.assertLogs("hub_settings.ha_views", "ERROR"):
+            resp = self.client.post(self.url, {"remove": "cabin"}, HTTP_ACCEPT="application/json")
+        self.assertEqual((resp.status_code, resp.json()), (500, {"ok": False}))
+        self.assertTrue(HAInstance.objects.filter(pk="cabin").exists())
+
     def test_clear_token(self):
         self.add("home", default=True)
         self.assertEqual(self.post({"clear_token": "home"}).status_code, 302)

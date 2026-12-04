@@ -11,12 +11,14 @@
     .ap-new .fld small { color: var(--mut); font-size: 12.5px; }
     .ap-new .fld small.err { color: var(--red); }
     .ap-new .hst-btn { height: 40px; }
+    .ap-del .bdh-hold { width: auto; max-width: 100%; }
 </style>
 <div class="ap-con">
     <div class="hst-head">
         <div>
             <h2>Connectors</h2>
             <p>Connector apps read an appliance, like the water heater, so the hub can tell you how it's doing. Add the appliance here, then map it to its Home Assistant device and ESPHome board.</p>
+            <p>Removing an appliance also deletes its readings, incidents and history.</p>
         </div>
     </div>
     {% if created %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Added.</div>{% endif %}
@@ -34,9 +36,10 @@
             </div>
             <span class="st{% if item.approved %} ok{% endif %}">{{ item.status }}</span>
             <a class="hst-btn ghost" href="{% url 'appliances_mapping' item.appliance.key %}">Mapping</a>
-            <form method="post" action="{% url 'appliances_delete' item.appliance.key %}" onsubmit="return confirm('Remove {{ item.appliance.name|escapejs }}? Its readings, incidents and history go too.');">
+            <form method="post" action="{% url 'appliances_delete' item.appliance.key %}" class="ap-del">
                 {% csrf_token %}
-                <button type="submit" class="hst-reset" title="Remove this appliance">Remove</button>
+                <button type="button" data-bdh-hold data-hold-variant="compact" data-hold-tone="danger" data-hold-pending="Removing…"
+                        aria-label="Press and hold to remove {{ item.appliance.name }}"><span class="lbl">Remove {{ item.appliance.name }}</span></button>
             </form>
         </div>
         {% empty %}
@@ -73,4 +76,17 @@
     </section>
     {% endfor %}
 </div>
+<script>
+    // Remove is a 1.5 s hold (bdh/hold.js); a full hold posts the row's form
+    // and the button reads "Removing…" until the page comes back with "Removed.".
+    document.addEventListener('DOMContentLoaded', function () {
+        document.querySelectorAll('.ap-del [data-bdh-hold]').forEach(function (btn) {
+            window.bdh.hold(btn, function () {
+                var form = btn.form;
+                if (form.requestSubmit) form.requestSubmit(); else form.submit();
+                return new Promise(function () {});
+            });
+        });
+    });
+</script>
 {% endblock %}

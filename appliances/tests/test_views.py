@@ -53,6 +53,17 @@ class PagesTests(TestCase):
         appliance(self.install)
         self.assertContains(self.client.get(reverse("appliances_connectors")), 'id="appliances-link"')
 
+    def test_remove_is_a_hold_not_a_native_confirm(self):
+        appliance(self.install)
+        name = Appliance.objects.get().name
+        page = self.client.get(reverse("appliances_connectors"))
+        self.assertContains(page, f'<span class="lbl">Remove {name}</span>', html=False)
+        self.assertContains(page, f'aria-label="Press and hold to remove {name}"')
+        self.assertContains(page, 'data-hold-pending="Removing…"')
+        self.assertContains(page, "Removing an appliance also deletes its readings, incidents and history.")
+        self.assertNotContains(page, "return confirm(")
+        self.assertNotContains(page, "onsubmit")
+
     def test_create_map_and_approve(self):
         page = self.client.get(reverse("appliances_connectors"))
         self.assertContains(page, "EcoNet")

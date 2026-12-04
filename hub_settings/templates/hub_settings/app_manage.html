@@ -117,29 +117,40 @@
     <h3>Recent log</h3>
     <pre class="ap-logs" id="ap-logs">{{ logs|default:"(no output yet)" }}</pre>
 </section>
-<form method="post" action="{% url 'hub_settings_app_uninstall' app.id %}" id="ap-uninstall" style="display:flex;flex-wrap:wrap;align-items:center;gap:18px;margin-bottom:24px">{% csrf_token %}
-    {% for r in read_by %}<p class="ap-sub ap-uninstall-readers" style="margin:0;flex-basis:100%">{{ r.text }}</p>{% endfor %}
-    {% if appliances %}<p class="ap-sub" style="margin:0;flex-basis:100%">Uninstalling also removes {{ appliances|join:", " }} with {% if appliances|length > 1 %}their{% else %}its{% endif %} readings, incidents and history.</p>{% endif %}
-    <button class="hst-btn ap-hold" type="button" id="ap-hold"{% if app.busy %} disabled{% endif %}><span><i class="fas fa-trash" aria-hidden="true"></i> Hold to uninstall</span></button>
-    <label class="ap-sub" style="display:flex;align-items:center;gap:8px"><input type="checkbox" name="purge" style="width:20px;height:20px;accent-color:#ff6b6b"> Also delete its data</label>
+<form method="post" action="{% url 'hub_settings_app_uninstall' app.id %}" id="ap-uninstall" class="ap-uninstall">{% csrf_token %}
+    {% for r in read_by %}<p class="ap-sub ap-uninstall-readers">{{ r.text }}</p>{% endfor %}
+    {% if appliances %}<p class="ap-sub">Uninstalling also removes {{ appliances|join:", " }} with {% if appliances|length > 1 %}their{% else %}its{% endif %} readings, incidents and history.</p>{% endif %}
+    <label class="ap-sub ap-purge"><input type="checkbox" name="purge"> Also delete its data</label>
+    <p class="hst-note bad" id="ap-uninstall-err" role="alert" hidden></p>
+    <button type="button" id="ap-uninstall-btn" data-bdh-hold data-hold-variant="compact" data-hold-tone="danger" data-hold-pending="Uninstalling…"
+            {% if app.busy %}disabled aria-label="{{ app.label }} is updating"{% else %}aria-label="Press and hold to uninstall {{ app.label }}"{% endif %}><span class="lbl">{% if app.busy %}{{ app.label }} is updating{% else %}Uninstall {{ app.label }}{% endif %}</span></button>
 </form>
 <script>
 (function () {
     var logs = document.getElementById('ap-logs');
     if (logs) logs.scrollTop = logs.scrollHeight;
-    var btn = document.getElementById('ap-hold'), form = document.getElementById('ap-uninstall'), timer = null;
-    if (!btn) return;
-    function down(e) {
-        if (btn.disabled) return;
-        e.preventDefault();
-        btn.classList.add('go');
-        timer = setTimeout(function () { btn.disabled = true; form.submit(); }, 1500);
-    }
-    function up() { clearTimeout(timer); timer = null; btn.classList.remove('go'); }
-    btn.addEventListener('pointerdown', down);
-    ['pointerup', 'pointerleave', 'pointercancel'].forEach(function (n) { btn.addEventListener(n, up); });
-    btn.addEventListener('keydown', function (e) { if ((e.key === 'Enter' || e.key === ' ') && !timer) down(e); });
-    btn.addEventListener('keyup', up);
 })();
+// Uninstall is a 1.5 s hold (bdh/hold.js, loaded at the end of the page).
+document.addEventListener('DOMContentLoaded', function () {
+    var btn = document.getElementById('ap-uninstall-btn'), form = document.getElementById('ap-uninstall');
+    var err = document.getElementById('ap-uninstall-err');
+    var failed = { state: 'err', label: 'Not uninstalled', sub: 'Try again in a minute.' };
+    window.bdh.hold(btn, function () {
+        err.hidden = true;
+        return fetch(form.action, {
+            method: 'POST', body: new FormData(form), credentials: 'same-origin',
+            headers: { 'Accept': 'application/json' },
+        }).then(function (r) {
+            return r.json().catch(function () { return {}; });
+        }).then(function (d) {
+            if (d.ok) {
+                location.assign(d.next);
+                return new Promise(function () {}); // stays "Uninstalling…" until the page goes
+            }
+            if (d.error) { err.textContent = d.error; err.hidden = false; }
+            return failed;
+        }, function () { return failed; });
+    });
+});
 </script>
 {% endblock %}

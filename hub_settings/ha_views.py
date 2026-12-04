@@ -6,6 +6,7 @@ testing a new one) needs the token entered again.
 """
 
 from urllib.parse import urlsplit
+import logging
 import time
 
 import requests
@@ -16,8 +17,9 @@ from django.views.decorators.http import require_GET, require_POST
 
 from . import ha, vault
 from .models import HAInstance
-from .views import _render, saved_redirect, staff_page
+from .views import _render, saved_redirect, staff_page, wants_json
 
+log = logging.getLogger(__name__)
 NEW = "new"
 TEST_TIMEOUT = 8
 STATUS_TIMEOUT = 4
@@ -115,13 +117,21 @@ def ha_settings(request):
     remove = post.get("remove")
     if remove:
         if remove in by_id:
-            with transaction.atomic():
-                by_id[remove].delete()
-                vault.delete_secret(ha.VAULT_OWNER, ha.token_name(remove))
-                left = HAInstance.objects.order_by("order", "name")
-                if left and not any(r.is_default for r in left):
-                    HAInstance.objects.filter(pk=left[0].pk).update(is_default=True)
+            try:
+                with transaction.atomic():
+                    by_id[remove].delete()
+                    vault.delete_secret(ha.VAULT_OWNER, ha.token_name(remove))
+                    left = HAInstance.objects.order_by("order", "name")
+                    if left and not any(r.is_default for r in left):
+                        HAInstance.objects.filter(pk=left[0].pk).update(is_default=True)
+            except Exception:
+                if not wants_json(request):
+                    raise
+                log.exception("Home Assistant: couldn't delete %s", remove)
+                return JsonResponse({"ok": False}, status=500)
             _after_change()
+        if wants_json(request):
+            return JsonResponse({"ok": True, "next": f"{request.path}?saved=1"})
         return saved_redirect(request, f"{request.path}?saved=1")
     clear = post.get("clear_token")
     if clear:

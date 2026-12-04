@@ -24,7 +24,7 @@ from hub.modes import plugins
 
 from . import ha as ha_config, resources
 from .resources import DEFAULT_MEMORY_MB, budget_mb
-from .views import _icon, _label, _render, _settings_url, _version, saved_redirect, staff_page
+from .views import _icon, _label, _render, _settings_url, _version, saved_redirect, staff_page, wants_json
 
 log = logging.getLogger(__name__)
 
@@ -726,15 +726,24 @@ def uninstall_app(app_id, purge):
 @require_POST
 def manage_uninstall(request, app_id):
     _record(app_id)
+    as_json = wants_json(request)
     try:
         uninstall_app(app_id, purge=request.POST.get("purge") == "on")
     except services.Busy:
-        messages.error(request, "Wait for the current job to finish first.")
+        text = "Wait for the current job to finish first."
+        if as_json:
+            return JsonResponse({"ok": False, "error": text}, status=409)
+        messages.error(request, text)
         return _back(app_id)
     except (services.ServiceError, supervisor.SupervisorError) as exc:
-        messages.error(request, f"Couldn't uninstall: {exc}")
+        text = f"Couldn't uninstall: {exc}"
+        if as_json:
+            return JsonResponse({"ok": False, "error": text}, status=502)
+        messages.error(request, text)
         return _back(app_id)
     messages.success(request, "Uninstalled.")
+    if as_json:
+        return JsonResponse({"ok": True, "next": reverse("hub_settings_apps")})
     return redirect("hub_settings_apps")
 
 

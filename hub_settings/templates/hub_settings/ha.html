@@ -7,8 +7,7 @@
     .hst-ha-test output.ok { color: var(--ok); }
     .hst-ha-test output.bad { color: var(--red); }
     .hst-ha-test .hst-btn { height: 38px; padding: 0 16px; font-size: 14px; }
-    .hst-ha-test .hst-reset { margin-left: auto; }
-    .hst-ha-test .hst-reset.arm { color: var(--red); }
+    .hst-ha-test .bdh-hold { width: auto; max-width: 100%; margin-left: auto; }
     .hst-card h3 .tag { margin-left: 8px; color: var(--acc2); letter-spacing: .08em; }
     .hst-card h3 code { color: var(--mut); font-size: 12px; letter-spacing: 0; text-transform: none; margin-left: 8px; }
     .hst-card h3 { display: flex; align-items: center; }
@@ -54,8 +53,8 @@
         <div class="hst-ha-test">
             <button type="button" class="hst-btn ghost" data-test>Test connection</button>
             <output aria-live="polite"></output>
-            <button type="submit" name="remove" value="{{ c.id }}" class="hst-reset" formnovalidate data-remove>
-                <i class="fas fa-trash" aria-hidden="true"></i> Delete</button>
+            <button type="button" data-bdh-hold data-hold-variant="compact" data-hold-tone="danger" data-hold-pending="Deleting…"
+                    data-remove="{{ c.id }}" aria-label="Press and hold to delete {{ c.name|default:c.id }}"><span class="lbl">Delete {{ c.name|default:c.id }}</span></button>
         </div>
     </section>
     {% endfor %}
@@ -117,16 +116,25 @@
                 .finally(function () { setTimeout(pollStatus, 10000); });
         }
         pollStatus();
+        // Delete is a 1.5 s hold (bdh/hold.js). It posts on its own, so the
+        // rest of the form isn't sent, and shows a failure on the button.
+        form.querySelectorAll('[data-remove]').forEach(function (del) {
+            var failed = { state: 'err', label: 'Not deleted', sub: 'Try again in a minute.' };
+            window.bdh.hold(del, function () {
+                var body = new URLSearchParams();
+                body.set('csrfmiddlewaretoken', csrf);
+                body.set('remove', del.dataset.remove);
+                return fetch(form.action, {
+                    method: 'POST', body: body, credentials: 'same-origin',
+                    headers: { 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
+                }).then(function (r) { return r.ok ? r.json() : null; }).then(function (d) {
+                    if (!d || !d.ok) return failed;
+                    location.assign(d.next);
+                    return new Promise(function () {}); // stays "Deleting…" until the page goes
+                }, function () { return failed; });
+            });
+        });
         form.addEventListener('click', function (e) {
-            var del = e.target.closest('[data-remove]');
-            if (del && !del.classList.contains('arm')) {
-                // Two taps: a native confirm() would block the kiosk's remote control.
-                e.preventDefault();
-                del.classList.add('arm');
-                del.lastChild.textContent = ' Tap again to delete';
-                setTimeout(function () { del.classList.remove('arm'); del.lastChild.textContent = ' Delete'; }, 4000);
-                return;
-            }
             var btn = e.target.closest('[data-test]');
             if (!btn) return;
             var card = btn.closest('[data-instance]');
