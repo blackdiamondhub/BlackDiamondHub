@@ -49,7 +49,8 @@ provider, cross-hub sharing, third-party contract namespaces.
 
 - A **contract** is a hub-defined, versioned JSON schema, e.g. `calendar.upcoming/1`.
 - A **dataset** is one provider's latest validated snapshot of a contract, stored as an
-  `application/json` share whose name is the contract id.
+  `application/json` share (normal slug name, e.g. `calendar-upcoming`) that declares
+  `contract: calendar.upcoming/1`.
 - **Pull, not push.** The provider publishes a full snapshot when its data changes. Granted
   consumers get the existing `_shares/<provider>/<name>` event, but events only reach running
   apps, so consumers also reconcile on start and on a timer, passing `if_revision` so an
@@ -64,7 +65,7 @@ Hub Postgres, existing tables only:
 | Table | Use |
 |---|---|
 | `ShareBlob` | the JSON body (content-addressed, per provider, counted in the 50 MB quota) |
-| `ShareRevision` | `(provider, name=<contract id>, revision, main_sha)`; KEEP=2, gc as today |
+| `ShareRevision` | `(provider, name, revision, main_sha)`; KEEP=2, gc as today |
 | `AppInstall.requested_permissions` / `granted_permissions` | the read grant, as permission `reads:<contract>` (§5) |
 
 No new grant table: a read is a permission, so the catalog, install screen, update
@@ -75,15 +76,16 @@ re-approval, "declined stays declined" and narrowing rules all already exist
 
 The existing ops, extended rather than replaced:
 - `shares.put_blob` accepts `application/json` (UTF-8, size-capped per contract).
-- `shares.publish(name=<contract id>, main=<sha>, attachments=[])`: for a contract name the hub
-  loads the blob, parses it and validates it against the contract **at publish time**.
-- `shares.list` / `shares.open` return contract datasets the consumer may read.
+- `shares.publish(name, main=<sha>, attachments=[])`: for a share that declares a contract the
+  hub loads the blob, parses it and validates it against the contract **at publish time**.
+- `shares.list` / `shares.open` include contract datasets the consumer may read, with a
+  `contract` field.
 - **Revision token:** `ShareRevision.revision` restarts at 1 when a provider is reinstalled, so
-  `open` returns and accepts `rev = "<install uuid>:<revision>"` for contract datasets. A
-  reinstalled provider can never answer `not_modified` to a consumer holding an old token.
-- Share names today must match `[a-z0-9_-]`; contract ids add `.` and `/`. The SDK and
-  `shares.declared()` accept a separate `contract` key instead of overloading `name` parsing
-  (§9).
+  `list`/`open` also return `rev` = the `ShareRevision` row id (a Postgres sequence, never
+  reused) and `open` accepts `if_rev`. A reinstalled provider can never answer `not_modified`
+  to a consumer holding an old token.
+- Share names keep the `[a-z0-9_-]` rule; the contract is a separate `contract` key in the
+  `shares` declaration.
 
 ## 4. Contracts
 
