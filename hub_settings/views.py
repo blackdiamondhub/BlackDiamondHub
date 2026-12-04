@@ -13,7 +13,7 @@ from django.views.decorators.debug import sensitive_post_parameters, sensitive_v
 
 from hub import quick, status
 from hub.modes import (
-    GROUP_KEY, LAYOUT_APP, LAYOUT_KEY, MAX_GROUPS, MAX_TITLE, SIZES, plugins, tiles_for_mode,
+    GROUP_KEY, MAX_GROUPS, MAX_TITLE, SIZES, plugins, tiles_for_mode,
 )
 from bdh_sdk import units
 from bdh_sdk.location import location as hub_location
@@ -188,8 +188,9 @@ def occupancy_page(request):
 def _parse_layout(raw, sections):
     """Validate a posted ``{"groups": [...]}`` layout; None if it's malformed.
 
-    Every group needs a unique key and a title. Tiles that don't exist (or
-    appear twice) are dropped.
+    Every group needs a unique key and a title, and every tile entry an id
+    and a size that are strings (anything else is malformed, never a 500).
+    Tiles that don't exist (or appear twice) and unknown sizes are dropped.
     """
     try:
         posted = json.loads(raw)
@@ -215,6 +216,8 @@ def _parse_layout(raw, sections):
             if not isinstance(entry, dict):
                 return None
             tile_id, size = entry.get("id"), entry.get("size")
+            if not isinstance(tile_id, str) or not isinstance(size, str):
+                return None
             if tile_id in known and tile_id not in seen and size in SIZES:
                 entries.append({"id": tile_id, "size": size})
                 seen.add(tile_id)
@@ -225,21 +228,35 @@ def _parse_layout(raw, sections):
 
 @staff_page
 def home_layout(request):
-    sections = tiles_for_mode(None, include_empty=True)
+    from hub import layout_store
+
+    value, rev = layout_store.read()
+    sections = tiles_for_mode(None, include_empty=True, layout=value or {})
     if request.method == "POST":
-        if request.POST.get("reset"):
-            AppSetting.objects.filter(app_id=LAYOUT_APP, key=LAYOUT_KEY).delete()
+        base = request.POST.get("rev", "")
+        reset = bool(request.POST.get("reset"))
+        if reset:
+            new = layout_store.RESET
+        else:
+            new = _parse_layout(request.POST.get("layout", ""), sections)
+            if new is None:
+                return _render(request, "hub_settings/home_layout.html", "home", sections=sections, rev=rev,
+                               customised=value is not None, has_errors=True,
+                               max_title=MAX_TITLE, max_groups=MAX_GROUPS, status=400)
+        try:
+            layout_store.write(base, new, request.user)
+        except layout_store.Conflict as exc:
+            # Someone saved meanwhile (here or on the home screen): show theirs, keep nothing of ours.
+            return _render(request, "hub_settings/home_layout.html", "home",
+                           sections=tiles_for_mode(None, include_empty=True, layout=exc.value or {}),
+                           rev=exc.rev, customised=exc.value is not None,
+                           conflict="reset" if reset else "save",
+                           max_title=MAX_TITLE, max_groups=MAX_GROUPS, status=409)
+        if reset:
             return redirect(f"{request.path}?saved=1")
-        layout = _parse_layout(request.POST.get("layout", ""), sections)
-        if layout is None:
-            return _render(request, "hub_settings/home_layout.html", "home", sections=sections,
-                           has_errors=True, status=400)
-        AppSetting.objects.update_or_create(
-            app_id=LAYOUT_APP, key=LAYOUT_KEY, defaults={"value": layout, "updated_by": request.user})
         return saved_redirect(request, f"{request.path}?saved=1")
-    customised = AppSetting.objects.filter(app_id=LAYOUT_APP, key=LAYOUT_KEY).exists()
-    return _render(request, "hub_settings/home_layout.html", "home", sections=sections,
-                   customised=customised, just_saved=request.GET.get("saved") == "1",
+    return _render(request, "hub_settings/home_layout.html", "home", sections=sections, rev=rev,
+                   customised=value is not None, just_saved=request.GET.get("saved") == "1",
                    max_title=MAX_TITLE, max_groups=MAX_GROUPS)
 
 

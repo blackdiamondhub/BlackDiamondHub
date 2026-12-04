@@ -121,10 +121,12 @@
         return !covered(el, (left + right) / 2, bottom - 10);
     }
 
+    var paused = false;
+
     function update() {
         queued = false;
         hints.forEach(function (hint, el) {
-            var more = el.scrollHeight - el.clientHeight - el.scrollTop > SLACK;
+            var more = !paused && el.scrollHeight - el.clientHeight - el.scrollTop > SLACK;
             hint.classList.toggle('on', more && place(el, hint));
         });
     }
@@ -134,7 +136,7 @@
     }
 
     function scan() {
-        if (!document.body || document.hidden) return;
+        if (!document.body || document.hidden || paused) return;
         var want = innerScrollers(), page = pageScroller();
         if (page) want.push(page);
         hints.forEach(function (hint, el) {
@@ -153,5 +155,10 @@
     else document.addEventListener('DOMContentLoaded', scan);
     setInterval(scan, 1000);
 
-    window.hubScrollHint = { refresh: scan };
+    window.hubScrollHint = {
+        refresh: scan,
+        // Home screen editing hides the hints (they'd sit over the edit bar).
+        pause: function () { paused = true; update(); },
+        resume: function () { paused = false; scan(); },
+    };
 })();

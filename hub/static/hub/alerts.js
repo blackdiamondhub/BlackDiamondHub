@@ -123,6 +123,8 @@
 
     function show(alert) {
         if (!root) build();
+        // Before anything paints: home screen editing saves and steps aside.
+        document.dispatchEvent(new CustomEvent('bdh:alert-show', {detail: {key: alert.key}}));
         const saver = window.BDHSaver;
         if (saver) {
             if (alert.wake !== false && saver.wake) saver.wake();
@@ -170,6 +172,7 @@
         root.querySelector('.hub-alert-frame').textContent = '';
         const saver = window.BDHSaver;
         if (saver && saver.resume && !talking) saver.resume();
+        document.dispatchEvent(new CustomEvent('bdh:alert-close'));
     }
 
     /* A conversation at this screen: keep it awake until it ends. */

@@ -51,6 +51,7 @@
     }
     .hl-size button[aria-pressed="true"] { background: var(--acc); color: #0c1622; }
     .hl-tip { color: var(--mut); font-size: 14px; margin: -6px 0 16px; }
+    .hst-note.warn { background: rgba(245,183,89,.12); color: #f5c77a; display: flex; gap: 10px; align-items: baseline; }
     .hl-add { width: 100%; height: 56px; border: 2px dashed var(--line); border-radius: 22px; background: transparent;
         color: var(--mut); font-size: 15px; font-weight: 600; cursor: pointer; }
     .hl-add:hover:not(:disabled) { color: var(--acc2); border-color: var(--acc2); }
@@ -60,6 +61,7 @@
 <form method="post" id="hl-form" novalidate{% if has_errors %} data-dirty{% endif %}>
     {% csrf_token %}
     <input type="hidden" name="layout" id="hl-layout">
+    <input type="hidden" name="rev" value="{{ rev }}">
     <div class="hst-head">
         <div>
             <h2>Home layout</h2>
@@ -72,7 +74,10 @@
     </div>
     {% if just_saved %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Saved.</div>{% endif %}
     {% if has_errors %}<div class="hst-note bad" role="alert">That layout couldn't be saved. Try again.</div>{% endif %}
+    {% if conflict == "save" %}<div class="hst-note warn" role="alert" data-conflict="save"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> The home screen was changed somewhere else while this page was open, so your changes weren't saved. This is the layout as it is now. Make your changes again and save.</div>
+    {% elif conflict == "reset" %}<div class="hst-note warn" role="alert" data-conflict="reset"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> The home screen was changed somewhere else while this page was open, so it wasn't reset. This is the layout as it is now. Reset again if you still want to.</div>{% endif %}
     <p class="hl-tip">Drag <i class="fas fa-grip-vertical" aria-hidden="true"></i> to reorder tiles or move them to another group. Tap a group's name to rename it. S is one square, M two side by side, L a big two-by-two.</p>
+    <p class="hl-tip" data-hold-tip>Tip: you can also press and hold a tile on the home screen.</p>
     <div id="hl-groups">
     {% for key, title, tiles in sections %}
     <section class="hst-card hl-group" data-key="{{ key }}">

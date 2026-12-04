@@ -1,0 +1,1024 @@
+"""Press and hold on the home screen (hub/static/hub/home_edit.js), in a real browser."""
+import time
+from dataclasses import replace
+
+from django.contrib.auth.models import User
+from django.test import override_settings, tag
+from django.urls import reverse
+from selenium.webdriver.common.action_chains import ActionChains
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+
+from BlackDiamondHub.tests import FULL_HOMEPAGE, _full_homepage_plugins
+from broker.models import AppInstall
+from hub.plugins import PluginSpec, Tile
+from hub.tests.test_home_edit import SPEAKERS as _SPEAKERS
+
+# A container app's tile, with an icon the live server can serve.
+SPEAKERS = replace(_SPEAKERS, tiles=tuple(replace(t, icon="android-chrome-192x192.png") for t in _SPEAKERS.tiles))
+# An app installed while someone is editing.
+NEWAPP = PluginSpec(id="newapp", app="newapp", tiles=(
+    Tile(title="New", url_name="hub_settings_apps", icon="android-chrome-192x192.png", section="more"),))
+NEW_ID = "newapp:hub_settings_apps"
+from hub_settings.models import AppSetting
+from tests.selenium_helpers import SeleniumTestCase, login_via_browser, wait_for_paint
+
+ORDER = """
+return [...document.querySelectorAll('.hub-pane:not([hidden])')].map(p =>
+    [p.dataset.group, [...p.querySelectorAll('.hub-cell[data-tile-id]')].map(c => c.dataset.tileId)
+        .filter(id => id !== 'hub:lodge')])
+    // Edit mode also shows empty groups as drop targets; they hold no tiles.
+    .filter(g => g[1].length);
+"""
+# Every save the page makes, as the server answered it.
+SPY = """
+window.__saves = [];
+const real = window.fetch;
+window.fetch = function (url, opts) {
+    const p = real.apply(this, arguments);
+    if (opts && opts.method === 'POST') p.then(r => window.__saves.push([String(url), r.status]), () => {});
+    return p;
+};
+"""
+# Holds every POST until the test answers it: ``window.__gate.shift()(status[, body])`` answers it
+# with that, ``window.__gate.shift()()`` lets it through to the server. ``window.__posts`` lists them.
+# ``(status, null, true)`` answers with headers and a body that never ends (``(0, null, true)``: the
+# server's status, after the server handled it); like a real one, it fails when the request is aborted.
+GATE = """
+window.__gate = [];
+window.__posts = [];
+const held = window.fetch;
+const hang = (status, signal) => new Response(new ReadableStream({start(c) {
+    c.enqueue(new TextEncoder().encode('{"rev": '));
+    if (signal) signal.addEventListener('abort', () => c.error(new DOMException('aborted', 'AbortError')));
+}}), {status: status, headers: {'Content-Type': 'application/json'}});
+window.fetch = function (url, opts) {
+    if (!(opts && opts.method === 'POST')) return held.apply(this, arguments);
+    const self = this, args = arguments;
+    window.__posts.push(String(url));
+    return new Promise((resolve, reject) => window.__gate.push((status, body, hung) => hung
+        ? (status ? Promise.resolve({status: status}) : held.apply(self, args))
+            .then(r => resolve(hang(r.status, opts.signal)), reject)
+        : status
+        ? resolve(new Response(JSON.stringify(body || {}),
+            {status: status, headers: {'Content-Type': 'application/json'}}))
+        : held.apply(self, args).then(resolve, reject)));
+};
+"""
+
+
+@tag("selenium")
+@FULL_HOMEPAGE
+class HomeEditUiTest(SeleniumTestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+            "width": 1920, "height": 1080, "deviceScaleFactor": 1, "mobile": False})
+
+    def setUp(self):
+        super().setUp()
+        self.browser.delete_all_cookies()
+
+    def admin_home(self):
+        User.objects.create_superuser("admin", "a@example.com", "pw-12345")
+        login_via_browser(self.browser, self.live_server_url, "admin", "pw-12345")
+        self.home()
+        WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
+        self.browser.execute_script(SPY)
+
+    def home(self):
+        self.browser.get(self.live_server_url + "/")
+        wait_for_paint(self.browser)
+
+    def js(self, script, *args):
+        return self.browser.execute_script(script, *args)
+
+    def tiles(self):
+        return self.browser.find_elements(By.CSS_SELECTOR, ".hub-pane:not([hidden]) a.hub-cell[data-tile-id]")
+
+    def hold(self, cell, seconds=0.75):
+        ActionChains(self.browser).move_to_element(cell).click_and_hold().pause(seconds).release().perform()
+
+    def menu_rows(self):
+        WebDriverWait(self.browser, 5).until(lambda d: d.find_elements(By.CSS_SELECTOR, ".he-menu .he-row"))
+        return [r for r in self.browser.find_elements(By.CSS_SELECTOR, ".he-menu .he-row") if r.is_displayed()]
+
+    def enter_edit(self):
+        self.hold(self.tiles()[0])
+        rows = self.menu_rows()
+        next(r for r in rows if r.text.strip() == "Edit home screen").click()
+        WebDriverWait(self.browser, 5).until(
+            lambda d: d.execute_script("return document.body.classList.contains('hub-editing')"))
+
+    def bar_button(self, label):
+        for b in self.browser.find_elements(By.CSS_SELECTOR, ".he-bar button"):
+            if label in (b.text.strip(), b.get_attribute("aria-label")):
+                return b
+        raise AssertionError(f"no {label} button in the edit bar")
+
+    def scripted_move(self, source, target):
+        """Drag ``source`` onto ``target`` the way a finger would, frame by frame."""
+        # Aim at where the tiles are, not where an Undo's slide is passing through.
+        WebDriverWait(self.browser, 3, poll_frequency=0.05).until(lambda d: d.execute_script(
+            "return [...document.querySelectorAll('.hub-cell[data-tile-id]')].every(c => !c.style.transform)"))
+        time.sleep(0.25)
+        self.js("""
+            const [a, b] = [arguments[0], arguments[1]];
+            const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+            const from = [ra.left + 20, ra.top + 20], to = [rb.left + rb.width / 2, rb.top + rb.height / 2];
+            hubEdit._drag(a, from[0], from[1]);
+            let i = 0;
+            (function step() {
+                i += 1;
+                const f = Math.min(1, i / 20);
+                hubEdit._move(from[0] + (to[0] - from[0]) * f, from[1] + (to[1] - from[1]) * f);
+                if (f < 1) requestAnimationFrame(step);
+            })();
+        """, source, target)
+        # The placeholder takes the target's place after it has hovered there a moment.
+        WebDriverWait(self.browser, 3, poll_frequency=0.1).until(lambda d: d.execute_script(
+            "const ph = document.querySelector('.he-ph'), t = arguments[0];"
+            "return !!ph && (ph.previousElementSibling === t);", target))
+        self.js("hubEdit._drop()")
+
+    # --- the tests ---------------------------------------------------------------------
+
+    def test_hold_opens_the_menu_and_edit_mode_wiggles(self):
+        self.admin_home()
+        start = self.js(ORDER)
+        self.hold(self.tiles()[0])
+        rows = self.menu_rows()
+        labels = [r.text.strip() for r in rows]
+        self.assertIn("Edit home screen", labels)
+        self.assertFalse([t for t in labels if "Remove" in t], labels)
+        # Holding didn't follow the link.
+        self.assertEqual(self.browser.current_url.rstrip("/"), self.live_server_url)
+        for r in rows + self.browser.find_elements(By.CSS_SELECTOR, ".he-menu .he-seg button"):
+            self.assertGreaterEqual(r.size["height"], 48, r.text)
+        self.assertEqual(self.js("return document.querySelectorAll('.he-menu').length"), 1)
+        next(r for r in rows if r.text.strip() == "Edit home screen").click()
+        WebDriverWait(self.browser, 5).until(
+            lambda d: d.execute_script("return document.body.classList.contains('hub-editing')"))
+        anim = self.js("return getComputedStyle(arguments[0]).animationName", self.tiles()[0])
+        still = self.js("return document.body.classList.contains('he-static')")
+        self.assertTrue(anim == "he-wig" or still, anim)
+        # Flat tiles: no blur behind them, no shadow.
+        self.assertEqual(self.js("return getComputedStyle(arguments[0]).backdropFilter", self.tiles()[0]), "none")
+        for label in ("Done", "Cancel"):
+            self.assertGreaterEqual(self.bar_button(label).size["height"], 48)
+        # Done with nothing changed saves nothing.
+        self.bar_button("Done").click()
+        WebDriverWait(self.browser, 5).until(
+            lambda d: not d.execute_script("return document.body.classList.contains('hub-editing')"))
+        self.assertEqual(self.js("return window.__saves"), [])
+        self.assertEqual(self.js(ORDER), start)
+        self.assertFalse(AppSetting.objects.filter(key="home_layout").exists())
+
+    def test_drag_reorder_is_saved_and_survives_a_reload(self):
+        self.admin_home()
+        self.enter_edit()
+        first, third = self.tiles()[0], self.tiles()[2]
+        moved = first.get_attribute("data-tile-id")
+        self.scripted_move(first, third)
+        after = self.js(ORDER)
+        self.assertNotEqual(after[0][1][0], moved)
+        self.bar_button("Done").click()
+        WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return window.__saves.length"))
+        self.assertEqual(self.js("return window.__saves")[0][1], 200)
+        WebDriverWait(self.browser, 5).until(
+            lambda d: not d.execute_script("return document.body.classList.contains('hub-editing')"))
+        saved = AppSetting.objects.get(key="home_layout").value
+        self.assertIn(moved, [t["id"] for g in saved["groups"] for t in g["tiles"]])
+        self.home()
+        self.assertEqual(self.js(ORDER), after)
+
+    def test_undo_and_cancel_put_tiles_back_and_save_nothing(self):
+        self.admin_home()
+        start = self.js(ORDER)
+        self.enter_edit()
+        tiles = self.tiles()
+        self.scripted_move(tiles[0], tiles[2])
+        self.assertNotEqual(self.js(ORDER), start)
+        self.bar_button("Undo").click()
+        self.assertEqual(self.js(ORDER), start)
+        tiles = self.tiles()
+        self.scripted_move(tiles[0], tiles[2])
+        self.bar_button("Cancel").click()
+        sheet = WebDriverWait(self.browser, 5).until(
+            lambda d: d.find_elements(By.CSS_SELECTOR, ".bdh-sheet"))[0]
+        next(b for b in sheet.find_elements(By.CSS_SELECTOR, "button") if b.text.strip() == "Discard").click()
+        WebDriverWait(self.browser, 5).until(
+            lambda d: not d.execute_script("return document.body.classList.contains('hub-editing')"))
+        self.assertEqual(self.js(ORDER), start)
+        self.assertEqual(self.js("return window.__saves"), [])
+        self.assertFalse(AppSetting.objects.filter(key="home_layout").exists())
+
+    def test_edit_mode_tiles_are_flat_in_every_tile_look(self):
+        # The wiggle is only fast enough on the wall screen with no blur or
+        # shadow behind the tiles, and each tile look styles them its own way.
+        from display.options import HOME_TILES
+        self.admin_home()
+        for look, _ in HOME_TILES:
+            AppSetting.objects.update_or_create(app_id="display", key="home_tiles", defaults={"value": look})
+            self.home()
+            WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
+            self.assertTrue(self.js("return document.body.classList.contains(arguments[0])", "tiles-" + look), look)
+            self.js("hubEdit._enter()")
+            looks = self.js("""
+                return [...document.querySelectorAll('.hub-pane:not([hidden]) .hub-cell[data-tile-id]:not([hidden])')]
+                    .map(c => { const s = getComputedStyle(c); return [c.dataset.tileId, s.backdropFilter, s.boxShadow]; });
+            """)
+            self.assertTrue(looks, look)
+            for tile_id, blur, shadow in looks:
+                self.assertEqual((blur, shadow), ("none", "none"), f"{look}: {tile_id}")
+            self.js("hubEdit._leave()")
+
+    def test_the_wiggle_freezes_while_a_tile_is_dragged(self):
+        self.admin_home()
+        self.enter_edit()
+        if self.js("return document.body.classList.contains('he-static')"):
+            self.skipTest("this browser was too slow for the wiggle")
+        first, other = self.tiles()[0], self.tiles()[1]
+        state = "return getComputedStyle(arguments[0]).animationPlayState"
+        self.assertEqual(self.js(state, other), "running")
+        self.js("const r = arguments[0].getBoundingClientRect(); hubEdit._drag(arguments[0], r.left + 20, r.top + 20)", first)
+        self.assertEqual(self.js(state, other), "paused")
+        self.js("hubEdit._drop()")
+        self.assertEqual(self.js(state, other), "running")
+
+    @override_settings(HUB_PLUGINS=_full_homepage_plugins() + (SPEAKERS,))
+    def test_menu_text_with_a_link_reads_as_one_sentence(self):
+        # A sentence with a link in it must wrap as text, at the wall size and on a phone; a flex
+        # row lays its text runs out as side-by-side columns.
+        self.admin_home()
+        plugin = SPEAKERS.id
+        AppInstall.objects.create(app_id=plugin, runtime=AppInstall.CONTAINER, port=9150,
+                                  upstream="http://127.0.0.1:9250")
+        for width, height in ((1920, 1080), (390, 844)):
+            self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+                "width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
+            self.home()
+            self.hold(next(c for c in self.tiles() if c.get_attribute("data-plugin") == plugin))
+            next(r for r in self.menu_rows() if r.text.strip() == "Uninstall app").click()
+            notes = WebDriverWait(self.browser, 5).until(
+                lambda d: d.find_elements(By.CSS_SELECTOR, ".he-menu .he-note"))
+            # The keep-data note is there before the hold (idle) ...
+            self.assertTrue(all(n.is_displayed() for n in notes), width)
+            for note in notes:
+                link = note.find_element(By.TAG_NAME, "a")
+                # A 48 px tall touch area around the link (12 px above and below a 24 px line).
+                hit = self.js("""
+                    const a = arguments[0], r = a.getBoundingClientRect(), cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+                    return [-23, 0, 23].map(dy => { const e = document.elementFromPoint(cx, cy + dy); return !!e && e.closest('a') === a; });
+                """, link)
+                self.assertEqual(hit, [True, True, True], f"{width}: the link's touch area is under 48 px")
+                self.assertIn("underline", self.js("return getComputedStyle(arguments[0]).textDecorationLine", link))
+                lines = self.js("""
+                    const n = arguments[0], a = arguments[1];
+                    const lh = parseFloat(getComputedStyle(n).lineHeight);
+                    return {display: getComputedStyle(n).display, rects: a.getClientRects().length,
+                            lines: Math.round(n.getBoundingClientRect().height / lh)};
+                """, note, link)
+                self.assertNotIn("flex", lines["display"], width)
+                self.assertEqual(lines["rects"], 1, f"{width}: the link broke across lines")
+                self.assertLessEqual(lines["lines"], 3, f"{width}: {lines}")
+            # The hold button: red outline and pale label when idle, the true ellipsis while held,
+            # the exact red when it failed.
+            button = self.browser.find_element(By.CSS_SELECTOR, ".he-menu .bdh-hold")
+            style = "const s = getComputedStyle(arguments[0]); return [s.color, s.borderTopColor, s.backgroundColor];"
+            self.assertEqual(self.js(style, button)[:2], ["rgb(254, 202, 202)", "rgb(248, 113, 113)"])
+            ActionChains(self.browser).move_to_element(button).click_and_hold().pause(0.3).perform()
+            self.assertRegex(button.text.strip(), "^Keep holding\u2026 [12]$")
+            # ... and while it is held (it goes once the uninstall has started: see the POST test).
+            self.assertTrue(notes[0].is_displayed(), width)
+            ActionChains(self.browser).release().perform()
+            self.js("arguments[0].dataset.state = 'err'", button)
+            self.assertEqual(self.js(style, button)[2], "rgb(185, 28, 28)")
+        self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+            "width": 1920, "height": 1080, "deviceScaleFactor": 1, "mobile": False})
+
+    def test_guests_get_no_menu_and_no_browser_menu(self):
+        self.home()
+        self.assertFalse(self.js("return !!window.hubEdit || !!document.getElementById('hub-edit-data')"))
+        cell = self.tiles()[0]
+        ActionChains(self.browser).move_to_element(cell).click_and_hold().pause(0.8).perform()
+        self.assertEqual(self.js("return document.querySelectorAll('.he-menu').length"), 0)
+        ActionChains(self.browser).release().perform()
+        self.home()
+        cell = self.tiles()[0]
+        blocked = self.js("""
+            const e = new MouseEvent('contextmenu', {bubbles: true, cancelable: true});
+            arguments[0].dispatchEvent(e);
+            return e.defaultPrevented;
+        """, cell)
+        self.assertTrue(blocked)
+        self.assertEqual(self.js("return getComputedStyle(arguments[0]).userSelect", cell), "none")
+
+    # --- results that arrive late, pop-ups, touch ------------------------------------------
+
+    def editing(self):
+        return self.js("return document.body.classList.contains('hub-editing')")
+
+    def test_a_late_size_result_leaves_the_edit_draft_alone(self):
+        # Only the newest draft's result may change the screen: a size change outside edit
+        # mode that fails after edit mode began must not resize the tile or speak up.
+        self.admin_home()
+        self.js(GATE)
+        cell = self.tiles()[0]
+        self.hold(cell)
+        self.menu_rows()
+        seg = next(b for b in self.browser.find_elements(By.CSS_SELECTOR, ".he-menu .he-seg button")
+                   if b.get_attribute("aria-pressed") == "false")
+        seg.click()
+        WebDriverWait(self.browser, 5).until(lambda d: d.execute_script("return window.__gate.length"))
+        size = cell.get_attribute("data-size")
+        self.js("hubEdit._enter()")
+        self.js("window.__gate.shift()(500)")
+        time.sleep(0.8)
+        self.assertTrue(self.editing())
+        self.assertEqual(cell.get_attribute("data-size"), size)
+        self.assertEqual(self.js("return [...document.querySelectorAll('.bdh-toast')].map(t => t.textContent)"), [])
+        self.js("hubEdit._leave()")
+
+    def test_a_popup_takes_the_draft_and_holds_off_a_pending_reload(self):
+        # bdh:alert-show fires before the pop-up is open. Ending edit mode must not let a
+        # reload that was waiting for it run under the pop-up, and the draft is saved as is.
+        self.admin_home()
+        self.enter_edit()
+        tiles = self.tiles()
+        moved = tiles[0].get_attribute("data-tile-id")
+        self.scripted_move(tiles[0], tiles[2])
+        after = self.js(ORDER)
+        self.js("window.__alive = 1; hubEdit.requestReload()")
+        time.sleep(1.2)
+        self.assertEqual(self.js("return window.__alive"), 1, "a reload ran during edit mode")
+        self.js("document.dispatchEvent(new CustomEvent('bdh:alert-show', {detail: {key: 'test'}}))")
+        self.assertFalse(self.editing())
+        WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return window.__saves.length"))
+        self.assertEqual(self.js("return window.__saves")[0][1], 200)
+        time.sleep(2.5)  # the deferred reload checks once a second
+        self.assertEqual(self.js("return window.__alive"), 1, "the page reloaded under the pop-up")
+        saved = AppSetting.objects.get(key="home_layout").value
+        group = next(g for g in saved["groups"] if g["key"] == after[0][0])
+        self.assertEqual([t["id"] for t in group["tiles"] if t["id"] in after[0][1]], after[0][1])
+        self.assertIn(moved, after[0][1])
+        self.js("document.dispatchEvent(new CustomEvent('bdh:alert-close'))")
+        WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return window.__alive") is None)
+
+    def test_a_guest_view_change_waits_for_editing_to_end(self):
+        # #469's view poll reloads the page when the set of apps changes. Under someone
+        # editing it must wait, however long they've been still, then reload once the
+        # draft is saved.
+        self.admin_home()
+        self.enter_edit()
+        tiles = self.tiles()
+        moved = tiles[0].get_attribute("data-tile-id")
+        self.scripted_move(tiles[0], tiles[2])
+        after = self.js(ORDER)
+        self.js("""
+            window.__alive = 1;
+            const viewUrl = arguments[0];
+            const apps = [...new Set([...document.querySelectorAll('.hub-tile[data-plugin]')]
+                .map(t => t.getAttribute('data-plugin')))];
+            const real = window.fetch;
+            window.fetch = function (url, opts) {
+                if (String(url).indexOf(viewUrl) >= 0) return Promise.resolve(new Response(
+                    JSON.stringify({sig: 'changed', apps: apps}), {status: 200, headers: {'Content-Type': 'application/json'}}));
+                return real.apply(this, arguments);
+            };
+            hubViewPoll();
+        """, reverse("hub_view"))
+        time.sleep(12)  # past the poll's 10 s idle rule
+        self.assertEqual(self.js("return window.__alive"), 1, "the view poll reloaded during edit mode")
+        self.assertTrue(self.editing())
+        self.assertEqual(self.js("return document.querySelectorAll('.hub-tile.is-gone').length"), 0)
+        self.js("arguments[0].click()", self.bar_button("Done"))
+        WebDriverWait(self.browser, 15).until(lambda d: d.execute_script("return window.__alive") is None)
+        saved = AppSetting.objects.get(key="home_layout").value
+        group = next(g for g in saved["groups"] if g["key"] == after[0][0])
+        self.assertEqual([t["id"] for t in group["tiles"] if t["id"] in after[0][1]], after[0][1])
+        self.assertIn(moved, after[0][1])
+
+    def test_keep_mine_shows_the_layout_the_server_saved(self):
+        # The saved layout can differ from the draft (new tiles merged in, removed ones dropped):
+        # after Keep mine the page must match what was saved, not what was posted.
+        from hub import layout_store
+        self.admin_home()
+        self.enter_edit()
+        tiles = self.tiles()
+        self.scripted_move(tiles[0], tiles[2])
+        # Someone else saves in the meantime (same groups, so Keep mine is offered).
+        cfg = self.js("return JSON.parse(document.getElementById('hub-edit-data').textContent)")
+        groups = [{"key": g["key"], "title": g.get("title", ""), "tiles": [dict(t) for t in g["tiles"]]}
+                  for g in cfg["layout"]["groups"]]
+        last = next(g for g in reversed(groups) if g["tiles"])["tiles"][-1]
+        last["size"] = "l" if last["size"] != "l" else "s"
+        layout_store.write(cfg["rev"], {"groups": groups})
+        # What the server answers to Keep mine, changed the way its clean-up could change it.
+        self.js("""
+            const real = window.fetch;
+            window.fetch = function (url, opts) {
+                return real.apply(this, arguments).then(r => {
+                    if (!(opts && opts.method === 'POST') || r.status !== 200) return r;
+                    return r.json().then(d => {
+                        const ids = new Set([...document.querySelectorAll('.hub-cell[data-tile-id]:not([hidden])')]
+                            .map(c => c.dataset.tileId));
+                        const g = d.layout.groups.find(g => g.tiles.filter(t => ids.has(t.id)).length >= 2);
+                        const shown = g.tiles.map((t, i) => [t, i]).filter(x => ids.has(x[0].id));
+                        const [a, b] = [shown[0][1], shown[1][1]];
+                        [g.tiles[a], g.tiles[b]] = [g.tiles[b], g.tiles[a]];
+                        g.tiles[a].size = g.tiles[a].size === 'l' ? 's' : 'l';
+                        window.__patched = d.layout;
+                        return new Response(JSON.stringify(d), {status: 200, headers: {'Content-Type': 'application/json'}});
+                    });
+                });
+            };
+        """)
+        self.bar_button("Done").click()
+        sheet = WebDriverWait(self.browser, 10).until(lambda d: d.find_elements(By.CSS_SELECTOR, ".bdh-sheet"))[0]
+        next(b for b in sheet.find_elements(By.CSS_SELECTOR, "button") if b.text.strip() == "Keep my layout").click()
+        WebDriverWait(self.browser, 10).until(lambda d: not d.execute_script(
+            "return document.body.classList.contains('hub-editing')"))
+        time.sleep(0.5)
+        on_page = self.js("""
+            return Object.fromEntries([...document.querySelectorAll('.hub-pane .hub-cell[data-tile-id]:not([hidden])')]
+                .map(c => [c.dataset.tileId, [c.closest('.hub-pane').dataset.group, c.dataset.size]]));
+        """)
+        order = {g: ids for g, ids in self.js(ORDER)}
+        for g in self.js("return window.__patched.groups"):
+            want = [t["id"] for t in g["tiles"] if t["id"] in on_page and t["id"] != "hub:lodge"]
+            self.assertEqual(order.get(g["key"], []), want, g["key"])
+            for t in g["tiles"]:
+                if t["id"] in on_page:
+                    self.assertEqual(on_page[t["id"]][1], t["size"], t["id"])
+
+    def touch(self, kind, x=0, y=0):
+        points = [] if kind in ("touchEnd", "touchCancel") else [{"x": x, "y": y, "id": 1}]
+        self.browser.execute_cdp_cmd("Input.dispatchTouchEvent", {"type": kind, "touchPoints": points})
+
+    def test_touches_raise_no_errors_and_a_touch_hold_works(self):
+        # Every touch on the page ends in the editor's touchend listener, most of them with no
+        # hold at all. A real finger: a tap off the tiles, then a hold that keeps holding.
+        self.admin_home()
+        self.js("window.__errs = []; window.addEventListener('error', e => window.__errs.push(String(e.message)));")
+        self.browser.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
+        try:
+            spot = self.js("const r = document.querySelector('.hub-pane h2').getBoundingClientRect();"
+                           "return [r.left + 10, r.top + r.height / 2];")
+            self.touch("touchStart", *spot)
+            self.touch("touchEnd")
+            self.assertEqual(self.js("return window.__errs"), [])
+            r = self.tiles()[0].rect
+            x, y = r["x"] + r["width"] / 2, r["y"] + r["height"] / 2
+            self.touch("touchStart", x, y)
+            time.sleep(0.8)
+            self.assertEqual(self.js("return document.querySelectorAll('.he-menu').length"), 1)
+            time.sleep(0.7)  # keep holding past 1.2 s: edit mode with the tile picked up
+            self.assertTrue(self.js("return !!document.querySelector('.he-drag')"))
+            self.touch("touchEnd")
+            WebDriverWait(self.browser, 3).until(lambda d: not d.execute_script(
+                "return !!document.querySelector('.he-drag')"))
+            self.assertTrue(self.editing())
+            self.assertEqual(self.js("return window.__errs"), [])
+            self.assertEqual(self.browser.current_url.rstrip("/"), self.live_server_url)
+        finally:
+            self.browser.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": False})
+            self.js("window.hubEdit && hubEdit._leave()")
+
+    def test_wall_sizes_outline_section_pill_and_focus_ring(self):
+        self.admin_home()
+        self.hold(self.tiles()[0])
+        self.menu_rows()
+        foot = self.browser.find_elements(By.CSS_SELECTOR, ".he-menu .he-foot")
+        for f in foot:
+            self.assertGreaterEqual(self.js("return parseFloat(getComputedStyle(arguments[0]).fontSize)", f), 18)
+        ActionChains(self.browser).send_keys("\ue00c").perform()  # Escape
+        self.js("document.querySelector('.he-scrim') && document.querySelector('.he-scrim').click()")
+        self.enter_edit()
+        sub = self.browser.find_element(By.CSS_SELECTOR, ".he-bar-sub.is-long")
+        self.assertGreaterEqual(self.js("return parseFloat(getComputedStyle(arguments[0]).fontSize)", sub), 18)
+        # An unbroken 2 px accent ring, not a 1 px border.
+        ring = self.js("const s = getComputedStyle(arguments[0]);"
+                       "return [s.outlineStyle, s.outlineWidth, s.outlineColor, s.borderTopColor, s.boxShadow];",
+                       self.tiles()[0])
+        night = self.js("return document.body.classList.contains('theme-night')")
+        accent = "rgb(242, 166, 90)" if night else "rgb(91, 164, 230)"
+        self.assertEqual(ring, ["solid", "2px", accent, "rgba(0, 0, 0, 0)", "none"])
+        # The pill of the section in view is lit, and follows the scroll.
+        active = "return [...document.querySelectorAll('.he-pills button')].map(b => b.classList.contains('is-active'))"
+        pills = self.js(active)
+        if len(pills) > 1 and self.js("const v = document.getElementById('hub-view'); return v.scrollWidth > v.clientWidth + 4"):
+            self.assertEqual(pills[0], True)
+            self.assertEqual(sum(pills), 1)
+            self.js("const v = document.getElementById('hub-view'); v.scrollTo({left: v.scrollWidth})")
+            WebDriverWait(self.browser, 3).until(lambda d: d.execute_script(active)[-1])
+            self.assertEqual(sum(self.js(active)), 1)
+        # The default sheet button shows its ring when the sheet gives it focus (a headless
+        # window never has system focus, so :focus would never match without this).
+        self.browser.execute_cdp_cmd("Emulation.setFocusEmulationEnabled", {"enabled": True})
+        tiles = self.tiles()
+        self.scripted_move(tiles[0], tiles[2])
+        self.bar_button("Cancel").click()
+        WebDriverWait(self.browser, 5).until(lambda d: d.find_elements(By.CSS_SELECTOR, ".bdh-sheet"))
+        focused = self.js("const b = document.activeElement; const s = getComputedStyle(b);"
+                          "return [b.textContent.trim(), s.outlineStyle, s.outlineWidth];")
+        self.browser.execute_cdp_cmd("Emulation.setFocusEmulationEnabled", {"enabled": False})
+        self.assertEqual(focused, ["Keep editing", "solid", "3px"])
+
+    def test_dragging_to_the_edge_scrolls_on_the_wall_and_on_a_phone(self):
+        # The wall view snaps to sections (which pulled every step back) and a phone
+        # scrolls the body, not the window (so window.scrollBy did nothing).
+        self.admin_home()
+        where = ("const v = document.getElementById('hub-view');"
+                 "return [v.scrollLeft, document.body.scrollTop + document.documentElement.scrollTop];")
+        try:
+            for width, height, mobile, axis in ((1200, 800, False, 0), (390, 844, True, 1)):
+                self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+                    "width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile})
+                self.home()
+                WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
+                self.assertTrue(self.js(
+                    "const v = document.getElementById('hub-view'), b = document.body, e = document.scrollingElement;"
+                    "return arguments[0] ? Math.max(b.scrollHeight - b.clientHeight, e.scrollHeight - e.clientHeight) > 40"
+                    "                    : v.scrollWidth > v.clientWidth + 40;", axis), f"{width} px: nothing to scroll")
+                self.js("hubEdit._enter()")
+                before = self.js(where)
+                self.js("const a = arguments[0], r = a.getBoundingClientRect();"
+                        "hubEdit._drag(a, r.left + r.width / 2, r.top + r.height / 2);"
+                        "arguments[1] ? hubEdit._move(innerWidth / 2, innerHeight - 20) : hubEdit._move(innerWidth - 20, innerHeight / 2);",
+                        self.tiles()[0], axis)
+                time.sleep(1.0)
+                after = self.js(where)
+                self.js("hubEdit._drop(); hubEdit._leave()")
+                self.assertGreater(after[axis], before[axis] + 20, f"{width} px: {before} -> {after}")
+        finally:
+            self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+                "width": 1920, "height": 1080, "deviceScaleFactor": 1, "mobile": False})
+
+    # --- uninstall: one deliberate hold, one purge -----------------------------------------
+
+    def uninstall_panel(self):
+        self.hold(next(c for c in self.tiles() if c.get_attribute("data-plugin") == SPEAKERS.id))
+        next(r for r in self.menu_rows() if r.text.strip() == "Uninstall app").click()
+        button = WebDriverWait(self.browser, 5).until(
+            lambda d: d.find_elements(By.CSS_SELECTOR, ".he-menu .bdh-hold"))[0]
+        return button, self.browser.find_element(By.CSS_SELECTOR, ".he-menu .he-note")
+
+    def press(self, element, seconds):
+        ActionChains(self.browser).move_to_element(element).click_and_hold().pause(seconds).release().perform()
+
+    @override_settings(HUB_PLUGINS=_full_homepage_plugins() + (SPEAKERS,))
+    def test_an_uninstall_posts_once_and_only_for_a_full_hold(self):
+        from unittest.mock import patch
+
+        self.admin_home()
+        AppInstall.objects.create(app_id=SPEAKERS.id, runtime=AppInstall.CONTAINER, port=9150,
+                                  upstream="http://127.0.0.1:9250")
+        self.home()
+        WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
+        self.js(GATE)
+        posts = lambda: self.js("return window.__posts.filter(u => u.includes('/uninstall/')).length")  # noqa: E731
+        state = lambda b: b.get_attribute("data-state")  # noqa: E731
+        # Opening the panel with a long press on its row sends nothing (only the busy check, a GET).
+        self.hold(next(c for c in self.tiles() if c.get_attribute("data-plugin") == SPEAKERS.id))
+        row = next(r for r in self.menu_rows() if r.text.strip() == "Uninstall app")
+        self.press(row, 2.0)
+        button = WebDriverWait(self.browser, 5).until(
+            lambda d: d.find_elements(By.CSS_SELECTOR, ".he-menu .bdh-hold"))[0]
+        note = self.browser.find_element(By.CSS_SELECTOR, ".he-menu .he-note")
+        time.sleep(0.4)
+        self.assertEqual(posts(), 0)
+        # A hold let go early is a cancel.
+        self.press(button, 0.6)
+        time.sleep(0.3)
+        self.assertEqual((posts(), state(button)), (0, "idle"))
+        self.assertTrue(note.is_displayed())
+        # A full hold sends exactly one; holding again while it runs sends nothing.
+        self.press(button, 1.9)
+        WebDriverWait(self.browser, 3).until(lambda d: posts() == 1)
+        self.assertEqual(state(button), "pending")
+        self.assertFalse(note.is_displayed(), "the keep-data note shows while uninstalling")
+        self.press(button, 1.9)
+        time.sleep(0.3)
+        self.assertEqual(posts(), 1)
+        # It failed: the note is back and a new full hold is the second POST.
+        self.js("window.__gate.shift()(502, {code: 'failed', detail: 'x'})")
+        WebDriverWait(self.browser, 3).until(lambda d: state(button) == "err")
+        self.assertTrue(note.is_displayed())
+        self.press(button, 1.9)
+        WebDriverWait(self.browser, 3).until(lambda d: posts() == 2)
+        self.assertFalse(note.is_displayed())
+        self.js("window.__gate.shift()(200, {ok: true, purged_data: false})")
+        WebDriverWait(self.browser, 3, poll_frequency=0.05).until(lambda d: state(button) == "maybe")
+        self.assertFalse(note.is_displayed(), "the keep-data note shows after a 'maybe'")
+        # Through the real endpoint: one hold, one uninstall, with the data.
+        with patch("hub_settings.apps_views.uninstall_app", return_value={"purged_data": True}) as uninstall:
+            self.home()
+            WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
+            self.js(SPY)
+            button, note = self.uninstall_panel()
+            time.sleep(0.4)
+            self.press(button, 1.9)
+            WebDriverWait(self.browser, 5, poll_frequency=0.05).until(lambda d: state(button) == "ok")
+            self.assertFalse(note.is_displayed(), "the keep-data note shows after an uninstall")
+            WebDriverWait(self.browser, 5).until(lambda d: d.execute_script("return window.__saves.length"))
+        uninstall.assert_called_once_with(SPEAKERS.id, purge=True)
+        self.assertEqual([s[1] for s in self.js("return window.__saves")], [200])
+
+    # --- nothing changes the draft while its save is out ---------------------------------
+
+    def test_drag_resize_and_undo_wait_for_a_save_in_flight(self):
+        self.admin_home()
+        self.enter_edit()
+        tiles = self.tiles()
+        self.scripted_move(tiles[0], tiles[2])
+        after = self.js(ORDER)
+        self.js(GATE)
+        self.bar_button("Done").click()
+        WebDriverWait(self.browser, 5).until(lambda d: d.execute_script("return window.__gate.length"))
+        self.assertEqual(self.js("return hubEdit._saving()"), [True, False])
+        tiles = self.tiles()
+        # A drag (scripted and by hand), a tap for the size menu, Undo, Cancel and Escape do nothing.
+        self.js("hubEdit._drag(arguments[0], 10, 10)", tiles[1])
+        self.assertFalse(self.js("return !!document.querySelector('.he-drag')"))
+        ActionChains(self.browser).move_to_element(tiles[1]).click_and_hold().pause(0.8) \
+            .move_by_offset(200, 0).release().perform()
+        self.assertFalse(self.js("return !!document.querySelector('.he-drag')"))
+        tiles[1].click()
+        time.sleep(0.3)
+        self.assertEqual(self.js("return document.querySelectorAll('.he-menu').length"), 0)
+        self.assertFalse(self.bar_button("Undo").is_enabled())
+        self.assertFalse(self.bar_button("Cancel").is_enabled())
+        self.js("arguments[0].click()", self.bar_button("Undo"))
+        self.js("arguments[0].click()", self.bar_button("Cancel"))
+        ActionChains(self.browser).send_keys("\ue00c").perform()  # Escape
+        time.sleep(0.3)
+        self.assertEqual(self.js("return document.querySelectorAll('.bdh-sheet').length"), 0)
+        self.assertEqual(self.js(ORDER), after)
+        self.assertEqual(self.js("return [window.__gate.length, hubEdit._saving()]"), [1, [True, False]])
+        self.assertTrue(self.js("return document.body.classList.contains('he-saving')"))
+        # It lands: out of edit mode, with what was on screen when Done was tapped.
+        self.js("window.__gate.shift()()")
+        WebDriverWait(self.browser, 10).until(lambda d: not self.editing())
+        self.assertEqual(self.js(ORDER), after)
+        saved = AppSetting.objects.get(key="home_layout").value
+        for key, ids in after:
+            group = next(g for g in saved["groups"] if g["key"] == key)
+            self.assertEqual([t["id"] for t in group["tiles"] if t["id"] in ids], ids)
+        # Outside edit mode too: while a size change is saving, another tile's sizes are off.
+        tiles = self.tiles()
+        self.hold(tiles[0])
+        self.menu_rows()
+        next(b for b in self.browser.find_elements(By.CSS_SELECTOR, ".he-menu .he-seg button")
+             if b.get_attribute("aria-pressed") == "false").click()
+        WebDriverWait(self.browser, 5).until(lambda d: d.execute_script("return window.__gate.length"))
+        ActionChains(self.browser).send_keys("\ue00c").perform()
+        WebDriverWait(self.browser, 3).until(lambda d: not d.find_elements(By.CSS_SELECTOR, ".he-menu"))
+        self.hold(tiles[1])
+        self.menu_rows()
+        seg = self.browser.find_elements(By.CSS_SELECTOR, ".he-menu .he-seg button")
+        self.assertTrue(seg and not any(b.is_enabled() for b in seg))
+        size = tiles[1].get_attribute("data-size")
+        self.js("arguments[0].click()", next(b for b in seg if b.get_attribute("aria-pressed") == "false"))
+        self.assertEqual(tiles[1].get_attribute("data-size"), size)
+        self.assertEqual(self.js("return window.__gate.length"), 1)
+        self.js("window.__gate.shift()()")
+        WebDriverWait(self.browser, 5).until(lambda d: not d.execute_script("return hubEdit._saving()[0]"))
+        self.assertTrue(all(b.is_enabled() for b in self.browser.find_elements(By.CSS_SELECTOR, ".he-menu .he-seg button")))
+
+    # --- leaving without anyone there: idle, pop-ups, losing admin --------------------------
+
+    def moved_draft(self):
+        self.enter_edit()
+        tiles = self.tiles()
+        self.scripted_move(tiles[0], tiles[2])
+        return self.js(ORDER)
+
+    def assert_saved(self, order):
+        saved = AppSetting.objects.get(key="home_layout").value
+        for key, ids in order:
+            group = next(g for g in saved["groups"] if g["key"] == key)
+            self.assertEqual([t["id"] for t in group["tiles"] if t["id"] in ids], ids, key)
+
+    def test_idle_exit_saves_before_a_reload_that_was_waiting(self):
+        # Leaving edit mode is where a waiting reload runs: the idle save must already be out,
+        # or the page reloads first and the draft is lost.
+        self.admin_home()
+        after = self.moved_draft()
+        self.js(GATE)
+        self.js("window.__alive = 1; hubEdit.requestReload()")
+        time.sleep(1.2)
+        self.assertEqual(self.js("return window.__alive"), 1, "a reload ran during edit mode")
+        self.js("hubEdit._idle()")
+        self.assertFalse(self.editing())
+        self.assertEqual(self.js("return [window.__gate.length, window.__alive]"), [1, 1])
+        time.sleep(2.5)  # the deferred reload checks once a second; it waits for the save
+        self.assertEqual(self.js("return window.__alive"), 1, "the page reloaded before the idle save landed")
+        self.js("window.__gate.shift()()")
+        WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return window.__alive") is None)
+        self.assert_saved(after)
+
+    def test_idle_exit_adopts_a_done_that_is_still_saving(self):
+        self.admin_home()
+        after = self.moved_draft()
+        self.js(GATE)
+        self.bar_button("Done").click()
+        WebDriverWait(self.browser, 5).until(lambda d: d.execute_script("return window.__gate.length"))
+        self.js("hubEdit._idle()")
+        self.assertFalse(self.editing())
+        self.assertEqual(self.js("return [window.__posts.length, hubEdit._saving()]"), [1, [True, False]])
+        self.js("window.__gate.shift()()")
+        WebDriverWait(self.browser, 10).until(lambda d: not d.execute_script("return hubEdit._saving()[0]"))
+        time.sleep(0.5)
+        self.assertEqual(self.js("return window.__posts.length"), 1, "the draft was posted twice")
+        self.assertFalse(self.editing())
+        self.assertEqual(self.js(ORDER), after)
+        self.assert_saved(after)
+        self.assertEqual(self.js("return [...document.querySelectorAll('.bdh-toast.tone-amber')].length"), 0)
+
+    def test_losing_admin_drops_a_save_in_flight_and_a_late_answer(self):
+        # Done is out, a pop-up adopts it and holds reloads off, then the viewer stops being an
+        # admin: the screen goes back to the saved layout at once, and the late answer (even a
+        # 200) can't bring the draft back or end in a toast. The page reloads when the pop-up goes.
+        self.admin_home()
+        start = self.js(ORDER)
+        after = self.moved_draft()
+        self.assertNotEqual(after, start)
+        self.js(GATE)
+        self.bar_button("Done").click()
+        WebDriverWait(self.browser, 5).until(lambda d: d.execute_script("return window.__gate.length"))
+        self.js("window.__alive = 1;"
+                "document.dispatchEvent(new CustomEvent('bdh:alert-show', {detail: {key: 'test'}}))")
+        self.assertFalse(self.editing())
+        self.assertEqual(self.js("return window.__posts.length"), 1)
+        self.js("hubEdit.statusSeen({can_edit: false})")
+        time.sleep(0.4)
+        self.assertEqual(self.js(ORDER), start)
+        layout = [{"key": k, "tiles": [{"id": i, "size": "m"} for i in ids]} for k, ids in after]
+        self.js("window.__gate.shift()(200, {rev: 'late', known: 'x', layout: {groups: arguments[0]},"
+                " removed: [], added: []})", layout)
+        time.sleep(1.5)
+        self.assertEqual(self.js(ORDER), start)
+        self.assertFalse(self.editing())
+        self.assertEqual(self.js("return document.querySelectorAll('.bdh-toast').length"), 0)
+        self.assertEqual(self.js("return window.__alive"), 1, "the page reloaded under the pop-up")
+        self.assertFalse(AppSetting.objects.filter(key="home_layout").exists())
+        self.js("document.dispatchEvent(new CustomEvent('bdh:alert-close'))")
+        WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return window.__alive") is None)
+
+    # --- Keep mine after apps came and went --------------------------------------------------
+
+    @override_settings(HUB_PLUGINS=_full_homepage_plugins() + (SPEAKERS,))
+    def test_keep_mine_after_an_install_and_an_uninstall_matches_the_saved_tiles(self):
+        from hub import layout_store
+
+        self.admin_home()
+        speakers = next(c.get_attribute("data-tile-id") for c in self.tiles()
+                        if c.get_attribute("data-plugin") == SPEAKERS.id)
+        after = self.moved_draft()
+        # Meanwhile Speakers is uninstalled, New is installed and someone saves elsewhere.
+        # (``_full_homepage_plugins()`` copies the plugins in force, Speakers included.)
+        from django.conf import settings
+        swap = override_settings(HUB_PLUGINS=tuple(
+            s for s in settings.HUB_PLUGINS if s.id != SPEAKERS.id) + (NEWAPP,))
+        swap.enable()
+        try:
+            cfg = self.js("return JSON.parse(document.getElementById('hub-edit-data').textContent)")
+            groups = [{"key": g["key"], "title": g.get("title", ""), "tiles": [dict(t) for t in g["tiles"]]}
+                      for g in cfg["layout"]["groups"]]
+            last = next(g for g in reversed(groups) if g["tiles"])["tiles"][-1]
+            last["size"] = "l" if last["size"] != "l" else "s"
+            layout_store.write(cfg["rev"], {"groups": groups})
+            self.js("window.__alive = 1")
+            self.bar_button("Done").click()
+            sheet = WebDriverWait(self.browser, 10).until(lambda d: d.find_elements(By.CSS_SELECTOR, ".bdh-sheet"))[0]
+            next(b for b in sheet.find_elements(By.CSS_SELECTOR, "button") if b.text.strip() == "Keep my layout").click()
+            # New isn't on this page yet: it reloads to draw it.
+            WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return window.__alive") is None)
+            wait_for_paint(self.browser)
+            WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
+            on_page = [c.get_attribute("data-tile-id") for c in self.tiles()]
+            self.assertIn(NEW_ID, on_page)
+            self.assertNotIn(speakers, on_page)
+            saved = AppSetting.objects.get(key="home_layout").value
+            flat = [t["id"] for g in saved["groups"] for t in g["tiles"]]
+            self.assertIn(NEW_ID, flat)
+            self.assertNotIn(speakers, flat)
+            # My order survived (less the tile that went).
+            order = dict(self.js(ORDER))
+            for key, ids in after:
+                kept = [i for i in ids if i != speakers]
+                self.assertEqual([i for i in order.get(key, []) if i in kept], kept, key)
+            # And the next save is an ordinary one: no conflict.
+            self.browser.execute_script(SPY)
+            again = self.moved_draft()
+            self.bar_button("Done").click()
+            WebDriverWait(self.browser, 10).until(lambda d: not self.editing())
+            self.assertEqual(self.js("return document.querySelectorAll('.bdh-sheet').length"), 0)
+            self.assertEqual([s[1] for s in self.js("return window.__saves")], [200])
+            self.assert_saved(again)
+        finally:
+            swap.disable()
+
+    # --- touch: scrolling and cancelled touches never open the menu ---------------------------
+
+    def test_a_touch_that_scrolls_opens_no_menu_on_the_wall_or_a_phone(self):
+        self.admin_home()
+        self.js("window.__errs = []; window.addEventListener('error', e => window.__errs.push(String(e.message)));")
+        where = ("const v = document.getElementById('hub-view');"
+                 "return [v.scrollLeft, document.body.scrollTop + document.documentElement.scrollTop];")
+        self.browser.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
+        try:
+            for width, height, mobile, axis in ((1200, 800, False, 0), (390, 844, True, 1)):
+                self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+                    "width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile})
+                self.home()
+                WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
+                self.js("window.__errs = []; window.addEventListener('error', e => window.__errs.push(String(e.message)));"
+                        "window.__alive = 1")
+                cell = self.tiles()[0] if axis else next(
+                    c for c in self.tiles() if c.rect["x"] + c.rect["width"] < width - 50)
+                r = cell.rect
+                x, y = r["x"] + r["width"] / 2, r["y"] + r["height"] / 2
+                before = self.js(where)
+                self.touch("touchStart", x, y)
+                for step in range(1, 16):
+                    time.sleep(0.016)
+                    self.touch("touchMove", x - (step * 20 if not axis else 0), y - (step * 20 if axis else 0))
+                time.sleep(0.9)  # past the hold time, finger still down
+                self.assertEqual(self.js("return document.querySelectorAll('.he-menu').length"), 0, width)
+                self.touch("touchEnd")
+                time.sleep(0.4)
+                after = self.js(where)
+                self.assertGreater(after[axis], before[axis] + 20, f"{width} px didn't scroll: {before} -> {after}")
+                self.assertEqual(self.js("return document.querySelectorAll('.he-menu').length"), 0, width)
+                self.assertFalse(self.editing())
+                self.assertEqual(self.js("return [window.__alive, window.__errs]"), [1, []], width)
+        finally:
+            self.browser.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": False})
+            self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+                "width": 1920, "height": 1080, "deviceScaleFactor": 1, "mobile": False})
+
+    def test_a_touch_cancelled_before_the_menu_opens_nothing(self):
+        self.admin_home()
+        self.js("window.__errs = []; window.addEventListener('error', e => window.__errs.push(String(e.message)));"
+                "window.__alive = 1")
+        self.browser.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
+        try:
+            r = self.tiles()[0].rect
+            x, y = r["x"] + r["width"] / 2, r["y"] + r["height"] / 2
+            self.touch("touchStart", x, y)
+            time.sleep(0.3)
+            self.touch("touchCancel")
+            time.sleep(0.8)  # past when the menu would have opened
+            self.assertEqual(self.js("return document.querySelectorAll('.he-menu').length"), 0)
+            self.assertFalse(self.editing())
+            self.assertEqual(self.js("return [window.__alive, window.__errs]"), [1, []])
+            self.assertEqual(self.browser.current_url.rstrip("/"), self.live_server_url)
+            # Nothing was left half-held: the next hold works.
+            self.touch("touchStart", x, y)
+            time.sleep(0.8)
+            self.assertEqual(self.js("return document.querySelectorAll('.he-menu').length"), 1)
+            self.touch("touchEnd")
+            self.assertEqual(self.js("return window.__errs"), [])
+        finally:
+            self.browser.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": False})
+
+    # --- an uninstall belongs to the app, not to the panel that started it ---------------------
+
+    @override_settings(HUB_PLUGINS=_full_homepage_plugins() + (SPEAKERS,))
+    def test_closing_and_reopening_the_panel_shows_the_same_uninstall(self):
+        self.admin_home()
+        AppInstall.objects.create(app_id=SPEAKERS.id, runtime=AppInstall.CONTAINER, port=9150,
+                                  upstream="http://127.0.0.1:9250")
+        self.home()
+        WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
+        self.js(GATE)
+        posts = lambda: self.js("return window.__posts.filter(u => u.includes('/uninstall/')).length")  # noqa: E731
+        state = lambda b: b.get_attribute("data-state")  # noqa: E731
+        button, note = self.uninstall_panel()
+        time.sleep(0.4)
+        self.press(button, 1.9)
+        WebDriverWait(self.browser, 3).until(lambda d: posts() == 1)
+        # Closed while it runs (Escape, then a tap outside), and opened again each time.
+        for close in ("escape", "scrim"):
+            if close == "escape":
+                ActionChains(self.browser).send_keys("\ue00c").perform()
+            else:
+                self.js("document.querySelector('.he-scrim').dispatchEvent(new PointerEvent('pointerdown',"
+                        " {bubbles: true, pointerId: 77}))")
+            WebDriverWait(self.browser, 3).until(lambda d: not d.find_elements(By.CSS_SELECTOR, ".he-menu"))
+            button, note = self.uninstall_panel()
+            time.sleep(0.4)
+            self.assertEqual(state(button), "pending", f"reopened after {close}: not shown as uninstalling")
+            self.assertFalse(note.is_displayed(), "the keep-data note shows while uninstalling")
+            self.press(button, 1.9)
+            time.sleep(0.3)
+            self.assertEqual(posts(), 1, f"a second uninstall was sent after {close}")
+        # It finishes into the panel that is open now.
+        self.js("window.__gate.shift()(200, {ok: true, purged_data: true})")
+        WebDriverWait(self.browser, 3, poll_frequency=0.05).until(lambda d: state(button) == "ok")
+        WebDriverWait(self.browser, 5).until(lambda d: not d.find_elements(
+            By.CSS_SELECTOR, f'.hub-cell[data-plugin="{SPEAKERS.id}"]'))
+        self.assertEqual(posts(), 1)
+
+    @override_settings(HUB_PLUGINS=_full_homepage_plugins() + (SPEAKERS,))
+    def test_an_uninstall_that_ends_with_the_panel_closed_still_lands(self):
+        self.admin_home()
+        AppInstall.objects.create(app_id=SPEAKERS.id, runtime=AppInstall.CONTAINER, port=9150,
+                                  upstream="http://127.0.0.1:9250")
+        self.home()
+        WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
+        self.js(GATE)
+        button, _ = self.uninstall_panel()
+        time.sleep(0.4)
+        self.press(button, 1.9)
+        WebDriverWait(self.browser, 3).until(lambda d: d.execute_script("return window.__posts.length") == 1)
+        ActionChains(self.browser).send_keys("\ue00c").perform()
+        WebDriverWait(self.browser, 3).until(lambda d: not d.find_elements(By.CSS_SELECTOR, ".he-menu"))
+        self.js("window.__gate.shift()(200, {ok: true, purged_data: true})")
+        WebDriverWait(self.browser, 5).until(lambda d: not d.find_elements(
+            By.CSS_SELECTOR, f'.hub-cell[data-plugin="{SPEAKERS.id}"]'))
+        self.assertIn("uninstalled", self.js("return document.querySelector('.bdh-toast').textContent"))
+        self.assertEqual(self.js("return document.querySelectorAll('.he-menu').length"), 0)
+
+    # --- an answer that never finishes arriving is not an answer -----------------------------
+
+    def test_a_save_whose_body_never_arrives_is_checked_not_adopted(self):
+        self.admin_home()
+        after = self.moved_draft()
+        self.js(GATE)
+        self.js("hubEdit._timeouts(1200, 5000)")
+        # The server never got it: the check finds the old layout, so this is a failed save.
+        self.bar_button("Done").click()
+        WebDriverWait(self.browser, 5).until(lambda d: d.execute_script("return window.__gate.length"))
+        self.js("window.__gate.shift()(200, null, true)")
+        WebDriverWait(self.browser, 8).until(lambda d: d.find_elements(By.CSS_SELECTOR, ".bdh-toast.tone-amber"))
+        self.assertTrue(self.editing(), "an unread 200 was taken as saved")
+        self.assertEqual(self.js(ORDER), after)
+        self.assertFalse(AppSetting.objects.filter(key="home_layout").exists())
+        # Done again goes out against the real revision, and saves.
+        self.bar_button("Done").click()
+        WebDriverWait(self.browser, 5).until(lambda d: d.execute_script("return window.__gate.length"))
+        self.js("window.__gate.shift()()")
+        WebDriverWait(self.browser, 10).until(lambda d: not self.editing())
+        self.assert_saved(after)
+
+    def test_a_save_that_landed_but_whose_body_hung_is_confirmed_by_the_check(self):
+        self.admin_home()
+        after = self.moved_draft()
+        self.js(GATE)
+        self.js("hubEdit._timeouts(1200, 5000)")
+        self.bar_button("Done").click()
+        WebDriverWait(self.browser, 5).until(lambda d: d.execute_script("return window.__gate.length"))
+        self.js("window.__gate.shift()(0, null, true)")  # the server saves it; its answer hangs
+        WebDriverWait(self.browser, 8).until(lambda d: not self.editing())
+        self.assert_saved(after)
+        self.assertEqual(self.js("return [...document.querySelectorAll('.bdh-toast.tone-amber')].length"), 0)
+        # What the page kept is the server's real state: the next save isn't refused.
+        self.js("window.__r = null; hubEdit._save(hubEdit._draft()).then(r => window.__r = r.kind)")
+        WebDriverWait(self.browser, 5).until(lambda d: d.execute_script("return window.__gate.length"))
+        self.js("window.__gate.shift()()")
+        WebDriverWait(self.browser, 8).until(lambda d: d.execute_script("return window.__r"))
+        self.assertEqual(self.js("return window.__r"), "ok")
+
+    def test_a_queued_draft_is_not_sent_after_a_conflict(self):
+        self.admin_home()
+        self.js(GATE)
+        self.js("""
+            window.__r = [];
+            const one = hubEdit._draft(), two = JSON.parse(JSON.stringify(one));
+            two[0].tiles.reverse();
+            window.__two = two;
+            hubEdit._save(one).then(r => window.__r.push(r.kind));
+            hubEdit._save(two).then(r => window.__r.push(r.kind));
+        """)
+        WebDriverWait(self.browser, 5).until(lambda d: d.execute_script("return window.__gate.length"))
+        self.assertEqual(self.js("return [window.__posts.length, hubEdit._saving()]"), [1, [True, True]])
+        self.js("window.__gate.shift()(409, {code: 'conflict', rev: 'zzz', known: '',"
+                " layout: {groups: window.__two.map(g => ({key: g.key, title: g.key, tiles: g.tiles.slice(1)}))}})")
+        WebDriverWait(self.browser, 5).until(lambda d: d.execute_script("return window.__r.length") == 2)
+        time.sleep(1.0)
+        self.assertEqual(self.js("return window.__r"), ["conflict", "conflict"])
+        self.assertEqual(self.js("return [window.__posts.length, hubEdit._saving()]"), [1, [False, False]],
+                         "the queued draft was posted against the conflict")
+
+    # --- an idle save's own window, however old the waiting reload is ------------------------
+
+    def test_idle_save_holds_off_a_reload_asked_for_long_ago(self):
+        self.admin_home()
+        after = self.moved_draft()
+        self.js(GATE)
+        self.js("window.__alive = 1; hubEdit.requestReload(); hubEdit._ageReload(31000)")
+        time.sleep(1.2)
+        self.assertEqual(self.js("return window.__alive"), 1, "a reload ran during edit mode")
+        self.js("hubEdit._idle()")
+        self.assertFalse(self.editing())
+        self.assertEqual(self.js("return [window.__gate.length, window.__alive]"), [1, 1])
+        time.sleep(2.5)
+        self.assertEqual(self.js("return window.__alive"), 1,
+                         "a reload older than the bound ran before the idle save landed")
+        self.js("window.__gate.shift()()")
+        WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return window.__alive") is None)
+        self.assert_saved(after)

@@ -242,6 +242,32 @@ class HomeLayoutPageTests(TestCase):
     def saved(self):
         return AppSetting.objects.get(app_id="hub", key="home_layout").value
 
+    def post(self, data):
+        """POST the way the page does: with the revision it was loaded at."""
+        from hub import layout_store
+
+        return self.client.post(self.url, {"rev": layout_store.read()[1], **data})
+
+    def test_stale_revision_is_a_conflict_and_saves_nothing(self):
+        from hub import layout_store
+
+        self.client.force_login(self.staff)
+        layout = {"groups": [{"key": "more", "title": "More", "tiles": [{"id": "hub:lodge", "size": "s"}]}]}
+        self.post({"layout": json.dumps(layout)})
+        old = layout_store.rev_of(None)
+        theirs = {"groups": [{"key": "more", "title": "Theirs", "tiles": [{"id": "hub:lodge", "size": "l"}]}]}
+        response = self.client.post(self.url, {"rev": old, "layout": json.dumps(theirs)})
+        self.assertContains(response, "changed", status_code=409)
+        self.assertEqual(self.saved(), layout)
+        # The page now carries the stored revision, so saving again goes through.
+        self.assertContains(response, f'value="{layout_store.read()[1]}"', status_code=409)
+        response = self.client.post(self.url, {"rev": old, "reset": "1"})
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(self.saved(), layout)
+        # A post without any revision (an old page) is refused too.
+        self.assertEqual(self.client.post(self.url, {"layout": json.dumps(theirs)}).status_code, 409)
+        self.assertEqual(self.saved(), layout)
+
     def test_staff_only(self):
         self.client.force_login(self.guest)
         self.assertEqual(self.client.get(self.url).status_code, 302)
@@ -262,7 +288,7 @@ class HomeLayoutPageTests(TestCase):
                 {"id": "hub:lodge", "size": "s"}, {"id": "nope:x", "size": "m"}, {"id": "hub:lodge", "size": "xl"}]},
             {"key": "more", "title": "More", "tiles": [{"id": "hub:lodge", "size": "l"}]},
         ]}
-        response = self.client.post(self.url, {"layout": json.dumps(layout)})
+        response = self.post({"layout": json.dumps(layout)})
         self.assertRedirects(response, self.url + "?saved=1")
         self.assertEqual(self.saved(), {"groups": [
             {"key": "g-fav", "title": "Favourites", "tiles": [{"id": "hub:lodge", "size": "s"}]},
@@ -285,7 +311,7 @@ class HomeLayoutPageTests(TestCase):
                        {"groups": [group(title="  ")]}, {"groups": [group(title="x" * 41)]},
                        {"groups": [group(tiles=["x"])]}, {"groups": [group(key=f"g{i}") for i in range(13)]}):
             raw = layout if isinstance(layout, str) else json.dumps(layout)
-            response = self.client.post(self.url, {"layout": raw})
+            response = self.post({"layout": raw})
             self.assertEqual(response.status_code, 400, raw)
             self.assertContains(response, " data-dirty>", status_code=400)
         self.assertFalse(AppSetting.objects.exists())
@@ -294,12 +320,31 @@ class HomeLayoutPageTests(TestCase):
         self.assertContains(page, "form.bdhState")
         self.assertNotContains(page, " data-dirty>")
 
+    def test_layout_values_of_the_wrong_type_are_a_400_not_a_500(self):
+        self.client.force_login(self.staff)
+
+        def tiles(*entries):
+            return json.dumps({"groups": [{"key": "more", "title": "More", "tiles": list(entries)}]})
+
+        for raw in (tiles({"id": ["hub:lodge"], "size": "s"}), tiles({"id": {"a": 1}, "size": "s"}),
+                    tiles({"id": 7, "size": "s"}), tiles({"id": None, "size": "s"}), tiles({"size": "s"}),
+                    tiles({"id": "hub:lodge", "size": ["s"]}), tiles({"id": "hub:lodge", "size": {"s": 1}}),
+                    tiles({"id": "hub:lodge"}), tiles({"id": "hub:lodge", "size": 1}),
+                    json.dumps({"groups": [{"key": ["more"], "title": "More", "tiles": []}]}),
+                    json.dumps({"groups": [{"key": "more", "title": ["More"], "tiles": []}]}),
+                    json.dumps({"groups": [{"key": "more", "title": "More", "tiles": {"id": "hub:lodge"}}]}),
+                    json.dumps({"groups": {"key": "more"}}), json.dumps({"groups": "more"}), "null", "7"):
+            with self.subTest(raw):
+                response = self.post({"layout": raw})
+                self.assertEqual(response.status_code, 400, raw)
+        self.assertFalse(AppSetting.objects.exists())
+
     def test_reset_deletes_layout(self):
         self.client.force_login(self.staff)
-        self.client.post(self.url, {"layout": json.dumps(
+        self.post({"layout": json.dumps(
             {"groups": [{"key": "more", "title": "More", "tiles": [{"id": "hub:lodge", "size": "s"}]}]})})
         self.assertContains(self.client.get(self.url), 'name="reset"')
-        self.assertRedirects(self.client.post(self.url, {"reset": "1"}), self.url + "?saved=1")
+        self.assertRedirects(self.post({"reset": "1"}), self.url + "?saved=1")
         self.assertFalse(AppSetting.objects.exists())
 
 
