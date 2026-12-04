@@ -361,11 +361,22 @@ def _restore(record, before, *, reput):
 
 def set_permissions(app_id, permissions):
     """Grant ``app_id`` exactly ``permissions`` (only ones it asks for)."""
+    from . import shares
+
     record = AppInstall.objects.get(app_id=app_id)
+    before = contracts.readable(record)
     record.granted_permissions = _grantable(_narrow(record.requested_permissions or [], permissions))
     record.save(update_fields=["granted_permissions", "updated"])
     remote.installs_changed()
+    transaction.on_commit(lambda: _reads_changed(shares, app_id, before))
     return record
+
+
+def _reads_changed(shares, app_id, before):
+    try:
+        shares.reads_changed(app_id, before)
+    except Exception:
+        log.exception("couldn't notify %s of its changed reads", app_id)
 
 
 def finish(app_id, timeout=INSTALL_TIMEOUT):
