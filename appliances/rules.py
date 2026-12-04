@@ -39,14 +39,35 @@ def noun(appliance):
     return NOUNS.get(appliance.type.split("/")[0], "appliance")
 
 
-def local_hhmm(dt):
+def _local_tz():
     from bdh_sdk.location import tzinfo
 
     try:
-        tz = tzinfo()
+        return tzinfo()
     except Exception:  # noqa: BLE001 - no location set: UTC
-        tz = dt_timezone.utc
-    return timezone.localtime(dt, tz).strftime("%H:%M")
+        return dt_timezone.utc
+
+
+def local_hhmm(dt):
+    return timezone.localtime(dt, _local_tz()).strftime("%H:%M")
+
+
+def local_when(dt, now=None):
+    """``dt`` in the hub's time zone: "14:05" today, "yesterday 14:05", else "Tue Dec 1, 14:05"."""
+    tz = _local_tz()
+    local = timezone.localtime(dt, tz)
+    today = timezone.localtime(now or timezone.now(), tz).date()
+    hhmm = local.strftime("%H:%M")
+    days = (today - local.date()).days
+    if days == 0:
+        return hhmm
+    if days == 1:
+        return f"yesterday {hhmm}"
+    return f"{local.strftime('%a %b')} {local.day}, {hhmm}"
+
+
+def role_label(role):
+    return role.replace("_", " ")
 
 
 @dataclass
@@ -86,7 +107,11 @@ def _spec(mapping):
 
 
 def stale_roles(mapping, now_ts):
-    """Required, bound roles not heard from within their freshness: ``[(role, last_ok_epoch|None)]``."""
+    """Required, bound roles not current within their freshness: ``[(role, last_current_epoch|None)]``.
+
+    A role was last current when it last changed, or, while a live stream had it, when that stream
+    was last alive (an unchanged state is current while the stream is up).
+    """
     spec = _spec(mapping)
     if spec is None:
         return []
@@ -96,13 +121,11 @@ def stale_roles(mapping, now_ts):
         if not r.required or role not in (mapping.roles or {}):
             continue
         seen = (mapping.role_seen or {}).get(role) or {}
-        at = seen.get("at")
-        last = at or 0.0
+        last = seen.get("at") or 0.0
         if seen.get("ok") and mapping.alive_at:
-            # A live stream only sends changes: while it's up, an unchanged state is current.
             last = max(last, mapping.alive_at)
         if now_ts - max(last, approved) > spec.freshness_for(role):
-            out.append((role, at))
+            out.append((role, last or None))
     return out
 
 
@@ -146,7 +169,7 @@ def conditions(appliance, now):
             severity = ap.PROBLEM if now - down >= OFFLINE_PROBLEM_AFTER else ap.CHECK
             conds[ap.OFFLINE] = Condition(
                 ap.OFFLINE, severity,
-                f"Offline since {local_hhmm(down)}: its board and Home Assistant are both unreachable.",
+                f"Offline since {local_when(down, now)}: its board and Home Assistant are both unreachable.",
                 source_key=key)
         else:
             stale = stale_roles(mapping, now.timestamp())
@@ -154,8 +177,9 @@ def conditions(appliance, now):
                 last = [at for _role, at in stale if at]
                 since = _since(min(last) if last else None, mapping.approved_at)
                 conds[ap.STALE] = Condition(
-                    ap.STALE, ap.CHECK, f"Offline since {local_hhmm(since)}.",
-                    text="No fresh reading for: " + ", ".join(role for role, _at in stale), source_key=key)
+                    ap.STALE, ap.CHECK, f"No fresh readings since {local_when(since, now)}.",
+                    text="Not heard from: " + ", ".join(role_label(role) for role, _at in stale) + ".",
+                    source_key=key)
     else:
         values = list(CurrentValue.objects.filter(appliance=appliance))
         if not values:
@@ -166,7 +190,7 @@ def conditions(appliance, now):
             newest = max(v.observed_at for v in values)
             if (now - newest).total_seconds() > PUSH_FRESHNESS:
                 conds[ap.STALE] = Condition(ap.STALE, ap.CHECK,
-                                            f"Offline since {local_hhmm(newest)}.")
+                                            f"No fresh readings since {local_when(newest, now)}.")
     by_family = {}
     for s in ActiveSignal.objects.filter(appliance=appliance):
         by_family.setdefault(s.family, []).append(s)
@@ -366,7 +390,7 @@ def _settle_parents(now):
 
 
 def history_headline(down):
-    return (f"Not recording appliance history since {local_hhmm(down)}: its database is unreachable. "
+    return (f"Not recording appliance history since {local_when(down)}: its database is unreachable. "
             f"Live status is unaffected.")
 
 

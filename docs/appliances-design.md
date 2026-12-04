@@ -467,7 +467,8 @@ and every delivery belong to the hub.
 - **Freshness first.** Every mapped sensor has an expected cadence: its heartbeat, or HA's
   `last_reported`.
   - A required sensor that's stale or unavailable makes the verdict `unknown` and opens a
-    *check* incident "Offline since 14:05".
+    *check* incident "No fresh readings since 14:05" (the time it was last current; with the date
+    when that wasn't today), naming the silent sensors.
   - Stale data never counts as good and never authorizes a write.
 - **Deterministic floor.** Alarm codes decode through the pack's catalogue:
   `{class: reminder | warning | fault, meaning, action, howto?}`.
