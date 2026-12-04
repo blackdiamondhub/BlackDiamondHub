@@ -412,6 +412,16 @@ Each new revision is delivered as the event `_shares/<provider>/<name>` to the
 provider and its granted readers only; apps can't publish `_` topics. Grants
 are made on the provider's Settings → Apps page (Sharing card) and are
 dropped when either app is uninstalled.
+
+Typed datasets ("contracts", `broker/contracts/`, e.g. `calendar.upcoming/1`)
+are `application/json` shares declared with `contract`. Only the contract's
+allowed providers may publish one; each revision is validated strictly
+against the contract's schema (unknown fields rejected), and a provider may
+publish it at most once a minute (`rate_limited`). An app reads a contract by
+asking for the permission `reads:<contract>` in its catalog entry; personal
+contracts start off on the install and update screens. ShareGrant never
+applies to contract shares. `shares.list` returns `contract` and `rev` per
+share plus the caller's granted `reads`; `shares.open` accepts `if_rev`.
 ## Deploying a hub server
 
 A hub server is an Ubuntu VM running the compose stack (hub,

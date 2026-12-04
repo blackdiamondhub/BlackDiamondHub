@@ -16,8 +16,8 @@
     {% for p in perms %}
     <label class="hst-row ap-perm">
         <i class="fa-solid {{ p.icon }}" aria-hidden="true"></i>
-        <div class="lbl"><b>{{ p.title }}</b>{% if p.detail %}<small>{{ p.detail }}</small>{% endif %}</div>
-        <span class="hst-tog"><input type="checkbox" name="perm" value="{{ p.value }}" checked aria-label="{{ p.title }}"><span></span></span>
+        <div class="lbl"><b>{{ p.title }}</b>{% if p.detail %}<small>{{ p.detail }}</small>{% endif %}{% include 'hub_settings/_perm_read.html' %}</div>
+        <span class="hst-tog"><input type="checkbox" name="perm" value="{{ p.value }}"{% if p.on %} checked{% endif %}{% if p.grantable == False %} disabled{% endif %} aria-label="{{ p.title }}"><span></span></span>
     </label>
     {% empty %}
     <div class="hst-row"><div class="lbl"><small>This app doesn't ask for any permissions.</small></div></div>
@@ -53,6 +53,15 @@
     </a>
     {% endif %}
 </section>
+{% if readers %}
+<section class="hst-card" id="ap-readers">
+    <h3>Apps that read from it</h3>
+    {% for r in readers %}
+    {% for name in r.granted %}<div class="hst-row ap-perm"><i class="fa-solid fa-database" aria-hidden="true"></i><div class="lbl"><b>{{ name }} will be able to read: {{ r.title }}</b><small>You can turn this off on {{ name }}'s page in Settings › Apps.</small></div></div>{% endfor %}
+    {% for name in r.declined %}<div class="hst-row ap-perm"><i class="fa-solid fa-database" aria-hidden="true" style="opacity:.5"></i><div class="lbl"><b>{{ name }} asked to read this; it's off</b><small>{{ r.title|capfirst }}. Turn it on in Settings › Apps › {{ name }}.</small></div></div>{% endfor %}
+    {% endfor %}
+</section>
+{% endif %}
 {% if changelog %}<section class="hst-card"><h3>What's new</h3><div class="hst-row"><div class="lbl"><small>{{ changelog|linebreaksbr }}</small></div></div></section>{% endif %}
 <div style="display:flex;align-items:center;gap:16px">
     <button class="hst-btn" type="submit"{% if not enabled or not fits or no_ha %} disabled{% endif %}><i class="fas fa-download" aria-hidden="true"></i> Install</button>

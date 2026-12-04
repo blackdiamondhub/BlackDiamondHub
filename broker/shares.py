@@ -5,10 +5,16 @@ immutable revisions, each one main file plus image attachments, stored as
 blobs in the database. Consumers read it with ``shares.open`` once the admin
 has granted them (Settings → Apps → <provider> → Sharing). See the broker ops
 in broker/rpc.py and the attachment view in broker/views.py.
+
+A share that declares a ``contract`` (broker/contracts) is a typed dataset: an
+``application/json`` main file validated against the contract when published,
+only by its allowed providers, and read by every app granted the permission
+``reads:<contract>``. Those are never authorised through ``ShareGrant``.
 """
 import base64
 import hashlib
 import io
+import json
 import logging
 import re
 from datetime import timedelta
@@ -17,7 +23,7 @@ from django.db import IntegrityError, transaction
 from django.db.models import Sum
 from django.utils import timezone
 
-from . import catalog
+from . import catalog, contracts
 from .models import AppInstall, ShareBlob, ShareGrant, ShareRevision
 
 log = logging.getLogger(__name__)
@@ -39,8 +45,11 @@ KEEP = 2
 PENDING_FOR = timedelta(hours=1)
 
 CALENDAR = "text/calendar"
+JSON = "application/json"
 IMAGES = {"image/jpeg": "JPEG", "image/png": "PNG", "image/webp": "WEBP"}
-TYPES = frozenset({CALENDAR, *IMAGES})
+TYPES = frozenset({CALENDAR, JSON, *IMAGES})
+# At most one publish of a contract share per this long (the SDK coalesces).
+PUBLISH_EVERY = timedelta(seconds=60)
 
 
 class ShareError(Exception):
@@ -68,12 +77,18 @@ def declared(manifest):
         if not isinstance(entry, dict):
             continue
         name, mime, title = entry.get("name"), entry.get("type"), entry.get("title")
+        contract = entry.get("contract")
         if (not isinstance(name, str) or not NAME_RE.fullmatch(name) or name in seen
                 or not isinstance(mime, str) or not MIME_RE.fullmatch(mime)
                 or not isinstance(title, str) or not 1 <= len(title) <= MAX_TITLE):
             continue
+        # Contract shares are JSON, and JSON only travels in contract shares.
+        if contract is not None and (not isinstance(contract, str) or not contracts.ID_RE.match(contract)):
+            continue
+        if (contract is None) == (mime == JSON):
+            continue
         seen.add(name)
-        out.append({"name": name, "type": mime, "title": title})
+        out.append({"name": name, "type": mime, "title": title, "contract": contract})
     return out
 
 
@@ -140,7 +155,14 @@ def put_blob(owner, mime, data):
     if stored:
         raise ShareError("invalid", f"already stored as {stored}")
     width = height = None
-    if mime == CALENDAR:
+    if mime == JSON:
+        if len(data) > contracts.MAX_BYTES:
+            raise ShareError("too_large", f"application/json is at most {contracts.MAX_BYTES} bytes")
+        try:
+            json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            raise ShareError("invalid", "application/json must be valid UTF-8 JSON") from None
+    elif mime == CALENDAR:
         if len(data) > MAX_CALENDAR:
             raise ShareError("too_large", f"text/calendar is at most {MAX_CALENDAR} bytes")
         try:
@@ -186,6 +208,16 @@ def publish(install, name, main, attachments, expected_revision):
         raise ShareError("invalid", "attachments must be an object")
     if len(attachments) > MAX_ATTACHMENTS:
         raise ShareError("invalid", f"at most {MAX_ATTACHMENTS} attachments")
+    contract = None
+    if share["contract"]:
+        contract = contracts.get(share["contract"])
+        if contract is None:
+            raise ShareError("invalid", f"this hub has no contract {share['contract']}")
+        # The publisher is whoever the install token says, never the payload.
+        if not contract.allows(install.app_id):
+            raise ShareError("forbidden", f"{install.app_id} isn't an allowed provider of {contract.id}")
+        if attachments:
+            raise ShareError("invalid", "contract shares have no attachments")
     for key, sha in attachments.items():
         if not KEY_RE.fullmatch(key):
             raise ShareError("invalid", f"bad attachment key {key!r}")
@@ -195,6 +227,11 @@ def publish(install, name, main, attachments, expected_revision):
                                           or not isinstance(expected_revision, int)):
         raise ShareError("invalid", "expected_revision must be an integer or null")
     owner = install.app_id
+    if contract is not None:
+        last = latest(owner, name)
+        if last is not None and last.created > timezone.now() - PUBLISH_EVERY:
+            raise ShareError("rate_limited", f"{name} was published less than "
+                                             f"{int(PUBLISH_EVERY.total_seconds())} s ago")
     try:
         with transaction.atomic():
             wanted = {main, *attachments.values()}
@@ -204,6 +241,11 @@ def publish(install, name, main, attachments, expected_revision):
             blob = blobs.get(main)
             if blob is None or blob.mime != share["type"]:
                 raise ShareError("invalid", f"main must be one of your own {share['type']} blobs")
+            if contract is not None:
+                try:
+                    contracts.check(contract, bytes(blob.data))
+                except ValueError as exc:
+                    raise ShareError("invalid", f"doesn't match {contract.id}: {exc}") from None
             for key, sha in attachments.items():
                 att = blobs.get(sha)
                 if att is None or att.mime not in IMAGES:
@@ -213,17 +255,21 @@ def publish(install, name, main, attachments, expected_revision):
             if expected_revision is not None and expected_revision != number:
                 raise ShareError("invalid", f"conflict: the share is at revision {number}, "
                                             f"not {expected_revision}")
-            ShareRevision.objects.create(provider=owner, name=name, revision=number + 1, main_sha=blob,
-                                         attachments=dict(attachments))
+            row = ShareRevision.objects.create(provider=owner, name=name, revision=number + 1, main_sha=blob,
+                                               attachments=dict(attachments))
     except IntegrityError:
         raise ShareError("invalid", "conflict: another publish of this share won") from None
     revision = number + 1
 
     def after():
         try:
-            recipients = [owner, *ShareGrant.objects.filter(provider=owner, name=name)
-                          .exclude(consumer=owner).values_list("consumer", flat=True)]
-            events_bridge.notify_share(owner, name, revision, recipients)
+            if contract is not None:
+                recipients = [owner, *readers(contract, owner)]
+                events_bridge.notify_share(owner, name, revision, recipients, contract.id, row.pk)
+            else:
+                recipients = [owner, *ShareGrant.objects.filter(provider=owner, name=name)
+                              .exclude(consumer=owner).values_list("consumer", flat=True)]
+                events_bridge.notify_share(owner, name, revision, recipients)
         except Exception:
             log.exception("couldn't notify consumers of %s/%s", owner, name)
         try:
@@ -243,37 +289,87 @@ def _installs():
     return {i.app_id: i for i in AppInstall.objects.all()}
 
 
+def may_read(consumer, provider, share):
+    """Whether install ``consumer`` may read ``provider``'s contract ``share``:
+    it holds ``reads:<contract>`` and ``provider`` is an allowed provider."""
+    contract = contracts.get(share.get("contract")) if share else None
+    return (contract is not None and contract.allows(provider)
+            and contract.id in contracts.readable(consumer))
+
+
+def readers(contract, provider, installs=None):
+    """The installed apps (but ``provider``) that may read ``provider``'s ``contract``."""
+    if not contract.allows(provider):
+        return []
+    installs = _installs() if installs is None else installs
+    return sorted(app_id for app_id, i in installs.items()
+                  if app_id != provider and contract.id in contracts.readable(i))
+
+
+def _contract_pairs(install, installs):
+    """``(provider, name)`` of every contract share ``install`` may read."""
+    wanted = contracts.readable(install)
+    if not wanted:
+        return set()
+    out = set()
+    for provider, other in installs.items():
+        if provider == install.app_id:
+            continue
+        for share in declared(other.manifest):
+            if share["contract"] in wanted and may_read(install, provider, share):
+                out.add((provider, share["name"]))
+    return out
+
+
 def list_for(install):
-    """The caller's own shares plus the ones granted to it."""
+    """The caller's own shares, the file shares granted to it and the contract
+    datasets its ``reads:`` permissions cover."""
     installs = _installs()
     pairs = {(install.app_id, s["name"]) for s in declared(install.manifest)}
     pairs |= set(ShareGrant.objects.filter(consumer=install.app_id).values_list("provider", "name"))
+    pairs |= _contract_pairs(install, installs)
     out = []
     for provider, name in sorted(pairs):
         share = declaration(installs.get(provider), name)
         if share is None:
             continue
+        # A ShareGrant never authorises a contract share.
+        if share["contract"] and provider != install.app_id and not may_read(install, provider, share):
+            continue
         rev = latest(provider, name)
         out.append({"provider": provider, "provider_title": catalog.display_name(installs[provider]),
                     "name": name, "title": share["title"], "type": share["type"],
-                    "revision": rev.revision if rev else 0, "updated": rev.created if rev else None})
+                    "contract": share["contract"], "revision": rev.revision if rev else 0,
+                    "rev": rev.pk if rev else 0, "updated": rev.created if rev else None})
     return out
 
 
-def open_share(install, provider, name, if_revision):
+def _token(value, name):
+    if value is not None and (isinstance(value, bool) or not isinstance(value, int)):
+        raise ShareError("invalid", f"{name} must be an integer or null")
+
+
+def open_share(install, provider, name, if_revision, if_rev=None):
     if not isinstance(provider, str) or not isinstance(name, str):
         raise ShareError("invalid", "provider and name must be strings")
-    if if_revision is not None and (isinstance(if_revision, bool) or not isinstance(if_revision, int)):
-        raise ShareError("invalid", "if_revision must be an integer or null")
-    if provider != install.app_id and not granted(install.app_id, provider, name):
-        raise ShareError("forbidden", f"{provider}/{name} isn't shared with {install.app_id}")
+    _token(if_revision, "if_revision")
+    _token(if_rev, "if_rev")
     share = declaration(AppInstall.objects.filter(app_id=provider).first(), name)
+    if provider != install.app_id:
+        if share is not None and share["contract"]:
+            allowed = may_read(install, provider, share)
+        else:
+            # Gone providers answer not_found to apps that could read datasets at all.
+            allowed = granted(install.app_id, provider, name) or (share is None and contracts.readable(install))
+        if not allowed:
+            raise ShareError("forbidden", f"{provider}/{name} isn't shared with {install.app_id}")
     rev = latest(provider, name) if share else None
     if rev is None:
         raise ShareError("not_found", f"no share {provider}/{name}")
-    if if_revision == rev.revision:
-        return {"revision": rev.revision, "not_modified": True}
-    return {"revision": rev.revision, "type": share["type"], "title": share["title"],
+    if if_rev == rev.pk or (if_rev is None and if_revision == rev.revision):
+        return {"revision": rev.revision, "rev": rev.pk, "not_modified": True}
+    return {"revision": rev.revision, "rev": rev.pk, "type": share["type"], "title": share["title"],
+            "contract": share["contract"],
             "data_b64": base64.b64encode(bytes(rev.main_sha.data)).decode("ascii"),
             "attachments": {k: attachment_path(sha) for k, sha in (rev.attachments or {}).items()}}
 

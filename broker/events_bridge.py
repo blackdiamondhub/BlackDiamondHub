@@ -239,12 +239,15 @@ def _deliver(app_id, topic, data, at):
     _executor().submit(_send, app_id, payload)
 
 
-def notify_share(provider, name, revision, recipients):
-    """Tell ``recipients`` (the provider and its granted consumers) about a new
+def notify_share(provider, name, revision, recipients, contract=None, rev=None):
+    """Tell ``recipients`` (the provider and its granted consumers, or for a
+    contract share every app holding ``reads:<contract>``) about a new
     revision. The hub's own ``_shares/...`` topics skip the bus, so no other
     app can see them, whatever it subscribed to."""
     topic = f"_shares/{provider}/{name}"
     data = {"provider": provider, "name": name, "revision": revision}
+    if contract:
+        data.update(contract=contract, rev=rev)
     for app_id in dict.fromkeys(recipients):
         _deliver(app_id, topic, data, time.time())
 

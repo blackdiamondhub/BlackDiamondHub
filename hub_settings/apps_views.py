@@ -18,7 +18,7 @@ from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.http import require_POST
 
-from broker import catalog, grants, jobs, services, shares, supervisor
+from broker import catalog, contracts, grants, jobs, services, shares, supervisor
 from broker.models import AppInstall, AuditEntry, ShareBlob, ShareGrant
 from hub.modes import plugins
 
@@ -59,8 +59,14 @@ NETWORK_INFO = {
 }
 
 
-def describe(permission):
-    """``{icon, title, detail}`` for a permission string."""
+def describe(permission, reads=None):
+    """``{icon, title, detail}`` for a permission string.
+
+    A ``reads:<contract>`` also gets ``why`` (from ``reads``, the app's
+    ``{contract: why}``), ``provided`` (who provides it here), ``personal``
+    and ``grantable``."""
+    if contracts.is_read(permission):
+        return _describe_read(permission, reads or {})
     for prefix, icon, title, detail in PERMISSIONS:
         if permission == prefix or (prefix.endswith(":") and permission.startswith(prefix)):
             if detail is None:
@@ -68,6 +74,62 @@ def describe(permission):
                 detail = "everything" if rest in ("*", "#") else rest
             return {"icon": icon, "title": title, "detail": detail}
     return {"icon": "fa-key", "title": permission, "detail": ""}
+
+
+def _providers(contract):
+    """"Currently provided by: …" for the installed allowed providers of ``contract``."""
+    names = [_app_name(r) for r in AppInstall.objects.filter(app_id__in=contract.allowed_providers)
+             .order_by("app_id")]
+    return f"Currently provided by: {', '.join(names)}" if names else "No app provides this yet."
+
+
+def _describe_read(permission, reads):
+    cid = contracts.contract_of(permission) or permission[len(contracts.READS):]
+    contract = contracts.get(cid)
+    why = reads.get(cid) or ""
+    if contract is None:
+        return {"icon": "fa-database", "title": f"Read {cid}", "why": why, "personal": False,
+                "detail": "This hub doesn't know this kind of data, so it can't be turned on.",
+                "provided": "", "grantable": False}
+    return {"icon": "fa-database", "title": "Read " + contract.title[:1].lower() + contract.title[1:],
+            "detail": contract.description, "why": why, "provided": _providers(contract),
+            "personal": contract.sensitivity == contracts.PERSONAL, "grantable": True}
+
+
+def _reads_of(record=None, entry=None):
+    """``{contract: why}`` from a catalog entry and/or an install's manifest."""
+    out = contracts.manifest_reads(record.manifest) if record is not None else {}
+    out.update({k: v for k, v in contracts.manifest_reads(entry).items() if v})
+    return out
+
+
+def _perm_rows(permissions, reads, on=None):
+    """Permission rows for the install and update screens: personal reads and
+    reads this hub can't grant start off."""
+    rows = []
+    for p in permissions:
+        d = describe(p, reads)
+        checked = on(p) if on else (d.get("grantable", True) and not d.get("personal"))
+        rows.append({"value": p, "on": checked and d.get("grantable", True), **d})
+    return rows
+
+
+def _readers_of_provider(app_id):
+    """For a provider: ``[{contract, title, granted: [names], declined: [names]}]`` of
+    the installed apps asking to read a contract ``app_id`` may provide."""
+    out = []
+    installs = [r for r in AppInstall.objects.exclude(app_id=app_id).order_by("app_id")]
+    for contract in contracts.REGISTRY.values():
+        if not contract.allows(app_id):
+            continue
+        perm = contracts.permission(contract.id)
+        asked = [r for r in installs if perm in (r.requested_permissions or ())]
+        if not asked:
+            continue
+        out.append({"contract": contract.id, "title": contract.title[:1].lower() + contract.title[1:],
+                    "granted": [_app_name(r) for r in asked if perm in r.grants],
+                    "declined": [_app_name(r) for r in asked if perm not in r.grants]})
+    return out
 
 
 def _short(permissions):
@@ -334,7 +396,7 @@ def store_app(request, app_id):
         if no_ha:
             messages.error(request, NO_HA)
             return redirect("hub_settings_store_app", app_id)
-        chosen = [p for p in request.POST.getlist("perm") if p in want["permissions"]]
+        chosen = [p for p in request.POST.getlist("perm") if p in want["permissions"] and contracts.grantable(p)]
         try:
             # The sheet shows local network as required, so installing is the admin's LAN grant.
             services.install(app_id, entry["version"], permissions=chosen,
@@ -348,7 +410,8 @@ def store_app(request, app_id):
     return _render(request, "hub_settings/store_app.html", "apps", app=meta, app_id=app_id,
                    version=entry["version"], beta=catalog.is_beta(entry),
                    changelog=entry.get("changelog") or "",
-                   perms=[{"value": p, **describe(p)} for p in want["permissions"]],
+                   perms=_perm_rows(want["permissions"], _reads_of(entry=entry)),
+                   readers=_readers_of_provider(app_id),
                    network=NETWORK_INFO.get(want["network"]), lan=want["network"] == "lan",
                    companions=want["companions"], fits=_fits(entry), no_room=NO_ROOM,
                    memory_mb=entry.get("memory_mb") or DEFAULT_MEMORY_MB,
@@ -386,18 +449,43 @@ def manage(request, app_id):
     spec = _spec(app_id)
     job = jobs.get(app_id)
     granted = set(record.granted_permissions or ())
+    reads = _reads_of(record, _catalog_entry(app_id, record.version, data))
     settings_url = _settings_url(spec) if spec else ""
     return _render(request, "hub_settings/app_manage.html", "apps", app=row, record=record,
                    appliances=[a.name for a in record.appliances.order_by("name")],
                    job=job, error=(live.get("error") if live.get("status") == "failed" else ""),
                    logs=logs, settings_url=settings_url,
-                   perms=[{"value": p, "on": p in granted, **describe(p)}
-                          for p in record.requested_permissions or ()],
+                   perms=_perm_rows(record.requested_permissions or (), reads, on=lambda p: p in granted),
+                   granted=sorted(granted & set(record.requested_permissions or ())),
+                   reads_lines=_reads_lines(record, granted), read_by=_read_by(record),
                    summary=_short([p for p in record.requested_permissions or () if p in granted]),
                    network=NETWORK_INFO.get(record.approved_network),
                    changelog=_changelog(record, data),
                    sharing=_sharing(record), receives=_receives(record),
                    review=_review(record, data), done=_done(record, job, settings_url))
+
+
+def _reads_lines(record, granted):
+    """The consumer's granted contract reads, for "Reads: …" lines with Revoke."""
+    out = []
+    for p in record.requested_permissions or ():
+        contract = contracts.get(contracts.contract_of(p))
+        if contract is not None and p in granted:
+            out.append({"value": p, "title": contract.title})
+    return out
+
+
+def _read_by(record):
+    """``[{title, apps: [names], text}]``: who reads the contracts ``record`` provides."""
+    installs = {r.app_id: r for r in AppInstall.objects.all()}
+    out = []
+    for contract in contracts.REGISTRY.values():
+        names = [_app_name(installs[a]) for a in shares.readers(contract, record.app_id, installs)]
+        if names:
+            what = contract.title[:1].lower() + contract.title[1:]
+            out.append({"title": contract.title, "apps": names,
+                        "text": " ".join(f"{n} reads {what} from this app." for n in names)})
+    return out
 
 
 def _review(record, data):
@@ -409,7 +497,8 @@ def _review(record, data):
     if not extra:
         return None
     want = services.requested(entry)
-    items = [{**describe(p), "new": True} for p in extra.get("permissions", ())]
+    items = [{**row, "new": True, "read": contracts.is_read(row["value"])}
+             for row in _perm_rows(extra.get("permissions", ()), _reads_of(record, entry))]
     net = NETWORK_INFO.get(want["network"])
     if "network" in extra and net:
         items.append({"icon": net[0], "title": net[1], "detail": net[2], "new": True})
@@ -448,7 +537,8 @@ def _mb(size):
 
 def _sharing(record):
     """The Sharing card: each share ``record`` declares, with a checkbox per app."""
-    declared = shares.declared(record.manifest)
+    # Contract shares are granted by the readers' reads: permissions, never here.
+    declared = [s for s in shares.declared(record.manifest) if not s["contract"]]
     if not declared:
         return []
     others = sorted((r for r in AppInstall.objects.filter(runtime=AppInstall.CONTAINER)
@@ -479,7 +569,7 @@ def _receives(record):
             .values_list("provider", "name"):
         install = installs.get(provider)
         share = shares.declaration(install, name)
-        if share:
+        if share and not share["contract"]:
             out.append(f"{share['title']} (from {_app_name(install)})")
     return out
 
@@ -490,7 +580,8 @@ def manage_share_grant(request, app_id):
     """Check or uncheck an app on the Sharing card: grant or revoke one share."""
     record = _record(app_id)
     name, consumer = request.POST.get("share", ""), request.POST.get("consumer", "")
-    if shares.declaration(record, name) is None:
+    share = shares.declaration(record, name)
+    if share is None or share["contract"]:
         raise Http404("no such share")
     if consumer == app_id or not AppInstall.objects.filter(app_id=consumer, runtime=AppInstall.CONTAINER).exists():
         raise Http404("no such app")
@@ -517,8 +608,8 @@ def manage_restart(request, app_id):
     return _back(app_id)
 
 
-def _update(app_id, version, approve):
-    services.update_to(app_id, version, approve=approve)
+def _update(app_id, version, approve, permissions=None):
+    services.update_to(app_id, version, approve=approve, permissions=permissions)
 
 
 @staff_page
@@ -534,9 +625,18 @@ def manage_update(request, app_id):
     extra = services.widened(record, entry)
     if extra and request.POST.get("approve") != "1":
         return _back(app_id)  # the app page opens with the review card
+    new = list(extra.get("permissions", ()))
+    permissions = None
+    if extra and any(contracts.is_read(p) for p in new):
+        # Reads are ticked one by one on the review card; unticked ones are declined.
+        ticked = set(request.POST.getlist("perm"))
+        off = {p for p in new if contracts.is_read(p) and (p not in ticked or not contracts.grantable(p))}
+        new = [p for p in new if p not in off]
+        permissions = sorted((set(record.granted_permissions or ()) | set(new)) - off)
     info = {"version": entry["version"], "approved": bool(extra),
-            "added": [describe(p)["title"] for p in extra.get("permissions", ())]}
-    if not jobs.start(app_id, "Updating", _update, app_id, entry["version"], bool(extra), info=info):
+            "added": [describe(p)["title"] for p in new]}
+    if not jobs.start(app_id, "Updating", _update, app_id, entry["version"], bool(extra), permissions,
+                      info=info):
         messages.info(request, "Something is already running for this app.")
     elif to_list:
         messages.success(request, f"Updating {_app_name(record)} to v{entry['version']}.")

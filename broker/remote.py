@@ -270,6 +270,23 @@ def call_hook(app_id, hook, timeout=HOOK_TIMEOUT, *, wake=True, **args):
         raise RemoteError(f"{app_id} {hook}: bad reply") from exc
 
 
+def _requested(install, manifest):
+    """The manifest's permissions, minus contract reads a catalog app's
+    approved catalog entry doesn't ask for (logged; they'd grant nothing anyway)."""
+    from . import contracts
+
+    asked = sorted({p for p in manifest.get("permissions") or () if isinstance(p, str)})
+    if not install.is_container:
+        return asked
+    catalog_asked = set(install.requested_permissions or ())
+    extra = {p for p in asked if contracts.is_read(p) and p not in catalog_asked}
+    extra |= {contracts.permission(c) for c in contracts.manifest_reads(manifest)} - catalog_asked
+    if extra:
+        log.warning("%s: ignoring reads its catalog entry doesn't ask for: %s", install.app_id,
+                    ", ".join(sorted(extra)))
+    return [p for p in asked if p not in extra]
+
+
 def fetch_manifest(install, timeout=MANIFEST_TIMEOUT, wake=True):
     """Fetch and save ``install``'s manifest; returns it (raises RemoteError)."""
     from .models import AppInstall
@@ -290,7 +307,7 @@ def fetch_manifest(install, timeout=MANIFEST_TIMEOUT, wake=True):
     fields = {
         "manifest": manifest,
         "manifest_fetched_at": now,
-        "requested_permissions": sorted(p for p in manifest.get("permissions") or () if isinstance(p, str)),
+        "requested_permissions": _requested(install, manifest),
     }
     for name in ("network", "lifecycle"):
         if isinstance(manifest.get(name), str):
