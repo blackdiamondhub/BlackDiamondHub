@@ -1,11 +1,15 @@
 import asyncio
+import threading
+import time
 import types
+from datetime import timedelta
 from unittest import mock
 
 from django.test import SimpleTestCase, TestCase
+from django.utils import timezone
 
 from bdh_sdk import appliances as ap
-from appliances import worker
+from appliances import rules, worker
 
 from .base import appliance, approved_mapping, connector_install
 
@@ -27,6 +31,8 @@ class FakeClient:
 
     def __init__(self, fail=False):
         self.fail = fail
+        self.hang = False
+        self.probes = 0
         self.on_state = None
         self.on_stop = None
         self.connected = asyncio.Event()
@@ -44,6 +50,9 @@ class FakeClient:
         self.on_state = on_state
 
     async def device_info(self):
+        self.probes += 1
+        if self.hang:  # a half-open link: the request goes nowhere
+            await asyncio.Event().wait()
         return types.SimpleNamespace(
             name="econet-hpwh", model="esp32-s3-devkitc-1", project_name="esphome-econet.esphome-econet",
             project_version="v3.0.2", esphome_version="2025.7.4", friendly_name="Water Heater",
@@ -107,7 +116,8 @@ class StartupTests(SimpleTestCase):
             self.assertEqual(start.called, runs, process)
 
 
-@mock.patch.multiple(worker, DEBOUNCE=0.02, HEARTBEAT=0.05, BACKOFF=(0.05,), FALLBACK_AFTER=60)
+@mock.patch.multiple(worker, DEBOUNCE=0.02, HEARTBEAT=0.05, BACKOFF=(0.05,), FALLBACK_AFTER=60, SETTLE=0.2,
+                     PROBE_EVERY=0.02, PROBE_TIMEOUT=0.05)
 class RunnerTests(TestCase):
     def setUp(self):
         heater = appliance(connector_install())
@@ -120,7 +130,7 @@ class RunnerTests(TestCase):
             "entity_id": "sensor.econet_hpwh_upper_tank_temperature", "state": "49.5",
             "attributes": {"unit_of_measurement": "°C"}, "last_updated": "2026-01-01T00:00:00+00:00"}}
 
-    def runner(self, fail):
+    def runner(self, fail, write_status=None):
         def factory(host, port, key):
             client = FakeClient(fail=fail[0] if isinstance(fail, list) else fail)
             self.clients.append(client)
@@ -130,7 +140,7 @@ class RunnerTests(TestCase):
             self.mapping, client_factory=factory, clock=lambda: self.now[0],
             decode_apply=lambda snap, source: self.decoded.append((source, snap)),
             ha_states=lambda: self.ha, ha_status=lambda: "connected",
-            write_status=lambda status, evaluate: self.statuses.append(status))
+            write_status=write_status or (lambda status, evaluate: self.statuses.append(status)))
 
     async def until(self, check, timeout=3.0):
         for _ in range(int(timeout / 0.01)):
@@ -212,6 +222,113 @@ class RunnerTests(TestCase):
         self.assertFalse(self.decoded)
         self.assertEqual(self.statuses[-1]["source"], "")
 
+    def test_a_restart_never_looks_stale_to_the_rules(self):
+        # A hub restart: the last runner saved its status 40 s ago; the board's values haven't changed in days.
+        start = time.time()
+        self.now[0] = start
+        days_ago = start - 3 * 86400
+        m = self.mapping
+        m.approved_at = timezone.now() - timedelta(days=5)
+        m.alive_at = start - 40
+        m.role_seen = {"upper_temp": {"at": days_ago, "ok": True}, "alarm": {"at": days_ago, "ok": True}}
+        m.save()
+        stale_at_apply = []
+
+        def write(status, evaluate):
+            self.statuses.append(status)
+            for k, v in status.items():
+                if v is not None or k == "source_down_since":
+                    setattr(m, k, v)
+
+        def decode_apply(snap, source):  # the rules run here, on what was saved
+            self.decoded.append((source, snap))
+            stale_at_apply.append(rules.stale_roles(m, self.now[0]))
+
+        runner = self.runner(False, write_status=write)
+        runner._decode_apply = decode_apply
+
+        async def go():
+            task = asyncio.ensure_future(runner.main())
+            await self.until(lambda: self.clients and self.clients[0].on_state)
+            await asyncio.sleep(0.1)  # the board's first states are still on the way
+            self.clients[0].on_state(State(1, 120.0))
+            self.clients[0].on_state(State(2, "OK"))
+            await self.until(lambda: self.decoded)
+            runner.stop()
+            await asyncio.wait_for(task, 2)
+
+        with mock.patch.object(worker, "HEARTBEAT", 5):  # as in production: readings apply before the next beat
+            asyncio.run(go())
+        self.assertEqual(stale_at_apply[0], [])
+        for status in self.statuses:
+            if status["role_seen"] is not None:
+                self.assertEqual(set(status["role_seen"]), {"upper_temp", "alarm"})
+        first = next(s for s in self.statuses if s["role_seen"] is not None)
+        self.assertEqual(first["source"], ap.ESPHOME)
+        self.assertTrue(first["role_seen"]["upper_temp"]["ok"])
+
+    def test_a_stalled_stream_is_dropped_and_counts_as_down_since_its_last_message(self):
+        fail = [False]
+        runner = self.runner(fail)
+
+        async def go():
+            task = asyncio.ensure_future(runner.main())
+            await self.until(lambda: self.clients and self.clients[0].on_state)
+            client = self.clients[0]
+            client.on_state(State(1, 120.0))
+            client.on_state(State(2, "OK"))
+            await self.until(lambda: runner.sources.esphome_connected)
+            # Quiet but alive (constant values): the probe is answered and the session stays.
+            self.now[0] += 50
+            await self.until(lambda: client.probes >= 2)
+            await self.until(lambda: runner.esphome_rx == self.now[0])
+            self.assertTrue(runner.sources.esphome_connected)
+            self.assertEqual(len(self.clients), 1)
+            last_rx = self.now[0]
+            # Half-open: nothing arrives and the probe goes unanswered.
+            client.hang = True
+            fail[0] = True
+            self.now[0] += 50
+            with self.assertLogs(worker.log, "WARNING") as logs:
+                await self.until(lambda: len(self.clients) >= 2)
+            self.assertIn("stalled", logs.output[0])
+            self.assertFalse(runner.sources.esphome_connected)
+            self.assertEqual(runner.sources.esphome_down_since, last_rx)
+            # Backdated: HA takes over a minute after the last message, not a minute after noticing.
+            self.now[0] = last_rx + 61
+            await self.until(lambda: runner.sources.active(self.now[0]) == ap.HA
+                             and any(s["source"] == ap.HA for s in self.statuses))
+            runner.stop()
+            await asyncio.wait_for(task, 2)
+
+        asyncio.run(go())
+
+    def test_a_hung_status_save_doesnt_stop_the_heartbeat(self):
+        release = threading.Event()
+        calls = []
+
+        def write(status, evaluate):
+            calls.append(status)
+            if len(calls) == 1:
+                release.wait(5)
+
+        runner = self.runner(True, write_status=write)
+
+        async def go():
+            task = asyncio.ensure_future(runner.main())
+            with self.assertLogs(worker.log, "WARNING"):
+                await self.until(lambda: len(calls) >= 3)
+            self.assertLess(time.monotonic() - runner.beat_at, 1)
+            release.set()
+            runner.stop()
+            await asyncio.wait_for(task, 2)
+
+        try:
+            with mock.patch.object(worker, "STATUS_TIMEOUT", 0.05):
+                asyncio.run(go())
+        finally:
+            release.set()
+
 
 class ManagerTests(TestCase):
     def test_inert_without_mappings(self):
@@ -247,6 +364,9 @@ class ManagerTests(TestCase):
             def stop(self):
                 self.stopped = True
 
+            def stuck(self):
+                return False
+
         manager = worker.Manager(runner=Fake)
         manager.sync()
         manager.sync()
@@ -256,3 +376,19 @@ class ManagerTests(TestCase):
         manager.sync()
         self.assertTrue(made[0].stopped)
         self.assertEqual(len(made), 2)
+
+    def test_restarts_a_stuck_runner(self):
+        heater = appliance(connector_install())
+        approved_mapping(heater)
+        with mock.patch.object(worker.Runner, "start"):
+            manager = worker.Manager()
+            manager.sync()
+            first = next(iter(manager.runners.values()))
+            manager.sync()
+            self.assertIs(next(iter(manager.runners.values())), first)
+            first.beat_at -= worker.STUCK_AFTER + 1
+            with self.assertLogs(worker.log, "WARNING") as logs:
+                manager.sync()
+        self.assertIn("stuck", logs.output[0])
+        self.assertTrue(first._stop.is_set())
+        self.assertIsNot(next(iter(manager.runners.values())), first)

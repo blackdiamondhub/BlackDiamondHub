@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
 from unittest import mock
 
@@ -10,6 +10,10 @@ from appliances import apply, rules
 from appliances.models import CANCELLED, DELIVERED, OPEN, RESOLVED, Delivery, Incident
 
 from .base import GOOD_VALUES, appliance, approved_mapping, connector_install, signal
+
+
+def _dt(epoch):
+    return datetime.fromtimestamp(epoch, tz=dt_timezone.utc)
 
 
 def push(heater, *signals, values=None, now=None):
@@ -43,8 +47,41 @@ class RulesTests(TestCase):
         inc = Incident.objects.get(family=ap.STALE)
         self.assertEqual(inc.severity, ap.CHECK)
         self.heater.refresh_from_db()
-        self.assertTrue(self.heater.headline.startswith("Offline since "))
+        self.assertEqual(self.heater.headline, f"No fresh readings since {rules.local_when(_dt(old))}.")
+        self.assertEqual(inc.text, "Not heard from: upper temp.")
         self.assertTrue(Delivery.objects.filter(incident=inc).exists())
+
+    def test_stale_since_is_when_the_stream_was_last_alive_not_the_last_change(self):
+        # A constant value last changed long ago; the stream that vouched for it died 2 h ago.
+        now = timezone.now()
+        changed, alive = (now - timedelta(days=3)).timestamp(), (now - timedelta(hours=2)).timestamp()
+        approved_mapping(self.heater, approved_at=now - timedelta(days=5), alive_at=alive,
+                         role_seen={"upper_temp": {"at": changed, "ok": True}})
+        rules.evaluate(self.heater, now)
+        self.heater.refresh_from_db()
+        self.assertEqual(self.heater.headline, f"No fresh readings since {rules.local_when(_dt(alive), now)}.")
+
+    def test_constant_value_is_current_while_the_stream_is_alive(self):
+        now = timezone.now()
+        m = approved_mapping(self.heater, approved_at=now - timedelta(days=5), alive_at=now.timestamp() - 5,
+                         role_seen={"upper_temp": {"at": (now - timedelta(days=3)).timestamp(), "ok": True}})
+        self.assertEqual(rules.stale_roles(m, now.timestamp()), [])
+
+    def test_empty_role_seen_from_a_restart_would_be_stale(self):
+        # Why the worker must never save an empty role_seen: alive_at alone doesn't vouch for a role.
+        now = timezone.now()
+        m = approved_mapping(self.heater, approved_at=now - timedelta(days=5), alive_at=now.timestamp(), role_seen={})
+        self.assertEqual([r for r, _ in rules.stale_roles(m, now.timestamp())], ["upper_temp"])
+
+    def test_local_when_adds_the_day_when_not_today(self):
+        tz = dt_timezone(timedelta(hours=-7))
+        now = datetime(2025, 12, 3, 13, 0, tzinfo=tz)
+        with mock.patch("bdh_sdk.location.tzinfo", return_value=tz):
+            self.assertEqual(rules.local_when(now - timedelta(hours=1), now), "12:00")
+            self.assertEqual(rules.local_when(now - timedelta(days=1), now), "yesterday 13:00")
+            self.assertEqual(rules.local_when(now - timedelta(days=2), now), "Mon Dec 1, 13:00")
+            self.assertEqual(rules.local_when(datetime(2025, 12, 3, 19, 30, tzinfo=dt_timezone.utc), now),
+                             "12:30")
 
     def test_offline_turns_into_a_problem_after_two_hours(self):
         approved_mapping(self.heater, source="", source_down_since=timezone.now() - timedelta(minutes=5))
