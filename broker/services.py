@@ -435,8 +435,7 @@ def finish(app_id, attempt=None, timeout=INSTALL_TIMEOUT):
         log.info("%s: install attempt %s was superseded; not finishing it", app_id, attempt)
         return record
     if _finish(record, timeout, attempt) == "nothing":
-        name = (record.manifest or {}).get("name") or app_id
-        jobs.note(app_id, NOTHING_FOR_GUESTS.format(name=name))
+        jobs.note(app_id, NOTHING_FOR_GUESTS.format(name=catalog.display_name(record)))
     return record
 
 

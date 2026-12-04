@@ -363,6 +363,20 @@ class FinishTests(GuestTestCase):
         self.assertIsNone(guest_access.on_manifest(row, manifest(id="cams"), newer))
         self.assertEqual(guest_access.saved()[0], [])
 
+    def test_s_nothing_note_names_the_app_by_its_title(self):
+        """S-nothing: the install-complete line says "<App> has nothing for guests", by its tile title."""
+        from broker import jobs
+        jobs.clear()
+        self.addCleanup(jobs.clear)
+        with mock.patch.object(services, "_finish", return_value="nothing"):
+            AppInstall.objects.filter(pk=self.install.pk).update(
+                manifest={"id": "cams", "tiles": [{"title": "Lodge cameras"}]})
+            jobs.inline = True
+            self.addCleanup(setattr, jobs, "inline", False)
+            jobs.start("cams", "Installing", services.finish, "cams", self.attempt)
+        self.assertEqual(jobs.get("cams")["note"],
+                         "Lodge cameras has nothing for guests, so it always needs sign-in.")
+
     def test_finish_after_an_uninstall_doesnt_recreate_the_row(self):
         AppInstall.objects.all().delete()
         self.assertIsNone(services.finish("cams", self.attempt))
