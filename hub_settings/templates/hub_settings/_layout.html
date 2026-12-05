@@ -15,6 +15,11 @@
     .hst, .hst-dirty, .hst-modal {
         --card: #18243a; --card2: #1d2b45; --line: #26354f; --fg: #eef3fa; --mut: #8fa3bd;
         --dim: #6f86a3; --acc: #5ba4e6; --acc2: #7cc4ff; --red: #ff9a9a; --ok: #7fd8a4;
+        /* Hold buttons (bdh/hold.js): the SDK's day danger red is for light pages.
+           This one keeps 4.5:1 on both cards, with and without the fill (hub/tests/test_holds.py). */
+        --bdh-hold-danger-fg: #ff9a9a; --bdh-hold-danger-fill: rgba(248,113,113,.22);
+        /* A disabled hold's reason ("Updating"): the SDK's grey is under 4.5:1 here. */
+        --bdh-hold-muted: #8fa3bd;
     }
     .hst {
         display: grid; grid-template-columns: 290px 1fr; gap: 20px;
@@ -101,6 +106,8 @@
     .hst-note { padding: 12px 18px; border-radius: 14px; margin-bottom: 16px; font-size: 14.5px; }
     .hst-note.ok { background: rgba(127,216,164,.10); color: var(--ok); }
     .hst-note.bad { background: rgba(255,154,154,.10); color: var(--red); }
+    /* Done, but not all of it, or not known: amber. Red is only for "not done". */
+    .hst-note.warn { background: rgba(180,83,9,.16); color: #fcd34d; }
     .hst-app { display: flex; align-items: center; gap: 16px; padding: 14px 22px; border-bottom: 1px solid rgba(255,255,255,.05); }
     .hst-app:last-child { border-bottom: 0; }
     .hst-app img { width: 36px; height: 36px; object-fit: contain; }
@@ -123,9 +130,6 @@
     .hst-modal p { color: var(--mut); margin: 0 0 22px; font-size: 15px; }
     .hst-modal .acts { display: flex; gap: 10px; justify-content: flex-end; flex-wrap: wrap; }
     .hst-modal .danger { color: var(--red); }
-    .hst-toast { position: fixed; left: 50%; bottom: 22px; transform: translate(-50%, 0); z-index: 1070; padding: 12px 22px;
-        border-radius: 16px; background: var(--card2); border: 1px solid var(--line); color: var(--ok); font-size: 15px;
-        box-shadow: 0 14px 40px rgba(0,0,0,.55); transition: opacity .4s ease; }
     .hst-nav-tog { display: none; }
     @media (max-width: 760px) {
         .hst { grid-template-columns: 1fr; align-content: start; padding: 12px 4px; }
@@ -238,10 +242,14 @@
             return null;
         }
         function refresh() {
-            var on = !submitting && !!dirtyOne();
+            var entry = dirtyOne();
+            // A busy form (a Delete on its way) has its fields locked, which reads as an
+            // edit: no bar for it until it's answered, and nothing in the bar can act.
+            var busy = !!entry && entry.form.getAttribute('aria-busy') === 'true';
+            var on = !submitting && !!entry && !busy;
             bar.classList.toggle('on', on);
             bar.setAttribute('aria-hidden', on ? 'false' : 'true');
-            bar.querySelectorAll('button').forEach(function (b) { b.tabIndex = on ? 0 : -1; });
+            bar.querySelectorAll('button').forEach(function (b) { b.tabIndex = on ? 0 : -1; b.disabled = busy; });
         }
 
         document.querySelectorAll('button[data-save]').forEach(function (btn) {
@@ -259,11 +267,12 @@
             var always = form.hasAttribute('data-dirty');
             var entry = { form: form, btn: btn, dirty: function () { return always || state() !== start; } };
             tracked.push(entry);
-            function check() { btn.disabled = !entry.dirty(); refresh(); }
+            // A form that is busy (aria-busy, e.g. a Delete on its way) can't be saved meanwhile.
+            function check() { btn.disabled = !entry.dirty() || form.getAttribute('aria-busy') === 'true'; refresh(); }
             form.addEventListener('input', check);
             form.addEventListener('change', check);
             new MutationObserver(check).observe(form, {
-                subtree: true, childList: true, attributes: true, attributeFilter: ['data-size', 'data-key'],
+                subtree: true, childList: true, attributes: true, attributeFilter: ['data-size', 'data-key', 'aria-busy'],
             });
             check();
         });
@@ -332,14 +341,9 @@
         var params = new URLSearchParams(location.search);
         if (params.get('saved') === '1') {
             document.querySelectorAll('.hst-note.ok[role="status"]').forEach(function (n) { n.remove(); });
-            var t = document.createElement('div');
-            t.className = 'hst-toast'; t.setAttribute('role', 'status');
             // A page can say more than "Saved" with a [data-saved-text] element.
             var said = document.querySelector('[data-saved-text]');
-            t.textContent = said ? said.getAttribute('data-saved-text') : 'Saved \u2713';
-            document.body.appendChild(t);
-            setTimeout(function () { t.style.opacity = '0'; }, 1800);
-            setTimeout(function () { t.remove(); }, 2300);
+            BDHUi.toast(said ? said.getAttribute('data-saved-text') : 'Saved', { tone: 'success', ms: 2500 });
             params.delete('saved');
             var q = params.toString();
             history.replaceState(history.state, '', location.pathname + (q ? '?' + q : '') + location.hash);

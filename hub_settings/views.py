@@ -40,6 +40,12 @@ def saved_redirect(request, default):
     return redirect(default)
 
 
+def wants_json(request):
+    """A hold button posting with fetch asks for JSON so it can show the result
+    on the button; a plain form post still gets a redirect."""
+    return "application/json" in request.headers.get("Accept", "")
+
+
 _label = quick.app_label
 
 

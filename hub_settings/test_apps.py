@@ -130,8 +130,71 @@ class AppsPageTests(SupervisorMixin, CatalogTestCase, TestCase):
         self.assertContains(page, reverse("hub_settings_app_manage", args=["hello"]))
         manage = self.client.get(reverse("hub_settings_app_manage", args=["hello"]))
         self.assertContains(manage, "line1")
-        self.assertContains(manage, "Hold to uninstall")
+        self.assertContains(manage, '<span class="lbl">Uninstall Hello</span>', html=False)
+        self.assertContains(manage, 'aria-label="Press and hold to uninstall Hello"')
+        self.assertContains(manage, 'data-hold-pending="Uninstalling…"')
+        body = manage.content.decode()
+        # The data checkbox sits above the button, so nothing is under it to tap by mistake.
+        self.assertLess(body.index('name="purge"'), body.index('id="ap-uninstall-btn"'))
         self.assertContains(manage, 'value="speakers" checked')
+
+    def test_manage_uninstall_hold_is_disabled_while_busy(self):
+        self.install(perm=["alerts"])
+        jobs._jobs["hello"] = {"label": "Restarting", "state": jobs.RUNNING, "error": "", "ended": 0.0, "info": {}}
+        manage = self.client.get(reverse("hub_settings_app_manage", args=["hello"]))
+        self.assertContains(manage, 'disabled aria-label="Hello is updating"')
+        # Short on the button (one line in the compact hold), the full name for screen readers.
+        self.assertContains(manage, '<span class="lbl">Updating</span><span class="sub">Try again in a minute.</span>',
+                            html=False)
+
+    def test_uninstall_answers_json_for_the_hold(self):
+        self.install(perm=["alerts"])
+        url = reverse("hub_settings_app_uninstall", args=["hello"])
+        with patch("hub_settings.apps_views.jobs.running", return_value=True):
+            busy = self.client.post(url, HTTP_ACCEPT="application/json")
+        self.assertEqual(busy.status_code, 409)
+        self.assertEqual(busy.json(), {"ok": False, "error": "Wait for the current job to finish first."})
+        with patch.object(services, "uninstall", side_effect=services.ServiceError("supervisor is down")):
+            failed = self.client.post(url, HTTP_ACCEPT="application/json")
+        self.assertEqual(failed.status_code, 502)
+        self.assertEqual(failed.json()["error"], "Couldn't uninstall: supervisor is down")
+        self.assertTrue(AppInstall.objects.exists())
+        done = self.client.post(url, HTTP_ACCEPT="application/json")
+        self.assertEqual(done.json(), {"ok": True, "purged_data": False, "next": reverse("hub_settings_apps")})
+        self.assertFalse(AppInstall.objects.exists())
+        self.assertContains(self.client.get(reverse("hub_settings_apps")), "Uninstalled.")
+
+    def test_uninstall_says_when_the_data_it_was_asked_to_delete_stayed(self):
+        # "Also delete its data" ticked, the app gone but its data not: that is a partial
+        # result, never a plain "Uninstalled."
+        url = reverse("hub_settings_app_uninstall", args=["hello"])
+        for purged in (True, False):
+            with self.subTest(purged=purged):
+                self.install(perm=["alerts"])
+                AppInstall.objects.filter(app_id="hello").update(manifest={"id": "hello", "name": "Hello"})
+                with patch.object(services, "uninstall", side_effect=lambda app_id, purge, eligible: (
+                        AppInstall.objects.filter(app_id=app_id).delete(), {"deleted": app_id, "purged_data": purged})[1]):
+                    done = self.client.post(url, {"purge": "on"}, HTTP_ACCEPT="application/json")
+                self.assertEqual(done.json()["purged_data"], purged)
+                page = self.client.get(reverse("hub_settings_apps"))
+                if purged:
+                    self.assertContains(page, "Uninstalled.")
+                else:
+                    self.assertNotContains(page, "Uninstalled.")
+                    self.assertContains(page, "Hello was uninstalled, but its data couldn\u2019t be deleted, "
+                                              "so it\u2019s still on the hub.")
+
+    def test_apps_page_says_when_data_deletion_is_unconfirmed(self):
+        # Uninstalled, but nobody could say whether the data went (the manage page found the app
+        # gone after no reply): the Apps page shows the amber banner, escaped, and nothing without it.
+        url = reverse("hub_settings_apps")
+        page = self.client.get(url, {"data_unconfirmed": "Hello"})
+        self.assertContains(page, '<div class="hst-note warn" role="status" id="ap-data-unconfirmed">'
+                                  "Hello was uninstalled, but the hub couldn\u2019t confirm its data was deleted.</div>")
+        evil = self.client.get(url, {"data_unconfirmed": "<b>x</b>"})
+        self.assertNotContains(evil, "<b>x</b>")
+        self.assertContains(evil, "&lt;b&gt;x&lt;/b&gt; was uninstalled")
+        self.assertNotContains(self.client.get(url), "ap-data-unconfirmed")
 
     def test_sharing_card_and_receives_line(self):
         from broker.models import ShareGrant

@@ -7,7 +7,7 @@ checks again, since a pinned bar or a scroll hint can cover what scrolls under i
 from pathlib import Path
 
 JS = (Path(__file__).with_name("phone_layout.js")).read_text()
-KEYS = ("covered", "clipped", "hit", "missing")
+KEYS = ("covered", "clipped", "hit", "missing", "cut")
 
 SCROLLERS = """
 const out = [document.scrollingElement];
@@ -20,7 +20,7 @@ return [...new Set(out)].filter(e => e.scrollHeight - e.clientHeight > 8);
 
 
 def check_layout(driver, expect=()):
-    """``{"covered", "clipped", "hit", "missing", "controls"}`` for the page as it is now."""
+    """``{"covered", "clipped", "hit", "missing", "cut", "controls"}`` for the page as it is now."""
     return driver.execute_script("return (" + JS + ")(arguments[0])", list(expect))
 
 
