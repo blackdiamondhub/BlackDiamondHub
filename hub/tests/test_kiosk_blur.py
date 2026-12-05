@@ -657,6 +657,28 @@ class KioskNoBlurTest(SeleniumTestCase):
                     wait_for_paint(self.browser)
                     self.check_marks(size, px, (w, size))
 
+    def test_fresh_medium_lodge_detail_is_not_cut(self):
+        """Only a stale medium lodge card keeps its line to one: a fresh one
+        wraps and shows its whole detail."""
+        self.with_home_fixture()
+        detail = "Hot tub 39° · Sauna warming up · Front doors locked"
+        fresh = dict(LODGE_CARD, stale=False, detail=detail, readings=[])  # the detail gets the width
+        tiles = [("main", "Lodge", [{"kind": "lodge", "id": "lodge", "size": "m"}, _tile("notes", "Notes", "m", "Two new")])]
+        set_theme("clear", 45)
+        with mock.patch.object(hub_views, "tiles_for_mode", lambda mode, **kw: json.loads(json.dumps(tiles))), \
+                mock.patch.object(hub_views, "lodge_card", lambda mode, **kw: dict(fresh)), \
+                mock.patch("hub.status.lodge_card", lambda mode, **kw: dict(fresh)):
+            self.open("/")
+            got = self.browser.execute_script(
+                "const p = document.querySelector('.hub-card:not(.is-stale) .hub-card-main p'); if (!p) return null;"
+                "const s = getComputedStyle(p);"
+                "return {text: p.textContent, ws: s.whiteSpace, tx: s.textOverflow,"
+                " cut: p.scrollWidth > p.clientWidth + 1 || p.scrollHeight > p.clientHeight + 1}")
+        self.assertIsNotNone(got, "no fresh lodge card detail")
+        self.assertEqual(got["text"], detail, got)
+        self.assertNotEqual(got["ws"], "nowrap", got)
+        self.assertFalse(got["cut"], got)
+
     def test_stale_text_is_full_contrast_and_marked(self):
         """Stale status keeps full contrast and carries the clock glyph (16 px
         on the kiosk, 14 px on a phone); the lodge and weather cards also say

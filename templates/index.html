@@ -284,8 +284,8 @@
     .hub-tile-m .hub-card { flex-direction: row; align-items: center; padding: 12px 20px; }
     .hub-tile-m .hub-card-alerts { display: none; }
     .hub-tile-m .hub-card-readings { margin: 0 32px 0 auto; }
-    .hub-tile-m .hub-card-main { min-width: 96px; }
-    .hub-tile-m .hub-card-main p { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .hub-tile-m .hub-card.is-stale .hub-card-main { min-width: 96px; }
+    .hub-tile-m .hub-card.is-stale .hub-card-main p { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .hub-tile-m .hub-card-nu { display: none; }
     .hub-tile-m .hub-card-main h1 { font-size: 24px; }
     .hub-tile-s .hub-card { padding: 12px; justify-content: center; }
@@ -447,7 +447,7 @@
         .hub-card, .hub-tile-m .hub-card, .hub-tile-s .hub-card { flex-direction: column; align-items: stretch; padding: 16px 18px; }
         .hub-tile-m .hub-card-readings { margin: 0; }
         .hub-tile-m .hub-card-nu { display: inline; }
-        .hub-tile-m .hub-card-main p { white-space: normal; }
+        .hub-tile-m .hub-card.is-stale .hub-card-main p { white-space: normal; }
         .hub-bar { position: static; height: auto; margin-top: 16px; flex-wrap: wrap; }
         .hub-quick { flex-wrap: wrap; overflow: visible; gap: 10px; width: 100%; }
         .hub-quick-label { width: 100%; }
