@@ -312,6 +312,20 @@ class LayoutCheckerTest(SeleniumTestCase):
         self.assertIn("button#under", hit)
         self.assertIn("button#ok-btn", hit)
 
+    def test_screen_reader_only_text_is_not_on_the_page(self):
+        # Hidden for sight by any technique (bdh.hold's own "Press and hold" hint
+        # uses its own class), under the top bar: not covered. Text that shows is.
+        self.add('<div style="position:absolute;top:8px;left:80px">'
+                 '<div style="position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;'
+                 'clip:rect(0 0 0 0);white-space:nowrap"><span>Clipped hint</span></div>'
+                 '<div style="width:1px;height:1px;overflow:hidden;white-space:nowrap"><span>Tiny box hint</span></div>'
+                 '<span style="position:absolute;clip-path:inset(50%);white-space:nowrap">Inset hint</span></div>')
+        self.add('<div style="position:absolute;top:20px;left:200px"><span id="seen">Shown text</span></div>')
+        covered = " ".join(check_layout(self.browser)["covered"])
+        self.assertIn('text "Shown text"', covered)
+        for hint in ("Clipped hint", "Tiny box hint", "Inset hint"):
+            self.assertNotIn(hint, covered)
+
     def test_expected_controls_missing_or_hidden(self):
         self.add('<button id="hidden-one" style="display:none">h</button>')
         self.assertEqual(check_layout(self.browser, ["#ok-btn", "#nope", "#hidden-one"])["missing"],

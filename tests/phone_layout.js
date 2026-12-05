@@ -28,6 +28,14 @@
             var cs = getComputedStyle(e);
             if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
             if (e !== el && parseFloat(cs.opacity) < 0.05) return false;
+            // Screen-reader-only by any technique, not just the two class names:
+            // clipped to nothing, or inside a box too small to show it.
+            if (/^rect\(0(px)?,? 0(px)?,? 0(px)?,? 0(px)?\)$/.test(cs.clip) && cs.position !== 'static') return false;
+            if (/^inset\(50%/.test(cs.clipPath)) return false;
+            if (e !== el && (cs.overflowX !== 'visible' || cs.overflowY !== 'visible')) {
+                var box = e.getBoundingClientRect();
+                if (box.width < 2 || box.height < 2) return false;
+            }
         }
         var r = el.getBoundingClientRect();
         return r.width >= 2 && r.height >= 2;
