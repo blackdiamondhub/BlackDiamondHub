@@ -78,7 +78,10 @@
         --cell: min(180px, (100vh - 62px - var(--head) - var(--bar) - 16px - 3 * var(--gap)) / 4);
         position: relative;
         height: calc(100vh - 62px);
+        /* clip, not hidden: a hidden box can still be scrolled (focus, select, scrollIntoView),
+           which slid the edit bar and section names off the wall screen. */
         overflow: hidden;
+        overflow: clip;
         padding: 0;
     }
     .hub-sky {

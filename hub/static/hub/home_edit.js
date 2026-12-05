@@ -1264,6 +1264,7 @@
         rename = { key: key, card: card, input: input, h: h, outside: outside, check: check };
         pane.classList.add('he-renaming');
         pane.insertBefore(card, h);
+        fitRename(card, pane);
         check();
         input.focus({ preventScroll: true });
         input.select();
@@ -1405,11 +1406,31 @@
         b.appendChild(btns);
         return b;
     }
+    var viewGoal = null;  // where goTo is scrolling the wall's section row, while it does
     function goTo(key) {
         var pane = document.getElementById('hub-pane-' + key);
         if (!pane) return;
-        if (narrow.matches) pane.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        else view.scrollTo({ left: pane.offsetLeft - 40, behavior: 'smooth' });
+        if (narrow.matches) { pane.scrollIntoView({ behavior: 'smooth', block: 'start' }); return; }
+        var x = Math.max(0, Math.min(view.scrollWidth - view.clientWidth, pane.offsetLeft - 40));
+        viewGoal = { x: x, t: performance.now() };
+        view.scrollTo({ left: x, behavior: 'smooth' });
+    }
+    // The rename card is wider than a small section: on the wall, keep all of it
+    // on screen (bring the section into view, then slide the card left if its end
+    // would still be past the edge, as for the last section in the row).
+    function fitRename(card, pane) {
+        card.style.left = '';
+        if (narrow.matches) return;
+        var cw = view.clientWidth, max = Math.max(0, view.scrollWidth - cw);
+        var x = viewGoal && performance.now() - viewGoal.t < 1500 ? viewGoal.x : view.scrollLeft;
+        var start = pane.offsetLeft + card.offsetLeft, w = card.offsetWidth;
+        if (start < x + 8 || start > x + cw - 200) {
+            x = Math.max(0, Math.min(max, pane.offsetLeft - 40));
+            viewGoal = { x: x, t: performance.now() };
+            view.scrollTo({ left: x, behavior: 'smooth' });
+        }
+        var over = start + w - (x + cw - 24);
+        if (over > 0) card.style.left = (card.offsetLeft - over) + 'px';
     }
     // Light the pill of the section in view (the same rule as the page's own
     // section switcher).

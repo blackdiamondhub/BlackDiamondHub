@@ -174,6 +174,23 @@ class HomeSectionsUiTest(SeleniumTestCase):
         WebDriverWait(self.browser, 5).until(lambda d: d.find_elements(By.CSS_SELECTOR, ".he-menu.is-move"))
         return self.menu_rows()
 
+    def assert_frame_still(self, bar_left):
+        """On the wall only the section row scrolls: never the page frame around it.
+
+        A frame that can be scrolled (overflow: hidden) is moved by the browser when a
+        field off to the side takes focus or the keyboard brings it into view, and the
+        edit bar and section names slide off the screen with it.
+        """
+        self.settle()
+        time.sleep(0.5)
+        wrap = "return document.querySelector('.content-wrapper')"
+        self.assertEqual(self.js(wrap + ".scrollLeft"), 0)
+        self.assertEqual(self.js(wrap + ".scrollTop"), 0)
+        self.js("const w = document.querySelector('.content-wrapper'); w.scrollLeft = 300; w.scrollTop = 300;")
+        self.assertEqual(self.js(wrap + ".scrollLeft"), 0, "the page frame can be scrolled")
+        self.assertEqual(self.js(wrap + ".scrollTop"), 0, "the page frame can be scrolled")
+        self.assertEqual(self.js("return document.querySelector('.he-bar').getBoundingClientRect().left"), bar_left)
+
     def assert_target(self, element, what):
         size = element.size
         self.assertGreaterEqual(size["height"], 48, what)
@@ -258,14 +275,18 @@ class HomeSectionsUiTest(SeleniumTestCase):
         for size in (WALL, PHONE):
             with self.subTest(size=size):
                 AppSetting.objects.filter(key="home_layout").delete()
-                self.home(size)
+                wall = size is WALL
+                self.home(size, keyboard=wall)
                 self.js("hubEdit._enter()")
                 self.wait_editing(True)
                 before = self.keys()
                 add = self.add_button()
                 self.assert_target(add, "+ New section")
+                bar = self.js("return document.querySelector('.he-bar').getBoundingClientRect().left")
                 add.click()
                 card = self.card()
+                if wall:
+                    self.assert_frame_still(bar)
                 field = card.find_element(By.CSS_SELECTOR, ".he-rename-in")
                 self.assertEqual(field.get_attribute("value"), "New section")
                 field.send_keys(Keys.ENTER)
@@ -370,6 +391,42 @@ class HomeSectionsUiTest(SeleniumTestCase):
                 self.no_card()
                 self.bar_button("Cancel").click()
                 self.wait_editing(False)
+
+    def test_the_rename_card_is_whole_on_the_wall_for_every_section(self):
+        """However narrow or far right a section is, its whole rename card and the check show."""
+        AppSetting.objects.filter(key="home_layout").delete()
+        self.home(WALL, keyboard=True)
+        self.js("hubEdit._enter()")
+        self.wait_editing(True)
+        self.add_button().click()  # a new section is the last and the narrowest
+        self.assert_card_on_screen("new section")
+        self.card().find_element(By.CSS_SELECTOR, ".he-rename-in").send_keys(Keys.ENTER)
+        self.no_card()
+        for start in ("first", "last"):
+            for key in self.keys():
+                # Reach the section as a person would: from the row where it is, or its pill.
+                self.js("document.getElementById('hub-view').scrollLeft = arguments[0] === 'first' ? 0 : 1e6", start)
+                self.settle()
+                title = self.title(key)
+                r = self.js("return arguments[0].getBoundingClientRect().toJSON()", title)
+                if r["left"] < 0 or r["right"] > 1920:
+                    self.browser.find_element(By.CSS_SELECTOR, f'.he-pills button[data-key="{key}"]').click()
+                    self.settle()
+                title.click()
+                self.assert_card_on_screen(f"{key} from the {start}")
+                self.card().find_element(By.CSS_SELECTOR, ".he-rename-in").send_keys(Keys.ESCAPE)
+                self.no_card()
+
+    def assert_card_on_screen(self, what):
+        card = self.card()
+        self.settle()
+        r = self.js("return arguments[0].getBoundingClientRect().toJSON()", card)
+        self.assertGreaterEqual(r["left"], 0, what)
+        self.assertLessEqual(r["right"], 1920, what)
+        ok = card.find_element(By.CSS_SELECTOR, ".he-rename-ok")
+        self.assertTrue(self.js(
+            "const b = arguments[0].getBoundingClientRect();"
+            "return arguments[0].contains(document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2));", ok), what)
 
     def test_at_most_twelve_sections(self):
         AppSetting.objects.filter(key="home_layout").delete()
