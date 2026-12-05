@@ -649,6 +649,8 @@ class HoldCancelTests(SeleniumTestCase):
                 self.full_hold(*self.js(CENTER, btn), ms)
                 if answer.startswith("("):
                     self.wait_state(btn, "pending")
+                    # From pending on, the data choice can't change.
+                    self.assertTrue(self.js("return document.querySelector('[name=purge]').disabled"))
                     self.js(f"window.__gate.shift(){answer}")
                 if want == "kept":
                     WebDriverWait(self.browser, 10).until(lambda d: d.current_url.endswith(apps))
@@ -663,9 +665,13 @@ class HoldCancelTests(SeleniumTestCase):
                     WebDriverWait(self.browser, 10).until(lambda d: d.current_url.endswith(apps))
                     self.assertTrue(any(e.startswith("maybe|Uninstalled") and "Couldn\u2019t confirm its data was deleted"
                                         in e for e in log()), log())
-                    toast = WebDriverWait(self.browser, 5).until(lambda d: d.find_element(By.CSS_SELECTOR, ".bdh-toast"))
-                    self.assertIn("tone-warning", toast.get_attribute("class"))
-                    self.assertEqual(toast.text.strip(), unknown)
+                    # The Apps page says so in the amber banner, like data kept (not a toast), and
+                    # drops the ?data_unconfirmed= from the address so a reload doesn't repeat it.
+                    banner = WebDriverWait(self.browser, 5).until(
+                        lambda d: d.find_element(By.CSS_SELECTOR, ".hst-note.warn"))
+                    self.assertEqual(banner.text.strip(), unknown)
+                    self.assertFalse(self.browser.find_elements(By.CSS_SELECTOR, ".bdh-toast.tone-warning"))
+                    self.assertNotIn("data_unconfirmed", self.browser.current_url)
                 elif want == "gone":
                     WebDriverWait(self.browser, 10).until(lambda d: d.current_url.endswith(apps))
                     self.assertFalse([e for e in log() if e.startswith("maybe|")], log())
@@ -677,6 +683,11 @@ class HoldCancelTests(SeleniumTestCase):
                         self.assertIn("Not uninstalled", btn.text)
                         self.assertEqual(note.text, "Couldn\u2019t uninstall: supervisor is down")
                         self.assertEqual(note.get_attribute("class"), "hst-note bad")
+                        self.assertTrue(self.js("return document.querySelector('[name=purge]').disabled"))
+                        # Back to idle, the box can be changed again.
+                        WebDriverWait(self.browser, 8).until(
+                            lambda d: not d.execute_script("return document.querySelector('[name=purge]').disabled"))
+                        self.wait_state(btn, "idle")
                     else:
                         self.assertIn("No reply", btn.text)
                         self.assertIn("Check the Apps list", btn.text)

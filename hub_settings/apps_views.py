@@ -308,7 +308,8 @@ def installed(request):
                    total=len(rows) + len(builtin), resources=resources.snapshot(records),
                    updates=sum(1 for r in rows if r["update"] and not r["approval"]),
                    busy=any(r["busy"] for r in rows) or jobs.running("*"),
-                   enabled=supervisor.enabled(), catalog_ok=data is not None)
+                   enabled=supervisor.enabled(), catalog_ok=data is not None,
+                   data_unconfirmed=request.GET.get("data_unconfirmed", "")[:80])
 
 
 @staff_page

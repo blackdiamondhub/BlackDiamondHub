@@ -184,8 +184,9 @@ document.addEventListener('DOMContentLoaded', function () {
     }
     window.bdh.hold(btn, function () {
         note('');
-        var purge = form.elements.purge && form.elements.purge.checked;
-        return timed(form.action, { method: 'POST', body: new FormData(form), headers: { 'Accept': 'application/json' } }, Number(form.dataset.waitMs) || 180000)
+        var box = form.elements.purge, purge = box && box.checked, body = new FormData(form);
+        if (box) box.disabled = true;  // from pending on, the choice is made
+        return timed(form.action, { method: 'POST', body: body, headers: { 'Accept': 'application/json' } }, Number(form.dataset.waitMs) || 180000)
             .then(function (res) { return res.d; }, function () { return null; })
             .then(function (d) {
                 if (d && d.ok) {
@@ -196,7 +197,11 @@ document.addEventListener('DOMContentLoaded', function () {
                     if (purge && d.purged_data !== true) return dataUnknown(d.next);
                     return go(d.next);
                 }
-                if (d && d.ok === false) { note(d.error || ''); return failed; }  // the hub said no
+                if (d && d.ok === false) {  // the hub said no: the box is back with the button
+                    note(d.error || '');
+                    if (box) setTimeout(function () { box.disabled = false; }, failed.reset);
+                    return failed;
+                }
                 // No reply we can read: is the app still installed?
                 return timed(location.pathname, { method: 'GET' }, CHECK_MS).then(function (res) {
                     if (res.status !== 404) return noReply();
@@ -205,10 +210,10 @@ document.addEventListener('DOMContentLoaded', function () {
                 }, noReply);
             });
     });
-    // Uninstalled, but whether its data was deleted isn't known: amber here, and on the Apps page.
+    // Uninstalled, but whether its data was deleted isn't known: amber here, and an amber
+    // banner on the Apps page (?data_unconfirmed=<name>), like the data-kept one.
     function dataUnknown(next) {
-        BDHUi.toast(NAME + ' was uninstalled, but the hub couldn\u2019t confirm its data was deleted.',
-                    { tone: 'warning', afterReload: true });
+        if (next === apps) next = apps + '?data_unconfirmed=' + encodeURIComponent(NAME);
         return showThenGo({ label: 'Uninstalled', sub: 'Couldn\u2019t confirm its data was deleted', reset: 0 }, next);
     }
 });

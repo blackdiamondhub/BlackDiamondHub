@@ -184,6 +184,18 @@ class AppsPageTests(SupervisorMixin, CatalogTestCase, TestCase):
                     self.assertContains(page, "Hello was uninstalled, but its data couldn\u2019t be deleted, "
                                               "so it\u2019s still on the hub.")
 
+    def test_apps_page_says_when_data_deletion_is_unconfirmed(self):
+        # Uninstalled, but nobody could say whether the data went (the manage page found the app
+        # gone after no reply): the Apps page shows the amber banner, escaped, and nothing without it.
+        url = reverse("hub_settings_apps")
+        page = self.client.get(url, {"data_unconfirmed": "Hello"})
+        self.assertContains(page, '<div class="hst-note warn" role="status" id="ap-data-unconfirmed">'
+                                  "Hello was uninstalled, but the hub couldn\u2019t confirm its data was deleted.</div>")
+        evil = self.client.get(url, {"data_unconfirmed": "<b>x</b>"})
+        self.assertNotContains(evil, "<b>x</b>")
+        self.assertContains(evil, "&lt;b&gt;x&lt;/b&gt; was uninstalled")
+        self.assertNotContains(self.client.get(url), "ap-data-unconfirmed")
+
     def test_sharing_card_and_receives_line(self):
         from broker.models import ShareGrant
 
