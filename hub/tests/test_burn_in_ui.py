@@ -127,6 +127,68 @@ class BurnInShiftTests(SeleniumTestCase):
                 self.load(path)
                 self.assertEqual(b.execute_script("return window.__first"), {
                     ".navbar.fixed-top": "-4px -5px", ".content-wrapper": "-4px -5px"})
+        # A fresh tab has no offset to restore: the kiosk recreates its WebView (empty
+        # sessionStorage) after a renderer crash, often under the screensaver. <head> picks
+        # the first one too, so that page also paints where it stays.
+        with self.subTest(fresh=True):
+            b.execute_script("sessionStorage.removeItem(arguments[0])", BURN_KEY)
+            self.at(T0, 1.0)
+            state = self.load("/")
+            self.assertEqual(b.execute_script("return window.__first"), {
+                ".navbar.fixed-top": "-6px -6px", ".content-wrapper": "-6px -6px"})
+            self.assertEqual(state["saved"], {"x": -6, "y": -6, "at": T0})
+
+
+# Every frame: where the navbar and the content are, and the page scroll.
+RECORD = """
+window.__frames = []; window.__stop = false;
+(function frame() {
+    const n = document.querySelector('nav.navbar').getBoundingClientRect(),
+          c = document.querySelector('.content-wrapper').getBoundingClientRect();
+    window.__frames.push([n.left, n.top, c.left, c.top, scrollX, scrollY].join(' '));
+    if (!window.__stop) requestAnimationFrame(frame);
+})();
+"""
+
+
+@tag("selenium")
+class SaverWakeTests(SeleniumTestCase):
+    """Waking the wall screen (a touch on the screensaver) must not move the page: the
+    saver fades away over a page that is already where it stays."""
+
+    def test_waking_the_saver_with_a_touch_never_moves_the_page(self):
+        from selenium.webdriver.common.actions import interaction
+        from selenium.webdriver.common.actions.action_builder import ActionBuilder
+        from selenium.webdriver.common.actions.pointer_input import PointerInput
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        b = self.browser
+        b.set_window_size(1920, 1080)
+        b.get(self.live_server_url + "/")
+        self.addCleanup(b.execute_script, "sessionStorage.clear()")
+        wait_for_paint(b)
+        b.execute_script("BDHSaver.show()")
+        WebDriverWait(b, 10).until(lambda d: d.execute_script(
+            "const r = document.querySelector('.bdh-saver');"
+            "return !!r && r.classList.contains('on') && getComputedStyle(r).opacity === '1'"))
+        before = b.execute_script("const d = document.documentElement.style;"
+                                  "return [d.getPropertyValue('--bx'), d.getPropertyValue('--by')]")
+        b.execute_script(RECORD)
+        touch = ActionBuilder(b, mouse=PointerInput(interaction.POINTER_TOUCH, "finger"))
+        touch.pointer_action.move_to_location(960, 540).pointer_down().pause(0.08).pointer_up()
+        touch.perform()
+        # Settled: the saver is gone (display none after its 1.2 s fade), plus a few frames.
+        WebDriverWait(b, 10).until(lambda d: d.execute_script(
+            "return getComputedStyle(document.querySelector('.bdh-saver')).display === 'none'"))
+        n = b.execute_script("return window.__frames.length")
+        WebDriverWait(b, 5).until(lambda d: d.execute_script("return window.__frames.length") > n + 10)
+        frames = b.execute_script("window.__stop = true; return window.__frames")
+        self.assertFalse(b.execute_script("return BDHSaver.isUp()"), "the touch woke the screen")
+        self.assertGreater(len(frames), 30)
+        self.assertEqual(sorted(set(frames)), [frames[0]], "the page moved while the saver went away")
+        self.assertEqual(b.execute_script("const d = document.documentElement.style;"
+                                          "return [d.getPropertyValue('--bx'), d.getPropertyValue('--by')]"),
+                         before)
 
 
 class BurnInRestoreTagTests(TestCase):

@@ -83,9 +83,11 @@
 
     /* ---------- burn-in: shift every screen by a few pixels ---------- */
     // One offset per tab (sessionStorage: two tabs never trade theirs), kept across page
-    // loads and applied in <head> before the first paint (display_tags.burn_in_restore), so
-    // the page only moves every few minutes, never on a navigation such as signing in or out.
-    const SHIFT = 6, EVERY = cfg.burn_every || 3 * 60 * 1000, SHIFT_KEY = cfg.burn_key || 'bdh-burn-shift';
+    // loads. <head> restores it, or picks the first one, before the first paint
+    // (display_tags.burn_in_restore), so the page only moves every few minutes, never on a
+    // page load: signing in or out, any navigation, a fresh tab. Picked here only if <head>
+    // couldn't (no sessionStorage).
+    const SHIFT = cfg.burn_shift || 6, EVERY = cfg.burn_every || 3 * 60 * 1000, SHIFT_KEY = cfg.burn_key || 'bdh-burn-shift';
     function apply(s) {
         document.documentElement.style.setProperty('--bx', s.x + 'px');
         document.documentElement.style.setProperty('--by', s.y + 'px');
