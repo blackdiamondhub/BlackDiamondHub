@@ -200,11 +200,6 @@ def app_origin(port, host):
 
 # --- calling an app --------------------------------------------------------
 
-def _token(install):
-    from .tokens import token_for
-
-    return token_for(install)
-
 
 def _upstream(install):
     if not install.upstream:
@@ -212,24 +207,59 @@ def _upstream(install):
     return install.upstream.rstrip("/")
 
 
+# What the SDK runtime answers (403) when a request isn't signed with its token.
+AUTH_REJECTED = "not signed by the hub"
+
+
+def auth_rejected(status, text):
+    """True if the app refused a call's signature (not one of its own 403s)."""
+    return status == 403 and (text or "").lstrip().startswith(AUTH_REJECTED)
+
+
+def _rejected(resp):
+    return resp.status_code == 403 and auth_rejected(403, resp.text)
+
+
+def send_signed(install, send):
+    """``send(token)`` → Response, signed for ``install`` (#505).
+
+    While a token change is pending the previous token signs first; after an
+    auth refusal the new one is tried once, and its acceptance confirms the
+    change (:func:`tokens.confirm_token`). No other retries.
+    """
+    from .tokens import confirm_token, signing_tokens
+
+    tokens = signing_tokens(install)
+    resp = send(tokens[0][0])
+    if len(tokens) == 1 or not _rejected(resp):
+        return resp
+    resp.close()
+    token, generation = tokens[1]
+    resp = send(token)
+    if not _rejected(resp) and confirm_token(install, generation):
+        log.info("%s runs its new token: change confirmed", install.app_id)
+    return resp
+
+
 def signed_request(install, method, path, payload=None, timeout=HOOK_TIMEOUT, identity=None, wake=True):
     """A signed call from the hub to the app's runtime; returns the Response."""
     body = b"" if payload is None else json.dumps(payload, separators=(",", ":")).encode()
-    headers = signed_headers(_token(install), method, path, identity=identity, body=body)
-    if payload is not None:
-        headers["Content-Type"] = "application/json"
     url = _upstream(install) + path
+
+    def send(token):
+        headers = signed_headers(token, method, path, identity=identity, body=body)
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+        return requests.request(method, url, data=body or None, headers=headers, timeout=timeout)
+
     _ready(install, wake)
     try:
-        return requests.request(method, url, data=body or None, headers=headers, timeout=timeout)
+        return send_signed(install, send)
     except requests.ConnectionError:
         # An on-demand container app may be stopped: start it and try once more.
         if not wake or not _wake(install):
             raise
-    headers = signed_headers(_token(install), method, path, identity=identity, body=body)
-    if payload is not None:
-        headers["Content-Type"] = "application/json"
-    return requests.request(method, url, data=body or None, headers=headers, timeout=timeout)
+    return send_signed(install, send)
 
 
 def post_form(app_id, path, data, identity=None, timeout=HOOK_TIMEOUT):
@@ -249,10 +279,13 @@ def post_form(app_id, path, data, identity=None, timeout=HOOK_TIMEOUT):
         _ready(install, True)
     except requests.ConnectionError as exc:
         raise RemoteError(f"{app_id} {path}: {exc}") from exc
+    def send(token):
+        headers = signed_headers(token, "POST", path, identity=identity)
+        return requests.request("POST", url, data=data, headers=headers, timeout=timeout)
+
     for attempt in (0, 1):
-        headers = signed_headers(_token(install), "POST", path, identity=identity)
         try:
-            return requests.request("POST", url, data=data, headers=headers, timeout=timeout)
+            return send_signed(install, send)
         except requests.ConnectionError as exc:
             # An on-demand container app may be stopped: start it and try once more.
             if attempt or not _wake(install):

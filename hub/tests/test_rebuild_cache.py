@@ -117,8 +117,14 @@ class LiveImageGateTests(TestCase):
 
     def test_a_status_answered_while_b_took_over_is_not_served(self):
         self.during_call = lambda _live: IMG_B
-        self.assertIsNone(self.poll_status())
-        self.assertEqual([c[2]["hook"] for c in self.hook_calls()], ["status"])
+        cache.delete(status._fresh_key("status", "cams", "guest"))
+        data = status.home_data("guest")
+        self.assertIsNone(data["status"].get("cams"))
+        # status and shortcuts run side by side in the hook pool, so shortcuts
+        # may pass its gate before status returns; what matters is that no
+        # answer given while B took over is served.
+        self.assertIn("status", [c[2]["hook"] for c in self.hook_calls()])
+        self.assertNotIn("cams", [s["plugin"] for s in data["shortcuts"]])
         self.during_call = None
         self.live = IMG_A  # even back on A, the result wasn't kept
         cache.delete(status._fresh_key("status", "cams", "guest"))

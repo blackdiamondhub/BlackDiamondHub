@@ -243,7 +243,7 @@ def _forwardable(name):
     return "_" not in name and name not in DROP_REQUEST and not name.startswith("x-bdh-")
 
 
-async def _request_headers(scope, headers, install, method, who):
+async def _request_headers(scope, headers, install, method, who, token):
     ident = who.ident
     out = [(k, v) for k, v in headers if _forwardable(k)]
     cookies = app_cookies(_header(headers, "cookie"), install.cookie_names)
@@ -254,9 +254,43 @@ async def _request_headers(scope, headers, install, method, who):
     if host:
         out.append(("host", host))
     out += [("x-forwarded-for", _client_ip(scope)), ("x-forwarded-proto", scope.get("scheme") or "http")]
-    token = await sync_to_async(remote._token)(install)
     out += list(signed_headers(token, method, signed_path(scope), identity=ident).items())
     return out
+
+
+def _signing_tokens(install):
+    from .tokens import signing_tokens
+
+    return signing_tokens(install)
+
+
+def _confirm_token(install, generation):
+    from .tokens import confirm_token
+
+    return confirm_token(install, generation)
+
+
+async def _send_signed(client, install, tokens, build):
+    """Send the request ``build(client, token)`` makes; ``(response, raw)`` (#505).
+
+    Like ``remote.send_signed``: while a token change is pending the previous
+    token signs first and, after the app refuses the signature, the new one
+    once; its acceptance confirms the change. ``raw`` is the body when it had
+    to be read to tell a refusal (a 403), else None.
+    """
+    for i, (token, generation) in enumerate(tokens):
+        resp = await client.send(await build(client, token), stream=True)
+        raw = None
+        if len(tokens) > 1 and resp.status_code == 403:
+            raw = b"".join([chunk async for chunk in resp.aiter_raw()])
+            if remote.auth_rejected(403, raw.decode("utf-8", "replace")):
+                if i + 1 < len(tokens):
+                    await resp.aclose()
+                    continue
+                return resp, raw
+        if i:
+            await sync_to_async(_confirm_token)(install, generation)
+        return resp, raw
 
 
 def cache_rule(who, cacheable):
@@ -377,7 +411,11 @@ async def _starting(scope, receive, send, install):
                  [(b"retry-after", str(STARTING_RETRY).encode()), NO_STORE])
 
 
-async def _pump(resp, send):
+async def _pump(resp, send, raw=None):
+    if raw is not None:  # already read (a 403 checked for a token refusal)
+        if raw:
+            await send({"type": "http.response.body", "body": raw, "more_body": True})
+        return
     async for chunk in resp.aiter_raw():
         if chunk:
             await send({"type": "http.response.body", "body": chunk, "more_body": True})
@@ -391,18 +429,22 @@ async def _http(scope, receive, send, install, who, cacheable=False):
         return
     if body is False:
         return await _plain(send, 413, b"Request too large")
-    out = await _request_headers(scope, headers, install, method, who)
     url = install.upstream.rstrip("/") + signed_path(scope)
     host = _header(headers, "host")
+    tokens = await sync_to_async(_signing_tokens)(install)
+
+    async def build(client, token):
+        out = await _request_headers(scope, headers, install, method, who, token)
+        return client.build_request(method, url, headers=out, content=body or None)
+
     try:
         async with httpx.AsyncClient(transport=transport, timeout=TIMEOUT) as client:
-            request = client.build_request(method, url, headers=out, content=body or None)
-            resp = await client.send(request, stream=True)
+            resp, raw = await _send_signed(client, install, tokens, build)
             try:
                 await send({"type": "http.response.start", "status": resp.status_code,
                             "headers": response_headers(resp.headers.raw, install, host, who, cacheable)})
                 # A long response (a stream) ends when the visitor loses access.
-                pump = asyncio.ensure_future(_pump(resp, send))
+                pump = asyncio.ensure_future(_pump(resp, send, raw))
                 guard = asyncio.ensure_future(watch(install.app_id, who, host))
                 try:
                     await asyncio.wait({pump, guard}, return_when=asyncio.FIRST_COMPLETED)
@@ -457,24 +499,32 @@ async def _websocket(scope, receive, send, install, who):
     if not origin:
         # A native client (see app_proxy): proxied as an anonymous visitor.
         headers = [(k, v) for k, v in headers if k != "cookie"]
-    out = [(k, v) for k, v in await _request_headers(scope, headers, install, "GET", who)
-           if k not in WS_HANDSHAKE]
-    if origin:
-        out.append(("origin", origin))
     url = "ws" + install.upstream.rstrip("/")[len("http"):] + signed_path(scope)
     subprotocols = list(scope.get("subprotocols") or ())
-    try:
-        upstream = await _ws_connect(url, out, subprotocols)
-    except Exception as exc:
-        if _refused_status(exc):
-            # The app answered and closed the handshake (e.g. a guest asking for
-            # something they may not see): refused before accept, so 4404 (R-1).
-            await send({"type": "websocket.close", "code": PRE_ACCEPT_REFUSED})
+    tokens = await sync_to_async(_signing_tokens)(install)
+    for i, (token, generation) in enumerate(tokens):
+        out = [(k, v) for k, v in await _request_headers(scope, headers, install, "GET", who, token)
+               if k not in WS_HANDSHAKE]
+        if origin:
+            out.append(("origin", origin))
+        try:
+            upstream = await _ws_connect(url, out, subprotocols)
+        except Exception as exc:
+            if _refused_status(exc) == 403 and i + 1 < len(tokens):
+                # A pending token change (#505): the app may already run the new one.
+                continue
+            if _refused_status(exc):
+                # The app answered and closed the handshake (e.g. a guest asking for
+                # something they may not see): refused before accept, so 4404 (R-1).
+                await send({"type": "websocket.close", "code": PRE_ACCEPT_REFUSED})
+                return
+            log.info("%s websocket refused: %s", install.app_id, exc)
+            lifecycle.forget(install.app_id)
+            await send({"type": "websocket.close", "code": 1013})
             return
-        log.info("%s websocket refused: %s", install.app_id, exc)
-        lifecycle.forget(install.app_id)
-        await send({"type": "websocket.close", "code": 1013})
-        return
+        if i:
+            await sync_to_async(_confirm_token)(install, generation)
+        break
     client_gone = False
     revoked = False
     try:
