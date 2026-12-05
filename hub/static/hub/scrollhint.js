@@ -102,8 +102,12 @@
     // found node by node; these have no text of their own to find (icons, inputs).
     var TARGET = 'a[href], button, input, select, textarea, summary, label, img, svg, [role=button], '
         + '[role=switch], [role=checkbox], [role=link], [role=listitem], li, tr, .hst-row, .hst-app';
-    // What makes a layer more than art (see decor() below).
-    var CONTROL = 'a[href], button, input, select, textarea, [role=button], [tabindex]';
+    // What you can tap or type in. It is content wherever it is, and so is
+    // anything inside it (an icon in a button): this check comes before any
+    // decorative one (see decor() below).
+    var CONTROL = 'a[href], button, summary, input, select, textarea, label, [role=button], [role=link], '
+        + '[role=menuitem], [role=tab], [role=checkbox], [role=switch], [tabindex]:not([tabindex="-1"]), '
+        + '[onclick], [contenteditable]:not([contenteditable="false"])';
     var GRAPHIC = 'svg, img, canvas, picture';
     var GUTTER = 64, MIN_BAND = 32, PAD = 6;
     // Phones: a row cut off by the screen edge is cue enough, and there is no room beside it.
@@ -138,11 +142,17 @@
         return cs.visibility !== 'hidden' && cs.display !== 'none';
     }
 
-    // True if a holds nothing to read or tap: a graphic itself, or a box with
-    // no visible text and no control anywhere inside.
+    // True if n or an ancestor below scope is a control.
+    function inControl(n, scope) {
+        var c = n.closest(CONTROL);
+        return !!c && c !== scope && scope.contains(c);
+    }
+
+    // True if a holds nothing to read or tap: no control in or around it, and
+    // either a graphic itself or a box with no visible text inside.
     function graphicOnly(a) {
-        if (a.matches(GRAPHIC)) return true;
         if (a.matches(CONTROL) || a.querySelector(CONTROL)) return false;
+        if (a.matches(GRAPHIC)) return true;
         var t = document.createTreeWalker(a, NodeFilter.SHOW_TEXT);
         for (var x = t.nextNode(); x; x = t.nextNode()) {
             if (/\S/.test(x.nodeValue) && x.parentElement && visible(x.parentElement)) return false;
@@ -197,6 +207,8 @@
             if (!visible(n)) continue;
             var cb = clipped(n, r, scope, memo);
             if (!cb || !inBand(cb, box)) continue;
+            // Controls first: an icon-only button or summary is never art.
+            if (inControl(n, scope)) { content.push(cb); continue; }
             if (decor(n, scope, page, art)) continue;
             if (n.matches(TARGET)) { content.push(cb); continue; }
             if (r.width < wide) {

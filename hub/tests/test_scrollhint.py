@@ -272,6 +272,22 @@ box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;
             '<div aria-hidden="true" style="position:absolute;z-index:40;left:200px;top:calc(100vh - 50px);'
             'width:120px"><span><button class="sh-block" style="width:120px;height:40px">Go</button></span></div>')
 
+    # Icon-only controls have no text to find, but a control is never art.
+    ICON = '<path d="M2 2h20v20H2z" fill="#fff"/>'
+
+    def test_fixed_icon_only_summary_still_counts(self):
+        self.assert_page_chevron_avoids(
+            '<details style="position:fixed;z-index:40;left:200px;bottom:10px;width:120px;margin:0">'
+            '<summary class="sh-block" style="display:block;height:40px">'
+            f'<svg width="24" height="24" viewBox="0 0 24 24">{self.ICON}</svg></summary>'
+            '<p>Details</p></details>')
+
+    def test_fixed_svg_button_still_counts(self):
+        self.assert_page_chevron_avoids(
+            '<svg class="sh-block" role="button" tabindex="0" aria-label="Close" viewBox="0 0 24 24"'
+            ' style="position:fixed;z-index:40;left:200px;bottom:10px;width:120px;height:40px">'
+            f'{self.ICON}</svg>')
+
     def test_control_inside_an_aria_hidden_wrapper_counts_in_an_inner_scroller(self):
         # As the fade test below, but the strip along the bottom holds a button:
         # the full-width fade would cover it, so the chevron goes beside it.
