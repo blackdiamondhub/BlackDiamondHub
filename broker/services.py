@@ -1079,6 +1079,22 @@ TOKEN_RESENDS = 3
 # new one (tokens.previous_token), so the app keeps working either way.
 TOKEN_PENDING = ("Not changed: the last token change is still finishing. The current token still works. "
                  "Try again in a minute.")
+# Asleep or unknown: it finishes only once the app is seen using the new token.
+# No "Restart" advice: a restart starts it on the new token but exchanges
+# nothing signed, so by itself it doesn't finish the change.
+TOKEN_PENDING_ASLEEP = ("Not changed: the last token change finishes when {app} next starts. "
+                        "The current token still works.")
+
+
+def _token_pending_note(app_id):
+    """The refusal for a pending change, by what the supervisor says the app is doing now."""
+    from .names import app_name
+
+    try:
+        running = supervisor.get_app(app_id).get("running") is True
+    except Exception:  # unreachable or a bad reply: unknown
+        running = False
+    return (TOKEN_PENDING if running else TOKEN_PENDING_ASLEEP).format(app=app_name(app_id))
 
 
 class TokenChangePending(ServiceError):
@@ -1348,9 +1364,7 @@ def rotate_token(app_id):
             record.save(update_fields=["generation", "updated"])
             return record
         if record.settings_pending:
-            from .names import app_name
-
-            raise TokenChangePending(TOKEN_PENDING.format(app=app_name(app_id)))
+            raise TokenChangePending(_token_pending_note(app_id))
         caps = supervisor.capabilities(fresh=True)
         if caps == supervisor.OLD:
             raise supervisor.Unsupported("the supervisor is too old to confirm a token change; "

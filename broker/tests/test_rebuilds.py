@@ -796,6 +796,7 @@ class OwnedSettingsTests(RebuildTestCase):
             with self.assertRaises(services.OutcomeUnknown):
                 services.rotate_token("hello")
         puts = len(self.sup.puts())
+        self.sup.state["hello"]["running"] = True  # the supervisor says it runs
         with self.assertRaises(services.TokenChangePending) as ctx:
             services.rotate_token("hello")
         self.assertEqual(str(ctx.exception),
@@ -819,6 +820,28 @@ class OwnedSettingsTests(RebuildTestCase):
         services.rotate_token("hello")
         self.assertEqual(AppInstall.objects.get().generation, 3)
         self.assertEqual(authenticate(new).app_id, "hello")  # taken, not in use yet: still accepted
+
+    def test_a_pending_token_change_of_an_asleep_or_unknown_app_says_when_it_finishes(self):
+        self.publish(version())
+        self.make()
+        with patch.object(services, "_send", side_effect=supervisor.SupervisorError("boom", 500)):
+            with self.assertRaises(services.OutcomeUnknown):
+                services.rotate_token("hello")
+        asleep = ("Not changed: the last token change finishes when Hello next starts. "
+                  "The current token still works.")
+        self.sup.state["hello"]["running"] = False
+        with self.assertRaises(services.TokenChangePending) as ctx:
+            services.rotate_token("hello")
+        self.assertEqual(str(ctx.exception), asleep)
+        self.sup.state["hello"].pop("running")  # no state in the reply: unknown
+        with self.assertRaises(services.TokenChangePending) as ctx:
+            services.rotate_token("hello")
+        self.assertEqual(str(ctx.exception), asleep)
+        with patch.object(supervisor, "get_app", side_effect=supervisor.SupervisorUnavailable("down")):
+            with self.assertRaises(services.TokenChangePending) as ctx:
+                services.rotate_token("hello")
+        self.assertEqual(str(ctx.exception), asleep)
+        self.assertEqual(AppInstall.objects.get().generation, 2)
 
     def test_a_taken_token_change_keeps_the_old_token_until_the_app_uses_the_new_one(self):
         # Reviewer delta item 5: the supervisor's 202 means it stored the token
