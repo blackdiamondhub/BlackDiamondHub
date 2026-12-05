@@ -1,4 +1,5 @@
-"""Phone Manage header (#483): the longer curated names must not crowd the header.
+"""Manage header (#483): the longer curated names must not crowd the header, and its
+buttons are touch targets (at least 48x48) on a phone and on the 1920 wall screen.
 
 At 390 px the name gets its own row next to the icon (Back and an icon-only
 Restart above it), at most two lines for the longest name in the catalog,
@@ -30,6 +31,15 @@ return {title_lines: lines(h), title_px: parseFloat(getComputedStyle(h).fontSize
         restart_beside_back: Math.abs(rb.top - bb.top) < 2 && rb.left > bb.right, title_below_buttons: hb.top >= rb.bottom,
         fits: document.querySelector('.ap-mhead').getBoundingClientRect().right <= innerWidth};
 """
+
+# Every button in the Manage header, as [label, width, height].
+TARGETS = """
+return [...document.querySelectorAll('.ap-mhead a.hst-btn, .ap-mhead button')].map(e => {
+    const r = e.getBoundingClientRect();
+    return [e.getAttribute('aria-label') || e.innerText.trim(), Math.round(r.width), Math.round(r.height)];
+});
+"""
+TOUCH_PX = 48
 
 
 @tag("selenium")
@@ -66,6 +76,13 @@ class ManageHeaderPhoneTests(SeleniumTestCase):
                 self.assertTrue(m["fits"], m)
                 restart = browser.find_element(By.CSS_SELECTOR, ".ap-mhead .ap-restart")
                 self.assertEqual(restart.get_attribute("aria-label"), f"Restart {name}")
+                self.assert_touch_targets(browser)
+
+    def assert_touch_targets(self, browser):
+        targets = browser.execute_script(TARGETS)
+        self.assertGreaterEqual(len(targets), 2, targets)  # Back and Restart at least
+        for label, width, height in targets:
+            self.assertGreaterEqual(min(width, height), TOUCH_PX, (label, width, height))
 
     def test_desktop_keeps_the_labelled_restart(self):
         browser = self.browser
@@ -76,3 +93,14 @@ class ManageHeaderPhoneTests(SeleniumTestCase):
         self.assertEqual(restart.text.strip(), "Restart")
         self.assertEqual(browser.execute_script(
             "return parseFloat(getComputedStyle(document.querySelector('.ap-mhead h2')).fontSize)"), 34)
+
+    def test_desktop_header_buttons_are_touch_targets(self):
+        # UX: at 1920 Back was 41x43 and Restart 44 tall; the wall screen is touch.
+        browser = self.browser
+        login_via_browser(browser, self.live_server_url)
+        browser.set_window_size(1920, 1080)
+        for app_id in LONGEST:
+            with self.subTest(app=app_id):
+                browser.get(self.live_server_url + reverse("hub_settings_app_manage", args=[app_id]))
+                WebDriverWait(browser, 15).until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".ap-restart")))
+                self.assert_touch_targets(browser)

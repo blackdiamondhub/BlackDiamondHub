@@ -63,6 +63,33 @@ class IconContrastTests(SimpleTestCase):
         self.assertIn("unsupported", contrast_problem(icon("inherit")))
         self.assertEqual(contrast_problem(icon("#E6AC3A")), "")
 
+    def test_a_gradient_without_its_own_stops_is_unsupported_closed_or_self_closing(self):
+        # Reviewer: only the closed form was found, so <linearGradient href="..."/> read as
+        # "no gradient" and passed. Every element form without stops of its own is reported.
+        refs = ("", ' href="external.svg#base"', ' href="#base"', ' xlink:href="#base"',
+                ' xlink:href="external.svg#base"')
+        forms = {"closed": '<linearGradient id="g"{ref}></linearGradient>',
+                 "closed, whitespace": '<linearGradient id="g"{ref}>\n  </linearGradient>',
+                 "self-closing": '<linearGradient id="g"{ref} />',
+                 "self-closing, no space": '<linearGradient id="g"{ref}/>',
+                 "self-closing, upper case": '<LINEARGRADIENT id="g"{ref}/>'}
+        for label, form in forms.items():
+            for ref in refs:
+                svg = ('<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">'
+                       f'<defs>{form.format(ref=ref)}</defs><rect width="64" height="64" fill="url(#g)"/></svg>')
+                with self.subTest(form=label, ref=ref):
+                    self.assertIn("can't be determined", contrast_problem(svg))
+                    self.assertIsNone(top_stop(svg))
+
+    def test_a_gradient_with_its_own_stops_is_read_with_or_without_href(self):
+        # Stops written on the element win over a referenced gradient's, so they are what's checked.
+        for ref in ("", ' href="#base"', ' xlink:href="#base"'):
+            for top, ok in (("#fff", False), ("#23794F", True)):
+                svg = (f'<svg><defs><linearGradient id="g"{ref}><stop offset="0" stop-color="{top}"/>'
+                       '<stop offset="1" stop-color="#000"/></linearGradient></defs></svg>')
+                with self.subTest(ref=ref, top=top):
+                    self.assertEqual(contrast_problem(svg) == "", ok, contrast_problem(svg))
+
     def test_tile_less_apps_conventional_icon_is_checked(self):
         # Announcements and Sun Peaks Events have no tiles; the catalog still draws hub/icon.svg.
         light, good = Path(self.tmp("light.svg", icon("#F5D27A"))), Path(self.tmp("good.svg", icon("#E6AC3A")))

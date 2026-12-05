@@ -16,7 +16,9 @@ import re
 
 MIN_WHITE_CONTRAST = 2.0
 
-_GRADIENT = re.compile(r"<linearGradient\b.*?</linearGradient>", re.IGNORECASE | re.DOTALL)
+# A gradient element, closed (<linearGradient ...>...</linearGradient>) or
+# self-closing (<linearGradient ... href="#base"/>, which has no stops of its own).
+_GRADIENT = re.compile(r"<linearGradient\b(?:[^>]*/>|.*?</linearGradient>)", re.IGNORECASE | re.DOTALL)
 _STOP = re.compile(r"<stop\b[^>]*>", re.IGNORECASE)
 _COLOR = re.compile(r"""stop-color\s*[:=]\s*["']?\s*([^"';>]+)""", re.IGNORECASE)
 _HEX = re.compile(r"#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})")
@@ -71,7 +73,8 @@ def top_stop_text(svg):
 
     None when the icon has no linear gradient (nothing to check); "" when it
     has one but the top stop's colour isn't written on the stop (a CSS class,
-    an inherited colour, no stops, an ``href`` to another gradient), which
+    an inherited colour, no stops, an ``href``/``xlink:href`` to another
+    gradient, closed or self-closing), which
     ``contrast_problem`` reports as unsupported rather than passing."""
     gradient = _GRADIENT.search(svg or "")
     if not gradient:

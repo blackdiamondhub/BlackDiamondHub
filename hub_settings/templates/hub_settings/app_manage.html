@@ -5,7 +5,7 @@
 {% if app.busy %}<meta http-equiv="refresh" content="3">{% endif %}
 {% include 'hub_settings/_apps_style.html' %}
 <div class="hst-head ap-mhead">
-    <a class="hst-btn ghost ap-back" href="{% url 'hub_settings_apps' %}" aria-label="Back to apps" style="display:grid;place-items:center;padding:0 16px"><i class="fas fa-chevron-left" aria-hidden="true"></i></a>
+    <a class="hst-btn ghost ap-back" href="{% url 'hub_settings_apps' %}" aria-label="Back to apps"><i class="fas fa-chevron-left" aria-hidden="true"></i></a>
     {% include 'hub_settings/_app_icon.html' with src=app.img lg=1 %}
     <div class="ap-title">
         <h2>{{ app.label }}</h2>
