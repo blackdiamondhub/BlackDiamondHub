@@ -43,6 +43,17 @@ def brand(request):
     return {"hub_brand": _brand()}
 
 
+KIOSK_UA = "BDHDisplay/"
+
+
+def kiosk(request):
+    """``hub_kiosk``: the page is for the BDH Display kiosk app, whose WebView
+    adds ``BDHDisplay/<version>`` to its user agent. ``base.html`` marks such
+    pages ``<html class="bdh-kiosk">`` in the HTML itself, so their kiosk-only
+    styles (no live blur, UI rules) apply from the first painted frame."""
+    return {"hub_kiosk": KIOSK_UA in request.META.get("HTTP_USER_AGENT", "")}
+
+
 def remote(request):
     """`hub_remote`: whether pages load the development remote control (hub/remote.py)."""
     from .remote import enabled

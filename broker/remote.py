@@ -729,7 +729,9 @@ def spec_from_manifest(install, manifest):
     # Like PluginSpec, the occupancy hooks come as a pair.
     occupancy_label = ""
     if markers["occupancy"] and markers["occupancy_status"]:
-        occupancy_label = str(manifest.get("occupancy_label") or app_id)[:40]
+        from .names import app_name
+
+        occupancy_label = str(manifest.get("occupancy_label") or app_name(app_id, manifest=manifest))[:40]
     else:
         markers.update(occupancy=None, occupancy_status=None)
     provides = {cap: f"{PREFIX}{app_id}:provide:{cap}"

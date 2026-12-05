@@ -277,7 +277,7 @@ def notify_phone(install, grants, payload):
 
     from hub_settings import phone
 
-    from . import catalog
+    from . import names
     from .paths import app_url
 
     _require(grants, g.NOTIFY_PHONE)
@@ -291,7 +291,7 @@ def notify_phone(install, grants, payload):
         click = app_url(install.app_id, note["click"])
         if not click:
             raise invalid("click must be a path within the app")
-    delivered, reason = phone.send(install.app_id, catalog.display_name(install), note, click)
+    delivered, reason = phone.send(install.app_id, names.install_name(install), note, click)
     return {"delivered": delivered, "reason": reason}
 
 

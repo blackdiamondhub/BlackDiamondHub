@@ -20,8 +20,10 @@ _MODE_IDS = {m for m, _label in MODES}
 
 
 def app_label(spec):
-    """An app's display name: its first tile's title, else its id."""
-    return spec.tiles[0].title if spec.tiles else spec.id.replace("_", " ").title()
+    """An app's display name (``broker.names.app_name``)."""
+    from broker.names import app_name
+
+    return app_name(spec.id, spec=spec)
 
 
 def clean(raw):

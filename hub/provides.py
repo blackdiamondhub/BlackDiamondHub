@@ -28,7 +28,10 @@ _warned = set()
 
 
 def app_label(spec):
-    return spec.tiles[0].title if spec.tiles else spec.id.replace("_", " ").title()
+    """An app's display name (``broker.names.app_name``)."""
+    from broker.names import app_name
+
+    return app_name(spec.id, spec=spec)
 
 
 def providers(capability, mode=None):

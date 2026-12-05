@@ -1,4 +1,5 @@
 {% extends 'hub_settings/_layout.html' %}
+{% load broker_tags %}
 
 {% block section %}
 <style>
@@ -46,7 +47,7 @@
         <thead><tr><th>When</th><th>App</th><th>Request</th><th>Result</th></tr></thead>
         <tbody>
         {% for e in recent %}
-        <tr><td class="mut">{{ e.created|date:"M j, H:i" }}</td><td>{{ e.app_id }}</td><td>{{ e.detail }}</td>
+        <tr><td class="mut">{{ e.created|date:"M j, H:i" }}</td><td>{{ e.app_id|app_name }}</td><td>{{ e.detail }}</td>
             <td>{% if e.allowed %}accepted{% else %}not accepted{% endif %}</td></tr>
         {% endfor %}
         </tbody>

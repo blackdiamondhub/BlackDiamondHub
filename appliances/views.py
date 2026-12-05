@@ -186,7 +186,9 @@ def _type_title(type_id):
 
 
 def _install_name(install):
-    return (install.manifest or {}).get("name") or install.app_id
+    from broker.names import install_name
+
+    return install_name(install)
 
 
 def _status(appliance):

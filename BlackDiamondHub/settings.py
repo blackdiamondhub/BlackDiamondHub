@@ -131,6 +131,14 @@ BDH_SUPERVISOR_TOKEN = os.getenv('BDH_SUPERVISOR_TOKEN', '')
 # The app catalog (broker/catalog.py), cached on disk.
 BDH_CATALOG_URL = os.getenv('BDH_CATALOG_URL', '')
 BDH_CATALOG_CACHE_DIR = os.getenv('BDH_CATALOG_CACHE_DIR', '')
+if 'test' in __import__('sys').argv[1:2]:
+    # Tests never read GitHub's catalog or a cached copy of it: app names
+    # (broker/names.py) come from the cache, so a real one would leak into
+    # every label. CatalogTestCase serves its own.
+    import tempfile  # noqa: E402
+
+    BDH_CATALOG_URL = BDH_CATALOG_URL or 'http://catalog.invalid/catalog.json'
+    BDH_CATALOG_CACHE_DIR = BDH_CATALOG_CACHE_DIR or tempfile.mkdtemp(prefix='bdh-test-catalog-')
 # The secret store's AES key file (hub_settings/vault.py); never in the database.
 BDH_SECRETS_KEY_FILE = os.getenv('BDH_SECRETS_KEY_FILE', '/etc/bdh/secrets.key')
 
@@ -186,6 +194,7 @@ TEMPLATES = [
                 'hub.context_processors.nav_title',
                 'hub.context_processors.stay_key',
                 'hub.context_processors.brand',
+                'hub.context_processors.kiosk',
                 'hub.context_processors.clock',
                 'hub.context_processors.remote',
                 'hub_settings.context_processors.settings_nav',

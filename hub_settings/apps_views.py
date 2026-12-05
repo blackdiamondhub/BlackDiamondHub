@@ -18,7 +18,7 @@ from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.http import require_POST
 
-from broker import catalog, contracts, grants, jobs, leases, services, shares, supervisor
+from broker import catalog, contracts, grants, jobs, leases, names, services, shares, supervisor
 from broker.models import AppInstall, AuditEntry, ShareBlob, ShareGrant
 from hub.modes import plugins
 
@@ -152,10 +152,12 @@ def _catalog():
         return None
 
 
-def _meta(app_id, data):
+def _meta(app_id, data, spec=None, manifest=None):
+    """Name, description and icon for an app, installed or not (``broker.names``)."""
     entry = catalog.app(app_id, data) or {}
-    return {"name": entry.get("name") or app_id, "description": entry.get("description") or "",
-            "icon": entry.get("icon") or ""}
+    return {"name": names.app_name(app_id, spec=spec, manifest=manifest, data=data),
+            "description": entry.get("description") or "",
+            "icon": names.app_icon(app_id, spec=spec, manifest=manifest, data=data)}
 
 
 def _spec(app_id):
@@ -193,7 +195,7 @@ def _status(record, live, job):
     if state == "failed":
         return "r", "Install failed"
     if state and state != "installed":
-        return "y", state.replace("_", " ").capitalize()
+        return "y", state.replace("_", " ").capitalize()  # id-ok: a supervisor status word, not an id
     if not record.enabled:
         return "y", "Finishing install"
     if live.get("running"):
@@ -217,8 +219,8 @@ def _live_fields(record, live, job):
 
 def _row(record, data):
     """A row without the supervisor's view; the page fetches that afterwards."""
-    meta = _meta(record.app_id, data)
     spec = _spec(record.app_id)
+    meta = _meta(record.app_id, data, spec=spec, manifest=record.manifest)
     job = jobs.get(record.app_id)
     if job and job["state"] in (jobs.RUNNING, jobs.FAILED):
         dot, text = _status(record, {}, job)
@@ -227,8 +229,7 @@ def _row(record, data):
     update = services.update_available(record, data) if data else None
     extra = services.widened(record, update) if update else {}
     return {
-        "id": record.app_id, "label": _label(spec) if spec else meta["name"],
-        "img": (_icon(spec) if spec else "") or meta["icon"], "version": record.version,
+        "id": record.app_id, "label": meta["name"], "img": meta["icon"], "version": record.version,
         "lifecycle": LIFECYCLES.get(record.lifecycle, ""), "lan": record.approved_network == "lan",
         "dot": dot, "status": text, "busy": bool(job and job["state"] == jobs.RUNNING),
         "beta": catalog.is_beta(_catalog_entry(record.app_id, record.version, data)),
@@ -339,15 +340,17 @@ def store(request):
     have = {r.app_id for r in AppInstall.objects.all()} | {s.id for s in plugins()}
     ha_ready = bool(ha_config.instances())
     apps = []
-    for app_id, entry in sorted(catalog.apps(data).items(), key=lambda kv: (kv[1].get("name") or kv[0]).lower()):
+    for app_id, entry in sorted(catalog.apps(data).items(),
+                                key=lambda kv: names.app_name(kv[0], data=data).lower()):
         if app_id in have:
             continue
         usable = [v for v in catalog.versions(app_id, data) if v.get("hub_api") == catalog.hub_api()]
         if not usable:
             continue
         newest = usable[0]
-        apps.append({"id": app_id, "name": entry.get("name") or app_id, "description": entry.get("description") or "",
-                     "icon": entry.get("icon") or "", "version": newest["version"],
+        meta = _meta(app_id, data)
+        apps.append({"id": app_id, "name": meta["name"], "description": meta["description"],
+                     "icon": meta["icon"], "version": newest["version"],
                      "beta": catalog.is_beta(newest),
                      "lan": newest.get("network") == "lan",
                      "no_ha": not ha_ready and grants.needs_ha(newest.get("permissions")),
@@ -563,7 +566,7 @@ def _back(app_id):
 
 
 def _app_name(record):
-    return catalog.display_name(record)
+    return names.install_name(record)
 
 
 def _mb(size):

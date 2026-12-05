@@ -163,7 +163,7 @@ def send(app_id, app_title, note, click_path=None):
         sent.append(now)
         if key is not None:
             _last_sent[(app_id, key)] = now
-    title = f"{hub_name()}: {app_title or app_id}: {note['title']}"
+    title = f"{hub_name()}: {app_title or _app_title(app_id)}: {note['title']}"
     url, headers, body = _request(topic, title, note["message"], note.get("priority") or "default",
                                   _click(click_path))
     runner(_post, url, headers, body, app_id)
@@ -206,16 +206,15 @@ def send_test():
 
 
 def _app_title(app_id):
+    """The app's name (``broker.names``); never blocks a notification on it."""
     try:
-        from hub.modes import plugins
-        from hub.quick import app_label
+        from broker.names import name_for
 
-        for spec in plugins():
-            if spec.id == app_id:
-                return app_label(spec)
+        return name_for(app_id)
     except Exception:  # noqa: BLE001 - a title is cosmetic; never block a notification on it
-        pass
-    return app_id
+        from broker.names import readable_id
+
+        return readable_id(app_id)
 
 
 class HubNotifyBackend:
