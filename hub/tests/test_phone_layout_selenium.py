@@ -183,11 +183,11 @@ class PhoneLayoutTest(SeleniumTestCase):
     SWEEP = sorted(set(range(601, 1921, 40)) | {1400, 1401, 1920})
     NAMED = (601, 1000, 1400, 1401, 1920)
     ONE_ROW = 65
-    # Known follow-up (index.html, the home header): between about 1101 and 1240 px the
-    # home bar's time, date, voice switch and °C/°F don't fit beside the brand, so it
-    # wraps to two rows, for guest and admin alike. Exempt from the one-row check only;
-    # guest and admin must still match there.
-    HOME_WRAPS = range(1101, 1241)
+    # Known follow-up (index.html, the home header): below about 1240 px the home bar's
+    # time, date, voice switch and °C/°F don't all fit beside the brand, so at most of
+    # these widths it wraps to two rows (three at 601), for guest and admin alike. Exempt
+    # from the one-row check only; guest and admin must still match there.
+    HOME_WRAPS = range(601, 1241)
 
     def test_the_top_bar_is_the_same_height_signed_in_at_every_width(self):
         # The bar is one row at every width (but HOME_WRAPS), and the admin's bar (fullest

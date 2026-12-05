@@ -59,7 +59,7 @@ def burn_in_restore():
         return ""
     return mark_safe(
         "<style>%s</style>" % BURN_RULES +
-        "<script>try{var k='%s',s=JSON.parse(sessionStorage.getItem(k)||'null'),a=s&&Date.now()-s.at;"
+        "<script>try{var k='%s',s=JSON.parse(sessionStorage.getItem(k)||'null'),a=s?Date.now()-s.at:-1;"
         "if(!(a>=0&&a<%d)){var r=function(){return -Math.round(Math.random()*%d)};"
         "s={x:r(),y:r(),at:Date.now()};sessionStorage.setItem(k,JSON.stringify(s))}"
         "var d=document.documentElement.style;d.setProperty('--bx',s.x+'px');"

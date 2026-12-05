@@ -199,7 +199,8 @@ class BurnInRestoreTagTests(TestCase):
     def test_the_restore_is_in_the_head_when_burn_in_is_on(self):
         head = self.head()
         self.assertIn(BURN_RULES, head)
-        self.assertIn(f"sessionStorage.getItem('{BURN_KEY}')", head)
+        self.assertIn(f"'{BURN_KEY}'", head)
+        self.assertIn("sessionStorage.getItem(k)", head)
         self.assertIn(f"a<{BURN_EVERY_MS}", head)
         self.assertNotIn("localStorage", head)
 
