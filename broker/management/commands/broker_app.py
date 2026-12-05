@@ -64,7 +64,13 @@ class Command(BaseCommand):
             install.full_clean(exclude=["port"])
         except Exception as exc:
             raise CommandError(str(exc))
-        install.save()
+        if install.pk is None:
+            install.save()
+        else:
+            # Only what this command sets: never the manifest another process wrote.
+            install.save(update_fields=[
+                "upstream", "version", "requested_permissions", "granted_permissions", "enabled",
+                "generation", "updated"])
         if opts["refresh"]:
             try:
                 remote.fetch_manifest(install)

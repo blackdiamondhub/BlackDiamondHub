@@ -80,12 +80,16 @@ class FakeSupervisor:
 
 
 class SupervisorMixin:
+    supervisor_class = FakeSupervisor
+
     def setUp(self):
         super().setUp()
-        self.sup = FakeSupervisor()
+        self.sup = self.supervisor_class()
         patcher = patch.object(supervisor, "transport", httpx.MockTransport(self.sup))
         patcher.start()
         self.addCleanup(patcher.stop)
+        supervisor.forget_capabilities()
+        self.addCleanup(supervisor.forget_capabilities)
 
 
 @override_settings(**SUPERVISOR)
@@ -327,7 +331,8 @@ class ServiceTests(SupervisorMixin, CatalogTestCase, TestCase):
         record = AppInstall.objects.get()
         self.assertEqual((record.version, record.version_changed), ("1.0.0", None))
         self.assertEqual(self.sup.apps["hello"]["version"], "1.0.0")  # supervisor pointed back
-        self.assertEqual([(r.app_id, e["version"]) for r, e in services.pending_updates()], [("hello", "1.1.0")])
+        self.assertEqual([(r.app_id, e["version"], k) for r, e, k in services.pending_updates()],
+                         [("hello", "1.1.0", services.NEW_VERSION)])
         self.sup.status = "installed"
         self.assertEqual(services.update_all(), {"hello": "updated 1.1.0"})
         self.assertEqual(AppInstall.objects.get().version, "1.1.0")

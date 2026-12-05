@@ -75,9 +75,13 @@ def supervisor_runs_installs(test):
     from hub import guest_access
 
     def views():
-        rows = AppInstall.objects.filter(runtime=AppInstall.CONTAINER, enabled=True)
+        # Hooks run on worker threads, whose DB connection can't see this
+        # test's uncommitted rows: use the installs the broker has loaded.
+        rows = {row.app_id: row for row in remote._installs.values() if row.is_container and row.enabled}
+        if not rows:
+            rows = {row.app_id: row for row in AppInstall.objects.filter(runtime=AppInstall.CONTAINER, enabled=True)}
         return {row.app_id: {"app_id": row.app_id, "status": "installed", "installed_version": row.version,
-                             "image": row.manifest_image or "", "upgrade_stage": None} for row in rows}
+                             "image": row.manifest_image or "", "upgrade_stage": None} for row in rows.values()}
 
     patcher = patch.object(guest_access, "supervisor_views", views)
     patcher.start()
@@ -89,6 +93,9 @@ def auth(install):
 
 
 def reset_broker():
+    from broker import supervisor
+
+    supervisor.forget_capabilities()
     remote.installs_changed()
     lifecycle.reset()
     events_bridge.reset()

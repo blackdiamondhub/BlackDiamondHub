@@ -90,16 +90,48 @@ def _home_assistant():
     return out
 
 
-def _update_row(record, data):
+def _update_row(record, data, view=None):
+    """The app's pending update, or None. ``kind`` is ``new_version`` or
+    ``new_build`` (a new build of the version it runs; ``view`` is the
+    supervisor's, only from one that reports new builds)."""
     from broker import catalog, services
 
     if data is None or not record.is_container:
         return None
     entry = services.update_available(record, data)
-    if entry is None:
+    if entry is not None:
+        return {"version": entry["version"], "channel": "beta" if catalog.is_beta(entry) else "stable",
+                "needs_approval": bool(services.widened(record, entry)), "kind": services.NEW_VERSION}
+    offer = services.rebuild_offer(record, view, data) if view else None
+    if offer is None:
         return None
-    return {"version": entry["version"], "channel": "beta" if catalog.is_beta(entry) else "stable",
-            "needs_approval": bool(services.widened(record, entry))}
+    return {"version": offer["version"], "channel": "beta" if catalog.is_beta(offer["entry"]) else "stable",
+            "needs_approval": False, "kind": services.NEW_BUILD, "manual_only": offer["manual"]}
+
+
+def _rebuild(view):
+    """The supervisor's new-build state for an app, or None from one that doesn't report it."""
+    if not isinstance(view, dict) or "rebuild_available" not in view:
+        return None
+    failed = view.get("rebuild_failed") or None
+    return {"available": bool(view.get("rebuild_available")), "installed_version": view.get("installed_version"),
+            "image": view.get("image"), "catalog_image": view.get("catalog_image"),
+            "blocked": view.get("rebuild_blocked") or None, "pinned": bool(view.get("pinned")),
+            "auto_update": view.get("auto_update"), "last_poll": view.get("last_catalog_poll"),
+            "target": (view.get("rebuild_target") or {}).get("image"),
+            "failed": ({"image": failed.get("image"), "kind": failed.get("kind"), "at": failed.get("at"),
+                        "untrusted_text": {"error": str(failed.get("error") or "")[:300]}}
+                       if isinstance(failed, dict) else None)}
+
+
+def _rebuild_views():
+    """``{app_id: view}`` from a supervisor that reports new builds, else {}."""
+    from broker import services
+
+    try:
+        return services.views_by_id() or {}
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 def hub_status(args):
@@ -113,14 +145,22 @@ def hub_status(args):
         sup_ok = supervisor.enabled() and bool(supervisor.healthz().get("ok"))
     except Exception:  # noqa: BLE001
         sup_ok = False
+    try:
+        rebuild_window = (supervisor.health_info() or {}).get("rebuild_window") if sup_ok else None
+    except Exception:  # noqa: BLE001
+        rebuild_window = None
     data, fetched_at, stale = _catalog()
     stay, mode = _stay()
+    views = _rebuild_views() if sup_ok and data is not None else {}
     pending = []
     for record in AppInstall.objects.filter(runtime=AppInstall.CONTAINER).order_by("app_id"):
-        update = _update_row(record, data)
+        view = views.get(record.app_id)
+        update = _update_row(record, data, view)
         if update:
-            pending.append({"app": record.app_id, "installed": record.version, "available": update["version"],
-                            "needs_approval": update["needs_approval"], "auto_update": record.auto_update})
+            installed = (view or {}).get("installed_version") or record.version
+            pending.append({"app": record.app_id, "installed": installed, "available": update["version"],
+                            "kind": update["kind"], "needs_approval": update["needs_approval"],
+                            "auto_update": record.auto_update})
     try:
         window = local_hour() == NIGHT_HOUR
     except Exception:  # noqa: BLE001
@@ -129,7 +169,7 @@ def hub_status(args):
         "hub": {"build": os.environ.get("HUB_BUILD", ""), "build_id": build_id(), "site": settings.HUB_SITE,
                 "channel": catalog.hub_channel(), "sdk": catalog.sdk_version(), "hub_api": catalog.hub_api(),
                 "uptime_s": _uptime()},
-        "supervisor": {"ok": sup_ok},
+        "supervisor": {"ok": sup_ok, "rebuild_window": rebuild_window},
         "mode_now": mode,
         "stay": stay,
         "home_assistant": _home_assistant(),
@@ -189,7 +229,8 @@ def _app_row(record, view, data, with_stats=False):
         "healthy": (view or {}).get("healthy"),
         "memory_mb": _memory(record, view, with_stats),
         "version_changed": _iso(record.version_changed),
-        "update": _update_row(record, data),
+        "update": _update_row(record, data, view if _rebuild(view) is not None else None),
+        "rebuild": _rebuild(view),
         "permissions": {"requested": sorted(record.requested_permissions or ()),
                         "granted": sorted(record.granted_permissions or ())},
     }
@@ -284,6 +325,12 @@ def catalog_versions(args):
         raise ToolError(f"{app_id} isn't in the catalog")
     record = AppInstall.objects.filter(app_id=app_id).first()
     installed = record.version if record else None
+    view = _rebuild_views().get(app_id) if record is not None and record.is_container else None
+    if view and view.get("installed_version"):
+        installed = view["installed_version"]  # the live one (after a rollback the hub's differs)
+    from broker import services as _services
+
+    build = bool(record is not None and data is not None and _services.rebuild_offer(record, view, data))
     out = []
     for item in sorted((v for v in entry.get("versions") or () if isinstance(v, dict)),
                        key=catalog._version_key, reverse=True):
@@ -292,7 +339,7 @@ def catalog_versions(args):
         if record is None:
             action = "not_installed"
         elif version == installed:
-            action = "reinstall"
+            action = "update_build" if build else "reinstall"
         else:
             from broker.services import _newer
 
@@ -445,11 +492,15 @@ register(Tool(
     name="hub_status", title="Hub status", scope=SUPPORT_READ, handler=hub_status,
     description="The hub's build, site, channel and SDK, uptime, whether the supervisor and Home Assistant are "
                 "reachable, the current mode and stay (no guest names), catalog freshness, pending app updates "
-                "and whether the 03:00 auto-update window is open. log_apps lists the apps app_logs can read."))
+                "(new versions, or a new build of the installed version: kind new_version | new_build) "
+                "and whether the 03:00 auto-update window is open. supervisor.rebuild_window is set when the "
+                "supervisor applies new builds in that window itself. log_apps lists the apps app_logs can read."))
 register(Tool(
     name="apps_list", title="Installed apps", scope=SUPPORT_READ, handler=apps_list,
     description="Every installed app: version, runtime, enabled, lifecycle, network and LAN access, auto-update, "
-                "live status from the supervisor, memory limit, available update and permissions."))
+                "live status from the supervisor, memory limit, available update (kind new_version | new_build) "
+                "and permissions. rebuild is the supervisor's new-build state (available, image, catalog_image, "
+                "blocked, pinned, failed, last_poll), null from a supervisor that doesn't report it."))
 register(Tool(
     name="app_get", title="App details", scope=SUPPORT_READ, handler=app_get,
     input_schema={"type": "object", "properties": {"app": APP_ID}, "required": ["app"],
@@ -463,7 +514,8 @@ register(Tool(
                   "additionalProperties": False},
     description="Every catalog version of an app, newest first: channel, whether this hub can run it (and why "
                 "not), yanked, required SDK, whether it is installed and what installing it would be "
-                "(upgrade/downgrade/reinstall)." + UNTRUSTED))
+                "(upgrade/downgrade/reinstall, or update_build when a new build of the installed version is "
+                "waiting)." + UNTRUSTED))
 register(Tool(
     name="audit_list", title="Audit trail", scope=SUPPORT_READ, handler=audit_list,
     input_schema={"type": "object", "properties": {
