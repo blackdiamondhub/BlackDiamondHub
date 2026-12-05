@@ -102,6 +102,9 @@
     // found node by node; these have no text of their own to find (icons, inputs).
     var TARGET = 'a[href], button, input, select, textarea, summary, label, img, svg, [role=button], '
         + '[role=switch], [role=checkbox], [role=link], [role=listitem], li, tr, .hst-row, .hst-app';
+    // The ones you can tap. They count even inside a decorative layer (below).
+    var CONTROL = 'a[href], button, input, select, textarea, summary, label, [role=button], '
+        + '[role=switch], [role=checkbox], [role=link]';
     var GUTTER = 64, MIN_BAND = 32, PAD = 6;
     // Phones: a row cut off by the screen edge is cue enough, and there is no room beside it.
     var PHONE = window.matchMedia ? window.matchMedia('(max-width: 600px)') : { matches: false };
@@ -135,14 +138,34 @@
         return cs.visibility !== 'hidden' && cs.display !== 'none';
     }
 
+    // True if n is in a position:fixed box below scope. Such a box stays put
+    // while the page scrolls, so it is not content the hint points to.
+    function pinned(n, scope, memo) {
+        for (var a = n; a && a !== scope; a = a.parentElement) {
+            var k = memo.get(a);
+            if (k === undefined) {
+                k = getComputedStyle(a).position === 'fixed';
+                memo.set(a, k);
+            }
+            if (k) return true;
+        }
+        return false;
+    }
+
     // What lies in the band: content (text, controls, rows) and, for choosing a
     // gutter, cards (boxes with a background or border narrower than the scroller).
+    // Decorative layers are not content: aria-hidden subtrees (unless the element
+    // itself is a control) and, when the page scrolls, anything position:fixed
+    // except the controls in it. Otherwise art pinned along the bottom (e.g. a
+    // mountain silhouette) would leave the hint nowhere to go.
     function contents(el, box) {
-        var scope = isPage(el) ? document.body : el, wide = (box.right - box.left) * 0.9;
-        var memo = new Map(), content = [], cards = [];
+        var page = isPage(el), scope = page ? document.body : el, wide = (box.right - box.left) * 0.9;
+        var memo = new Map(), fixed = new Map(), content = [], cards = [];
         var walk = document.createTreeWalker(scope, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
             acceptNode: function (n) {
-                return n.nodeType === 1 && n.classList.contains('hub-scroll-hint')
+                if (n.nodeType !== 1) return NodeFilter.FILTER_ACCEPT;
+                if (n.classList.contains('hub-scroll-hint')) return NodeFilter.FILTER_REJECT;
+                return n.getAttribute('aria-hidden') === 'true' && !n.matches(CONTROL)
                     ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
             },
         });
@@ -150,6 +173,7 @@
         for (var n = walk.nextNode(); n; n = walk.nextNode()) {
             if (n.nodeType === 3) {
                 if (!/\S/.test(n.nodeValue) || !n.parentElement || !visible(n.parentElement)) continue;
+                if (page && pinned(n.parentElement, scope, fixed)) continue;
                 range.selectNodeContents(n);
                 var rs = range.getClientRects();
                 for (var i = 0; i < rs.length; i++) {
@@ -165,6 +189,10 @@
             if (!visible(n)) continue;
             var cb = clipped(n, r, scope, memo);
             if (!cb || !inBand(cb, box)) continue;
+            if (page && pinned(n, scope, fixed)) {
+                if (n.matches(CONTROL)) content.push(cb);
+                continue;
+            }
             if (n.matches(TARGET)) { content.push(cb); continue; }
             if (r.width < wide) {
                 var cs = getComputedStyle(n);
