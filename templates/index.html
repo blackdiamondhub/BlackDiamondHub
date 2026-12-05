@@ -156,7 +156,19 @@
     .hub-tile-sub.is-status { color: var(--fg); }
     .hub-tile-sub.lvl-on { color: var(--acc); }
     .hub-tile-sub.lvl-warn { color: #f0b429; }
-    .hub-tile-sub.is-stale { opacity: .55; }
+    /* Stale status: full-contrast text marked by a clock-with-arrow glyph
+       (staleMark) in the muted colour, never faded. A warning status gets a
+       triangle. Every tile size shows the glyph somewhere: the title carries
+       the subtitle's glyphs where the subtitle is hidden. */
+    .hub-stale, .hub-warn { display: inline-flex; vertical-align: -2px; margin-right: 6px; color: var(--mut); }
+    .hub-warn { color: #ffd666; }
+    .hub-stale svg, .hub-warn svg { width: 16px; height: 16px; }
+    @media (max-width: 600px) { .hub-stale svg, .hub-warn svg { width: 14px; height: 14px; } }
+    .hub-title-marks { display: none; }
+    .hub-tile-s .hub-title-marks { display: inline; }
+    .hub-row > .hub-stale { flex: none; margin: 0; }
+    .hub-card-main h1 > .hub-stale { display: none; }
+    .hub-tile-s .hub-card-main h1 > .hub-stale { display: inline-flex; }
 
     .hub-tile-m .hub-tile-in { flex-direction: row; align-items: center; gap: 20px; padding: 0 24px; }
     .hub-tile-m img { width: 76px; height: 76px; }
@@ -175,12 +187,11 @@
     .hub-tile.has-rows .hub-tile-in { display: none; }
     .hub-tile:has(.hub-act:active) { transform: none; }
     .hub-rows { display: flex; flex-direction: column; gap: 8px; height: 100%; padding: 14px 14px 10px; }
-    .hub-rows.is-stale { opacity: .55; }
     .hub-rows-head { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 0 4px 2px; font-size: 20px; font-weight: 600; }
     /* .hub-rows prefix: outrank the tile-icon sizes (.hub-tile-l img etc). */
     .hub-rows .hub-rows-head img { width: 28px; height: 28px; margin: 0; }
     .hub-rows-count { margin-left: auto; font-size: 15px; font-weight: 400; color: var(--acc); white-space: nowrap; }
-    .hub-row { display: flex; align-items: center; gap: 12px; min-height: 0; padding: 8px 10px; background: var(--card2); border-radius: 14px; }
+    .hub-row { display: flex; align-items: center; gap: 12px; min-height: 0; padding: 8px 10px; background: var(--chip, var(--card2)); box-shadow: var(--chip-edge, none); border-radius: 14px; }
     .hub-rows .hub-row-art { flex: none; margin: 0; width: 58px; height: 58px; border-radius: 10px; object-fit: cover; background: var(--line); }
     .hub-row-txt { flex: 1; min-width: 0; }
     .hub-row-title, .hub-row-detail { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -205,7 +216,7 @@
     .hub-act.is-error { background: #c0392b; color: #fff; }
     .hub-rows-more { margin-top: auto; text-align: center; color: var(--mut); font-size: 15px; }
     .hub-rows-m { justify-content: center; padding: 0 16px; }
-    .hub-rows-m .hub-row { background: transparent; padding: 0; }
+    .hub-rows-m .hub-row { background: transparent; box-shadow: none; padding: 0; }
     .hub-rows-m .hub-row-art { width: 86px; height: 86px; border-radius: 14px; }
     .hub-rows-m .hub-row-title { font-size: 20px; }
     .hub-rows-m .hub-row-detail { font-size: 16px; }
@@ -229,14 +240,15 @@
     /* Readings without rows (e.g. resort temperatures): the first big, the others as minis. */
     .hub-tile.has-readings .hub-tile-in { display: none; }
     .hub-wx-in { display: flex; flex-direction: column; height: 100%; padding: 22px 24px; }
-    .hub-wx-in.is-stale { opacity: .55; }
+    .hub-wx-head .hub-stale { margin: 0; }
+    .hub-tile-l .hub-wx-head .hub-stale, .hub-tile-m .hub-wx-sub .hub-stale, .hub-tile-s .hub-wx-sub .hub-stale { display: none; }
     .hub-wx-head { display: flex; align-items: center; gap: 12px; font-size: 20px; font-weight: 600; }
     .hub-tile .hub-wx-head img { width: 30px; height: 30px; margin: 0; }
     .hub-wx-big { font-size: 84px; font-weight: 300; line-height: 1; margin-top: auto; color: var(--fg); }
     .hub-wx-sub { font-size: 19px; color: var(--mut); margin-top: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .hub-wx-sub .elevation { font-size: inherit; color: inherit; margin: 0; }
     .hub-wx-mini { display: flex; gap: 10px; margin-top: 14px; }
-    .hub-wx-mini div { flex: 1; min-width: 0; background: var(--card2); border-radius: 10px; padding: 8px 10px; font-size: 15px; color: var(--mut); }
+    .hub-wx-mini div { flex: 1; min-width: 0; background: var(--chip, var(--card2)); box-shadow: var(--chip-edge, none); border-radius: 10px; padding: 8px 10px; font-size: 15px; color: var(--mut); }
     .hub-wx-mini span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .hub-wx-mini .temperature { display: block; font-size: 24px; font-weight: 600; color: var(--fg); }
     .hub-tile-m .hub-wx-in, .hub-tile-s .hub-wx-in { padding: 14px 20px; }
@@ -258,7 +270,6 @@
     a.hub-card:active { transform: scale(.98); }
     .hub-card.lvl-on { border-color: var(--acc); }
     .hub-card.lvl-warn { border-color: #f0b429; }
-    .hub-card.is-stale { opacity: .7; }
     .hub-card-main { min-width: 0; padding-right: 28px; }
     .hub-card-main h1 { font-size: 30px; font-weight: 600; margin: 0; }
     .hub-card-main p { font-size: 18px; color: var(--mut); margin: 2px 0 0; }
@@ -266,13 +277,16 @@
     .hub-card-alerts { list-style: none; margin: 0; padding: 0; font-size: 17px; color: #f0b429; }
     .hub-card-alerts li { display: flex; align-items: center; gap: 10px; padding: 2px 0; margin: 0; min-width: 0; }
     .hub-card-readings { display: flex; gap: 10px; margin-top: auto; }
-    .hub-reading { flex: 1; min-width: 0; background: var(--card2); border-radius: 14px; padding: 8px 12px; text-align: center; }
+    .hub-reading { flex: 1; min-width: 0; background: var(--chip, var(--card2)); box-shadow: var(--chip-edge, none); border-radius: 14px; padding: 8px 12px; text-align: center; }
     .hub-reading .hub-reading-value { display: block; font-size: 28px; font-weight: 600; color: var(--fg); white-space: nowrap; }
     .hub-reading-label { display: block; font-size: 14px; color: var(--mut); text-transform: uppercase; letter-spacing: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .hub-card-go { position: absolute; top: 24px; right: 22px; color: var(--mut); font-size: 22px; }
     .hub-tile-m .hub-card { flex-direction: row; align-items: center; padding: 12px 20px; }
     .hub-tile-m .hub-card-alerts { display: none; }
     .hub-tile-m .hub-card-readings { margin: 0 32px 0 auto; }
+    .hub-tile-m .hub-card.is-stale .hub-card-main { min-width: 96px; }
+    .hub-tile-m .hub-card.is-stale .hub-card-main p { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .hub-tile-m .hub-card-nu { display: none; }
     .hub-tile-m .hub-card-main h1 { font-size: 24px; }
     .hub-tile-s .hub-card { padding: 12px; justify-content: center; }
     .hub-tile-s .hub-card-main h1 { font-size: 18px; }
@@ -324,6 +338,7 @@
     }
     @container (max-height: 110px) {
         .hub-tile-m .hub-tile-sub { display: none; }
+        .hub-tile-m .hub-title-marks { display: inline; }
         .hub-tile-s img { width: 48px; height: 48px; }
     }
 
@@ -431,6 +446,8 @@
         .hub-lodge.hub-tile-s, .hub-lodge.hub-tile-m, .hub-tile.has-readings { grid-column: span 2; }
         .hub-card, .hub-tile-m .hub-card, .hub-tile-s .hub-card { flex-direction: column; align-items: stretch; padding: 16px 18px; }
         .hub-tile-m .hub-card-readings { margin: 0; }
+        .hub-tile-m .hub-card-nu { display: inline; }
+        .hub-tile-m .hub-card.is-stale .hub-card-main p { white-space: normal; }
         .hub-bar { position: static; height: auto; margin-top: 16px; flex-wrap: wrap; }
         .hub-quick { flex-wrap: wrap; overflow: visible; gap: 10px; width: 100%; }
         .hub-quick-label { width: 100%; }
@@ -493,6 +510,54 @@
         background: rgba(13, 20, 32, .45) !important;
         -webkit-backdrop-filter: blur(20px) saturate(160%); backdrop-filter: blur(20px) saturate(160%);
     }
+    /* The wall display has no blur (base.html): a flat navy tint keeps text
+       readable over the sharp picture; edges and shadows stay. The tint gets
+       darker as the home dim gets lighter (display.views.kiosk_tint), so the
+       first paint is already right. */
+    {% with k=hub_theme.kiosk %}
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) {
+        --glass: linear-gradient(135deg, rgba(12, 18, 30, {{ k.dark }}), rgba(12, 18, 30, {{ k.light }}));
+    }
+    html.bdh-kiosk body.hub-home.tiles-dark { --glass: rgba(16, 24, 38, {{ k.dark_tiles }}); }
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .navbar.bg-dark { background: rgba(13, 20, 32, {{ k.nav }}) !important; }
+    html.bdh-kiosk body.hub-home.tiles-dark .navbar.bg-dark { background: rgba(13, 20, 32, .85) !important; }
+    {% endwith %}
+    /* Text chips inside tiles (calendar and speaker rows, weather minis, lodge
+       readings) darken the tint instead of lightening it, and accent-coloured
+       text gets a lighter accent; borders and controls keep the normal one. */
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) {
+        --chip: rgba(0, 0, 0, .10); --chip-edge: inset 0 0 0 1px rgba(255, 255, 255, .08); --acc-text: #b5ddff;
+    }
+    html.bdh-kiosk body.hub-home.theme-night:not(.tiles-solid) { --acc-text: #ffd3a3; }
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-cell .hub-tile-sub.lvl-on,
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-cell .hub-rows-count,
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-cell .hub-rows-badge,
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-card.lvl-on .hub-card-main h1 { color: var(--acc-text); }
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-cell .hub-rows-badge {
+        background: var(--chip); box-shadow: var(--chip-edge);
+    }
+    /* Warning text gets a lighter yellow; warning borders keep #f0b429. */
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-cell .hub-tile-sub.lvl-warn,
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-card-alerts { color: #ffd666; }
+    /* A touched or focused tile darkens rather than lightens, so its text
+       keeps the tint's contrast; focus also gets a ring outside the tile. */
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-tile:hover,
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-tile:focus-visible,
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) a.hub-card:hover,
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) a.hub-card:focus-visible {
+        box-shadow: inset 0 0 0 999px rgba(0, 0, 0, .14), 0 8px 24px rgba(0, 0, 0, .25);
+    }
+    /* Focus: a light ring between two dark ones, so it shows over any
+       picture. The lodge card's cell clips, so its ring goes on the cell. */
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-tile:focus-visible,
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-lodge:has(a.hub-card:focus-visible) {
+        outline: none;
+        box-shadow: 0 0 0 2px rgba(11, 18, 32, .9), 0 0 0 5px var(--acc-text), 0 0 0 7px rgba(11, 18, 32, .9),
+            inset 0 0 0 999px rgba(0, 0, 0, .14), 0 8px 24px rgba(0, 0, 0, .25);
+    }
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) a.hub-card:focus-visible { outline: none; }
+    /* Focus scrolls a tile in with room for its ring. */
+    html.bdh-kiosk body.hub-home .hub-cell { scroll-margin: 10px; }
 </style>
 {% endblock %}
 
@@ -633,6 +698,44 @@
         };
     })();
 
+// Stale status (an app that hasn't reported lately): a clock-with-arrow
+// glyph before the text, which then lives in a .hub-txt child so updates
+// (and countdown ticks, via textOf) keep the glyph.
+var STALE_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" '
+    + 'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
+    + '<path d="M4.5 9.5A8 8 0 1 1 4 13"/><path d="M4 4.5v5h5"/><path d="M12 8v4.5l3 2"/></svg>';
+// A warning status gets the warning triangle the same way.
+var WARN_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" '
+    + 'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
+    + '<path d="M10.3 4.2 2.6 17.6A2 2 0 0 0 4.3 20.6h15.4a2 2 0 0 0 1.7-3L13.7 4.2a2 2 0 0 0-3.4 0z"/>'
+    + '<path d="M12 9.5v4.5"/><path d="M12 17.2h.01"/></svg>';
+var GLYPHS = {
+    stale: ['hub-stale', 'Not updated recently', STALE_SVG],
+    warn: ['hub-warn', 'Warning', WARN_SVG],
+};
+function glyph(kind) {
+    var g = GLYPHS[kind], mark = document.createElement('span');
+    mark.className = g[0];
+    mark.setAttribute('role', 'img');
+    mark.setAttribute('aria-label', g[1]);
+    mark.innerHTML = g[2];
+    return mark;
+}
+// Empties node and puts the glyphs for kinds ('warn', 'stale') in front of
+// a text span (textOf) that callers fill.
+function markText(node, kinds) {
+    var txt = document.createElement('span');
+    txt.className = 'hub-txt';
+    node.textContent = '';
+    kinds.forEach(function (k) { node.appendChild(glyph(k)); });
+    node.appendChild(txt);
+    return node;
+}
+function staleMark(node) { return markText(node, ['stale']); }
+function textOf(node) {
+    return node.querySelector(':scope > .hub-txt') || node;
+}
+
     (function () {
         var STATUS_URL = "{% url 'hub_status' %}";
         var HUB_MODE = "{{ hub_mode }}";
@@ -669,11 +772,11 @@
             if (tpl && ends) {
                 node.setAttribute('data-tpl', tpl);
                 node.setAttribute('data-ends', ends);
-                node.textContent = leftText(tpl, ends);
+                textOf(node).textContent = leftText(tpl, ends);
             } else {
                 node.removeAttribute('data-tpl');
                 node.removeAttribute('data-ends');
-                node.textContent = text || '';
+                textOf(node).textContent = text || '';
             }
             return node;
         }
@@ -685,7 +788,7 @@
             document.querySelectorAll('[data-ends]').forEach(function (n) {
                 var left = +n.getAttribute('data-ends') - now;
                 var txt = leftText(n.getAttribute('data-tpl'), +n.getAttribute('data-ends'));
-                if (n.textContent !== txt) n.textContent = txt;
+                if (textOf(n).textContent !== txt) textOf(n).textContent = txt;
                 if (left > 0) wait = Math.min(wait, (left - Math.floor(left)) || 1);
             });
             setTimeout(tick, wait * 1000 + 30);
@@ -739,7 +842,10 @@
         function rowText(row) {
             var txt = el('span', 'hub-row-txt');
             txt.appendChild(el('span', 'hub-row-title', row.title));
-            if (row.detail) txt.appendChild(setCount(el('span', 'hub-row-detail'), row.detail, row.detail_tpl, row.ends_at));
+            if (row.detail) {
+                var detail = el('span', 'hub-row-detail');
+                txt.appendChild(setCount(detail, row.detail, row.detail_tpl, row.ends_at));
+            }
             return txt;
         }
 
@@ -747,7 +853,9 @@
             var h = el('div', 'hub-rows-head');
             h.appendChild(art(tile.querySelector('.hub-tile-in img').src, '', ''));
             h.appendChild(el('span', '', tile.querySelector('.hub-tile-title').textContent));
-            h.appendChild(statusText(el('span', 'hub-rows-count'), s));
+            var count = el('span', 'hub-rows-count');
+            if (s.stale) staleMark(count);
+            h.appendChild(statusText(count, s));
             return h;
         }
 
@@ -797,6 +905,8 @@
                 var first = rows[0];
                 var mrow = el('div', 'hub-row' + (first.dimmed ? ' is-dimmed' : ''));
                 mrow.appendChild(art(first.image, icon, 'hub-row-art'));
+                // Beside the text, not in it: the detail is optional.
+                if (s.stale) mrow.appendChild(glyph('stale'));
                 mrow.appendChild(rowText(first));
                 mrow.appendChild(actions(s, first.id, first.actions));
                 box.appendChild(mrow);
@@ -806,7 +916,9 @@
                 var lead = rows[0];
                 if (lead) box.classList.toggle('is-dimmed', rows.every(function (r) { return r.dimmed; }));
                 box.appendChild(art(lead && lead.image, icon, 'hub-row-art'));
-                box.appendChild(statusText(el('span', 'hub-rows-count'), s));
+                var count = el('span', 'hub-rows-count');
+                if (s.stale) staleMark(count);
+                box.appendChild(statusText(count, s));
                 if (tileActs.length) box.appendChild(actions(s, '', tileActs.slice(0, 1)));
                 else if (lead) box.appendChild(actions(s, lead.id, lead.actions.slice(0, 1)));
             }
@@ -850,10 +962,16 @@
             img.src = tile.querySelector('.hub-tile-in img').src;
             img.alt = '';
             h.appendChild(img);
+            // Small and medium tiles: the clock leads the title (the sub
+            // line keeps the words); large: the sub line carries it.
+            if (s.stale) h.appendChild(glyph('stale'));
             h.appendChild(document.createTextNode(tile.querySelector('.hub-tile-title').textContent));
             box.appendChild(h);
             box.appendChild(readingText(el('div', 'hub-wx-big'), readings[0], imperial));
-            box.appendChild(el('div', 'hub-wx-sub', readings[0].label));
+            var sub = el('div', 'hub-wx-sub');
+            if (s.stale) staleMark(sub);
+            textOf(sub).textContent = readings[0].label + (s.stale ? ' · Not updating' : '');
+            box.appendChild(sub);
             if (readings.length > 1) {
                 var mini = el('div', 'hub-wx-mini');
                 readings.slice(1).forEach(function (r) {
@@ -890,7 +1008,19 @@
                 renderReadings(tile, s);
                 swapIcon(tile, s);
                 sub.className = 'hub-tile-sub';
+                sub.textContent = '';
+                var kinds = s ? [s.level === 'warn' && 'warn', s.stale && 'stale'].filter(Boolean) : [];
+                // Where the size hides the subtitle, the title carries its glyphs.
+                var title = tile.querySelector('.hub-tile-title');
+                var old = title.querySelector('.hub-title-marks');
+                if (old) old.remove();
+                if (kinds.length) {
+                    var marks = el('span', 'hub-title-marks');
+                    kinds.forEach(function (k) { marks.appendChild(glyph(k)); });
+                    title.insertBefore(marks, title.firstChild);
+                }
                 if (s) {
+                    if (kinds.length) markText(sub, kinds);
                     statusText(sub, s);
                     sub.classList.add('is-status', 'lvl-' + s.level);
                     if (s.stale) sub.classList.add('is-stale');
@@ -1315,10 +1445,21 @@
         main.className = 'hub-card-main';
         var h = document.createElement('h1');
         h.textContent = card.title;
+        // Shown only where the size hides the detail line below.
+        if (card.stale) h.insertBefore(glyph('stale'), h.firstChild);
         main.appendChild(h);
-        if (card.detail) {
+        if (card.detail || card.stale) {
             var p = document.createElement('p');
-            p.textContent = card.detail;
+            if (card.stale) staleMark(p);
+            textOf(p).textContent = card.detail || '';
+            // A medium card shows the glyph alone (one line); the words
+            // are for the large card and phones.
+            if (card.stale) {
+                var nu = document.createElement('span');
+                nu.className = 'hub-card-nu';
+                nu.textContent = (card.detail ? ' · ' : '') + 'Not updating';
+                p.appendChild(nu);
+            }
             main.appendChild(p);
         }
         el.appendChild(main);

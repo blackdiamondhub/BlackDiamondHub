@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import re
 import secrets
 from datetime import timedelta
@@ -477,6 +478,7 @@ def settings_page(request):
         home_bgs=options.HOME_BACKGROUNDS, home_tiles=options.HOME_TILES, home_pictures=home_pictures(),
         has_errors=bool(errors), just_saved=request.GET.get("saved") == "1", status=status,
         connect_password_set="connect_password" in vault.names(spec.id),
+        kiosk_tint=kiosk_tint(current.get("home_dim")),
     )
 
 
@@ -642,7 +644,26 @@ def current_season_safe():
         return by_date(lodge_today(), options.starts())
 
 
-HOME_DEFAULT = {"bg": None, "tiles": "solid", "dim": 45, "shade": "0.45"}
+def kiosk_tint(dim):
+    """The BDH Display's tile tint for a home dim (0-80 %), as CSS alphas.
+
+    The kiosk draws no live blur (#473), so the tint alone keeps tile text
+    (#c3d0e0) at 4.5:1 or better over a pure white picture after the dim:
+    the lighter stop is a = max(.48, 1 - .286 / (1 - dim)), rounded up to .01.
+    Crystal, Clear and Frosted get rgb(12,18,30) from min(a + .06, .80) to a;
+    Dark is flat at max(.72, a); the navbar is max(.72, a) (Dark's stays .85).
+    settings.html mirrors this in kioskTint() for the live preview.
+    """
+    try:
+        d = max(0, min(80, int(dim))) / 100
+    except (TypeError, ValueError):
+        d = 0.45
+    a = max(0.48, math.ceil(round((1 - 0.286 / (1 - d)) * 100, 6)) / 100)
+    return {"light": f"{a:.2f}", "dark": f"{min(a + 0.06, 0.80):.2f}",
+            "dark_tiles": f"{max(0.72, a):.2f}", "nav": f"{max(0.72, a):.2f}"}
+
+
+HOME_DEFAULT = {"bg": None, "tiles": "solid", "dim": 45, "shade": "0.45", "kiosk": kiosk_tint(45)}
 
 
 def home_picture(mode, today=None):
@@ -679,7 +700,7 @@ def home_theme(today=None):
         dim = max(0, min(80, int(value("home_dim"))))
         bg = home_picture(value("home_bg"), today)
         return {"bg": bg, "tiles": tiles if tiles in dict(options.HOME_TILES) else "solid", "dim": dim,
-                "shade": f"{dim / 100:.2f}"}
+                "shade": f"{dim / 100:.2f}", "kiosk": kiosk_tint(dim)}
     except Exception:
         log.exception("home theme failed; using the default")
         return dict(HOME_DEFAULT)
