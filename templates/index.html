@@ -240,7 +240,8 @@
     /* Readings without rows (e.g. resort temperatures): the first big, the others as minis. */
     .hub-tile.has-readings .hub-tile-in { display: none; }
     .hub-wx-in { display: flex; flex-direction: column; height: 100%; padding: 22px 24px; }
-    .hub-tile-l .hub-wx-head .hub-stale, .hub-tile-m .hub-wx-head .hub-stale { display: none; }  /* the sub line carries it */
+    .hub-wx-head .hub-stale { margin: 0; }
+    .hub-tile-l .hub-wx-head .hub-stale, .hub-tile-m .hub-wx-sub .hub-stale, .hub-tile-s .hub-wx-sub .hub-stale { display: none; }
     .hub-wx-head { display: flex; align-items: center; gap: 12px; font-size: 20px; font-weight: 600; }
     .hub-tile .hub-wx-head img { width: 30px; height: 30px; margin: 0; }
     .hub-wx-big { font-size: 84px; font-weight: 300; line-height: 1; margin-top: auto; color: var(--fg); }
@@ -283,6 +284,9 @@
     .hub-tile-m .hub-card { flex-direction: row; align-items: center; padding: 12px 20px; }
     .hub-tile-m .hub-card-alerts { display: none; }
     .hub-tile-m .hub-card-readings { margin: 0 32px 0 auto; }
+    .hub-tile-m .hub-card-main { min-width: 96px; }
+    .hub-tile-m .hub-card-main p { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .hub-tile-m .hub-card-nu { display: none; }
     .hub-tile-m .hub-card-main h1 { font-size: 24px; }
     .hub-tile-s .hub-card { padding: 12px; justify-content: center; }
     .hub-tile-s .hub-card-main h1 { font-size: 18px; }
@@ -442,6 +446,8 @@
         .hub-lodge.hub-tile-s, .hub-lodge.hub-tile-m, .hub-tile.has-readings { grid-column: span 2; }
         .hub-card, .hub-tile-m .hub-card, .hub-tile-s .hub-card { flex-direction: column; align-items: stretch; padding: 16px 18px; }
         .hub-tile-m .hub-card-readings { margin: 0; }
+        .hub-tile-m .hub-card-nu { display: inline; }
+        .hub-tile-m .hub-card-main p { white-space: normal; }
         .hub-bar { position: static; height: auto; margin-top: 16px; flex-wrap: wrap; }
         .hub-quick { flex-wrap: wrap; overflow: visible; gap: 10px; width: 100%; }
         .hub-quick-label { width: 100%; }
@@ -956,8 +962,10 @@ function textOf(node) {
             img.src = tile.querySelector('.hub-tile-in img').src;
             img.alt = '';
             h.appendChild(img);
+            // Small and medium tiles: the clock leads the title (the sub
+            // line keeps the words); large: the sub line carries it.
+            if (s.stale) h.appendChild(glyph('stale'));
             h.appendChild(document.createTextNode(tile.querySelector('.hub-tile-title').textContent));
-            if (s.stale) h.appendChild(staleMark(el('span', 'hub-wx-stale')));
             box.appendChild(h);
             box.appendChild(readingText(el('div', 'hub-wx-big'), readings[0], imperial));
             var sub = el('div', 'hub-wx-sub');
@@ -1443,7 +1451,15 @@ function textOf(node) {
         if (card.detail || card.stale) {
             var p = document.createElement('p');
             if (card.stale) staleMark(p);
-            textOf(p).textContent = [card.detail, card.stale ? 'Not updating' : ''].filter(Boolean).join(' · ');
+            textOf(p).textContent = card.detail || '';
+            // A medium card shows the glyph alone (one line); the words
+            // are for the large card and phones.
+            if (card.stale) {
+                var nu = document.createElement('span');
+                nu.className = 'hub-card-nu';
+                nu.textContent = (card.detail ? ' · ' : '') + 'Not updating';
+                p.appendChild(nu);
+            }
             main.appendChild(p);
         }
         el.appendChild(main);

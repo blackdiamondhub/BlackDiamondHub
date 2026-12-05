@@ -595,12 +595,33 @@ class KioskNoBlurTest(SeleniumTestCase):
         }
         const subs = [...document.querySelectorAll('.hub-tile-sub.lvl-warn')].map(s =>
             [s.closest('.hub-cell').dataset.plugin, !!s.querySelector(':scope > .hub-warn[role="img"] svg')]);
-        return [out, subs];
+        // The lodge card's stale line (lines, and whether the words show) and
+        // the weather head (does a visible clock lead the title text?).
+        const p = document.querySelector('.hub-card.is-stale .hub-card-main p'), nu = p && p.querySelector('.hub-card-nu');
+        const card = p && seen(p) ? {lines: Math.round(p.getBoundingClientRect().height / (parseFloat(getComputedStyle(p).lineHeight) || 1.2 * parseFloat(getComputedStyle(p).fontSize))),
+                                     words: !!nu && seen(nu)} : null;
+        const h = document.querySelector('a.hub-tile[data-plugin=snow] .hub-wx-head');
+        const g = h && [...h.querySelectorAll('.hub-stale')].find(seen);
+        const tn = h && [...h.childNodes].find(n => n.nodeType === 3 && n.textContent.trim());
+        let lead = null;
+        if (g && tn) { const r = document.createRange(); r.selectNodeContents(tn);
+                       lead = g.getBoundingClientRect().right <= r.getBoundingClientRect().left; }
+        return [out, subs, card, lead];
     """
     MARKED = ("pets", "smoke", "garage", "gate", "snow")
 
     def check_marks(self, size, px, where):
-        found, subs = self.browser.execute_script(self.MARKS)
+        found, subs, card, lead = self.browser.execute_script(self.MARKS)
+        medium = size == "m" and px == 16  # a medium tile on the wall display (not the phone's stacked card)
+        with self.subTest(where=where, tile="lodge stale line"):
+            if size != "s":
+                self.assertIsNotNone(card, where)
+                self.assertEqual(card["words"], not medium, (where, card))
+                if medium:
+                    self.assertEqual(card["lines"], 1, (where, card))
+        with self.subTest(where=where, tile="weather head"):
+            # Small and medium: the clock leads the title; large: the sub line has it.
+            self.assertEqual(lead, True if size in ("s", "m") else None, where)
         self.assertEqual(sorted(f["tile"] for f in found), sorted(self.MARKED + ("lodge",)), (where, found))
         with self.subTest(where=where, tile="warning subtitles"):
             self.assertEqual(subs, [["smoke", True]], where)
