@@ -97,6 +97,14 @@ if (!(x >= 0 && y >= 0 && x < innerWidth && y < innerHeight)) return null;
 const e = document.elementFromPoint(x, y);
 return [x, y, e && e.closest(H)];
 """
+# Counts the holds that start (``window.__started``) and fire (``window.__fired``) on the page,
+# from the shared hold's own events, so a test can show none started without reading its state.
+HOLD_EVENTS = """
+window.__started = 0;
+window.__fired = 0;
+document.addEventListener('bdh:holdstart', () => { window.__started++; }, true);
+document.addEventListener('bdh:hold', () => { window.__fired++; }, true);
+"""
 # Holds every POST until the test answers it: ``window.__gate.shift()(status[, body])`` answers it
 # with that, ``window.__gate.shift()()`` lets it through to the server. ``window.__posts`` lists them.
 # ``(status, null, true)`` answers with headers and a body that never ends (``(0, null, true)``: the
@@ -121,54 +129,6 @@ window.fetch = function (url, opts) {
             {status: status, headers: {'Content-Type': 'application/json'}}))
         : held.apply(self, args).then(resolve, reject)));
 };
-"""
-# A controlled clock for hold.js (it reads performance.now and setTimeout when it runs, so the rig
-# swaps those for the length of one synchronous script and puts them back after). ``advance(ms)``
-# moves the clock and runs the timers that come due, in order; ``fireEarly()`` runs the pending
-# ones before they are due. Buttons stay out of the document, so no page handler sees the events.
-# ``look(b)`` = [data-armed shown, a pointer press taken, an Enter press taken].
-HOLD_RIG = """
-const real = {setTimeout: window.setTimeout, clearTimeout: window.clearTimeout};
-let now = 1000, seq = 0;
-const timers = new Map();
-performance.now = () => now;
-window.setTimeout = (fn, ms) => {
-    const id = 'rig' + (++seq);
-    timers.set(id, {fn: fn, at: now + Math.max(0, ms || 0)});
-    return id;
-};
-window.clearTimeout = id => { if (!timers.delete(id)) real.clearTimeout.call(window, id); };
-const restore = () => {
-    delete performance.now;
-    window.setTimeout = real.setTimeout;
-    window.clearTimeout = real.clearTimeout;
-};
-const advance = ms => {
-    const end = now + ms;
-    for (;;) {
-        let due = null;
-        timers.forEach((t, id) => { if (t.at <= end && (due === null || t.at < timers.get(due).at)) due = id; });
-        if (due === null) break;
-        const t = timers.get(due);
-        timers.delete(due);
-        now = t.at;
-        t.fn();
-    }
-    now = end;
-};
-const fireEarly = () => { const all = [...timers.values()]; timers.clear(); all.forEach(t => t.fn()); };
-const make = () => { const b = document.createElement('button'); b.type = 'button'; b.className = 'bdh-hold'; return b; };
-const ev = type => new PointerEvent(type, {bubbles: true, cancelable: true, pointerId: 41,
-                                           pointerType: 'mouse', button: 0, isPrimary: true});
-const kev = type => new KeyboardEvent(type, {key: 'Enter', bubbles: true, cancelable: true});
-const took = (b, down, up) => {
-    b.dispatchEvent(down);
-    const yes = b.getAttribute('data-state') === 'holding';
-    b.dispatchEvent(up);
-    return yes;
-};
-const look = b => [b.hasAttribute('data-armed'), took(b, ev('pointerdown'), ev('pointerup')),
-                   took(b, kev('keydown'), kev('keyup'))];
 """
 
 
@@ -199,6 +159,18 @@ class HomeEditUiTest(SeleniumTestCase):
     def js(self, script, *args):
         return self.browser.execute_script(script, *args)
 
+    def ax_name(self, element):
+        """The accessible name Chrome gives ``element`` (what a screen reader says)."""
+        self.js("arguments[0].setAttribute('data-ax-probe', '')", element)
+        try:
+            ref = self.browser.execute_cdp_cmd("Runtime.evaluate", {
+                "expression": "document.querySelector('[data-ax-probe]')"})["result"]["objectId"]
+            nodes = self.browser.execute_cdp_cmd("Accessibility.getPartialAXTree", {
+                "objectId": ref, "fetchRelatives": False})["nodes"]
+            return next(n for n in nodes if not n.get("ignored"))["name"]["value"]
+        finally:
+            self.js("arguments[0].removeAttribute('data-ax-probe')", element)
+
     def tiles(self):
         return self.browser.find_elements(By.CSS_SELECTOR, ".hub-pane:not([hidden]) a.hub-cell[data-tile-id]")
 
@@ -207,16 +179,17 @@ class HomeEditUiTest(SeleniumTestCase):
             time.sleep(seconds)
 
     # Every pointer and touch press goes through press_down or touch, and both wait for the hold
-    # button they land on to arm first (test_selenium_hold_lint checks that), so a test can't
+    # button they land on to be live first (test_selenium_hold_lint checks that), so a test can't
     # press one too soon, whatever it presses and however it found it.
 
     def arm_if_hold(self, target):
         """Find the exact point a press on ``target`` (an element, or an (x, y) point; None: no
-        press) lands on and, if a hold button is there, wait for it to arm. Returns the point;
-        the caller presses there and nowhere else."""
+        press) lands on and, if a hold button is there, wait for it to take presses. Returns the
+        point; the caller presses there and nowhere else. An (x, y) point is rounded to the
+        whole pixel elementFromPoint looks at; the caller presses that pixel."""
         if target is None:
             return None
-        hit = self.js(PRESS_POINT, list(target) if isinstance(target, tuple) else target)
+        hit = self.js(PRESS_POINT, [round(v) for v in target] if isinstance(target, tuple) else target)
         if hit is None:
             raise AssertionError(f"can't press {target}: no point of it is on the screen to check")
         x, y, button = hit
@@ -229,6 +202,12 @@ class HomeEditUiTest(SeleniumTestCase):
         chain = ActionChains(self.browser)
         chain.w3c_actions.pointer_action.move_to_location(x, y)
         chain.click_and_hold().perform()
+
+    def move_to(self, x, y):
+        """Move the mouse (pressed or not) to (x, y). Not a press."""
+        chain = ActionChains(self.browser)
+        chain.w3c_actions.pointer_action.move_to_location(round(x), round(y))
+        chain.perform()
 
     @contextlib.contextmanager
     def held(self, element):
@@ -244,18 +223,22 @@ class HomeEditUiTest(SeleniumTestCase):
         self.hold(element, seconds)
 
     def wait_armed(self, button):
-        """Wait until hold.js takes presses on a new hold button (its first 300 ms are ignored).
+        """Wait until the shared hold (bdh/hold.js) takes presses on a hold button: the script is
+        on the page and the button is one of its own ([data-bdh-hold], in the document). It has
+        no arming delay; this is what a press needs before it can start one.
 
-        Only the time rule: whether the button's state (pending, disabled...) takes a press is
-        separate, and tests check that themselves."""
+        Only that: whether the button's state (pending, disabled...) takes a press is separate,
+        and tests check that themselves."""
         WebDriverWait(self.browser, 3, poll_frequency=0.02).until(
-            lambda d: button.get_attribute("data-armed") is not None, "the hold button never armed")
+            lambda d: d.execute_script("const b = arguments[0]; return !!(window.bdh && bdh.hold) && b.isConnected"
+                                       " && b.matches('[data-bdh-hold]')", button),
+            "the hold button never took presses")
 
     def wait_state(self, button, *states, timeout=3):
-        """Wait until a hold button is in one of ``states``. Its state moves on timers, so it is
-        only ever read like this (test_selenium_hold_lint checks that)."""
+        """Wait until a hold button is in one of ``states`` (its data-hold). Its state moves on
+        timers, so it is only ever read like this (test_selenium_hold_lint checks that)."""
         WebDriverWait(self.browser, timeout, poll_frequency=0.05).until(
-            lambda d: button.get_attribute("data-state") in states,
+            lambda d: button.get_attribute("data-hold") in states,
             f"the hold button never reached {states}")
 
     def menu_rows(self):
@@ -443,11 +426,26 @@ class HomeEditUiTest(SeleniumTestCase):
                 self.assertNotIn("flex", lines["display"], width)
                 self.assertEqual(lines["rects"], 1, f"{width}: the link broke across lines")
                 self.assertLessEqual(lines["lines"], 3, f"{width}: {lines}")
-            # The hold button: red outline and pale label when idle, the true ellipsis while held,
-            # the exact red when it failed.
+            # The shared hold (bdh/hold.js), last in the panel: a bar danger hold (96 px on the wall,
+            # 76 on a phone) with the #ff9a9a label and outline in both themes, the keep-data note
+            # above it while held, solid red on a failure.
             button = self.browser.find_element(By.CSS_SELECTOR, ".he-menu .bdh-hold")
-            style = "const s = getComputedStyle(arguments[0]); return [s.color, s.borderTopColor, s.backgroundColor];"
-            self.assertEqual(self.js(style, button)[:2], ["rgb(254, 202, 202)", "rgb(248, 113, 113)"])
+            self.assertTrue(self.js("return arguments[0] === arguments[0].parentElement.lastElementChild", button),
+                            f"{width}: something renders under the hold button")
+            self.assertEqual(button.get_attribute("data-hold-variant"), "bar")
+            self.assertEqual(button.get_attribute("data-hold-ms"), "1500")
+            self.assertRegex(button.text.strip(), r"^Uninstall \S")
+            name = button.text.strip()[len("Uninstall "):]
+            self.assertEqual(button.get_attribute("aria-label"), f"Press and hold to uninstall {name}")
+            style = ("const s = getComputedStyle(arguments[0]); "
+                     "return [s.color, s.boxShadow, s.backgroundColor, arguments[0].offsetHeight];")
+            idle = self.js(style, button)
+            self.assertEqual(idle[0], "rgb(255, 154, 154)", width)
+            self.assertIn("rgb(255, 154, 154)", idle[1], width)
+            self.assertGreaterEqual(idle[3], 96 if width > 600 else 76, width)
+            self.js("document.body.classList.add('theme-night')")
+            self.assertEqual(self.js(style, button)[0], "rgb(255, 154, 154)", f"{width}: night label")
+            self.js("document.body.classList.remove('theme-night')")
             # Nothing else that takes a tap reaches into the hold button: every pixel of it is its own.
             self.assertEqual(self.js(HOLD_HIT, button), {"covered": {}, "outside": 0},
                              f"{width}: the hold button is covered")
@@ -461,13 +459,14 @@ class HomeEditUiTest(SeleniumTestCase):
                 self.assertGreaterEqual(hit["covered"]["#hold-hit-probe"], 16 * 24, width)
             finally:
                 self.js(HIT_PROBE, button, True)
+            # The note stays while it is held; let go early: a cancel, nothing sent.
             with self.held(button):
                 self.wait_state(button, "holding")
-                label, note_shown = button.text.strip(), notes[0].is_displayed()
-            self.assertRegex(label, "^Keep holding\u2026 [12]$")
-            # ... and while it is held (it goes once the uninstall has started: see the POST test).
+                note_shown = notes[0].is_displayed()
             self.assertTrue(note_shown, width)
-            self.js("arguments[0].dataset.state = 'err'", button)
+            self.wait_state(button, "idle")
+            self.assertEqual(self.js("return window.__posts.length"), 0, width)
+            self.js("bdh.hold.state(arguments[0], 'err', {label: 'Not uninstalled', reset: 0})", button)
             self.assertEqual(self.js(style, button)[2], "rgb(185, 28, 28)")
         self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
             "width": 1920, "height": 1080, "deviceScaleFactor": 1, "mobile": False})
@@ -628,7 +627,9 @@ class HomeEditUiTest(SeleniumTestCase):
                     self.assertEqual(on_page[t["id"]][1], t["size"], t["id"])
 
     def touch(self, kind, x=0, y=0):
-        self.arm_if_hold((x, y) if kind == "touchStart" else None)
+        point = self.arm_if_hold((x, y) if kind == "touchStart" else None)
+        if point is not None:
+            x, y = point  # the point the guard probed, exactly
         points = [] if kind in ("touchEnd", "touchCancel") else [{"x": x, "y": y, "id": 1}]
         self.browser.execute_cdp_cmd("Input.dispatchTouchEvent", {"type": kind, "touchPoints": points})
 
@@ -738,7 +739,6 @@ class HomeEditUiTest(SeleniumTestCase):
         next(r for r in self.menu_rows() if r.text.strip() == "Uninstall app").click()
         button = WebDriverWait(self.browser, 5).until(
             lambda d: d.find_elements(By.CSS_SELECTOR, ".he-menu .bdh-hold"))[0]
-        self.wait_armed(button)
         return button, self.browser.find_element(By.CSS_SELECTOR, ".he-menu .he-note")
 
     @override_settings(HUB_PLUGINS=_full_homepage_plugins() + (SPEAKERS,))
@@ -759,7 +759,6 @@ class HomeEditUiTest(SeleniumTestCase):
         button = WebDriverWait(self.browser, 5).until(
             lambda d: d.find_elements(By.CSS_SELECTOR, ".he-menu .bdh-hold"))[0]
         note = self.browser.find_element(By.CSS_SELECTOR, ".he-menu .he-note")
-        self.wait_armed(button)
         self.assertEqual(posts(), 0)
         # A hold let go early is a cancel.
         self.press(button, 0.6)
@@ -797,6 +796,131 @@ class HomeEditUiTest(SeleniumTestCase):
             WebDriverWait(self.browser, 5).until(lambda d: d.execute_script("return window.__saves.length"))
         uninstall.assert_called_once_with(SPEAKERS.id, purge=True)
         self.assertEqual([s[1] for s in self.js("return window.__saves")], [200])
+
+    @override_settings(HUB_PLUGINS=_full_homepage_plugins() + (SPEAKERS,))
+    def test_uninstall_panel_results_say_what_happened(self):
+        # The C4 copy (ui-surfaces rule 11): the result is on the button (label and one sub line),
+        # a toast repeats it, and an app that is busy before the hold says so on a disabled button.
+        self.admin_home()
+        AppInstall.objects.create(app_id=SPEAKERS.id, runtime=AppInstall.CONTAINER, port=9150,
+                                  upstream="http://127.0.0.1:9250")
+        read = """
+            const b = arguments[0], l = b.querySelector('.lbl'), s = b.querySelector('.sub');
+            const n = document.querySelector('.he-menu .he-note');
+            const t = [...document.querySelectorAll('.bdh-toast')].map(t => [t.className, t.textContent.trim()]);
+            return [l ? l.textContent.trim() : '', s ? s.textContent.trim() : '', t,
+                    !!n && n.isConnected && !!n.getClientRects().length];
+        """
+        answers = (
+            (502, {"code": "failed"}, "err", "Not uninstalled", "Try again in a minute.",
+             ("tone-error", "Couldn\u2019t uninstall {n}. Try again in a minute.")),
+            (409, {"code": "busy"}, "err", "Not uninstalled", "It\u2019s updating. Try again soon.", None),
+            (200, {"ok": True, "purged_data": False}, "maybe", "Uninstalled", "Its data is still on the hub",
+             ("tone-warning", "{n} was uninstalled, but its data couldn\u2019t be deleted, so it\u2019s still on the hub.")),
+            (200, {"ok": True, "purged_data": True}, "ok", "Uninstalled", "", ("tone-success", "{n} uninstalled")),
+        )
+        for status, body, state, label, sub, toast in answers:
+            with self.subTest(status=status, body=body):
+                self.home()
+                WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
+                self.js(GATE)
+                button, _note = self.uninstall_panel()
+                name = button.text.strip()[len("Uninstall "):]
+                time.sleep(0.4)
+                self.press(button, 1.9)
+                WebDriverWait(self.browser, 3).until(lambda d: self.js("return window.__gate.length"))
+                self.wait_state(button, "pending")
+                got = self.js(read, button)
+                self.assertEqual(got[:2], ["Uninstalling\u2026", ""])
+                self.assertFalse(got[3], "the keep-data note shows while uninstalling")
+                self.js("window.__gate.shift()(arguments[0], arguments[1])", status, body)
+                self.wait_state(button, state)
+                got = self.js(read, button)
+                self.assertEqual(got[:2], [label, sub])
+                self.assertEqual(got[3], state == "err", "the keep-data note is back only on a failure")
+                if toast:
+                    self.assertEqual(len(got[2]), 1, got[2])
+                    self.assertIn(toast[0], got[2][0][0])
+                    self.assertEqual(got[2][0][1], toast[1].format(n=name))
+                if state == "err":
+                    # A failure goes back to "Uninstall <App>" by itself, note and all, ready to retry.
+                    self.wait_state(button, "idle", timeout=7)
+                    got = self.js(read, button)
+                    self.assertEqual(got[:2], [f"Uninstall {name}", ""])
+                    self.assertTrue(got[3], "the keep-data note isn't back after a failure")
+                    self.assertTrue(button.is_enabled())
+                    self.assertEqual(self.ax_name(button), f"Press and hold to uninstall {name}")
+                else:
+                    # Uninstalled (data deleted or kept): the result shows briefly, then the panel
+                    # closes and the toast stays with the detail.
+                    WebDriverWait(self.browser, 2, poll_frequency=0.05).until(
+                        lambda d: not d.find_elements(By.CSS_SELECTOR, ".he-menu"))
+                    toasts = self.js("return [...document.querySelectorAll('.bdh-toast')].map(t => t.textContent.trim())")
+                    self.assertEqual(toasts, [toast[1].format(n=name)])
+        # On a phone the menu is a bottom sheet: the failure's toast must not land on the hold,
+        # so holding again right away retries.
+        self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+            "width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": False})
+        self.home()
+        WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
+        self.js(GATE)
+        button, _note = self.uninstall_panel()
+        time.sleep(0.4)
+        self.press(button, 1.9)
+        WebDriverWait(self.browser, 3).until(lambda d: self.js("return window.__gate.length"))
+        self.js("window.__gate.shift()(502, {code: 'failed'})")
+        WebDriverWait(self.browser, 3).until(lambda d: button.get_attribute("data-hold") == "err")
+        time.sleep(0.4)
+        self.assertFalse(self.js("""
+            const a = document.querySelector('.bdh-toast').getBoundingClientRect();
+            const b = document.querySelector('.he-menu').getBoundingClientRect();
+            return a.bottom > b.top && a.top < b.bottom;
+        """), "the toast covers the menu sheet")
+        self.press(button, 1.9)
+        WebDriverWait(self.browser, 3).until(lambda d: self.js("return window.__gate.length"))
+        self.js("window.__gate.shift()(502, {code: 'failed'})")
+        self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+            "width": 1920, "height": 1080, "deviceScaleFactor": 1, "mobile": False})
+        # Busy before the hold: disabled, and the label is the reason.
+        self.home()
+        WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
+        self.js("""
+            const real = window.fetch;
+            window.fetch = function (url, opts) {
+                if (String(url).includes('/uninstall/') && !(opts && opts.method === 'POST'))
+                    return Promise.resolve(new Response('{"busy": true}', {status: 200,
+                        headers: {'Content-Type': 'application/json'}}));
+                return real.apply(this, arguments);
+            };
+        """)
+        button, _note = self.uninstall_panel()
+        WebDriverWait(self.browser, 3).until(lambda d: not button.is_enabled())
+        got = self.js(read, button)
+        self.assertEqual(got[:2], ["Updating", "Try again in a minute."])
+        self.assertRegex(self.ax_name(button), r"^\S.* is updating$")
+        self.assertEqual(self.ax_name(button), button.get_attribute("aria-label"))
+
+    @override_settings(HUB_PLUGINS=_full_homepage_plugins() + (SPEAKERS,))
+    def test_the_uninstall_hold_reads_uninstall_and_tells_screen_readers_to_hold(self):
+        # UX ruling: the button shows "Uninstall <App>" only; "Press and hold to uninstall <App>" is
+        # its accessible name, for screen readers, and nowhere on screen.
+        self.admin_home()
+        AppInstall.objects.create(app_id=SPEAKERS.id, runtime=AppInstall.CONTAINER, port=9150,
+                                  upstream="http://127.0.0.1:9250")
+        for width, height in ((1920, 1080), (390, 844)):
+            self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+                "width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
+            self.home()
+            WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
+            button, _note = self.uninstall_panel()
+            time.sleep(0.4)
+            self.assertRegex(button.text.strip(), r"^Uninstall \S")
+            name = button.text.strip()[len("Uninstall "):]
+            self.assertEqual(self.ax_name(button), f"Press and hold to uninstall {name}", width)
+            shown = self.js("return document.querySelector('.he-menu').innerText")
+            self.assertNotIn("hold", shown.lower(), f"{width}: a hold instruction is on screen")
+        self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+            "width": 1920, "height": 1080, "deviceScaleFactor": 1, "mobile": False})
 
     # --- nothing changes the draft while its save is out ---------------------------------
 
@@ -908,7 +1032,7 @@ class HomeEditUiTest(SeleniumTestCase):
         self.assertFalse(self.editing())
         self.assertEqual(self.js(ORDER), after)
         self.assert_saved(after)
-        self.assertEqual(self.js("return [...document.querySelectorAll('.bdh-toast.tone-amber')].length"), 0)
+        self.assertEqual(self.js("return [...document.querySelectorAll('.bdh-toast.tone-warning')].length"), 0)
 
     def test_losing_admin_drops_a_save_in_flight_and_a_late_answer(self):
         # Done is out, a pop-up adopts it and holds reloads off, then the viewer stops being an
@@ -1082,7 +1206,7 @@ class HomeEditUiTest(SeleniumTestCase):
             WebDriverWait(self.browser, 3).until(lambda d: not d.find_elements(By.CSS_SELECTOR, ".he-menu"))
             # uninstall_panel waited for it to arm, so a press is refused only for being pending.
             button, note = self.uninstall_panel()
-            self.wait_state(button, "pending")
+            self.wait_state(button, "pending")  # reopened: shown as uninstalling
             self.assertFalse(note.is_displayed(), "the keep-data note shows while uninstalling")
             self.press(button, 1.9)
             time.sleep(0.3)
@@ -1113,14 +1237,170 @@ class HomeEditUiTest(SeleniumTestCase):
         self.assertIn("uninstalled", self.js("return document.querySelector('.bdh-toast').textContent"))
         self.assertEqual(self.js("return document.querySelectorAll('.he-menu').length"), 0)
 
-    # --- the hold button's arming rule, and the signal tests wait on -------------------------
+    # --- a press that opened the panel is not a press on the hold ------------------------------
+
+    @override_settings(HUB_PLUGINS=_full_homepage_plugins() + (SPEAKERS,))
+    def test_only_a_new_press_on_the_hold_counts_and_it_counts_at_once(self):
+        # The shared hold (bdh/hold.js) starts only on a new press on the button itself: Enter
+        # still auto-repeating from the row that opened the panel never starts it. Nothing has to
+        # arm first, so a new press straight after the panel appears is taken (no hidden window
+        # in which presses are dropped, which is what made the old hub hold's tests flaky).
+        self.admin_home()
+        AppInstall.objects.create(app_id=SPEAKERS.id, runtime=AppInstall.CONTAINER, port=9150,
+                                  upstream="http://127.0.0.1:9250")
+        self.home()
+        WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
+        self.js(GATE)
+        posts = lambda: self.js("return window.__posts.filter(u => u.includes('/uninstall/')).length")  # noqa: E731
+        self.hold(next(c for c in self.tiles() if c.get_attribute("data-plugin") == SPEAKERS.id))
+        row = next(r for r in self.menu_rows() if r.text.strip() == "Uninstall app")
+        row.click()
+        button = WebDriverWait(self.browser, 5).until(
+            lambda d: d.find_elements(By.CSS_SELECTOR, ".he-menu .bdh-hold"))[0]
+        self.js(HOLD_EVENTS)
+        self.js("""
+            const b = arguments[0], o = {key: 'Enter', repeat: true, bubbles: true, cancelable: true};
+            b.focus();
+            window.__rep = setInterval(() => b.dispatchEvent(new KeyboardEvent('keydown', o)), 30);
+        """, button)
+        time.sleep(2.0)
+        self.js("clearInterval(window.__rep);"
+                "arguments[0].dispatchEvent(new KeyboardEvent('keyup', {key: 'Enter', bubbles: true}))", button)
+        self.assertEqual([posts(), self.js("return window.__started")], [0, 0], "auto-repeating Enter started the hold")
+        # A new press, at once, on a freshly opened panel.
+        self.home()
+        WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
+        self.js(GATE)
+        self.hold(next(c for c in self.tiles() if c.get_attribute("data-plugin") == SPEAKERS.id))
+        next(r for r in self.menu_rows() if r.text.strip() == "Uninstall app").click()
+        button = WebDriverWait(self.browser, 5).until(
+            lambda d: d.find_elements(By.CSS_SELECTOR, ".he-menu .bdh-hold"))[0]
+        self.press(button, 1.9)
+        WebDriverWait(self.browser, 3).until(lambda d: posts() == 1, "a press straight away was dropped")
+
+    @override_settings(HUB_PLUGINS=_full_homepage_plugins() + (SPEAKERS,))
+    def test_a_press_that_began_before_the_hold_was_ready_never_starts_it(self):
+        # The race the old hub hold's 300 ms arming covered, for a finger and a mouse. A press
+        # that went down before the hold could take it never starts it, however long it then
+        # stays on the button:
+        #   opened under it  - down on the "Uninstall app" row, the panel opens under the press;
+        #   from elsewhere   - down on the panel's text, then slid onto the button;
+        #   enabled under it - down on the button while it's disabled, then it's enabled.
+        # Nothing is posted and the real endpoint is never called. A new full press of the same
+        # kind straight after reaches it exactly once.
+        from unittest.mock import patch
+
+        self.admin_home()
+        AppInstall.objects.create(app_id=SPEAKERS.id, runtime=AppInstall.CONTAINER, port=9150,
+                                  upstream="http://127.0.0.1:9250")
+        # Counts what the page posts, and passes it on to the hub untouched.
+        count = """
+            window.__posts = [];
+            const f = window.fetch;
+            window.fetch = function (url, opts) {
+                if (opts && String(opts.method || '').toUpperCase() === 'POST') window.__posts.push(String(url));
+                return f.apply(this, arguments);
+            };
+        """
+        posts = lambda: self.js("return window.__posts.filter(u => u.includes('/uninstall/')).length")  # noqa: E731
+        centre = "const r = arguments[0].getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2];"
+        # Something in the open panel that isn't the hold or a control.
+        elsewhere = """
+            const menu = document.querySelector('.he-menu'), btn = menu.querySelector('.bdh-hold');
+            return [...menu.querySelectorAll('*')].find(e => !e.closest('.bdh-hold, button, a, input, label')
+                && !e.contains(btn) && e.getBoundingClientRect().height >= 12 && e.textContent.trim());
+        """
+
+        # Every press goes through press_down/touch (test_selenium_hold_lint): they wait only for
+        # a hold that is under the press point when it goes down, which none of these is.
+        def down(kind, x, y):
+            if kind == "touch":
+                self.touch("touchStart", x, y)
+            else:
+                self.press_down((x, y))
+
+        def move(kind, x, y):
+            if kind == "touch":
+                self.touch("touchMove", x, y)
+            else:
+                self.move_to(x, y)
+
+        def up(kind, x, y):
+            if kind == "touch":
+                self.touch("touchEnd")
+            else:
+                ActionChains(self.browser).release().perform()
+
+        def open_menu():
+            self.home()
+            WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
+            self.js(count)
+            self.js(HOLD_EVENTS)
+            self.hold(next(c for c in self.tiles() if c.get_attribute("data-plugin") == SPEAKERS.id))
+            return next(r for r in self.menu_rows() if r.text.strip() == "Uninstall app")
+
+        def panel_button():
+            return WebDriverWait(self.browser, 5).until(lambda d: d.find_elements(By.CSS_SELECTOR, ".he-menu .bdh-hold"))[0]
+
+        def slide(kind, x, y, button):
+            bx, by = self.js(centre, button)
+            move(kind, (x + bx) / 2, (y + by) / 2)
+            move(kind, bx, by)
+            return bx, by
+
+        with patch("hub_settings.apps_views.uninstall_app", return_value={"purged_data": True}) as endpoint:
+            for kind in ("mouse", "touch"):
+                if kind == "touch":
+                    self.browser.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
+                    self.addCleanup(self.browser.execute_cdp_cmd, "Emulation.setTouchEmulationEnabled", {"enabled": False})
+                for case in ("opened under it", "from elsewhere", "enabled under it"):
+                    with self.subTest(kind=kind, case=case):
+                        row = open_menu()
+                        if case == "opened under it":
+                            x, y = self.js(centre, row)
+                            down(kind, x, y)
+                            self.js("arguments[0].click()", row)  # the panel opens while the press is still down
+                            bx, by = slide(kind, x, y, panel_button())
+                        elif case == "from elsewhere":
+                            self.js("arguments[0].click()", row)
+                            button = panel_button()
+                            x, y = self.js(centre, self.js(elsewhere))
+                            down(kind, x, y)
+                            bx, by = slide(kind, x, y, button)
+                        else:
+                            self.js("arguments[0].click()", row)
+                            button = panel_button()
+                            self.js("arguments[0].disabled = true", button)
+                            bx, by = self.js(centre, button)
+                            down(kind, bx, by)
+                            time.sleep(0.2)
+                            self.js("arguments[0].disabled = false", button)
+                        time.sleep(2.0)
+                        held = [posts(), self.js("return window.__started")]
+                        up(kind, bx, by)
+                        time.sleep(0.3)
+                        self.assertEqual(held, [0, 0], f"a {kind} press {case} started the hold")
+                        self.assertEqual([posts(), self.js("return window.__fired")], [0, 0])
+                        self.assertEqual(endpoint.call_count, 0, f"a {kind} press {case} reached the endpoint")
+                with self.subTest(kind=kind, case="a new full press"):
+                    # A new press of the same kind, straight away, is a hold: one POST, one call.
+                    row = open_menu()
+                    self.js("arguments[0].click()", row)
+                    bx, by = self.js(centre, panel_button())
+                    down(kind, bx, by)
+                    time.sleep(1.9)
+                    up(kind, bx, by)
+                    WebDriverWait(self.browser, 5).until(lambda d: endpoint.call_count >= 1, f"a new {kind} press was dropped")
+                    time.sleep(0.5)
+                    self.assertEqual((posts(), endpoint.call_count), (1, 1))
+                    endpoint.reset_mock()
 
     def test_a_press_through_the_helpers_waits_for_a_new_hold_button_to_arm(self):
         # The other half of test_selenium_hold_lint's press rule: a test that presses a hold
-        # button the moment it appears (well inside hold.js's 300 ms) still gets a full hold,
-        # and the helpers wait on the button at the point the press lands, not the one asked for.
+        # button the moment it appears still gets a full hold, and the helpers wait on the button
+        # at the point the press lands, not the one asked for.
         self.admin_home()
-        WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.BDHHold"))
+        WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!(window.bdh && bdh.hold)"))
         # A new hold button (or, with arguments[5], a plain box) at (left, top) of the screen or
         # of arguments[4], width x height.
         make = """
@@ -1135,8 +1415,11 @@ class HomeEditUiTest(SeleniumTestCase):
             if (plain) return b;
             b.type = 'button';
             b.className = 'bdh-hold';
+            b.setAttribute('data-bdh-hold', '');
+            b.dataset.holdMs = '600';
+            b.textContent = 'Probe';
             window.__fired = window.__fired || {};
-            BDHHold.attach(b, {ms: 600, label: 'Probe', onFire: () => { window.__fired[b.id] = true; }});
+            bdh.hold(b, () => { window.__fired[b.id] = true; });
             return b;
         """
         fired = lambda b: self.js("return !!(window.__fired || {})[arguments[0]]", b)  # noqa: E731
@@ -1144,7 +1427,7 @@ class HomeEditUiTest(SeleniumTestCase):
             button = self.js(make, "fresh", 40, 200, [200, 60])
             self.press(button, 0.9)
             WebDriverWait(self.browser, 2).until(lambda d: fired("fresh"), "a press on a new hold button was refused")
-            # Asked for one hold button (armed), landing on a new one laid over its middle.
+            # Asked for one hold button, landing on a new one laid over its middle.
             under = self.js(make, "under", 40, 400, [200, 60])
             self.wait_armed(under)
             self.js(make, "over", 90, 410, [200, 60])
@@ -1160,6 +1443,12 @@ class HomeEditUiTest(SeleniumTestCase):
             gone = self.js(make, "gone", -500, 600, [200, 60], None, True)
             with self.assertRaisesRegex(AssertionError, "no point of it is on the screen"):
                 self.press(gone, 0.1)
+            # A plain element that only looks like one (no data-bdh-hold) never takes a press,
+            # so the helpers say so rather than press it and wait.
+            fake = self.js(make, "fake", 40, 800, [200, 60])
+            self.js("arguments[0].removeAttribute('data-bdh-hold')", fake)
+            with self.assertRaisesRegex(Exception, "never took presses"):
+                self.press(fake, 0.1)
             # A touch, by its place on the screen.
             self.browser.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
             self.js(make, "touched", 900, 170, [200, 60])
@@ -1167,86 +1456,30 @@ class HomeEditUiTest(SeleniumTestCase):
             time.sleep(0.9)
             self.touch("touchEnd")
             WebDriverWait(self.browser, 2).until(lambda d: fired("touched"), "a touch on a new hold button was refused")
+            # Two hold buttons side by side, the edge between them at x = 500, and a touch asked
+            # for at 499.6. Chrome's elementFromPoint looks at whole pixels, so the guard probes
+            # the pixel (500, 930) and touch() must send the touch to that very pixel: the touch
+            # lands where the probe looked, on the button the guard waited for, and on no other.
+            # (border-box: a button's padding and border would push its edge past 500.)
+            for probe in (self.js(make, "left", 300, 900, [200, 60]), self.js(make, "right", 500, 900, [200, 60])):
+                self.js("arguments[0].style.boxSizing = 'border-box'", probe)
+            self.js("window.__touchAt = null; document.addEventListener('touchstart', e => {"
+                    " window.__touchAt = [e.touches[0].clientX, e.touches[0].clientY]; }, {capture: true, once: true})")
+            probed, wait_armed = [], self.wait_armed
+            self.wait_armed = lambda b: (probed.append(b.get_attribute("id")), wait_armed(b))[1]
+            try:
+                self.touch("touchStart", 499.6, 930.4)
+            finally:
+                self.wait_armed = wait_armed
+            time.sleep(0.9)
+            self.touch("touchEnd")
+            WebDriverWait(self.browser, 2).until(lambda d: fired("left") or fired("right"), "the edge touch fired nothing")
+            self.assertEqual(self.js("return window.__touchAt"), [500, 930], "the touch didn't go where the guard probed")
+            self.assertEqual(probed, ["right"], "the guard probed another point than the touch")
+            self.assertEqual((fired("left"), fired("right")), (False, True))
         finally:
             self.browser.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": False})
             self.js("document.querySelectorAll('[data-probe]').forEach(b => b.remove())")
-
-    def hold_rig(self, body):
-        """Run ``body`` (JS, may ``return``) with HOLD_RIG's clock, restoring the real one after."""
-        WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.BDHHold"))
-        return self.js(HOLD_RIG + "try {" + body + "} finally { restore(); }")
-
-    def test_a_hold_button_shows_armed_only_once_it_takes_presses(self):
-        # hold.js ignores a new button's first 300 ms; data-armed tells tests that time is up. It
-        # never shows while presses are refused, even if its timer fires early; a stalled timer
-        # only makes it late. A state that takes no presses (pending) refuses one while armed.
-        self.admin_home()
-        seen = self.hold_rig("""
-            const b = make(), out = {};
-            const h = BDHHold.attach(b, {ms: 1500, label: 'Probe', onFire: () => {}});
-            out.start = look(b);
-            advance(150);
-            fireEarly();
-            out.early = look(b);
-            advance(149);
-            out.at299 = look(b);
-            advance(1);
-            out.at300 = look(b);
-            h.state('pending');
-            out.pending = look(b);
-            h.state('idle');
-            out.idle = look(b);
-            h.destroy();
-            const c = make();
-            const k = BDHHold.attach(c, {ms: 1500, label: 'Stalled', onFire: () => {}});
-            now += 350;
-            out.stalled = look(c);
-            advance(0);
-            out.caughtUp = look(c);
-            k.destroy();
-            return out;
-        """)
-        refused, taken = [False, False, False], [True, True, True]
-        self.assertEqual(seen["start"], refused, "pressed straight away")
-        self.assertEqual(seen["early"], refused, "its timer fired at 150 ms")
-        self.assertEqual(seen["at299"], refused, "at 299 ms")
-        self.assertEqual(seen["at300"], taken, "at 300 ms")
-        self.assertEqual(seen["pending"], [True, False, False], "pending and armed")
-        self.assertEqual(seen["idle"], taken, "back to idle")
-        self.assertEqual(seen["stalled"], [False, True, True], "350 ms with its timer held up")
-        self.assertEqual(seen["caughtUp"], taken, "once its timer ran")
-
-    def test_a_hold_button_attached_again_starts_over(self):
-        # destroy() leaves the button as it was: no data-armed and no listeners, so attaching it
-        # again waits the full 300 ms, and a full hold fires only the new handle, once.
-        self.admin_home()
-        seen = self.hold_rig("""
-            const b = make(), out = {}, fired = [0, 0];
-            const one = BDHHold.attach(b, {ms: 1500, label: 'One', onFire: () => { fired[0] += 1; }});
-            advance(300);
-            out.first = look(b);
-            one.destroy();
-            out.destroyed = look(b);
-            const two = BDHHold.attach(b, {ms: 1500, label: 'Two', onFire: () => { fired[1] += 1; }});
-            out.again = look(b);
-            advance(299);
-            out.at299 = look(b);
-            advance(1);
-            out.at300 = look(b);
-            b.dispatchEvent(ev('pointerdown'));
-            advance(1500);
-            b.dispatchEvent(ev('pointerup'));
-            out.fired = fired;
-            two.destroy();
-            return out;
-        """)
-        refused, taken = [False, False, False], [True, True, True]
-        self.assertEqual(seen["first"], taken)
-        self.assertEqual(seen["destroyed"], refused, "a destroyed button still armed or took a press")
-        self.assertEqual(seen["again"], refused, "attached again: armed or taking presses at once")
-        self.assertEqual(seen["at299"], refused, "attached again: at 299 ms")
-        self.assertEqual(seen["at300"], taken, "attached again: at 300 ms")
-        self.assertEqual(seen["fired"], [0, 1], "a full hold after attaching again")
 
     # --- an answer that never finishes arriving is not an answer -----------------------------
 
@@ -1259,7 +1492,7 @@ class HomeEditUiTest(SeleniumTestCase):
         self.bar_button("Done").click()
         WebDriverWait(self.browser, 5).until(lambda d: d.execute_script("return window.__gate.length"))
         self.js("window.__gate.shift()(200, null, true)")
-        WebDriverWait(self.browser, 8).until(lambda d: d.find_elements(By.CSS_SELECTOR, ".bdh-toast.tone-amber"))
+        WebDriverWait(self.browser, 8).until(lambda d: d.find_elements(By.CSS_SELECTOR, ".bdh-toast.tone-warning"))
         self.assertTrue(self.editing(), "an unread 200 was taken as saved")
         self.assertEqual(self.js(ORDER), after)
         self.assertFalse(AppSetting.objects.filter(key="home_layout").exists())
@@ -1280,7 +1513,7 @@ class HomeEditUiTest(SeleniumTestCase):
         self.js("window.__gate.shift()(0, null, true)")  # the server saves it; its answer hangs
         WebDriverWait(self.browser, 8).until(lambda d: not self.editing())
         self.assert_saved(after)
-        self.assertEqual(self.js("return [...document.querySelectorAll('.bdh-toast.tone-amber')].length"), 0)
+        self.assertEqual(self.js("return [...document.querySelectorAll('.bdh-toast.tone-warning')].length"), 0)
         # What the page kept is the server's real state: the next save isn't refused.
         self.js("window.__r = null; hubEdit._save(hubEdit._draft()).then(r => window.__r = r.kind)")
         WebDriverWait(self.browser, 5).until(lambda d: d.execute_script("return window.__gate.length"))

@@ -1,4 +1,5 @@
 from unittest import mock
+from urllib.parse import urlencode
 
 from django.contrib.auth import get_user_model
 from django.db import OperationalError
@@ -72,9 +73,13 @@ class RemoveTests(TestCase):
         staff = get_user_model().objects.create_user("staff", password="pw", is_staff=True)
         self.client.force_login(staff)
         response = self.client.post(reverse("appliances_delete", args=["heater"]))
-        self.assertRedirects(response, reverse("appliances_connectors") + "?deleted=1",
+        self.assertRedirects(response, reverse("appliances_connectors") + "?" + urlencode({"removed": self.heater.name}),
                              fetch_redirect_response=False)
         self.gone()
+        # The banner names it.
+        page = self.client.get(response.url)
+        self.assertContains(page, f"{self.heater.name} removed.")
+        self.assertNotContains(page, "> Removed.")
 
     def test_remove_keeps_everything_when_history_cant_be_cleared(self):
         staff = get_user_model().objects.create_user("staff", password="pw", is_staff=True)

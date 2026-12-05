@@ -45,10 +45,19 @@
     {% include 'hub_settings/_app_icon_style.html' %}
     .ap-perm > i:first-child { width: 22px; text-align: center; color: var(--acc2); font-size: 18px; }
     .ap-logs { margin: 0; padding: 16px 22px; max-height: 340px; overflow: auto; background: #0d1420; color: #b9c8db; font: 12.5px/1.5 ui-monospace, Consolas, monospace; white-space: pre-wrap; word-break: break-all; }
-    .ap-hold { position: relative; overflow: hidden; background: rgba(255,107,107,.12); color: var(--red); }
-    .ap-hold::before { content: ""; position: absolute; inset: 0; width: 0; background: rgba(255,107,107,.30); }
-    .ap-hold.go::before { width: 100%; transition: width 1.5s linear; }
-    .ap-hold span { position: relative; }
+    .ap-uninstall { display: flex; flex-direction: column; align-items: flex-start; gap: 14px; margin-bottom: 24px; }
+    .ap-uninstall p { margin: 0; }
+    .ap-uninstall .hst-note { align-self: stretch; margin: 0; }
+    .ap-purge { display: flex; align-items: center; gap: 10px; min-height: 48px; cursor: pointer; }
+    /* The whole row is the target, so the focus ring goes round the row, not the box. */
+    .ap-uninstall .ap-purge { align-self: stretch; padding: 0 10px; margin: 0 -10px; border-radius: 10px; }
+    @supports selector(:has(*)) {
+        .ap-purge input:focus-visible { outline: none; }
+        .ap-purge:has(input:focus-visible) { outline: 2px solid var(--acc2); outline-offset: 0; }
+    }
+    .ap-purge input { width: 22px; height: 22px; accent-color: #f87171; }
+    .ap-purge:has(input:disabled) { opacity: .5; cursor: default; }
+    .ap-uninstall .bdh-hold { width: auto; max-width: 100%; }
     .ap-sub { color: var(--mut); font-size: 14px; }
     .ap-empty { padding: 26px 22px; color: var(--mut); }
     .hst-row a.hst-btn { display: inline-flex; align-items: center; text-decoration: none; }

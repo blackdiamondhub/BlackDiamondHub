@@ -11,6 +11,7 @@ https://docs.djangoproject.com/en/5.1/ref/settings/
 """
 
 from pathlib import Path
+import importlib.util
 import os
 from dotenv import load_dotenv
 from django.core.exceptions import ImproperlyConfigured
@@ -320,7 +321,12 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/5.1/howto/static-files/
 
 STATIC_URL = '/static/'
-STATICFILES_DIRS = [os.path.join(BASE_DIR, 'static')]
+STATICFILES_DIRS = [
+    os.path.join(BASE_DIR, 'static'),
+    # The SDK's shared UI (hold buttons) under static/sdk/, so hub pages and
+    # app pages run the same pinned code: {% static 'sdk/bdh/hold.js' %}.
+    ('sdk', os.path.join(importlib.util.find_spec('bdh_sdk').submodule_search_locations[0], 'runtime', 'static')),
+]
 STATIC_ROOT = os.path.join(BASE_DIR, 'staticfiles')
 # Static files are served by WhiteNoise (collected at image build time).
 STORAGES = {

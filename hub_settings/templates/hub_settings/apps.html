@@ -19,6 +19,16 @@
 </div>
 <nav class="ap-tabs">{% for t in tabs %}<a href="{{ t.url }}" class="{% if t.on %}on{% endif %}">{{ t.label }}</a>{% endfor %}</nav>
 {% include 'hub_settings/_apps_messages.html' %}
+{% if data_unconfirmed %}<div class="hst-note warn" role="status" id="ap-data-unconfirmed">{{ data_unconfirmed }} was uninstalled, but the hub couldn’t confirm its data was deleted.</div>
+<script>
+// Said once: a reload doesn't repeat it.
+(function () {
+    var p = new URLSearchParams(location.search);
+    p.delete('data_unconfirmed');
+    var q = p.toString();
+    history.replaceState(history.state, '', location.pathname + (q ? '?' + q : '') + location.hash);
+})();
+</script>{% endif %}
 {% include 'hub_settings/_app_resources.html' %}
 {% if not catalog_ok and rows %}<div class="hst-note bad">The app catalog can't be reached; updates aren't shown.</div>{% endif %}
 {% if approval %}

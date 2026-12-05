@@ -55,7 +55,7 @@
         save.addEventListener('click', async () => {
             if (!picked.size) return;
             try { render(await post(photoUrl(photo.id), { seasons: [...picked].join(',') })); }
-            catch (e) { alert(e.message); }
+            catch (e) { bdh.toast(e.message, 'error'); }
         });
         acts.append(cancel, save);
         over.append(row, acts);
@@ -77,7 +77,7 @@
                 tiles.delete(photo.id);
                 known.delete(photo.id);
                 updateCount();
-            } catch (e) { alert(e.message); }
+            } catch (e) { bdh.toast(e.message, 'error'); }
         });
         row.append(no, yes);
         over.append(row);
@@ -114,7 +114,7 @@
         box.checked = photo.enabled;
         box.addEventListener('change', async () => {
             try { render(await post(photoUrl(photo.id), { enabled: box.checked ? '1' : '0' })); }
-            catch (e) { box.checked = !box.checked; alert(e.message); }
+            catch (e) { box.checked = !box.checked; bdh.toast(e.message, 'error'); }
         });
         tog.append(box, el('span'));
         const tag = btn('tagbtn', photo.tag);

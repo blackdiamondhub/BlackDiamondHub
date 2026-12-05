@@ -1,22 +1,27 @@
 """No browser test races a hold button's timers.
 
-BDHHold (hub/static/hub/hold.js) ignores a press in its first 300 ms and moves through its
-states on timers. A test that presses before it is armed, or reads its state at a moment it
-picked, passes or fails on the runner's speed. Two rules, checked over every test file that
-drives a browser:
+The shared hold (bdh/hold.js, from bdh-sdk) takes a press only on a button that is one of its
+own ([data-bdh-hold]) once the script is on the page, and moves through its states on timers
+(a result resets to idle by itself). A test that presses before then, or reads its state at a
+moment it picked, passes or fails on the runner's speed. (The hub's own hold, which ignored a
+press in its first 300 ms and showed it as ``data-armed``, is gone; its attributes stay listed
+so they can't come back unchecked.) The rules, checked over every test file that drives a
+browser:
 
 1. Presses go through the press helpers. A pointer or touch press (``click_and_hold``, a W3C
    ``pointer_down``, CDP ``Input.dispatchMouseEvent``/``Input.dispatchTouchEvent``) is made only
    in ``HomeEditUiTest.press_down`` or ``HomeEditUiTest.touch`` in hub/tests/test_home_edit_ui.py
    (those, not anything of the same name), and each calls ``arm_if_hold`` first, as a plain
    statement: at run time that finds the exact point the press lands on and waits for the hold
-   button there, if any, to arm. So which element a test presses, what it is called, and what
+   button there, if any, to take presses. So which element a test presses, what it is called, and what
    ran before do not matter; tests can't get the order wrong. (What a helper forwards is not
    checked: this catches honest mistakes, not hostile helpers.)
-2. A hold button's state (``data-state``, ``data-armed``) is read only inside a wait
-   (``WebDriverWait(...).until(...)``), from Python or from JS. A wait returns at once if the
-   state is already there, so this costs nothing and removes "read it after a sleep" in every
-   statement shape. Writes are fine, and so is ``HOLD_RIG``, which reads them on its own clock.
+2. A hold button's state (``data-hold``; the old ``data-state``, ``data-armed``) is read only
+   inside a wait (``WebDriverWait(...).until(...)``), from Python or from JS. A wait returns at
+   once if the state is already there, so this costs nothing and removes "read it after a sleep"
+   in every statement shape. Writes are fine, and so are ``HOLD_RIG`` and ``HOLD_LOG``, module
+   scripts that record every change on their own clock. Other attributes that only start with
+   data-hold (``data-hold-ms``, ``data-hold-variant``...) are settings, not state.
 3. Inside a ``held(...)`` block, nothing after a fixed ``time.sleep``/``.pause`` checks the hold
    label ("Keep holding", the "\u2026 2" countdown): wait for the state, then read it. Other
    text checks after a sleep are fine.
@@ -36,12 +41,13 @@ HELPER_FILE, HELPER_CLASS = "hub/tests/test_home_edit_ui.py", "HomeEditUiTest"
 PRESS_HELPERS = {"press_down", "touch"}
 GUARD = "arm_if_hold"
 WAITS = {"until", "until_not"}
-STATE_ATTRS = {"data-state", "data-armed"}
+STATE_ATTRS = {"data-hold", "data-state", "data-armed"}
 GETTERS = {"get_attribute", "get_dom_attribute", "get_property"}
-# A read in JS or CSS: getAttribute/hasAttribute, dataset.x (not an assignment), [data-x...].
-STATE_JS = re.compile(r"""(?:get|has)Attribute\(\s*['"]data-(?:state|armed)['"]"""
-                      r"""|\bdataset\.(?:state|armed)\b(?!\s*=(?!=))|\[data-(?:state|armed)\b""")
-SCRIPTS_ON_THEIR_OWN_CLOCK = {"HOLD_RIG"}
+# A read in JS or CSS: getAttribute/hasAttribute, dataset.x (not an assignment), [data-x...];
+# not data-hold-ms and the like.
+STATE_JS = re.compile(r"""(?:get|has)Attribute\(\s*['"]data-(?:hold|state|armed)['"]"""
+                      r"""|\bdataset\.(?:hold|state|armed)\b(?!\s*=(?!=))|\[data-(?:hold|state|armed)(?![\w-])""")
+SCRIPTS_ON_THEIR_OWN_CLOCK = {"HOLD_RIG", "HOLD_LOG"}
 HOLD_LABEL = re.compile("Keep holding|\u2026 ?\\[?[12]")
 FIXED_WAITS = {"sleep", "pause"}
 
@@ -209,6 +215,20 @@ self.assertEqual(button.get_attribute("data-state"), "idle")
 time.sleep(0.3)
 assert button.get_dom_attribute("data-state") == "idle"
 """)),
+    "data-hold read into a local": ("HOLD2", _test("""
+self.press(button, 0.6)
+time.sleep(0.3)
+self.assertEqual(button.get_attribute("data-hold"), "idle")
+""")),
+    "data-hold read in JS": ("HOLD2", _test("""
+got = self.js("return [arguments[0].dataset.hold, arguments[0].textContent]", button)
+""")),
+    "data-hold in a selector": ("HOLD2", _test("""
+self.assertTrue(self.browser.find_elements(By.CSS_SELECTOR, '.bdh-hold[data-hold="pending"]'))
+""")),
+    "data-hold read by getAttribute": ("HOLD2", _test("""
+self.assertEqual(self.js("return arguments[0].getAttribute('data-hold')", button), "ok")
+""")),
     "armed read once": ("HOLD2", _test("""
 self.assertIsNotNone(button.get_attribute("data-armed"))
 """)),
@@ -282,6 +302,23 @@ WebDriverWait(self.browser, 3).until(lambda d: button.get_attribute("data-state"
 WebDriverWait(self.browser, 3).until(lambda d: d.execute_script("return arguments[0].dataset.armed !== undefined", button))
 WebDriverWait(self.browser, 3).until_not(lambda d: d.find_elements(By.CSS_SELECTOR, '[data-state="pending"]'))
 """),
+    "data-hold read in a wait": _test("""
+WebDriverWait(self.browser, 3).until(lambda d: button.get_attribute("data-hold") == "pending")
+WebDriverWait(self.browser, 3).until(lambda d: d.execute_script("return arguments[0].dataset.hold === 'ok'", button))
+"""),
+    "the hold's settings, not its state": _test("""
+self.assertEqual(button.get_attribute("data-hold-ms"), "1500")
+self.assertEqual(button.get_attribute("data-hold-variant"), "bar")
+self.js("return document.querySelector('[data-hold-tone=danger]').dataset.holdMs")
+self.browser.find_elements(By.CSS_SELECTOR, ".he-menu [data-hold-variant]")
+"""),
+    "data-hold writes": _test("""
+self.js("bdh.hold.state(arguments[0], 'err', {label: 'Not uninstalled', reset: 0})", button)
+self.js("arguments[0].dataset.hold = 'err'", button)
+"""),
+    "the log, on its own clock": """
+HOLD_LOG = "new MutationObserver(() => log.push(b.getAttribute('data-hold'))).observe(b, {attributes: true});"
+""",
     "state writes": _test("""
 self.js("arguments[0].dataset.state = 'err'", button)
 self.js("arguments[0].setAttribute('data-state', 'err')", button)

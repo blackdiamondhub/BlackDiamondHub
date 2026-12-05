@@ -190,7 +190,7 @@
                     box.closest('tr').classList.toggle('disabled', !d.enabled);
                 }).catch(function () {
                     box.checked = !box.checked;
-                    alert("Couldn't save that switch.");
+                    bdh.toast("Couldn\u2019t save that switch, so it\u2019s back to how it was. Try again.", 'error');
                 }).finally(function () { box.disabled = false; });
             });
         });
