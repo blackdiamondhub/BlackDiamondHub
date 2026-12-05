@@ -289,7 +289,16 @@ def verified(app_id, info=None):
 def guest_can_use(app_id):
     if app_id in local_ids():
         return True
-    if app_id not in shared_ids():
+    return catalog_guest_can_use(app_id)
+
+
+def catalog_guest_can_use(app_id):
+    """:func:`guest_can_use` for a catalog install only: shared, enabled,
+    eligible, not pending and verified. An id that is also an in-process
+    app's never qualifies: the guest list can't say which of the two the
+    admin meant, and the install mustn't inherit the in-process app's
+    access (#470)."""
+    if app_id in local_ids() or app_id not in shared_ids():
         return False
     info = installs().get(app_id)
     if info is None or not (info.enabled and info.container and info.eligible) or info.pending:
