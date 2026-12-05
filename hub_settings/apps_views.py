@@ -818,7 +818,7 @@ LEFTOVER_MESSAGES = {
 def leftover_delete(request, app_id):
     """Settings → Apps → Leftover data: delete what an uninstalled app left, as the page listed it."""
     generation = request.POST.get("generation", "")
-    if not services.APP_ID_RE.match(app_id) or not services.GENERATION_RE.match(generation):
+    if not services.APP_ID_RE.fullmatch(app_id) or not services.GENERATION_RE.fullmatch(generation):
         return HttpResponseBadRequest("Not an app or not a listed generation.")
     result = services.delete_data(app_id, generation, by=request.user.get_username())
     level, text = LEFTOVER_MESSAGES[result.outcome]

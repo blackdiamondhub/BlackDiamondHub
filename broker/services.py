@@ -733,8 +733,8 @@ def _leftover_row(item):
     if not isinstance(item, dict):
         raise _Malformed("row")
     app_id, generation, state = item.get("app_id"), item.get("generation"), item.get("state", "not_installed")
-    if not (isinstance(app_id, str) and APP_ID_RE.match(app_id)
-            and isinstance(generation, str) and GENERATION_RE.match(generation) and isinstance(state, str)):
+    if not (isinstance(app_id, str) and APP_ID_RE.fullmatch(app_id)
+            and isinstance(generation, str) and GENERATION_RE.fullmatch(generation) and isinstance(state, str)):
         raise _Malformed("row")
     volumes = item.get("volumes")
     if not (isinstance(volumes, list) and all(isinstance(v, dict) for v in volumes)):
@@ -823,7 +823,11 @@ def _data_reply(app_id, generation):
             try:
                 deleted, kept = _names(app_id, body.get("deleted")), _kept(app_id, body.get("kept"))
                 after = body.get("generation")
-                if set(deleted) & {k["name"] for k in kept} or not (isinstance(after, str) and GENERATION_RE.match(after)):
+                # A confirmed partial delete moves the data to a new generation: one that isn't
+                # exactly 32 hex characters, or is the one we sent, confirms nothing.
+                if (set(deleted) & {k["name"] for k in kept}
+                        or not (isinstance(after, str) and GENERATION_RE.fullmatch(after))
+                        or after == generation):
                     raise _Malformed("partial")
             except _Malformed:
                 log.warning("leftover data: %s: a partial reply that doesn't add up", app_id)
@@ -855,8 +859,8 @@ def delete_data(app_id, generation, *, by=""):
     from . import jobs
     from .models import AuditEntry
 
-    if not (isinstance(app_id, str) and APP_ID_RE.match(app_id)
-            and isinstance(generation, str) and GENERATION_RE.match(generation)):
+    if not (isinstance(app_id, str) and APP_ID_RE.fullmatch(app_id)
+            and isinstance(generation, str) and GENERATION_RE.fullmatch(generation)):
         raise ValueError("not an app id and generation")
     result = None
     try:

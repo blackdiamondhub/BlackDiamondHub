@@ -36,6 +36,25 @@ def url(app_id="hello"):
     return reverse("hub_settings_leftover_delete", args=[app_id])
 
 
+class IdPatternTests(TestCase):
+    """App ids and generations are checked whole: ``$`` also matches before a final newline."""
+
+    def test_no_trailing_newline_gets_through(self):
+        self.assertIsNone(services.GENERATION_RE.fullmatch(GEN + "\n"))
+        self.assertIsNone(services.APP_ID_RE.fullmatch("hello\n"))
+
+    def test_nothing_checks_them_with_match_or_search(self):
+        import pathlib
+        import re
+
+        root = pathlib.Path(__file__).resolve().parent.parent
+        loose = re.compile(r"\b(?:APP_ID_RE|GENERATION_RE)\.(?:match|search)\(")
+        found = [f"{path.relative_to(root)}:{n}" for path in root.glob("*/**/*.py")
+                 if ".venv" not in path.parts and "node_modules" not in path.parts
+                 for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1) if loose.search(line)]
+        self.assertEqual(found, [], "use fullmatch")
+
+
 @override_settings(**SUPERVISOR)
 class LeftoverTestCase(SupervisorMixin, CatalogTestCase, TestCase):
     def setUp(self):
@@ -170,6 +189,8 @@ def malformed_listings():
         "an app id that isn't a string": [row(app_id=7)],
         "no app id": [row(app_id=DROP)],
         "a short generation": [row(generation="abc")],
+        "a generation with a trailing newline": [row(generation=GEN + "\n")],
+        "an app id with a trailing newline": [row(app_id="hello\n")],
         "no generation": [row(generation=DROP)],
         "a state that isn't a string": [row(state=["partly_deleted"])],
         "no volumes": [row(volumes=DROP)],
@@ -340,7 +361,8 @@ class AccessTests(LeftoverTestCase):
 
     def test_bad_or_missing_generation_or_app_is_400(self):
         for app_id, generation in (("hello", None), ("hello", ""), ("hello", "A" * 32), ("hello", "a" * 31),
-                                   ("hello", "a" * 33), ("hello", "g" * 32), ("Hello", GEN), ("-x", GEN),
+                                   ("hello", "a" * 33), ("hello", "g" * 32), ("hello", GEN + "\n"),
+                                   ("Hello", GEN), ("-x", GEN),
                                    ("x" * 65, GEN)):
             with self.subTest(app_id=app_id, generation=generation):
                 self.assertEqual(self.post(app_id, generation).status_code, 400)
@@ -626,7 +648,12 @@ class OutcomeTests(LeftoverTestCase):
                "no reason code": {"kept": [{"name": "bdh-app-hello-data"}]},
                "a foreign kept": {"kept": [{"name": "/etc/passwd", "reason_code": "driver"}]},
                "deleted and kept overlap": {"kept": [{"name": "bdh-app-hello-data-snap", "reason_code": "driver"}]},
-               "no generation": {"generation": DROP}, "a bad generation": {"generation": "abc"}}
+               "no generation": {"generation": DROP}, "a bad generation": {"generation": "abc"},
+               # The generation must be 32 hex characters exactly, and a new one: a partial delete
+               # changes it, so getting back the one we sent doesn't confirm anything.
+               "the generation we sent": {"generation": GEN},
+               "32 hex characters and a newline": {"generation": OTHER + "\n"},
+               "upper-case hex": {"generation": OTHER.upper()}}
         for name, change in bad.items():
             with self.subTest(name):
                 AuditEntry.objects.all().delete()
