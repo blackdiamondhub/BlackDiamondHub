@@ -1,0 +1,26 @@
+{# Settings -> Apps -> Leftover data (#477), fetched after the page from apps/leftover/. Empty: no card. #}
+{% if leftover %}
+<section class="hst-card ap-left" id="leftover-data">
+    <h3>Leftover data</h3>
+    {% if leftover.status == "error" %}
+    <div class="ap-left-err" role="status">
+        <span>Couldn’t check for leftover data just now.</span>
+        <a class="hst-btn ap-recheck" href="{% url 'hub_settings_apps' %}#leftover-data">Check again</a>
+    </div>
+    {% else %}
+    <p class="ap-left-intro">Data kept from apps that were uninstalled. Install the app again to pick it back up. Deleting it can’t be undone.</p>
+    {% for r in leftover.rows %}
+    <div class="hst-app ap-left-row">
+        {% include 'hub_settings/_app_icon.html' with src=r.img %}
+        <div class="lbl"><b>{{ r.label }}</b><small>{% if r.state == "partly_deleted" %}Partly deleted{% else %}Not installed{% endif %}</small></div>
+        <form method="post" action="{{ r.url }}" class="ap-left-del">{% csrf_token %}
+            <input type="hidden" name="generation" value="{{ r.generation }}">
+            <button type="button" data-bdh-hold data-hold-variant="compact" data-hold-tone="danger"
+                    data-hold-pending="Delete {{ r.label }} data"
+                    aria-label="Press and hold to delete {{ r.label }} data"><span class="lbl"><i class="fas fa-trash" aria-hidden="true"></i> Delete {{ r.label }} data</span></button>
+        </form>
+    </div>
+    {% endfor %}
+    {% endif %}
+</section>
+{% endif %}

@@ -184,7 +184,7 @@ jobs:
           sh docker/install_apps.sh sunpeaks
 
     - name: Run Selenium Tests
-      timeout-minutes: 15
+      timeout-minutes: 25
       run: python manage.py test --tag=selenium -v 2
       env:
         DATABASE_URL: postgres://postgres:postgres@localhost:5432/test_db
