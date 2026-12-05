@@ -416,7 +416,10 @@
             }).catch(function (e) {
                 working = false;
                 ready();
-                line.textContent = e && e.message === 'timeout'
+                var noReply = !!(e && e.message === 'timeout');
+                // No reply is unknown, not a failure: amber like the other "No reply" states.
+                line.classList.toggle('is-warn', noReply);
+                line.textContent = noReply
                     ? 'No reply from the screen\u2019s app. Reload the page to check if it\u2019s set up.'
                     : 'Couldn\u2019t set up this screen. Try again.';
             });

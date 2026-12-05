@@ -721,6 +721,48 @@ class EnforcementTests(WallTestCase):
             self.assertEqual(seen["user"], self.stefan)
 
 
+    def test_an_expired_http_request_before_the_tick_still_tells_the_screen(self):
+        # Checkout passed; the screen's page fetches something before the tick runs.
+        wall = Wall().boot()
+        self.signed_in(wall)
+        key = wall.session_key
+        ScreenLease.objects.filter(screen=wall.screen).update(expires=timezone.now() - timedelta(seconds=1))
+        with Sent() as sent:
+            r = wall.client.get("/")
+        self.assertFalse(r.wsgi_request.user.is_authenticated)
+        self.assertEqual([m["why"] for m in sent.signouts(wall.channel)], ["expired"],
+                         "the open page is told to reload to the guest view")
+        self.assertEqual(wall.lease().session_key, "")
+        self.assertFalse(core._store().exists(key))
+        self.assertTrue(AuditEntry.objects.filter(op="wall_signout", allowed=True).exists())
+        # The tick after it has nothing left to do and doesn't tell the screen again.
+        with Sent() as sent:
+            done = core.reconcile()
+        self.assertEqual((done["expired"], sent.signouts()), (0, []))
+
+    def test_a_live_lease_isnt_touched_by_a_request(self):
+        wall = Wall().boot()
+        self.signed_in(wall)
+        with Sent() as sent:
+            r = wall.client.get("/")
+        self.assertTrue(r.wsgi_request.user.is_authenticated)
+        self.assertEqual(sent.signouts(), [])
+
+    def test_a_check_in_without_the_leases_session_ends_it(self):
+        # The app redeemed for a page that had gone and didn't install the cookie:
+        # its next check-in carries the old cookie, so nobody holds the lease's session.
+        wall = Wall().boot()
+        pre = wall.session_key
+        with Sent() as sent:
+            core.sign_in(wall.screen, self.stefan, self.stefan)
+        self.assertEqual(wall.redeem(sent.last_grant()).status_code, 200)
+        signed = wall.session_key
+        wall.client.cookies["sessionid"] = pre
+        self.assertEqual(wall.check_in().status_code, 200)
+        self.assertEqual(wall.lease().session_key, "")
+        self.assertFalse(core._store().exists(signed))
+        self.assertFalse(wall.user().is_authenticated)
+
 class VoiceTests(TestCase):
     def test_only_settings_and_the_rule_issue_grants(self):
         """The voice assistant can't sign a screen in: no tool, op or other module calls sign_in."""
@@ -815,6 +857,20 @@ class RedeemRechecksTests(WallTestCase):
         # And at redemption, if only the setting changed.
         g2, token2 = self.grant(wall, st)   # principal Stefan, rule now Sarah
         self.assert_refused(wall, g2, token2, ScreenGrant.CANCELLED, "switch changed")
+
+    def test_stays_source_switched_between_issue_and_redeem(self):
+        # Stays went to a source without stay ids after the grant was sent; no tick ran since.
+        wall = Wall().boot()
+        st = self.in_admin_stay()
+        g, token = self.grant(wall, st)
+        stays_with_ids(False)
+        self.assert_refused(wall, g, token, ScreenGrant.CANCELLED, "stays source changed")
+
+    def test_a_grant_by_hand_doesnt_need_stay_ids(self):
+        wall = Wall().boot()
+        g, token = self.grant(wall)
+        stays_with_ids(False)
+        self.assertEqual(wall.redeem(token).status_code, 200)
 
     def test_the_stay_changed_before_redemption(self):
         wall = Wall().boot()
@@ -980,6 +1036,38 @@ class StayLifetimeTests(WallTestCase):
         self.assertEqual((lease.reason, lease.stay_id, lease.expires),
                          (ScreenLease.STAY, "stay-2", nxt[1]["checkout"]))
 
+
+    def test_rollover_ends_every_sign_in_held_to_the_old_stay(self):
+        """A->B ends what was held to A, however it signed in: sent for the stay,
+        by hand, or a password at the screen, the last two adopted into A."""
+        core.set_rule(True, self.stefan, self.stefan)
+        by_rule, by_hand, by_password = Wall("Kitchen").boot(), Wall("Loft").boot(), Wall("Mudroom").boot()
+        # Before the stay: one signed in from Settings, one with a password at the screen.
+        self.signed_in(by_hand, self.sarah)
+        by_password.client.post("/accounts/login/", {"username": "sarah", "password": "pw-sarah"},
+                                HTTP_X_CSRFTOKEN=by_password.csrf)
+        self.assertEqual(by_password.lease().reason, ScreenLease.LOCAL)
+        self.stay.return_value = stay("stay-1")
+        with Sent() as sent:
+            core.reconcile()
+        self.assertEqual(by_rule.redeem(sent.grants(by_rule.channel)[0]).status_code, 200)
+        walls = (by_rule, by_hand, by_password)
+        self.assertEqual([w.lease().stay_id for w in walls], ["stay-1"] * 3, "adopted into stay A")
+        self.assertEqual([w.lease().reason for w in walls],
+                         [ScreenLease.STAY, ScreenLease.MANUAL, ScreenLease.LOCAL])
+        old = [w.session_key for w in walls]
+        self.stay.return_value = stay("stay-2", hours=72)
+        with Sent() as sent:
+            core.reconcile()
+        for wall, key in zip(walls, old):
+            name = wall.screen.name
+            self.assertFalse(core._store().exists(key), name)
+            self.assertFalse(core.user_for_session(key).is_authenticated, name)
+            self.assertTrue(sent.signouts(wall.channel), name)
+            # The old cookie is turned away.
+            r = wall.client.get("/")
+            self.assertFalse(r.wsgi_request.user.is_authenticated, name)
+            self.assertNotEqual(wall.lease().session_key, key, name)
 
 class NoStableIdTests(WallTestCase):
     """Fail closed when Stays can't tell one stay from the next."""

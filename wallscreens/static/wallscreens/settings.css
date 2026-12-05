@@ -18,6 +18,8 @@
 .wsc .meta { display: block; color: var(--mut); font-size: 13.5px; margin-top: 4px; line-height: 1.4; }
 .wsc .res-line { display: block; font-size: 13.5px; margin-top: 4px; color: var(--red); }
 .wsc .res-line:empty { display: none; }
+/* "No reply": unknown, so amber (the hold's No reply hue, lightened to 6.7:1 on the card). */
+.wsc .res-line.is-warn { color: #fb923c; }
 .wsc .scr .ctl { width: 340px; justify-content: flex-end; }
 .wsc .scr .ctl > .hst-btn, .wsc .scr .ctl > .bdh-hold { flex: 1; min-width: 0; height: auto; min-height: 48px; }
 .wsc .wsc-edit {

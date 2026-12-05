@@ -18,6 +18,9 @@ class LeaseMiddleware:
         session = getattr(request, "session", None)
         if session is not None and session.get(core.SESSION_DEVICE) and request.user.is_authenticated:
             if not core.lease_allows(session):
+                # Past checkout before the tick: end the lease as the tick would, so
+                # the screen is told (hub.wall_signout) and reloads to the guest view.
+                core.end_expired_at_request(session)
                 logout(request)
                 request.user = AnonymousUser()
         return self.get_response(request)

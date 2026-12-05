@@ -243,6 +243,25 @@ def lease_allows(session, now=None):
     return lease.expires is None or lease.expires > (now or _now())
 
 
+def end_expired_at_request(session, now=None):
+    """LeaseMiddleware found ``session`` is its screen's lease session and the
+    lease is past its end (the tick hasn't run yet): sign it out the way the
+    tick would, so the screen is told and reloads. Returns whether it did."""
+    try:
+        public_id = session.get(SESSION_DEVICE)
+    except Exception:
+        return False
+    key = session.session_key
+    if not public_id or not key:
+        return False
+    lease = ScreenLease.objects.select_related("screen").filter(
+        screen__public_id=public_id, session_key=key).first()
+    if lease is None or lease.expires is None or lease.expires > (now or _now()):
+        return False
+    sign_out(lease.screen, why="expired", only_session=key)
+    return True
+
+
 def user_for_store(store):
     """The user signed in with session ``store``, held to its screen lease."""
     try:
@@ -445,6 +464,9 @@ def _redeem_locked(request, session, screen, token, now):
         current = rule()
         if not current["on"] or current["user"] is None or current["user"].pk != grant.principal_id:
             return refuse(ScreenGrant.CANCELLED, "switch changed")
+        if not stay_ids_ok():
+            # Stays was switched to a source without stay ids since it was sent.
+            return refuse(ScreenGrant.CANCELLED, "stays source changed")
         last = last_seen_stay()
         if last.get("kind") != ADMIN or last.get("key") != grant.stay_id:
             return refuse(ScreenGrant.CANCELLED, "stay changed")
@@ -483,10 +505,11 @@ def _redeem_locked(request, session, screen, token, now):
 
 # ---- Sign-out ------------------------------------------------------------------
 
-def sign_out(screen, actor=None, why="manual", veto_stay=None, notify=True):
+def sign_out(screen, actor=None, why="manual", veto_stay=None, notify=True, only_session=None):
     """End ``screen``'s sign-in now, online or not. Returns whether it was signed in.
 
     ``veto_stay``: a manual sign-out during that admin stay sticks until it ends.
+    ``only_session``: do nothing unless that is still the lease's session.
     """
     from hub import alerts
 
@@ -494,6 +517,8 @@ def sign_out(screen, actor=None, why="manual", veto_stay=None, notify=True):
     with transaction.atomic():
         lease, _ = ScreenLease.objects.select_for_update().get_or_create(screen=screen)
         key = lease.session_key
+        if only_session is not None and (not key or key != only_session):
+            return False
         was_in = _lease_live(lease, now)
         # Its page still shows the signed-in view (an expired lease too): it reloads.
         showing = bool(key) and _session_alive(key)
@@ -527,6 +552,7 @@ def sign_out(screen, actor=None, why="manual", veto_stay=None, notify=True):
                  "guest_stay": f"Signed out {screen.name} (guest stay started)",
                  "rollover": f"Signed out {screen.name} (another admin stay started)",
                  "removed": f"Signed out {screen.name} (removed)",
+                 "dropped": f"Signed out {screen.name} (the screen didn't keep the sign-in)",
                  "at_screen": f"Signed out {screen.name} (at the screen)"}
         audit("wall_signout", True, texts.get(why, f"Signed out {screen.name} ({why})"),
               screen=screen, actor=actor, reason=why, outcome="signed_out" if was_in else "was_out")
@@ -689,11 +715,15 @@ def check_in(request, screen, version=""):
     token = get_token(request)
     session.save()
     user = getattr(request, "user", None)
+    lease = ScreenLease.objects.filter(screen=screen).first()
     if user is not None and user.is_authenticated:
-        lease = ScreenLease.objects.filter(screen=screen).first()
         if lease is None or lease.session_key != session.session_key:
             # Signed in at the screen before it was marked (an older app or a set-up again).
             _adopt_session(screen.public_id, session.session_key, user)
+    elif lease is not None and lease.session_key and lease.session_key != session.session_key:
+        # The screen's own cookie isn't the lease's session: the app dropped a sign-in
+        # it redeemed for a page that had gone (or lost its cookies). Nobody holds it.
+        sign_out(screen, why="dropped", notify=False, only_session=lease.session_key)
     now = _now()
     WallScreen.objects.filter(pk=screen.pk).update(last_ip=client_ip(request), last_seen=now,
                                                   app_version=str(version or "")[:32])
@@ -874,8 +904,10 @@ def _reconcile(now):
     if kind == ADMIN:
         if changed:
             _cancel_pending("stay changed", ScreenLease.STAY)
-            for lease in ScreenLease.objects.select_related("screen").filter(reason=ScreenLease.STAY) \
-                    .exclude(session_key="").exclude(stay_id=key):
+            # Every sign-in held to the earlier stay ends with it: sent for it, by hand,
+            # or a password at the screen that was adopted into it.
+            for lease in ScreenLease.objects.select_related("screen").exclude(session_key="") \
+                    .exclude(stay_id="").exclude(stay_id=key):
                 sign_out(lease.screen, why="rollover")
                 done["signed_out"] += 1
         # Everyone signed in now ends with this stay (adopted), and follows a changed checkout.
