@@ -278,10 +278,13 @@ def raw(request, app_id, path):
 
         ident = visitor.identity(None, GUEST, "", request.get_host())
 
-    def fetch():
-        headers = signed_headers(remote._token(install), "GET", full, identity=ident)
+    def send(token):
+        headers = signed_headers(token, "GET", full, identity=ident)
         return requests.get(remote._upstream(install) + full, headers=headers, timeout=RAW_TIMEOUT,
                             stream=True, allow_redirects=False)
+
+    def fetch():
+        return remote.send_signed(install, send)
 
     try:
         try:

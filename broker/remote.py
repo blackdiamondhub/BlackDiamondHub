@@ -17,7 +17,7 @@ import logging
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import requests
 from bdh_sdk.identity import signed_headers
@@ -67,6 +67,61 @@ class Unverified(RemoteError):
     """The manifest couldn't be tied to the image running now (the supervisor
     couldn't say, or the image changed during the fetch); nothing was written."""
 
+
+class Held(RemoteError):
+    """The app runs an image its stored manifest wasn't verified for (or the
+    supervisor can't say which): nothing app-derived is dispatched until the
+    new manifest is (#505)."""
+
+
+def live_image(install):
+    """The image the supervisor runs for ``install``'s version per its current
+    view (cached 2 s): an image, None when it can't say, or "off" when no
+    supervisor is configured."""
+    from hub import guest_access
+
+    views = guest_access.supervisor_views()
+    if views == "off":
+        return "off"
+    if not isinstance(views, dict):
+        return None
+    return guest_access.running_image(views.get(install.app_id), install.version)
+
+
+def dispatchable(install):
+    """Whether hooks, providers and actions of ``install`` may run: always for
+    in-process and external apps; for a container the supervisor runs, only
+    while its live image is the one ``manifest_image`` was verified against.
+    With no supervisor configured (dev hubs, tests) there is no image to
+    check, so it isn't held."""
+    if not getattr(install, "is_container", False):
+        return True
+    image = live_image(install)
+    if image == "off":
+        return True
+    return bool(image) and image == install.manifest_image
+
+
+def deliverable(app_id):
+    """:func:`dispatchable` by id, for results already in hand: True for apps
+    the hub runs itself (not installed apps)."""
+    with _lock:
+        install = _installs.get(app_id)
+    if install is None:
+        from django.conf import settings
+
+        from .models import AppInstall
+
+        if any(getattr(s, "id", None) == app_id for s in getattr(settings, "HUB_PLUGINS", ())):
+            return True  # built in
+        try:
+            install = AppInstall.objects.filter(app_id=app_id, enabled=True).first()
+        except Exception as exc:  # before migrations, or from async code
+            log.debug("deliverable(%s): %s", app_id, exc)
+            return False
+        if install is None:
+            return True
+    return dispatchable(install)
 
 class Asleep(RemoteError):
     """An on-demand app is stopped and the hook may not wake it: serve what the
@@ -145,11 +200,6 @@ def app_origin(port, host):
 
 # --- calling an app --------------------------------------------------------
 
-def _token(install):
-    from .tokens import token_for
-
-    return token_for(install)
-
 
 def _upstream(install):
     if not install.upstream:
@@ -157,24 +207,60 @@ def _upstream(install):
     return install.upstream.rstrip("/")
 
 
+# What the SDK runtime answers (403) when a request isn't signed with its token.
+AUTH_REJECTED = "not signed by the hub"
+
+
+def auth_rejected(status, text):
+    """True if the app refused a call's signature (not one of its own 403s)."""
+    return status == 403 and (text or "").lstrip().startswith(AUTH_REJECTED)
+
+
+def _rejected(resp):
+    return resp.status_code == 403 and auth_rejected(403, resp.text)
+
+
+def send_signed(install, send):
+    """``send(token)`` → Response, signed for ``install`` (#505).
+
+    While a token change is pending the previous token signs first; after an
+    auth refusal the new one is tried once, and only a successful answer to
+    it (< 400) confirms the change (:func:`tokens.confirm_token`). No other
+    retries.
+    """
+    from .tokens import confirm_token, signing_tokens
+
+    tokens = signing_tokens(install)
+    resp = send(tokens[0][0])
+    if len(tokens) == 1 or not _rejected(resp):
+        return resp
+    resp.close()
+    token, generation = tokens[1]
+    resp = send(token)
+    if resp.status_code < 400 and confirm_token(install, generation):
+        log.info("%s runs its new token: change confirmed", install.app_id)
+    return resp
+
+
 def signed_request(install, method, path, payload=None, timeout=HOOK_TIMEOUT, identity=None, wake=True):
     """A signed call from the hub to the app's runtime; returns the Response."""
     body = b"" if payload is None else json.dumps(payload, separators=(",", ":")).encode()
-    headers = signed_headers(_token(install), method, path, identity=identity, body=body)
-    if payload is not None:
-        headers["Content-Type"] = "application/json"
     url = _upstream(install) + path
+
+    def send(token):
+        headers = signed_headers(token, method, path, identity=identity, body=body)
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+        return requests.request(method, url, data=body or None, headers=headers, timeout=timeout)
+
     _ready(install, wake)
     try:
-        return requests.request(method, url, data=body or None, headers=headers, timeout=timeout)
+        return send_signed(install, send)
     except requests.ConnectionError:
         # An on-demand container app may be stopped: start it and try once more.
         if not wake or not _wake(install):
             raise
-    headers = signed_headers(_token(install), method, path, identity=identity, body=body)
-    if payload is not None:
-        headers["Content-Type"] = "application/json"
-    return requests.request(method, url, data=body or None, headers=headers, timeout=timeout)
+    return send_signed(install, send)
 
 
 def post_form(app_id, path, data, identity=None, timeout=HOOK_TIMEOUT):
@@ -194,10 +280,13 @@ def post_form(app_id, path, data, identity=None, timeout=HOOK_TIMEOUT):
         _ready(install, True)
     except requests.ConnectionError as exc:
         raise RemoteError(f"{app_id} {path}: {exc}") from exc
+    def send(token):
+        headers = signed_headers(token, "POST", path, identity=identity)
+        return requests.request("POST", url, data=data, headers=headers, timeout=timeout)
+
     for attempt in (0, 1):
-        headers = signed_headers(_token(install), "POST", path, identity=identity)
         try:
-            return requests.request("POST", url, data=data, headers=headers, timeout=timeout)
+            return send_signed(install, send)
         except requests.ConnectionError as exc:
             # An on-demand container app may be stopped: start it and try once more.
             if attempt or not _wake(install):
@@ -249,6 +338,9 @@ def call_hook(app_id, hook, timeout=HOOK_TIMEOUT, *, wake=True, **args):
     With ``wake=False`` a stopped on-demand app is left asleep (:class:`Asleep`).
     """
     install = _install(app_id)
+    if not dispatchable(install):
+        # Before any request or wake: the stored manifest isn't this image's.
+        raise Held(f"{app_id} {hook}: held until its manifest is verified for the running build")
     sleepy = not wake and can_sleep(install)
     payload = {"hook": hook, **{k: v for k, v in args.items() if v is not None}}
     try:
@@ -341,6 +433,9 @@ def fetch_manifest(install, timeout=MANIFEST_TIMEOUT, wake=True, attempt=None):
 
     attempt = attempt or install.install_attempt
     started = timezone.now()
+    # The image the stored manifest was verified for, as it is now: the write
+    # below only lands if no other fetch replaced it meanwhile (#505).
+    seen = AppInstall.objects.filter(pk=install.pk).values_list("manifest_image", flat=True).first()
     before = running_image(install)
     try:
         resp = signed_request(install, "GET", "/_bdh/manifest", timeout=timeout, wake=wake)
@@ -380,6 +475,7 @@ def fetch_manifest(install, timeout=MANIFEST_TIMEOUT, wake=True, attempt=None):
         written = (AppInstall.objects
                    .filter(pk=install.pk, install_attempt=attempt, version=install.version)
                    .filter(Q(manifest_fetched_at__isnull=True) | Q(manifest_fetched_at__lt=started))
+                   .filter(Q(manifest_image__isnull=True) if seen is None else Q(manifest_image=seen))
                    .update(**fields))
         if not written:
             raise Stale(f"{install.app_id} manifest: the install changed while it was fetched")
@@ -739,13 +835,38 @@ def spec_from_manifest(install, manifest):
     stat_keys = tuple((str(k), str(v)) for k, v in manifest.get("stat_keys") or ())
     return RemoteSpec(
         id=app_id, port=install.port, version=install.version or str(manifest.get("version") or ""),
-        revision=f"{install.pk}:{install.version}:{manifest.get('version') or ''}",
+        revision=f"{install.pk}:{install.version}:{manifest.get('version') or ''}{_digest12(install)}",
         tiles=_tiles(app_id, manifest), settings=_settings(app_id, manifest),
         settings_pages=_pages(app_id, manifest), provides=provides, stat_keys=stat_keys,
         saver_sources=_saver_sources(app_id, manifest),
         permissions=tuple(manifest.get("permissions") or ()), assistant=assistant,
         occupancy_label=occupancy_label, kind=_kind(manifest),
         appliance_types=_appliance_types(manifest), **markers)
+
+
+def _digest12(install):
+    """``:<12 hex>`` of the image the manifest was verified for ("" without
+    one), so cached hook results never outlive the build they came from."""
+    image = getattr(install, "manifest_image", None) or ""
+    digest = image.rpartition("sha256:")[2] if "sha256:" in image else image.rpartition("@")[2]
+    return f":{digest[:12]}" if digest else ""
+
+
+# Emptied on a held spec: everything the hub would call or cache for the app.
+_HELD = {**{h: None for h in REMOTE_HOOKS}, "provides": {}, "saver_sources": ()}
+
+
+def _gate(specs, installs):
+    """``specs`` with each held container app (:func:`dispatchable`) reduced
+    to its tiles, pages and settings, checked per call: no hook, provider or
+    action of it is listed, so nothing is called, read from a cache or woken."""
+    out = []
+    for spec in specs:
+        install = installs.get(spec.id)
+        if install is not None and not dispatchable(install):
+            spec = replace(spec, **_HELD)
+        out.append(spec)
+    return tuple(out)
 
 
 _lock = threading.Lock()
@@ -800,6 +921,10 @@ def _load(local_ids):
                 _last_attempt[install.app_id] = now
                 try:
                     fetch_manifest(install, timeout=HOT_MANIFEST_TIMEOUT, wake=False)
+                except Stale as exc:
+                    # Another fetch won: build from what it wrote, not this copy.
+                    log.info("%s", exc)
+                    install.refresh_from_db()
                 except RemoteError as exc:
                     log.warning("%s", exc)
         manifest = install.manifest
@@ -832,20 +957,20 @@ def remote_specs(local_ids=()):
     # Re-read every minute too: `broker_refresh` runs in another process.
     # Sooner while an app waits for its manifest, so it shows up within seconds.
     if cached is not None and time.monotonic() - cached[3] < (STALE_RETRY if cached[2] else MANIFEST_RETRY):
-        return cached[0]
+        return _gate(cached[0], cached[1])
     try:
         signature = _installs_signature()
         specs, installs, missing = _load(set(local_ids))
     except Exception as exc:
         # Before migrations or from async code: keep whatever we had.
         log.debug("remote specs unavailable: %s", exc)
-        return cached[0] if cached else ()
+        return _gate(cached[0], cached[1]) if cached else ()
     with _lock:
         _specs = (specs, installs, missing, time.monotonic())
         _signature = signature
         _installs.clear()
         _installs.update(installs)
-    return specs
+    return _gate(specs, installs)
 
 
 def reload_if_changed():

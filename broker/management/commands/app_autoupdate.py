@@ -35,6 +35,18 @@ class Command(BaseCommand):
         parser.add_argument("--timeout", type=float, default=services.INSTALL_TIMEOUT)
 
     def handle(self, *args, nightly, all, timeout, **opts):
+        if supervisor.enabled():
+            # Every pass, at any hour: tell a supervisor that applies new builds
+            # in its own 03:00 window each app's auto-update setting and the
+            # hub's time zone (a settings sync; versions and pins stay). Does
+            # nothing for an older or unreachable supervisor (#505).
+            try:
+                synced = services.backfill_auto_update()
+            except Exception as exc:  # noqa: BLE001 - never stops the version pass
+                self.stderr.write(f"auto-update sync failed: {exc}")
+            else:
+                if synced and not nightly:
+                    self.stdout.write("synced auto-update: " + ", ".join(synced))
         if nightly and local_hour() != NIGHT_HOUR:
             return
         if not supervisor.enabled():
@@ -47,7 +59,16 @@ class Command(BaseCommand):
             catalog.refresh(force=True)
         except Exception as exc:  # a stale catalog is still worth checking
             self.stderr.write(f"catalog refresh failed: {exc}")
-        results = services.update_all(only_auto=nightly or not all, timeout=timeout)
+        # The supervisor's views say which apps are pinned after a rollback:
+        # those are never updated here (#505). Only a supervisor confirmed OLD
+        # (no pins) or NEW with its app list goes ahead; one that can't be
+        # asked, or can't list its apps, is asked again on the next pass.
+        try:
+            views = services.bulk_views()
+        except services.ViewsUnavailable as exc:
+            self.stderr.write(f"skipped: {exc}")
+            return
+        results = services.update_all(only_auto=nightly or not all, timeout=timeout, views=views, builds=False)
         for app_id, outcome in results.items():
             self.stdout.write(f"{app_id}: {outcome}")
         if not results and not nightly:

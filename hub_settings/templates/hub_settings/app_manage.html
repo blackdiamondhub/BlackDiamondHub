@@ -14,14 +14,20 @@
     <div class="act">
         <form method="post" action="{% url 'hub_settings_app_restart' app.id %}">{% csrf_token %}<button class="hst-btn ghost ap-restart" type="submit" aria-label="Restart {{ app.label }}"{% if app.busy %} disabled{% endif %}><i class="fas fa-rotate-right" aria-hidden="true"></i><span class="ap-btxt"> Restart</span></button></form>
         {% if review and not app.busy %}<a class="hst-btn amber" href="#review"><i class="fas fa-shield-halved" aria-hidden="true"></i> Review update</a>
-        {% elif app.update %}<form method="post" action="{% url 'hub_settings_app_update' app.id %}">{% csrf_token %}<button class="hst-btn" type="submit"{% if app.busy %} disabled{% endif %}>{% if app.busy and job.label == 'Updating' %}Updating…{% else %}Update to v{{ app.update }}{% if app.update_beta %} (beta){% endif %}{% endif %}</button></form>{% endif %}
+        {% elif app.update %}<form method="post" action="{% url 'hub_settings_app_update' app.id %}">{% csrf_token %}<button class="hst-btn" type="submit"{% if app.busy %} disabled{% endif %}>{% if app.busy and job.label == 'Updating' %}Updating…{% else %}Update to v{{ app.update }}{% if app.update_beta %} (beta){% endif %}{% endif %}</button></form>
+        {% elif app.build %}<form method="post" action="{% url 'hub_settings_app_update' app.id %}">{% csrf_token %}<input type="hidden" name="kind" value="new_build"><button class="hst-btn" type="submit" id="ap-build"{% if app.busy %} disabled{% endif %} aria-label="{% if app.busy %}Updating {{ app.label }}{% elif app.retry %}Retry the update for {{ app.label }}{% else %}Update {{ app.label }} to the latest build{% endif %}">{% if app.busy and job.label == 'Updating' %}Updating…{% elif app.retry %}Retry{% else %}Update{% endif %}</button></form>{% endif %}
     </div>
 </div>
 {% include 'hub_settings/_apps_messages.html' %}
 {% if job and job.state == 'failed' %}<div class="hst-note bad">{{ job.label }} failed: {{ job.error }}</div>{% endif %}
-{% if note %}<div class="hst-note" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ note }}</div>{% endif %}
+{% if note %}<div class="hst-note{% if note_bad %} bad{% elif note_warn %} warn{% endif %}" role="status" id="ap-note"><i class="fas {% if note_bad or note_warn %}fa-circle-exclamation{% else %}fa-circle-info{% endif %}" aria-hidden="true"></i> {{ note }}</div>{% endif %}
 {% if error %}<div class="hst-note bad">{{ error }}</div>{% endif %}
-{% if app.busy and job.label == 'Updating' and job.info.version %}
+{% if app.busy and job.label == 'Updating' and job.info.kind == 'new_build' %}
+<section class="hst-card" id="updating">
+    <h3>Updating…</h3>
+    <div class="hst-row"><div class="lbl"><small>Downloading and restarting {{ app.label }}. This page refreshes on its own.</small><div class="ap-prog"><i></i></div></div></div>
+</section>
+{% elif app.busy and job.label == 'Updating' and job.info.version %}
 <section class="hst-card" id="updating">
     <h3>Updating to v{{ job.info.version }}…</h3>
     <div class="hst-row"><div class="lbl"><small>Downloading and restarting {{ app.label }}. This page refreshes on its own.</small><div class="ap-prog"><i></i></div></div></div>
@@ -41,7 +47,11 @@
 </form>
 {% endif %}
 {% if done %}
+{% if done.build %}
+<div class="hst-note ok" id="updated"><i class="fas fa-circle-check" aria-hidden="true"></i> Updated to the latest build of v{{ done.version }}.</div>
+{% else %}
 <div class="hst-note ok" id="updated"><i class="fas fa-circle-check" aria-hidden="true"></i> Updated to v{{ done.version }}.{% if done.added %} {{ done.added|join:", " }} {{ done.added|length|pluralize:"is,are" }} on.{% endif %}</div>
+{% endif %}
 {% if done.settings_url %}
 <section class="hst-card">
     <a class="hst-row hst-link" href="{{ done.settings_url }}"><i class="fas fa-sliders" aria-hidden="true"></i><div class="lbl"><b>Check this app's settings</b><small>The new version may have options to set up</small></div><span class="hst-btn ghost" style="display:inline-flex;align-items:center">Open settings</span></a>
@@ -56,9 +66,15 @@
 {% endif %}
 <section class="hst-card">
     <h3>Details</h3>
+    {% if app.build and app.update %}
+    <form method="post" action="{% url 'hub_settings_app_update' app.id %}" class="hst-row" id="ap-build-row">{% csrf_token %}<input type="hidden" name="kind" value="new_build">
+        <div class="lbl"><b>Latest build of v{{ app.build }}</b><small>Stays on v{{ app.build }}</small></div>
+        <button class="hst-btn ghost" type="submit"{% if app.busy %} disabled{% endif %} aria-label="{% if app.busy %}Updating v{{ app.build }}{% else %}Update v{{ app.build }} to its latest build{% endif %}">{% if app.busy and job.info.kind == 'new_build' %}Updating…{% else %}Update{% endif %}</button>
+    </form>
+    {% endif %}
     <form method="post" action="{% url 'hub_settings_app_auto_update' app.id %}" class="hst-row">{% csrf_token %}
         <div class="lbl"><b>Update automatically</b><small>Overnight, when the update needs no new permissions</small></div>
-        <span class="hst-tog"><input type="checkbox" name="auto_update" {% if record.auto_update %}checked{% endif %} onchange="this.form.submit()" aria-label="Update automatically"><span></span></span>
+        <span class="hst-tog"><input type="checkbox" name="auto_update" autocomplete="off" {% if record.auto_update %}checked{% endif %} onchange="this.form.submit()" aria-label="Update automatically"><span></span></span>
     </form>
     <details class="hst-row" style="display:block">
         <summary style="display:flex;align-items:center;gap:18px;cursor:pointer;list-style:none">

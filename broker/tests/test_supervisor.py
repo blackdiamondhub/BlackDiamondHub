@@ -19,6 +19,7 @@ from broker.tokens import token_for
 
 from .base import make_install, reset_broker
 from .test_proxy import FakeUpstream, ProxyTestCase, response, run, scope
+from broker.tests.base import save_all
 
 SUPERVISOR = {"BDH_SUPERVISOR_SOCKET": "/run/test.sock", "BDH_SUPERVISOR_TOKEN": "t" * 64}
 
@@ -112,12 +113,16 @@ def leftover(app_id="hello", generation="a" * 32, state="not_installed", snapsho
 
 
 class SupervisorMixin:
+    supervisor_class = FakeSupervisor
+
     def setUp(self):
         super().setUp()
-        self.sup = FakeSupervisor()
+        self.sup = self.supervisor_class()
         patcher = patch.object(supervisor, "transport", httpx.MockTransport(self.sup))
         patcher.start()
         self.addCleanup(patcher.stop)
+        supervisor.forget_capabilities()
+        self.addCleanup(supervisor.forget_capabilities)
 
 
 @override_settings(**SUPERVISOR)
@@ -359,7 +364,8 @@ class ServiceTests(SupervisorMixin, CatalogTestCase, TestCase):
         record = AppInstall.objects.get()
         self.assertEqual((record.version, record.version_changed), ("1.0.0", None))
         self.assertEqual(self.sup.apps["hello"]["version"], "1.0.0")  # supervisor pointed back
-        self.assertEqual([(r.app_id, e["version"]) for r, e in services.pending_updates()], [("hello", "1.1.0")])
+        self.assertEqual([(r.app_id, e["version"], k) for r, e, k in services.pending_updates()],
+                         [("hello", "1.1.0", services.NEW_VERSION)])
         self.sup.status = "installed"
         self.assertEqual(services.update_all(), {"hello": "updated 1.1.0"})
         self.assertEqual(AppInstall.objects.get().version, "1.1.0")
@@ -419,14 +425,18 @@ class ServiceTests(SupervisorMixin, CatalogTestCase, TestCase):
             self.assertEqual(services._load_manifest(record, tries=4), services.PENDING)
         self.assertEqual(fetch.call_count, 4)
 
-    def test_rotate_token(self):
+    def test_rotate_token_needs_a_supervisor_that_confirms_it(self):
+        # This fake is an older supervisor (no rebuild_window): it can't
+        # confirm a token change as a settings sync, so nothing changes (#505).
         record = self.install()
         old = self.sup.apps["hello"]["token"]
-        services.rotate_token("hello")
+        puts = len([r for r in self.sup.requests if r.method == "PUT"])
+        with self.assertRaises(supervisor.Unsupported):
+            services.rotate_token("hello")
         record.refresh_from_db()
-        self.assertEqual(record.generation, 2)
-        self.assertNotEqual(self.sup.apps["hello"]["token"], old)
-        self.assertEqual(self.sup.apps["hello"]["token"], token_for(record))
+        self.assertEqual((record.generation, record.settings_pending), (1, False))
+        self.assertEqual(self.sup.apps["hello"]["token"], old)
+        self.assertEqual(len([r for r in self.sup.requests if r.method == "PUT"]), puts)
 
     def test_uninstall(self):
         self.install()
@@ -479,7 +489,7 @@ class ServiceTests(SupervisorMixin, CatalogTestCase, TestCase):
         record = AppInstall.objects.get()
         self.assertEqual(services.update_available(record)["version"], "1.1.0")
         record.auto_update = False
-        record.save()
+        save_all(record)
         self.assertEqual(services.update_all(only_auto=True), {})
         self.assertEqual(services.update_all(), {"hello": "updated 1.1.0"})
         self.served = catalog_data(version("1.2.0", permissions=["alerts", "speakers"]), version("1.1.0"))
@@ -623,7 +633,7 @@ class ContainerProxyTests(ProxyTestCase):
         lifecycle.reset()
         self.addCleanup(lifecycle.reset)
         self.install.runtime = AppInstall.CONTAINER
-        self.install.save()
+        save_all(self.install)
         reset_broker()
         self.starts, self.activity = [], []
         self.start_delay = 0
@@ -720,7 +730,7 @@ class ContainerProxyTests(ProxyTestCase):
 
     def test_external_apps_are_left_alone(self):
         self.install.runtime = AppInstall.EXTERNAL
-        self.install.save()
+        save_all(self.install)
         reset_broker()
         self.assertEqual(self.get()[0], 200)
         self.assertEqual((self.starts, self.activity), ([], []))

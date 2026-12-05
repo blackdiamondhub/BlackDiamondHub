@@ -68,7 +68,9 @@ done
 if [ -n "${BDH_SUPERVISOR_SOCKET:-}" ]; then
     # Once the broker is listening, install site.toml apps that are missing.
     ( sleep 60; BDH_PROCESS=siteinstall python manage.py app_siteinstall || true ) &
-    ( while sleep 1800; do BDH_PROCESS=autoupdate python manage.py app_autoupdate --nightly || true; done ) &
+    # The first pass soon after start also tells the supervisor each app's
+    # auto-update setting (#505); later passes keep it in step.
+    ( sleep 75; while true; do BDH_PROCESS=autoupdate python manage.py app_autoupdate --nightly || true; sleep 1800; done ) &
     # Apps' manifests are checked against the image they run
     # (hub/guest_access.py): shortly after start (also starting, once, shared
     # apps never verified), then every 15 minutes for running apps only (a

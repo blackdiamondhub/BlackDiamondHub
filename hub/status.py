@@ -251,11 +251,27 @@ def _call(hook, mode):
     return hook(mode=mode) if mode else hook()
 
 
+def _deliverable(plugin_id, stamp):
+    """Whether a result for ``plugin_id`` taken under ``stamp`` may be served
+    now (#505): the app's revision is still ``stamp`` and, for a container the
+    supervisor runs, its live image is still the one the manifest was verified
+    for. Checked when a result is accepted, not only when jobs are built: the
+    image can change, or the supervisor's view go away, during a call."""
+    if _stamp(plugin_id) != (stamp or ""):
+        return False
+    from broker import remote
+
+    return remote.deliverable(plugin_id)
+
+
 def _run_hook(kind, plugin_id, path, convert, ttl, mode=None):
-    from broker.remote import Asleep, waking
+    from broker.remote import Asleep, Held, waking
 
     # Before the call: a result from the old version never lands under a new one's keys.
     stamp = _stamp(plugin_id)
+    if not _deliverable(plugin_id, stamp):
+        # Held before anything is read (#505): no cache entry, no call, no wake.
+        raise Held(f"{plugin_id} {kind}: its running build isn't confirmed")
     fresh_key, last_key = _fresh_key(kind, plugin_id, mode, stamp), _last_key(kind, plugin_id, mode, stamp)
     failed_key = _failed_key(kind, plugin_id, mode, stamp)
     try:
@@ -263,13 +279,22 @@ def _run_hook(kind, plugin_id, path, convert, ttl, mode=None):
         try:
             value = convert(_call(hook, mode))
         except Asleep as asleep:
+            if not _deliverable(plugin_id, stamp):
+                # Checked again before the fallback read (#505): the view may
+                # have gone during the call. No cache read, no wake.
+                raise Held(f"{plugin_id} {kind}: its running build isn't confirmed")
             last = cache.get(last_key)
-            if last is not None and time.time() - last["updated"] < asleep.wake_every:
+            if last is not None and time.time() - last["updated"] < asleep.wake_every \
+                    and _deliverable(plugin_id, stamp):
                 # Keep showing what it said last time; don't start it just for a tile.
                 cache.set(fresh_key, last, ttl(last["value"]) if callable(ttl) else ttl)
                 return last
             with waking():
                 value = convert(_call(hook, mode))
+        if not _deliverable(plugin_id, stamp):
+            # The build changed (or can't be confirmed) while it ran: this
+            # result may be the other build's, so it's neither kept nor served.
+            raise Held(f"{plugin_id} {kind}: the running build changed during the call")
     except Exception:
         # Remembered so a background refresh that fails still shows as stale.
         cache.set(failed_key, True, LAST_GOOD_TTL)
@@ -315,17 +340,26 @@ def _gather(jobs, timeout, grace=None, executors=None, fallback=None):
     stamps = {}
 
     def last_good(kind, plugin_id, mode):
+        # Gated where it's read (#505): the build can change, or the view go,
+        # while the pass waits on a call.
+        if not _deliverable(plugin_id, stamps[plugin_id]):
+            return None
         last = cache.get(_last_key(kind, plugin_id, mode, stamps[plugin_id]))
         if last is None and fallback is not None:
             last = fallback(kind, plugin_id, mode)
         return last
 
-    results, pending, modes = {}, {}, {}
+    results, pending, modes, held = {}, {}, {}, {}
     for kind, plugin_id, path, convert, ttl, *rest in jobs:
         mode = rest[0] if rest else None
-        modes[(kind, plugin_id)] = mode
         if plugin_id not in stamps:
             stamps[plugin_id] = _stamp(plugin_id)
+            held[plugin_id] = not _deliverable(plugin_id, stamps[plugin_id])
+        if held[plugin_id]:
+            # Before any cache read (#505): a held app's fresh, last good or
+            # fallback results are never looked up, and nothing is started.
+            continue
+        modes[(kind, plugin_id)] = mode
         hit = cache.get(_fresh_key(kind, plugin_id, mode, stamps[plugin_id]))
         if hit is not None:
             results[(kind, plugin_id)] = {**hit, "stale": False}
@@ -360,6 +394,15 @@ def _gather(jobs, timeout, grace=None, executors=None, fallback=None):
             results[(kind, plugin_id)] = {**last, "stale": True}
         if grace is not None and not future.done():
             results.setdefault((kind, plugin_id), {"value": None, "missing": True})["refreshing"] = True
+    # Every result again, at delivery (#505): fresh hits, last good ones and
+    # finished calls alike are dropped if the app's build changed meanwhile.
+    ok = {}
+    for key in list(results):
+        plugin_id = key[1]
+        if plugin_id not in ok:
+            ok[plugin_id] = _deliverable(plugin_id, stamps[plugin_id])
+        if not ok[plugin_id]:
+            del results[key]
     return results
 
 

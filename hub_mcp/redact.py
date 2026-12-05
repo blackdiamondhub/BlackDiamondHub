@@ -83,10 +83,11 @@ def _gather():
         pass
     try:
         from broker.models import AppInstall
-        from broker.tokens import token_for
+        from broker.tokens import previous_token, token_for
 
         for install in AppInstall.objects.all():
             add(token_for(install), f"app_token.{install.app_id}")
+            add(previous_token(install), f"app_token.{install.app_id}.previous")
     except Exception:  # noqa: BLE001
         pass
     return tuple(sorted(found.items(), key=lambda item: -len(item[0])))

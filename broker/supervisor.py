@@ -8,8 +8,14 @@ what the admin approved; the supervisor owns everything Docker.
 Unset either setting and :func:`enabled` is False: the hub then runs without
 container apps (and :class:`SupervisorDisabled` is raised if one is asked for).
 """
+import logging
+import threading
+import time
+
 import httpx
 from django.conf import settings
+
+log = logging.getLogger(__name__)
 
 TIMEOUT = httpx.Timeout(5.0, connect=2.0)
 # A quick look that mustn't hold up a page (the uninstall message's Leftover data link).
@@ -40,9 +46,18 @@ class SupervisorError(Exception):
 
     @property
     def kind(self):
-        """The supervisor's typed error (``{"kind": ...}``), or "" for an untyped reply."""
-        kind = self.body.get("kind") if isinstance(self.body, dict) else None
-        return kind if isinstance(kind, str) else ""
+        """The supervisor's typed error (``{"kind": ...}``), ``extra_forbidden`` for a
+        validation error naming a field it doesn't know (an older supervisor), or ""."""
+        if not isinstance(self.body, dict):
+            return ""
+        kind = self.body.get("kind")
+        if isinstance(kind, str):
+            return kind
+        detail = self.body.get("detail")
+        if isinstance(detail, list) and any(isinstance(d, dict) and d.get("type") == "extra_forbidden"
+                                            for d in detail):
+            return "extra_forbidden"
+        return ""
 
 
 class SupervisorDisabled(SupervisorError):
@@ -51,6 +66,10 @@ class SupervisorDisabled(SupervisorError):
 
 class SupervisorUnavailable(SupervisorError):
     """The socket isn't there, refused the connection or timed out."""
+
+
+class NotSent(SupervisorUnavailable):
+    """The request never reached the supervisor (no socket, connection refused)."""
 
 
 class SupervisorNoReply(SupervisorUnavailable):
@@ -68,6 +87,10 @@ class Conflict(SupervisorError):
 
 class Invalid(SupervisorError):
     pass
+
+
+class Unsupported(SupervisorError):
+    """The supervisor is too old for this request (it has no capability flag); nothing was sent."""
 
 
 def socket_path():
@@ -146,6 +169,8 @@ def request(method, path, *, json=None, params=None, timeout=TIMEOUT, text=False
     try:
         with _sync_client(timeout) as client:
             resp = client.request(method, path, json=json, params=params)
+    except (httpx.ConnectError, httpx.ConnectTimeout, FileNotFoundError, ConnectionRefusedError) as exc:
+        raise NotSent(f"supervisor unreachable: {exc}") from exc
     except _NO_REPLY as exc:
         raise SupervisorNoReply(f"no reply from the supervisor: {exc}") from exc
     except (httpx.TransportError, OSError) as exc:
@@ -170,18 +195,113 @@ def healthz():
     return request("GET", "/healthz")
 
 
+# What the supervisor can do (#505): NEW has PUT modes, auto_update and the
+# nightly rebuild window; OLD answered without them; UNKNOWN couldn't be asked.
+NEW, OLD, UNKNOWN = "new", "old", "unknown"
+CAPABILITY_TTL = 60.0
+_caps_lock = threading.Lock()
+_caps = None  # (checked_at, NEW | OLD, healthz body)
+
+
+def capabilities(fresh=False):
+    """NEW, OLD or UNKNOWN. Only a real answer is cached (60 s); a failed probe
+    is UNKNOWN and is asked again next time."""
+    return _probe(fresh)[0]
+
+
+def health_info(fresh=False):
+    """The cached ``/healthz`` body ({} when the supervisor can't be asked)."""
+    return _probe(fresh)[1]
+
+
+def _probe(fresh):
+    global _caps
+    now = time.monotonic()
+    with _caps_lock:
+        hit = _caps
+    if hit is not None and not fresh and now - hit[0] < CAPABILITY_TTL:
+        return hit[1], hit[2]
+    if not enabled():
+        return UNKNOWN, {}
+    try:
+        body = healthz()
+    except SupervisorError as exc:
+        log.info("supervisor capabilities unknown: %s", exc)
+        return UNKNOWN, {}
+    if not isinstance(body, dict):
+        return UNKNOWN, {}
+    flag = body.get("rebuild_window")
+    state = NEW if isinstance(flag, int) and not isinstance(flag, bool) and flag >= 1 else OLD
+    with _caps_lock:
+        _caps = (now, state, body)
+    return state, body
+
+
+def forget_capabilities():
+    global _caps
+    with _caps_lock:
+        _caps = None
+
+
 def list_apps():
     return request("GET", "/apps")["apps"]
 
 
-def put_app(app_id, *, version, token, slot, network, allow_lan=False, time_zone="UTC", hub_brand=None):
-    body = {"version": version, "token": token, "slot": slot, "network": network,
-            "allow_lan": bool(allow_lan), "time_zone": time_zone, "hub_brand": hub_brand or {}}
-    return request("PUT", f"/apps/{app_id}", json=body)
+INSTALL, SETTINGS, REBUILD = "install", "settings", "rebuild"
+
+
+def put_app(app_id, *, version, token, slot, network, allow_lan=False, time_zone="UTC", hub_brand=None,
+            mode=INSTALL, auto_update=None, legacy_time_zone="UTC", caps=None, expect_image=None):
+    """Tell the supervisor what to run for ``app_id``.
+
+    ``mode`` (install, settings or rebuild), ``auto_update`` and an empty
+    ``time_zone`` are only sent to a supervisor that has them (NEW). Otherwise
+    the hub sends today's body (``legacy_time_zone``), which an install means
+    the same to either supervisor; a settings sync or rebuild re-probes a
+    failed probe first and raises :class:`SupervisorUnavailable` if it still
+    fails, and a rebuild to an OLD one raises :class:`Unsupported`. A 422
+    naming a field it doesn't know (a stale cached flag) re-probes: only a
+    confirmed OLD supervisor gets the legacy retry, and never for a rebuild.
+    ``expect_image`` (rebuild only) is the build the hub checked: the
+    supervisor refuses ``409 digest_changed`` if its catalog now names another.
+    """
+    caps = caps or capabilities()
+    if caps == UNKNOWN and mode != INSTALL:
+        caps = capabilities(fresh=True)
+        if caps == UNKNOWN:
+            raise SupervisorUnavailable("the supervisor can't be reached")
+    legacy = {"version": version, "token": token, "slot": slot, "network": network,
+              "allow_lan": bool(allow_lan), "time_zone": time_zone or legacy_time_zone, "hub_brand": hub_brand or {}}
+    if caps != NEW:
+        # OLD, or an install whose probe failed: today's body means the same
+        # to either supervisor (mode install, auto_update kept as stored).
+        if mode == REBUILD:
+            raise Unsupported("the supervisor is too old for this")
+        return request("PUT", f"/apps/{app_id}", json=legacy)
+    body = {**legacy, "time_zone": time_zone, "mode": mode}
+    if auto_update is not None:
+        body["auto_update"] = bool(auto_update)
+    if mode == REBUILD and expect_image:
+        body["expect_image"] = expect_image
+    try:
+        return request("PUT", f"/apps/{app_id}", json=body,
+                       timeout=START_TIMEOUT if mode == REBUILD else TIMEOUT)
+    except Invalid as exc:
+        if getattr(exc, "kind", "") != "extra_forbidden":
+            raise
+        forget_capabilities()
+        if mode == REBUILD or capabilities(fresh=True) != OLD:
+            raise
+        log.info("%s: the supervisor is older than the hub thought; sending a plain PUT", app_id)
+        return request("PUT", f"/apps/{app_id}", json=legacy)
 
 
 def get_app(app_id):
     return request("GET", f"/apps/{app_id}")
+
+
+def refresh_catalog():
+    return request("POST", "/catalog/refresh", timeout=START_TIMEOUT)
 
 
 def delete_app(app_id, purge_data=False):
@@ -247,11 +367,6 @@ def delete_data(app_id, generation):
     """
     return request("DELETE", f"/data/{app_id}", json={"generation": generation}, timeout=DATA_DELETE_TIMEOUT,
                    with_status=True)
-
-
-def refresh_catalog():
-    """Have the supervisor re-read the catalog now and upgrade apps whose image digest changed."""
-    return request("POST", "/catalog/refresh", timeout=START_TIMEOUT)
 
 
 async def astart(app_id, wait=True):

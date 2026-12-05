@@ -37,6 +37,7 @@ from .options import DEFAULT_STARTS, SEASONS, STOCK_EXTRAS, STOCK_STYLES
 from .schedule import is_night, parse_hhmm
 from .season import opening_day, parse_mmdd, resolve, winter_signal
 from .stats import collect, days_until_lifts
+from broker.tests.base import save_all
 
 STARTS = dict(DEFAULT_STARTS)  # winter 11-21, spring 03-15, summer 06-01, fall 09-15
 
@@ -716,7 +717,7 @@ class KioskApiTests(TestCase):
         from broker.tests.base import reset_broker
 
         self.install.enabled = False
-        self.install.save()
+        save_all(self.install)
         reset_broker()
         self.assertEqual(self.apps(), {})
 

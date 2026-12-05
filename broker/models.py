@@ -65,6 +65,16 @@ class AppInstall(models.Model):
     # "Show to guests" ticked on the install screen, for that attempt only.
     guest_opt_in = models.BooleanField(default=False)
     guest_opt_in_attempt = models.UUIDField(null=True, blank=True)
+    # A settings sync carrying a new token went out but wasn't confirmed: the
+    # supervisor may run either token, so app_autoupdate sends it again (#505).
+    settings_pending = models.BooleanField(
+        default=False,
+        help_text="A settings sync (a new token) was sent but not confirmed; resent until it is.")
+    # While that change is pending the app may still run the token it replaces,
+    # so the hub accepts both until it is confirmed (or put back).
+    previous_generation = models.PositiveIntegerField(
+        null=True, blank=True,
+        help_text="While a token change is pending, the generation it replaces (still accepted).")
     created = models.DateTimeField(auto_now_add=True)
     updated = models.DateTimeField(auto_now=True)
 
@@ -82,12 +92,23 @@ class AppInstall(models.Model):
 
     @property
     def manifest_current(self):
-        """Whether ``manifest`` is this version's. An update keeps the old one (so
-        the app's pages stay up) until the new version's arrives."""
+        """Whether ``manifest`` is this version's (and, for a container the
+        supervisor runs, this build's: ``manifest_image`` is the image it runs
+        now). An update keeps the old one (so the app's pages stay up) until
+        the new version's arrives. When the supervisor can't say (or isn't
+        configured) only the version is checked."""
         if self.manifest is None:
             return False
         got = self.manifest.get("version")
-        return not self.version or not got or got == self.version
+        if self.version and got and got != self.version:
+            return False
+        if self.is_container:
+            from . import remote
+
+            live = remote.live_image(self)
+            if live and live != "off" and live != self.manifest_image:
+                return False
+        return True
 
     @property
     def is_container(self):
@@ -127,7 +148,16 @@ class AppInstall(models.Model):
             raise ValueError(f"{self.app_id!r} is reserved for the hub")
         if not self.port:
             self.port = self.free_port()
+        # Positional arguments too (Django's order): save(False, False) is a full save.
+        given = {**dict(zip(("force_insert", "force_update", "using", "update_fields"), args)), **kwargs}
+        if not self._state.adding and given.get("update_fields") is None and not given.get("force_insert"):
+            # An existing row is only ever saved field by field (#505): a full
+            # save of a loaded copy would write back a manifest (or a token
+            # generation, or a setting) another process has replaced since.
+            raise TypeError("AppInstall.save() of an existing row needs update_fields")
         super().save(*args, **kwargs)
+
+    MANIFEST_FIELDS = ("manifest", "manifest_image", "manifest_fetched_at")
 
 
 class AppSubscription(models.Model):

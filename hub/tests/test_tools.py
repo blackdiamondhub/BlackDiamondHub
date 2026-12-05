@@ -21,6 +21,7 @@ from hub.plugins import (
 )
 from hub_settings import store as hub_store
 from hub_settings.models import AppSetting
+from broker.tests.base import save_all
 
 STATE = {}
 LONG_ID = "a" * 30
@@ -681,7 +682,7 @@ class BrokerOpTests(GatewayTestCase):
         self.refused("tools.call", {"token": token, "name": "hub__status"}, install=self.ungranted)
         # Requested but not granted by the admin.
         self.ungranted.requested_permissions = ["tools"]
-        self.ungranted.save()
+        save_all(self.ungranted)
         self.refused("tools.open", {"kind": "voice"}, install=self.ungranted)
 
     def test_bad_tokens(self):

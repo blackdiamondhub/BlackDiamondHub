@@ -8,6 +8,7 @@ from broker import events_bridge, remote
 from broker.models import AppInstall, AppSubscription
 
 from .base import make_install, reset_broker
+from broker.tests.base import save_all
 
 
 class EventsBridgeTests(TestCase):
@@ -58,7 +59,7 @@ class EventsBridgeTests(TestCase):
         install = make_install()
         events_bridge.set_patterns("cams", ["ha/#"])
         install.enabled = False
-        install.save()
+        save_all(install)
         self.assertEqual(events_bridge.patterns("cams"), [])
 
     def test_delete_drops_subscriptions(self):
@@ -135,13 +136,13 @@ class PersistenceTests(TestCase):
     def test_disabled_not_restored_until_enabled(self):
         events_bridge.subscribe("cams", ["cams/#"])
         self.install.enabled = False
-        self.install.save()
+        save_all(self.install)
         self.assertEqual(events_bridge.patterns("cams"), [])
         self.restart()
         events_bridge.reconcile()
         self.assertEqual(events_bridge.patterns("cams"), [])
         self.install.enabled = True
-        self.install.save()
+        save_all(self.install)
         events_bridge.reconcile()
         self.assertEqual(events_bridge.patterns("cams"), ["cams/#"])
 
