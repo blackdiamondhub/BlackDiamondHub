@@ -759,7 +759,13 @@
                 // Both results show briefly, then the panel closes; the toast stays with the detail.
                 setTimeout(function () { if (unView(job)) closeMenu(); fade(cell); }, RESULT_MS);
                 if (purged) toast(app.name + ' uninstalled', { tone: 'success' });
-                else toast(app.name + ' was uninstalled, but its data couldn\u2019t be deleted, so it\u2019s still on the hub.', { tone: 'warning', ms: 10000 });
+                else {
+                    // Its data stayed: when Settings → Apps lists it under Leftover data, the toast goes there.
+                    var where = d.leftover_url;
+                    toast(app.name + ' was uninstalled, but its data couldn\u2019t be deleted, so it\u2019s still on the hub.',
+                          where ? { tone: 'warning', ms: 10000, action: { label: 'Leftover data', below: true, run: function () { location.assign(where); } } }
+                                : { tone: 'warning', ms: 10000 });
+                }
                 return;
             }
             if (res.status === 403 && d.code === 'not_staff') { demote(); return; }
