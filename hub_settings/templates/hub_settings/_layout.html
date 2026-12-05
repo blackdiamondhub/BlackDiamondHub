@@ -126,9 +126,21 @@
     .hst-toast { position: fixed; left: 50%; bottom: 22px; transform: translate(-50%, 0); z-index: 1070; padding: 12px 22px;
         border-radius: 16px; background: var(--card2); border: 1px solid var(--line); color: var(--ok); font-size: 15px;
         box-shadow: 0 14px 40px rgba(0,0,0,.55); transition: opacity .4s ease; }
+    .hst-nav-tog { display: none; }
     @media (max-width: 760px) {
-        .hst { grid-template-columns: 1fr; padding: 12px 4px; }
-        .hst-nav { position: static; max-height: none; overflow: visible; }
+        .hst { grid-template-columns: 1fr; align-content: start; padding: 12px 4px; }
+        .hst-nav { position: static; max-height: none; overflow: visible; padding: 0; }
+        .hst-nav-tog {
+            display: flex; align-items: center; gap: 12px; width: 100%; min-height: 56px; padding: 0 20px;
+            background: none; border: 0; border-radius: 22px; color: var(--fg); font-size: 16px; font-weight: 600; text-align: left;
+        }
+        .hst-nav-tog .cur { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .hst-nav-tog .all { margin-left: auto; color: var(--acc2); font-size: 14px; font-weight: 500; white-space: nowrap; }
+        .hst-nav-tog .chev { color: var(--acc2); font-size: 13px; transition: transform .2s; }
+        .hst-nav-tog i:first-child { color: var(--acc2); }
+        .hst-nav-tog[aria-expanded="true"] .chev { transform: rotate(180deg); }
+        .hst-nav-list { padding: 0 0 16px; border-top: 1px solid var(--line); }
+        .hst-nav.folds:not(.open) .hst-nav-list { display: none; }
         .hst-row { flex-wrap: wrap; }
         .hst-in.txt { width: 100%; }
     }
@@ -139,6 +151,13 @@
 <h1 class="visually-hidden">Settings</h1>
 <div class="hst">
     <nav class="hst-nav" aria-label="Settings sections">
+        {# Phones: the list folds under one button so the page starts on the first screen. #}
+        <button type="button" class="hst-nav-tog" aria-expanded="true" aria-controls="hst-nav-list">
+            {% for s in lodge_sections %}{% if s.id == active %}<i class="fas {{ s.icon }}" aria-hidden="true"></i><span class="cur">{{ s.label }}</span>{% endif %}{% endfor %}
+            {% for s in app_sections %}{% if s.id == active %}{% if s.img %}<img src="{{ s.img|tile_icon }}" alt="">{% else %}<i class="fas fa-puzzle-piece" aria-hidden="true"></i>{% endif %}<span class="cur">{{ s.label }}</span>{% endif %}{% endfor %}
+            <span class="all">All settings</span><i class="fas fa-chevron-down chev" aria-hidden="true"></i>
+        </button>
+        <div class="hst-nav-list" id="hst-nav-list">
         <div class="hst-grp">Lodge</div>
         {% for s in lodge_sections %}
         <a href="{{ s.url }}" class="{% if s.id == active %}on{% endif %}"{% if s.id == active %} aria-current="page"{% endif %}>
@@ -154,7 +173,21 @@
         <div class="hst-foot">No app has settings yet.</div>
         {% endfor %}
         <div class="hst-foot">Apps add their own section here automatically.</div>
+        </div>
     </nav>
+    <script>
+        // Folded on phones from the first paint; without script the list stays open.
+        (function () {
+            var nav = document.currentScript.parentNode.querySelector('.hst-nav');
+            var tog = nav.querySelector('.hst-nav-tog');
+            var phone = window.matchMedia('(max-width: 760px)');
+            function sync() { tog.setAttribute('aria-expanded', !phone.matches || nav.classList.contains('open') ? 'true' : 'false'); }
+            nav.classList.add('folds');
+            tog.addEventListener('click', function () { nav.classList.toggle('open'); sync(); });
+            if (phone.addEventListener) phone.addEventListener('change', sync);
+            sync();
+        })();
+    </script>
     <main class="hst-main">
         {% block section %}{% endblock %}
     </main>

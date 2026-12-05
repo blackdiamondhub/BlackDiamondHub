@@ -28,6 +28,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 from broker.tests.base import open_to_guests
 from hub.plugins import PluginSpec
 from hub_settings import store
+from tests.phone_layout import check_layout
 from tests.selenium_helpers import SeleniumTestCase, login_via_browser
 from . import catalog, connect, views
 from hub_settings.models import AppSetting
@@ -1281,17 +1282,63 @@ class DisplaySettingsSeleniumTest(SeleniumTestCase):
         self.open()
         self.assertIn("/display/stock/summer/", self.preview_src())
 
+    # Resolves once the page's scroll position and its hint have both held still
+    # for two frames with no transition running, and returns what is painted.
+    SETTLED = """
+        const done = arguments[arguments.length - 1], el = arguments[0];
+        const h = document.querySelector("body > .hub-scroll-hint");
+        const look = () => {
+            const cs = h && getComputedStyle(h);
+            return JSON.stringify([el.scrollTop, h && h.className, cs && cs.opacity, cs && cs.display]);
+        };
+        let last = null, still = 0, tries = 0;
+        (function tick() {
+            const now = look(), busy = h && h.getAnimations().length;
+            still = now === last && !busy ? still + 1 : 0;
+            last = now;
+            if (still >= 2 || ++tries > 300) {
+                const cs = h && getComputedStyle(h);
+                done({settled: still >= 2, painted: !!h && cs.display !== "none" && cs.visibility !== "hidden"
+                      && parseFloat(cs.opacity) > 0, end: el.scrollTop + el.clientHeight >= el.scrollHeight - 1,
+                      top: el.scrollTop});
+            } else requestAnimationFrame(tick);
+        })();"""
+
     def test_no_scrollbar_and_a_scroll_hint(self):
-        self.browser.set_window_size(1280, 800)
-        self.open()
+        # #484: the hint goes up only where it covers nothing. This page has no
+        # free room beside or under its cards at the top, so the hint stays
+        # unpainted and the cut-off card is the cue (UX's rule). Part way down it
+        # may sit in a gap but must cover nothing; at the real end it's off.
+        # Every check waits for a settled, painted state.
         b = self.browser
-        scrollers = "[document.documentElement, document.body]"
-        self.assertTrue(b.execute_script(f"return {scrollers}.some(e => e.scrollHeight > e.clientHeight)"))
-        self.assertEqual(b.execute_script(f"return {scrollers}.map(e => e.offsetWidth - e.clientWidth)"), [0, 0])
-        hint = (By.CSS_SELECTOR, "body > .hub-scroll-hint")  # the page's (the sidebar has its own)
-        WebDriverWait(b, 5).until(lambda d: "on" in d.find_element(*hint).get_attribute("class").split())
-        b.execute_script(f"{scrollers}.forEach(e => e.scrollTop = e.scrollHeight)")
-        WebDriverWait(b, 5).until(lambda d: "on" not in d.find_element(*hint).get_attribute("class").split())
+        for size in ((1280, 800), (1920, 1080)):
+            with self.subTest(size=size):
+                b.set_window_size(*size)
+                self.open()
+                scrollers = "[document.documentElement, document.body]"
+                self.assertEqual(b.execute_script(f"return {scrollers}.map(e => e.offsetWidth - e.clientWidth)"),
+                                 [0, 0], "no scrollbar")
+                # The element that really scrolls (body, here: html and body are 100% high).
+                el = b.execute_script(f"return {scrollers}.find(e => e.scrollHeight > e.clientHeight + 1 && "
+                                      "getComputedStyle(e).overflowY !== 'hidden' && "
+                                      "getComputedStyle(e).overflowY !== 'visible') || document.scrollingElement")
+                room = b.execute_script("return arguments[0].scrollHeight - arguments[0].clientHeight", el)
+                self.assertGreater(room, 100, "the page must be long enough to scroll")
+                WebDriverWait(b, 5).until(lambda d: d.find_elements(By.CSS_SELECTOR, "body > .hub-scroll-hint"))
+                for where in ("top", "middle", "end"):
+                    if where != "top":
+                        b.execute_script("arguments[0].scrollTop = arguments[1]", el,
+                                         room // 2 if where == "middle" else room)
+                    got = b.execute_async_script(self.SETTLED, el)
+                    self.assertTrue(got["settled"], f"{where}: never settled")
+                    if where != "middle":  # part way down it may find a free gap; it must cover nothing there
+                        self.assertFalse(got["painted"], f"{where}: hint painted with no free room")
+                    self.assertEqual([c for c in check_layout(b)["covered"] if "hub-scroll-hint" in c], [], where)
+                    if where == "middle":
+                        self.assertGreater(got["top"], 0)
+                        self.assertFalse(got["end"])
+                    if where == "end":
+                        self.assertTrue(got["end"], f"did not reach the end: {got}")
 
     def test_sidebar_scrolls_without_the_page(self):
         # A sidebar taller than the screen used to only reach its lower links

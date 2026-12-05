@@ -8,14 +8,17 @@
     position: fixed; z-index: 20; pointer-events: none;
     display: flex; align-items: flex-end; justify-content: center; padding-bottom: 14px;
     background: linear-gradient(transparent, var(--hub-scroll-hint-bg, rgba(0, 0, 0, .45)));
-    opacity: 0; transition: opacity .3s;
+    opacity: 0;
 }
-.hub-scroll-hint.on { opacity: 1; }
+/* Fades in; goes at once, so it never lingers over what scrolled under it. */
+.hub-scroll-hint.on { opacity: 1; transition: opacity .3s; }
 .hub-scroll-hint i {
     color: var(--hub-scroll-hint-fg, rgba(255, 255, 255, .6)); font-size: 24px;
     animation: hub-scroll-bounce 1.5s infinite;
 }
 .hub-scroll-hint.small { padding-bottom: 6px; }
 .hub-scroll-hint.small i { font-size: 18px; }
+/* Beside the content (scrollhint.js fit()): just the chevron, no fade. */
+.hub-scroll-hint.gutter { background: none; }
 @keyframes hub-scroll-bounce { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-8px); } }
 @media (prefers-reduced-motion: reduce) { .hub-scroll-hint i { animation: none; } }

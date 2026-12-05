@@ -586,6 +586,44 @@ class UXHomeTests(SurfaceTestCase):
         self.assertGreater(checked, 20, "the scan found the hub's templates")
         self.assertEqual(found, [], "a wake word is hardcoded; read it with assistant_switch.wake_phrase()")
 
+    def test_voice_switch_is_a_switch_checked_when_on(self):
+        # role="switch": checked means on. The server-rendered state, both ways.
+        from hub_settings import assistant_switch
+
+        self.with_voice(self.voice_spec())
+        for on in (True, False):
+            with self.subTest(on=on):
+                assistant_switch.set_enabled(on, "admin")
+                html = self.client.get("/").content.decode()
+                tag = re.search(r'<button[^>]*id="va-tog".*?>', html, re.S).group(0)
+                want = "true" if on else "false"
+                self.assertIn(f'data-on="{want}"', tag)
+                self.assertIn('role="switch"', tag)
+                self.assertIn(f'aria-checked="{want}"', tag)
+                self.assertNotIn("aria-pressed", tag)
+
+    # The class: a toggle's aria-pressed or aria-checked is written from its own
+    # state, never the inverse. Flags `x ? 'false' : 'true'` and
+    # `yesno:'false,true'` next to either anywhere in the hub's templates and scripts.
+    INVERTED_PRESSED = re.compile(
+        r"aria-(?:pressed|checked)[^\n]{0,80}?(\?\s*['\"]false['\"]\s*:\s*['\"]true['\"]|yesno:\s*['\"]false,true['\"])")
+
+    def test_no_toggle_writes_an_inverted_state(self):
+        from django.conf import settings
+
+        base = Path(settings.BASE_DIR).resolve()
+        checked, found = 0, []
+        for path in base.rglob("*"):
+            if path.suffix not in (".html", ".js") or {"node_modules", "site-packages", "staticfiles", ".git"} & set(path.parts):
+                continue
+            text = path.read_text(errors="ignore")
+            if "aria-pressed" not in text and "aria-checked" not in text:
+                continue
+            checked += 1
+            found += [f"{path.relative_to(base)}: {m.group(0)}" for m in self.INVERTED_PRESSED.finditer(text)]
+        self.assertGreater(checked, 2, "the scan found the hub's toggles")
+        self.assertEqual(found, [], "aria-pressed/aria-checked must be true when the toggle is on")
+
     def test_ux2_every_page_names_the_configured_wake_word(self):
         """Set to Alexa: the home switch (guest and admin), the empty guest
         home and Settings -> Voice assistant say "Alexa" and no other word.
@@ -613,14 +651,21 @@ class UXHomeTests(SurfaceTestCase):
             with self.subTest(name):
                 self.assertEqual(words(html), {"alexa"})
         self.assertIn("Listening for “Alexa”", pages()["guest home"])
-        self.assertIn("Turn the “Alexa” assistant on or off", pages()["settings"])
+        # Phones hide the "Listening for" line, so the switch's label names the word too.
+        self.assertIn('aria-label="Voice assistant on, listening for “Alexa”. Tap to turn it off"', pages()["guest home"])
+        self.assertIn('data-wake="Alexa"', pages()["guest home"])
+        # The word is what it listens for, not the assistant's name.
+        self.assertIn("Turn the voice assistant on or off. Off, it stops listening for “Alexa”. Camera talk-back still works.</p>",
+                      pages()["settings"])
 
         AppSetting.objects.update_or_create(app_id="voice", key="wake_word", defaults={"value": "nonsense"})
         for name, html in pages().items():
             with self.subTest(f"{name}, unreadable"):
                 self.assertEqual(words(html), set())
         self.assertIn('<small class="va-on">Listening</small>', pages()["guest home"])
-        self.assertIn("Turn the assistant on or off", pages()["settings"])
+        self.assertIn('aria-label="Voice assistant on. Tap to turn it off"', pages()["guest home"])
+        self.assertIn("Turn the voice assistant on or off. Camera talk-back still works even when it's off.</p>",
+                      pages()["settings"])
 
 
 class UXQuickActionsTests(SurfaceTestCase):

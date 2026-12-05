@@ -83,7 +83,7 @@
         /* Signed-in avatar pill + menu */
         .hub-user { position: relative; margin-left: 4px; }
         .hub-ava {
-            height: 44px; min-width: 48px; border-radius: 999px; position: relative;
+            height: 48px; min-width: 48px; border-radius: 999px; position: relative;
             display: inline-flex; align-items: center; gap: 9px; padding: 0 14px 0 5px;
             background: rgba(255, 255, 255, .07); border: 1px solid rgba(255, 255, 255, .12);
             color: #e8eef5; font-size: 15px; font-weight: 600; cursor: pointer; transition: background .2s;
@@ -134,7 +134,7 @@
 
         /* Feedback: labelled glass pill so guests know what it is */
         .feedback-button {
-            height: 44px;
+            height: 48px;
             border-radius: 999px;
             display: inline-flex;
             align-items: center;
@@ -155,8 +155,11 @@
 
         /* Staff-only controls (login, inbox, logout): deliberately quiet */
         .navbar .nav-link.nav-ghost {
-            min-width: 44px;
-            min-height: 44px;
+            min-width: 48px;
+            min-height: 48px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
             padding: 0;
             background: none;
             border: 0;
@@ -167,7 +170,7 @@
         .navbar .nav-link.nav-ghost i { font-size: 1.05rem; }
         .navbar .nav-link.nav-ghost:hover { color: #e8eef5; }
         @media (max-width: 520px) {
-            .feedback-button { width: 44px; padding: 0; justify-content: center; }
+            .feedback-button { width: 48px; padding: 0; justify-content: center; }
             .feedback-button span { display: none; }
         }
 
@@ -349,11 +352,12 @@
         /* ── Navbar brand: home button + lodge monogram, app title centred ── */
         .navbar > .container-fluid { position: relative; }
         .navhub-brand { display: flex; align-items: center; gap: .9rem; }
-        .navhub-home { width: 44px; height: 44px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+        .navhub-home { width: 48px; height: 48px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
                     background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.14); color: #7cc4ff; font-size: 1.05rem;
                     text-decoration: none; transition: background .2s, color .2s; }
         .navhub-home:hover { background: rgba(255,255,255,.16); color: #fff; }
-        .navhub-lodge { display: flex; align-items: center; gap: .75rem; color: #e8eef5; text-decoration: none; }
+        .navhub-lodge { display: flex; align-items: center; justify-content: center; gap: .75rem; min-width: 48px; min-height: 48px;
+                        color: #e8eef5; text-decoration: none; }
         .navhub-lodge:hover { color: #fff; }
         .navhub-lodge img { width: 42px; height: auto; }
         .navhub-lodge-name { display: block; letter-spacing: .28em; font-weight: 600; font-size: .9rem; line-height: 1.1; }
@@ -532,8 +536,8 @@
                         id="feedback-button"
                         data-bs-toggle="modal"
                         data-bs-target="#feedback-modal"
-                        title="Give Feedback">
-                    <i class="fas fa-comment-dots"></i><span>Feedback</span>
+                        title="Send feedback" aria-label="Send feedback">
+                    <i class="fas fa-comment-dots" aria-hidden="true"></i><span>Feedback</span>
                 </button>
                 {% endif %}
 

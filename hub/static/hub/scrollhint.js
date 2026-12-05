@@ -3,7 +3,9 @@
  * Finds scrollers by itself (the page and any overflow-y:auto|scroll box), so
  * apps get it without doing anything. The chevron hides at the end of the
  * content and while something (a dialog, the keyboard, the screensaver)
- * covers the bottom of the scroller.
+ * covers the bottom of the scroller. It never lies over a control or list row
+ * that is wholly on screen: it moves beside the content, gets shorter, or
+ * hides (see fit()).
  *
  *   data-scroll-hint="off"   on a scroller or an ancestor: no chevron there
  *                            (on <body>: none on the whole page)
@@ -96,7 +98,115 @@
         return false;
     }
 
+    // Controls and rows the hint never lies over, even partly on screen. Text is
+    // found node by node; these have no text of their own to find (icons, inputs).
+    var TARGET = 'a[href], button, input, select, textarea, summary, label, img, svg, [role=button], '
+        + '[role=switch], [role=checkbox], [role=link], [role=listitem], li, tr, .hst-row, .hst-app';
+    var GUTTER = 64, MIN_BAND = 32, PAD = 6;
+    // Phones: a row cut off by the screen edge is cue enough, and there is no room beside it.
+    var PHONE = window.matchMedia ? window.matchMedia('(max-width: 600px)') : { matches: false };
+
+    function inBand(r, box) {
+        return r.width > 0 && r.height > 0 && r.right > box.left && r.left < box.right
+            && r.bottom > box.top && r.top < box.bottom;
+    }
+
+    // r cut down to what el's overflow-clipping ancestors (up to scope) let show.
+    function clipped(n, r, scope, memo) {
+        var c = { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+        for (var a = n.parentElement; a && a !== scope && a !== document.body; a = a.parentElement) {
+            var k = memo.get(a);
+            if (k === undefined) {
+                var cs = getComputedStyle(a);
+                k = cs.overflowX !== 'visible' || cs.overflowY !== 'visible' ? a.getBoundingClientRect() : null;
+                memo.set(a, k);
+            }
+            if (!k) continue;
+            c.left = Math.max(c.left, k.left); c.right = Math.min(c.right, k.right);
+            c.top = Math.max(c.top, k.top); c.bottom = Math.min(c.bottom, k.bottom);
+        }
+        c.width = c.right - c.left; c.height = c.bottom - c.top;
+        return c.width > 0 && c.height > 0 ? c : null;
+    }
+
+    function visible(n) {
+        if (n.checkVisibility) return n.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+        var cs = getComputedStyle(n);
+        return cs.visibility !== 'hidden' && cs.display !== 'none';
+    }
+
+    // What lies in the band: content (text, controls, rows) and, for choosing a
+    // gutter, cards (boxes with a background or border narrower than the scroller).
+    function contents(el, box) {
+        var scope = isPage(el) ? document.body : el, wide = (box.right - box.left) * 0.9;
+        var memo = new Map(), content = [], cards = [];
+        var walk = document.createTreeWalker(scope, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+            acceptNode: function (n) {
+                return n.nodeType === 1 && n.classList.contains('hub-scroll-hint')
+                    ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+            },
+        });
+        var range = document.createRange();
+        for (var n = walk.nextNode(); n; n = walk.nextNode()) {
+            if (n.nodeType === 3) {
+                if (!/\S/.test(n.nodeValue) || !n.parentElement || !visible(n.parentElement)) continue;
+                range.selectNodeContents(n);
+                var rs = range.getClientRects();
+                for (var i = 0; i < rs.length; i++) {
+                    if (!inBand(rs[i], box)) continue;
+                    var c = clipped(n, rs[i], scope, memo);
+                    if (c && inBand(c, box)) content.push(c);
+                }
+                continue;
+            }
+            if (n.classList.contains('hub-scroll-hint')) continue;
+            var r = n.getBoundingClientRect();
+            if (!inBand(r, box)) continue;
+            if (!visible(n)) continue;
+            var cb = clipped(n, r, scope, memo);
+            if (!cb || !inBand(cb, box)) continue;
+            if (n.matches(TARGET)) { content.push(cb); continue; }
+            if (r.width < wide) {
+                var cs = getComputedStyle(n);
+                if (cs.backgroundImage !== 'none' || (rgb(cs.backgroundColor) || [0, 0, 0, 0])[3] !== 0
+                    || parseFloat(cs.borderTopWidth) > 0 || parseFloat(cs.borderLeftWidth) > 0) cards.push(cb);
+            }
+        }
+        return { content: content, cards: cards };
+    }
+
+    // Where the hint can go in the band [bottom - h, bottom] without lying over
+    // any text, control or row, even one the screen edge cuts off. Worked out
+    // from the boxes themselves, not samples:
+    //   {}                     the full width (nothing there)
+    //   {gutter: x}            a bare chevron, centred on x, beside the content
+    //   {height: n}            the full width, but only the n px under the content
+    //   null                   nowhere: no hint
+    function fit(el, left, right, top, bottom, h) {
+        var box = { left: left, right: right, top: bottom - h, bottom: bottom };
+        var found = contents(el, box);
+        if (!found.content.length) return {};
+        // Columns taken by content or cards anywhere in the band.
+        var taken = found.content.concat(found.cards).map(function (r) {
+            return [Math.max(left, r.left - PAD), Math.min(right, r.right + PAD)];
+        }).sort(function (a, b) { return a[0] - b[0]; });
+        var mid = (left + right) / 2, best = null, x = left;
+        taken.push([right, right]);
+        taken.forEach(function (t) {
+            if (t[0] - x >= GUTTER) {
+                var x0 = Math.min(Math.max(mid, x + GUTTER / 2), t[0] - GUTTER / 2);
+                if (best === null || Math.abs(x0 - mid) < Math.abs(best - mid)) best = x0;
+            }
+            x = Math.max(x, t[1]);
+        });
+        if (best !== null) return { gutter: best };
+        var lowest = Math.max.apply(null, found.content.map(function (r) { return r.bottom; }));
+        var band = bottom - lowest - PAD;
+        return band >= MIN_BAND ? { height: Math.min(band, h) } : null;
+    }
+
     function place(el, hint) {
+        if (PHONE.matches) return false;
         var vw = window.innerWidth, vh = window.innerHeight, left, right, top, bottom;
         if (isPage(el)) {
             left = 0; right = vw; top = 0; bottom = vh;
@@ -109,6 +219,15 @@
             left = Math.max(left, 0); right = Math.min(right, vw); top = Math.max(top, 0);
         }
         var small = bottom - top < 300, h = small ? 48 : 80;
+        var spot = fit(el, left, right, top, bottom, h);
+        if (!spot) return false;
+        if (spot.gutter !== undefined) {
+            left = Math.max(left, spot.gutter - GUTTER / 2); right = Math.min(right, left + GUTTER);
+        } else if (spot.height) {
+            h = spot.height;
+            small = small || h < 80;
+        }
+        hint.classList.toggle('gutter', spot.gutter !== undefined);
         var s = hint.style;
         s.left = left + 'px'; s.top = (bottom - h) + 'px'; s.width = (right - left) + 'px'; s.height = h + 'px';
         hint.classList.toggle('small', small);
