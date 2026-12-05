@@ -4,10 +4,10 @@ The layout is the one hub-wide ``AppSetting hub/home_layout`` that Settings →
 Home layout also edits; both write through :mod:`hub.layout_store` against a
 revision, so neither silently overwrites the other.
 
-A save posts the tiles the editor's page showed, group by group:
-``{"rev", "known", "groups": [{"key", "tiles": [{"id", "size"}]}]}``. ``known``
-is the signed set of tile ids the page was rendered with. The server checks it
-in this order:
+A save posts the tiles the editor's page showed, section by section:
+``{"rev", "known", "groups": [{"key", "title", "tiles": [{"id", "size"}]}]}``.
+``known`` is the signed set of tile ids the page was rendered with. The server
+checks it in this order:
 
 1. shape: types, sizes, no repeats, size limits (else 400 ``bad_shape``);
 2. every posted id was on the page (else 400 ``unknown_tile``);
@@ -16,11 +16,15 @@ in this order:
    400 ``missing_tile``);
 5. tiles installed since the page was rendered aren't posted; they keep their
    default place (listed in ``added``);
-6. the groups (keys and order) are the stored ones (else 400 ``groups``).
+6. the sections keep the rules in :mod:`hub.sections`, which Settings → Home
+   layout checks too: built-ins all there, at most 12, names non-blank, short
+   and unique (else 400 ``sections`` with the rule broken as ``reason`` and a
+   message as ``detail``). Sections may be renamed, added and removed; a
+   removed section's tiles, if any, go back to their default section.
 
-Tiles the editor can't see (another mode's) keep their stored place. Success
-and 409 both answer with the new ``rev``, a fresh ``known`` and the canonical
-``layout`` the page should show.
+Tiles the editor can't see (another mode's) keep their stored place in the
+section with the same key. Success and 409 both answer with the new ``rev``, a
+fresh ``known`` and the canonical ``layout`` the page should show.
 """
 import json
 import logging
@@ -31,8 +35,8 @@ from django.urls import NoReverseMatch, reverse
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods
 
-from . import layout_store
-from .modes import MAX_GROUPS, SIZES, _catalog, layout_groups, plugins, tiles_for_mode
+from . import layout_store, sections
+from .modes import SIZES, _catalog, layout_groups, plugins, tiles_for_mode
 from .plugins import ADMIN
 
 log = logging.getLogger(__name__)
@@ -40,12 +44,13 @@ log = logging.getLogger(__name__)
 MAX_BODY = 64 * 1024
 MAX_TILES = 300
 MAX_ID = 200
+MAX_POSTED_GROUPS = 50  # a shape limit; hub.sections allows far fewer
 KNOWN_SALT = "hub.home_edit.known"
 
 
 class Invalid(Exception):
-    def __init__(self, code, detail=""):
-        self.code, self.detail = code, detail
+    def __init__(self, code, detail="", **extra):
+        self.code, self.detail, self.extra = code, detail, extra
         super().__init__(f"{code}: {detail}")
 
 
@@ -99,12 +104,15 @@ def _parse(body):
     rev, known, groups = body.get("rev"), body.get("known"), body.get("groups")
     if not isinstance(rev, str) or not isinstance(known, str):
         raise Invalid("bad_shape", "rev and known are required")
-    if not isinstance(groups, list) or not 0 < len(groups) <= MAX_GROUPS:
+    if not isinstance(groups, list) or not 0 < len(groups) <= MAX_POSTED_GROUPS:
         raise Invalid("bad_shape", "groups")
     out, seen, total = [], set(), 0
     for group in groups:
         if not isinstance(group, dict) or not isinstance(group.get("key"), str):
             raise Invalid("bad_shape", "group")
+        title = group.get("title")
+        if title is not None and not isinstance(title, str):
+            raise Invalid("bad_shape", "title")
         tiles = group.get("tiles")
         if not isinstance(tiles, list):
             raise Invalid("bad_shape", "tiles")
@@ -124,7 +132,7 @@ def _parse(body):
                 raise Invalid("bad_shape", f"{tile_id} twice")
             seen.add(tile_id)
             entries.append({"id": tile_id, "size": size})
-        out.append({"key": group["key"], "tiles": entries})
+        out.append({"key": group["key"], "title": title, "tiles": entries})
     return rev, known, out
 
 
@@ -143,21 +151,29 @@ def build(groups, known, stored):
     if missing:
         raise Invalid("missing_tile", ", ".join(missing))
     added = sorted(installed - known)
-    stored_groups = layout_groups(stored or {})
-    if [g["key"] for g in groups] != [g["key"] for g in stored_groups]:
-        raise Invalid("groups", "the groups changed")
+    stored_groups = {g["key"]: g for g in layout_groups(stored or {})}
+    # A section posted without a name (an older page) keeps the stored one.
+    named = [{"key": g["key"], "title": g["title"] if g["title"] is not None
+              else stored_groups.get(g["key"], {}).get("title")} for g in groups]
+    try:
+        titles = sections.check(named)
+    except sections.SectionError as exc:
+        if exc.code == "shape":
+            raise Invalid("bad_shape", "section key") from None
+        raise Invalid("sections", exc.message, reason=exc.code) from None
     everything, kept = _all_ids(), set(posted) - set(removed)
     out = []
-    for mine, theirs in zip(groups, stored_groups):
+    for mine, title in zip(groups, titles):
         tiles = [t for t in mine["tiles"] if t["id"] in installed]
         # Tiles this page didn't show (another mode's, or saved elsewhere since)
-        # keep their stored place.
+        # keep their stored place in the section with the same key.
+        theirs = stored_groups.get(mine["key"], {"tiles": []})
         for index, entry in enumerate(theirs["tiles"]):
             tile_id = entry.get("id")
             if (isinstance(tile_id, str) and tile_id in everything and tile_id not in kept
                     and entry.get("size") in SIZES and all(t["id"] != tile_id for t in tiles)):
                 tiles.insert(min(index, len(tiles)), {"id": tile_id, "size": entry["size"]})
-        out.append({"key": theirs["key"], "title": theirs["title"], "tiles": tiles})
+        out.append({"key": mine["key"], "title": title, "tiles": tiles})
     return {"groups": out}, removed, added
 
 
@@ -192,7 +208,7 @@ def layout_api(request):
 
         new_rev = layout_store.write(rev, value, request.user)
     except Invalid as exc:
-        return JsonResponse({"code": exc.code, "detail": exc.detail}, status=400)
+        return JsonResponse({"code": exc.code, "detail": exc.detail, **exc.extra}, status=400)
     except layout_store.Conflict as exc:
         return JsonResponse({"code": "conflict", **_state(exc.value, exc.rev, removed=[], added=[])}, status=409)
     return JsonResponse(_state(result["value"], new_rev, removed=result["removed"], added=result["added"]))
@@ -252,6 +268,8 @@ def page_context(request, value, rev):
             "read_by": _read_by(record) if record is not None else [],
         }
     return {"rev": rev, "known": sign_known(visible_ids()), "layout": model(value), "apps": apps,
+            "builtin": list(sections.BUILTIN), "max_sections": sections.MAX_SECTIONS,
+            "max_name": sections.MAX_NAME,
             "save_url": reverse("hub_home_layout"),
             "uninstall_url": reverse("hub_home_uninstall", args=["__app__"]),
             "status_url": reverse("hub_status")}

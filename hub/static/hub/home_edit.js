@@ -4,8 +4,13 @@
      settings, uninstall). Keep holding (12 px or 1.2 s): edit mode with the
      tile picked up.
    - Edit mode: the tiles wiggle; drag to move (the others slide aside), tap
-     for size. Done, a tap on empty space or 60 s idle saves; Cancel/Esc
-     discards (asking first if anything changed).
+     for size or Move to section. Done, a tap on empty space or 60 s idle
+     saves; Cancel/Esc discards (asking first if anything changed).
+   - Sections: in edit mode tap a section's name to rename it in place, add
+     one with + New section, and remove an empty one you made. Empty sections
+     show only in edit mode. Hold a section's name outside edit mode for its
+     menu. The rules (names, at most 12, built-ins stay) are hub/sections.py's;
+     the server checks them again.
    - Saves go to the one hub-wide layout against the revision the page was
      drawn from; the server answers 409 with what it has now if it changed.
    - A pop-up (bdh:alert-show) ends editing at once and saves without asking;
@@ -27,9 +32,16 @@
         edit: 'Edit home screen', size: 'Size', quick: 'Quick actions', uninstallRow: 'Uninstall app',
         tip: 'Tip: keep holding a tile to start moving tiles.',
         barTitle: 'Editing the home screen',
-        barLong: 'Drag tiles to move them. Tap a tile to change its size.',
-        barShort: 'Drag to move. Tap for size.',
+        barLong: 'Drag tiles to move them. Tap a tile or a section name to change it.',
+        barShort: 'Drag to move. Tap a tile or a name to change it.',
         empty: 'Drag apps here',
+        emptyBuiltin: 'New apps go here, so this section stays.',
+        emptyMine: 'Or tap an app and pick ', moveRow: 'Move to section',
+        newSection: 'New section', removeSection: 'Remove section', renameSection: 'Rename section',
+        sectionName: 'Section name', keepName: 'Keep this name', back: 'Back', hereNow: 'Here now',
+        headTip: 'Tip: in edit mode, tap a section name to rename it.',
+        blank: 'Give this section a name.',
+        tooMany: 'There can be at most ' + (CFG.max_sections || 12) + ' sections.',
         discardTitle: 'Discard your changes?', discardBody: 'The home screen goes back to how it was.',
         keepEditing: 'Keep editing', discard: 'Discard',
         notSaved: 'Your home screen changes weren\u2019t saved.',
@@ -38,10 +50,13 @@
         saveFailed: 'Couldn\u2019t save. Check the connection and tap Done again.',
         conflictTitle: 'The home screen was changed somewhere else',
         conflictBody: 'It was changed on another screen or in Settings while you were editing. Keep your layout to replace those changes, or use the new one and lose yours.',
-        conflictGroupsBody: 'Its groups were changed in Settings while you were editing, so your changes can\u2019t be saved. Use the new layout and make them again.',
+        conflictGroupsBody: 'Its sections were changed somewhere else while you were editing, so your changes can\u2019t be saved. Use the new layout and make them again.',
         useNew: 'Use the new layout', keepMine: 'Keep my layout',
         sizeConflict: 'The home screen was changed somewhere else. Try again.',
     };
+    function dupText(name) { return 'There\u2019s already a section called \u201c' + name + '\u201d.'; }
+    var BUILTIN = CFG.builtin || ['mountain', 'lodge', 'more'];
+    var MAX_SECTIONS = CFG.max_sections || 12, MAX_NAME = CFG.max_name || 40;
 
     var body = document.body;
     var view = document.getElementById('hub-view');
@@ -63,6 +78,8 @@
     var epoch = 0;
     var editing = false, menu = null, sheet = null, drag = null, press = null, hold = null;
     var start = null, undo = [], idleTimer = null, bar = null, edges = null, removedNames = [];
+    // The draft's sections in order ({key, title}); the server's until edit mode changes them.
+    var secs = secsOf(base.layout), rename = null, addBtn = null;
     var debug = { holdPath: null, frameAvg: null, staticFallback: false, saves: 0 };
 
     function $$(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
@@ -106,53 +123,64 @@
         return (CFG.apps[plugin] && CFG.apps[plugin].name) || plugin;
     }
 
-    // The order on screen, group by group.
+    // The draft on screen, section by section: each section's key, name and tiles.
     function snapshot() {
-        return base.layout.groups.map(function (g) {
+        return secs.map(function (g) {
             var grid = gridOf(g.key);
             var tiles = grid ? $$('.hub-cell[data-tile-id]:not(.he-drag), .he-ph', grid).map(function (c) {
                 var cell = c.classList.contains('he-ph') ? drag.cell : c;
                 return { id: cell.getAttribute('data-tile-id'), size: sizeOf(cell) };
             }) : [];
-            return { key: g.key, tiles: tiles };
+            return { key: g.key, title: g.title, tiles: tiles };
         });
     }
     function same(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+    function secsOf(layout) { return layout.groups.map(function (g) { return { key: g.key, title: g.title }; }); }
+    function builtin(key) { return BUILTIN.indexOf(key) >= 0; }
+    // Names compare the way the server does (hub/sections.py): whitespace tidied, ignoring case.
+    function tidy(s) { return String(s || '').replace(/\s+/g, ' ').trim(); }
+    function sameName(a, b) { return tidy(a).toLowerCase() === tidy(b).toLowerCase(); }
+    function secByKey(key) { return secs.filter(function (g) { return g.key === key; })[0]; }
 
     // The draft to save: what's on screen, plus the layout's tiles this page
-    // doesn't draw (another mode's, a hidden lodge card) at their old index.
+    // doesn't draw (another mode's, a hidden lodge card) at their old index in
+    // the section with the same key. A removed section's undrawn tiles go back
+    // to their default section (the server puts unplaced tiles there).
     function draftGroups(layout) {
         layout = layout || base.layout;
         var shown = snapshot();
-        var onPage = {};
+        var onPage = {}, theirs = {};
         shown.forEach(function (g) { g.tiles.forEach(function (t) { onPage[t.id] = 1; }); });
-        return layout.groups.map(function (g, i) {
-            var tiles = (shown[i] && shown[i].key === g.key ? shown[i].tiles : []).slice();
-            g.tiles.forEach(function (t, index) {
+        layout.groups.forEach(function (g) { theirs[g.key] = g; });
+        return shown.map(function (s) {
+            var tiles = s.tiles.slice();
+            (theirs[s.key] ? theirs[s.key].tiles : []).forEach(function (t, index) {
                 if (!onPage[t.id]) tiles.splice(Math.min(index, tiles.length), 0, { id: t.id, size: t.size });
             });
-            return { key: g.key, tiles: tiles };
+            return { key: s.key, title: s.title, tiles: tiles };
         });
     }
-    function keysOf(layout) { return layout.groups.map(function (g) { return g.key; }); }
-    function tilesEqual(groups, layout) {
-        return same(groups.map(function (g) { return [g.key, g.tiles.map(function (t) { return [t.id, t.size]; })]; }),
-                    layout.groups.map(function (g) { return [g.key, g.tiles.map(function (t) { return [t.id, t.size]; })]; }));
+    function shape(groups) {
+        return groups.map(function (g) { return [g.key, g.title, g.tiles.map(function (t) { return [t.id, t.size]; })]; });
     }
+    function tilesEqual(groups, layout) { return same(shape(groups), shape(layout.groups)); }
     // Mine onto the server's layout: tiles it no longer has are dropped, tiles
-    // new to it go where it put them. Null when the groups differ.
+    // new to it go where it put them (or to my last section if I don't have
+    // that one). Sections are matched by key.
     function rebase(groups, layout) {
-        if (!same(groups.map(function (g) { return g.key; }), keysOf(layout))) return null;
-        var theirs = {}, mine = {};
+        var theirs = {}, mine = {}, keys = {};
         layout.groups.forEach(function (g) { g.tiles.forEach(function (t) { theirs[t.id] = 1; }); });
-        groups.forEach(function (g) { g.tiles.forEach(function (t) { mine[t.id] = 1; }); });
-        return groups.map(function (g, i) {
-            var tiles = g.tiles.filter(function (t) { return theirs[t.id]; });
-            layout.groups[i].tiles.forEach(function (t, index) {
-                if (!mine[t.id]) tiles.splice(Math.min(index, tiles.length), 0, { id: t.id, size: t.size });
-            });
-            return { key: g.key, tiles: tiles };
+        groups.forEach(function (g) { keys[g.key] = 1; g.tiles.forEach(function (t) { mine[t.id] = 1; }); });
+        var out = groups.map(function (g) {
+            return { key: g.key, title: g.title, tiles: g.tiles.filter(function (t) { return theirs[t.id]; }) };
         });
+        layout.groups.forEach(function (g) {
+            var into = keys[g.key] ? out.filter(function (o) { return o.key === g.key; })[0] : out[out.length - 1];
+            g.tiles.forEach(function (t, index) {
+                if (!mine[t.id]) into.tiles.splice(Math.min(index, into.tiles.length), 0, { id: t.id, size: t.size });
+            });
+        });
+        return out;
     }
 
     function setSize(cell, size) {
@@ -161,9 +189,12 @@
         if (window.hubHome && cell.classList.contains('hub-tile')) hubHome.rerender(cell);
     }
 
-    // Put the tiles back in a snapshot's order and sizes.
+    // Put the page in a snapshot's sections, order and sizes.
     function restore(snap) {
+        closeRename(false);
+        secs = secsOf({ groups: snap });
         flip(function () {
+            syncPanes();
             snap.forEach(function (g) {
                 var grid = gridOf(g.key);
                 if (!grid) return;
@@ -176,47 +207,126 @@
             });
             syncEmpties();
         });
+        renderPills();
     }
 
-    // Every group gets a pane while editing, so tiles can go to empty ones.
-    function ensurePanes() {
+    function titleOf(pane) {
+        var h = pane.querySelector('h2');
+        var t = h && h.querySelector('.hub-pane-title');
+        if (!t && h) {
+            // A pane drawn before section names were editable: wrap its name.
+            t = el('span', 'hub-pane-title', h.firstChild && h.firstChild.nodeType === 3 ? h.firstChild.textContent.trim() : '');
+            if (h.firstChild && h.firstChild.nodeType === 3) h.removeChild(h.firstChild);
+            h.insertBefore(t, h.firstChild);
+        }
+        return t;
+    }
+    function setTitle(pane, title) {
+        pane.setAttribute('data-label', title);
+        var t = titleOf(pane);
+        if (t && t.textContent !== title) t.textContent = title;
+        if (t && editing) {
+            t.setAttribute('aria-label', T.renameSection + ': ' + title);
+            if (!t.querySelector('.he-pen')) t.appendChild(icon('fa-solid fa-pen he-pen'));
+        }
+    }
+    // The section headings are buttons while editing: tap one to rename it.
+    function decorate(pane, on) {
+        var t = titleOf(pane);
+        if (!t) return;
+        if (on) {
+            t.classList.add('he-ui');
+            t.setAttribute('role', 'button');
+            t.setAttribute('tabindex', '0');
+            t.setAttribute('aria-label', T.renameSection + ': ' + pane.getAttribute('data-label'));
+            if (!t.querySelector('.he-pen')) t.appendChild(icon('fa-solid fa-pen he-pen'));
+        } else {
+            t.classList.remove('he-ui');
+            ['role', 'tabindex', 'aria-label'].forEach(function (a) { t.removeAttribute(a); });
+            var pen = t.querySelector('.he-pen');
+            if (pen) pen.remove();
+        }
+    }
+    function makePane(g) {
+        var pane = el('section', 'hub-pane hub-section-' + g.key);
+        pane.id = 'hub-pane-' + g.key;
+        pane.setAttribute('data-group', g.key);
+        pane.setAttribute('data-label', g.title);
+        pane.setAttribute('data-created', '');
+        var h = el('h2');
+        h.appendChild(el('span', 'hub-pane-title', g.title));
+        pane.appendChild(h);
+        pane.appendChild(el('div', 'hub-tiles'));
+        return pane;
+    }
+
+    // The panes follow the draft's sections: one per section, in order, with
+    // its name. While editing every one shows (tiles can go to empty ones);
+    // a pane whose section is gone leaves the page.
+    function syncPanes() {
+        var want = {};
+        secs.forEach(function (g) { want[g.key] = 1; });
+        $$('.hub-pane[data-group]', sections).forEach(function (pane) {
+            if (want[paneKey(pane)]) return;
+            // Hidden tiles (a lodge card) aren't lost with their pane.
+            var home = gridOf('lodge') || gridOf(secs[secs.length - 1].key);
+            $$('.hub-cell[data-tile-id]', pane).forEach(function (c) { if (home && !pane.contains(home)) home.appendChild(c); });
+            pane.remove();
+        });
         var prev = null;
-        base.layout.groups.forEach(function (g) {
-            var pane = document.getElementById('hub-pane-' + g.key);
-            if (!pane) {
-                pane = el('section', 'hub-pane hub-section-' + g.key);
-                pane.id = 'hub-pane-' + g.key;
-                pane.setAttribute('data-group', g.key);
-                pane.setAttribute('data-label', g.title);
-                pane.setAttribute('data-created', '');
-                pane.appendChild(el('h2', '', g.title));
-                pane.appendChild(el('div', 'hub-tiles'));
-                if (prev && prev.nextSibling) sections.insertBefore(pane, prev.nextSibling);
-                else if (prev) sections.appendChild(pane);
-                else sections.insertBefore(pane, sections.firstChild);
-            }
-            pane.hidden = false;
+        secs.forEach(function (g) {
+            var pane = document.getElementById('hub-pane-' + g.key) || makePane(g);
+            var next = prev ? prev.nextElementSibling : sections.firstElementChild;
+            if (pane !== next) sections.insertBefore(pane, next);
+            setTitle(pane, g.title);
+            if (editing) { pane.hidden = false; decorate(pane, true); }
             prev = pane;
         });
+        if (addBtn) sections.appendChild(addBtn);
         syncEmpties();
     }
+    function ensurePanes() { syncPanes(); }
     function visibleCells(grid) {
         return $$('.hub-cell[data-tile-id]:not([hidden]):not(.he-drag), .he-ph', grid);
+    }
+    // An empty section, while editing: a drop box. One a person made can be
+    // removed from there; a built-in one can't (new apps land in it).
+    function emptyBox(key) {
+        var box = el('div', 'he-empty');
+        box.setAttribute('data-key', key);
+        box.appendChild(el('div', 'he-empty-title', T.empty));
+        if (builtin(key)) {
+            box.appendChild(el('div', 'he-empty-sub', T.emptyBuiltin));
+            return box;
+        }
+        var sub = el('div', 'he-empty-sub', T.emptyMine);
+        sub.appendChild(el('b', '', T.moveRow));
+        sub.appendChild(document.createTextNode('.'));
+        box.appendChild(sub);
+        var rm = el('button', 'he-rm he-ui');
+        rm.type = 'button';
+        rm.appendChild(icon('fa-solid fa-trash-can'));
+        rm.appendChild(el('span', '', T.removeSection));
+        rm.addEventListener('click', function () { removeSection(key); });
+        box.appendChild(rm);
+        return box;
     }
     function syncEmpties() {
         $$('.hub-pane .hub-tiles').forEach(function (grid) {
             var empty = grid.querySelector('.he-empty');
             var want = editing && !visibleCells(grid).length;
-            if (want && !empty) grid.appendChild(el('div', 'he-empty', T.empty));
+            if (want && !empty) grid.appendChild(emptyBox(paneKey(grid.closest('.hub-pane'))));
             if (!want && empty) empty.remove();
         });
+        $$('.he-rm').forEach(function (b) { b.disabled = locked(); });
     }
+    // Out of edit mode: empty sections are kept (they're in the layout) but hidden.
     function tidyPanes() {
         $$('.he-empty').forEach(function (n) { n.remove(); });
         $$('.hub-pane').forEach(function (pane) {
             var has = $$('.hub-cell[data-tile-id]', pane).some(function (c) { return !c.classList.contains('hub-lodge'); });
-            if (pane.hasAttribute('data-created') && !pane.querySelector('.hub-cell')) { pane.remove(); return; }
             pane.hidden = !has;
+            decorate(pane, false);
         });
         if (window.hubPanorama) hubPanorama.rebuild();
     }
@@ -334,8 +444,8 @@
                 if (res.kind === 'ok') {
                     // Waiting drafts were made against the old layout.
                     var groups = rebase(next.groups, base.layout);
-                    if (groups) { next.groups = groups; send(next).then(next.resolve); }
-                    else next.resolve({ kind: 'conflict', data: res.data, who: next.who });
+                    next.groups = groups; next.json = JSON.stringify(groups);
+                    send(next).then(next.resolve);
                 } else {
                     // Never retried against a conflict's revision: that's the conflict path's call.
                     next.resolve({ kind: res.kind, data: res.data, who: next.who });
@@ -357,6 +467,8 @@
         body.classList.toggle('he-saving', editing && on);
         if (bar) { bar.undo.disabled = on || !undo.length; bar.cancel.disabled = on; }
         $$('.he-menu .he-seg button').forEach(function (b) { b.disabled = on; });
+        $$('.he-pill-add, .he-addsec').forEach(function (b) { b.disabled = on || full(); });
+        $$('.he-rm').forEach(function (b) { b.disabled = on; });
     }
 
     function save(groups, who) {
@@ -406,7 +518,6 @@
                 inLayout[t.id] = 1;
                 if (!cellById(t.id) && !undrawn[t.id]) reload = true;
             });
-            if (!gridOf(g.key) && g.tiles.some(function (t) { return cellById(t.id); })) reload = true;
         });
         var gone = cells().filter(function (c) {
             var id = c.getAttribute('data-tile-id');
@@ -494,7 +605,7 @@
         if (m.hold) m.hold.destroy();
         m.scrim.remove();
         m.box.remove();
-        m.cell.classList.remove('he-lift');
+        m.cell.classList.remove('he-lift', 'he-lift-head');
         document.removeEventListener('keydown', m.onKey, true);
         if (window.BDHUi && BDHUi.clearToast) BDHUi.clearToast();
         settled();
@@ -586,6 +697,7 @@
                 run: function () { closeMenu(); enter(); },
             }));
             box.appendChild(sizeRow(cell, app, inEdit));
+            if (inEdit) box.appendChild(row('fa-solid fa-arrow-right-to-bracket', T.moveRow, { go: true, run: movePanel }));
             if (!inEdit && !app.lodge) {
                 if (app.info.quick_url) box.appendChild(row('fa-solid fa-bolt', T.quick, { href: app.info.quick_url, go: true }));
                 if (app.info.settings_url) box.appendChild(row('fa-solid fa-gear', app.name + ' settings', { href: app.info.settings_url, go: true }));
@@ -652,6 +764,36 @@
                         }
                     }, function () { /* the server checks again anyway */ });
             }
+            place(box, cell);
+            back.focus({ preventScroll: true });
+        }
+
+        function movePanel() {
+            if (locked()) return;
+            box.textContent = '';
+            box.classList.add('is-move');
+            var back = row('fa-solid fa-chevron-left', T.back, { run: function () { box.classList.remove('is-move'); main(); } });
+            box.appendChild(back);
+            box.appendChild(el('div', 'he-move-title', 'Move ' + app.name + ' to'));
+            var here = paneKey(cell.closest('.hub-pane'));
+            secs.forEach(function (g) {
+                var r = row(g.key === here ? 'fa-solid fa-check' : 'he-blank', g.title, {
+                    run: function () { moveTo(cell, g.key); },
+                });
+                r.setAttribute('data-key', g.key);
+                if (g.key === here) {
+                    r.classList.add('is-here');
+                    r.setAttribute('aria-current', 'true');
+                    r.appendChild(el('span', 'he-here', T.hereNow));
+                }
+                box.appendChild(r);
+            });
+            box.appendChild(el('div', 'he-sep'));
+            var add = row('fa-solid fa-plus', T.newSection, { run: function () { moveToNew(cell); } });
+            add.classList.add('he-row-add');
+            add.disabled = full();
+            if (full()) add.appendChild(el('span', 'he-here', T.tooMany));
+            box.appendChild(add);
             place(box, cell);
             back.focus({ preventScroll: true });
         }
@@ -837,6 +979,15 @@
         if (fingers.size > 1) { clearHold(); return; }
         if (e.pointerType === 'mouse' && e.button !== 0) return;
         var cell = cellOf(e.target);
+        if (!cell && !menu && !sheet) {
+            // A section's name: hold for its menu.
+            var head = headOf(e.target);
+            if (head) {
+                hold = { head: head, pid: e.pointerId, type: e.pointerType, x: e.clientX, y: e.clientY, fired: false, lastX: e.clientX, lastY: e.clientY };
+                hold.timer = setTimeout(fire, HOLD_MS);
+            }
+            return;
+        }
         if (!cell || cell.hidden || menu || sheet) return;
         hold = {
             cell: cell, pid: e.pointerId, type: e.pointerType, x: e.clientX, y: e.clientY, t0: performance.now(),
@@ -849,6 +1000,11 @@
         var h = hold;
         if (!h) return;
         h.fired = true;
+        if (h.head) {
+            openHeadMenu(h.head);
+            if (navigator.vibrate) { try { navigator.vibrate(10); } catch (err) { /* no motor */ } }
+            return;
+        }
         h.fx = h.lastX;
         h.fy = h.lastY;
         eatClick(h.cell);
@@ -879,7 +1035,7 @@
         hold.lastY = e.clientY;
         if (!hold.fired) {
             if (Math.hypot(e.clientX - hold.x, e.clientY - hold.y) > CANCEL_PX) clearHold();
-        } else if (Math.hypot(e.clientX - hold.fx, e.clientY - hold.fy) > PICK_PX) {
+        } else if (!hold.head && Math.hypot(e.clientX - hold.fx, e.clientY - hold.fy) > PICK_PX) {
             debug.holdPath = 'keep-holding: picked up (moved)';
             pickUpFromHold(hold);
         }
@@ -935,13 +1091,276 @@
     }
     function onScroll() { if (hold && !hold.fired) clearHold(); }
 
+    function headOf(node) {
+        var h = node && node.closest ? node.closest('.hub-pane h2') : null;
+        return h && !h.closest('.hub-pane').hidden ? h.closest('.hub-pane') : null;
+    }
     function onContextMenu(e) {
         var cell = cellOf(e.target);
-        if (!cell) return;
+        var head = !cell && headOf(e.target);
+        if (!cell && !head) return;
         e.preventDefault();
         if (dead || editing || menu || hold || sheet) return;
         // Touch long-presses are ours already; this is a right-click or the Menu key.
-        openMenu(cell, false);
+        if (head) openHeadMenu(head); else openMenu(cell, false);
+    }
+
+    // --- Sections: rename, add, remove ------------------------------------------------
+
+    function paneOf(key) { return document.getElementById('hub-pane-' + key); }
+    function nameProblem(key, value) {
+        var v = tidy(value);
+        if (!v) return T.blank;
+        var dup = secs.filter(function (g) { return g.key !== key && sameName(g.title, v); })[0];
+        return dup ? dupText(dup.title) : '';
+    }
+    function freshName() {
+        for (var n = 1; ; n += 1) {
+            var name = n === 1 ? T.newSection : T.newSection + ' ' + n;
+            if (!secs.some(function (g) { return sameName(g.title, name); })) return name;
+        }
+    }
+    function freshKey() {
+        var key;
+        do { key = 'g-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); } while (secByKey(key));
+        return key;
+    }
+    function full() { return secs.length >= MAX_SECTIONS; }
+
+    // The section pills in the edit bar (wall), then + New section; the phone
+    // has its own full-width button after the last section instead.
+    function renderPills() {
+        if (bar && bar.pills) {
+            var pills = bar.pills;
+            pills.textContent = '';
+            secs.forEach(function (g) {
+                var p = el('button', '', g.title);
+                p.type = 'button';
+                p.setAttribute('data-key', g.key);
+                p.addEventListener('click', function () { goTo(g.key); });
+                pills.appendChild(p);
+            });
+            var add = el('button', 'he-pill-add he-ui');
+            add.type = 'button';
+            add.appendChild(icon('fa-solid fa-plus'));
+            add.appendChild(el('span', '', T.newSection));
+            add.disabled = full() || locked();
+            if (full()) add.title = T.tooMany;
+            add.addEventListener('click', function () { addSection(); });
+            pills.appendChild(add);
+            markPill();
+        }
+        if (addBtn) {
+            addBtn.disabled = full() || locked();
+            sections.appendChild(addBtn);
+        }
+    }
+    function makeAddBtn() {
+        var b = el('button', 'he-addsec he-ui');
+        b.type = 'button';
+        b.appendChild(icon('fa-solid fa-plus'));
+        b.appendChild(el('span', '', T.newSection));
+        b.addEventListener('click', function () { addSection(); });
+        return b;
+    }
+
+    // A new, empty section at the end, scrolled into view with its name open.
+    // skipUndo: the caller already saved the step to undo (Move to + New section).
+    function addSection(skipUndo) {
+        if (!editing || locked()) return null;
+        closeRename(true);
+        if (full()) { toast(T.tooMany, { tone: 'warning' }); return null; }
+        if (!skipUndo) pushUndo();
+        var g = { key: freshKey(), title: freshName() };
+        secs.push(g);
+        syncPanes();
+        renderPills();
+        bump();
+        if (!skipUndo) { goTo(g.key); startRename(g.key); }
+        return g.key;
+    }
+
+    // Only a section a person made, and only while it's empty (the button is
+    // in its empty box). Undo and Cancel bring it back.
+    function removeSection(key) {
+        if (!editing || locked() || builtin(key) || !secByKey(key)) return;
+        var pane = paneOf(key);
+        if (pane && visibleCells(pane.querySelector('.hub-tiles')).length) return;
+        closeRename(true);
+        pushUndo();
+        secs = secs.filter(function (g) { return g.key !== key; });
+        flip(function () { syncPanes(); });
+        renderPills();
+        bump();
+    }
+
+    // Rename in place: a card over the section's name with the field, a check
+    // button and the reason a name can't be used. The hub keyboard opens with it
+    // on the wall screen. Keyboard Done, the check, Enter or a tap outside keep
+    // the name (a tap outside with a name that can't be used puts it back); Esc
+    // puts it back.
+    function startRename(key) {
+        if (!editing || locked() || sheet) return;
+        if (rename && rename.key === key) return;
+        closeRename(true);
+        closeMenu();
+        var g = secByKey(key), pane = paneOf(key);
+        if (!g || !pane) return;
+        var h = pane.querySelector('h2');
+        var card = el('div', 'he-rename he-ui');
+        card.setAttribute('role', 'group');
+        card.setAttribute('aria-label', T.renameSection);
+        var line = el('div', 'he-rename-row');
+        var input = el('input', 'he-rename-in');
+        input.type = 'text';
+        input.value = g.title;
+        input.maxLength = MAX_NAME;
+        input.setAttribute('aria-label', T.sectionName);
+        input.setAttribute('autocomplete', 'off');
+        input.setAttribute('autocapitalize', 'sentences');
+        input.setAttribute('enterkeyhint', 'done');
+        input.spellcheck = false;
+        var ok = el('button', 'he-rename-ok');
+        ok.type = 'button';
+        ok.setAttribute('aria-label', T.keepName);
+        ok.appendChild(icon('fa-solid fa-check'));
+        line.appendChild(input);
+        line.appendChild(ok);
+        card.appendChild(line);
+        var err = el('p', 'he-rename-err');
+        err.setAttribute('role', 'alert');
+        err.hidden = true;
+        err.appendChild(icon('fa-solid fa-triangle-exclamation'));
+        var errText = el('span');
+        err.appendChild(errText);
+        card.appendChild(err);
+        input.setAttribute('aria-describedby', (err.id = 'he-rename-err'));
+
+        function check() {
+            var why = nameProblem(key, input.value);
+            errText.textContent = why;
+            err.hidden = !why;
+            ok.disabled = !!why;
+            input.setAttribute('aria-invalid', why ? 'true' : 'false');
+            if (window.hubKeyboard && hubKeyboard.refresh) hubKeyboard.refresh();
+            return !why;
+        }
+        input.addEventListener('input', function () { check(); bump(); });
+        input.addEventListener('keydown', function (e) {
+            if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); if (check()) closeRename(true); }
+            else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeRename(false); }
+        });
+        ok.addEventListener('click', function () { if (check()) closeRename(true); });
+        function outside(e) {
+            if (card.contains(e.target) || (e.target.closest && e.target.closest('.hub-kb'))) return;
+            // The bar's buttons work as tapped (Done keeps the name, Cancel discards everything).
+            if (e.target.closest && e.target.closest('.he-bar')) { closeRename(true); return; }
+            e.preventDefault();
+            e.stopPropagation();
+            swallowClick();
+            closeRename(true);
+        }
+        window.addEventListener('pointerdown', outside, true);
+        rename = { key: key, card: card, input: input, h: h, outside: outside, check: check };
+        pane.classList.add('he-renaming');
+        pane.insertBefore(card, h);
+        check();
+        input.focus({ preventScroll: true });
+        input.select();
+        if (window.hubKeyboard) hubKeyboard.open(input);
+        bump();
+    }
+    function swallowClick() {
+        function onClick(e) { e.preventDefault(); e.stopPropagation(); stop(); }
+        function stop() { clearTimeout(t); window.removeEventListener('click', onClick, true); }
+        var t = setTimeout(stop, CLICK_EAT_MS);
+        window.addEventListener('click', onClick, true);
+    }
+    // keep: use the name typed if it can be used (else put the old one back).
+    function closeRename(keep) {
+        if (!rename) return;
+        var r = rename;
+        rename = null;
+        window.removeEventListener('pointerdown', r.outside, true);
+        var name = tidy(r.input.value);
+        var use = keep && !nameProblem(r.key, name);
+        if (window.hubKeyboard && hubKeyboard.isOpen()) hubKeyboard.close();
+        if (document.activeElement === r.input) r.input.blur();
+        r.card.remove();
+        var pane = paneOf(r.key);
+        if (pane) pane.classList.remove('he-renaming');
+        var g = secByKey(r.key);
+        if (use && g && name !== g.title) {
+            pushUndo();
+            g.title = name;
+            if (pane) setTitle(pane, name);
+            renderPills();
+        }
+        bump();
+    }
+
+    // The tile menu's Move to section panel: every section, the tile's own
+    // ticked, then + New section (one Undo step for both).
+    function moveTo(cell, key) {
+        if (!editing || locked()) return;
+        var grid = gridOf(key);
+        closeMenu();
+        if (!grid || cell.parentNode === grid) return;
+        pushUndo();
+        flip(function () { grid.appendChild(cell); syncEmpties(); });
+        bump();
+        goTo(key);
+    }
+    function moveToNew(cell) {
+        if (!editing || locked() || full()) return;
+        closeMenu();
+        pushUndo();
+        var key = addSection(true);
+        if (!key) { undo.pop(); return; }
+        flip(function () { gridOf(key).appendChild(cell); syncEmpties(); });
+        goTo(key);
+        startRename(key);
+    }
+
+    // Hold a section's name outside edit mode: its menu (Rename, Edit home screen).
+    function openHeadMenu(pane) {
+        closeMenu();
+        var key = paneKey(pane), h = pane.querySelector('h2');
+        var scrim = el('div', 'he-scrim');
+        var box = el('div', 'he-menu he-head-menu');
+        box.setAttribute('role', 'menu');
+        box.setAttribute('data-bdh-toast-clear', '');
+        box.setAttribute('aria-label', pane.getAttribute('data-label'));
+        menu = { cell: h, scrim: scrim, box: box, hold: null, app: null };
+        var head = el('div', 'he-head');
+        head.appendChild(el('div', 'he-head-name', pane.getAttribute('data-label')));
+        box.appendChild(head);
+        box.appendChild(row('fa-solid fa-pen', T.renameSection, {
+            run: function () { closeMenu(); enter(); goTo(key); startRename(key); },
+        }));
+        box.appendChild(row('fa-solid fa-table-cells-large', T.edit, { run: function () { closeMenu(); enter(); } }));
+        box.appendChild(el('div', 'he-foot', T.headTip));
+        scrim.addEventListener('pointerdown', function (e) {
+            if (hold && hold.pid === e.pointerId) return;
+            e.preventDefault();
+            closeMenu();
+        });
+        menu.onKey = function (e) {
+            if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeMenu(); }
+        };
+        document.addEventListener('keydown', menu.onKey, true);
+        document.body.appendChild(scrim);
+        document.body.appendChild(box);
+        // Under the name it belongs to (a bottom sheet on phones).
+        if (!phoneMenu.matches) {
+            var r = (titleOf(pane) || h).getBoundingClientRect();
+            box.style.left = Math.max(8, Math.min(r.left, window.innerWidth - box.offsetWidth - 8)) + 'px';
+            box.style.top = Math.max(8, Math.min(r.bottom + 12, window.innerHeight - box.offsetHeight - 8)) + 'px';
+        }
+        if (window.BDHUi && BDHUi.clearToast) requestAnimationFrame(BDHUi.clearToast);
+        h.classList.add('he-lift-head');
+        var first = box.querySelector('.he-row');
+        if (first && !hold) first.focus({ preventScroll: true });
     }
 
     // --- Edit mode -----------------------------------------------------------------
@@ -966,13 +1385,6 @@
         txt.appendChild(el('span', 'he-bar-sub is-short', T.barShort));
         b.appendChild(txt);
         var pills = el('div', 'he-pills');
-        base.layout.groups.forEach(function (g) {
-            var p = el('button', '', g.title);
-            p.type = 'button';
-            p.setAttribute('data-key', g.key);
-            p.addEventListener('click', function () { goTo(g.key); });
-            pills.appendChild(p);
-        });
         b.appendChild(pills);
         b.pills = pills;
         var btns = el('div', 'he-btns');
@@ -1006,7 +1418,7 @@
         pillsQueued = false;
         if (!bar || !bar.pills) return;
         var x = view.scrollLeft, active = null;
-        var buttons = $$('button', bar.pills);
+        var buttons = $$('button[data-key]', bar.pills);
         var panes = buttons.map(function (p) { return document.getElementById('hub-pane-' + p.getAttribute('data-key')); });
         if (x + view.clientWidth >= view.scrollWidth - 4) active = buttons.length - 1;
         else panes.forEach(function (pane, i) { if (pane && !pane.hidden && pane.offsetLeft - 40 <= x + view.clientWidth / 3) active = i; });
@@ -1020,7 +1432,10 @@
         editing = true;
         epoch += 1;
         undo = [];
+        secs = secsOf(base.layout);
+        addBtn = makeAddBtn();
         ensurePanes();
+        $$('.hub-pane[data-group]', sections).forEach(function (p) { decorate(p, true); });
         start = snapshot();
         cells().forEach(function (c) {
             c.style.setProperty('--he-d', (-Math.random() * 0.3).toFixed(3) + 's');
@@ -1035,6 +1450,7 @@
         bar = buildBar();
         var hubBar = document.querySelector('.hub-bar');
         hubBar.parentNode.insertBefore(bar, hubBar.nextSibling);
+        renderPills();
         var h = bar.offsetHeight;
         body.style.setProperty('--he-bar-h', (h + 16) + 'px');
         body.style.setProperty('--bdh-toast-lift', (narrow.matches ? h : h + 10) + 'px');
@@ -1078,6 +1494,7 @@
         if (!editing) return;
         if (drag) endDrag(true);
         closeMenu();
+        closeRename(false);
         editing = false;
         clearTimeout(idleTimer);
         clearTimeout(press && press.timer);
@@ -1092,6 +1509,7 @@
             if (g) g.remove();
         });
         if (bar) { bar.remove(); bar = null; }
+        if (addBtn) { addBtn.remove(); addBtn = null; }
         view.removeEventListener('scroll', onViewScroll);
         (edges || []).forEach(function (e) { e.remove(); });
         edges = null;
@@ -1114,6 +1532,7 @@
     function onDone() {
         if (!editing || sheet || drag) return;
         if (bar && bar.done.getAttribute('aria-busy') === 'true') return;
+        closeRename(true);
         if (!dirty()) { leave(); return; }
         var groups = draftGroups();
         if (bar) bar.done.setAttribute('aria-busy', 'true');
@@ -1130,7 +1549,7 @@
 
     function conflictSheet(d) {
         var mine = rebase(draftGroups(), d.layout);
-        var groupsChanged = !mine || !same(keysOf(base.layout), keysOf(d.layout));
+        var groupsChanged = !same(secsOf(base.layout), secsOf(d.layout));
         var buttons = groupsChanged
             ? [{ label: T.useNew, value: 'theirs', kind: 'primary' }]
             : [{ label: T.useNew, value: 'theirs' }, { label: T.keepMine, value: 'mine', kind: 'primary' }];
@@ -1157,6 +1576,7 @@
 
     function onCancelEdit() {
         if (!editing || sheet || locked()) return;
+        closeRename(false);
         if (!dirty()) { leave(); return; }
         openSheet({
             title: T.discardTitle, body: T.discardBody,
@@ -1192,6 +1612,7 @@
         if (!editing || dead) return;
         if (sheet) return;
         closeMenu();
+        closeRename(true);
         var groups = dirty() ? draftGroups() : null;
         epoch += 1;
         var pending = groups ? save(groups, 'unattended') : null;
@@ -1208,6 +1629,7 @@
         if (dead) return;
         takeoverUntil = Date.now() + ALERT_HOLD_MS;
         epoch += 1;
+        if (editing) closeRename(true);
         var groups = editing && dirty() ? draftGroups() : null;
         // A save already carrying this draft (Done was just tapped) is adopted:
         // its result is handled as unattended, and nothing is posted twice.
@@ -1229,7 +1651,12 @@
         var cell = cellOf(e.target);
         if (locked()) { if (cell) e.preventDefault(); return; }
         if (!cell || drag || menu || sheet) {
-            if (!cell && !drag && !menu && !sheet && !e.target.closest('.he-bar, .bdh-toasts, .he-menu')) {
+            if (cell || drag || menu || sheet || rename) return;
+            var title = e.target.closest('.hub-pane-title');
+            if (title) {
+                // A tap on a section's name renames it (a drag from it does nothing).
+                press = { pid: e.pointerId, x: e.clientX, y: e.clientY, t0: performance.now(), title: paneKey(title.closest('.hub-pane')) };
+            } else if (!e.target.closest('.he-bar, .bdh-toasts, .he-menu, .he-ui, .hub-kb')) {
                 press = { pid: e.pointerId, x: e.clientX, y: e.clientY, t0: performance.now(), empty: true };
             }
             return;
@@ -1248,12 +1675,13 @@
         var p = press;
         press = null;
         clearTimeout(p.timer);
-        if (!p.empty) startDrag(p.cell, e.clientX, e.clientY, p.pid);
+        if (p.cell) startDrag(p.cell, e.clientX, e.clientY, p.pid);
     }
     function editUp(e) {
         var p = press;
         press = null;
         clearTimeout(p.timer);
+        if (p.title) { startRename(p.title); return; }
         if (performance.now() - p.t0 >= HOLD_MS) return;
         if (p.empty) { onDone(); return; }
         openMenu(p.cell, true);
@@ -1317,7 +1745,7 @@
     function hitTest(d, now) {
         var target = document.elementFromPoint(d.x, d.y);
         if (!target) return;
-        var pill = target.closest('.he-pills button');
+        var pill = target.closest('.he-pills button[data-key]');
         if (pill) {
             if (d.pill !== pill) { if (d.pill) d.pill.classList.remove('is-over'); d.pill = pill; d.pillAt = now; pill.classList.add('is-over'); }
             else if (now - d.pillAt >= PILL_MS && d.pillAt) { d.pillAt = 0; goTo(pill.getAttribute('data-key')); }
@@ -1378,7 +1806,9 @@
     }
 
     function onKey(e) {
-        if (dead || !editing || menu || sheet) return;
+        if (dead || !editing || menu || sheet || rename) return;
+        var title = e.target.closest && e.target.closest('.hub-pane-title.he-ui');
+        if (title && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); startRename(paneKey(title.closest('.hub-pane'))); return; }
         if (e.key === 'Escape') { e.preventDefault(); onCancelEdit(); }
         else if (e.key === 'Enter' && !(e.target.closest && e.target.closest('button, a, input'))) { e.preventDefault(); onDone(); }
         else bump();
@@ -1431,5 +1861,6 @@
         _ageReload: function (ms) { reloadAt = Date.now() - ms; },
         _draft: function () { return draftGroups(); },
         _save: function (groups, who) { return save(groups, who || 'attended'); },
+        _sections: function () { return secs.map(function (g) { return { key: g.key, title: g.title }; }); },
     };
 })();

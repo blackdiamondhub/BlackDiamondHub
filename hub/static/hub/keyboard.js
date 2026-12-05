@@ -86,6 +86,18 @@
 
     function changed(el) {
         el.dispatchEvent(new Event('input', { bubbles: true }));
+        syncGo();
+    }
+
+    // A field the page marks aria-invalid="true" can't be entered: its Enter key is off.
+    function blocked(el) { return !!el && el.getAttribute('aria-invalid') === 'true'; }
+    function syncGo() {
+        if (!keys) return;
+        const off = blocked(field);
+        keys.querySelectorAll('.hub-kb-key.go').forEach((k) => {
+            k.classList.toggle('is-off', off);
+            k.setAttribute('aria-disabled', off ? 'true' : 'false');
+        });
     }
 
     function insert(text) {
@@ -121,6 +133,7 @@
         const el = field;
         if (!el) return;
         if (el.tagName === 'TEXTAREA') { insert('\n'); return; }
+        if (blocked(el)) return;
         const next = nextField(el);
         if (next) { next.focus(); open(next); return; }
         const opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
@@ -195,6 +208,7 @@
         if (email) bottom.push(key('fn w15', '.com', 'ch', '.com'));
         bottom.push(key('go w2', enterLabel(field), 'enter'));
         keys.appendChild(row(bottom));
+        syncGo();
     }
 
     function build() {
@@ -358,5 +372,5 @@
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
     else init();
 
-    window.hubKeyboard = { open, close, isOpen: () => !!field };
+    window.hubKeyboard = { open, close, isOpen: () => !!field, refresh: syncGo };
 })();

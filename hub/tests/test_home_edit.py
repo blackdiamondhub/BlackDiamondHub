@@ -148,10 +148,12 @@ class LayoutApiTests(TestCase):
                 lambda groups: groups[-1]["tiles"].append("x"),
                 lambda groups: groups[-1].update(tiles={}),
                 lambda groups: groups.clear(),
+                lambda groups: groups[0].update(key="Bad Key"),
+                lambda groups: groups.append(dict(groups[0], tiles=[])),
             ],
             "unknown_tile": [tile({"id": "never:installed", "size": "s"})],
             "missing_tile": [drop],
-            "groups": [lambda groups: groups.reverse() if len(groups) > 1 else groups[0].update(key="nope")],
+            "sections": [lambda groups: groups[0].update(title=" ")],
         }
         for code, edits in cases.items():
             for edit in edits:
@@ -186,9 +188,9 @@ class LayoutApiTests(TestCase):
 
     def test_settings_and_home_screen_share_one_revision(self):
         state = self.state()
-        group = state["layout"]["groups"][-1]
-        response = self.client.post("/settings/home/", {"rev": state["rev"], "layout": json.dumps({"groups": [
-            {"key": group["key"], "title": "Renamed", "tiles": group["tiles"]}]})})
+        groups = [{"key": g["key"], "title": g["title"], "tiles": g["tiles"]} for g in state["layout"]["groups"]]
+        groups[-1]["title"] = "Renamed"
+        response = self.client.post("/settings/home/", {"rev": state["rev"], "layout": json.dumps({"groups": groups})})
         self.assertEqual(response.status_code, 302)
         # The home screen's draft from before is now a conflict, never an overwrite.
         response = self.post(self.body(state))

@@ -58,6 +58,9 @@ body.theme-night .hub-kb {
     font-weight: 600; font-size: 21px; border: 0; box-shadow: 0 8px 20px var(--kb-glow);
     white-space: nowrap; overflow: hidden;
 }
+/* The page says the field's value can't be entered yet (aria-invalid). */
+.hub-kb-key.go.is-off { opacity: .4; box-shadow: none; }
+.hub-kb-key.go.is-off.press { background: linear-gradient(135deg, var(--kb-acc2), var(--kb-acc)); transform: none; box-shadow: none; }
 .hub-kb-key.press {
     background: var(--kb-acc); color: #0c1622; border-color: transparent; transform: translateY(1px);
     box-shadow: 0 0 0 3px var(--kb-glow), 0 0 22px 4px var(--kb-glow);

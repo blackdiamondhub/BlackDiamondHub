@@ -71,10 +71,12 @@ class LayoutRaceTests(TransactionTestCase):
         return [r.status_code for r in results]
 
     def layout(self, title, size="s"):
-        groups = layout_store.read()[0] or {"groups": [{"key": "more", "title": "More", "tiles": []}]}
-        key = groups["groups"][0]["key"] if groups["groups"] else "more"
-        return json.dumps({"groups": [{"key": key, "title": title,
-                                       "tiles": [{"id": "wifi:hub_settings_location", "size": size}]}]})
+        # The first section carries the title; the other built-ins can't be left out.
+        return json.dumps({"groups": [
+            {"key": "more", "title": title, "tiles": [{"id": "wifi:hub_settings_location", "size": size}]},
+            {"key": "mountain", "title": "Outside", "tiles": []},
+            {"key": "lodge", "title": "Inside", "tiles": []},
+        ]})
 
     def settings_save(self, rev, title):
         layout = self.layout(title)

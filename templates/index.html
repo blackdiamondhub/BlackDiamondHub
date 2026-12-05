@@ -397,6 +397,7 @@
     body.theme-night .hub-pop .hub-quick-btn:focus-visible { outline: 3px solid #f2a65a; outline-offset: 2px; }
     /* A long press belongs to the hub: no link callout, no text selection, no image drag. */
     .hub-cell { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+    .hub-pane h2 { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
     .hub-cell img { -webkit-user-drag: none; }
     .hub-nav {
         margin-left: auto; display: flex; gap: 6px; flex-shrink: 0;
@@ -612,7 +613,7 @@
 <main class="hub-sections" id="hub-sections">
     {% for key, title, tiles in hub_sections %}
     <section class="hub-pane hub-section-{{ key }}" id="hub-pane-{{ key }}" data-label="{{ title }}" data-group="{{ key }}">
-        <h2>{{ title }}
+        <h2><span class="hub-pane-title">{{ title }}</span>
             {% if hub_welcome and key == hub_welcome_key %}<span class="hub-pane-sub hub-welcome">Welcome{% if hub_welcome.guest %}, {{ hub_welcome.guest }}{% endif %}{% if hub_welcome.checkout %} · Checkout {{ hub_welcome.checkout }}{% endif %}</span>{% endif %}
         </h2>
         <div class="hub-tiles">

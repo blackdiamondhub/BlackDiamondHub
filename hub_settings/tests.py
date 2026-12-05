@@ -248,14 +248,24 @@ class HomeLayoutPageTests(TestCase):
 
         return self.client.post(self.url, {"rev": layout_store.read()[1], **data})
 
+    @staticmethod
+    def full(*extra, more=(), more_title="More"):
+        """A layout with every built-in section (they can't be removed), then ``extra``."""
+        return {"groups": [
+            {"key": "mountain", "title": "Outside", "tiles": []},
+            {"key": "lodge", "title": "Inside", "tiles": []},
+            {"key": "more", "title": more_title, "tiles": list(more)},
+            *extra,
+        ]}
+
     def test_stale_revision_is_a_conflict_and_saves_nothing(self):
         from hub import layout_store
 
         self.client.force_login(self.staff)
-        layout = {"groups": [{"key": "more", "title": "More", "tiles": [{"id": "hub:lodge", "size": "s"}]}]}
+        layout = self.full(more=[{"id": "hub:lodge", "size": "s"}])
         self.post({"layout": json.dumps(layout)})
         old = layout_store.rev_of(None)
-        theirs = {"groups": [{"key": "more", "title": "Theirs", "tiles": [{"id": "hub:lodge", "size": "l"}]}]}
+        theirs = self.full(more=[{"id": "hub:lodge", "size": "l"}], more_title="Theirs")
         response = self.client.post(self.url, {"rev": old, "layout": json.dumps(theirs)})
         self.assertContains(response, "changed", status_code=409)
         self.assertEqual(self.saved(), layout)
@@ -286,16 +296,20 @@ class HomeLayoutPageTests(TestCase):
         layout = {"groups": [
             {"key": "g-fav", "title": "  Favourites ", "tiles": [
                 {"id": "hub:lodge", "size": "s"}, {"id": "nope:x", "size": "m"}, {"id": "hub:lodge", "size": "xl"}]},
+            {"key": "mountain", "title": "Outside", "tiles": []},
+            {"key": "lodge", "title": "Inside", "tiles": []},
             {"key": "more", "title": "More", "tiles": [{"id": "hub:lodge", "size": "l"}]},
         ]}
         response = self.post({"layout": json.dumps(layout)})
         self.assertRedirects(response, self.url + "?saved=1")
         self.assertEqual(self.saved(), {"groups": [
             {"key": "g-fav", "title": "Favourites", "tiles": [{"id": "hub:lodge", "size": "s"}]},
+            {"key": "mountain", "title": "Outside", "tiles": []},
+            {"key": "lodge", "title": "Inside", "tiles": []},
             {"key": "more", "title": "More", "tiles": []},
         ]})
         self.assertEqual(AppSetting.objects.get(key="home_layout").updated_by, self.staff)
-        # The renamed group and an empty one both show on the settings page.
+        # The renamed section and the empty ones all show on the settings page.
         page = self.client.get(self.url)
         self.assertContains(page, 'value="Favourites"')
         self.assertContains(page, 'data-key="more"')
@@ -303,13 +317,14 @@ class HomeLayoutPageTests(TestCase):
     def test_bad_layout_is_rejected(self):
         self.client.force_login(self.staff)
 
-        def group(key="more", title="More", tiles=()):
+        def group(key="g-x", title="Extra", tiles=()):
             return {"key": key, "title": title, "tiles": list(tiles)}
 
         for layout in ("{nope", "[]", {"mountain": [{"id": "hub:lodge", "size": "s"}]}, {"groups": []},
-                       {"groups": [group(key="Bad Key")]}, {"groups": [group(), group()]},
-                       {"groups": [group(title="  ")]}, {"groups": [group(title="x" * 41)]},
-                       {"groups": [group(tiles=["x"])]}, {"groups": [group(key=f"g{i}") for i in range(13)]}):
+                       self.full(group(key="Bad Key")), self.full(group(), group()),
+                       self.full(group(title="  ")), self.full(group(title="x" * 41)),
+                       self.full(group(tiles=["x"])), self.full(*[group(key=f"g{i}", title=f"G{i}") for i in range(10)]),
+                       {"groups": [group(key="more", title="More")]}):
             raw = layout if isinstance(layout, str) else json.dumps(layout)
             response = self.post({"layout": raw})
             self.assertEqual(response.status_code, 400, raw)
@@ -324,7 +339,7 @@ class HomeLayoutPageTests(TestCase):
         self.client.force_login(self.staff)
 
         def tiles(*entries):
-            return json.dumps({"groups": [{"key": "more", "title": "More", "tiles": list(entries)}]})
+            return json.dumps(self.full(more=entries))
 
         for raw in (tiles({"id": ["hub:lodge"], "size": "s"}), tiles({"id": {"a": 1}, "size": "s"}),
                     tiles({"id": 7, "size": "s"}), tiles({"id": None, "size": "s"}), tiles({"size": "s"}),
@@ -341,8 +356,7 @@ class HomeLayoutPageTests(TestCase):
 
     def test_reset_deletes_layout(self):
         self.client.force_login(self.staff)
-        self.post({"layout": json.dumps(
-            {"groups": [{"key": "more", "title": "More", "tiles": [{"id": "hub:lodge", "size": "s"}]}]})})
+        self.post({"layout": json.dumps(self.full(more=[{"id": "hub:lodge", "size": "s"}]))})
         self.assertContains(self.client.get(self.url), 'name="reset"')
         self.assertRedirects(self.post({"reset": "1"}), self.url + "?saved=1")
         self.assertFalse(AppSetting.objects.exists())
