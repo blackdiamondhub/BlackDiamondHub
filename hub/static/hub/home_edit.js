@@ -42,6 +42,9 @@
         headTip: 'Tip: in edit mode, tap a section name to rename it.',
         blank: 'Give this section a name.',
         tooMany: 'There can be at most ' + (CFG.max_sections || 12) + ' sections.',
+        atMost: 'At most ' + (CFG.max_sections || 12) + ' sections',
+        keptDup: function (old, other) { return 'Kept the name \u201c' + old + '\u201d: there\u2019s already a section called \u201c' + other + '\u201d.'; },
+        keptBlank: function (old) { return 'Kept the name \u201c' + old + '\u201d: a section needs a name.'; },
         discardTitle: 'Discard your changes?', discardBody: 'The home screen goes back to how it was.',
         keepEditing: 'Keep editing', discard: 'Discard',
         notSaved: 'Your home screen changes weren\u2019t saved.',
@@ -411,7 +414,7 @@
         var req = timed(CFG.save_url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'X-CSRFToken': cookie('csrftoken') },
-            body: JSON.stringify({ rev: base.rev, known: base.known, groups: job.groups }),
+            body: JSON.stringify({ rev: base.rev, known: base.known, groups: job.groups, undrawn: Object.keys(undrawn) }),
         }, SAVE_TIMEOUT_MS);
         job.abort = req.abort;
         return req.then(function (res) {
@@ -789,10 +792,9 @@
                 box.appendChild(r);
             });
             box.appendChild(el('div', 'he-sep'));
-            var add = row('fa-solid fa-plus', T.newSection, { run: function () { moveToNew(cell); } });
+            var add = row('fa-solid fa-plus', full() ? T.atMost : T.newSection, { run: function () { moveToNew(cell); } });
             add.classList.add('he-row-add');
             add.disabled = full();
-            if (full()) add.appendChild(el('span', 'he-here', T.tooMany));
             box.appendChild(add);
             place(box, cell);
             back.focus({ preventScroll: true });
@@ -1143,7 +1145,7 @@
             var add = el('button', 'he-pill-add he-ui');
             add.type = 'button';
             add.appendChild(icon('fa-solid fa-plus'));
-            add.appendChild(el('span', '', T.newSection));
+            add.appendChild(el('span', '', full() ? T.atMost : T.newSection));
             add.disabled = full() || locked();
             if (full()) add.title = T.tooMany;
             add.addEventListener('click', function () { addSection(); });
@@ -1152,6 +1154,7 @@
         }
         if (addBtn) {
             addBtn.disabled = full() || locked();
+            addBtn.querySelector('span').textContent = full() ? T.atMost : T.newSection;
             sections.appendChild(addBtn);
         }
     }
@@ -1169,14 +1172,14 @@
     function addSection(skipUndo) {
         if (!editing || locked()) return null;
         closeRename(true);
-        if (full()) { toast(T.tooMany, { tone: 'warning' }); return null; }
+        if (full()) { toast(T.tooMany, { tone: 'info' }); return null; }
         if (!skipUndo) pushUndo();
         var g = { key: freshKey(), title: freshName() };
         secs.push(g);
         syncPanes();
         renderPills();
         bump();
-        if (!skipUndo) { goTo(g.key); startRename(g.key); }
+        if (!skipUndo) { if (!narrow.matches) goTo(g.key); startRename(g.key); }
         return g.key;
     }
 
@@ -1254,22 +1257,44 @@
         function outside(e) {
             if (card.contains(e.target) || (e.target.closest && e.target.closest('.hub-kb'))) return;
             // The bar's buttons work as tapped (Done keeps the name, Cancel discards everything).
-            if (e.target.closest && e.target.closest('.he-bar')) { closeRename(true); return; }
+            // Close as the tap lands (its click), not on the way down: closing hides the
+            // wall keyboard, the frame grows and the bar moves from under the finger.
+            if (e.target.closest && e.target.closest('.he-bar')) { closeOnClick(rename); return; }
             e.preventDefault();
             e.stopPropagation();
             swallowClick();
             closeRename(true);
         }
         window.addEventListener('pointerdown', outside, true);
-        rename = { key: key, card: card, input: input, h: h, outside: outside, check: check };
+        // Opening the wall keyboard shortens the frame and the sections with it:
+        // fit the card again once they've moved (and on any other resize).
+        var ro = window.ResizeObserver ? new ResizeObserver(function () {
+            if (rename && rename.card === card) fitRename(card, pane);
+        }) : null;
+        rename = { key: key, card: card, input: input, h: h, outside: outside, check: check, ro: ro };
         pane.classList.add('he-renaming');
         pane.insertBefore(card, h);
         fitRename(card, pane);
+        if (ro) ro.observe(pane);
         check();
         input.focus({ preventScroll: true });
         input.select();
         if (window.hubKeyboard) hubKeyboard.open(input);
+        // Under the wall keyboard the tiles are small: the empty sections drop their hint.
+        document.body.classList.toggle('he-kb', !!(window.hubKeyboard && hubKeyboard.isOpen && hubKeyboard.isOpen()));
         bump();
+    }
+    function closeOnClick(r) {
+        var t = 0;
+        function go() {
+            clearTimeout(t);
+            window.removeEventListener('click', go, true);
+            window.removeEventListener('pointercancel', go, true);
+            if (rename === r) closeRename(true);
+        }
+        window.addEventListener('click', go, true);
+        window.addEventListener('pointercancel', go, true);
+        t = setTimeout(go, CLICK_EAT_MS);
     }
     function swallowClick() {
         function onClick(e) { e.preventDefault(); e.stopPropagation(); stop(); }
@@ -1283,11 +1308,15 @@
         var r = rename;
         rename = null;
         window.removeEventListener('pointerdown', r.outside, true);
+        if (r.ro) r.ro.disconnect();
         var name = tidy(r.input.value);
-        var use = keep && !nameProblem(r.key, name);
+        var problem = keep ? nameProblem(r.key, name) : '';
+        var use = keep && !problem;
         if (window.hubKeyboard && hubKeyboard.isOpen()) hubKeyboard.close();
+        document.body.classList.remove('he-kb');
         if (document.activeElement === r.input) r.input.blur();
         r.card.remove();
+        unfitPhone();
         var pane = paneOf(r.key);
         if (pane) pane.classList.remove('he-renaming');
         var g = secByKey(r.key);
@@ -1296,8 +1325,16 @@
             g.title = name;
             if (pane) setTitle(pane, name);
             renderPills();
+        } else if (problem && g) {
+            // A tap outside, Done, the idle timer or a pop-up ended it with a name
+            // that can't be used: the old one stays, and the toast says why (Esc is silent).
+            toast(keptText(g.title, r.key, name), { tone: 'info', ms: 6000 });
         }
         bump();
+    }
+    function keptText(old, key, name) {
+        var dup = name && secs.filter(function (s) { return s.key !== key && sameName(s.title, name); })[0];
+        return dup ? T.keptDup(old, dup.title) : T.keptBlank(old);
     }
 
     // The tile menu's Move to section panel: every section, the tile's own
@@ -1319,7 +1356,7 @@
         var key = addSection(true);
         if (!key) { undo.pop(); return; }
         flip(function () { gridOf(key).appendChild(cell); syncEmpties(); });
-        goTo(key);
+        if (!narrow.matches) goTo(key);
         startRename(key);
     }
 
@@ -1420,7 +1457,7 @@
     // would still be past the edge, as for the last section in the row).
     function fitRename(card, pane) {
         card.style.left = '';
-        if (narrow.matches) return;
+        if (narrow.matches) { fitPhone(pane); return; }
         var cw = view.clientWidth, max = Math.max(0, view.scrollWidth - cw);
         var x = viewGoal && performance.now() - viewGoal.t < 1500 ? viewGoal.x : view.scrollLeft;
         var start = pane.offsetLeft + card.offsetLeft, w = card.offsetWidth;
@@ -1432,6 +1469,33 @@
         var over = start + w - (x + cw - 24);
         if (over > 0) card.style.left = (card.offsetLeft - over) + 'px';
     }
+    // On a phone the section's name goes just under the top bar before the
+    // field takes focus, so the card stays clear of the keyboard; the last
+    // sections get room below them to get there (taken away when it closes).
+    function fitPhone(pane) {
+        var se = scrollerOf(pane);
+        var nav = document.querySelector('nav.fixed-top, .navbar.fixed-top');
+        var top = nav ? nav.getBoundingClientRect().bottom : 62;
+        var box = se === document.scrollingElement ? 0 : se.getBoundingClientRect().top;
+        sections.style.paddingBottom = '';
+        var want = Math.max(0, se.scrollTop + pane.getBoundingClientRect().top - Math.max(top, box) - 8);
+        var max = se.scrollHeight - se.clientHeight;
+        if (want > max) {
+            var pad = parseFloat(getComputedStyle(sections).paddingBottom) || 0;
+            sections.style.paddingBottom = Math.ceil(pad + want - max) + 'px';
+        }
+        se.scrollTop = want;
+    }
+    // What scrolls the page: base.html makes the body the scroller (html and
+    // body are 100% high with overflow-x hidden), so the window never moves.
+    function scrollerOf(node) {
+        for (var e = node.parentElement; e && e !== document.documentElement; e = e.parentElement) {
+            var oy = getComputedStyle(e).overflowY;
+            if (oy === 'auto' || oy === 'scroll') return e;
+        }
+        return document.scrollingElement || document.documentElement;
+    }
+    function unfitPhone() { sections.style.paddingBottom = ''; }
     // Light the pill of the section in view (the same rule as the page's own
     // section switcher).
     var pillsQueued = false;
@@ -1564,7 +1628,16 @@
         if (res.who === 'unattended') return unattended(res);
         if (res.kind === 'stale') return;
         if (res.kind === 'ok') { reconcile(res.data); leave(); toast(withRemoved(T.saved), reloadAt ? { persist: true } : undefined); return; }
-        if (res.kind === 'fail') { toast(T.saveFailed, { tone: 'warning', ms: 8000 }); bump(); return; }
+        if (res.kind === 'fail') {
+            // The server's section rules (hub/sections.py) can refuse what this
+            // page let through (it compares names more loosely, e.g. ß and SS):
+            // say what's wrong with the sections, not the connection.
+            var d = res.data;
+            var why = d && d.code === 'sections' && typeof d.detail === 'string' && d.detail ? d.detail : T.saveFailed;
+            toast(why, { tone: 'warning', ms: 8000 });
+            bump();
+            return;
+        }
         conflictSheet(res.data);
     }
 

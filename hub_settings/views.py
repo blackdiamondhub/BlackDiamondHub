@@ -195,16 +195,19 @@ def occupancy_page(request):
     return _render(request, "hub_settings/occupancy.html", "occupancy", participants=rows, recent=recent)
 
 
-def _parse_layout(raw, sections):
+def _parse_layout(raw, sections, stored=None):
     """Validate a posted ``{"groups": [...]}`` layout and return the value to save.
 
     Raises :class:`hub.sections.SectionError`: the sections must keep the
     rules in :mod:`hub.sections` (shared with the home screen editor), and
     every tile entry needs an id and a size that are strings (anything else
     is malformed, never a 500). Tiles that don't exist (or appear twice) and
-    unknown sizes are dropped.
+    unknown sizes are dropped. Known tiles the form didn't post keep their
+    place and size in ``stored`` (:func:`hub.sections.keep_unposted`, as on
+    the home screen).
     """
     from hub import sections as rules
+    from hub.modes import layout_groups
 
     malformed = rules.SectionError("shape", "That layout couldn't be saved. Try again.")
     try:
@@ -214,8 +217,9 @@ def _parse_layout(raw, sections):
     groups = posted.get("groups") if isinstance(posted, dict) else None
     if not isinstance(groups, list):
         raise malformed
+    stored_groups = layout_groups(stored or {})
     try:
-        titles = rules.check(groups)
+        titles = rules.check(groups, stored_keys={g["key"] for g in stored_groups})
     except rules.SectionError as exc:
         raise malformed if exc.code == "shape" else exc from None
     known = {t["id"] for _key, _title, tiles in sections for t in tiles}
@@ -235,7 +239,7 @@ def _parse_layout(raw, sections):
                 entries.append({"id": tile_id, "size": size})
                 seen.add(tile_id)
         layout.append({"key": group["key"], "title": title, "tiles": entries})
-    return {"groups": layout}
+    return {"groups": rules.keep_unposted(layout, stored_groups, known - seen)}
 
 
 def _layout_page(request, sections, rev, customised, **extra):
@@ -259,7 +263,7 @@ def home_layout(request):
             new = layout_store.RESET
         else:
             try:
-                new = _parse_layout(request.POST.get("layout", ""), sections)
+                new = _parse_layout(request.POST.get("layout", ""), sections, value)
             except SectionError as exc:
                 return _layout_page(request, sections, rev, value is not None, has_errors=True,
                                     error=exc.message, status=400)

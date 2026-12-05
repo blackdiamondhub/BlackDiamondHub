@@ -347,9 +347,26 @@
             suppressNative(el);
             open(el);
         } else if (field) {
-            close();
+            closeAfterTap(field);
         }
     }, true);
+
+    // A tap outside closes the keyboard once the tap has landed (its click), not
+    // as the finger goes down: closing gives the page its room back and moves
+    // things (the home screen's edit bar sits just above the keyboard), and the
+    // click would then land on whatever moved under the finger.
+    function closeAfterTap(was) {
+        let t = 0;
+        function done() {
+            clearTimeout(t);
+            window.removeEventListener('click', done, true);
+            window.removeEventListener('pointercancel', done, true);
+            if (field === was) close();
+        }
+        window.addEventListener('click', done, true);
+        window.addEventListener('pointercancel', done, true);
+        t = setTimeout(done, 800);
+    }
 
     // Moving focus between fields (e.g. a page's own Tab handling) while open.
     document.addEventListener('focusin', (e) => {

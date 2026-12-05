@@ -9,11 +9,13 @@ import time
 
 from django.contrib.auth.models import User
 from django.test import tag
+from selenium.webdriver.common.actions.action_builder import ActionBuilder
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 
 from BlackDiamondHub.tests import FULL_HOMEPAGE
+from hub.modes import tiles_for_mode
 from hub_settings.models import AppSetting
 from tests.selenium_helpers import SeleniumTestCase, login_via_browser, wait_for_paint
 
@@ -443,7 +445,209 @@ class HomeSectionsUiTest(SeleniumTestCase):
         cell = self.first_tile("lodge")
         add = next(r for r in self.move_rows(cell) if "he-row-add" in r.get_attribute("class"))
         self.assertFalse(add.is_enabled())
-        self.assertIn("at most 12", add.text)
+        self.assertEqual(add.text.strip(), "At most 12 sections")
+        pill = self.browser.find_element(By.CSS_SELECTOR, ".he-pill-add")
+        self.assertEqual(pill.text.strip(), "At most 12 sections")
         self.js("document.querySelector('.he-scrim').dispatchEvent(new PointerEvent('pointerdown', {bubbles: true}))")
+        # Asked anyway (a key, a script): the neutral tone, not a warning.
+        self.js("document.querySelector('.he-pill-add').disabled = false")
+        self.js("document.querySelector('.he-pill-add').click()")
+        self.assertEqual(self.toast(), ["tone-info", "There can be at most 12 sections."])
         self.done()
         self.assertEqual(len(stored_groups()), 12)
+
+    # --- with the wall keyboard open; names that can't be used; the phone -------------------
+
+    def toast(self):
+        """The toast showing now: [its tone class, its text]."""
+        return WebDriverWait(self.browser, 5).until(lambda d: d.execute_script(
+            "const t = [...document.querySelectorAll('.bdh-toast')].pop();"
+            "return t ? [[...t.classList].find(c => c.startsWith('tone-')), t.textContent.trim()] : null;"))
+
+    def no_toast(self):
+        return not self.js("return document.querySelectorAll('.bdh-toast').length")
+
+    def open_rename(self, key):
+        """Tap section ``key``'s name, reaching it as a person would (its pill on the wall)."""
+        title = self.title(key)
+        r = self.js("return arguments[0].getBoundingClientRect().toJSON()", title)
+        if self.js("return innerWidth") > 600:
+            if r["left"] < 0 or r["right"] > self.js("return innerWidth"):
+                self.browser.find_element(By.CSS_SELECTOR, f'.he-pills button[data-key="{key}"]').click()
+                WebDriverWait(self.browser, 5).until(lambda d: d.execute_script(
+                    "const r = arguments[0].getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth;", title))
+                self.settle()
+        else:
+            self.scroll_to(title)
+        title.click()
+        return self.card()
+
+    def test_the_wall_keyboard_leaves_the_names_and_the_edit_bar_in_view(self):
+        AppSetting.objects.filter(key="home_layout").delete()
+        self.home(WALL, keyboard=True)
+        self.js("hubEdit._enter()")
+        self.wait_editing(True)
+        self.add_button().click()  # a short new section at the end
+        self.card().find_element(By.CSS_SELECTOR, ".he-rename-in").send_keys(Keys.ENTER)
+        self.no_card()
+        frame_bottom = self.js("return document.querySelector('.content-wrapper').getBoundingClientRect().bottom")
+        for key in self.keys():
+            with self.subTest(key=key):
+                self.open_rename(key)
+                self.go_key()
+                self.settle()
+                kb_top = self.js("return document.querySelector('.hub-kb').getBoundingClientRect().top")
+                self.assertLess(kb_top, 1080)
+                # The frame ends at the keyboard: the tiles give up the room.
+                self.assertLessEqual(self.js(
+                    "return document.querySelector('.content-wrapper').getBoundingClientRect().bottom"), kb_top + 1)
+                # Every name box and the card sit wholly below the 62 px top bar.
+                tops = self.js("return [...document.querySelectorAll('.hub-pane:not([hidden]) .hub-pane-title')]"
+                               ".filter(t => t.getClientRects().length)"
+                               ".map(t => [t.closest('.hub-pane').dataset.group, t.getBoundingClientRect().top])")
+                for group, top in tops:
+                    self.assertGreaterEqual(top, 62, group)
+                card = self.js("return arguments[0].getBoundingClientRect().toJSON()", self.card())
+                self.assertGreaterEqual(card["top"], 62)
+                self.assertLessEqual(card["bottom"], kb_top)
+                # The card sits over its own section's name (fitted after the sections shrank).
+                head = self.js("return arguments[0].querySelector('h2').getBoundingClientRect().toJSON()", self.pane(key))
+                self.assertLessEqual(card["left"], head["left"] + 1, key)
+                self.assertGreater(card["right"], head["left"] + 40, key)
+                self.assertLessEqual(card["right"], 1920)
+                # Every edit bar button that's in view is above the keyboard and takes a tap.
+                found = self.js(
+                    "const kb = arguments[0], out = [];"
+                    "for (const b of document.querySelectorAll('.he-bar button')) {"
+                    "  if (!b.getClientRects().length) continue;"
+                    "  const r = b.getBoundingClientRect(), strip = b.closest('.he-pills');"
+                    "  if (strip) { const s = strip.getBoundingClientRect();"
+                    "    if (r.left < s.left || r.right > s.right) continue; }"
+                    "  const x = r.left + r.width / 2, y = r.top + r.height / 2, hit = document.elementFromPoint(x, y);"
+                    "  out.push([b.textContent.trim(), r.bottom <= kb, !!hit && b.contains(hit)]);"
+                    "} return out;", kb_top)
+                labels = [f[0] for f in found]
+                for want in ("Undo", "Cancel", "Done"):
+                    self.assertIn(want, labels)
+                for label, above, tappable in found:
+                    self.assertTrue(above, f"{label} is under the keyboard")
+                    self.assertTrue(tappable, f"{label} is covered")
+                self.card().find_element(By.CSS_SELECTOR, ".he-rename-in").send_keys(Keys.ESCAPE)
+                self.no_card()
+        # Closed, the tiles get their room back.
+        self.assertEqual(self.js("return document.querySelector('.content-wrapper').getBoundingClientRect().bottom"),
+                         frame_bottom)
+
+    def test_a_name_the_server_refuses_says_why(self):
+        """The page compares names loosely (no casefold); the server's refusal is shown as what it is."""
+        AppSetting.objects.filter(key="home_layout").delete()
+        self.home(WALL)
+        self.js("hubEdit._enter()")
+        self.wait_editing(True)
+        for key, name in (("lodge", "Straße"), ("more", "STRASSE")):
+            self.open_rename(key)
+            self.type_name(name)
+            self.assertEqual(self.error(), "")
+            self.card().find_element(By.CSS_SELECTOR, ".he-rename-in").send_keys(Keys.ENTER)
+            self.no_card()
+        saves = self.js("return window.__saves.length")
+        self.bar_button("Done").click()
+        WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return window.__saves.length") > saves)
+        self.assertEqual(self.js("return window.__saves")[-1][1], 400)
+        self.assertEqual(self.toast()[1], DUP.format("Straße"))
+        self.assertTrue(self.js("return document.body.classList.contains('hub-editing')"))
+        self.assertFalse(AppSetting.objects.filter(key="home_layout").exists())
+
+    def test_a_name_that_cannot_be_used_is_put_back_and_says_why(self):
+        for size in (WALL, PHONE):
+            with self.subTest(size=size):
+                AppSetting.objects.filter(key="home_layout").delete()
+                wall = size is WALL
+                self.home(size, keyboard=wall)
+                self.js("hubEdit._enter()")
+                self.wait_editing(True)
+                inside = self.shown_title("lodge")
+                outside = self.shown_title("mountain")
+                # A tap outside with another section's name.
+                self.open_rename("lodge")
+                self.type_name(" " + outside.lower())
+                self.js("document.querySelector('.bdh-toasts') && document.querySelector('.bdh-toasts').replaceChildren()")
+                spot = self.js("const r = document.querySelector('.he-rename').getBoundingClientRect();"
+                               "return [Math.round(r.left + 20), Math.round(r.bottom + 30)]")
+                tap = ActionBuilder(self.browser)
+                tap.pointer_action.move_to_location(*spot)
+                tap.pointer_action.click()
+                tap.perform()
+                self.no_card()
+                self.assertEqual(self.shown_title("lodge"), inside)
+                self.assertEqual(self.toast(), [
+                    "tone-info", f"Kept the name \u201c{inside}\u201d: there\u2019s already a section called \u201c{outside}\u201d."])
+                self.assertFalse(self.browser.find_elements(By.CSS_SELECTOR, ".he-menu"))
+                # The bar's Done with no name: put back, said, and edit mode ends (nothing changed).
+                self.open_rename("lodge")
+                self.type_name("")
+                self.bar_button("Done").click()
+                self.wait_editing(False)
+                self.assertEqual(self.shown_title("lodge"), inside)
+                self.assertEqual(self.toast(), ["tone-info", f"Kept the name \u201c{inside}\u201d: a section needs a name."])
+                # Esc stays silent.
+                self.js("hubEdit._enter()")
+                self.wait_editing(True)
+                self.js("document.querySelector('.bdh-toasts') && document.querySelector('.bdh-toasts').replaceChildren()")
+                self.open_rename("lodge")
+                self.type_name("")
+                self.card().find_element(By.CSS_SELECTOR, ".he-rename-in").send_keys(Keys.ESCAPE)
+                self.no_card()
+                time.sleep(0.3)
+                self.assertTrue(self.no_toast())
+                self.bar_button("Cancel").click()
+                self.wait_editing(False)
+
+    def test_on_a_phone_the_name_goes_to_the_top_before_the_keyboard(self):
+        AppSetting.objects.filter(key="home_layout").delete()
+        self.home(PHONE)
+        self.js("hubEdit._enter()")
+        self.wait_editing(True)
+        keys = self.keys()
+        for key in (keys[len(keys) // 2], keys[-1]):
+            with self.subTest(key=key):
+                # The page scrolls on the body (base.html), not the window: start from the top.
+                self.js("document.body.scrollTop = 0; document.scrollingElement.scrollTop = 0;")
+                self.settle()
+                self.open_rename(key)
+                self.settle()
+                card = self.js("return arguments[0].getBoundingClientRect().toJSON()", self.card())
+                self.assertGreaterEqual(card["top"], 62, key)
+                # Just under the top bar (scroll_to left it mid-screen), clear of the keyboard.
+                self.assertLessEqual(card["top"], 110, key)
+                self.assertLessEqual(card["bottom"], 480, key)
+                self.card().find_element(By.CSS_SELECTOR, ".he-rename-in").send_keys(Keys.ESCAPE)
+                self.no_card()
+                self.assertEqual(self.js("return document.getElementById('hub-sections').style.paddingBottom"), "")
+
+    def test_removing_a_section_whose_only_tile_is_not_drawn(self):
+        """After a reload, a section holding only the hidden lodge card can go; the card goes home."""
+        from hub import layout_store
+        from hub.home_edit import model
+
+        for size in (WALL, PHONE):
+            with self.subTest(size=size):
+                AppSetting.objects.filter(key="home_layout").delete()
+                groups = model({})["groups"]
+                for g in groups:
+                    g["tiles"] = [t for t in g["tiles"] if t["id"] != "hub:lodge"]
+                groups.append({"key": "g-lodge", "title": "Lodge card", "tiles": [{"id": "hub:lodge", "size": "l"}]})
+                layout_store.write(layout_store.NONE, {"groups": groups})
+                self.home(size)
+                self.assertFalse(self.browser.find_elements(By.CSS_SELECTOR, '[data-tile-id="hub:lodge"]'))
+                self.js("hubEdit._enter()")
+                self.wait_editing(True)
+                rm = self.pane("g-lodge").find_element(By.CSS_SELECTOR, ".he-empty .he-rm")
+                self.scroll_to(rm)
+                rm.click()
+                WebDriverWait(self.browser, 5).until(lambda d: not d.find_elements(By.ID, "hub-pane-g-lodge"))
+                self.done()
+                self.assertNotIn("g-lodge", [g["key"] for g in stored_groups()])
+                placed = {t["id"]: key for key, _t, items in
+                          tiles_for_mode(None, include_empty=True, layout={"groups": stored_groups()}) for t in items}
+                self.assertEqual(placed["hub:lodge"], "lodge")

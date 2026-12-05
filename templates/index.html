@@ -72,12 +72,14 @@
     .va-tog[data-busy] { opacity: .6; }
     .va-tog[hidden] { display: none; }
 
-    /* The panorama: one row of section panes that scrolls sideways under the mountains. */
+    /* The panorama: one row of section panes that scrolls sideways under the mountains.
+       With the hub keyboard open (--hub-kb-h, keyboard.js) the frame ends at the
+       keyboard's top: the tiles shrink, the names and the edit bar stay in view. */
     body.hub-home .content-wrapper {
         --gap: 14px; --head: 96px; --bar: 96px;
-        --cell: min(180px, (100vh - 62px - var(--head) - var(--bar) - 16px - 3 * var(--gap)) / 4);
+        --cell: min(180px, (100vh - 62px - var(--hub-kb-h, 0px) - var(--head) - var(--bar) - 16px - 3 * var(--gap)) / 4);
         position: relative;
-        height: calc(100vh - 62px);
+        height: calc(100vh - 62px - var(--hub-kb-h, 0px));
         /* clip, not hidden: a hidden box can still be scrolled (focus, select, scrollIntoView),
            which slid the edit bar and section names off the wall screen. */
         overflow: hidden;

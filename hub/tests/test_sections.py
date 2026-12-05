@@ -14,6 +14,7 @@ from django.utils.html import escape
 
 from hub import layout_store, sections
 from hub.modes import layout_groups, tiles_for_mode
+from hub.plugins import PluginSpec, Tile
 from hub_settings import store as hub_store
 from hub_settings.models import AppSetting
 
@@ -58,7 +59,7 @@ class RulesTests(SimpleTestCase):
                 self.assertEqual(self.broken(groups).code, code)
         self.assertEqual(self.broken([]).code, "shape")
         self.assertEqual(self.broken(secs(*BUILTIN, ("more", "Again"))).code, "shape")
-        self.assertEqual(self.broken(cases["duplicate"]).message, "There's already a section called “More”.")
+        self.assertEqual(self.broken(cases["duplicate"]).message, "There’s already a section called “More”.")
 
     def test_the_limits_themselves_are_allowed(self):
         sections.check(secs(("g-a", "x" * 40), *BUILTIN))
@@ -261,12 +262,37 @@ class StoredLayoutTests(SimpleTestCase):
         self.assertEqual(len({sections.same(t) for t in titles}), len(titles))
         sections.check([{"key": g["key"], "title": g["title"]} for g in got])
 
-    def test_too_many_drops_sections_people_made_never_a_built_in(self):
+    def test_too_many_drops_empty_sections_people_made_never_a_built_in(self):
         mine = [{"key": f"g-{i}", "title": f"S{i}", "tiles": []} for i in range(14)]
         got = layout_groups({"groups": mine})
         self.assertEqual(len(got), sections.MAX_SECTIONS)
         self.assertTrue({"mountain", "lodge", "more"} <= {g["key"] for g in got})
         sections.check([{"key": g["key"], "title": g["title"]} for g in got])
+
+    def test_too_many_never_drops_a_section_with_tiles(self):
+        # Empty ones go first (the last ones made); then the layout may stay past the limit.
+        full = [{"key": f"g-{i}", "title": f"S{i}", "tiles": [{"id": f"x:{i}", "size": "m"}]} for i in range(12)]
+        empty = [{"key": "g-e1", "title": "E1", "tiles": []}, {"key": "g-e2", "title": "E2", "tiles": []}]
+        got = layout_groups({"groups": full[:6] + empty + full[6:]})
+        self.assertEqual([g["key"] for g in got], [g["key"] for g in full] + ["mountain", "lodge", "more"])
+        stored = [g["key"] for g in got]
+        sections.check([{"key": g["key"], "title": g["title"]} for g in got], stored_keys=stored)
+        with self.assertRaises(sections.SectionError) as cm:
+            sections.check([{"key": g["key"], "title": g["title"]} for g in got] + [{"key": "g-new", "title": "New"}],
+                           stored_keys=stored)
+        self.assertEqual(cm.exception.code, "too_many")
+
+    def test_unposted_tiles_go_back_to_their_stored_place_or_their_default_section(self):
+        stored = [{"key": "more", "title": "More", "tiles": [{"id": "a", "size": "s"}, {"id": "b", "size": "l"}]},
+                  {"key": "g-x", "title": "Mine", "tiles": [{"id": "c", "size": "s"}]}]
+        saving = [{"key": "more", "title": "More", "tiles": [{"id": "b", "size": "m"}]}]
+        got = sections.keep_unposted(saving, stored, keep={"a", "c"})
+        # a keeps its index and size; c's section is gone, so it's left to its default section.
+        self.assertEqual(got, [{"key": "more", "title": "More",
+                                "tiles": [{"id": "a", "size": "s"}, {"id": "b", "size": "m"}]}])
+        # Only what's in keep comes back, and never twice.
+        self.assertEqual(sections.keep_unposted([{"key": "more", "title": "More", "tiles": []}], stored, set()),
+                         [{"key": "more", "title": "More", "tiles": []}])
 
     def test_long_names_are_cut_to_the_limit(self):
         got = layout_groups({"groups": [{"key": "more", "title": "x" * 60, "tiles": []}]})
@@ -293,3 +319,206 @@ class SettingsPageTests(TestCase):
         # The page says "section", never the old word, in anything it shows.
         shown = re.sub(r"<[^>]+>", " ", re.sub(r"<script.*?</script>|<style.*?</style>", "", page, flags=re.S))
         self.assertNotRegex(shown, r"(?i)\bgroups?\b")
+        # It makes a "New section" (the home screen's word), and its errors carry the icon, not a typed sign.
+        self.assertIn("New section</button>", page)
+        self.assertNotIn("Add section", page)
+        self.assertNotIn("\\u26a0", page)
+        self.assertNotIn("\u26a0", page)
+
+
+MANY_NAMES = ("hub_settings_location", "hub_settings_home", "hub_settings_quick", "hub_settings_ha",
+              "hub_settings_speech", "hub_settings_phone", "hub_settings_assistant", "hub_settings_prefs",
+              "hub_settings_apps", "hub_settings_guests", "hub_settings_push", "hub_settings_occupancy")
+MANY = PluginSpec(id="many", app="many", tiles=tuple(
+    Tile(title=f"T{i}", url_name=name, icon="wifi/hub/icon.svg", section="more") for i, name in enumerate(MANY_NAMES)))
+
+
+class _Paths:
+    """Save through the home screen API or Settings → Home layout, from what's stored now."""
+
+    def setUp(self):
+        hub_store.clear()
+        self.addCleanup(hub_store.clear)
+        self.client.force_login(User.objects.create_user("admin", password="pw", is_staff=True))
+
+    def state(self):
+        return self.client.get(URL).json()
+
+    def stored(self):
+        return AppSetting.objects.get(app_id="hub", key="home_layout").value
+
+    def save(self, path, edit, undrawn=None):
+        state = self.state()
+        groups = [{"key": g["key"], "title": g["title"], "tiles": [dict(t) for t in g["tiles"]]}
+                  for g in state["layout"]["groups"]]
+        edit(groups)
+        if path == "home":
+            body = {"rev": state["rev"], "known": state["known"], "groups": groups}
+            if undrawn is not None:
+                body["undrawn"] = undrawn
+            return self.client.post(URL, json.dumps(body), content_type="application/json")
+        return self.client.post(SETTINGS, {"rev": state["rev"], "layout": json.dumps({"groups": groups})})
+
+    def placed(self):
+        """Every tile's section and size as the home screen draws the stored layout."""
+        return {t["id"]: (key, t["size"]) for key, _title, items in
+                tiles_for_mode(None, include_empty=True, layout=self.stored()) for t in items}
+
+
+@override_settings(HUB_PLUGINS=(MANY,))
+class OverTheLimitTests(_Paths, TestCase):
+    """An older layout at the limit, whose built-ins come back, loses no section and still saves.
+
+    The class of bug: restoring the built-ins pushed it past 12 and the upgrade
+    dropped the last sections people made, tiles and all.
+    """
+
+    def legacy(self):
+        mine = [{"key": f"g-{i}", "title": f"Mine {i}", "tiles": [{"id": f"many:{name}", "size": "s"}]}
+                for i, name in enumerate(MANY_NAMES)]
+        layout_store.write(layout_store.NONE, {"groups": mine})
+        return mine
+
+    def assert_all_there(self, mine):
+        placed = self.placed()
+        for group in mine:
+            self.assertEqual(placed[group["tiles"][0]["id"]], (group["key"], "s"))
+
+    def test_the_upgrade_keeps_every_populated_section(self):
+        mine = self.legacy()
+        got = layout_groups(self.stored())
+        self.assertEqual([g["key"] for g in got], [g["key"] for g in mine] + ["mountain", "lodge", "more"])
+        self.assertEqual(len(self.state()["layout"]["groups"]), 15)
+        self.assert_all_there(mine)
+
+    def test_a_later_save_keeps_them_on_both_paths_but_adds_none(self):
+        for path in ("home", "settings"):
+            with self.subTest(path):
+                AppSetting.objects.all().delete()
+                hub_store.clear()
+                mine = self.legacy()
+                response = self.save(path, lambda g: g[0].update(title="Renamed"))
+                self.assertIn(response.status_code, (200, 302), response.content)
+                self.assertEqual(len(self.stored()["groups"]), 15)
+                self.assertEqual(self.stored()["groups"][0]["title"], "Renamed")
+                self.assert_all_there(mine)
+                # The limit still stops a new section...
+                response = self.save(path, lambda g: g.append({"key": "g-new", "title": "One more", "tiles": []}))
+                self.assertEqual(response.status_code, 400)
+                if path == "home":
+                    self.assertEqual(response.json()["reason"], "too_many")
+                else:
+                    self.assertContains(response, "There can be at most 12 sections.", status_code=400)
+                self.assertNotIn("g-new", [g["key"] for g in self.stored()["groups"]])
+
+                # ...but one can still go (its tile moved out first).
+                def drop_first(g):
+                    g[1]["tiles"] += g[0]["tiles"]
+                    del g[0]
+                response = self.save(path, drop_first)
+                self.assertIn(response.status_code, (200, 302), response.content)
+                self.assertEqual(len(self.stored()["groups"]), 14)
+
+
+@override_settings(HUB_PLUGINS=PLUGINS)
+class UndrawnTilesTests(_Paths, TestCase):
+    """A tile the page didn't draw (the lodge card with nothing to show) is never missing.
+
+    The class of bug: removing a section whose only tile the page hadn't drawn
+    was refused as ``missing_tile``, so the section could never go.
+    """
+
+    def mine(self, tiles):
+        state = self.state()
+        groups = [{"key": g["key"], "title": g["title"], "tiles": [t for t in g["tiles"]
+                                                                   if t["id"] not in {x["id"] for x in tiles}]}
+                  for g in state["layout"]["groups"]]
+        groups.append({"key": "g-x", "title": "Mine", "tiles": tiles})
+        layout_store.write(state["rev"], {"groups": groups})
+
+    def drop_mine(self, groups):
+        mine = [g for g in groups if g["key"] == "g-x"][0]
+        groups.remove(mine)
+        return mine["tiles"]
+
+    def test_removing_a_section_holding_only_an_undrawn_tile(self):
+        self.mine([{"id": "hub:lodge", "size": "l"}])
+        # After a reload: the page didn't draw the lodge card, so it posts the section's removal without it.
+        response = self.save("home", self.drop_mine, undrawn=["hub:lodge"])
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertNotIn("g-x", [g["key"] for g in self.stored()["groups"]])
+        self.assertEqual(self.placed()["hub:lodge"][0], "lodge")
+
+    def test_any_undrawn_tile_goes_back_to_its_default_section(self):
+        self.mine([{"id": "wifi:hub_settings_location", "size": "s"}, {"id": "hub:lodge", "size": "l"}])
+        response = self.save("home", self.drop_mine, undrawn=["wifi:hub_settings_location", "hub:lodge"])
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(self.placed()["wifi:hub_settings_location"][0], "more")
+        self.assertEqual(self.placed()["hub:lodge"][0], "lodge")
+
+    def test_an_undrawn_tile_whose_section_stays_keeps_its_place_and_size(self):
+        self.mine([{"id": "hub:lodge", "size": "s"}, {"id": "wifi:hub_settings_location", "size": "m"}])
+
+        def leave_out(groups):
+            [g for g in groups if g["key"] == "g-x"][0]["tiles"] = [{"id": "wifi:hub_settings_location", "size": "m"}]
+        response = self.save("home", leave_out, undrawn=["hub:lodge"])
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual([g for g in self.stored()["groups"] if g["key"] == "g-x"][0]["tiles"],
+                         [{"id": "hub:lodge", "size": "s"}, {"id": "wifi:hub_settings_location", "size": "m"}])
+
+    def test_a_drawn_tile_left_out_is_still_missing(self):
+        self.mine([{"id": "wifi:hub_settings_location", "size": "s"}])
+        for undrawn in (None, [], ["hub:lodge"], ["not:known"]):
+            with self.subTest(undrawn=undrawn):
+                response = self.save("home", self.drop_mine, undrawn=undrawn)
+                self.assertEqual(response.json()["code"], "missing_tile")
+        self.assertIn("g-x", [g["key"] for g in self.stored()["groups"]])
+
+    def test_undrawn_must_be_a_list_of_ids(self):
+        for bad in ("hub:lodge", [1], [""], {"hub:lodge": 1}):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.save("home", lambda g: None, undrawn=bad).json()["code"], "bad_shape")
+
+
+@override_settings(HUB_PLUGINS=PLUGINS)
+class SettingsKeepsUnpostedTilesTests(_Paths, TestCase):
+    """Settings keeps the place and size of a known tile it didn't post, like the home screen.
+
+    The class of bug: a tile missing from Settings' form lost its section and
+    size (it fell back to its default), where the home screen API kept them.
+    """
+
+    def setUp(self):
+        super().setUp()
+        state = self.state()
+        groups = [{"key": g["key"], "title": g["title"],
+                   "tiles": [t for t in g["tiles"] if t["id"] != "wifi:hub_settings_location"]}
+                  for g in state["layout"]["groups"]]
+        groups.append({"key": "g-x", "title": "Mine", "tiles": [{"id": "wifi:hub_settings_location", "size": "s"}]})
+        layout_store.write(state["rev"], {"groups": groups})
+
+    def without(self, groups, tile_id):
+        for g in groups:
+            g["tiles"] = [t for t in g["tiles"] if t["id"] != tile_id]
+
+    def test_leaving_a_tile_out_keeps_its_section_and_size(self):
+        response = self.save("settings", lambda g: self.without(g, "wifi:hub_settings_location"))
+        self.assertIn(response.status_code, (200, 302), response.content)
+        self.assertEqual(self.placed()["wifi:hub_settings_location"], ("g-x", "s"))
+
+    def test_moving_a_tile_moves_it(self):
+        def move(groups):
+            self.without(groups, "wifi:hub_settings_location")
+            [g for g in groups if g["key"] == "more"][0]["tiles"].insert(0, {"id": "wifi:hub_settings_location",
+                                                                             "size": "l"})
+        response = self.save("settings", move)
+        self.assertIn(response.status_code, (200, 302), response.content)
+        self.assertEqual(self.placed()["wifi:hub_settings_location"], ("more", "l"))
+
+    def test_a_left_out_tile_whose_section_was_removed_goes_to_its_default(self):
+        def drop(groups):
+            self.without(groups, "wifi:hub_settings_location")
+            groups[:] = [g for g in groups if g["key"] != "g-x"]
+        response = self.save("settings", drop)
+        self.assertIn(response.status_code, (200, 302), response.content)
+        self.assertEqual(self.placed()["wifi:hub_settings_location"][0], "more")

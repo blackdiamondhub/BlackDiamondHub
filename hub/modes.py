@@ -71,7 +71,7 @@ def plugins():
     return local + remote_specs(spec.id for spec in local)
 
 
-SIZES = ("s", "m", "l")
+SIZES = sections.SIZES
 
 # The home layout (tile order and size per section), saved from Settings.
 LAYOUT_APP, LAYOUT_KEY = "hub", "home_layout"
@@ -109,7 +109,9 @@ def layout_groups(layout=None):
     Without a saved layout these are the app sections, titled by the site.
     Whatever is stored, the result keeps the :mod:`hub.sections` rules: the
     built-in sections are always there (missing ones are added at the end),
-    there are at most ``MAX_GROUPS`` and names are tidy, short and unique.
+    there are at most ``MAX_GROUPS`` unless dropping empty ones you made isn't
+    enough (sections with tiles are never dropped) and names are tidy, short
+    and unique.
     """
     layout = home_layout() if layout is None else layout
     if not isinstance(layout, dict):
@@ -130,9 +132,14 @@ def layout_groups(layout=None):
                        "tiles": [e for e in tiles if isinstance(e, dict)] if isinstance(tiles, list) else []})
         seen.add(key)
     groups += [{"key": key, "title": title, "tiles": []} for key, title in titles.items() if key not in seen]
-    # Too many: drop the last sections a person made, never a built-in.
+    # Too many: drop the last empty sections a person made. A section with
+    # tiles is never dropped (an older layout that got its built-ins back may
+    # go past the limit; hub.sections stops it adding more), nor a built-in.
     while len(groups) > MAX_GROUPS:
-        groups.pop(max(i for i, g in enumerate(groups) if g["key"] not in titles))
+        empty = [i for i, g in enumerate(groups) if g["key"] not in titles and not g["tiles"]]
+        if not empty:
+            break
+        groups.pop(empty[-1])
     names = set()
     for group in groups:
         base = group["title"] or titles.get(group["key"], "Section")

@@ -13,11 +13,15 @@ checks it in this order:
 2. every posted id was on the page (else 400 ``unknown_tile``);
 3. posted ids that are no longer installed are dropped (listed in ``removed``);
 4. every tile on the page that is still installed is posted exactly once (else
-   400 ``missing_tile``);
+   400 ``missing_tile``); a known tile the page lists in ``undrawn`` (it
+   didn't draw it, like the lodge card with nothing to show) may be left out:
+   it keeps its stored place, or goes back to its default section if that
+   section is gone;
 5. tiles installed since the page was rendered aren't posted; they keep their
    default place (listed in ``added``);
 6. the sections keep the rules in :mod:`hub.sections`, which Settings → Home
-   layout checks too: built-ins all there, at most 12, names non-blank, short
+   layout checks too: built-ins all there, at most 12 (an older layout past
+   that keeps its sections but can't add one), names non-blank, short
    and unique (else 400 ``sections`` with the rule broken as ``reason`` and a
    message as ``detail``). Sections may be renamed, added and removed; the
    page moves a removed section's tiles out first (step 4), and tiles it
@@ -134,11 +138,19 @@ def _parse(body):
             seen.add(tile_id)
             entries.append({"id": tile_id, "size": size})
         out.append({"key": group["key"], "title": title, "tiles": entries})
-    return rev, known, out
+    undrawn = body.get("undrawn", [])
+    if not isinstance(undrawn, list) or len(undrawn) > MAX_TILES or not all(
+            isinstance(i, str) and 0 < len(i) <= MAX_ID for i in undrawn):
+        raise Invalid("bad_shape", "undrawn")
+    return rev, known, out, set(undrawn)
 
 
-def build(groups, known, stored):
+def build(groups, known, stored, undrawn=()):
     """Steps 2-6: the layout value to save from posted ``groups``, given ``stored``.
+
+    ``undrawn`` are the known tiles the page didn't draw (the lodge card
+    without a card to show): one it didn't post isn't missing, it keeps its
+    stored place or goes back to its default section.
 
     Returns ``(value, removed, added)``; raises :class:`Invalid`.
     """
@@ -148,33 +160,26 @@ def build(groups, known, stored):
         raise Invalid("unknown_tile", ", ".join(unknown))
     installed = visible_ids()
     removed = sorted(p for p in posted if p not in installed)
-    missing = sorted((known & installed) - set(posted))
+    missing = sorted((known & installed) - set(posted) - set(undrawn))
     if missing:
         raise Invalid("missing_tile", ", ".join(missing))
     added = sorted(installed - known)
-    stored_groups = {g["key"]: g for g in layout_groups(stored or {})}
+    stored_groups = layout_groups(stored or {})
+    by_key = {g["key"]: g for g in stored_groups}
     # A section posted without a name (an older page) keeps the stored one.
     named = [{"key": g["key"], "title": g["title"] if g["title"] is not None
-              else stored_groups.get(g["key"], {}).get("title")} for g in groups]
+              else by_key.get(g["key"], {}).get("title")} for g in groups]
     try:
-        titles = sections.check(named)
+        titles = sections.check(named, stored_keys=by_key)
     except sections.SectionError as exc:
         if exc.code == "shape":
             raise Invalid("bad_shape", "section key") from None
         raise Invalid("sections", exc.message, reason=exc.code) from None
-    everything, kept = _all_ids(), set(posted) - set(removed)
-    out = []
-    for mine, title in zip(groups, titles):
-        tiles = [t for t in mine["tiles"] if t["id"] in installed]
-        # Tiles this page didn't show (another mode's, or saved elsewhere since)
-        # keep their stored place in the section with the same key.
-        theirs = stored_groups.get(mine["key"], {"tiles": []})
-        for index, entry in enumerate(theirs["tiles"]):
-            tile_id = entry.get("id")
-            if (isinstance(tile_id, str) and tile_id in everything and tile_id not in kept
-                    and entry.get("size") in SIZES and all(t["id"] != tile_id for t in tiles)):
-                tiles.insert(min(index, len(tiles)), {"id": tile_id, "size": entry["size"]})
-        out.append({"key": mine["key"], "title": title, "tiles": tiles})
+    out = [{"key": mine["key"], "title": title, "tiles": [t for t in mine["tiles"] if t["id"] in installed]}
+           for mine, title in zip(groups, titles)]
+    # Tiles this page didn't post (another mode's, one it didn't draw, or saved
+    # elsewhere since) keep their stored place in the section with the same key.
+    sections.keep_unposted(out, stored_groups, _all_ids() - (set(posted) - set(removed)))
     return {"groups": out}, removed, added
 
 
@@ -197,13 +202,13 @@ def layout_api(request):
         value, rev = layout_store.read()
         return JsonResponse(_state(value, rev))
     try:
-        rev, known_token, groups = _parse(_body(request))
+        rev, known_token, groups, undrawn = _parse(_body(request))
         known = _load_known(known_token)
         result = {}
 
         def value(current):
             # Under the layout lock: build from what is stored now.
-            out, result["removed"], result["added"] = build(groups, known, current)
+            out, result["removed"], result["added"] = build(groups, known, current, known & undrawn)
             result["value"] = out
             return out
 

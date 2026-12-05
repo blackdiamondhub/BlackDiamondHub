@@ -97,6 +97,7 @@ body.he-static.hub-editing .he-glyph {
     background: rgba(12, 18, 30, .35); color: #8fa3bd; font-size: 20px; line-height: 1.35; text-align: center;
 }
 .he-empty-title { font-size: 26px; color: #eef3fa; }
+body.he-kb .he-empty-sub { display: none; }
 .he-empty-sub b { font-weight: 600; color: #c3d0e0; }
 .he-empty.is-over { border-color: var(--acc, #5ba4e6); color: var(--fg, #eef3fa); }
 .he-rm {
@@ -117,7 +118,7 @@ body.hub-editing .hub-pane-title:focus-visible { outline: 3px solid #5ba4e6; out
 .hub-pane h2.he-lift-head { position: relative; z-index: 1072; }
 /* The rename card over the name: the field, the check, and why a name can't be used. */
 .he-rename {
-    position: absolute; z-index: 6; top: 0; left: -18px; width: max(calc(100% + 36px), 640px); max-width: calc(100vw - 32px);
+    position: absolute; z-index: 6; top: 8px; left: -18px; width: max(calc(100% + 36px), 640px); max-width: calc(100vw - 32px);
     padding: 8px; background: #16223a; border: 2px solid #5ba4e6; border-radius: 16px; box-shadow: 0 16px 40px rgba(0, 0, 0, .45);
 }
 .he-rename-row { display: flex; align-items: center; gap: 12px; }
