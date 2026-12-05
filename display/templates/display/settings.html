@@ -177,12 +177,17 @@
         background: rgba(13, 20, 32, .45); border-color: rgba(255, 255, 255, .22);
         -webkit-backdrop-filter: blur(7px) saturate(160%); backdrop-filter: blur(7px) saturate(160%);
     }
-    /* On the wall display, preview the kiosk's tinted tiles (index.html). */
-    html.bdh-kiosk .dsp-mini:not(.tiles-solid), html.bdh-kiosk .dsp-sw:not(.tiles-solid) {
-        --glass: linear-gradient(135deg, rgba(12, 18, 30, .42), rgba(12, 18, 30, .36));
+    /* On the wall display, preview the kiosk's tinted tiles (index.html); the
+       alphas follow the dim slider (kioskTint below). */
+    html.bdh-kiosk {
+        --kt-light: {{ kiosk_tint.light }}; --kt-dark: {{ kiosk_tint.dark }};
+        --kt-dark-tiles: {{ kiosk_tint.dark_tiles }}; --kt-nav: {{ kiosk_tint.nav }};
     }
-    html.bdh-kiosk .dsp-mini.tiles-dark, html.bdh-kiosk .dsp-sw.tiles-dark { --glass: rgba(16, 24, 38, .72); }
-    html.bdh-kiosk .dsp-mini:not(.tiles-solid) .bar { background: rgba(13, 20, 32, .70); }
+    html.bdh-kiosk .dsp-mini:not(.tiles-solid), html.bdh-kiosk .dsp-sw:not(.tiles-solid) {
+        --glass: linear-gradient(135deg, rgba(12, 18, 30, var(--kt-dark)), rgba(12, 18, 30, var(--kt-light)));
+    }
+    html.bdh-kiosk .dsp-mini.tiles-dark, html.bdh-kiosk .dsp-sw.tiles-dark { --glass: rgba(16, 24, 38, var(--kt-dark-tiles)); }
+    html.bdh-kiosk .dsp-mini:not(.tiles-solid) .bar { background: rgba(13, 20, 32, var(--kt-nav)); }
     html.bdh-kiosk .dsp-mini.tiles-dark .bar { background: rgba(13, 20, 32, .85); }
     @media (max-width: 1100px) { .dsp, .dsp-bg { grid-template-columns: 1fr; } }
     @media (max-width: 760px) { .dsp-src, .dsp-dates { grid-template-columns: 1fr 1fr; } }
@@ -619,6 +624,16 @@ document.addEventListener('DOMContentLoaded', () => {
         const tilesBox = document.getElementById('dsp-tiles');
         if (url) tilesBox.style.setProperty('--sw-pic', 'linear-gradient(rgba(0,0,0,' + dim.value / 100 + '), rgba(0,0,0,' + dim.value / 100 + ')), url("' + url + '")');
         else tilesBox.style.removeProperty('--sw-pic');
+        const kt = kioskTint(+dim.value), root = document.documentElement.style;
+        root.setProperty('--kt-light', kt.light); root.setProperty('--kt-dark', kt.dark);
+        root.setProperty('--kt-dark-tiles', kt.darkTiles); root.setProperty('--kt-nav', kt.nav);
+    }
+    // display.views.kiosk_tint, for the preview while the slider moves.
+    function kioskTint(dimPct) {
+        const d = Math.max(0, Math.min(80, dimPct)) / 100;
+        const a = Math.max(.48, Math.ceil(+((1 - .286 / (1 - d)) * 100).toFixed(6)) / 100);
+        const f = x => x.toFixed(2);
+        return {light: f(a), dark: f(Math.min(a + .06, .8)), darkTiles: f(Math.max(.72, a)), nav: f(Math.max(.72, a))};
     }
     document.querySelectorAll('input[name="home_bg"], input[name="home_tiles"]').forEach(r => r.addEventListener('change', paintMini));
     dim.addEventListener('input', paintMini);

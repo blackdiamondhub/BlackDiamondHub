@@ -37,7 +37,8 @@
         /* No live blur on the BDH Display: every backdrop-filter costs the
            kiosk's GPU half its frame rate (#473). Frosted surfaces there get a
            flat tint instead; phones and browsers keep the blur. */
-        html.bdh-kiosk *, html.bdh-kiosk *::before, html.bdh-kiosk *::after {
+        html.bdh-kiosk *, html.bdh-kiosk *::before, html.bdh-kiosk *::after,
+        html.bdh-kiosk *::backdrop {
             -webkit-backdrop-filter: none !important; backdrop-filter: none !important;
         }
 

@@ -494,13 +494,17 @@
         -webkit-backdrop-filter: blur(20px) saturate(160%); backdrop-filter: blur(20px) saturate(160%);
     }
     /* The wall display has no blur (base.html): a flat navy tint keeps text
-       readable over the sharp picture; edges and shadows stay. */
+       readable over the sharp picture; edges and shadows stay. The tint gets
+       darker as the home dim gets lighter (display.views.kiosk_tint), so the
+       first paint is already right. */
+    {% with k=hub_theme.kiosk %}
     html.bdh-kiosk body.hub-home:not(.tiles-solid) {
-        --glass: linear-gradient(135deg, rgba(12, 18, 30, .42), rgba(12, 18, 30, .36));
+        --glass: linear-gradient(135deg, rgba(12, 18, 30, {{ k.dark }}), rgba(12, 18, 30, {{ k.light }}));
     }
-    html.bdh-kiosk body.hub-home.tiles-dark { --glass: rgba(16, 24, 38, .72); }
-    html.bdh-kiosk body.hub-home:not(.tiles-solid) .navbar.bg-dark { background: rgba(13, 20, 32, .70) !important; }
+    html.bdh-kiosk body.hub-home.tiles-dark { --glass: rgba(16, 24, 38, {{ k.dark_tiles }}); }
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .navbar.bg-dark { background: rgba(13, 20, 32, {{ k.nav }}) !important; }
     html.bdh-kiosk body.hub-home.tiles-dark .navbar.bg-dark { background: rgba(13, 20, 32, .85) !important; }
+    {% endwith %}
 </style>
 {% endblock %}
 
