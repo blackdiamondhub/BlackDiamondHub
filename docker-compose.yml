@@ -98,6 +98,9 @@ services:
       # (this host's LAN IP:8555; bootstrap.sh fills it in).
       BDH_GO2RTC_CANDIDATES: ${BDH_GO2RTC_CANDIDATES:-}
       BDH_CATALOG_URL: ${BDH_CATALOG_URL:-https://raw.githubusercontent.com/blackdiamondhub/bdh-app-catalog/main/catalog.json}
+      # The supervisor starts the bdh-gateway container and the firewall helper
+      # from this image; keep it the same as `image:` above so a pin covers them too.
+      BDH_SUPERVISOR_IMAGE: ghcr.io/blackdiamondhub/bdh-supervisor:${BDH_SUPERVISOR_TAG:-latest}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - bdh-supervisor-socket:/run/bdh-supervisor
