@@ -17,8 +17,7 @@
 <div class="hst-head">
     <div>
         <h2>Voice assistant</h2>
-        <p>Turn the voice assistant on or off. Off, it stops listening for {% if wake %}“{{ wake }}”{% else %}its wake word{% endif %}.
-           Other apps that use the microphone (camera talk-back) keep working.</p>
+        <p>Turn the voice assistant on or off.{% if wake %} Off, it stops listening for “{{ wake }}”. Camera talk-back still works.{% else %} Camera talk-back still works even when it's off.{% endif %}</p>
     </div>
 </div>
 <section class="hst-card">

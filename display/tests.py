@@ -28,6 +28,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 from broker.tests.base import open_to_guests
 from hub.plugins import PluginSpec
 from hub_settings import store
+from tests.phone_layout import check_layout
 from tests.selenium_helpers import SeleniumTestCase, login_via_browser
 from . import catalog, connect, views
 from hub_settings.models import AppSetting
@@ -1289,7 +1290,11 @@ class DisplaySettingsSeleniumTest(SeleniumTestCase):
         self.assertTrue(b.execute_script(f"return {scrollers}.some(e => e.scrollHeight > e.clientHeight)"))
         self.assertEqual(b.execute_script(f"return {scrollers}.map(e => e.offsetWidth - e.clientWidth)"), [0, 0])
         hint = (By.CSS_SELECTOR, "body > .hub-scroll-hint")  # the page's (the sidebar has its own)
-        WebDriverWait(b, 5).until(lambda d: "on" in d.find_element(*hint).get_attribute("class").split())
+        WebDriverWait(b, 5).until(lambda d: d.find_elements(*hint))
+        # #484: up only where it covers nothing (this page has no free room at
+        # 1280 px, so the cut-off row is the cue); never over text or a control.
+        b.execute_async_script("const d = arguments[0]; requestAnimationFrame(() => requestAnimationFrame(d))")
+        self.assertEqual([c for c in check_layout(b)["covered"] if "hub-scroll-hint" in c], [])
         b.execute_script(f"{scrollers}.forEach(e => e.scrollTop = e.scrollHeight)")
         WebDriverWait(b, 5).until(lambda d: "on" not in d.find_element(*hint).get_attribute("class").split())
 

@@ -34,7 +34,7 @@
     .hub-clock small { font-size: 13px; font-weight: 600; color: var(--mut); margin-left: 3px; letter-spacing: .05em; }
     .hub-date { font-size: 17px; color: var(--mut); }
     .hub-dot { color: #5d6e82; }
-    .unit-seg { display: inline-flex; padding: 3px; border-radius: 999px; cursor: pointer;
+    .unit-seg { display: inline-flex; align-items: center; min-height: 48px; padding: 3px; border-radius: 999px; cursor: pointer;
                 background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.14); }
     .unit-seg span { color: var(--mut); font-weight: 600; font-size: 14px; padding: 6px 13px; border-radius: 999px; transition: background .2s, color .2s; }
     .unit-seg[data-unit="C"] .u-c, .unit-seg[data-unit="F"] .u-f { background: var(--acc); color: #0c1622; }
@@ -54,18 +54,20 @@
     .va-tog[data-on="false"] .va-off { display: inline; }
     .va-tog[data-on="false"] .va-sw { background: #5a6878; }
     .va-tog[data-on="false"] .va-sw::after { left: 3px; }
-    /* Phones: the bar has no room for the switch next to the clock, °C/°F and
-       sign-in, so it gets its own row under them (the pill itself is unchanged
-       apart from the "Listening for" line; its label names the wake word). */
+    /* Phones: the bar has no room for the switch next to the clock and sign-in,
+       so the switch and °C/°F get a row of their own under them (the pill itself
+       is unchanged apart from the "Listening for" line; its label names the wake
+       word). The script under the bar moves both after sign-in there, so Tab
+       follows the rows. */
     @media (max-width: 600px) {
         .va-tog .va-text small { display: none !important; }
-        body.hub-home .navbar > .container-fluid { flex-wrap: wrap; row-gap: 0; }
+        body.hub-home .navbar > .container-fluid { flex-wrap: wrap; row-gap: 0; column-gap: 8px; padding: 0; }
         body.hub-home .navbar-extras { display: contents; }
         body.hub-home .hub-dt { margin-right: auto; }
         body.hub-home .navbar:has(.va-tog:not([hidden])) > .container-fluid::after { content: ""; order: 9; flex: 0 0 100%; height: 0; }
-        body.hub-home .va-tog { order: 10; margin: 6px 0 0; }
-        body.hub-home .unit-seg { min-height: 44px; align-items: center; }
-        body.hub-home .navhub-lodge { min-height: 44px; }
+        body.hub-home .va-tog { order: 10; margin: 6px 0 0; padding: 0 12px; }
+        body.hub-home .navbar:has(.va-tog:not([hidden])) .unit-seg { order: 11; margin: 6px 0 0 auto; }
+        body.hub-home .unit-seg span { padding: 6px 10px; }
     }
     .va-tog[data-busy] { opacity: .6; }
     .va-tog[hidden] { display: none; }
@@ -504,7 +506,7 @@
     {% if hub_assistant %}
     <button type="button" class="va-tog" id="va-tog" data-on="{{ hub_assistant.enabled|yesno:'true,false' }}"
             data-url="{% url 'hub_assistant' %}" data-wake="{{ hub_wake }}" onclick="toggleAssistant()"
-            aria-pressed="{{ hub_assistant.enabled|yesno:'false,true' }}"
+            role="switch" aria-checked="{{ hub_assistant.enabled|yesno:'true,false' }}"
             aria-label="{% if hub_assistant.enabled %}Voice assistant on{% if hub_wake %}, listening for “{{ hub_wake }}”{% endif %}. Tap to turn it off{% else %}Voice assistant off. Tap to turn it on{% endif %}">
         <i class="fas fa-microphone va-on" aria-hidden="true"></i><i class="fas fa-microphone-slash va-off" aria-hidden="true"></i>
         <span class="va-text">Voice assistant
@@ -1442,6 +1444,23 @@
         }
         measure();
     })();
+
+    // Phones: the voice switch and °C/°F sit on a row under sign-in, so they
+    // move there in the page too and Tab (and a screen reader) meets them last.
+    (function () {
+        var sw = document.getElementById('va-tog'), unit = document.querySelector('.navbar .unit-seg');
+        var row = document.querySelector('nav.navbar > .container-fluid');
+        if (!sw || !unit || !row || !window.matchMedia) return;
+        var home = document.createComment('va-tog'), mq = window.matchMedia('(max-width: 600px)');
+        sw.parentNode.insertBefore(home, sw);
+        function put() {
+            if (mq.matches && !sw.hidden) { row.appendChild(sw); row.appendChild(unit); }
+            else { home.parentNode.insertBefore(sw, home.nextSibling); sw.parentNode.insertBefore(unit, sw.nextSibling); }
+        }
+        if (mq.addEventListener) mq.addEventListener('change', put); else mq.addListener(put);
+        window.hubHeaderRows = put;
+        put();
+    })();
 </script>
 
 <script>
@@ -1508,10 +1527,11 @@
         var btn = document.getElementById('va-tog');
         if (!btn) return;
         btn.hidden = !a;
+        if (window.hubHeaderRows) window.hubHeaderRows();
         if (!a) return;
         var on = !!a.enabled;
         btn.dataset.on = on ? 'true' : 'false';
-        btn.setAttribute('aria-pressed', on ? 'false' : 'true');
+        btn.setAttribute('aria-checked', on ? 'true' : 'false');
         // The label names the wake word: on phones the "Listening for" line is hidden.
         var wake = btn.getAttribute('data-wake');
         btn.setAttribute('aria-label', on ? 'Voice assistant on' + (wake ? ', listening for \u201c' + wake + '\u201d' : '') + '. Tap to turn it off'
