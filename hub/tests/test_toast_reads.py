@@ -14,14 +14,15 @@ with a selector containing ``bdh-toast`` (the toast, its text or button, or the
 - an expected condition on one element, ``EC.*_element_located((By.X, sel))``,
   ``element_to_be_clickable(...)``, through ``WebDriverWait(...).until(...)``;
 - one item of ``find_elements(...)`` or of an ``*_all_elements_located`` wait
-  (``[i]``, ``next(...)``, a ``for`` or comprehension variable);
+  (``[i]``, ``next(...)``, a ``for`` variable);
 - any of these through a local name, a walrus, or a lambda passed to ``until``.
 
 ``sel`` is a string literal or a name bound to one, or to a ``(By.X, sel)`` tuple,
 anywhere in the file. Not tracked: elements returned by ``execute_script``,
-helpers in other files, and attributes or containers. Reads that don't depend on
-the fade pass: ``get_attribute(...)`` (class, role, ...), counting toasts or
-checking there is none, and ``textContent`` read in JS.
+helpers in other files, and attributes or containers. Passing: ``get_attribute(...)``
+(class, role, ...), counting toasts or checking there is none, ``textContent`` read
+in JS, and plural reads that collect every toast's text
+(``[e.text for e in find_elements(...)]``), which tests poll in a wait.
 """
 
 import ast
@@ -129,7 +130,11 @@ class _Scan:
             elif isinstance(n, (ast.For, ast.AsyncFor)) and isinstance(n.target, ast.Name):
                 env[n.target.id] = ONE if self.kind(n.iter, env) == MANY else None
             elif isinstance(n, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
-                self.bind_comprehension(n, env)
+                # A comprehension reads every toast into a collection: a plural read, not flagged.
+                # Picking one out of it (next(...), [i]) is flagged where that happens, via kind().
+                for gen in n.generators:
+                    if isinstance(gen.target, ast.Name):
+                        env[gen.target.id] = None
             elif (isinstance(n, ast.Attribute) and n.attr == "text" and isinstance(n.ctx, ast.Load)
                     and self.kind(n.value, env) == ONE):
                 found.append(n)
@@ -189,7 +194,6 @@ class ToastReadTests(SimpleTestCase):
             "def t(b):\n"
             "    for el in b.find_elements(By.CLASS_NAME, 'bdh-toast'):\n"
             "        print(el.text)\n",
-            "[t.text for t in b.find_elements(By.CSS_SELECTOR, '.bdh-toast')]\n",
             "next(t for t in b.find_elements(By.CSS_SELECTOR, '.bdh-toast') if t).text\n",
             "WebDriverWait(b, 3).until(EC.visibility_of_element_located((By.CLASS_NAME, 'bdh-toast'))).text\n",
             "WebDriverWait(b, 3).until(EC.presence_of_all_elements_located((By.CSS_SELECTOR, '.bdh-toast')))[0].text\n",
@@ -209,6 +213,11 @@ class ToastReadTests(SimpleTestCase):
             "len(b.find_elements(By.CSS_SELECTOR, '.bdh-toast'))\n",
             "b.execute_script(\"return document.querySelector('.bdh-toast').textContent\")\n",
             "b.find_element(By.CSS_SELECTOR, '.bdh-sheet').text\n",
+            # Plural reads: every toast's text, polled by the caller's wait.
+            "def toasts(self):\n"
+            "    return [e.text for e in self.browser.find_elements(By.CSS_SELECTOR, '.bdh-toast-text')]\n",
+            "self.wait(lambda d: any('Saved' in t for t in\n"
+            "                        [e.text for e in d.find_elements(By.CSS_SELECTOR, '.bdh-toast-text')]))\n",
             "def t(b):\n"
             "    toast = b.find_element(By.CSS_SELECTOR, '.bdh-toast')\n"
             "    toast = shown_toast(b)\n"
