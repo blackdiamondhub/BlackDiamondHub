@@ -434,7 +434,7 @@ class AlertsJsPathTests(SimpleTestCase):
         if not shutil.which("node"):
             self.skipTest("node is not installed")
 
-    def shown(self, messages):
+    def run_harness(self, messages):
         import json
         import subprocess
         from pathlib import Path
@@ -444,6 +444,16 @@ class AlertsJsPathTests(SimpleTestCase):
                               str(here.parents[1] / "static" / "hub" / "alerts.js")],
                              input=json.dumps(messages), capture_output=True, text=True, timeout=30, check=True)
         return json.loads(out.stdout)
+
+    def shown(self, messages):
+        return self.run_harness(messages)["src"]
+
+    def test_editing_hears_of_an_alert_before_its_frame_and_after_it_closes(self):
+        # Home screen editing saves and steps aside on bdh:alert-show, so it
+        # has to come before the pop-up paints; bdh:alert-close after it goes.
+        msgs = [{"type": "alert", "app": "cams", "key": "k1", "title": "t", "embed_url": "/apps/cams/_bare/door/"}]
+        log = self.run_harness(msgs)["log"]
+        self.assertEqual(log, ["bdh:alert-show", "frame", "bdh:alert-close"])
 
     def test_hostile_pages_never_open(self):
         from broker.tests.test_paths import HOSTILE

@@ -4,6 +4,7 @@ from social_django.utils import load_strategy
 from social_core.backends.spotify import SpotifyOAuth2
 
 from display.views import home_theme
+from hub import home_edit, layout_store
 from hub.modes import current_stay, resolve_mode, tiles_for_mode, welcome
 from hub.plugins import GUEST
 from hub.guest_access import view_signature
@@ -36,8 +37,16 @@ def _empty_home(mode, sections, card):
 def landing_page(request):
     mode = resolve_mode(request)
     card = lodge_card(mode)
+    edit = None
+    if home_edit.can_edit(request.user):
+        # One read of the layout: the tiles and the editor's starting point match.
+        value, rev = layout_store.read()
+        sections = tiles_for_mode(mode, layout=value or {})
+        edit = home_edit.page_context(request, value, rev)
+    else:
+        sections = tiles_for_mode(mode)
     stay = current_stay(request)
-    sections = _guest_sections(mode, tiles_for_mode(mode), card)
+    sections = _guest_sections(mode, sections, card)
 
     def holding(kind):
         return next((key for key, _, tiles in sections if any(t['kind'] == kind for t in tiles)), None)
@@ -62,6 +71,8 @@ def landing_page(request):
         'hub_wake': assistant_switch.wake_phrase(),
         # What this viewer may see; the page drops tiles when it changes (#469).
         'hub_view_sig': view_signature(mode),
+        # Press-and-hold editing; None for anyone but an admin (no edit code is sent).
+        'hub_edit': edit,
     }
     return render(request, 'index.html', context)
 

@@ -359,6 +359,10 @@
         color: var(--dim, #6f86a3); padding: 6px 10px 2px;
     }
     .hub-pop .hub-quick-btn { justify-content: flex-start; background: var(--card2, #1d2b45); }
+    body.theme-night .hub-pop { background: #1e160e; border-color: #4a3826; }
+    /* A long press belongs to the hub: no link callout, no text selection, no image drag. */
+    .hub-cell { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+    .hub-cell img { -webkit-user-drag: none; }
     .hub-nav {
         margin-left: auto; display: flex; gap: 6px; flex-shrink: 0;
         background: var(--card); border: 1px solid var(--line); border-radius: 30px; padding: 6px;
@@ -522,18 +526,18 @@
 <div class="hub-view" id="hub-view">
 <main class="hub-sections" id="hub-sections">
     {% for key, title, tiles in hub_sections %}
-    <section class="hub-pane hub-section-{{ key }}" id="hub-pane-{{ key }}" data-label="{{ title }}">
+    <section class="hub-pane hub-section-{{ key }}" id="hub-pane-{{ key }}" data-label="{{ title }}" data-group="{{ key }}">
         <h2>{{ title }}
             {% if hub_welcome and key == hub_welcome_key %}<span class="hub-pane-sub hub-welcome">Welcome{% if hub_welcome.guest %}, {{ hub_welcome.guest }}{% endif %}{% if hub_welcome.checkout %} · Checkout {{ hub_welcome.checkout }}{% endif %}</span>{% endif %}
         </h2>
         <div class="hub-tiles">
             {% for tile in tiles %}
             {% if tile.kind == 'lodge' %}
-            <div class="hub-cell hub-lodge hub-tile-{{ tile.size }}" id="hub-card-slot" hidden></div>
+            <div class="hub-cell hub-lodge hub-tile-{{ tile.size }}" id="hub-card-slot" data-tile-id="{{ tile.id }}" data-size="{{ tile.size }}" hidden></div>
             {% else %}
-            <a class="hub-cell hub-tile hub-tile-{{ tile.size }}" href="{{ tile.url }}" data-plugin="{{ tile.plugin }}">
+            <a class="hub-cell hub-tile hub-tile-{{ tile.size }}" href="{{ tile.url }}" data-plugin="{{ tile.plugin }}" data-tile-id="{{ tile.id }}" data-size="{{ tile.size }}" draggable="false">
                 <span class="hub-tile-in">
-                    <img src="{{ tile.icon|tile_icon_inline }}" alt=""{% if tile.icon_on %} data-icon="{{ tile.icon|tile_icon_inline }}" data-icon-on="{{ tile.icon_on|tile_icon_inline }}"{% endif %}>
+                    <img src="{{ tile.icon|tile_icon_inline }}" alt="" draggable="false"{% if tile.icon_on %} data-icon="{{ tile.icon|tile_icon_inline }}" data-icon-on="{{ tile.icon_on|tile_icon_inline }}"{% endif %}>
                     <span class="hub-tile-txt">
                         <span class="hub-tile-title">{{ tile.title }}</span>
                         <span class="hub-tile-sub" data-subtitle="{{ tile.subtitle }}">{{ tile.subtitle }}</span>
@@ -601,6 +605,17 @@
         return {
             add: function (nodes) { Array.prototype.forEach.call(nodes, add); },
             refresh: function () { document.querySelectorAll('.hub-mq-host').forEach(run); },
+            // Edit mode stops the scrolling text so the wiggle has the frames.
+            pause: function () {
+                document.querySelectorAll('.hub-mq-host').forEach(function (n) {
+                    if (n._mq) n._mq.forEach(function (a) { a.pause(); });
+                });
+            },
+            resume: function () {
+                document.querySelectorAll('.hub-mq-host').forEach(function (n) {
+                    if (n._mq) n._mq.forEach(function (a) { a.play(); });
+                });
+            },
         };
     })();
 
@@ -1151,21 +1166,64 @@
             schedule(d.refreshing ? Math.min(ms, REFRESH_MS) : ms);
         }
 
+        var held = false, heldData = null;
+        function show(d) {
+            apply(d);
+            if ('card' in d) renderCard(d.card);
+            if ('assistant' in d) showAssistant(d.assistant);
+        }
+
+        // Signed in or out, or a stay started or ended: the tiles and welcome card differ.
+        // Never under someone editing the home screen or a pop-up.
+        var reloading = false;
+        function reloadForMode() {
+            if (reloading) return;
+            reloading = true;
+            if (window.hubEdit) { hubEdit.requestReload(); return; }
+            if (window.BDHAlerts && BDHAlerts.isOpen && BDHAlerts.isOpen()) {
+                document.addEventListener('bdh:alert-close', function () { window.location.reload(); }, { once: true });
+                return;
+            }
+            window.location.reload();
+        }
+
         function refresh() {
             fetch(STATUS_URL, { credentials: 'same-origin' })
                 .then(function (r) { return r.ok ? r.json() : null; })
                 .then(function (d) {
                     if (!d) { schedule(POLL_MS); return; }
-                    // Signed in or out, or a stay started or ended: the tiles and welcome card differ.
+                    if (window.hubEdit) hubEdit.statusSeen(d);
                     if ((d.mode && d.mode !== HUB_MODE) || ('stay' in d && d.stay !== HUB_STAY)) {
-                        window.location.reload(); return;
+                        reloadForMode();
+                        schedule(POLL_MS);
+                        return;
                     }
-                    apply(d);
-                    if ('card' in d) renderCard(d.card);
-                    if ('assistant' in d) showAssistant(d.assistant);
+                    // While the home screen is being edited, keep the latest for later.
+                    if (held) { heldData = d; schedule(POLL_MS); return; }
+                    show(d);
                 })
                 .catch(function () { schedule(POLL_MS); });
         }
+
+        window.hubHome = {
+            // Draw a tile's live status again (after its size changed).
+            rerender: function (tile) {
+                tile.removeAttribute('data-rows-key');
+                tile.removeAttribute('data-readings-key');
+                tile.querySelectorAll('[data-rows-key],[data-readings-key]').forEach(function (n) {
+                    n.removeAttribute('data-rows-key');
+                    n.removeAttribute('data-readings-key');
+                });
+                applyStatus(lastStatus);
+            },
+            hold: function (on) {
+                held = !!on;
+                if (held || !heldData) return;
+                var d = heldData;
+                heldData = null;
+                show(d);
+            },
+        };
 
         // The page arrives with status and shortcuts; polling keeps them current.
         apply(JSON.parse(document.getElementById('hub-home-data').textContent));
@@ -1200,7 +1258,12 @@
             waiting = setInterval(function () {
                 var open = window.BDHAlerts && window.BDHAlerts.isOpen && window.BDHAlerts.isOpen();
                 if (open || Date.now() - lastTouch < IDLE_MS) return;
+                // Never under someone editing the home screen (#471): its menu,
+                // edit mode or a save still out. Then the editor reloads the page
+                // itself, once nothing it guards is left.
+                if (window.hubEdit && window.hubEdit.busy()) return;
                 clearInterval(waiting);
+                if (window.hubEdit) { window.hubEdit.requestReload(); return; }
                 window.location.reload();
             }, 1000);
         }
@@ -1305,26 +1368,35 @@
         var view = document.getElementById('hub-view');
         var sky = document.getElementById('hub-sky');
         var nav = document.getElementById('hub-nav');
-        var panes = Array.prototype.slice.call(document.querySelectorAll('.hub-pane'));
-        if (panes.length < 2) return;
-        var buttons = panes.map(function (pane) {
-            var b = document.createElement('button');
-            b.type = 'button';
-            b.textContent = pane.getAttribute('data-label');
-            b.addEventListener('click', function () {
-                view.scrollTo({ left: pane.offsetLeft - 40, behavior: 'smooth' });
+        var panes = [], buttons = [];
+        // Home screen editing adds and removes sections: build the pills again.
+        function rebuild() {
+            nav.textContent = '';
+            panes = Array.prototype.slice.call(document.querySelectorAll('.hub-pane:not([hidden])'));
+            buttons = [];
+            if (panes.length < 2) { nav.hidden = true; return; }
+            buttons = panes.map(function (pane) {
+                var b = document.createElement('button');
+                b.type = 'button';
+                b.textContent = pane.getAttribute('data-label');
+                b.addEventListener('click', function () {
+                    view.scrollTo({ left: pane.offsetLeft - 40, behavior: 'smooth' });
+                });
+                nav.appendChild(b);
+                return b;
             });
-            nav.appendChild(b);
-            return b;
-        });
+            update();
+        }
 
         var queued = false;
         function update() {
             queued = false;
+            if (panes.length < 2) return;
             // Every section already fits on screen: nothing to jump to.
             nav.hidden = view.scrollWidth <= view.clientWidth + 4;
             var x = view.scrollLeft;
-            if (sky) sky.style.transform = 'translateX(' + (-x * 0.35) + 'px)';
+            // Edit mode keeps the frames for the tiles.
+            if (sky && !document.body.classList.contains('hub-editing')) sky.style.transform = 'translateX(' + (-x * 0.35) + 'px)';
             var active = 0;
             if (x + view.clientWidth >= view.scrollWidth - 4) {
                 active = panes.length - 1;
@@ -1340,7 +1412,8 @@
         }, { passive: true });
         window.addEventListener('resize', update);
         window.addEventListener('load', update);
-        update();
+        window.hubPanorama = { rebuild: rebuild };
+        rebuild();
     })();
 </script>
 
@@ -1446,5 +1519,16 @@
         var btn = document.getElementById('va-tog');
         if (btn) showAssistant({ enabled: btn.dataset.on !== 'false' });
     })();
+
+    // A long press on a tile is the hub's, never the browser's link menu.
+    document.addEventListener('contextmenu', function (e) {
+        if (e.target.closest && e.target.closest('.hub-cell')) e.preventDefault();
+    });
 </script>
+{% if hub_edit %}
+{{ hub_edit|json_script:"hub-edit-data" }}
+<link rel="stylesheet" href="{% static 'hub/home_edit.css' %}">
+<script src="{% static 'hub/hold.js' %}" defer></script>
+<script src="{% static 'hub/home_edit.js' %}" defer></script>
+{% endif %}
 {% endblock %}

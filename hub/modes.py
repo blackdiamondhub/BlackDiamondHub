@@ -110,6 +110,8 @@ def layout_groups(layout=None):
     Without a saved layout these are the app sections, titled by the site.
     """
     layout = home_layout() if layout is None else layout
+    if not isinstance(layout, dict):
+        layout = {}
     titles = section_titles()
     raw = layout.get("groups")
     if not isinstance(raw, list):
@@ -182,15 +184,16 @@ def arrange(items, saved):
     return items
 
 
-def tiles_for_mode(mode=None, include_empty=False):
+def tiles_for_mode(mode=None, include_empty=False, layout=None):
     """Return [(group_key, group_title, [tile dicts])], laid out as saved.
 
     With ``mode`` None every tile is included (the layout settings page).
     A tile the layout doesn't place goes in the group named after its app
     section, or the last group if that one was removed. Groups with nothing
-    to show are left out unless ``include_empty``.
+    to show are left out unless ``include_empty``. ``layout`` is a saved
+    layout value to use instead of the stored one (a snapshot).
     """
-    groups = layout_groups()
+    groups = layout_groups(layout)
     placed = {}
     for group in groups:
         for entry in group["tiles"]:

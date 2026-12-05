@@ -1,10 +1,12 @@
 from django.urls import path
 
-from . import feedback, remote, views
+from . import feedback, home_edit, remote, views
 
 urlpatterns = [
     path("status/", views.home_status, name="hub_status"),
     path("view/", views.view, name="hub_view"),
+    path("home/layout/", home_edit.layout_api, name="hub_home_layout"),
+    path("home/uninstall/<str:app_id>/", home_edit.uninstall_api, name="hub_home_uninstall"),
     path("clock/", views.clock, name="hub_clock"),
     path("shortcut/<slug:plugin>/<slug:shortcut>/", views.run_shortcut, name="hub_shortcut"),
     path("action/<slug:plugin>/", views.run_action, name="hub_action"),

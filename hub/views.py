@@ -56,9 +56,12 @@ def home_status(request):
     from .guest_access import view_signature
 
     mode = resolve_mode(request)
+    user = request.user
     return JsonResponse({"mode": mode, "stay": stay_key(request)["hub_stay_key"](),
                          "card": status.lodge_card(mode), **home_data(mode),
-                         "assistant": assistant_switch.for_page(), "view": view_signature(mode)})
+                         "assistant": assistant_switch.for_page(), "view": view_signature(mode),
+                         # Home screen editing stops (and the page reloads) when this turns false.
+                         "can_edit": bool(user.is_authenticated and user.is_active and user.is_staff)})
 
 
 @require_GET

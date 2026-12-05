@@ -18,7 +18,7 @@ from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.http import require_POST
 
-from broker import catalog, contracts, grants, jobs, services, shares, supervisor
+from broker import catalog, contracts, grants, jobs, leases, services, shares, supervisor
 from broker.models import AppInstall, AuditEntry, ShareBlob, ShareGrant
 from hub.modes import plugins
 
@@ -405,7 +405,10 @@ def store_app(request, app_id):
         except (catalog.CatalogError, services.ServiceError, supervisor.SupervisorError) as exc:
             messages.error(request, f"Couldn't install: {exc}")
             return redirect("hub_settings_store_app", app_id)
-        jobs.start(app_id, "Installing", services.finish, app_id, record.install_attempt)
+        # finish adopts the lease install handed off, so nothing can uninstall
+        # or update the app between the two.
+        jobs.start(app_id, "Installing", services.finish, app_id, record.install_attempt,
+                   lease_token=getattr(record, "lease_token", None))
         return redirect("hub_settings_app_manage", app_id)
     meta = _meta(app_id, data)
     return _render(request, "hub_settings/store_app.html", "apps", app=meta, app_id=app_id,
@@ -438,7 +441,7 @@ def _record(app_id):
 def _heal(record, live):
     """Finish an install the hub lost track of (it restarted mid-install)."""
     if (not record.enabled and live.get("status") == "installed" and not jobs.running(record.app_id)
-            and not jobs.get(record.app_id)):
+            and not jobs.get(record.app_id) and not leases.busy(record.app_id)):
         jobs.start(record.app_id, "Finishing install", services.finish, record.app_id, record.install_attempt)
 
 
@@ -694,19 +697,40 @@ def manage_permissions(request, app_id):
     return saved_redirect(request, reverse("hub_settings_app_manage", args=[app_id]))
 
 
+def uninstall_app(app_id, purge):
+    """Uninstall container app ``app_id``: the one path for Settings → Apps and the home screen's hold menu.
+
+    Everything is checked again under the app's lease, just before anything is
+    touched: raises ``services.Busy`` while a job runs for the app here or its
+    lease is held anywhere (an install, update or another uninstall), and
+    ``services.NotEligible`` if it is no longer an installed container app.
+    """
+    if jobs.running(app_id):
+        raise services.Busy(app_id, "update")
+
+    def eligible(record):
+        if record is None or not record.is_container:
+            raise services.NotEligible(f"{app_id} isn't an installed container app")
+        if jobs.running(app_id):  # a job started while we took the lease
+            raise services.Busy(app_id, "update")
+
+    result = services.uninstall(app_id, purge=purge, eligible=eligible)
+    jobs.clear(app_id)
+    return result
+
+
 @staff_page
 @require_POST
 def manage_uninstall(request, app_id):
     _record(app_id)
-    if jobs.running(app_id):
+    try:
+        uninstall_app(app_id, purge=request.POST.get("purge") == "on")
+    except services.Busy:
         messages.error(request, "Wait for the current job to finish first.")
         return _back(app_id)
-    try:
-        services.uninstall(app_id, purge=request.POST.get("purge") == "on")
     except (services.ServiceError, supervisor.SupervisorError) as exc:
         messages.error(request, f"Couldn't uninstall: {exc}")
         return _back(app_id)
-    jobs.clear(app_id)
     messages.success(request, "Uninstalled.")
     return redirect("hub_settings_apps")
 

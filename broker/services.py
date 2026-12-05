@@ -16,7 +16,9 @@ from django.db import transaction
 from django.utils import timezone
 from packaging.version import InvalidVersion, Version
 
-from . import catalog, contracts, remote, supervisor
+from . import catalog, contracts, leases, remote, supervisor
+from .errors import ServiceError
+from .leases import Busy
 from .models import AppInstall, is_reserved
 from .tokens import token_for
 
@@ -31,10 +33,6 @@ BRAND_KEYS = ("name", "subtitle")
 
 # Tests replace this.
 sleep = time.sleep
-
-
-class ServiceError(Exception):
-    pass
 
 
 class InstallFailed(ServiceError):
@@ -154,6 +152,7 @@ def wait_installed(app_id, timeout=INSTALL_TIMEOUT):
             raise InstallFailed(f"{app_id} install failed: {view.get('error') or 'unknown error'}")
         if time.monotonic() >= deadline:
             raise ServiceError(f"{app_id} is still {view.get('status')} after {int(timeout)}s")
+        leases.beat()
         sleep(POLL)
 
 
@@ -168,9 +167,11 @@ def _apply_view(install, view, attempt):
         fields["memory_mb"] = view["memory_mb"]
     # A conditional update, not save(): a finish for an older attempt mustn't
     # overwrite what a newer install or update wrote (so no post_save either:
-    # installs_changed is called by hand).
-    written = AppInstall.objects.filter(pk=install.pk, install_attempt=attempt).update(
-        updated=timezone.now(), **fields)
+    # installs_changed is called by hand). Fenced: a holder that was taken
+    # over must not change the app.
+    with leases.fence():
+        written = AppInstall.objects.filter(pk=install.pk, install_attempt=attempt).update(
+            updated=timezone.now(), **fields)
     if not written:
         log.info("%s: install attempt %s was superseded; not finishing it", install.app_id, attempt)
         return False
@@ -189,8 +190,9 @@ def _load_manifest(install, tries=MANIFEST_TRIES, attempt=None):
     try:
         for n in range(tries):
             try:
-                supervisor.start(install.app_id, wait=True)
-                remote.fetch_manifest(install, attempt=attempt)
+                with leases.fence():  # the manifest is saved on the record
+                    supervisor.start(install.app_id, wait=True)
+                    remote.fetch_manifest(install, attempt=attempt)
                 return VERIFIED
             except remote.Stale as exc:
                 log.info("%s", exc)
@@ -263,10 +265,24 @@ def install(app_id, version=None, *, network=None, allow_lan=None, approve=False
     if existing is not None:
         return update_to(app_id, version, approve=approve, network=network, allow_lan=allow_lan,
                          permissions=permissions, wait=wait, timeout=timeout)
+    with leases.held(app_id, "install") as lease:
+        if AppInstall.objects.filter(app_id=app_id).exists():  # installed while we waited
+            return update_to(app_id, version, approve=approve, network=network, allow_lan=allow_lan,
+                             permissions=permissions, wait=wait, timeout=timeout)
+        record = _install_new(app_id, version, network, allow_lan, permissions, show_to_guests)
+        if wait:
+            _finish(record, timeout)
+        else:
+            lease.hand_off()
+            record.lease_token = lease.token
+        return record
+
+
+def _install_new(app_id, version, network, allow_lan, permissions, show_to_guests=False):
     entry = _entry(app_id, version)
     want = requested(entry)
     approved = want["network"] if network is None else network
-    with transaction.atomic():
+    with leases.fence():
         key = AppInstall.cookie_key(app_id)
         clash = next((i.app_id for i in AppInstall.objects.select_for_update()
                       if AppInstall.cookie_key(i.app_id) == key), None)
@@ -282,13 +298,14 @@ def install(app_id, version=None, *, network=None, allow_lan=None, approve=False
             memory_mb=entry.get("memory_mb") if isinstance(entry.get("memory_mb"), int) else None)
         record.full_clean(exclude=["port"])
         record.save()
+    # The delete runs outside the failed block: inside it, the raise would roll it back.
     try:
-        _put(record, opt_in=show_to_guests)
+        with leases.fence():
+            _put(record, opt_in=show_to_guests)
     except supervisor.SupervisorError:
-        record.delete()
+        with leases.fence():
+            record.delete()
         raise
-    if wait:
-        _finish(record, timeout)
     return record
 
 
@@ -324,7 +341,22 @@ def update_to(app_id, version=None, *, approve=False, network=None, allow_lan=No
     (``allow_lan`` None keeps it) and granted permissions only change when a
     version asks for more and ``approve`` is given; approving a new ``lan``
     network is the admin's LAN grant.
+
+    Holds the app's lease (:mod:`broker.leases`); raises :class:`Busy` while
+    another install, update or uninstall of it runs.
     """
+    with leases.held(app_id, "update") as lease:
+        record = update_to_locked(app_id, version, approve=approve, network=network, allow_lan=allow_lan,
+                                  permissions=permissions, disable_autoupdate=disable_autoupdate,
+                                  wait=wait, timeout=timeout)
+        if not wait:
+            lease.hand_off()
+            record.lease_token = lease.token
+        return record
+
+
+def update_to_locked(app_id, version=None, *, approve=False, network=None, allow_lan=None, permissions=None,
+                     disable_autoupdate=False, wait=True, timeout=INSTALL_TIMEOUT):
     record = AppInstall.objects.get(app_id=app_id)
     if not record.is_container:
         raise ServiceError(f"{app_id} isn't a container app")
@@ -371,9 +403,10 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
                                             if p in want["permissions"])
     # The old manifest stays until the new version's is fetched: clearing it
     # took the app's pages down (404) for the whole update.
-    record.save()
     try:
-        _put(record)
+        with leases.fence():
+            record.save()
+            _put(record)
     except supervisor.SupervisorError:
         _restore(record, before, reput=False)
         raise
@@ -397,15 +430,17 @@ def _restore(record, before, *, reput):
     log.warning("%s: upgrade to %s failed; staying on %s", record.app_id, record.version, before["version"])
     for name, value in before.items():
         setattr(record, name, value)
-    record.save()
+    with leases.fence():
+        record.save()
+        if reput:
+            # Point the supervisor back at the version that is still installed,
+            # which clears its failed state without pulling anything.
+            try:
+                _put(record)
+            except supervisor.SupervisorError as exc:
+                log.warning("%s: couldn't point the supervisor back at %s: %s",
+                            record.app_id, record.version, exc)
     remote.installs_changed()
-    if reput:
-        # Point the supervisor back at the version that is still installed,
-        # which clears its failed state without pulling anything.
-        try:
-            _put(record)
-        except supervisor.SupervisorError as exc:
-            log.warning("%s: couldn't point the supervisor back at %s: %s", record.app_id, record.version, exc)
 
 
 def set_permissions(app_id, permissions):
@@ -431,12 +466,52 @@ def _reads_changed(shares, app_id, before):
 NOTHING_FOR_GUESTS = "{name} has nothing for guests, so it always needs sign-in."
 
 
-def finish(app_id, attempt=None, timeout=INSTALL_TIMEOUT):
+def finish(app_id, attempt=None, timeout=INSTALL_TIMEOUT, lease_token=None):
     """Finish an install or update started with ``wait=False``.
 
     ``attempt`` is the install attempt the caller started; when the app has
     been reinstalled or updated since, this does nothing.
+
+    Adopts the lease that install/update handed off (``lease_token``). Without
+    one it takes the lease like an install would, which is :class:`Busy` while
+    a handoff or any other lease is live, so a ``wait=False`` caller must pass
+    the token it was given. Every way the lease can go to
+    someone else (the handoff was taken over, a live lease is in the way, it
+    was taken over while finishing) ends in :func:`_lease_went`: SUPERSEDED
+    when a newer attempt is confirmed, quietly when the app is gone, the lease
+    error while this attempt is still the current one.
     """
+    try:
+        lease = leases.adopt(app_id, lease_token)
+    except leases.LeaseError as exc:
+        return _lease_went(app_id, attempt, exc)
+    try:
+        with leases.holding(lease):
+            return _finish_attempt(app_id, attempt, timeout)
+    except leases.Lost as exc:
+        return _lease_went(app_id, attempt, exc)
+
+
+def _lease_went(app_id, attempt, exc):
+    """``finish`` lost the lease (``exc``): settle this attempt's result or re-raise.
+
+    Reads the record as it is now and writes nothing to it: the attempt that
+    has the lease owns the record.
+    """
+    from . import jobs
+
+    record = AppInstall.objects.filter(app_id=app_id).first()
+    if record is None:
+        log.info("%s: uninstalled before its install attempt %s finished", app_id, attempt)
+        return None
+    if attempt is not None and str(record.install_attempt) != str(attempt):
+        log.info("%s: install attempt %s was superseded (%s); not finishing it", app_id, attempt, exc)
+        jobs.set_info(app_id, result=SUPERSEDED)
+        return record
+    raise exc
+
+
+def _finish_attempt(app_id, attempt, timeout):
     from . import jobs
 
     record = AppInstall.objects.filter(app_id=app_id).first()
@@ -456,7 +531,6 @@ def finish(app_id, attempt=None, timeout=INSTALL_TIMEOUT):
     if guest == "nothing":
         jobs.note(app_id, NOTHING_FOR_GUESTS.format(name=catalog.display_name(record)))
     return record
-
 
 def update_available(record, data=None):
     """The newest compatible catalog version newer than ``record``'s, or None."""
@@ -493,7 +567,8 @@ def pending_updates(data=None, *, only_auto=False):
 def update_all(*, only_auto=False, timeout=INSTALL_TIMEOUT):
     """Update every app with a newer version that needs no new approval.
 
-    Returns ``{app_id: "updated <v>" | "needs approval" | "failed: ..."}``.
+    Returns ``{app_id: "updated <v>" | "needs approval" | "busy" | "failed: ..."}``;
+    an app that is being installed, updated or uninstalled elsewhere is "busy".
     """
     results = {}
     for record, entry in pending_updates(only_auto=only_auto):
@@ -502,6 +577,10 @@ def update_all(*, only_auto=False, timeout=INSTALL_TIMEOUT):
             results[record.app_id] = f"updated {entry['version']}"
         except ReapprovalRequired:
             results[record.app_id] = "needs approval"
+        except Busy:
+            results[record.app_id] = "busy"
+        except AppInstall.DoesNotExist:  # uninstalled since the list was made
+            results[record.app_id] = "busy"
         except (ServiceError, catalog.CatalogError, supervisor.SupervisorError) as exc:
             log.warning("%s: update to %s failed: %s", record.app_id, entry["version"], exc)
             results[record.app_id] = f"failed: {exc}"
@@ -529,11 +608,28 @@ def install_site_apps(*, timeout=INSTALL_TIMEOUT):
     return results
 
 
-def uninstall(app_id, purge=False):
-    """Remove ``app_id``: the appliances it serves, its container (and with ``purge`` its data) and its record."""
+class NotEligible(ServiceError):
+    """The app may not be removed this way (checked under its lease)."""
+
+
+def uninstall(app_id, purge=False, *, eligible=None):
+    """Remove ``app_id``: the appliances it serves, its container (and with ``purge`` its data) and its record.
+
+    Holds the app's lease, so it can't run while the app is being installed or
+    updated (raises :class:`Busy`), and nothing can update it meanwhile.
+    ``eligible(record)`` is called under the lease, with the record as it is
+    then (or None), before anything is touched; it raises to refuse.
+    """
+    with leases.held(app_id, "uninstall"), leases.fence():
+        record = AppInstall.objects.filter(app_id=app_id).first()  # read under the lease
+        if eligible is not None:
+            eligible(record)
+        return _uninstall(app_id, record, purge)
+
+
+def _uninstall(app_id, record, purge):
     from appliances import remove
 
-    record = AppInstall.objects.filter(app_id=app_id).first()
     result = {"deleted": False, "purged_data": False}
     if record is not None:
         try:  # first: if history can't be cleared, nothing else is touched

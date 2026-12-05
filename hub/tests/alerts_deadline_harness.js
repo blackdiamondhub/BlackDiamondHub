@@ -49,10 +49,18 @@ const window = {
     BDHChimes: {play(s) { sounds.push(['play', s]); }, say(t) { sounds.push(['say', t]); return () => {}; }},
     bdh: {toast(t) { sounds.push(['toast', t]); }},
 };
-const document = {body: element('body'), createElement: element, addEventListener() {}, visibilityState: 'visible'};
+// The page tells other scripts about alerts through document events.
+class CustomEvent {
+    constructor(type, init) { this.type = type; this.detail = (init || {}).detail; }
+}
+const events = [];
+const document = {
+    body: element('body'), createElement: element, addEventListener() {}, visibilityState: 'visible',
+    dispatchEvent(event) { events.push(event.type); return true; },
+};
 
 vm.runInNewContext(fs.readFileSync(process.argv[2], 'utf8'), {
-    window, document, location, WebSocket, URL, JSON, Math, Date: FakeDate,
+    window, document, location, WebSocket, URL, JSON, Math, Date: FakeDate, CustomEvent,
     setTimeout(fn, ms) { timers.push({fn, ms: 0, next: now + Math.max(0, ms || 0), repeat: false, id: ++timerId}); return timerId; },
     clearTimeout(id) { const i = timers.findIndex(t => t.id === id); if (i >= 0) timers.splice(i, 1); },
     setInterval(fn, ms) { timers.push({fn, ms, next: now + ms, repeat: true, id: ++timerId}); return timerId; },

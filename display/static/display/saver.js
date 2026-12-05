@@ -584,14 +584,18 @@
     document.addEventListener('keydown', e => { if (e.key === 'Escape') hide(); });
     window.addEventListener('resize', arm);
 
-    /* Something else (an alert) owns the screen: keep the saver away until resume(). */
-    function pause() {
+    /* Something else owns the screen (an alert, or editing the home screen):
+       keep the saver away until every holder has resumed. */
+    const holders = new Set();
+    function pause(who = 'alert') {
+        holders.add(who);
         paused = true;
         preparing = 0;
         clearTimeout(idleTimer);
     }
-    function resume() {
-        paused = false;
+    function resume(who = 'alert') {
+        holders.delete(who);
+        paused = holders.size > 0;
         arm();
     }
     const wake = () => hide(false);

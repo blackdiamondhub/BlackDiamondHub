@@ -450,10 +450,12 @@
             // A pop-up (e.g. the doorbell camera) must never be reloaded away; it
             // closes on its own within 10 minutes (hub/static/hub/alerts.js).
             var alertOpen = function () { return !!(window.BDHAlerts && BDHAlerts.isOpen && BDHAlerts.isOpen()); };
+            // Editing the home screen holds it too, until the edit is saved or dropped.
+            var editing = function () { return !!(window.hubEdit && hubEdit.busy && hubEdit.busy()); };
             var reloadWhenIdle = function (next) {
                 var tries = 0;
                 (function wait() {
-                    if (alertOpen()) { setTimeout(wait, 15000); return; }
+                    if (alertOpen() || editing()) { setTimeout(wait, 15000); return; }
                     // A minute without touches, so a guest mid-tap isn't interrupted.
                     if (Date.now() - touched < 60000 && ++tries < 240) { setTimeout(wait, 15000); return; }
                     try {
@@ -468,7 +470,7 @@
                 shift: shift,
                 offset: function () { return offset; },
                 // Whether an update reload would go ahead now (tests pass a later `now`).
-                canReload: function (now) { return !alertOpen() && (now || Date.now()) - touched >= 60000; },
+                canReload: function (now) { return !alertOpen() && !editing() && (now || Date.now()) - touched >= 60000; },
                 hours: function (d) { return shift(d).getUTCHours(); },
                 format: function (d, locale, opts) {
                     return new Intl.DateTimeFormat(locale || [], Object.assign({}, opts, { timeZone: 'UTC' })).format(shift(d));
@@ -760,6 +762,8 @@
     {% endif %}
     </script>
     {% screensaver %}
+    <link rel="stylesheet" href="{% static 'hub/ui.css' %}">
+    <script src="{% static 'hub/ui.js' %}"></script>
     <link rel="stylesheet" href="{% static 'hub/alerts.css' %}">
     <script src="{% static 'hub/chimes.js' %}"></script>
     <script src="{% static 'hub/alerts.js' %}"></script>

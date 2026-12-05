@@ -211,6 +211,26 @@ class ShareGrant(models.Model):
         return f"{self.consumer} reads {self.provider}/{self.name}"
 
 
+class AppLease(models.Model):
+    """Who is installing, updating or uninstalling an app right now (see ``broker.leases``).
+
+    One row per app while an operation runs. ``boot_id`` says which hub start
+    took it and ``heartbeat`` that the holder is still alive; only the holder
+    of ``token`` may change the app or let it go.
+    """
+
+    app_id = models.CharField(max_length=64, unique=True)
+    op = models.CharField(max_length=32)
+    token = models.CharField(max_length=32)
+    boot_id = models.CharField(max_length=64)
+    heartbeat = models.DateTimeField()
+    holder = models.CharField(max_length=120, blank=True)
+    created = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"{self.app_id} {self.op} ({self.holder})"
+
+
 class AuditEntry(models.Model):
     """What an app asked the broker for (denials and changes, not every read)."""
 
