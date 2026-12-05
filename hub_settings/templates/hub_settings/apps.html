@@ -80,7 +80,45 @@
     {% endfor %}
 </section>
 {% endif %}
+<div id="ap-leftover" data-url="{% url 'hub_settings_apps_leftover' %}"></div>
+<template id="ap-leftover-err">{% include 'hub_settings/_leftover_card.html' with leftover=leftover_error %}</template>
 {% if not rows and not approval and not builtin %}<section class="hst-card"><div class="ap-empty">No apps yet. Browse the <a href="{% url 'hub_settings_store' %}">Store</a>.</div></section>{% endif %}
 {{ resources|json_script:"ap-resources-data" }}
 <script src="{% static 'hub_settings/app_resources.js' %}" defer></script>
+<script>
+    // Leftover data: the card is fetched after the page (the page never waits on the app
+    // manager). Delete is a 1.5 s hold (bdh/hold.js); a full hold posts the row's form once
+    // and the button stays pending until the page comes back with the outcome.
+    // "Check again" (on the card, or in a message) reloads the list, even when the address
+    // is already this one.
+    document.addEventListener('DOMContentLoaded', function () {
+        var slot = document.getElementById('ap-leftover');
+        function show(html) {
+            slot.innerHTML = html;
+            slot.dataset.loaded = '1';
+            slot.querySelectorAll('.ap-left-del [data-bdh-hold]').forEach(function (btn) {
+                window.bdh.hold(btn, function () {
+                    var form = btn.form;
+                    if (form.requestSubmit) form.requestSubmit(); else form.submit();
+                    return new Promise(function () {});
+                });
+            });
+            var card = document.getElementById('leftover-data');
+            if (card && location.hash === '#leftover-data') card.scrollIntoView({block: 'start'});
+        }
+        if (slot) {
+            fetch(slot.dataset.url, {credentials: 'same-origin'})
+                .then(function (r) { if (!r.ok) throw new Error(r.status); return r.text(); })
+                .then(show)
+                .catch(function () { show(document.getElementById('ap-leftover-err').innerHTML); });
+        }
+        document.addEventListener('click', function (e) {
+            var a = e.target.closest && e.target.closest('a.ap-recheck, a.ap-msg-link');
+            if (!a || a.pathname !== location.pathname) return;
+            e.preventDefault();
+            history.replaceState(history.state, '', a.pathname + '#leftover-data');
+            location.reload();
+        });
+    });
+</script>
 {% endblock %}
