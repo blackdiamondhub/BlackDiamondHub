@@ -104,6 +104,122 @@ class SharedUiTests(SeleniumTestCase):
         self.assertEqual(self.js("return window.__clicks"), 1)
         self.assertFalse(self.browser.find_elements(By.CSS_SELECTOR, ".bdh-sheet"))
 
+    def test_a_toast_replacing_one_that_is_fading_out_is_the_only_one_on_screen(self):
+        # A toast that had timed out was still fading (and no longer tracked), so the next
+        # one appeared beside it.
+        self.page()
+        self.js("BDHUi.toast('Old', {ms: 300})")
+        time.sleep(0.4)  # timed out, mid-fade
+        self.js("BDHUi.toast('New')")
+        toasts = self.js(TOASTS)
+        self.assertEqual([t[1] for t in toasts], ["New"], toasts)
+
+    def test_a_saved_message_survives_the_toast_it_replaced(self):
+        # The replaced toast's close used to delete whatever message was saved for the
+        # reload, including the newer one.
+        saved = "return sessionStorage.getItem('bdh-ui-toast') && JSON.parse(sessionStorage.getItem('bdh-ui-toast')).text"
+        for name, script in (
+            ("persist replaces persist", "BDHUi.toast('First', {persist: true}); BDHUi.toast('Second', {persist: true})"),
+            ("persist times out after an afterReload", "BDHUi.toast('First', {persist: true, ms: 300});"
+                                                       "BDHUi.toast('Second', {afterReload: true})"),
+            ("plain replaces persist after an afterReload", "BDHUi.toast('First', {persist: true});"
+                                                            "BDHUi.toast('Second', {afterReload: true}); BDHUi.toast('Plain')"),
+        ):
+            with self.subTest(name):
+                self.page()
+                self.js("sessionStorage.clear()")
+                self.js(script)
+                time.sleep(0.8)  # past the first toast's time and fade
+                self.assertEqual(self.js(saved), "Second")
+                self.browser.refresh()
+                WebDriverWait(self.browser, 5).until(lambda d: d.execute_script(TOASTS))
+                self.assertEqual([t[1] for t in self.js(TOASTS)], ["Second"])
+
+    def make_confirm_button(self):
+        self.js("""
+            window.__clicks = 0;
+            const b = document.createElement('button');
+            b.id = 'cf'; b.type = 'button'; b.textContent = 'Clear';
+            b.setAttribute('data-bdh-confirm', 'Clear the list?');
+            b.setAttribute('data-bdh-confirm-ok', 'Clear');
+            b.addEventListener('click', () => window.__clicks++);
+            document.querySelector('main, .container, body').prepend(b);
+        """)
+
+    def answer(self, label):
+        sheet = WebDriverWait(self.browser, 3).until(lambda d: d.find_element(By.CSS_SELECTOR, ".bdh-sheet"))
+        from selenium.webdriver.support import expected_conditions as EC
+
+        next(b for b in sheet.find_elements(By.CSS_SELECTOR, ".bdh-sheet-btn") if b.text == label).click()
+        # This sheet goes; a queued question may take its place straight away.
+        WebDriverWait(self.browser, 3).until(EC.staleness_of(sheet))
+
+    def test_the_confirm_keeps_focus_inside_and_gives_it_back(self):
+        from selenium.webdriver.common.action_chains import ActionChains
+        from selenium.webdriver.common.keys import Keys
+
+        self.page()
+        self.make_confirm_button()
+        self.js("document.getElementById('cf').focus()")
+        ActionChains(self.browser).send_keys(Keys.ENTER).perform()
+        WebDriverWait(self.browser, 3).until(lambda d: d.find_element(By.CSS_SELECTOR, ".bdh-sheet"))
+        inside = "return !!document.activeElement.closest('.bdh-sheet')"
+        name = "return document.activeElement.textContent"
+        seen = []
+        for keys in [Keys.TAB] * 3 + [Keys.SHIFT + Keys.TAB] * 3:
+            ActionChains(self.browser).send_keys(keys).perform()
+            self.assertTrue(self.js(inside), f"Tab left the sheet for {self.js(name)!r}")
+            seen.append(self.js(name))
+        self.assertEqual(set(seen), {"Cancel", "Clear"})
+        # A script moving focus to the page is pulled back.
+        self.js("document.querySelector('a[href], input, select')?.focus()")
+        self.assertTrue(self.js(inside))
+        # Escape closes it, says no, and focus is back on the button that asked.
+        ActionChains(self.browser).send_keys(Keys.ESCAPE).perform()
+        WebDriverWait(self.browser, 3).until(lambda d: not d.find_elements(By.CSS_SELECTOR, ".bdh-sheet"))
+        self.assertEqual(self.js("return document.activeElement.id"), "cf")
+        self.assertEqual(self.js("return window.__clicks"), 0)
+
+    def test_repeated_activation_asks_once(self):
+        self.page()
+        self.make_confirm_button()
+        self.js("const b = document.getElementById('cf'); b.click(); b.click(); b.click();")
+        time.sleep(0.2)
+        self.assertEqual(len(self.browser.find_elements(By.CSS_SELECTOR, ".bdh-sheet")), 1)
+        self.answer("Clear")
+        time.sleep(0.2)
+        self.assertEqual(self.js("return window.__clicks"), 1)
+        # bdh.confirm calls queue: one sheet at a time, each answered in turn.
+        self.js("window.__a = []; bdh.confirm('One?').then(v => __a.push(['one', v]));"
+                "bdh.confirm('Two?').then(v => __a.push(['two', v]));")
+        time.sleep(0.2)
+        self.assertEqual(len(self.browser.find_elements(By.CSS_SELECTOR, ".bdh-sheet")), 1)
+        self.answer("Cancel")
+        WebDriverWait(self.browser, 3).until(lambda d: d.find_elements(By.CSS_SELECTOR, ".bdh-sheet"))
+        self.assertEqual(self.browser.find_element(By.CSS_SELECTOR, ".bdh-sheet h2").text, "Two?")
+        self.answer("OK")
+        WebDriverWait(self.browser, 3).until(lambda d: len(d.execute_script("return __a")) == 2)
+        self.assertEqual(self.js("return __a"), [["one", False], ["two", True]])
+
+    def test_a_confirmed_click_that_cannot_land_leaves_no_pass_behind(self):
+        # Yes to a button that was disabled or taken off the page meanwhile: the repeated
+        # click goes nowhere, and the next click must still ask.
+        for name, before, after in (
+            ("disabled", "b.disabled = true", "b.disabled = false"),
+            ("detached", "b.remove()", "document.body.prepend(b)"),
+        ):
+            with self.subTest(name):
+                self.page()
+                self.make_confirm_button()
+                self.js("document.getElementById('cf').click()")
+                WebDriverWait(self.browser, 3).until(lambda d: d.find_element(By.CSS_SELECTOR, ".bdh-sheet"))
+                self.js(f"window.__b = document.getElementById('cf'); const b = __b; {before}")
+                self.answer("Clear")
+                self.js(f"const b = __b; {after}; b.click()")
+                WebDriverWait(self.browser, 3).until(lambda d: d.find_elements(By.CSS_SELECTOR, ".bdh-sheet"))
+                self.assertEqual(self.js("return window.__clicks"), 0, "a later click skipped the question")
+                self.answer("Cancel")
+
     def test_a_toast_never_covers_an_open_bottom_sheet(self):
         # A toast showing while a phone's bottom sheet is open (the home tile menu, a confirm)
         # sat on the sheet's buttons, so the press meant for them hit the toast. It moves above

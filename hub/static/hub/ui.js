@@ -30,7 +30,9 @@
         warning: '<path d="M12 5v9.5"/><path d="M12 19v.01"/>',
         error: '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>'
     };
-    var box = null, current = null;
+    var box = null, current = null, seq = 0;
+    // Sheets open now; a data-bdh-confirm click while one is up is swallowed.
+    var openSheets = 0;
 
     function tone(name) {
         if (name === 'amber') return 'warning';
@@ -68,18 +70,17 @@
     function toast(text, opts) {
         opts = opts || {};
         var ms = opts.ms || (opts.action ? 6000 : 4000);
-        if (opts.afterReload) {
-            // Only after the reload the caller is about to do.
+        // A saved message carries an id, so closing a toast only ever clears its
+        // own entry, never the one a newer toast (or an afterReload) saved since.
+        var id = null;
+        if (opts.afterReload || opts.persist) {
+            id = Date.now() + '-' + (++seq);
             try {
-                sessionStorage.setItem(KEY, JSON.stringify({ text: text, tone: opts.tone || '', ms: ms, at: Date.now() }));
-            } catch (e) { /* lost with the reload */ }
-            return null;
+                sessionStorage.setItem(KEY, JSON.stringify({ id: id, text: text, tone: opts.tone || '', ms: ms, at: Date.now() }));
+            } catch (e) { /* private mode: lost with the reload, or shown now only */ }
         }
-        if (opts.persist) {
-            try {
-                sessionStorage.setItem(KEY, JSON.stringify({ text: text, tone: opts.tone || '', ms: ms, at: Date.now() }));
-            } catch (e) { /* private mode: shown now only */ }
-        }
+        // Only after the reload the caller is about to do.
+        if (opts.afterReload) return null;
         var level = tone(opts.tone);
         var t = document.createElement('div');
         t.className = 'bdh-toast tone-' + level;
@@ -98,7 +99,12 @@
             closed = true;
             clearTimeout(timer);
             if (current && current.el === t) current = null;
-            if (opts.persist) { try { sessionStorage.removeItem(KEY); } catch (e) { /* ignore */ } }
+            if (opts.persist) {
+                try {
+                    var saved = JSON.parse(sessionStorage.getItem(KEY) || 'null');
+                    if (saved && saved.id === id) sessionStorage.removeItem(KEY);
+                } catch (e) { /* ignore */ }
+            }
             if (now === true) { t.remove(); return; }
             t.classList.remove('is-in');
             setTimeout(function () { t.remove(); }, 220);
@@ -111,9 +117,12 @@
             b.addEventListener('click', function () { close(); opts.action.run(); });
             t.appendChild(b);
         }
-        // One toast at a time: the newest message replaces the one showing.
+        // One toast at a time: the newest message replaces the one showing, and
+        // any still fading out goes now, so two are never on screen together.
         if (current) current.close(true);
-        stack().appendChild(t);
+        var holder = stack();
+        while (holder.firstChild) holder.removeChild(holder.firstChild);
+        holder.appendChild(t);
         clear();
         requestAnimationFrame(function () { t.classList.add('is-in'); });
         timer = setTimeout(close, ms);
@@ -143,12 +152,20 @@
         row.className = 'bdh-sheet-btns';
         var resolve, closed = false;
         var done = new Promise(function (r) { resolve = r; });
+        // Focus goes back where it was when the sheet closes, if that is still on the page.
+        var before = document.activeElement;
+        openSheets++;
         function close(value) {
             if (closed) return;
             closed = true;
+            openSheets--;
             document.removeEventListener('keydown', onKey, true);
+            document.removeEventListener('focusin', onFocus, true);
             scrim.remove();
             clear();
+            if (before && before !== document.body && before.isConnected && typeof before.focus === 'function') {
+                try { before.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+            }
             resolve(value);
         }
         var buttons = (opts.buttons || []).map(function (spec) {
@@ -167,9 +184,21 @@
                 e.stopPropagation();
                 e.preventDefault();
                 if ('dismiss' in opts) close(opts.dismiss);
+            } else if (e.key === 'Tab' && buttons.length) {
+                // Tab and Shift+Tab go round the sheet's buttons, never out to the page.
+                e.preventDefault();
+                e.stopPropagation();
+                var i = buttons.indexOf(document.activeElement);
+                var next = i < 0 ? 0 : (i + (e.shiftKey ? buttons.length - 1 : 1)) % buttons.length;
+                buttons[next].focus({ preventScroll: true });
             }
         }
+        // Anything else that moves focus out (a script, a click on the page) brings it back.
+        function onFocus(e) {
+            if (!closed && buttons.length && !s.contains(e.target)) buttons[0].focus({ preventScroll: true });
+        }
         document.addEventListener('keydown', onKey, true);
+        document.addEventListener('focusin', onFocus, true);
         scrim.addEventListener('click', function (e) {
             if (e.target === scrim && 'dismiss' in opts) close(opts.dismiss);
         });
@@ -194,7 +223,14 @@
     else replay();
 
     // The app-page API (bdh_sdk embed.js) on hub pages, drawn with the hub's own toast and sheet.
+    // One question at a time: a second call waits for the first to be answered.
+    var asking = Promise.resolve();
     function confirmSheet(message, opts) {
+        var answer = asking.then(function () { return ask(message, opts); });
+        asking = answer.then(null, function () {});
+        return answer;
+    }
+    function ask(message, opts) {
         opts = opts || {};
         var danger = !!opts.danger;
         var buttons = [];
@@ -224,16 +260,22 @@
     document.addEventListener('click', function (e) {
         var el = e.target.closest && e.target.closest('[data-bdh-confirm]');
         if (!el) return;
-        if (el._bdhConfirmed) { el._bdhConfirmed = false; return; }
+        if (el._bdhConfirmed) return;  // the answered click, repeated below
         e.preventDefault();
         e.stopImmediatePropagation();
+        // Already asking (a double tap, a key held down): one question, not a pile of them.
+        if (openSheets || el._bdhAsking) return;
+        el._bdhAsking = true;
         confirmSheet(el.getAttribute('data-bdh-confirm'), {
             ok: el.getAttribute('data-bdh-confirm-ok') || 'OK',
             danger: el.getAttribute('data-bdh-confirm-danger') !== '0',
         }).then(function (yes) {
-            if (!yes) return;
+            el._bdhAsking = false;
+            // Gone or disabled while we asked: there's nothing left to do.
+            if (!yes || !el.isConnected || el.disabled || (el.closest && el.closest('fieldset:disabled'))) return;
+            // The pass lasts for this one synchronous click only, whatever happens to it.
             el._bdhConfirmed = true;
-            el.click();
+            try { el.click(); } finally { el._bdhConfirmed = false; }
         });
     }, true);
 
