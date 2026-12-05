@@ -8,10 +8,10 @@ from django.contrib.auth import get_user_model
 from django.contrib.messages import get_messages
 from django.urls import reverse
 
-from broker import jobs, services
+from broker import jobs, services, supervisor
 from broker.models import AppInstall, AuditEntry
-from broker.tests.test_rebuilds import IMG_B, IMG_C, RebuildTestCase
-from broker.tests.test_supervisor import version
+from broker.tests.test_rebuilds import IMG_A, IMG_B, IMG_C, RebuildTestCase
+from broker.tests.test_supervisor import catalog_data, version
 
 from . import apps_views
 
@@ -105,6 +105,64 @@ class AppsRebuildPageTests(RebuildTestCase):
         self.sup.outcome = "verify"
         self.build()
         self.assertContains(self.manage(), "Update failed: the new build couldn&#x27;t be verified.")
+
+    def test_a_build_that_asks_for_more_is_not_offered_again(self):
+        # UX rule 22: an offer the admin can't approve disappears: header, Details,
+        # Apps row, Update all and MCP all read rebuild_offer.
+        self.offered()
+        self.sup.refuse = (409, "needs_approval")  # the supervisor's check of the new build
+        self.build()
+        page = self.manage()
+        self.assertContains(page, apps_views.BUILD_ASKS_MORE.format(app="Hello").replace("'", "&#x27;"))
+        self.assertEqual(page.context["app"]["build"], "")
+        self.assertNotContains(page, 'value="new_build"')
+        listing = self.apps()
+        self.assertEqual((listing.context["rows"][0]["build"], listing.context["updates"]), ("", 0))
+        self.assertNotContains(listing, 'value="new_build"')
+        self.assertNotContains(listing, "Update all")
+        self.assertEqual(services.pending_updates(views=services.views_by_id()), [])
+        # A different build in the catalog is offered again.
+        self.sup.refuse = None
+        self.publish(version("1.0.0", image=IMG_C))
+        self.sup.offer(image=IMG_C)
+        self.assertEqual(self.manage().context["app"]["build"], "1.0.0")
+
+    def test_a_supervisor_that_is_too_old_or_away_keeps_the_offer(self):
+        # Both fix themselves (it updates itself, or comes back): a later tap can work.
+        self.offered()
+        for exc, text in ((supervisor.Unsupported("old"), apps_views.BUILD_TOO_OLD),
+                          (supervisor.SupervisorUnavailable("down"), apps_views.BUILD_UNREACHABLE)):
+            with self.subTest(text=text):
+                jobs.clear()
+                with patch.object(services, "update_build", side_effect=exc):
+                    self.build()
+                page = self.manage()
+                self.assertContains(page, text.format(app="Hello").replace("'", "&#x27;"))
+                self.assertEqual(page.context["app"]["build"], "1.0.0")
+                self.assertContains(page, 'value="new_build"')
+                self.assertEqual(self.apps().context["rows"][0]["build"], "1.0.0")
+
+    def test_a_refused_switch_says_its_state_and_shows_the_stored_value(self):
+        from broker import leases
+
+        for stored, said in ((True, "on"), (False, "off")):
+            with self.subTest(stored=stored):
+                AppInstall.objects.all().delete()
+                self.offered()
+                AppInstall.objects.update(auto_update=stored)
+                lease = leases.acquire("hello", "update")  # another worker's update
+                try:
+                    # The admin taps it to the other value.
+                    response = self.client.post(reverse("hub_settings_app_auto_update", args=["hello"]),
+                                                {} if stored else {"auto_update": "on"})
+                finally:
+                    lease.release()
+                self.assertEqual(self.messages(response),
+                                 [f"Not changed: Hello is updating. Update automatically is still {said}."])
+                self.assertIs(AppInstall.objects.get().auto_update, stored)
+                box = re.search(r'<input type="checkbox" name="auto_update"[^>]*>', self.manage().content.decode())
+                self.assertEqual(" checked" in box.group(0), stored, box.group(0))
+                self.assertIn('autocomplete="off"', box.group(0))  # no browser-restored tap
 
     def test_build_row_only_alongside_a_version_update(self):
         self.offered()
@@ -243,6 +301,97 @@ class AppsRebuildPageTests(RebuildTestCase):
         page = self.manage()
         self.assertNotContains(page, self.unconfirmed())
         self.assertContains(page, "Update failed: the download didn&#x27;t finish.")
+
+    def test_a_newer_build_since_the_page_was_drawn_says_reload_and_the_reload_offers_it(self):
+        # Ruling item 3 (ux's words): not retried; the reloaded page offers it.
+        self.offered()
+
+        def published():
+            self.served = catalog_data(version("1.0.0", image=IMG_C))
+            self.sup.offer(image=IMG_C)
+
+        self.sup.during_put = published
+        self.build()
+        page = self.manage()
+        self.assertContains(page, "Not updated: a newer build of Hello just came out. Hello is unchanged. "
+                                  "Reload this page to update to it.")
+        self.assert_plain_words(page)
+        self.assertEqual(self.sup.state["hello"]["image"], IMG_A)
+        self.sup.during_put = None
+        reloaded = self.manage()
+        self.assertEqual(reloaded.context["app"]["build"], "1.0.0")
+        self.assertContains(reloaded, 'value="new_build"')
+        self.assertEqual(len(self.sup.rebuild_puts()), 1)  # nothing was retried by itself
+        self.build()
+        self.assertEqual(self.sup.state["hello"]["image"], IMG_C)
+        self.assertContains(self.manage(), "Updated to the latest build of v1.0.0.")
+
+    def test_a_retry_after_a_failure_is_not_settled_by_the_old_failure(self):
+        # Ruling item 8: the earlier failure of the same build is still in the
+        # view when the retry's answer is lost; only a new failure settles it.
+        self.offered()
+        self.sup.outcome = "download"
+        self.build()
+        self.assertContains(self.manage(), "Update failed: the download didn&#x27;t finish.")
+        self.sup.outcome = "ok"
+        self.sup.lost_put = lambda: None  # the retry's answer never comes
+        self.build()
+        for _ in range(2):
+            page = self.manage()
+            self.assertContains(page, self.unconfirmed())
+            self.assertNotContains(page, "Update failed:")  # the note (the CSS mentions the words)
+            self.assertNotContains(page, "hst-note bad")
+        job = jobs.get("hello")
+        self.assertEqual(job["info"]["failed_before"]["image"], IMG_B)
+        self.assertEqual(job["info"]["outcome"], "unknown")
+        # A page that read this job never writes into the one that replaced it.
+        jobs.clear("hello")
+        jobs.start("hello", "Updating", lambda: None, info={"kind": services.NEW_BUILD, "outcome": "unknown"})
+        self.assertFalse(jobs.set_info("hello", expect_id=job["id"], outcome="failed"))
+        self.assertEqual(jobs.get("hello")["info"]["outcome"], "unknown")
+
+    def two_apps(self):
+        from broker import catalog
+        from broker.tests.base import make_install, manifest
+
+        data = catalog_data(version("1.0.0", image=IMG_B))
+        data["apps"]["other"] = catalog_data(version("1.0.0", image=IMG_C), app_id="other")["apps"]["other"]
+        self.served = data
+        catalog.refresh(force=True)
+        self.make()
+        self.sup.offer()
+        other = make_install("other", runtime=AppInstall.CONTAINER, version="1.0.0", approved_network="none",
+                             manifest=manifest(id="other", version="1.0.0"), requested=["alerts"], grants=["alerts"])
+        self.sup.seed("other", slot=other.slot)
+        self.sup.offer("other", image=IMG_C)
+
+    def test_update_all_updates_only_the_apps_it_was_shown(self):
+        # Ruling item 9: "other" is busy when the admin taps Update all, so it
+        # isn't in the list; the worker (started for real) leaves it alone
+        # even though it is free by the time the worker runs.
+        self.two_apps()
+        busy = {"other"}
+        with patch.object(apps_views.jobs, "running", side_effect=lambda app_id: app_id in busy):
+            response = self.client.post(reverse("hub_settings_apps_update_all"))
+        self.assertEqual(self.messages(response), ["Updating 1 app in the background."])
+        self.assertEqual(self.sup.state["hello"]["image"], IMG_B)
+        self.assertEqual(self.sup.state["other"]["image"], IMG_A)
+        self.assertEqual([b["version"] for b in self.sup.rebuild_puts()], ["1.0.0"])
+        self.assertEqual(jobs.get("*")["state"], jobs.DONE)
+
+    def test_update_all_needs_the_app_managers_list(self):
+        # Ruling item 7: no list, no bulk update (the POST and the worker alike).
+        self.two_apps()
+        with patch.object(supervisor, "list_apps", side_effect=supervisor.SupervisorUnavailable("down")):
+            response = self.client.post(reverse("hub_settings_apps_update_all"))
+            self.assertEqual(self.messages(response)[-1:], [apps_views.BULK_UNREACHABLE])
+            apps_views._update_all("staff", ["hello", "other"])
+        self.assertEqual(self.sup.puts(), [])
+        supervisor.forget_capabilities()
+        self.sup.healthz_down = True
+        response = self.client.post(reverse("hub_settings_apps_update_all"))
+        self.assertEqual(self.messages(response)[-1:], [apps_views.BULK_UNREACHABLE])
+        self.assertEqual(self.sup.puts(), [])
 
     def test_the_admin_is_named_in_the_audit(self):
         self.offered()

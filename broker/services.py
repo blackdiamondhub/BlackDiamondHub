@@ -13,6 +13,7 @@ import time
 import uuid
 
 from django.conf import settings
+from django.core.cache import cache
 from django.db import transaction
 from django.utils import timezone
 from packaging.version import InvalidVersion, Version
@@ -611,7 +612,7 @@ def _newer(a, b):
         return a != b
 
 
-def pending_updates(data=None, *, only_auto=False, views=None, builds=True):
+def pending_updates(data=None, *, only_auto=False, views=None, builds=True, only=None):
     """``[(record, entry, kind)]`` for installed container apps with an update.
 
     ``kind`` is ``new_version`` (a newer usable version) or, given the
@@ -620,12 +621,18 @@ def pending_updates(data=None, *, only_auto=False, views=None, builds=True):
     supervisor's to apply in its nightly window, so ``only_auto`` (the hub's
     own nightly pass) never lists them; an admin's "Update all" does,
     whatever the app's auto-update setting. `builds=False` leaves them out
-    (the `views` then only say which apps are pinned)."""
+    (the `views` then only say which apps are pinned): given ``views``, an
+    app without one is left out (whether it is pinned can't be told).
+    ``only`` limits it to those app ids."""
     out = []
     for record in AppInstall.objects.filter(runtime=AppInstall.CONTAINER).order_by("app_id"):
         if only_auto and not record.auto_update:
             continue
+        if only is not None and record.app_id not in only:
+            continue
         view = views.get(record.app_id) if views is not None else None
+        if views is not None and not isinstance(view, dict):
+            continue
         if isinstance(view, dict) and view.get("pinned"):
             # Rolled back and pinned: only the admin's own Update on its page
             # moves it (never Update all, never overnight; UI rule 22).
@@ -641,16 +648,18 @@ def pending_updates(data=None, *, only_auto=False, views=None, builds=True):
     return out
 
 
-def update_all(*, only_auto=False, timeout=INSTALL_TIMEOUT, views=None, by="", builds=True):
+def update_all(*, only_auto=False, timeout=INSTALL_TIMEOUT, views=None, by="", builds=True, only=None):
     """Update every app with a newer version (or, with ``views``, a new build)
-    that needs no new approval. ``by`` is the admin who asked (audited).
+    that needs no new approval. ``by`` is the admin who asked (audited);
+    ``only`` limits it to those app ids (the ones the admin was shown).
+    ``views`` come from :func:`bulk_views`.
 
     Returns ``{app_id: "updated <v>" | "updated <v> (new build)" | "needs approval"
     | "busy" | "failed: ..."}``; an app that is being installed, updated or
     uninstalled elsewhere is "busy".
     """
     results = {}
-    for record, entry, kind in pending_updates(only_auto=only_auto, views=views, builds=builds):
+    for record, entry, kind in pending_updates(only_auto=only_auto, views=views, builds=builds, only=only):
         try:
             if kind == NEW_BUILD:
                 update_build(record.app_id, timeout=timeout, by=by)
@@ -687,6 +696,29 @@ def views_by_id():
         return None
 
 
+class ViewsUnavailable(ServiceError):
+    """A bulk update can't see the supervisor's apps (pins, live versions)."""
+
+
+def bulk_views():
+    """The supervisor's views for a bulk update (Update all, the nightly
+    pass): None when it is confirmed OLD (it has no pins or new builds),
+    ``{app_id: view}`` when NEW. Raises :class:`ViewsUnavailable` when it
+    can't be asked or can't list its apps: then nothing is updated, since a
+    pinned app must never be moved by a pass that couldn't see the pin."""
+    if not supervisor.enabled():
+        raise ViewsUnavailable("the supervisor isn't configured")
+    caps = supervisor.capabilities(fresh=True)
+    if caps == supervisor.OLD:
+        return None
+    if caps != supervisor.NEW:
+        raise ViewsUnavailable("the supervisor can't be asked what it supports")
+    try:
+        return {v.get("app_id"): v for v in supervisor.list_apps() if isinstance(v, dict)}
+    except supervisor.SupervisorError as exc:
+        raise ViewsUnavailable(f"the supervisor's app list is unavailable: {exc}") from exc
+
+
 def rebuild_offer(record, view, data=None):
     """What an admin's Update of ``record``'s running version would install, or None.
 
@@ -701,6 +733,10 @@ def rebuild_offer(record, view, data=None):
     version = view.get("installed_version") or ""
     if not version or not view.get("image"):
         return None
+    if view.get("rebuild_blocked") not in (None, "", "unknown"):
+        return None  # the supervisor's own check: it asks for more than was approved
+    if _same_build(cache.get(ASKS_MORE_KEY.format(record.app_id)), view.get("catalog_image")):
+        return None  # the supervisor refused this build for asking for more (UI rule 22)
     data = catalog.get() if data is None else data  # never a forced refresh per row
     try:
         entry = catalog.find(record.app_id, version, data)
@@ -713,6 +749,14 @@ def rebuild_offer(record, view, data=None):
     manual = (view.get("status") == "failed" or bool(view.get("pinned"))
               or update_available(record, data, version=version) is not None)
     return {"version": version, "entry": entry, "manual": manual}
+
+
+# A build the supervisor refused because it asks for more than was approved:
+# not offered again until the catalog has a different build (its view can lag
+# until its next catalog poll). Kept a week; a hub restart forgets it, and
+# the next tap is refused and remembered again.
+ASKS_MORE_KEY = "bdh:rebuild_asks_more:{}"
+ASKS_MORE_TTL = 7 * 24 * 3600
 
 
 class RebuildRefused(ServiceError):
@@ -768,36 +812,59 @@ def update_build(app_id, *, timeout=INSTALL_TIMEOUT, by=""):
             kind = "needs_approval" if _build_asks_more(record, live, data) else "not_eligible"
             audit(False, f"{live}: {kind}")
             raise RebuildRefused(f"{app_id}: no new build of {live} this hub may install now", kind)
+        # The build this hub checked: the supervisor installs exactly it, or
+        # refuses (digest_changed) when its catalog names a newer one (#505).
+        want = offer["entry"].get("image") or ""
+        from_image = view.get("image") or "?"
         try:
             with leases.fence():
                 staged = supervisor.put_app(
                     app_id, version=live, token=token_for(record), slot=record.slot,
                     network=record.approved_network or "none", allow_lan=record.allow_lan,
                     time_zone=time_zone(strict=True), legacy_time_zone=time_zone(), hub_brand=hub_brand(),
-                    mode=supervisor.REBUILD, auto_update=record.auto_update, caps=caps)
+                    mode=supervisor.REBUILD, auto_update=record.auto_update, caps=caps,
+                    expect_image=want or None)
         except supervisor.Conflict as exc:
-            audit(False, f"{live}: {getattr(exc, 'kind', '')} {exc}")
-            raise RebuildRefused(str(exc), getattr(exc, "kind", "")) from exc
+            kind = getattr(exc, "kind", "")
+            audit(False, f"{live}: {kind} {exc}")
+            if kind == "needs_approval":
+                cache.set(ASKS_MORE_KEY.format(app_id),
+                          view.get("catalog_image") or want, ASKS_MORE_TTL)
+            elif kind == "digest_changed":
+                # Not retried: the admin reloads, and the page then offers the
+                # newer build (the hub's catalog copy is read again now).
+                try:
+                    catalog.refresh(force=True)
+                except Exception as err:  # noqa: BLE001 - the next page load tries again
+                    log.info("%s: catalog not refreshed after digest_changed: %s", app_id, err)
+            raise RebuildRefused(str(exc), kind) from exc
+        except supervisor.NotSent:
+            raise  # it never reached the supervisor: nothing changed
         except supervisor.SupervisorUnavailable as exc:
-            # The PUT was sent but its answer was lost: the outcome isn't known
-            # (never "not updated"). The supervisor saves the staged build
-            # before it answers, so look there.
-            staged = _staged_after_lost_reply(app_id, view, offer["entry"].get("image") or "")
-            if staged is _UNSEEN or staged is _CHANGED:
-                audit(False, f"{live}: outcome unknown (no reply)")
-                raise OutcomeUnknown(str(exc)) from exc
+            # The PUT may have been taken but its answer was lost: the outcome
+            # isn't known (never "not updated"). Only a view that ties a build
+            # to this request (the build it checked) counts; anything else,
+            # including no change yet (the PUT may still be waiting for the
+            # supervisor's lock), stays unconfirmed.
+            staged = _staged_after_lost_reply(app_id, view, want)
             if staged is None:
-                raise
+                audit(False, f"{live}: outcome unknown (no reply); was {from_image}")
+                raise OutcomeUnknown(str(exc)) from exc
         except supervisor.SupervisorError as exc:
             if getattr(exc, "kind", "") == "catalog_unavailable":
                 audit(False, f"{live}: catalog_unavailable")
                 raise RebuildRefused(str(exc), "catalog_unavailable") from exc
             raise
         target = (staged.get("rebuild_target") or {}).get("image") or ""
-        audit(True, f"{live}: started {target or '(build not reported)'}")
+        audit(True, f"{live}: started {from_image} -> {target or '(build not reported)'}")
         try:
             # Without a target nothing ties what gets installed to this request.
             done = wait_installed(app_id, timeout, target=target or None)
+        except supervisor.SupervisorError as exc:
+            # Acknowledged, then the supervisor stopped answering: it may be
+            # installing the build right now (never "not updated").
+            audit(False, f"{live}: outcome unknown (no answer while installing {target or '?'}): {exc}")
+            raise OutcomeUnknown(str(exc)) from exc
         except InstallFailed as exc:
             if not target:
                 audit(False, f"{live}: outcome unknown (build not reported)")
@@ -832,8 +899,6 @@ def _build_asks_more(record, live, data):
 
 
 LOST_REPLY_TRIES = 10
-_UNSEEN = object()
-_CHANGED = object()
 
 
 class OutcomeUnknown(ServiceError):
@@ -851,35 +916,37 @@ def _same_build(a, b):
 
 def _staged_after_lost_reply(app_id, before, want):
     """After a lost answer to a rebuild PUT for build ``want``: the
-    supervisor's view once it shows the build it staged for it
-    (``rebuild_target``, saved before it answers), or once the version is
-    unchanged and the app runs, or failed on, exactly ``want`` (it finished
-    before the hub looked; returned with ``want`` as its target); None once it
-    shows nothing changed and nothing is installing; ``_CHANGED`` when the
-    app's build or version changed in a way that can't be tied to this
-    request; ``_UNSEEN`` if it couldn't be asked at all within a few polls."""
-    seen = False
+    supervisor's view once it ties a build to this request, else None.
+
+    Tied means: it staged exactly ``want`` (``rebuild_target``, saved before
+    it answers), or the version is unchanged and the app now runs, or newly
+    failed on, exactly ``want`` (it finished before the hub looked; returned
+    with ``want`` as its target). A staged build of another digest, an
+    unchanged view, an install without a target, or no answer at all ties
+    nothing: the caller reports the outcome as unknown (#505)."""
+    if not want:
+        return None
     for _ in range(LOST_REPLY_TRIES):
         sleep(POLL)
         try:
             view = supervisor.get_app(app_id)
         except supervisor.SupervisorError:
             continue
-        seen = True
-        if view.get("rebuild_target"):
-            return view
+        staged = (view.get("rebuild_target") or {}).get("image")
+        if staged:
+            if _same_build(staged, want):
+                return view
+            return None  # another build is staged: not this request's
         same_version = (view.get("installed_version") or "") == (before.get("installed_version") or "")
-        if view.get("status") != "installing" and same_version and want:
-            if _same_build(view.get("image"), want):
+        if not same_version:
+            return None
+        if view.get("status") != "installing":
+            if _same_build(view.get("image"), want) and not _same_build(before.get("image"), want):
                 return {**view, "rebuild_target": {"image": view.get("image")}}
             failed = view.get("rebuild_failed") or {}
             if _same_build(failed.get("image"), want) and failed != (before.get("rebuild_failed") or {}):
                 return {**view, "rebuild_target": {"image": failed.get("image")}}
-        if (view.get("image") or "") != (before.get("image") or "") or not same_version:
-            return _CHANGED
-        if view.get("status") != "installing":
-            return None
-    return None if seen else _UNSEEN
+    return None
 
 
 def _follow_live(record, view):
@@ -1001,29 +1068,56 @@ def _uninstall(app_id, record, purge):
 
 
 TOKEN_RESENDS = 3
+# The hub accepts only the current generation's token, so while a change is
+# pending an app the supervisor hasn't given the new token yet is refused.
+TOKEN_PENDING = ("Not changed: the last token change is still finishing. Until it does, {app} may not be "
+                 "able to reach the hub. Try again in a minute.")
+
+
+class TokenChangePending(ServiceError):
+    """A token change is still waiting for the supervisor to confirm it."""
+
+
+def _definite_refusal(exc):
+    """Whether the supervisor certainly didn't apply a request: a 404, a 422
+    (rejected before anything runs) or a 409 naming why. A 5xx, a 401/403, a
+    malformed 2xx or anything else may have been applied."""
+    status = getattr(exc, "status", None)
+    if isinstance(exc, (supervisor.NotFound, supervisor.Invalid)) and status in (404, 422):
+        return True
+    return isinstance(exc, supervisor.Conflict) and status == 409 and bool(getattr(exc, "kind", ""))
 
 
 def rotate_token(app_id):
     """Give ``app_id`` a new token (the supervisor recreates its container).
 
     For a container app the new generation stands only once the supervisor
-    was sent it (#505). Nothing changes, on either side, when the supervisor
-    can't be asked what it supports, or the request never reached it, or it
-    refused (raises). The generation is written (with ``settings_pending``)
-    just before the request, so a crash mid-send leaves a marker, and put
-    back when the request definitely wasn't sent. When it was sent but the
-    answer was lost, the supervisor may run either token: the hub keeps the
-    new one and sends it again (settings syncs are idempotent); still
-    unconfirmed, it raises :class:`OutcomeUnknown` and ``app_autoupdate``
-    resends it on its next pass (:func:`backfill_auto_update`)."""
+    was sent it (#505), so it needs a supervisor confirmed NEW (an older or
+    unreachable one raises, and nothing changes). A change still pending
+    refuses a new one (:class:`TokenChangePending`). The generation is
+    written (with ``settings_pending``) just before the request, so a crash
+    mid-send leaves a marker, and put back only when the request definitely
+    wasn't sent or was definitely refused (:func:`_definite_refusal`). Any
+    other failure (a lost answer, a 5xx, a malformed reply) may have been
+    applied: the hub keeps the new one and sends it again (settings syncs are
+    idempotent); still unconfirmed, it raises :class:`OutcomeUnknown` and
+    ``app_autoupdate`` resends it on its next pass
+    (:func:`backfill_auto_update`)."""
     with leases.held(app_id, "token"):
         record = AppInstall.objects.get(app_id=app_id)
         if not record.is_container:
             record.generation += 1
             record.save(update_fields=["generation", "updated"])
             return record
+        if record.settings_pending:
+            from .names import app_name
+
+            raise TokenChangePending(TOKEN_PENDING.format(app=app_name(app_id)))
         caps = supervisor.capabilities(fresh=True)
-        if caps == supervisor.UNKNOWN:
+        if caps == supervisor.OLD:
+            raise supervisor.Unsupported("the supervisor is too old to confirm a token change; "
+                                         "the token wasn't changed")
+        if caps != supervisor.NEW:
             raise supervisor.SupervisorUnavailable("the supervisor can't be asked; the token wasn't changed")
         old = record.generation
         record.generation, record.settings_pending = old + 1, True
@@ -1031,23 +1125,25 @@ def rotate_token(app_id):
             record.save(update_fields=["generation", "settings_pending", "updated"])
         try:
             _send(record, supervisor.SETTINGS, caps)
-        except supervisor.SupervisorUnavailable as exc:
-            if isinstance(exc, supervisor.NotSent):
-                _put_back_generation(record, old)
+        except supervisor.SupervisorError as exc:
+            if isinstance(exc, supervisor.NotSent) or _definite_refusal(exc):
+                _put_back_generation(record, old)  # never applied: it runs the old token
                 raise
+            confirmed = False
             for _ in range(TOKEN_RESENDS):
                 sleep(POLL)
                 try:
                     _send(record, supervisor.SETTINGS, caps)
+                    confirmed = True
                     break
-                except supervisor.SupervisorUnavailable:
-                    continue
-            else:
+                except supervisor.SupervisorError as again:
+                    if _definite_refusal(again):
+                        # Refused now, but the first send may have been applied:
+                        # left pending for the nightly resend, never put back.
+                        break
+            if not confirmed:
                 log.warning("%s: new token sent but not confirmed; app_autoupdate resends it", app_id)
                 raise OutcomeUnknown(str(exc)) from exc
-        except supervisor.SupervisorError:
-            _put_back_generation(record, old)  # refused: it runs the old token
-            raise
         _settings_confirmed(record)
     return record
 

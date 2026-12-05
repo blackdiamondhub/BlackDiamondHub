@@ -143,8 +143,9 @@ class AppInstall(models.Model):
             raise ValueError(f"{self.app_id!r} is reserved for the hub")
         if not self.port:
             self.port = self.free_port()
-        if not self._state.adding and kwargs.get("update_fields") is None and not kwargs.get("force_insert") \
-                and not args:
+        # Positional arguments too (Django's order): save(False, False) is a full save.
+        given = {**dict(zip(("force_insert", "force_update", "using", "update_fields"), args)), **kwargs}
+        if not self._state.adding and given.get("update_fields") is None and not given.get("force_insert"):
             # An existing row is only ever saved field by field (#505): a full
             # save of a loaded copy would write back a manifest (or a token
             # generation, or a setting) another process has replaced since.

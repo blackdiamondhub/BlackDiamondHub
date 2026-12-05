@@ -17,7 +17,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 from broker import jobs, services
 from broker.models import AppInstall
-from broker.tests.test_rebuilds import IMG_B, IMG_C, RebuildMixin
+from broker.tests.test_rebuilds import IMG_A, IMG_B, IMG_C, RebuildMixin
 from broker.tests.test_supervisor import SUPERVISOR, CatalogTestCase, version
 from tests.selenium_helpers import SeleniumTestCase, login_via_browser
 
@@ -248,7 +248,6 @@ class AppsRebuildBrowserTests(RebuildMixin, CatalogTestCase, SeleniumTestCase):
 
         self.offered()
         notes = (
-            ("asks-more", "refused", apps_views.BUILD_ASKS_MORE.format(app="Hello"), "", {}),
             ("too-old", "refused", apps_views.BUILD_TOO_OLD.format(app="Hello"), "", {}),
             ("unreachable", "refused", apps_views.BUILD_UNREACHABLE.format(app="Hello"), "", {}),
             ("unconfirmed", "unknown", apps_views.BUILD_UNCONFIRMED.format(app="Hello"), "warn", {"image": IMG_B}),
@@ -264,4 +263,80 @@ class AppsRebuildBrowserTests(RebuildMixin, CatalogTestCase, SeleniumTestCase):
                     self.assertFalse(got["overflow"], got)
                     classes = self.browser.find_element(By.ID, "ap-note").get_attribute("class").split()
                     self.assertEqual("warn" in classes, cls == "warn")
+                    self.assertIsNotNone(self.browser.execute_script(BOX, "#ap-build"))  # the offer stays
                     self.shot(f"manage-note-{name}", size)
+
+    def tap_build(self, size, note):
+        self.open("hub_settings_app_manage", "hello", wait="#ap-build", size=size)
+        self.browser.find_element(By.ID, "ap-build").click()
+        WebDriverWait(self.browser, 15).until(EC.text_to_be_present_in_element((By.ID, "ap-note"), note))
+
+    def test_a_build_that_asks_for_more_access_loses_its_offer(self):
+        # ux round 2, item 1 (rule 22): an offer the admin can't approve disappears.
+        from . import apps_views
+
+        note = apps_views.BUILD_ASKS_MORE.format(app="Hello")
+        for size in SIZES:
+            with self.subTest(size=size):
+                AppInstall.objects.all().delete()
+                jobs.clear()
+                from django.core.cache import cache
+
+                cache.clear()
+                self.offered()
+                self.sup.refuse = (409, "needs_approval")
+                self.tap_build(size, note)
+                self.assertEqual(self.box("#ap-note")["text"], note)
+                self.assertIsNone(self.browser.execute_script(BOX, "#ap-build"))
+                self.assertFalse(self.box("#ap-note")["overflow"])
+                self.shot("manage-note-asks-more", size)
+
+    def test_a_newer_build_since_the_page_was_drawn_then_the_reload(self):
+        # Ruling item 3 with ux's words; the reloaded page offers the newer build.
+        from broker.tests.test_supervisor import catalog_data
+
+        note = "Not updated: a newer build of Hello just came out. Hello is unchanged. Reload this page to update to it."
+        for size in SIZES:
+            with self.subTest(size=size):
+                AppInstall.objects.all().delete()
+                jobs.clear()
+                self.offered()
+
+                def published():
+                    self.served = catalog_data(version("1.0.0", image=IMG_C))
+                    self.sup.offer(image=IMG_C)
+
+                self.sup.during_put = published
+                self.tap_build(size, note)
+                self.assertEqual(self.sup.state["hello"]["image"], IMG_A)
+                self.shot("manage-note-newer-build", size)
+                self.sup.during_put = None
+                self.browser.refresh()
+                WebDriverWait(self.browser, 15).until(EC.visibility_of_element_located((By.ID, "ap-build")))
+                self.assert_target("#ap-build", "Update", "Update Hello to the latest build")
+                self.shot("manage-newer-build-reloaded", size)
+                self.browser.find_element(By.ID, "ap-build").click()
+                WebDriverWait(self.browser, 15).until(EC.text_to_be_present_in_element(
+                    (By.ID, "updated"), "Updated to the latest build of v1.0.0."))
+                self.assertEqual(self.sup.state["hello"]["image"], IMG_C)
+
+    def test_a_refused_switch_says_its_state(self):
+        # ux round 2, item 2: the note says the stored state, and the switch shows it.
+        from broker import leases
+
+        self.offered()
+        for size in SIZES:
+            with self.subTest(size=size):
+                self.open("hub_settings_app_manage", "hello", wait="#ap-build", size=size)
+                box = self.browser.find_element(By.CSS_SELECTOR, "input[name=auto_update]")
+                self.assertTrue(box.is_selected())
+                lease = leases.acquire("hello", "update")
+                try:
+                    self.browser.execute_script("arguments[0].click()", box)
+                    WebDriverWait(self.browser, 15).until(EC.text_to_be_present_in_element(
+                        (By.TAG_NAME, "body"), "Not changed: Hello is updating. Update automatically is still on."))
+                finally:
+                    lease.release()
+                self.assertTrue(self.browser.find_element(By.CSS_SELECTOR, "input[name=auto_update]").is_selected())
+                self.assertTrue(AppInstall.objects.get().auto_update)
+                self.shot("manage-switch-refused", size)

@@ -393,14 +393,18 @@ class ServiceTests(SupervisorMixin, CatalogTestCase, TestCase):
             self.assertEqual(services._load_manifest(record, tries=4), services.PENDING)
         self.assertEqual(fetch.call_count, 4)
 
-    def test_rotate_token(self):
+    def test_rotate_token_needs_a_supervisor_that_confirms_it(self):
+        # This fake is an older supervisor (no rebuild_window): it can't
+        # confirm a token change as a settings sync, so nothing changes (#505).
         record = self.install()
         old = self.sup.apps["hello"]["token"]
-        services.rotate_token("hello")
+        puts = len([r for r in self.sup.requests if r.method == "PUT"])
+        with self.assertRaises(supervisor.Unsupported):
+            services.rotate_token("hello")
         record.refresh_from_db()
-        self.assertEqual(record.generation, 2)
-        self.assertNotEqual(self.sup.apps["hello"]["token"], old)
-        self.assertEqual(self.sup.apps["hello"]["token"], token_for(record))
+        self.assertEqual((record.generation, record.settings_pending), (1, False))
+        self.assertEqual(self.sup.apps["hello"]["token"], old)
+        self.assertEqual(len([r for r in self.sup.requests if r.method == "PUT"]), puts)
 
     def test_uninstall(self):
         self.install()

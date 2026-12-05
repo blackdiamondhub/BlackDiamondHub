@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import httpx
 from django.contrib.admin.sites import AdminSite
+from django.core.cache import cache
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
@@ -47,6 +48,7 @@ class NewSupervisor(FakeSupervisor):
         self.no_target = False      # a rebuild's 202 doesn't say which build it staged
         self.staged = None          # (app_id, target, GETs left)
         self.during_put = None      # called as a rebuild PUT is taken (another writer's turn)
+        self.lost_put = None        # a rebuild PUT times out unapplied; called first (what happens meanwhile)
 
     def seed(self, app_id="hello", version="1.0.0", image=IMG_A, slot=1, network="none", **fields):
         self.apps[app_id] = {"version": version, "slot": slot, "network": network, "token": "x"}
@@ -129,11 +131,17 @@ class NewSupervisor(FakeSupervisor):
             if body["version"] != st["installed_version"]:
                 return httpx.Response(409, json={"detail": "version_mismatch", "kind": "version_mismatch",
                                                  "installed_version": st["installed_version"]})
+            if self.lost_put:
+                self.lost_put()
+                raise httpx.ReadTimeout("lost before it was taken")
             if not st["rebuild_available"]:
                 return httpx.Response(409, json={"detail": "current", "kind": "current"})
-            target = st["catalog_image"]
             if self.during_put:
                 self.during_put()
+            target = st["catalog_image"]
+            want = body.get("expect_image")
+            if want and want.rsplit("@", 1)[-1] != (target or "").rsplit("@", 1)[-1]:
+                return httpx.Response(409, json={"detail": f"the catalog now has {target}", "kind": "digest_changed"})
             staged = {**self.view(app_id), "status": "installing", "rebuild_target": {"image": target}}
             if self.no_target:
                 staged["rebuild_target"] = None
@@ -225,6 +233,9 @@ class RebuildMixin(NewSupervisorMixin):
         super().setUp()
         reset_broker()
         self.addCleanup(reset_broker)
+        keys = [services.ASKS_MORE_KEY.format(a) for a in ("hello", "other")]
+        cache.delete_many(keys)
+        self.addCleanup(cache.delete_many, keys)
         patcher = patch.object(services, "sleep", lambda s: None)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -272,7 +283,8 @@ class RebuildServiceTests(RebuildTestCase):
         self.assertEqual(self.fetched, [("1.0.0", IMG_B)])
         self.assertEqual([(op, ok) for op, ok, _d in self.ops()],
                          [("apps.update_build", True), ("apps.update_build", True)])
-        self.assertIn(f"started {IMG_B}", self.ops()[0][2])
+        self.assertIn(f"started {IMG_A} -> {IMG_B}", self.ops()[0][2])  # N1: from -> to
+        self.assertEqual(self.sup.rebuild_puts()[0]["expect_image"], IMG_B)
         self.assertIn(f"updated to {IMG_B}", self.ops()[1][2])
         before = record.install_attempt
         record.refresh_from_db()
@@ -310,6 +322,7 @@ class RebuildServiceTests(RebuildTestCase):
         record = self.make()
         self.sup.offer()
         for kind in ("version_mismatch", "needs_approval", "upgrading", "current"):
+            cache.clear()  # needs_approval withdraws the offer (ux round 2); see test_apps_rebuild
             self.sup.refuse = (409, kind)
             with self.assertRaises(services.RebuildRefused) as ctx:
                 services.update_build("hello")
@@ -431,17 +444,84 @@ class RebuildServiceTests(RebuildTestCase):
         self.assertEqual(self.sup.state["hello"]["image"], IMG_B)
         self.assertIn(f"updated to {IMG_B}", self.ops()[-1][2])
 
-    def test_a_lost_reply_and_another_build_is_unknown_not_updated(self):
-        # H5: the supervisor took a build other than the one asked for (its
-        # catalog moved on); nothing ties it to this request.
+    def test_a_lost_reply_and_another_build_staged_is_unknown_not_updated(self):
+        # Ruling item 5: after the lost answer the supervisor shows another
+        # build staged (the nightly pass's, say): nothing ties it to this request.
         self.publish(version("1.0.0", image=IMG_B))
         self.make()
-        self.sup.offer(image=IMG_C)
-        self.sup.drop_reply = True
+        self.sup.offer()
+
+        def nightly_staged_another():
+            self.sup.state["hello"]["rebuild_target"] = {"image": IMG_C}
+            self.sup.status = "installing"
+
+        self.sup.lost_put = nightly_staged_another
         with self.assertRaises(services.OutcomeUnknown):
             services.update_build("hello")
         self.assertIn("outcome unknown", self.ops()[-1][2])
-        self.assertFalse(any("updated to" in d for _op, _ok, d in self.ops()))
+        self.assertFalse(any("updated to" in d or "started" in d for _op, _ok, d in self.ops()))
+        self.assertEqual(self.fetched, [])
+
+    def test_a_lost_reply_with_nothing_changed_yet_is_unknown_not_not_updated(self):
+        # Ruling item 5: the PUT may still be waiting for the supervisor's
+        # lock (admitted later): an unchanged view is not "Not updated".
+        self.publish(version("1.0.0", image=IMG_B))
+        self.make()
+        self.sup.offer()
+        self.sup.lost_put = lambda: None
+        with self.assertRaises(services.OutcomeUnknown):
+            services.update_build("hello")
+        self.assertIn("outcome unknown (no reply)", self.ops()[-1][2])
+        # ... and an install with no target in the view is no better.
+        self.sup.lost_put = lambda: setattr(self.sup, "status", "installing")
+        with self.assertRaises(services.OutcomeUnknown):
+            services.update_build("hello")
+
+    def test_losing_the_supervisor_after_its_202_is_unknown_not_not_updated(self):
+        # Ruling item 5: acknowledged, then every GET fails.
+        self.publish(version("1.0.0", image=IMG_B))
+        self.make()
+        self.sup.offer()
+        self.sup.down_after_put = True
+        with self.assertRaises(services.OutcomeUnknown):
+            services.update_build("hello")
+        self.assertIn("outcome unknown (no answer while installing", self.ops()[-1][2])
+        self.assertIn(f"started {IMG_A} -> {IMG_B}", self.ops()[0][2])
+
+    def test_a_build_that_never_left_is_not_updated(self):
+        # A refused connection: the PUT never reached it, so "Not updated" is true.
+        self.publish(version("1.0.0", image=IMG_B))
+        self.make()
+        self.sup.offer()
+        with patch.object(supervisor, "put_app", side_effect=supervisor.NotSent("refused")):
+            with self.assertRaises(supervisor.NotSent):
+                services.update_build("hello")
+
+    def test_a_newer_build_published_after_the_check_is_refused_then_offered(self):
+        # Ruling item 3: two catalog snapshots for the same version. The hub
+        # checked IMG_B; by the PUT the catalog has IMG_C.
+        self.publish(version("1.0.0", image=IMG_B))
+        record = self.make()
+        self.sup.offer()
+
+        def published():
+            self.served = catalog_data(version("1.0.0", image=IMG_C))
+            self.sup.offer(image=IMG_C)
+
+        self.sup.during_put = published
+        with self.assertRaises(services.RebuildRefused) as ctx:
+            services.update_build("hello")
+        self.assertEqual(ctx.exception.kind, "digest_changed")
+        self.assertEqual(self.sup.rebuild_puts()[-1]["expect_image"], IMG_B)
+        self.assertEqual((self.sup.state["hello"]["image"], self.fetched), (IMG_A, []))
+        self.assertIn("digest_changed", self.ops()[-1][2])
+        self.sup.during_put = None
+        # Not retried; the next look (a reload) offers the newer build, which installs.
+        offer = services.rebuild_offer(AppInstall.objects.get(pk=record.pk), self.sup.view("hello"))
+        self.assertEqual(offer["entry"]["image"], IMG_C)
+        self.assertEqual(len(self.sup.rebuild_puts()), 1)
+        services.update_build("hello")
+        self.assertEqual(self.sup.state["hello"]["image"], IMG_C)
 
     def test_a_reply_without_a_target_is_unknown_not_updated(self):
         self.publish(version("1.0.0", image=IMG_B))
@@ -498,11 +578,42 @@ class RebuildServiceTests(RebuildTestCase):
         self.publish(version("1.1.0"), version("1.0.0"))
         self.make()
         err = StringIO()
-        with patch.object(services, "views_by_id", return_value=None), \
+        with patch.object(supervisor, "list_apps", side_effect=supervisor.SupervisorUnavailable("down")), \
                 patch("broker.management.commands.app_autoupdate.local_hour", return_value=3):
             call_command("app_autoupdate", "--nightly", stdout=StringIO(), stderr=err)
         self.assertIn("app list is unavailable", err.getvalue())
         self.assertEqual([b for b in self.sup.puts() if b.get("mode") != "settings"], [])
+
+    def test_the_nightly_pass_skips_an_unknown_supervisor_then_recovers(self):
+        # Ruling item 7: UNKNOWN is not OLD; a pinned app could be moved by a
+        # pass that couldn't see the pin. Once it answers NEW, the pass runs.
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        self.publish(version("1.1.0"), version("1.0.0"))
+        self.make()
+        self.sup.healthz_down = True
+        err = StringIO()
+        with patch("broker.management.commands.app_autoupdate.local_hour", return_value=3):
+            call_command("app_autoupdate", "--nightly", stdout=StringIO(), stderr=err)
+        self.assertIn("can't be asked", err.getvalue())
+        self.assertEqual(self.sup.puts(), [])
+        self.assertEqual(AppInstall.objects.get().version, "1.0.0")
+        self.sup.healthz_down = False
+        with patch("broker.management.commands.app_autoupdate.local_hour", return_value=3):
+            call_command("app_autoupdate", "--nightly", stdout=StringIO(), stderr=StringIO())
+        self.assertEqual(AppInstall.objects.get().version, "1.1.0")
+        self.assertEqual(self.sup.state["hello"]["installed_version"], "1.1.0")
+
+    def test_a_bulk_update_leaves_out_an_app_the_supervisor_doesnt_list(self):
+        self.publish(version("1.1.0"), version("1.0.0"))
+        self.make()
+        views = services.bulk_views()
+        self.assertIn("hello", views)
+        views.pop("hello")
+        self.assertEqual(services.pending_updates(views=views), [])
+        self.assertEqual(services.update_all(views=views), {})
 
     def test_update_all_includes_builds_whatever_the_auto_update_setting(self):
         self.publish(version("1.0.0", image=IMG_B))
@@ -625,7 +736,7 @@ class OwnedSettingsTests(RebuildTestCase):
         finally:
             lease.release()
         self.assertEqual([str(m) for m in get_messages(response.wsgi_request)],
-                         ["Not changed: wait for the current update to finish first."])
+                         ["Not changed: Hello is updating. Update automatically is still on."])
         self.assertTrue(AppInstall.objects.get().auto_update)
         self.assertEqual(self.sup.puts(), [])
         self.assertFalse(AuditEntry.objects.filter(op="apps.auto_update").exists())
@@ -650,12 +761,68 @@ class OwnedSettingsTests(RebuildTestCase):
         self.assertEqual((row.generation, row.settings_pending), (1, False))
 
     def test_a_refused_token_is_put_back(self):
+        # Ruling item 4: only a definite refusal rolls it back.
         self.publish(version())
         self.make()
-        with patch.object(services, "_send", side_effect=supervisor.Invalid("no")):
-            with self.assertRaises(supervisor.Invalid):
+        refused = [supervisor.Invalid("no", 422), supervisor.NotFound("gone", 404),
+                   supervisor.Conflict("slot taken", 409)]
+        refused[2].kind = "slot_taken"
+        for exc in refused:
+            with patch.object(services, "_send", side_effect=exc):
+                with self.assertRaises(type(exc)):
+                    services.rotate_token("hello")
+            row = AppInstall.objects.get()
+            self.assertEqual((row.generation, row.settings_pending), (1, False), exc)
+
+    def test_an_unclear_failure_leaves_the_token_pending(self):
+        # Ruling item 4: a 5xx, a malformed 2xx, a 401 or a 409 that doesn't
+        # say why may have been applied: kept for the nightly resend.
+        self.publish(version())
+        self.make()
+        unclear = [supervisor.SupervisorError("boom", 500), supervisor.SupervisorError("supervisor reply isn't JSON", 200),
+                   supervisor.SupervisorError("supervisor refused the token (HTTP 401)", 401),
+                   supervisor.Conflict("?", 409)]
+        for n, exc in enumerate(unclear):
+            AppInstall.objects.filter(app_id="hello").update(settings_pending=False)
+            with patch.object(services, "_send", side_effect=exc):
+                with self.assertRaises(services.OutcomeUnknown):
+                    services.rotate_token("hello")
+            row = AppInstall.objects.get()
+            self.assertEqual((row.generation, row.settings_pending), (2 + n, True), exc)
+
+    def test_a_pending_token_change_refuses_a_new_one(self):
+        self.publish(version())
+        self.make()
+        with patch.object(services, "_send", side_effect=supervisor.SupervisorError("boom", 500)):
+            with self.assertRaises(services.OutcomeUnknown):
                 services.rotate_token("hello")
-        self.assertEqual(AppInstall.objects.get().generation, 1)
+        puts = len(self.sup.puts())
+        with self.assertRaises(services.TokenChangePending) as ctx:
+            services.rotate_token("hello")
+        self.assertEqual(str(ctx.exception),
+                         "Not changed: the last token change is still finishing. Until it does, Hello may not be "
+                         "able to reach the hub. Try again in a minute.")
+        row = AppInstall.objects.get()
+        self.assertEqual((row.generation, row.settings_pending, len(self.sup.puts())), (2, True, puts))
+        # True while pending: the hub takes only the new token, so an app still
+        # running the old one is refused until the supervisor has the new one.
+        from broker.tokens import authenticate, token_for
+
+        old = AppInstall(app_id="hello", generation=1)
+        self.assertIsNone(authenticate(token_for(old)))
+        self.assertEqual(authenticate(token_for(row)).app_id, "hello")
+        services.backfill_auto_update()  # the nightly resend confirms it
+        services.rotate_token("hello")
+        self.assertEqual(AppInstall.objects.get().generation, 3)
+
+    def test_an_old_supervisor_never_gets_a_token_change(self):
+        self.publish(version())
+        self.make()
+        self.sup.flag = 0
+        with self.assertRaises(supervisor.Unsupported):
+            services.rotate_token("hello")
+        row = AppInstall.objects.get()
+        self.assertEqual((row.generation, row.settings_pending, self.sup.puts()), (1, False, []))
 
     def test_a_token_sent_without_an_answer_stays_pending_and_is_resent(self):
         self.publish(version())
@@ -740,7 +907,9 @@ class SaveFieldsTests(TestCase):
         stale = AppInstall.objects.get(pk=record.pk)
         self.winner(record)
         stale.auto_update = False
-        for call in (lambda: stale.save(), lambda: stale.save(force_update=True), lambda: stale.save(using="default")):
+        for call in (lambda: stale.save(), lambda: stale.save(force_update=True), lambda: stale.save(using="default"),
+                     lambda: stale.save(False, False), lambda: stale.save(False, True, "default"),
+                     lambda: stale.save(False, False, None, None)):
             with self.assertRaises(TypeError):
                 call()
         row = AppInstall.objects.get(pk=record.pk)

@@ -269,6 +269,9 @@ def _run_hook(kind, plugin_id, path, convert, ttl, mode=None):
 
     # Before the call: a result from the old version never lands under a new one's keys.
     stamp = _stamp(plugin_id)
+    if not _deliverable(plugin_id, stamp):
+        # Held before anything is read (#505): no cache entry, no call, no wake.
+        raise Held(f"{plugin_id} {kind}: its running build isn't confirmed")
     fresh_key, last_key = _fresh_key(kind, plugin_id, mode, stamp), _last_key(kind, plugin_id, mode, stamp)
     failed_key = _failed_key(kind, plugin_id, mode, stamp)
     try:
@@ -338,12 +341,17 @@ def _gather(jobs, timeout, grace=None, executors=None, fallback=None):
             last = fallback(kind, plugin_id, mode)
         return last
 
-    results, pending, modes = {}, {}, {}
+    results, pending, modes, held = {}, {}, {}, {}
     for kind, plugin_id, path, convert, ttl, *rest in jobs:
         mode = rest[0] if rest else None
-        modes[(kind, plugin_id)] = mode
         if plugin_id not in stamps:
             stamps[plugin_id] = _stamp(plugin_id)
+            held[plugin_id] = not _deliverable(plugin_id, stamps[plugin_id])
+        if held[plugin_id]:
+            # Before any cache read (#505): a held app's fresh, last good or
+            # fallback results are never looked up, and nothing is started.
+            continue
+        modes[(kind, plugin_id)] = mode
         hit = cache.get(_fresh_key(kind, plugin_id, mode, stamps[plugin_id]))
         if hit is not None:
             results[(kind, plugin_id)] = {**hit, "stale": False}

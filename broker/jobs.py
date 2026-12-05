@@ -5,6 +5,7 @@ the wheel), longer than a request should wait, so the store starts it here and
 the page polls :func:`get`. State lives in this process only; a page that finds
 an app half-installed with no job (the hub restarted) starts a new one.
 """
+import itertools
 import logging
 import threading
 import time
@@ -21,6 +22,7 @@ inline = False
 
 _lock = threading.Lock()
 _jobs = {}
+_ids = itertools.count(1)
 
 
 def get(app_id):
@@ -53,8 +55,8 @@ def start(app_id, label, fn, *args, info=None, **kwargs):
         job = _jobs.get(app_id)
         if job and job["state"] == RUNNING:
             return False
-        _jobs[app_id] = {"label": label, "state": RUNNING, "error": "", "ended": 0.0, "info": dict(info or {}),
-                         "note": ""}
+        _jobs[app_id] = {"id": next(_ids), "label": label, "state": RUNNING, "error": "", "ended": 0.0,
+                         "info": dict(info or {}), "note": ""}
     if inline:
         _run(app_id, fn, args, kwargs)
     else:
@@ -81,12 +83,17 @@ def take_note(app_id):
         return text
 
 
-def set_info(app_id, **values):
-    """Add to the job's ``info`` (e.g. ``result``: verified, pending or superseded)."""
+def set_info(app_id, expect_id=None, **values):
+    """Add to the job's ``info`` (e.g. ``result``: verified, pending or
+    superseded). With ``expect_id`` only that job is changed (a page that read
+    an older job never writes into the one that replaced it); returns whether
+    it was."""
     with _lock:
         job = _jobs.get(app_id)
-        if job is not None:
-            job["info"].update(values)
+        if job is None or (expect_id is not None and job.get("id") != expect_id):
+            return False
+        job["info"].update(values)
+        return True
 
 
 def _run(app_id, fn, args, kwargs):

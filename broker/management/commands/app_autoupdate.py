@@ -60,11 +60,13 @@ class Command(BaseCommand):
         except Exception as exc:  # a stale catalog is still worth checking
             self.stderr.write(f"catalog refresh failed: {exc}")
         # The supervisor's views say which apps are pinned after a rollback:
-        # those are never updated here (#505). A supervisor that reports pins
-        # but can't list them now is asked again on the next pass.
-        views = services.views_by_id()
-        if views is None and supervisor.capabilities() == supervisor.NEW:
-            self.stderr.write("skipped: the supervisor's app list is unavailable")
+        # those are never updated here (#505). Only a supervisor confirmed OLD
+        # (no pins) or NEW with its app list goes ahead; one that can't be
+        # asked, or can't list its apps, is asked again on the next pass.
+        try:
+            views = services.bulk_views()
+        except services.ViewsUnavailable as exc:
+            self.stderr.write(f"skipped: {exc}")
             return
         results = services.update_all(only_auto=nightly or not all, timeout=timeout, views=views, builds=False)
         for app_id, outcome in results.items():

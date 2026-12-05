@@ -147,6 +147,33 @@ class LiveImageGateTests(TestCase):
         self.live = IMG_A
         self.assertIn(("status", "cams"), status._gather([job], 1))
 
+    def test_no_cache_entry_of_a_held_app_is_read(self):
+        # Ruling item 2: the gate runs before the fresh, last good, fallback
+        # and Asleep cache reads, not only when a result is handed out.
+        self.warm()
+        self.poll_status()  # A's fresh and last good entries are in the cache
+        job = status._status_job(remote.spec_for("cams"), "guest")
+        real_get, read, fallbacks = cache.get, [], []
+        calls, starts = len(self.hook_calls()), self.starts  # warming A called it
+
+        def watched(key, *args, **kwargs):
+            read.append(key)
+            return real_get(key, *args, **kwargs)
+
+        def fallback(kind, plugin_id, mode):
+            fallbacks.append(plugin_id)
+            return {"value": "A's", "updated": 0}
+
+        for live in (IMG_B, None):
+            self.live = live
+            read.clear()
+            with mock.patch.object(status.cache, "get", side_effect=watched):
+                self.assertEqual(status._gather([job], 1, grace=0, fallback=fallback), {})
+                with self.assertRaises(remote.Held):
+                    status._run_hook(*job)
+            self.assertEqual([k for k in read if k.startswith("hub:status:cams")], [], live)
+        self.assertEqual((fallbacks, self.hook_calls()[calls:], self.starts), ([], [], starts))
+
     def test_a_brief_loss_of_the_view_does_not_bring_back_the_old_spec(self):
         self.live, self.awake = IMG_B, False
         self.assertIsNone(self.poll_status())
