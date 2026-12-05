@@ -173,3 +173,91 @@ box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;
         self.assertFalse(self.hint_on())
         b.execute_cdp_cmd("Emulation.clearDeviceMetricsOverride", {})
         WebDriverWait(b, 5).until(lambda d: self.hint_on() is True)
+
+    # #512: decorative layers are not content. A page whose art is pinned along
+    # the bottom (e.g. snow report's mountain silhouette: fixed, full width,
+    # aria-hidden) still gets its chevron; controls pinned there still count.
+    PAGE = """
+    const [art, bar] = arguments;
+    const wrap = document.createElement('div');
+    wrap.id = 'sh-page';
+    wrap.style.cssText = 'position:relative;z-index:30;width:600px;margin:0 auto';
+    wrap.innerHTML = Array.from({length: 40}, (_, i) =>
+        `<p class="sh-row" style="margin:0 0 20px;line-height:40px;background:#234;color:#fff">Line ${i}</p>`).join('');
+    document.body.appendChild(wrap);
+    if (art) {
+        const ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg');
+        svg.id = 'sh-art';
+        svg.setAttribute('viewBox', '0 0 1200 200');
+        svg.setAttribute('preserveAspectRatio', 'none');
+        svg.setAttribute('aria-hidden', 'true');
+        svg.style.cssText = 'position:fixed;left:0;right:0;bottom:0;width:100%;height:160px;z-index:0;pointer-events:none';
+        svg.innerHTML = '<path d="M0 200 L0 120 L300 40 L600 110 L900 20 L1200 90 L1200 200 Z" fill="#345"/>';
+        document.body.appendChild(svg);
+    }
+    if (bar) {
+        const b = document.createElement('div');
+        b.id = 'sh-bar';
+        b.style.cssText = 'position:fixed;left:0;right:0;bottom:0;height:56px;z-index:40;display:flex;justify-content:center;align-items:center';
+        b.innerHTML = '<button id="sh-bar-btn" style="width:200px;height:44px">Save</button>';
+        document.body.appendChild(b);
+    }
+    window.hubScrollHint.refresh();
+    """
+    # The page's own hint and what it lies over: .sh-row boxes, text in them,
+    # and #sh-bar-btn.
+    PAGE_HINT = """
+    const hints = Array.from(document.querySelectorAll('body > .hub-scroll-hint'));
+    const hint = hints.find(h => h.classList.contains('on'));
+    if (!hint) return {count: hints.length, on: false, over: []};
+    const h = hint.getBoundingClientRect(), out = [];
+    const meet = (r) => r.width > 0 && r.left < h.right && h.left < r.right && r.top < h.bottom && h.top < r.bottom;
+    document.querySelectorAll('.sh-row, #sh-bar-btn').forEach(e => {
+        if (meet(e.getBoundingClientRect())) out.push(e.textContent); });
+    return {count: hints.length, on: true, over: out, gutter: hint.classList.contains('gutter'),
+            box: [h.left, h.top, h.width, h.height].map(Math.round)};
+    """
+
+    def page_hint(self):
+        return self.browser.execute_script(self.PAGE_HINT)
+
+    def test_fixed_decorative_art_does_not_hide_the_page_chevron(self):
+        b = self.browser
+        b.execute_script(self.PAGE, True, False)
+        WebDriverWait(b, 5).until(lambda d: self.page_hint()["on"], "chevron beside the rows, over the art")
+        hint = self.page_hint()
+        self.assertTrue(hint["gutter"], hint)
+        self.assertEqual(hint["over"], [])
+        # It still goes at the end of the page.
+        b.execute_script("window.scrollTo(0, document.documentElement.scrollHeight)")
+        WebDriverWait(b, 5).until(lambda d: not self.page_hint()["on"])
+
+    def test_controls_pinned_along_the_bottom_still_count(self):
+        # A fixed bar is skipped, but not the button in it: the chevron goes
+        # beside the rows and clear of the button, never over it.
+        b = self.browser
+        b.execute_script(self.PAGE, True, True)
+        WebDriverWait(b, 5).until(lambda d: self.page_hint()["on"])
+        hint = self.page_hint()
+        self.assertTrue(hint["gutter"], hint)
+        self.assertEqual(hint["over"], [])
+
+    def test_decorative_element_does_not_suppress_the_fade(self):
+        # One line at the top and art stuck along the bottom of the scroller:
+        # the band holds only art, so the full-width fade shows. The same art
+        # without aria-hidden counts as content (an image) and takes the band.
+        b = self.browser
+        b.execute_script(
+            "const box = document.createElement('div'); box.id = 'sh-box';"
+            "box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;height:300px;"
+            "overflow-y:auto;background:#123';"
+            "box.innerHTML = '<p class=\"sh-row\" style=\"margin:0;line-height:40px;color:#fff\">Line 0</p>'"
+            " + '<div style=\"height:1200px\"></div>'"
+            " + '<svg id=\"sh-art\" aria-hidden=\"true\" viewBox=\"0 0 600 60\" preserveAspectRatio=\"none\"'"
+            " + ' style=\"position:sticky;bottom:0;display:block;width:100%;height:60px\">'"
+            " + '<path d=\"M0 60 L300 0 L600 60 Z\" fill=\"#456\"/></svg>';"
+            "document.body.appendChild(box); window.hubScrollHint.refresh();")
+        WebDriverWait(b, 5).until(lambda d: self.hint_on() is True)
+        self.assertEqual(self.hint_box()[1:], [600, 80, False])
+        b.execute_script("document.getElementById('sh-art').removeAttribute('aria-hidden')")
+        WebDriverWait(b, 5).until(lambda d: self.hint_on() is False)
