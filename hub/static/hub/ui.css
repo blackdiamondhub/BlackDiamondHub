@@ -13,16 +13,19 @@
 }
 .bdh-toast.is-in { opacity: 1; transform: none; }
 .bdh-toast-text { padding: 8px 0; }
-.bdh-toast.tone-amber { color: #1d1204; background: #f5b13d; border-color: #f8c56a; }
+.bdh-toast-ico { flex: none; width: 26px; height: 26px; margin-right: -4px; }
+/* Results: solid colours with white text, the same in both themes (UI rule 11). */
+.bdh-toast.tone-success { color: #fff; background: #15803d; border-color: #15803d; }
+.bdh-toast.tone-warning { color: #fff; background: #b45309; border-color: #b45309; }
+.bdh-toast.tone-error { color: #fff; background: #b91c1c; border-color: #b91c1c; }
 .bdh-toast-act {
     flex: none; min-width: 96px; min-height: 64px; padding: 0 20px; border: 0; border-radius: 12px;
     font: inherit; font-weight: 700; color: #5ba4e6; background: rgba(255, 255, 255, .06);
 }
-.bdh-toast.tone-amber .bdh-toast-act { color: #1d1204; background: rgba(0, 0, 0, .1); }
-body.theme-night .bdh-toast { color: #f5e6d3; background: #1e160e; border-color: #4a3826; }
-body.theme-night .bdh-toast-act { color: #f2a65a; }
-body.theme-night .bdh-toast.tone-amber { color: #1d1204; background: #f2a65a; border-color: #f6c08a; }
-body.theme-night .bdh-toast.tone-amber .bdh-toast-act { color: #1d1204; }
+.bdh-toast.tone-success .bdh-toast-act, .bdh-toast.tone-warning .bdh-toast-act,
+.bdh-toast.tone-error .bdh-toast-act { color: #fff; background: rgba(0, 0, 0, .18); text-decoration: underline; }
+body.theme-night .bdh-toast.tone-info { color: #f5e6d3; background: #1e160e; border-color: #4a3826; }
+body.theme-night .bdh-toast.tone-info .bdh-toast-act { color: #f2a65a; }
 
 .bdh-sheet-scrim {
     position: fixed; inset: 0; z-index: 1090; display: flex; align-items: center; justify-content: center;
@@ -62,27 +65,3 @@ body.theme-night .bdh-sheet-btn.is-primary { color: #1d1204; background: #f2a65a
     .bdh-sheet-btns { flex-direction: column-reverse; }
     .bdh-sheet-btn { width: 100%; min-height: 52px; font-size: 18px; }
 }
-
-/* The shared press-and-hold button (hub/static/hub/hold.js): red outline when
-   idle, filling solid while held; the outcome shows on the button itself. */
-.bdh-hold {
-    position: relative; overflow: hidden; display: flex; align-items: center; justify-content: center; gap: 12px;
-    width: 100%; min-height: 96px; padding: 0 20px; border-radius: 16px; touch-action: none; user-select: none;
-    -webkit-user-select: none; -webkit-touch-callout: none; font-size: 21px; font-weight: 700;
-    color: #fecaca; background: transparent; border: 2px solid #f87171;
-}
-.bdh-hold::before {
-    content: ""; position: absolute; inset: 0; z-index: 0; background: #b91c1c;
-    transform: scaleX(0); transform-origin: left center;
-}
-.bdh-hold > * { position: relative; z-index: 1; }
-.bdh-hold[data-state="holding"] { color: #fff; }
-.bdh-hold[data-state="holding"]::before { transform: scaleX(1); transition: transform var(--bdh-hold-ms, 1.5s) linear; }
-.bdh-hold[data-state="pending"], .bdh-hold[data-state="ok"],
-.bdh-hold[data-state="err"], .bdh-hold[data-state="maybe"] { color: #fff; }
-.bdh-hold[data-state="pending"] { background: #b91c1c; border-color: #b91c1c; }
-.bdh-hold[data-state="ok"] { background: #15803d; border-color: #15803d; }
-.bdh-hold[data-state="err"] { background: #b91c1c; border-color: #ef4444; }
-.bdh-hold[data-state="maybe"] { background: #b45309; border-color: #b45309; }
-.bdh-hold:disabled { opacity: .45; }
-@media (max-width: 600px) { .bdh-hold { min-height: 76px; font-size: 19px; } }

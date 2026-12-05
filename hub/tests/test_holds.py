@@ -21,9 +21,14 @@ SKIP_DIRS = {"tests", "vendor", "node_modules", "staticfiles", ".venv", "venv"}
 # Words a hold must not show: the press is the instruction (ui-surfaces rule 11).
 # Accessible names may say "Press and hold to ...", so aria-label values are skipped.
 BANNED_TEXT = re.compile(r"\b(?:Hold to\b|Keep holding|Tap again to\b)", re.I)
+# Gesture tips that teach the home screen's press-and-hold (not a hold-to-confirm), so they may
+# say "keep holding". Exact strings, so a new instruction on a hold still fails.
+ALLOWED_TEXT = ("Tip: keep holding a tile to start moving tiles.",)
+# Comments describe the code, they aren't shown; blanked keeping line numbers.
+COMMENTS = re.compile(r"/\*.*?\*/|<!--.*?-->|(?<![:'\"\\])//[^\n]*", re.S)
 # Hand-rolled holds the shared one replaced.
 BANNED_CODE = re.compile(r"\bap-hold\b|\bnv-hold\b|\bBDHHold\b|hub/hold\.js")
-ARIA_LABEL = re.compile(r"""aria-label\s*=\s*("[^"]*"|'[^']*')""")
+ARIA_LABEL = re.compile(r"""aria-label\s*=\s*("[^"]*"|'[^']*')|setAttribute\(\s*['"]aria-label['"]\s*,\s*("[^"]*"|'[^']*')""")
 
 
 def ui_files():
@@ -91,6 +96,39 @@ class SharedHoldStaticTests(SimpleTestCase):
                 self.assertGreaterEqual(round(contrast(fg, bg), 2), 4.5, "label over the card")
                 self.assertGreaterEqual(round(contrast(fg, over(fill, alpha, bg)), 2), 4.5, "label over the full fill")
 
+    def test_home_uninstall_hold_keeps_contrast_on_the_menu_day_and_night(self):
+        # The popover surfaces: the home screen's tile menu (day and night).
+        css = (ROOT / "hub" / "static" / "hub" / "home_edit.css").read_text(encoding="utf-8")
+        menu = re.search(r"^\.he-menu\s*\{([^}]*--bdh-hold-danger-fg[^}]*)\}", css, re.M)
+        self.assertTrue(menu, "home_edit.css sets no danger colours on .he-menu")
+        fg, _ = _rgb(re.search(r"--bdh-hold-danger-fg:\s*([^;]+);", menu.group(1)).group(1))
+        fill, alpha = _rgb(re.search(r"--bdh-hold-danger-fill:\s*([^;]+);", menu.group(1)).group(1))
+        self.assertEqual(fg, (0xff, 0x9a, 0x9a))
+        day = re.search(r"^\.he-menu\s*\{[^}]*?\bbackground:\s*(#[0-9a-f]{6})", css, re.M | re.I).group(1)
+        night = re.search(r"body\.theme-night \.he-menu[^{]*\{[^}]*?\bbackground:\s*(#[0-9a-f]{6})", css, re.I).group(1)
+        for name, surface in (("day", day), ("night", night)):
+            bg, _ = _rgb(surface)
+            with self.subTest(theme=name, surface=surface):
+                self.assertGreaterEqual(round(contrast(fg, bg), 2), 4.5, "label over the menu")
+                self.assertGreaterEqual(round(contrast(fg, over(fill, alpha, bg)), 2), 4.5, "label over the full fill")
+
+    def test_night_quick_controls_popover_is_readable(self):
+        # .hub-pop (home screen quick controls) at night: header and buttons on the warm surface.
+        css = (ROOT / "templates" / "index.html").read_text(encoding="utf-8")
+
+        def rule(selector):
+            m = re.search(re.escape(selector) + r"\s*\{([^}]*)\}", css)
+            self.assertTrue(m, f"no night rule for {selector}")
+            return {k.strip(): v.strip() for k, v in (d.split(":", 1) for d in m.group(1).split(";") if ":" in d)}
+
+        pop = _rgb(rule("body.theme-night .hub-pop")["background"])[0]
+        head = _rgb(rule("body.theme-night .hub-pop-h")["color"])[0]
+        btn = rule("body.theme-night .hub-pop .hub-quick-btn")
+        self.assertGreaterEqual(round(contrast(head, pop), 2), 4.5, "header on the popover")
+        self.assertGreaterEqual(round(contrast(_rgb(btn["color"])[0], _rgb(btn["background"])[0]), 2), 4.5,
+                                "button text on the button")
+        self.assertIn("outline", rule("body.theme-night .hub-pop .hub-quick-btn:focus-visible"))
+
 
 class HoldGuardTests(SimpleTestCase):
     def test_every_file_with_a_hold_has_a_browser_case(self):
@@ -108,11 +146,22 @@ class HoldGuardTests(SimpleTestCase):
     def test_no_hold_instructions_or_hand_rolled_holds(self):
         bad = []
         for rel, text in ui_files():
-            visible = ARIA_LABEL.sub('aria-label=""', text)
+            visible = COMMENTS.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+            visible = ARIA_LABEL.sub('aria-label=""', visible)
+            for allowed in ALLOWED_TEXT:
+                visible = visible.replace(allowed, "")
             for n, line in enumerate(visible.splitlines(), 1):
                 if BANNED_TEXT.search(line) or BANNED_CODE.search(line):
                     bad.append(f"{rel}:{n}: {line.strip()[:120]}")
         self.assertEqual(bad, [], "use the shared hold (data-bdh-hold) with no visible instruction")
+
+    def test_the_instruction_guard_still_sees_shown_text(self):
+        # The comment and allow-list carve-outs must not hide an instruction a page shows.
+        shown = "b.textContent = 'Keep holding to remove'; // a comment\n<span>Hold to delete</span>"
+        visible = COMMENTS.sub(lambda m: "\n" * m.group(0).count("\n"), shown)
+        self.assertEqual(len([ln for ln in visible.splitlines() if BANNED_TEXT.search(ln)]), 2)
+        self.assertFalse(BANNED_TEXT.search(COMMENTS.sub("", "/* Keep holding (12 px) */ x(); // Hold to x")))
+        self.assertTrue(BANNED_TEXT.search("Tip: keep holding a tile to delete it."))
 
 
 class SharedHoldPageTests(TestCase):

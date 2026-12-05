@@ -126,9 +126,6 @@
     .hst-modal p { color: var(--mut); margin: 0 0 22px; font-size: 15px; }
     .hst-modal .acts { display: flex; gap: 10px; justify-content: flex-end; flex-wrap: wrap; }
     .hst-modal .danger { color: var(--red); }
-    .hst-toast { position: fixed; left: 50%; bottom: 22px; transform: translate(-50%, 0); z-index: 1070; padding: 12px 22px;
-        border-radius: 16px; background: var(--card2); border: 1px solid var(--line); color: var(--ok); font-size: 15px;
-        box-shadow: 0 14px 40px rgba(0,0,0,.55); transition: opacity .4s ease; }
     .hst-nav-tog { display: none; }
     @media (max-width: 760px) {
         .hst { grid-template-columns: 1fr; align-content: start; padding: 12px 4px; }
@@ -335,14 +332,9 @@
         var params = new URLSearchParams(location.search);
         if (params.get('saved') === '1') {
             document.querySelectorAll('.hst-note.ok[role="status"]').forEach(function (n) { n.remove(); });
-            var t = document.createElement('div');
-            t.className = 'hst-toast'; t.setAttribute('role', 'status');
             // A page can say more than "Saved" with a [data-saved-text] element.
             var said = document.querySelector('[data-saved-text]');
-            t.textContent = said ? said.getAttribute('data-saved-text') : 'Saved \u2713';
-            document.body.appendChild(t);
-            setTimeout(function () { t.style.opacity = '0'; }, 1800);
-            setTimeout(function () { t.remove(); }, 2300);
+            BDHUi.toast(said ? said.getAttribute('data-saved-text') : 'Saved', { tone: 'success', ms: 2500 });
             params.delete('saved');
             var q = params.toString();
             history.replaceState(history.state, '', location.pathname + (q ? '?' + q : '') + location.hash);

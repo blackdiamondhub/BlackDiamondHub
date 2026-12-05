@@ -49,6 +49,64 @@ var r = el.getBoundingClientRect();
 return [r.left + r.width / 2, r.top + r.height / 2];
 """
 
+# What a danger hold's label is drawn on, as rendered: the label colour, the
+# fill's colour, and each ancestor's background (colour plus the colour stops
+# of any gradients, top layer first), innermost first, up to the first opaque
+# one, so the test composites them the way the screen does.
+SURFACE = """
+function rgba(c) {
+    var m = c.match(/rgba?\\(([^)]+)\\)/);
+    if (!m) return [0, 0, 0, 0];
+    var p = m[1].split(',').map(Number);
+    return [p[0], p[1], p[2], p.length > 3 ? p[3] : 1];
+}
+function stops(img) {
+    if (!img || img === 'none') return [];
+    return img.split(/(?=(?:repeating-)?(?:linear|radial|conic)-gradient\\()/).filter(Boolean).map(function (g) {
+        return (g.match(/rgba?\\([^)]+\\)/g) || []).map(rgba);
+    }).filter(function (l) { return l.length; });
+}
+var btn = arguments[0], lbl = btn.querySelector('.lbl') || btn;
+var fill = btn.querySelector('.bdh-hold-fill');
+var layers = [];
+for (var n = btn; n && n.nodeType === 1; n = n.parentElement) {
+    var s = getComputedStyle(n), bg = rgba(s.backgroundColor), imgs = stops(s.backgroundImage);
+    if (bg[3] > 0 || imgs.length) layers.push({color: bg, images: imgs});
+    if (bg[3] >= 1 || imgs.some(function (l) { return l.every(function (c) { return c[3] >= 1; }); })) break;
+}
+return {fg: rgba(getComputedStyle(lbl).color), fill: fill ? rgba(getComputedStyle(fill).backgroundColor) : null,
+        layers: layers};
+"""
+# Pages whose hold can be shown under the home screen's night theme.
+NIGHT_PAGES = {"home_edit"}
+
+
+def _lum(rgb):
+    def lin(c):
+        c /= 255
+        return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+    r, g, b = (lin(c) for c in rgb)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def _contrast(a, b):
+    hi, lo = sorted((_lum(a), _lum(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _over(top, under):
+    a = top[3]
+    return [a * t + (1 - a) * u for t, u in zip(top[:3], under[:3])]
+
+
+def _surfaces(layers):
+    """Every colour the composited background can take (a gradient takes each of its stops)."""
+    surfaces = {(255, 255, 255)}  # the canvas under everything
+    for layer in reversed(layers):  # outermost first
+        for stack in [[layer["color"]]] + list(reversed(layer["images"])):  # colour, then images bottom-up
+            surfaces = {tuple(round(v, 1) for v in _over(stop, s)) for s in surfaces for stop in stack}
+    return surfaces
+
 
 @tag("selenium")
 class HoldCancelTests(SeleniumTestCase):
@@ -108,6 +166,40 @@ class HoldCancelTests(SeleniumTestCase):
         return (reverse("hub_settings_ha"), '[data-remove="holdha"]',
                 lambda: not HAInstance.objects.filter(pk="holdha").exists())
 
+    def case_home_edit(self):
+        # The home screen's Uninstall panel: hold a container app's tile, then "Uninstall app".
+        from django.test import override_settings
+
+        from BlackDiamondHub.tests import _full_homepage_plugins
+        from broker.models import AppInstall
+
+        from .test_home_edit_ui import SPEAKERS
+
+        plugins = override_settings(HUB_PLUGINS=_full_homepage_plugins() + (SPEAKERS,))
+        plugins.enable()
+        self.addCleanup(plugins.disable)
+        AppInstall.objects.get_or_create(app_id=SPEAKERS.id, defaults=dict(
+            runtime=AppInstall.CONTAINER, port=9150, upstream="http://127.0.0.1:9250"))
+        self.patch("hub_settings.apps_views.uninstall_app",
+                   side_effect=lambda app_id, purge=False: (
+                       AppInstall.objects.filter(app_id=app_id).delete(), {"purged_data": True})[1])
+
+        def open_panel():
+            b = self.browser
+            WebDriverWait(b, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
+            cell = b.find_element(By.CSS_SELECTOR, f'.hub-pane:not([hidden]) a.hub-cell[data-plugin="{SPEAKERS.id}"]')
+            x, y = b.execute_script(CENTER, cell)
+            self.touch("touchStart", x, y)
+            time.sleep(0.75)
+            self.touch("touchEnd")
+            row = WebDriverWait(b, 5).until(lambda d: next(
+                (r for r in d.find_elements(By.CSS_SELECTOR, ".he-menu .he-row")
+                 if r.is_displayed() and r.text.strip() == "Uninstall app"), None))
+            row.click()
+
+        return ("/", ".he-menu .bdh-hold",
+                lambda: not AppInstall.objects.filter(app_id=SPEAKERS.id).exists(), open_panel)
+
     # -- helpers ----------------------------------------------------------------------------------
 
     def each_page(self, check):
@@ -116,13 +208,19 @@ class HoldCancelTests(SeleniumTestCase):
         self.assertTrue(names)
         for name in names:
             with self.subTest(page=name):
-                check(name, *getattr(self, f"case_{name}")())
+                path, selector, acted, *prepare = getattr(self, f"case_{name}")()
+                self.prepare = prepare[0] if prepare else None
+                check(name, path, selector, acted)
 
     def open(self, path, selector, touch=True):
         b = self.browser
         self.set_touch(touch)
         b.get(self.live_server_url + path)
         wait_for_paint(b)
+        if self.prepare:
+            self.set_touch(True)  # the home screen's tile hold is a touch
+            self.prepare()
+            self.set_touch(touch)
         btn = WebDriverWait(b, 15).until(lambda d: d.find_element(By.CSS_SELECTOR, selector))
         WebDriverWait(b, 5).until(lambda d: btn.get_attribute("data-hold") == "idle")
         b.execute_script(INSTRUMENT)
@@ -182,6 +280,38 @@ class HoldCancelTests(SeleniumTestCase):
             ActionChains(self.browser).release().perform()
             self.assert_cancelled(btn, ms, acted, {"slide"})
         self.each_page(check)
+
+    def test_every_danger_hold_label_keeps_contrast_as_rendered(self):
+        # ui-surfaces rule 11: a danger label keeps 4.5:1 over the surface it is drawn on and over
+        # that surface plus the full red fill, measured in the browser (day, and night where the
+        # page has a night theme), so a new surface or theme can't slip under it.
+        def measure(btn):
+            got = self.browser.execute_script(SURFACE, btn)
+            fg = got["fg"][:3]
+            fill = got["fill"]
+            self.assertIsNotNone(fill, "no fill element")
+            self.assertTrue(got["layers"], f"no background found behind the hold: {got}")
+            surfaces = _surfaces(got["layers"])
+            on_surface = min(_contrast(fg, s) for s in surfaces)
+            on_fill = min(_contrast(fg, _over(fill, s)) for s in surfaces)
+            return round(on_surface, 2), round(on_fill, 2), got
+
+        def check(name, path, selector, acted):
+            btn, _x, _y, _ms = self.open(path, selector)
+            self.assertEqual(btn.get_attribute("data-hold-tone"), "danger")
+            themes = ("day", "night") if name in NIGHT_PAGES else ("day",)
+            for theme in themes:
+                self.browser.execute_script(
+                    "document.body.classList.toggle('theme-night', arguments[0])", theme == "night")
+                on_surface, on_fill, got = measure(btn)
+                self.measured[f"{name}/{theme}"] = (on_surface, on_fill)
+                with self.subTest(theme=theme):
+                    self.assertGreaterEqual(on_surface, 4.5, f"{name} {theme}: label over the surface {got}")
+                    self.assertGreaterEqual(on_fill, 4.5, f"{name} {theme}: label over the full fill {got}")
+
+        self.measured = {}
+        self.each_page(check)
+        print("\ndanger hold contrast (surface, full fill):", self.measured)
 
     def test_a_full_hold_acts(self):
         # The control: the same press, held to the end, does act.

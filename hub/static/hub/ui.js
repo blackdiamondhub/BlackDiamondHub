@@ -1,18 +1,41 @@
-/* The hub's shared toast and confirm sheet (window.BDHUi). Hub pages use these
-   instead of building their own; there's no native alert/confirm anywhere.
+/* The hub's shared toast and confirm sheet (window.BDHUi, and the same calls
+   app pages have: bdh.toast, bdh.confirm, bdh.alert, data-bdh-confirm). Hub
+   pages use these instead of building their own; there's no native
+   alert/confirm/prompt anywhere (hub/tests/test_no_native_dialogs.py).
 
-   BDHUi.toast(text, {tone: 'amber', ms, action: {label, run}, persist})
-     A short message above the bottom of the screen. `persist` keeps it across
-     one page reload (sessionStorage); `afterReload` only shows it after the
-     reload the caller is about to do, for messages about why the page reloaded.
+   BDHUi.toast(text, {tone: 'info'|'success'|'warning'|'error', ms, action: {label, run}, persist})
+     A short message above the bottom of the screen; a new one replaces the one
+     showing. `persist` keeps it across one page reload (sessionStorage);
+     `afterReload` only shows it after the reload the caller is about to do, for
+     messages about why the page reloaded. ('amber' is the old name of 'warning'.)
+     It sits above any showing [data-bdh-toast-clear] panel it would cover (a
+     phone's bottom sheet); call BDHUi.clearToast() after such a panel opens,
+     closes or changes size.
    BDHUi.sheet({title, body, buttons: [{label, value, kind: 'primary'|'danger'}],
                 focus, dismiss}) -> {close(value), done: Promise<value>}
      A modal sheet that never blocks the page's scripts. `dismiss` (a value)
-     lets Esc and a tap outside close it with that value; without it they do nothing. */
+     lets Esc and a tap outside close it with that value; without it they do nothing.
+
+   bdh.toast(message, level)                      BDHUi.toast with tone = level
+   bdh.confirm(message, {title, ok, cancel, danger}) -> Promise<bool>
+   bdh.alert(message, {title, ok})                -> Promise<true>
+   <button data-bdh-confirm="Remove this?" data-bdh-confirm-ok="Remove"
+           data-bdh-confirm-danger="0">          asks, then repeats the click */
 (function () {
     'use strict';
     var KEY = 'bdh-ui-toast';
-    var box = null;
+    var TONES = { info: 1, success: 1, warning: 1, error: 1 };
+    var ICONS = {
+        success: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+        warning: '<path d="M12 5v9.5"/><path d="M12 19v.01"/>',
+        error: '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>'
+    };
+    var box = null, current = null;
+
+    function tone(name) {
+        if (name === 'amber') return 'warning';
+        return Object.prototype.hasOwnProperty.call(TONES, name) ? name : 'info';
+    }
 
     function stack() {
         if (!box || !box.isConnected) {
@@ -24,6 +47,23 @@
         }
         return box;
     }
+
+    // A toast never covers what the user is working in: it sits above any open
+    // panel marked data-bdh-toast-clear (the home tile menu, a confirm sheet)
+    // that reaches down into its spot, e.g. a phone's bottom sheet.
+    function clear() {
+        if (!box || !box.isConnected) return;
+        box.style.bottom = '';
+        if (!box.firstChild) return;
+        var vh = window.innerHeight, r = box.getBoundingClientRect(), top = vh;
+        document.querySelectorAll('[data-bdh-toast-clear]').forEach(function (p) {
+            if (!p.isConnected || !p.getClientRects().length) return;
+            var q = p.getBoundingClientRect();
+            if (q.bottom > r.top && q.top < r.bottom && q.right > r.left && q.left < r.right) top = Math.min(top, q.top);
+        });
+        if (top < vh) box.style.bottom = Math.max(8, vh - top + 12) + 'px';
+    }
+    window.addEventListener('resize', clear);
 
     function toast(text, opts) {
         opts = opts || {};
@@ -40,16 +80,26 @@
                 sessionStorage.setItem(KEY, JSON.stringify({ text: text, tone: opts.tone || '', ms: ms, at: Date.now() }));
             } catch (e) { /* private mode: shown now only */ }
         }
+        var level = tone(opts.tone);
         var t = document.createElement('div');
-        t.className = 'bdh-toast' + (opts.tone ? ' tone-' + opts.tone : '');
+        t.className = 'bdh-toast tone-' + level;
+        if (ICONS[level]) {
+            t.insertAdjacentHTML('afterbegin', '<svg class="bdh-toast-ico" viewBox="0 0 24 24" aria-hidden="true" ' +
+                'focusable="false" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" ' +
+                'stroke-linejoin="round">' + ICONS[level] + '</svg>');
+        }
         var span = document.createElement('span');
         span.className = 'bdh-toast-text';
         span.textContent = text;
         t.appendChild(span);
-        var timer = null;
-        function close() {
+        var timer = null, closed = false;
+        function close(now) {
+            if (closed) return;
+            closed = true;
             clearTimeout(timer);
+            if (current && current.el === t) current = null;
             if (opts.persist) { try { sessionStorage.removeItem(KEY); } catch (e) { /* ignore */ } }
+            if (now === true) { t.remove(); return; }
             t.classList.remove('is-in');
             setTimeout(function () { t.remove(); }, 220);
         }
@@ -61,10 +111,14 @@
             b.addEventListener('click', function () { close(); opts.action.run(); });
             t.appendChild(b);
         }
+        // One toast at a time: the newest message replaces the one showing.
+        if (current) current.close(true);
         stack().appendChild(t);
+        clear();
         requestAnimationFrame(function () { t.classList.add('is-in'); });
         timer = setTimeout(close, ms);
-        return { close: close, el: t };
+        current = { close: close, el: t };
+        return current;
     }
 
     function sheet(opts) {
@@ -72,6 +126,7 @@
         scrim.className = 'bdh-sheet-scrim';
         var s = document.createElement('div');
         s.className = 'bdh-sheet';
+        s.setAttribute('data-bdh-toast-clear', '');
         s.setAttribute('role', 'alertdialog');
         s.setAttribute('aria-modal', 'true');
         var h = document.createElement('h2');
@@ -93,6 +148,7 @@
             closed = true;
             document.removeEventListener('keydown', onKey, true);
             scrim.remove();
+            clear();
             resolve(value);
         }
         var buttons = (opts.buttons || []).map(function (spec) {
@@ -118,6 +174,7 @@
             if (e.target === scrim && 'dismiss' in opts) close(opts.dismiss);
         });
         document.body.appendChild(scrim);
+        clear();
         var focus = buttons[opts.focus || 0];
         if (focus) focus.focus({ preventScroll: true });
         return { close: close, done: done, el: scrim };
@@ -136,5 +193,49 @@
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', replay);
     else replay();
 
-    window.BDHUi = { toast: toast, sheet: sheet };
+    // The app-page API (bdh_sdk embed.js) on hub pages, drawn with the hub's own toast and sheet.
+    function confirmSheet(message, opts) {
+        opts = opts || {};
+        var danger = !!opts.danger;
+        var buttons = [];
+        if (opts.cancel !== null) buttons.push({ label: opts.cancel || 'Cancel', value: false });
+        buttons.push({ label: opts.ok || 'OK', value: true, kind: danger ? 'danger' : 'primary' });
+        var s = sheet({
+            title: opts.title || String(message),
+            body: opts.title ? String(message) : '',
+            buttons: buttons,
+            // A removal starts on Cancel; anything else on OK.
+            focus: danger || buttons.length === 1 ? 0 : buttons.length - 1,
+            dismiss: opts.cancel === null ? true : false,
+        });
+        return s.done;
+    }
+
+    var bdh = window.bdh = window.bdh || {};
+    bdh.toast = function (message, level) { return toast(String(message), { tone: level }); };
+    bdh.confirm = confirmSheet;
+    bdh.alert = function (message, opts) {
+        opts = opts || {};
+        return confirmSheet(message, { title: opts.title, ok: opts.ok || 'OK', cancel: null });
+    };
+
+    /* data-bdh-confirm on anything clickable: asks first, then repeats the click,
+       so a submit button still sends its name and value. */
+    document.addEventListener('click', function (e) {
+        var el = e.target.closest && e.target.closest('[data-bdh-confirm]');
+        if (!el) return;
+        if (el._bdhConfirmed) { el._bdhConfirmed = false; return; }
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        confirmSheet(el.getAttribute('data-bdh-confirm'), {
+            ok: el.getAttribute('data-bdh-confirm-ok') || 'OK',
+            danger: el.getAttribute('data-bdh-confirm-danger') !== '0',
+        }).then(function (yes) {
+            if (!yes) return;
+            el._bdhConfirmed = true;
+            el.click();
+        });
+    }, true);
+
+    window.BDHUi = { toast: toast, sheet: sheet, confirm: confirmSheet, clearToast: clear };
 })();

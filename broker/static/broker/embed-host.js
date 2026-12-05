@@ -49,21 +49,11 @@
         return u.pathname + u.search + u.hash;
     }
 
-    var toastBox = null;
+    // App toasts are drawn by the hub's shared toast (hub/static/hub/ui.js), one at a time.
     function toast(message, level) {
-        if (!toastBox) {
-            toastBox = document.createElement('div');
-            toastBox.style.cssText = 'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);' +
-                'z-index:3000;display:flex;flex-direction:column;gap:8px;align-items:center;pointer-events:none';
-            document.body.appendChild(toastBox);
+        if (window.bdh && typeof window.bdh.toast === 'function') {
+            window.bdh.toast(String(message).slice(0, 300), level);
         }
-        var colors = {success: '#1f7a3a', warning: '#8a6d00', error: '#9b2226', info: '#1d3557'};
-        var el = document.createElement('div');
-        el.textContent = String(message).slice(0, 300);
-        el.style.cssText = 'padding:10px 18px;border-radius:10px;color:#fff;font-size:15px;' +
-            'box-shadow:0 4px 16px rgba(0,0,0,.4);background:' + (colors[level] || colors.info);
-        toastBox.appendChild(el);
-        setTimeout(function () { el.remove(); }, 4000);
     }
 
     var handlers = {

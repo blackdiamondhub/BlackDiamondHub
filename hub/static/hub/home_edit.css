@@ -39,8 +39,13 @@ body.hub-editing.he-saving .hub-pane .hub-cell[data-tile-id][data-size] { cursor
 .he-un h3 { margin: 8px 6px 10px; font-size: 22px; font-weight: 600; }
 .he-un p { margin: 0 6px 12px; font-size: 18px; line-height: 1.4; color: #c3d0e0; }
 .he-un ul { margin: 0 6px 12px; padding-left: 20px; font-size: 16px; color: #c3d0e0; }
-.he-un .he-hint { min-height: 24px; margin: 10px 6px; font-size: 16px; color: #8fa3bd; }
-.he-un .he-err { color: #fca5a5; }
+/* The hold (bdh/hold.js, bar, danger) is last in the panel. The menu is dark in
+   both themes, so the label is the pale red that keeps 4.5:1 over the fill
+   (hub/tests/test_holds.py). */
+.he-menu { --bdh-hold-danger-fg: #ff9a9a; --bdh-hold-danger-fill: rgba(248, 113, 113, .22); }
+/* 16 px: clear of the keep-data link's 48 px touch area (12 px past its line), so a tap just
+   under the link never lands on the hold. */
+.he-un .bdh-hold { margin-top: 16px; }
 /* Plain flowing text: a flex row here turns each text run into its own column. */
 .he-un .he-note { margin: 4px 6px 8px; font-size: 16px; line-height: 1.5; color: #8fa3bd; }
 .he-un .he-note[hidden] { display: none; }
@@ -140,7 +145,7 @@ body.theme-night .he-edge-b { background: linear-gradient(0deg, rgba(242, 166, 9
 /* Night theme for everything above. */
 body.theme-night .he-menu, body.theme-night .he-bar { color: #f5e6d3; background: #1e160e; border-color: #4a3826; }
 body.theme-night .he-row i, body.theme-night .he-row .he-go, body.theme-night .he-size > span i,
-body.theme-night .he-foot, body.theme-night .he-bar-sub, body.theme-night .he-un .he-hint,
+body.theme-night .he-foot, body.theme-night .he-bar-sub,
 body.theme-night .he-un .he-note { color: #a28f74; }
 body.theme-night .he-un p, body.theme-night .he-un ul, body.theme-night .he-seg button,
 body.theme-night .he-pills button { color: #d8c3a5; }

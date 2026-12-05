@@ -11,4 +11,5 @@ HOLD_PAGES = {
     "hub_settings/templates/hub_settings/app_manage.html": "manage",
     "appliances/templates/appliances/connectors.html": "connectors",
     "hub_settings/templates/hub_settings/ha.html": "home_assistant",
+    "hub/static/hub/home_edit.js": "home_edit",
 }
