@@ -11,7 +11,7 @@ from django.urls import reverse
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
-from tests.selenium_helpers import SeleniumTestCase, login_via_browser, wait_for_paint
+from tests.selenium_helpers import SeleniumTestCase, login_via_browser, shown_toast, wait_for_paint
 
 TOASTS = """
 return [...document.querySelectorAll('.bdh-toast')].map(t => [
@@ -64,6 +64,32 @@ class SharedUiTests(SeleniumTestCase):
                 self.js("BDHUi.toast('Careful', {tone: 'amber'})")
                 time.sleep(0.2)
                 self.assertIn("tone-warning", self.js(TOASTS)[0][0])
+
+    def test_a_toast_reads_once_it_is_on_screen(self):
+        # #520: a toast is inserted at opacity 0 and fades in from the next animation frame,
+        # and WebDriver reads hidden text as ''. Frames held back, the toast exists but reads
+        # '' and shown_toast keeps waiting; let the frame run and shown_toast reads it. The test
+        # owns the toast's life: its dismissal timer is set past the test (ms) and the test
+        # closes it, so only the held frame decides what the reads see.
+        from selenium.common.exceptions import TimeoutException
+
+        self.page()
+        restore = ("if (window.__raf) { window.requestAnimationFrame = window.__raf; delete window.__raf; }"
+                   "if (window.__t) { window.__t.close(true); window.__t = null; }")
+        self.addCleanup(self.js, restore)
+        self.js("window.__raf = window.requestAnimationFrame; window.__held = [];"
+                "window.requestAnimationFrame = function (f) { window.__held.push(f); return 0; };")
+        self.js("window.__t = BDHUi.toast('No reply from the hub.', {tone: 'warning', ms: 3600000})")
+        toast = self.js("return document.querySelector('.bdh-toast')")
+        self.assertEqual(self.js("return getComputedStyle(arguments[0]).opacity", toast), "0")
+        self.assertEqual(toast.text, "")
+        with self.assertRaises(TimeoutException):
+            shown_toast(self.browser, 1)
+        self.js("const held = window.__held; window.__held = [];"
+                "window.requestAnimationFrame = window.__raf; delete window.__raf; held.forEach(f => f());")
+        seen = shown_toast(self.browser, 3)
+        self.assertEqual(seen["text"], "No reply from the hub.")
+        self.assertIn("tone-warning", seen["classes"])
 
     def test_saved_toast_is_the_shared_one(self):
         self.page(reverse("hub_settings_ha") + "?saved=1")
