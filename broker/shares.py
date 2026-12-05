@@ -397,17 +397,58 @@ def open_share(install, provider, name, if_revision, if_rev=None):
             "attachments": {k: attachment_path(sha) for k, sha in (rev.attachments or {}).items()}}
 
 
-def public_blob(sha):
-    """The image blob ``sha`` if a kept revision has it as an attachment, else None."""
-    if not SHA_RE.fullmatch(sha or ""):
+def _audience(provider, name, installs):
+    """The installed apps that may see ``provider``'s share ``name``: the
+    provider and the consumers granted that very name."""
+    consumers = ShareGrant.objects.filter(provider=provider, name=name).values_list("consumer", flat=True)
+    return [provider] + sorted(c for c in set(consumers) if c in installs and c != provider)
+
+
+def blob_for(sha, who):
+    """``(blob, guest_capable)`` for the image ``sha`` if ``who`` (a
+    :class:`hub.guest_access.Principal`) may see it, else None (#470).
+
+    A request is served only through an authorising ``(provider, name)``:
+    the provider owns an image blob ``sha`` (bytes shared by two providers are
+    two candidates), still declares ``name`` as a non-contract share, and the
+    **latest** revision of it lists ``sha`` as an attachment. Its audience is
+    the provider plus the consumers granted ``name``; ``who`` must be allowed
+    to use one of them (guest_access). ``guest_capable`` says a guest could
+    use one too, so the response may be revalidated from a private cache.
+
+    Everything but guest_access's short cache (``CACHE_TTL``) is read live,
+    so a revoke applies to new requests within that. Never wakes an app.
+    The blob's ``data`` is deferred (a 304 doesn't need it)."""
+    from hub import guest_access
+
+    if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
         return None
-    owners = set(ShareBlob.objects.filter(sha256=sha, mime__in=list(IMAGES)).values_list("owner", flat=True))
-    if not owners:
+    rows = {b.owner: b for b in ShareBlob.objects.filter(sha256=sha, mime__in=list(IMAGES)).defer("data")}
+    if not rows:
         return None
-    for rev in ShareRevision.objects.filter(provider__in=owners).only("provider", "attachments"):
-        if sha in (rev.attachments or {}).values():
-            return ShareBlob.objects.filter(sha256=sha, owner=rev.provider).first()
-    return None
+    installs = {i.app_id: i for i in AppInstall.objects.filter(app_id__in=list(rows))}
+    every = set(AppInstall.objects.values_list("app_id", flat=True))
+    found = None
+    for provider in sorted(rows):
+        install = installs.get(provider)
+        if install is None:
+            continue
+        for share in declared(install.manifest):
+            if share["contract"] is not None:
+                continue
+            rev = latest(provider, share["name"])
+            if rev is None or sha not in (rev.attachments or {}).values():
+                continue
+            audience = _audience(provider, share["name"], every)
+            # Only catalog installs count for guests: an install whose id
+            # collides with an in-process app doesn't inherit its access.
+            guest_ok = [a for a in audience if guest_access.catalog_guest_can_use(a)]
+            if not (who.admin or guest_ok):
+                continue
+            if guest_ok:
+                return rows[provider], True
+            found = found or (rows[provider], False)
+    return found
 
 
 # --- garbage collection and cleanup ----------------------------------------------
