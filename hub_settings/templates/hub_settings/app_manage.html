@@ -136,21 +136,49 @@ document.addEventListener('DOMContentLoaded', function () {
     var err = document.getElementById('ap-uninstall-err');
     // A failure shows for 5 s, then the button is back to "Uninstall <App>" (the reason stays above it).
     var failed = { state: 'err', label: 'Not uninstalled', sub: 'Try again in a minute.', reset: 5000 };
+    var unsure = { state: 'maybe', label: 'Not sure it was uninstalled', sub: 'Check before trying again.', reset: 0 };
+    // Uninstalls can be slow, but the wait ends (form data-wait-ms, 3 min): no reply is
+    // "not sure", never "not uninstalled".
+    var CHECK_MS = 8000, RESULT_MS = 600;
+    var apps = '{% url "hub_settings_apps" %}';
+    function timed(url, opts, ms) {
+        var ctrl = new AbortController(), timer = setTimeout(function () { ctrl.abort(); }, ms);
+        opts.signal = ctrl.signal;
+        opts.credentials = 'same-origin';
+        return fetch(url, opts).finally(function () { clearTimeout(timer); });
+    }
+    function go(next) {
+        location.assign(next);
+        return new Promise(function () {}); // keeps its state until the page goes
+    }
+    function note(text) { err.textContent = text; err.hidden = !text; }
     window.bdh.hold(btn, function () {
-        err.hidden = true;
-        return fetch(form.action, {
-            method: 'POST', body: new FormData(form), credentials: 'same-origin',
-            headers: { 'Accept': 'application/json' },
-        }).then(function (r) {
-            return r.json().catch(function () { return {}; });
-        }).then(function (d) {
-            if (d.ok) {
-                location.assign(d.next);
-                return new Promise(function () {}); // stays "Uninstalling…" until the page goes
-            }
-            if (d.error) { err.textContent = d.error; err.hidden = false; }
-            return failed;
-        }, function () { return failed; });
+        note('');
+        var purge = form.elements.purge && form.elements.purge.checked;
+        return timed(form.action, { method: 'POST', body: new FormData(form), headers: { 'Accept': 'application/json' } }, Number(form.dataset.waitMs) || 180000)
+            .then(function (r) {
+                return r.json().then(function (d) { return d && typeof d === 'object' ? d : null; }, function () { return null; });
+            }, function () { return null; })
+            .then(function (d) {
+                if (d && d.ok) {
+                    if (purge && !d.purged_data) {
+                        // Uninstalled, but its data stayed: shown here briefly, and on the Apps page.
+                        bdh.hold.state(btn, 'maybe', { label: 'Uninstalled', sub: 'Its data is still on the hub', reset: 0 });
+                        return new Promise(function () { setTimeout(function () { location.assign(d.next); }, RESULT_MS); });
+                    }
+                    return go(d.next);
+                }
+                if (d && d.ok === false) { note(d.error || ''); return failed; }  // the hub said no
+                // No reply we can read: is the app still installed?
+                return timed(location.pathname, { method: 'GET' }, CHECK_MS).then(function (r) {
+                    if (r.status === 404) return go(apps);
+                    note('No reply from the hub. Reload the page to see whether it\u2019s still installed.');
+                    return unsure;
+                }, function () {
+                    note('No reply from the hub. Reload the page to see whether it\u2019s still installed.');
+                    return unsure;
+                });
+            });
     });
 });
 </script>

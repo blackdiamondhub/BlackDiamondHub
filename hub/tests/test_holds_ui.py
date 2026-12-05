@@ -83,6 +83,42 @@ for (var n = btn; n && n.nodeType === 1; n = n.parentElement) {
 return {fg: seen(lbl), sub: sub && sub.textContent.trim() ? seen(sub) : null,
         fill: fill ? rgba(getComputedStyle(fill).backgroundColor) : null, layers: layers};
 """
+# Holds every POST the page makes until the test answers it: __gate.shift()(status, body);
+# status 0 is a network error. A request whose wait runs out (its AbortSignal) fails as
+# fetch does. Other requests go to the hub.
+GATE = """
+window.__gate = []; window.__sent = [];
+const real = window.fetch;
+window.fetch = function (url, opts) {
+    if (!opts || String(opts.method || '').toUpperCase() !== 'POST') return real.apply(this, arguments);
+    window.__sent.push(String(url));
+    return new Promise(function (resolve, reject) {
+        if (opts.signal) opts.signal.addEventListener('abort', function () {
+            reject(new DOMException('The user aborted a request.', 'AbortError'));
+        });
+        window.__gate.push(function (status, body) {
+            if (!status) { reject(new TypeError('Failed to fetch')); return; }
+            resolve(new Response(typeof body === 'string' ? body : JSON.stringify(body),
+                                 {status: status, headers: {'Content-Type': 'application/json'}}));
+        });
+    });
+};
+"""
+
+# Settings' "Unsaved changes" bar is showing.
+BAR_UP = "return document.getElementById('hst-dirty').classList.contains('on')"
+
+# Every state the button shows, kept across the page change that may follow.
+STATES = """
+const b = arguments[0];
+sessionStorage.setItem('holdlog', '[]');
+new MutationObserver(function () {
+    const l = JSON.parse(sessionStorage.getItem('holdlog'));
+    l.push(b.getAttribute('data-hold') + '|' + b.textContent.replace(/\\s+/g, ' ').trim());
+    sessionStorage.setItem('holdlog', JSON.stringify(l));
+}).observe(b, {attributes: true, childList: true, subtree: true, characterData: true});
+"""
+
 # Pages whose hold can be shown under the home screen's night theme.
 NIGHT_PAGES = {"home_edit"}
 
@@ -152,7 +188,8 @@ class HoldCancelTests(SeleniumTestCase):
 
         AppInstall.objects.create(app_id="hello", runtime="container", memory_mb=128)
         self.patch("hub_settings.apps_views.services.uninstall",
-                   side_effect=lambda app_id, purge=False: AppInstall.objects.filter(app_id=app_id).delete())
+                   side_effect=lambda app_id, purge=False, **kw: (
+                       AppInstall.objects.filter(app_id=app_id).delete(), {"purged_data": purge})[1])
         return (reverse("hub_settings_app_manage", args=["hello"]), "#ap-uninstall-btn",
                 lambda: not AppInstall.objects.filter(app_id="hello").exists())
 
@@ -405,6 +442,153 @@ class HoldCancelTests(SeleniumTestCase):
         self.assertEqual(ring[0], "solid", f"no focus ring on the row: {ring}")
         self.assertGreaterEqual(ring[1], 2)
         self.assertEqual(ring[2], "none", "a second ring on the box")
+
+    # -- what a destructive hold reports (#503 review): said no, no reply, partly done ---------
+
+    def full_hold(self, x, y, ms):
+        self.touch("touchStart", x, y)
+        time.sleep(ms / 1000 + 0.3)
+        self.touch("touchEnd")
+
+    def js(self, script, *args):
+        return self.browser.execute_script(script, *args)
+
+    def wait_state(self, btn, state, timeout=10):
+        WebDriverWait(self.browser, timeout).until(lambda d: btn.get_attribute("data-hold") == state,
+                                                   f"never {state}: {btn.get_attribute('data-hold')} {btn.text!r}")
+
+    def ha_pair(self):
+        from hub_settings.models import HAInstance
+
+        HAInstance.objects.all().delete()  # a subtest that failed leaves its rows
+        HAInstance.objects.create(id="one", name="One HA", url="http://a:8123", is_default=True)
+        HAInstance.objects.create(id="two", name="Two HA", url="http://b:8123", order=1)
+        self.prepare = None
+        return HAInstance
+
+    def test_ha_delete_locks_the_form_until_it_is_answered(self):
+        # A Delete on its way and a Save (or a second Delete) could cross; the Save could
+        # bring the deleted server back. Nothing else in the form starts until it's answered.
+        HAInstance = self.ha_pair()
+        btn, x, y, ms = self.open(reverse("hub_settings_ha"), '[data-remove="one"]')
+        self.js(GATE)
+        # An edit not yet saved, so Save is live (a clean form's Save is already disabled).
+        edit = "const i = document.querySelector('input[name=\"two__name\"]'); i.value = 'Cabin'; " \
+               "i.dispatchEvent(new Event('input', {bubbles: true}));"
+        self.js(edit)
+        self.assertFalse(self.js("return document.querySelector('[data-save]').disabled"))
+        self.full_hold(x, y, ms)
+        self.wait_state(btn, "pending")
+        # Locked fields aren't an edit: the unsaved-changes bar doesn't come up (or stay up).
+        self.assertFalse(self.js(BAR_UP))
+        locked = """
+            const q = s => document.querySelector(s);
+            return [q('[data-remove="two"]').disabled, q('[data-save]').disabled,
+                    q('input[name="one__name"]').disabled, q('[data-test]').disabled,
+                    q('#hst-dirty [data-act="save"]').disabled, q('#hst-dirty [data-act="discard"]').disabled];
+        """
+        self.assertEqual(self.js(locked), [True] * 6)
+        other = self.browser.find_element(By.CSS_SELECTOR, '[data-remove="two"]')
+        self.full_hold(*self.js(CENTER, other), ms)
+        self.js("document.getElementById('hst-ha').requestSubmit()")
+        time.sleep(0.8)
+        self.assertEqual(self.js("return window.__sent.length"), 1, "a second change went out")
+        self.assertTrue(self.js("return !!window.__gate"), "the form was submitted")
+        self.js("window.__gate.shift()(500, {ok: false})")
+        self.wait_state(btn, "err")
+        self.assertIn("Not deleted", btn.text)
+        self.assertEqual(self.js(locked), [False] * 6)
+        self.assertEqual(self.js("return document.querySelector('input[name=\"two__name\"]').value"), "Cabin")
+        self.assertEqual(HAInstance.objects.count(), 2)
+
+    def test_ha_delete_tells_a_no_from_no_reply(self):
+        for case, answer, gone, want, label in (
+            ("the hub said no", "(500, {ok: false})", False, "err", "Not deleted"),
+            ("a reply it can't read", "(502, '<html>Bad gateway</html>')", False, "maybe", "Not sure it was deleted"),
+            ("the network broke", "(0)", False, "maybe", "Not sure it was deleted"),
+            ("no reply", None, False, "maybe", "Not sure it was deleted"),
+            ("no reply, but it went", None, True, "gone", ""),
+        ):
+            with self.subTest(case):
+                HAInstance = self.ha_pair()
+                btn, x, y, ms = self.open(reverse("hub_settings_ha"), '[data-remove="one"]')
+                self.js(GATE + "document.getElementById('hst-ha').dataset.waitMs = '600';")
+                if gone:
+                    HAInstance.objects.filter(pk="one").delete()
+                self.full_hold(x, y, ms)
+                self.wait_state(btn, "pending")
+                self.assertFalse(self.js(BAR_UP), "a form nobody edited says it has unsaved changes")
+                if answer:
+                    self.js(f"window.__gate.shift(){answer}")
+                if want == "gone":
+                    # The page reloads (?saved=1, which the layout then drops from the address).
+                    from selenium.webdriver.support import expected_conditions as EC
+
+                    WebDriverWait(self.browser, 10).until(EC.staleness_of(btn))
+                    WebDriverWait(self.browser, 5).until(lambda d: d.find_elements(By.CSS_SELECTOR, '[data-remove="two"]'))
+                    self.assertFalse(self.browser.find_elements(By.CSS_SELECTOR, '[data-remove="one"]'))
+                else:
+                    self.wait_state(btn, want)
+                    self.assertIn(label, btn.text)
+                    if want == "maybe":
+                        self.assertIn("Check before trying again", btn.text)
+                    # The form is usable again.
+                    self.assertFalse(self.js("return document.querySelector('input[name=\"one__name\"]').disabled"))
+                    self.assertFalse(self.js("return document.querySelector('[data-remove=\"two\"]').disabled"))
+                HAInstance.objects.all().delete()
+
+    def test_settings_uninstall_reports_each_outcome(self):
+        from broker.models import AppInstall
+
+        url = reverse("hub_settings_app_manage", args=["hello"])
+        apps = reverse("hub_settings_apps")
+        uninstall = self.patch("hub_settings.apps_views.services.uninstall")
+        for case, answer, want in (
+            ("data kept", "hub", "maybe"),
+            ("the hub said no", "(502, {ok: false, error: 'Couldn\u2019t uninstall: supervisor is down'})", "err"),
+            ("no reply", "wait", "maybe"),
+            ("no reply, but it went", "gone", "gone"),
+        ):
+            with self.subTest(case):
+                AppInstall.objects.create(app_id="hello", runtime="container", memory_mb=128,
+                                          manifest={"id": "hello", "name": "Hello"})
+                uninstall.side_effect = lambda app_id, purge=False, **kw: (
+                    AppInstall.objects.filter(app_id=app_id).delete(), {"deleted": app_id, "purged_data": False})[1]
+                self.prepare = None
+                btn, x, y, ms = self.open(url, "#ap-uninstall-btn")
+                self.js("document.querySelector('.ap-purge').click()")
+                self.assertTrue(self.js("return document.querySelector('[name=purge]').checked"))
+                self.js(STATES, btn)
+                if answer != "hub":
+                    self.js(GATE + "document.getElementById('ap-uninstall').dataset.waitMs = '600';")
+                if answer == "gone":
+                    AppInstall.objects.filter(app_id="hello").delete()
+                self.full_hold(*self.js(CENTER, btn), ms)
+                if answer.startswith("("):
+                    self.wait_state(btn, "pending")
+                    self.js(f"window.__gate.shift(){answer}")
+                if case == "data kept":
+                    WebDriverWait(self.browser, 10).until(lambda d: d.current_url.endswith(apps))
+                    log = self.js("return JSON.parse(sessionStorage.getItem('holdlog'))")
+                    self.assertTrue(any(e.startswith("maybe|Uninstalled") and "Its data is still on the hub" in e
+                                        for e in log), log)
+                    body = self.browser.find_element(By.TAG_NAME, "body").text
+                    self.assertIn("Hello was uninstalled, but its data couldn\u2019t be deleted, so it\u2019s still on the hub.",
+                                  body)
+                    self.assertNotIn("Uninstalled.", body)
+                elif want == "gone":
+                    WebDriverWait(self.browser, 10).until(lambda d: d.current_url.endswith(apps))
+                else:
+                    self.wait_state(btn, want)
+                    note = self.browser.find_element(By.ID, "ap-uninstall-err")
+                    if want == "err":
+                        self.assertIn("Not uninstalled", btn.text)
+                        self.assertEqual(note.text, "Couldn\u2019t uninstall: supervisor is down")
+                    else:
+                        self.assertIn("Not sure it was uninstalled", btn.text)
+                        self.assertIn("Check before trying again", btn.text)
+                        self.assertIn("No reply from the hub", note.text)
+                AppInstall.objects.filter(app_id="hello").delete()
 
     def test_a_full_hold_acts(self):
         # The control: the same press, held to the end, does act.

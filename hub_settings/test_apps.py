@@ -160,9 +160,29 @@ class AppsPageTests(SupervisorMixin, CatalogTestCase, TestCase):
         self.assertEqual(failed.json()["error"], "Couldn't uninstall: supervisor is down")
         self.assertTrue(AppInstall.objects.exists())
         done = self.client.post(url, HTTP_ACCEPT="application/json")
-        self.assertEqual(done.json(), {"ok": True, "next": reverse("hub_settings_apps")})
+        self.assertEqual(done.json(), {"ok": True, "purged_data": False, "next": reverse("hub_settings_apps")})
         self.assertFalse(AppInstall.objects.exists())
         self.assertContains(self.client.get(reverse("hub_settings_apps")), "Uninstalled.")
+
+    def test_uninstall_says_when_the_data_it_was_asked_to_delete_stayed(self):
+        # "Also delete its data" ticked, the app gone but its data not: that is a partial
+        # result, never a plain "Uninstalled."
+        url = reverse("hub_settings_app_uninstall", args=["hello"])
+        for purged in (True, False):
+            with self.subTest(purged=purged):
+                self.install(perm=["alerts"])
+                AppInstall.objects.filter(app_id="hello").update(manifest={"id": "hello", "name": "Hello"})
+                with patch.object(services, "uninstall", side_effect=lambda app_id, purge, eligible: (
+                        AppInstall.objects.filter(app_id=app_id).delete(), {"deleted": app_id, "purged_data": purged})[1]):
+                    done = self.client.post(url, {"purge": "on"}, HTTP_ACCEPT="application/json")
+                self.assertEqual(done.json()["purged_data"], purged)
+                page = self.client.get(reverse("hub_settings_apps"))
+                if purged:
+                    self.assertContains(page, "Uninstalled.")
+                else:
+                    self.assertNotContains(page, "Uninstalled.")
+                    self.assertContains(page, "Hello was uninstalled, but its data couldn\u2019t be deleted, "
+                                              "so it\u2019s still on the hub.")
 
     def test_sharing_card_and_receives_line(self):
         from broker.models import ShareGrant

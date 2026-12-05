@@ -240,10 +240,14 @@
             return null;
         }
         function refresh() {
-            var on = !submitting && !!dirtyOne();
+            var entry = dirtyOne();
+            // A busy form (a Delete on its way) has its fields locked, which reads as an
+            // edit: no bar for it until it's answered, and nothing in the bar can act.
+            var busy = !!entry && entry.form.getAttribute('aria-busy') === 'true';
+            var on = !submitting && !!entry && !busy;
             bar.classList.toggle('on', on);
             bar.setAttribute('aria-hidden', on ? 'false' : 'true');
-            bar.querySelectorAll('button').forEach(function (b) { b.tabIndex = on ? 0 : -1; });
+            bar.querySelectorAll('button').forEach(function (b) { b.tabIndex = on ? 0 : -1; b.disabled = busy; });
         }
 
         document.querySelectorAll('button[data-save]').forEach(function (btn) {
@@ -261,11 +265,12 @@
             var always = form.hasAttribute('data-dirty');
             var entry = { form: form, btn: btn, dirty: function () { return always || state() !== start; } };
             tracked.push(entry);
-            function check() { btn.disabled = !entry.dirty(); refresh(); }
+            // A form that is busy (aria-busy, e.g. a Delete on its way) can't be saved meanwhile.
+            function check() { btn.disabled = !entry.dirty() || form.getAttribute('aria-busy') === 'true'; refresh(); }
             form.addEventListener('input', check);
             form.addEventListener('change', check);
             new MutationObserver(check).observe(form, {
-                subtree: true, childList: true, attributes: true, attributeFilter: ['data-size', 'data-key'],
+                subtree: true, childList: true, attributes: true, attributeFilter: ['data-size', 'data-key', 'aria-busy'],
             });
             check();
         });

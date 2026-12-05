@@ -103,6 +103,12 @@ def _after_change():
     events.sync_instances()
 
 
+class _Deleted(Exception):
+    def __init__(self, rows):
+        super().__init__()
+        self.rows = rows
+
+
 @staff_page
 @sensitive_post_parameters()
 @sensitive_variables("posted", "token", "new_token", "tokens")
@@ -129,7 +135,12 @@ def ha_settings(request):
                     raise
                 log.exception("Home Assistant: couldn't delete %s", remove)
                 return JsonResponse({"ok": False}, status=500)
-            _after_change()
+            # It is deleted from here on: a failure refreshing caches after the
+            # commit must not tell the user it wasn't.
+            try:
+                _after_change()
+            except Exception:
+                log.exception("Home Assistant: deleted %s, but couldn't refresh after it", remove)
         if wants_json(request):
             return JsonResponse({"ok": True, "next": f"{request.path}?saved=1"})
         return saved_redirect(request, f"{request.path}?saved=1")
@@ -202,19 +213,31 @@ def ha_settings(request):
     ids = [r.id for r in rows] + ([new_id] if new else [])
     if default not in ids:
         default = next((r.id for r in rows if r.is_default), ids[0] if ids else None)
-    with transaction.atomic():
-        for r in rows:
-            p = posted[r.id]
-            r.name, r.site, r.url = p["name"], p["site"], p["url"]
-            r.is_default = r.id == default
-            r.updated_by = request.user
-            r.save()
-        if new:
-            HAInstance.objects.create(
-                id=new_id, name=new["name"], site=new["site"], url=new["url"], is_default=new_id == default,
-                order=len(rows), updated_by=request.user)
-        for instance_id, token in tokens.items():
-            vault.set_secret(ha.VAULT_OWNER, ha.token_name(instance_id), token, user=request.user)
+    try:
+        with transaction.atomic():
+            # The rows were read before this transaction: one deleted since (a Delete
+            # that finished while this save was on its way) must not come back.
+            live = set(HAInstance.objects.select_for_update().filter(pk__in=[r.id for r in rows])
+                       .values_list("pk", flat=True))
+            gone = [r for r in rows if r.id not in live]
+            if gone:
+                raise _Deleted(gone)
+            for r in rows:
+                p = posted[r.id]
+                r.name, r.site, r.url = p["name"], p["site"], p["url"]
+                r.is_default = r.id == default
+                r.updated_by = request.user
+                r.save(force_update=True)
+            if new:
+                HAInstance.objects.create(
+                    id=new_id, name=new["name"], site=new["site"], url=new["url"], is_default=new_id == default,
+                    order=len(rows), updated_by=request.user)
+            for instance_id, token in tokens.items():
+                vault.set_secret(ha.VAULT_OWNER, ha.token_name(instance_id), token, user=request.user)
+    except _Deleted as exc:
+        names = ", ".join(r.name or r.id for r in exc.rows)
+        message = f"{names} was deleted while you were editing, so nothing was saved. Check the page and save again."
+        return _page(request, list(HAInstance.objects.order_by("order", "name")), status=409, message=message)
     _after_change()
     return saved_redirect(request, f"{request.path}?saved=1")
 

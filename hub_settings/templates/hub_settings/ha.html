@@ -116,22 +116,81 @@
                 .finally(function () { setTimeout(pollStatus, 10000); });
         }
         pollStatus();
+        // One change at a time: while a Delete or a Save is on its way, nothing
+        // else in the form can start (a second Delete, a Save, an edit that the
+        // page reload would lose).
+        var busy = false;
+        function lock(on, except) {
+            busy = on;
+            form.setAttribute('aria-busy', on ? 'true' : 'false');
+            form.querySelectorAll('input:not([type=hidden]), select, textarea, button').forEach(function (el) {
+                if (el === except) return;
+                if (on && !el.disabled) { el.disabled = true; el.setAttribute('data-locked', ''); }
+                else if (!on && el.hasAttribute('data-locked')) { el.disabled = false; el.removeAttribute('data-locked'); }
+            });
+        }
+        form.addEventListener('submit', function (e) {
+            // Blocked, the page isn't leaving: the Settings save bar mustn't think it is.
+            if (busy) { e.preventDefault(); e.stopPropagation(); return; }
+            busy = true;
+            // The inputs still have to be sent: only the buttons are locked.
+            form.querySelectorAll('button').forEach(function (b) {
+                if (!b.disabled) { b.disabled = true; b.setAttribute('data-locked', ''); }
+            });
+        });
+        // A wait that ends (form data-wait-ms, 20 s): a reply that never comes is
+        // "not sure", not "not deleted".
+        var CHECK_MS = 8000;
+        function timed(url, opts, ms) {
+            var ctrl = new AbortController(), timer = setTimeout(function () { ctrl.abort(); }, ms);
+            opts.signal = ctrl.signal;
+            opts.credentials = 'same-origin';
+            return fetch(url, opts).then(function (r) {
+                return r.json().then(function (d) { return { status: r.status, d: d || {} }; },
+                                     function () { return { status: r.status, d: null }; });
+            }).finally(function () { clearTimeout(timer); });
+        }
+        // After no reply: is the server still on the page? true, false or null (couldn't tell).
+        function stillThere(id) {
+            var ctrl = new AbortController(), timer = setTimeout(function () { ctrl.abort(); }, CHECK_MS);
+            return fetch(location.pathname, { credentials: 'same-origin', signal: ctrl.signal }).then(function (r) {
+                return r.ok ? r.text() : null;
+            }).then(function (html) {
+                if (!html) return null;
+                var doc = new DOMParser().parseFromString(html, 'text/html');
+                if (!doc.getElementById('hst-ha')) return null;  // not the page (signed out?)
+                return !!doc.querySelector('[data-instance="' + CSS.escape(id) + '"]');
+            }, function () { return null; }).finally(function () { clearTimeout(timer); });
+        }
         // Delete is a 1.5 s hold (bdh/hold.js). It posts on its own, so the
-        // rest of the form isn't sent, and shows a failure on the button.
+        // rest of the form isn't sent, and shows the outcome on the button.
         form.querySelectorAll('[data-remove]').forEach(function (del) {
-            var failed = { state: 'err', label: 'Not deleted', sub: 'Try again in a minute.' };
+            var failed = { state: 'err', label: 'Not deleted', sub: 'Try again in a minute.', reset: 5000 };
+            var unsure = { state: 'maybe', label: 'Not sure it was deleted', sub: 'Check before trying again.', reset: 0 };
+            function deleted(next) {
+                location.assign(next);
+                return new Promise(function () {}); // stays "Deleting…" until the page goes
+            }
             window.bdh.hold(del, function () {
+                lock(true, del);
                 var body = new URLSearchParams();
                 body.set('csrfmiddlewaretoken', csrf);
                 body.set('remove', del.dataset.remove);
-                return fetch(form.action, {
-                    method: 'POST', body: body, credentials: 'same-origin',
+                return timed(form.action, {
+                    method: 'POST', body: body,
                     headers: { 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
-                }).then(function (r) { return r.ok ? r.json() : null; }).then(function (d) {
-                    if (!d || !d.ok) return failed;
-                    location.assign(d.next);
-                    return new Promise(function () {}); // stays "Deleting…" until the page goes
-                }, function () { return failed; });
+                }, Number(form.dataset.waitMs) || 20000).then(function (res) {
+                    if (res.d && res.d.ok) return deleted(res.d.next);
+                    if (res.d && res.d.ok === false) return failed;  // the hub said no
+                    return null;                                     // an answer we can't read
+                }, function () { return null; }).then(function (out) {
+                    if (out) return out;
+                    // No answer: if the page no longer lists it, it went. Still listed, the
+                    // delete may yet land, so that's as unsure as not being able to check.
+                    return stillThere(del.dataset.remove).then(function (there) {
+                        return there === false ? deleted(location.pathname + '?saved=1') : unsure;
+                    });
+                }).then(function (out) { lock(false); return out; });
             });
         });
         form.addEventListener('click', function (e) {

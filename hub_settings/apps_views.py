@@ -725,10 +725,11 @@ def uninstall_app(app_id, purge):
 @staff_page
 @require_POST
 def manage_uninstall(request, app_id):
-    _record(app_id)
+    record = _record(app_id)
     as_json = wants_json(request)
+    purge = request.POST.get("purge") == "on"
     try:
-        uninstall_app(app_id, purge=request.POST.get("purge") == "on")
+        result = uninstall_app(app_id, purge=purge)
     except services.Busy:
         text = "Wait for the current job to finish first."
         if as_json:
@@ -741,9 +742,14 @@ def manage_uninstall(request, app_id):
             return JsonResponse({"ok": False, "error": text}, status=502)
         messages.error(request, text)
         return _back(app_id)
-    messages.success(request, "Uninstalled.")
+    purged = isinstance(result, dict) and bool(result.get("purged_data"))
+    if purge and not purged:
+        # Uninstalled, but the data asked to go with it is still on the hub: say so.
+        messages.warning(request, f"{_app_name(record)} was uninstalled, but its data couldn\u2019t be deleted, so it\u2019s still on the hub.")
+    else:
+        messages.success(request, "Uninstalled.")
     if as_json:
-        return JsonResponse({"ok": True, "next": reverse("hub_settings_apps")})
+        return JsonResponse({"ok": True, "purged_data": purged, "next": reverse("hub_settings_apps")})
     return redirect("hub_settings_apps")
 
 
