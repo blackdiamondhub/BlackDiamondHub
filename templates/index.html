@@ -1453,9 +1453,17 @@
         if (!sw || !unit || !row || !window.matchMedia) return;
         var home = document.createComment('va-tog'), mq = window.matchMedia('(max-width: 600px)');
         sw.parentNode.insertBefore(home, sw);
+        // Only moves them when the row really changes: moving a node drops its
+        // focus, and this runs on every switch update. Focus is kept across a move.
         function put() {
-            if (mq.matches && !sw.hidden) { row.appendChild(sw); row.appendChild(unit); }
+            var phone = mq.matches && !sw.hidden;
+            var placed = phone ? row.lastElementChild === unit && unit.previousElementSibling === sw
+                               : home.nextSibling === sw && sw.nextElementSibling === unit;
+            if (placed) return;
+            var focused = document.activeElement;
+            if (phone) { row.appendChild(sw); row.appendChild(unit); }
             else { home.parentNode.insertBefore(sw, home.nextSibling); sw.parentNode.insertBefore(unit, sw.nextSibling); }
+            if ((focused === sw || focused === unit) && document.activeElement !== focused) focused.focus({ preventScroll: true });
         }
         if (mq.addEventListener) mq.addEventListener('change', put); else mq.addListener(put);
         window.hubHeaderRows = put;

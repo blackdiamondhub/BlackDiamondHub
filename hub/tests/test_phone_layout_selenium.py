@@ -101,6 +101,11 @@ class PhoneLayoutTest(SeleniumTestCase):
         seen = [i[0] for row in (row1, row2) for i in sorted(row, key=lambda i: i[2])]
         self.assertEqual(self.tab_order(ids), seen, f"{who}: Tab follows the rows")
 
+    def assert_feedback_named(self):
+        # Icon-only on phones, "Feedback" on the wall: named "Send feedback" either way.
+        fb = self.browser.find_element(By.ID, "feedback-button")
+        self.assertEqual(fb.accessible_name, "Send feedback")
+
     def test_home_on_a_phone(self):
         make_install(app_id="feedback")  # the guest's Feedback pill
         reset_broker()
@@ -121,6 +126,8 @@ class PhoneLayoutTest(SeleniumTestCase):
                     self.assertGreaterEqual(report["controls"], 4)
                     self.assertEqual(problems(report), {}, report["where"])
                     self.assert_header(who, size[0])
+                    if who == "guest":
+                        self.assert_feedback_named()
                     sw = self.browser.find_element(By.ID, "va-tog")
                     # The "Listening for" line is hidden here, so the label names the word.
                     self.assertEqual(sw.get_attribute("aria-label"),
@@ -129,6 +136,7 @@ class PhoneLayoutTest(SeleniumTestCase):
         # Wider than a phone: one row, and the switch back between the clock and °C/°F.
         self.size(*WALL)
         self.open("/")
+        self.assert_feedback_named()
         items = {i[0]: i for i in self.browser.execute_script(self.HEADER)}
         self.assertLess(items["va-tog"][2], items["unit-seg"][2])
         self.assertLessEqual(abs(items["va-tog"][1] - items["unit-seg"][1]), 8)
@@ -190,6 +198,31 @@ class PhoneLayoutTest(SeleniumTestCase):
         WebDriverWait(b, 5).until(lambda d: not sw.get_attribute("data-busy"))
         self.assertEqual(state(), ("switch", "true", "true"))
         self.assertIn("Voice assistant on", sw.get_attribute("aria-label"))
+
+    def test_voice_switch_keeps_keyboard_focus(self):
+        # Space or Enter on the focused switch: focus stays on it through the
+        # instant flip, the server's answer and a failed save, on a phone (where
+        # the switch is moved to its own row) and on the wall screen.
+        b = self.browser
+        for size in (PHONE, WALL):
+            with self.subTest(size=size):
+                self.size(*size)
+                self.open("/")
+                sw = b.find_element(By.ID, "va-tog")
+                b.execute_script("arguments[0].focus()", sw)
+
+                def check(key, want):
+                    b.switch_to.active_element.send_keys(key)
+                    WebDriverWait(b, 5).until(lambda d: not sw.get_attribute("data-busy"))
+                    self.assertEqual(b.execute_script("return document.activeElement.id"), "va-tog",
+                                     f"{size} {key!r}: focus left the switch")
+                    self.assertEqual(sw.get_attribute("aria-checked"), want)
+
+                check(" ", "false")
+                check("\ue007", "true")  # Enter
+                b.execute_script("window.__fetch = window.fetch; window.fetch = () => Promise.reject(new Error('offline'))")
+                check(" ", "true")  # the failed save puts it back, still focused
+                b.execute_script("window.fetch = window.__fetch")
 
     def test_settings_menu_folds_on_a_phone(self):
         login_via_browser(self.browser, self.live_server_url)
