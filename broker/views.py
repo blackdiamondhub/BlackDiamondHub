@@ -453,19 +453,67 @@ def _raw_response(out, headers):
     return out
 
 
+def _session_principal(request):
+    """Who is asking, from the hub session alone (#470): an active staff
+    account whose session is valid is an admin, anyone else a guest.
+
+    Not ``request.user``: AdminStayMiddleware may set that without a session.
+    App cookies, ``X-BDH-*`` headers, the query and ``Referer`` play no part."""
+    from django.contrib.auth import get_user
+
+    from hub.guest_access import principal_for
+
+    return principal_for(get_user(request), request.session.session_key or "")
+
+
+def _blob_etag_matches(request, etag):
+    header = request.headers.get("If-None-Match", "")
+    for tag in (t.strip() for t in header.split(",")):
+        if tag == "*" or (tag[2:] if tag.startswith("W/") else tag) == etag:
+            return True
+    return False
+
+
+def _share_denied():
+    resp = _no_store_404()
+    patch_vary_headers(resp, ("Cookie",))
+    return resp
+
+
 def share_blob(request, sha):
-    """``/apps/_share/<sha256>``: an image attached to a published share. Public,
-    like the photos it is; nothing else (main files, unpublished blobs) is served."""
+    """``/apps/_share/<sha256>``: an image attached to the current revision of a
+    share, for visitors who may use the provider or a consumer granted that
+    share (#470, see ``shares.blob_for``). Anything else is the same 404 as
+    every hidden app. Never cached as public: a copy a guest could also see
+    is revalidated on every use (``private, no-cache`` + ETag), an admin-only
+    one isn't stored. Never wakes an app."""
     from . import shares
 
     if request.method not in ("GET", "HEAD"):
-        return HttpResponse(status=405, headers={"Allow": "GET, HEAD"})
-    blob = shares.public_blob(sha)
-    if blob is None:
-        raise Http404("No such file")
-    out = _raw_response(HttpResponse(bytes(blob.data), content_type=blob.mime), {})
-    out["Cache-Control"] = "public, max-age=31536000, immutable"
-    out["Cross-Origin-Resource-Policy"] = "cross-origin"
+        resp = HttpResponse(status=405, headers={"Allow": "GET, HEAD"})
+        resp["Cache-Control"] = "private, no-store"
+        return resp
+    found = shares.blob_for(sha, _session_principal(request))
+    if found is None:
+        return _share_denied()
+    blob, guest_capable = found
+    etag = f'"{blob.sha256}"'
+    if guest_capable and _blob_etag_matches(request, etag):
+        out = HttpResponse(status=304)          # the deferred data is never read
+    else:
+        try:
+            data = bytes(blob.data)
+        except shares.ShareBlob.DoesNotExist:
+            return _share_denied()              # collected after the check
+        out = HttpResponse(data, content_type=blob.mime)
+    out = _raw_response(out, {})
+    if guest_capable:
+        out["Cache-Control"] = "private, no-cache"
+        out["ETag"] = etag
+    else:
+        out["Cache-Control"] = "private, no-store"
+    out["Cross-Origin-Resource-Policy"] = "same-site"
+    patch_vary_headers(out, ("Cookie",))
     return out
 
 

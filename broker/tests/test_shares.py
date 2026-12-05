@@ -294,8 +294,13 @@ class RetentionTests(ShareTestCase):
         self.assertFalse(ShareGrant.objects.exists())
 
 
-class PublicBlobTests(ShareTestCase):
+class AttachmentServingTests(ShareTestCase):
+    """Published attachments through the real publish path; who may see them
+    is tested in test_share_blob_access.py (#470)."""
+
     def test_serves_attached_images_only(self):
+        User.objects.create_user("stefan", password="x", is_staff=True)
+        self.client.login(username="stefan", password="x")
         photo = self.put(png(), "image/png")
         unused = self.put(png((0, 255, 0)), "image/png")
         main = self.put(ICS)
@@ -304,18 +309,20 @@ class PublicBlobTests(ShareTestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.content, png())
         self.assertEqual(resp["Content-Type"], "image/png")
-        self.assertEqual(resp["Cache-Control"], "public, max-age=31536000, immutable")
+        self.assertEqual(resp["Cache-Control"], "private, no-store")   # guests can't use the provider here
         self.assertEqual(resp["X-Content-Type-Options"], "nosniff")
         self.assertEqual(resp["Content-Security-Policy"], "sandbox; default-src 'none'")
-        self.assertEqual(resp["Cross-Origin-Resource-Policy"], "cross-origin")
+        self.assertEqual(resp["Cross-Origin-Resource-Policy"], "same-site")
         for digest in (main, unused, "0" * 64, "nothex"):
             self.assertEqual(self.client.get(f"/apps/_share/{digest}").status_code, 404, digest)
 
-    def test_no_login_needed_and_not_an_app(self):
+    def test_not_public(self):
         photo = self.put(png(), "image/png")
         self.publish(attachments={"p.png": photo})
         self.client.logout()
-        self.assertEqual(self.client.get(f"/apps/_share/{photo}").status_code, 200)
+        resp = self.client.get(f"/apps/_share/{photo}")
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(resp["Cache-Control"], "private, no-store")
 
 
 class EventRuleTests(ShareTestCase):

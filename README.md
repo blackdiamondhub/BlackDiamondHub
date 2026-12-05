@@ -407,7 +407,26 @@ revision atomically with `shares.publish`, and readers use `shares.list` /
 `shares.open`. Blobs live in the database (`broker_shareblob`, 50 MB per
 provider); the latest two revisions are kept and unreferenced blobs older
 than an hour are collected after each publish and hourly (`shares_gc`).
-Image attachments of a kept revision are public at `/apps/_share/<sha256>`.
+Image attachments are served at `/apps/_share/<sha256>` (#470), never
+publicly. A request is served only when the provider still declares the share
+(a non-contract share), the share's **latest** revision lists the image, and
+the visitor may use the provider or a consumer the admin granted that share
+name (an active staff account signed in on the hub always may; a guest needs
+one of those apps on Settings → What guests see, as an installed catalog app;
+an install whose id is also an in-process app's never counts for guests). The visitor comes from the
+hub session alone: app cookies, `X-BDH-*` headers and an admin stay don't
+count. Anything else, including a blob collected between the check and the
+read, is the same `private, no-store` 404 as a hidden app, and
+nothing on this path wakes an app. A copy a guest could see is sent
+`private, no-cache` with an `ETag` (revalidated on every use, 304 only after
+the check); an admin-only copy is `private, no-store`; both `Vary: Cookie`.
+A revoke, a grant change or a new revision applies within guest_access's
+2 s cache. Until 2026-12 these responses were
+`public, max-age=31536000, immutable`: a browser or kiosk that cached one
+then may reuse that copy without asking the hub until its cache evicts it.
+Those copies were fetched while every attachment was public on the LAN, and
+the URLs are unchanged; the hubs are plain HTTP, so `Clear-Site-Data` can't
+recall them.
 Each new revision is delivered as the event `_shares/<provider>/<name>` to the
 provider and its granted readers only; apps can't publish `_` topics. Grants
 are made on the provider's Settings → Apps page (Sharing card) and are
