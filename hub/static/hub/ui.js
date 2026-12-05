@@ -52,22 +52,73 @@
         return box;
     }
 
-    // A toast never covers what the user is working in: it sits above any open
-    // panel marked data-bdh-toast-clear (the home tile menu, a confirm sheet)
-    // that reaches down into its spot, e.g. a phone's bottom sheet.
+    // A toast never covers what the user is working in: an open panel marked
+    // data-bdh-toast-clear (the home tile menu, a confirm sheet, Settings' save
+    // bar), the top bar, or any control that shows (a switch, a button, a field).
+    // It stays in its spot at the bottom when that is clear, else it moves up to
+    // the lowest place on the screen that is. With no such place it only clears
+    // the panels. Placed again when the page scrolls or the screen changes size.
+    var CONTROLS = 'a[href], button, input:not([type=hidden]), select, textarea, summary, label, '
+        + '[role=button], [role=switch], [role=link], [role=checkbox], [role=tab], [role=menuitem], '
+        + '[tabindex]:not([tabindex="-1"]), [contenteditable=""], [contenteditable="true"], [data-bdh-hold]';
+    var GAP = 8;
+    // What paints at the middle of its showing part is it (or inside it): a control
+    // behind a sheet's scrim, or scrolled under the top bar, isn't in the way.
+    function onTop(el, q, vw, vh) {
+        var x = (Math.max(q.left, 0) + Math.min(q.right, vw)) / 2, y = (Math.max(q.top, 0) + Math.min(q.bottom, vh)) / 2;
+        var hit = document.elementFromPoint(x, y);
+        return !!hit && (el === hit || el.contains(hit));
+    }
     function clear() {
         if (!box || !box.isConnected) return;
         box.style.bottom = '';
         if (!box.firstChild) return;
-        var vh = window.innerHeight, r = box.getBoundingClientRect(), top = vh;
-        document.querySelectorAll('[data-bdh-toast-clear]').forEach(function (p) {
-            if (!p.isConnected || !p.getClientRects().length) return;
-            var q = p.getBoundingClientRect();
-            if (q.bottom > r.top && q.top < r.bottom && q.right > r.left && q.left < r.right) top = Math.min(top, q.top);
-        });
-        if (top < vh) box.style.bottom = Math.max(8, vh - top + 12) + 'px';
+        var vw = window.innerWidth, vh = window.innerHeight, r = box.getBoundingClientRect();
+        var panels = [], blocks = [];
+        // Hidden while it looks, so the toast itself is never what is hit.
+        box.style.visibility = 'hidden';
+        try {
+            document.querySelectorAll('[data-bdh-toast-clear], nav.navbar, ' + CONTROLS).forEach(function (el) {
+                if (box.contains(el) || !el.getClientRects().length) return;
+                var q = el.getBoundingClientRect();
+                if (q.width < 1 || q.height < 1 || q.right <= r.left || q.left >= r.right || q.bottom <= 0 || q.top >= vh) return;
+                if (el.hasAttribute('data-bdh-toast-clear')) panels.push(q);
+                else if (el.matches('nav.navbar')) { if (getComputedStyle(el).position === 'fixed') blocks.push(q); }
+                else if (onTop(el, q, vw, vh)) blocks.push(q);
+            });
+        } finally { box.style.visibility = ''; }
+        var all = panels.concat(blocks), h = r.height, y = r.bottom;
+        // The lowest free band at or above the toast's own spot: anything in the
+        // way moves it to just above the highest of what's in the way, then look again.
+        for (;;) {
+            var hitTop = Infinity;
+            all.forEach(function (q) {
+                if (q.top < y + GAP && q.bottom > y - h - GAP) hitTop = Math.min(hitTop, q.top);
+            });
+            if (hitTop === Infinity) break;
+            y = hitTop - GAP;
+            if (y - h < GAP) { y = null; break; }
+        }
+        if (y === null) {
+            // Nowhere is clear of every control: at least clear the open panels.
+            var top = vh;
+            panels.forEach(function (q) {
+                if (q.bottom > r.top && q.top < r.bottom) top = Math.min(top, q.top);
+            });
+            if (top < vh) box.style.bottom = Math.max(8, vh - top + 12) + 'px';
+        } else if (y < r.bottom - 0.5) {
+            box.style.bottom = (vh - y) + 'px';
+        }
+    }
+    var placing = false;
+    function later() {
+        if (placing || !box || !box.firstChild) return;
+        placing = true;
+        requestAnimationFrame(function () { placing = false; clear(); });
     }
     window.addEventListener('resize', clear);
+    // Capture: an inner scroller's scroll moves its controls too.
+    document.addEventListener('scroll', later, { capture: true, passive: true });
 
     function toast(text, opts) {
         opts = opts || {};
@@ -115,6 +166,7 @@
             var b = document.createElement('button');
             b.type = 'button';
             b.className = 'bdh-toast-act';
+            t.classList.add('has-act');  // the button's own side is narrower (ui.css)
             if (opts.action.below) t.classList.add('act-below');  // on a phone, under the text
             b.textContent = opts.action.label;
             b.addEventListener('click', function () { close(); opts.action.run(); });

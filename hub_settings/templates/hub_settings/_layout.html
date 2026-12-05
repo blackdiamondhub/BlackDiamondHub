@@ -49,7 +49,7 @@
     .hst-head p { margin: 4px 0 0; color: var(--mut); font-size: 15px; }
     .hst-head .act { margin-left: auto; display: flex; gap: 10px; align-items: center; }
     .hst-btn {
-        height: 44px; padding: 0 22px; border-radius: 12px; border: 0; font-size: 15px; font-weight: 600;
+        height: 48px; padding: 0 22px; border-radius: 12px; border: 0; font-size: 15px; font-weight: 600;
         background: var(--acc); color: #0c1622; cursor: pointer;
     }
     .hst-btn.ghost { background: rgba(255,255,255,.05); color: var(--mut); }
@@ -68,7 +68,7 @@
     .hst-row .lbl .err { color: var(--red); }
     .hst-row .ctl { display: flex; align-items: center; gap: 10px; }
     .hst-in {
-        height: 44px; border-radius: 12px; border: 1px solid var(--line); background: var(--card2); color: var(--fg);
+        height: 48px; border-radius: 12px; border: 1px solid var(--line); background: var(--card2); color: var(--fg);
         padding: 0 14px; font-size: 15px; min-width: 0;
     }
     .hst-in:focus { outline: 2px solid var(--acc); outline-offset: 1px; }
@@ -77,9 +77,10 @@
     select.hst-in { padding-right: 32px; }
     .hst-unit { color: var(--mut); font-size: 14px; }
     .hst-secret { color: var(--mut); font-size: 14px; white-space: nowrap; }
-    .hst-tog { position: relative; display: inline-block; vertical-align: middle; width: 58px; height: 34px; flex: none; }
+    /* The switch draws 58x34; the whole 58x48 box takes the tap (UI rule 1). */
+    .hst-tog { position: relative; display: inline-block; vertical-align: middle; width: 58px; height: 48px; flex: none; }
     .hst-tog input { opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; position: relative; z-index: 1; }
-    .hst-tog span { position: absolute; inset: 0; border-radius: 999px; background: #2b3d5c; transition: background .15s; }
+    .hst-tog span { position: absolute; inset: 7px 0; border-radius: 999px; background: #2b3d5c; transition: background .15s; }
     .hst-tog span::after {
         content: ""; position: absolute; top: 4px; left: 4px; width: 26px; height: 26px; border-radius: 50%;
         background: #eef3fa; transition: transform .15s;
@@ -101,7 +102,10 @@
     .hst-pick input { width: 22px; height: 22px; accent-color: var(--acc); flex: none; margin: 0; }
     .hst-pick:has(input:checked) { border-color: var(--acc); }
     .hst-none { color: var(--mut); font-size: 14px; }
-    .hst-reset { border: 0; background: none; color: var(--dim); font-size: 13px; cursor: pointer; padding: 6px; }
+    .hst-reset {
+        display: inline-flex; align-items: center; justify-content: center; min-width: 48px; min-height: 48px;
+        border: 0; background: none; color: var(--dim); font-size: 13px; cursor: pointer; padding: 0 10px;
+    }
     .hst-reset:hover { color: var(--acc2); }
     .hst-note { padding: 12px 18px; border-radius: 14px; margin-bottom: 16px; font-size: 14.5px; }
     .hst-note.ok { background: rgba(127,216,164,.10); color: var(--ok); }
@@ -116,6 +120,7 @@
     .hst-app .lbl b { display: block; font-size: 16px; font-weight: 500; }
     .hst-app .lbl small { color: var(--mut); font-size: 13px; }
     .hst-app a { color: var(--acc2); text-decoration: none; font-size: 14.5px; }
+    .hst-app > a { display: inline-flex; align-items: center; gap: 6px; min-height: 48px; padding: 0 4px; }
     .hst-dirty { position: fixed; left: 50%; bottom: 18px; transform: translate(-50%, 140%); z-index: 1070;
         display: flex; align-items: center; gap: 14px; padding: 10px 12px 10px 22px; border-radius: 18px;
         background: var(--card2); border: 1px solid var(--line); box-shadow: 0 14px 40px rgba(0,0,0,.55);
@@ -196,7 +201,7 @@
         {% block section %}{% endblock %}
     </main>
 </div>
-<div class="hst-dirty" id="hst-dirty" role="region" aria-label="Unsaved changes" aria-hidden="true">
+<div class="hst-dirty" id="hst-dirty" data-bdh-toast-clear role="region" aria-label="Unsaved changes" aria-hidden="true">
     <span>Unsaved changes</span>
     <button type="button" class="hst-btn ghost" data-act="discard" tabindex="-1">Discard</button>
     <button type="button" class="hst-btn" data-act="save" tabindex="-1">Save</button>

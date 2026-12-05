@@ -82,16 +82,28 @@
     }
 
     /* ---------- burn-in: shift every screen by a few pixels ---------- */
-    const SHIFT = 6;
-    function shift() {
+    // The offset is kept across page loads (overlay.html applies it before first paint), so
+    // the page only moves every few minutes, never on a navigation such as signing in or out.
+    const SHIFT = 6, EVERY = 3 * 60 * 1000, SHIFT_KEY = 'bdh-burn-shift';
+    function apply(s) {
+        document.documentElement.style.setProperty('--bx', s.x + 'px');
+        document.documentElement.style.setProperty('--by', s.y + 'px');
+    }
+    function pick() {
         // Up/left only: a positive offset would push the page past the viewport and make it scroll.
-        const r = () => -Math.round(Math.random() * SHIFT) + 'px';
-        document.documentElement.style.setProperty('--bx', r());
-        document.documentElement.style.setProperty('--by', r());
+        const r = () => -Math.round(Math.random() * SHIFT);
+        const s = {x: r(), y: r(), at: Date.now()};
+        try { localStorage.setItem(SHIFT_KEY, JSON.stringify(s)); } catch (e) {}
+        return s;
     }
     if (cfg.burn_in) {
-        shift();
-        setInterval(shift, 3 * 60 * 1000);
+        let s = null;
+        try { s = JSON.parse(localStorage.getItem(SHIFT_KEY) || 'null'); } catch (e) {}
+        const age = s ? Date.now() - s.at : -1;
+        if (!(age >= 0 && age < EVERY)) s = pick();
+        apply(s);
+        const next = () => { apply(pick()); setTimeout(next, EVERY); };
+        setTimeout(next, s.at + EVERY - Date.now());
     }
 
     /* ---------- the overlay ---------- */

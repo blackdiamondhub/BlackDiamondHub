@@ -296,6 +296,7 @@ class HoldCancelTests(SeleniumTestCase):
         self.patch("wallscreens.core._push_offline")
         screens.reset()
         self.addCleanup(screens.reset)
+        WallScreen.objects.all().delete()  # one screen on the page: the other wall case's too
         rig.Wall("Kitchen").boot()
 
         def open_panel():
@@ -305,11 +306,29 @@ class HoldCancelTests(SeleniumTestCase):
         return (reverse("hub_settings_wallscreens"), '#wsc-rows .scr [data-act="remove"]',
                 lambda: not WallScreen.objects.exists(), open_panel)
 
+    def case_wall_screen_sign_in(self):
+        # Settings -> Wall screens: a row's blue "Sign in as <name>" hold sends the screen a grant.
+        from hub import screens
+        from wallscreens import core
+        from wallscreens.models import WallScreen
+        from wallscreens.tests import rig
+
+        self.patch("wallscreens.core.kick")
+        self.patch("wallscreens.core.stay_now", return_value=(core.NONE, None))
+        self.patch("wallscreens.core._push_offline")
+        screens.reset()
+        self.addCleanup(screens.reset)
+        WallScreen.objects.all().delete()  # one screen on the page: the other wall case's too
+        rig.Wall("Kitchen").boot()
+        sent = rig.Sent().__enter__()
+        self.addCleanup(sent.__exit__)
+        return (reverse("hub_settings_wallscreens"), '#wsc-rows .scr [data-act="in"]', lambda: bool(sent.grants()))
+
     # -- helpers ----------------------------------------------------------------------------------
 
     def each_page(self, check):
         """Run ``check(name, path, selector, acted)`` for every page with a hold."""
-        names = sorted(set(HOLD_PAGES.values()))
+        names = sorted({name for cases in HOLD_PAGES.values() for name in cases})
         self.assertTrue(names)
         for name in names:
             with self.subTest(page=name):
@@ -415,7 +434,9 @@ class HoldCancelTests(SeleniumTestCase):
 
         def check(name, path, selector, acted):
             btn, _x, _y, _ms = self.open(path, selector)
-            self.assertEqual(btn.get_attribute("data-hold-tone"), "danger")
+            if btn.get_attribute("data-hold-tone") != "danger":
+                not_danger.add(name)
+                return  # a blue hold (the wall screen's sign-in) isn't a removal
             for theme in themes_for(name):
                 set_theme(theme)
                 on_surface, on_fill, _sub, got = measure(btn)
@@ -437,7 +458,10 @@ class HoldCancelTests(SeleniumTestCase):
                     self.assertGreaterEqual(on_sub, 4.5, f"{name} {theme}: busy second line {got}")
 
         self.measured = {}
+        not_danger = set()
         self.each_page(check)
+        # Only the sign-in hold is blue; every other hold is a removal and is measured.
+        self.assertEqual(not_danger, {"wall_screen_sign_in"})
         # The home screen's quick-controls popover header (.hub-pop-h), day and night, in the
         # page's own popover (one is made with the page's classes when the test hub has no
         # grouped quick actions to open).
@@ -761,9 +785,14 @@ class HoldCancelTests(SeleniumTestCase):
         geom = """
             const b = arguments[0], p = b.parentElement, r = b.getBoundingClientRect();
             const pr = p.getBoundingClientRect(), s = getComputedStyle(p);
+            // What else shares the hold's line (the wall-screen row's Edit beside Sign in), and the gaps.
+            const others = [...p.children].filter(c => c !== b && c.getClientRects().length
+                && Math.abs(c.getBoundingClientRect().top - r.top) < r.height);
+            const gap = parseFloat(s.columnGap) || 0;
             return {left: r.left, right: r.right, width: r.width, height: r.height,
                     rowLeft: pr.left + p.clientLeft + parseFloat(s.paddingLeft),
-                    rowRight: pr.left + p.clientLeft + p.clientWidth - parseFloat(s.paddingRight),
+                    rowRight: pr.left + p.clientLeft + p.clientWidth - parseFloat(s.paddingRight)
+                              - others.reduce((w, c) => w + c.getBoundingClientRect().width + gap, 0),
                     lblBottom: (b.querySelector('.lbl') || b).getBoundingClientRect().bottom,
                     subTop: (b.querySelector('.sub') || b).getBoundingClientRect().top};
         """

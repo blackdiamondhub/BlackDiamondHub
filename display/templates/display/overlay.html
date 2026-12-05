@@ -1,6 +1,17 @@
 {% if enabled %}{% load static %}
 <link rel="stylesheet" href="{% static 'display/saver.css' %}">
 {{ config|json_script:"bdh-saver-cfg" }}
+{% if config.burn_in %}<script>
+// Burn-in shift: apply the current offset now (saver.js is deferred), so the page paints
+// where the last one was instead of jumping a few pixels on every navigation.
+try {
+    const s = JSON.parse(localStorage.getItem('bdh-burn-shift') || 'null');
+    if (s && Date.now() - s.at >= 0 && Date.now() - s.at < 3 * 60 * 1000) {
+        document.documentElement.style.setProperty('--bx', s.x + 'px');
+        document.documentElement.style.setProperty('--by', s.y + 'px');
+    }
+} catch (e) {}
+</script>{% endif %}
 <script src="{% static 'display/saver.js' %}" defer></script>
 <script>
 (() => {
