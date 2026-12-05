@@ -6,8 +6,13 @@ suite and each shard's suite from those exact labels, at this revision, so a
 module that no shard names, or a label that also pulls in another module's
 tests, fails here before it can be skipped or run twice in CI.
 """
+import json
+import os
+import subprocess
+import sys
 from collections import Counter
 
+from django.conf import settings
 from django.test import SimpleTestCase
 
 from tests import selenium_shards
@@ -57,3 +62,57 @@ class SeleniumShardsTest(SimpleTestCase):
         with self.assertRaises(RuntimeError):
             selenium_shards.shard_labels(len(selenium_shards.modules()) + 1,
                                          len(selenium_shards.modules()) + 1)
+
+
+# Run in a fresh interpreter, as CI's "Pick the shard's test modules" step does.
+PROBE = """
+import json
+from django.core.exceptions import ImproperlyConfigured
+from tests import selenium_shards
+ids = selenium_shards.suite_ids()
+from django.conf import settings
+from django.db import connections
+try:
+    connections["default"].cursor()
+    refused = False
+except ImproperlyConfigured:
+    refused = True
+print(json.dumps({
+    "ids": ids,
+    "engines": sorted({db["ENGINE"] for db in settings.DATABASES.values()}),
+    "open": [a for a in connections if connections[a].connection is not None],
+    "refused": refused,
+}))
+"""
+
+
+class StandaloneDiscoveryTest(SimpleTestCase):
+    """Listing the shards outside the test runner never reaches a database,
+    even with production-shaped settings: a pool switched on and a live host."""
+
+    def run_standalone(self, *args):
+        env = dict(os.environ,
+                   DJANGO_SETTINGS_MODULE="BlackDiamondHub.settings",
+                   DB_POOL="1", DB_HOST="live-db.invalid", DB_NAME="bdh", DB_USER="bdh",
+                   DB_PASSWORD="not-a-secret", HISTORY_DB_NAME="bdh_history",
+                   HISTORY_DB_HOST="live-history.invalid")
+        env.pop("DATABASE_URL", None)
+        return subprocess.run([sys.executable, *args], cwd=settings.BASE_DIR, env=env,
+                              capture_output=True, text=True, timeout=60)
+
+    def test_discovery_uses_no_database(self):
+        done = self.run_standalone("-c", PROBE)
+        self.assertEqual(done.returncode, 0, done.stderr[-3000:])
+        self.assertNotIn("error connecting", done.stderr)
+        out = done.stdout.strip().splitlines()
+        self.assertEqual(len(out), 1, f"discovery printed to stdout: {out[:-1]}")
+        found = json.loads(out[0])
+        self.assertEqual(found["engines"], [selenium_shards.DUMMY_DB])
+        self.assertEqual(found["open"], [])
+        self.assertTrue(found["refused"], "a database query would have run")
+        self.assertEqual(found["ids"], selenium_shards.suite_ids())
+
+    def test_the_ci_command_gives_the_same_labels(self):
+        done = self.run_standalone("-m", "tests.selenium_shards", "--shard", "1", "--of", str(SHARDS))
+        self.assertEqual(done.returncode, 0, done.stderr[-3000:])
+        self.assertEqual(done.stdout.split(), selenium_shards.shard_labels(1, SHARDS))

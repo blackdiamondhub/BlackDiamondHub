@@ -20,6 +20,7 @@ import os
 import sys
 
 DEFAULT_WEIGHT = 30
+DUMMY_DB = "django.db.backends.dummy"
 TAG = "selenium"
 
 
@@ -30,10 +31,15 @@ def _setup():
     if apps.ready:
         return
     # Load the settings as `manage.py test` does: settings.py switches on
-    # argv[1] == "test" (no connection pool, the test history database).
+    # argv[1] == "test" (the same database aliases, so the same routers load).
     argv = sys.argv
     sys.argv = [argv[0], "test"]
     try:
+        from django.conf import settings
+        # Listing tests never needs a database. Whatever the environment or
+        # .env says (DB_POOL=1, a live DB_HOST), every alias gets Django's
+        # dummy backend, which raises on any use instead of connecting.
+        settings.DATABASES = {alias: {"ENGINE": DUMMY_DB} for alias in settings.DATABASES}
         django.setup()
     finally:
         sys.argv = argv
