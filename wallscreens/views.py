@@ -227,7 +227,11 @@ def _now_line(kind, stay, tz):
         ends = stay["checkout"].astimezone(tz).strftime("%a, %b %-d")
         return f"Admin stay until {ends}. The wall screens sign out when it ends."
     if kind == core.UNKNOWN:
-        return "Can't check Stays right now."
+        return ("Can't reach Stays right now, so it isn't known if an admin stay is on. "
+                "Signing in by hand still works.")
+    if kind == core.NOID:
+        return ("Stays can't tell one stay from the next yet, so wall screens can't follow admin stays. "
+                "Signing in by hand still works.")
     return "No admin stay now."
 
 
@@ -238,6 +242,7 @@ def page(request):
     tz = _tz()
     current = core.rule()
     installed = core.stays_installed()
+    ids_ok = installed and core.stay_ids_ok()
     kind, stay = core.stay_now() if installed else (core.UNKNOWN, None)
     this_device = request.session.get(core.SESSION_DEVICE) or ""
     if this_device and not WallScreen.objects.filter(public_id=this_device).exists():
@@ -246,20 +251,10 @@ def page(request):
     return _render(
         request, "wallscreens/settings.html", "wallscreens",
         brand=site_brand()["name"], rows=rows(request.user, this_device), this_device=this_device,
-        rule=current, admins=core.admins(), stays_installed=installed,
+        rule=current, admins=core.admins(), stays_installed=installed, ids_ok=ids_ok,
         now_line=_now_line(kind, stay, tz) if installed else "", tz_note=tz_note(tz),
         saved_text=saved, me=core.display_name(request.user),
-        suggest=_suggest_name(),
     )
-
-
-def _suggest_name():
-    names = set(WallScreen.objects.values_list("name", flat=True))
-    for n in range(1, 100):
-        name = "Wall screen" if n == 1 else f"Wall screen {n}"
-        if name not in names:
-            return name
-    return "Wall screen"
 
 
 @require_GET
@@ -360,8 +355,8 @@ def _admin_stays(request):
     before = core.rule()
     if not on and user is None:
         user = before["user"]   # a switched-off select isn't posted: keep the choice
-    if not core.stays_installed():
-        on = False
+    if not core.stays_installed() or not core.stay_ids_ok():
+        on = False   # fail closed: without stable stay ids the hub can't tell stays apart
     core.set_rule(on, user, request.user)
     if on:
         kind, stay = core.stay_now()

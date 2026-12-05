@@ -11,7 +11,7 @@ from hub import screens
 from wallscreens import core, views
 from wallscreens.models import EnrollCode, ScreenLease, WallScreen
 
-from .rig import IP, Sent, Wall, admin, guest_user, stay
+from .rig import IP, Sent, Wall, admin, guest_user, stay, stays_with_ids
 from .test_core import WallTestCase
 
 BASE = "/settings/wall-screens/"
@@ -272,6 +272,36 @@ class SettingsPageTests(WallTestCase):
             self.c.post(BASE + "admin-stays/", {"on": "1"})
             self.assertFalse(core.rule()["on"])
             self.assertContains(self.c.get(BASE), "Needs the Stays app. Add it in Settings")
+
+    def test_without_stable_stay_ids_the_switch_is_disabled_and_stays_off(self):
+        stays_with_ids(False)
+        with patch("wallscreens.core.stays_installed", return_value=True):
+            page = self.c.get(BASE)
+            self.assertContains(page, "Can't be used yet: Stays doesn't tell one stay from the next.")
+            self.assertRegex(page.content.decode(), r'<input[^>]*id="wsc-on"[^>]*disabled')
+            self.c.post(BASE + "admin-stays/", {"on": "1", "user": str(self.stefan.pk)})
+            self.assertFalse(core.rule()["on"], "fails closed")
+            stays_with_ids(True)
+            self.c.post(BASE + "admin-stays/", {"on": "1", "user": str(self.stefan.pk)})
+            self.assertTrue(core.rule()["on"], "control: with ids it saves on")
+            self.assertNotRegex(self.c.get(BASE).content.decode(), r'<input[^>]*id="wsc-on"[^>]*disabled')
+
+    def test_now_lines(self):
+        tz = views._tz()
+        self.assertEqual(views._now_line(core.UNKNOWN, None, tz),
+                         "Can't reach Stays right now, so it isn't known if an admin stay is on. "
+                         "Signing in by hand still works.")
+        self.assertIn("Signing in by hand still works.", views._now_line(core.NOID, {"key": ""}, tz))
+        self.assertEqual(views._now_line(core.NONE, None, tz), "No admin stay now.")
+
+    def test_set_up_row_starts_with_an_empty_name(self):
+        c = Client(HTTP_USER_AGENT="Mozilla/5.0 BDHDisplay/1.18")
+        c.login(username="stefan", password="pw-stefan")
+        html = c.get(BASE).content.decode()
+        self.assertRegex(html, r'<input[^>]*id="wsc-setup-name"[^>]*placeholder="Like Great room"')
+        self.assertNotRegex(html, r'<input[^>]*id="wsc-setup-name"[^>]*value=')
+        self.assertRegex(html, r'<button[^>]*id="wsc-setup-go"[^>]*disabled')
+        self.assertIn("Set it up to sign it in and out from Settings on a phone.", html)
 
     def test_off_by_default(self):
         self.assertEqual(core.rule(), {"on": False, "user": None})

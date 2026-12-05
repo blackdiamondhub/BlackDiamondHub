@@ -64,6 +64,11 @@ ANSWER_S = 15           # then the hub withdraws it: "Not signed in"
 ENROL_TTL = 60
 STAYS_APP = "stays"
 STAY_MAX_AGE = 180      # a Stays answer older than this is stale
+# The Stays app's setting that picks where stays come from. Only its "app"
+# source (stays entered on the Stays page) gives each stay a stable id; the
+# Home Assistant sensor source has none, so admin stays can't be followed.
+STAYS_SOURCE_KEY = "stay_source"
+STAYS_SOURCE_WITH_IDS = "app"
 SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{32,128}$")
 NAME_MAX = 40
 BACKEND = "django.contrib.auth.backends.ModelBackend"
@@ -72,6 +77,8 @@ RULE_KEY = "wall_stay_rule"     # AppSetting("hub", ...): {"on": bool, "user": i
 LAST_KEY = "wall_rule_last"     # AppSetting("hub", ...): {"kind", "key", "ends"}
 
 ADMIN, GUEST, NONE, UNKNOWN = "admin", "guest", "none", "unknown"
+# An admin stay in progress whose source gives no stable id: never followed.
+NOID = "noid"
 
 
 def _hash(value):
@@ -146,8 +153,27 @@ def rule():
 
 
 def set_rule(on, user, by):
-    _save_setting(RULE_KEY, {"on": bool(on), "user": user.pk if user is not None else None}, by)
+    """Save the switch. Turning it off or changing the account withdraws the
+    admin-stay grants still waiting, under the lease locks a redemption takes,
+    so none of them can sign a screen in after this returns."""
+    before = rule()
+    with transaction.atomic():
+        list(ScreenLease.objects.select_for_update().order_by("pk").values_list("pk", flat=True))
+        _save_setting(RULE_KEY, {"on": bool(on), "user": user.pk if user is not None else None}, by)
+        before_user = before["user"].pk if before["user"] is not None else None
+        if not on or (user.pk if user is not None else None) != before_user:
+            ScreenGrant.objects.filter(state=ScreenGrant.PENDING, reason=ScreenLease.STAY).update(
+                state=ScreenGrant.CANCELLED, detail="switch changed")
     audit("wall_rule", True, f"Admin stays switch {'on' if on else 'off'}", actor=by, principal=user)
+
+
+def stay_ids_ok():
+    """Whether the Stays app gives stays stable ids (its "app" source).
+    Without them a stay can't be told from the next, so the switch stays off."""
+    from hub_settings.models import AppSetting
+
+    row = AppSetting.objects.filter(app_id=STAYS_APP, key=STAYS_SOURCE_KEY).first()
+    return row is not None and row.value == STAYS_SOURCE_WITH_IDS
 
 
 def admins():
@@ -156,6 +182,21 @@ def admins():
 
 def last_seen_stay():
     return _setting(LAST_KEY, {})
+
+
+def admin_stay_ends(now=None):
+    """``(key, checkout)`` of the admin stay last confirmed in progress, or
+    ``("", None)``. A sign-in made during it ends with it."""
+    last = last_seen_stay()
+    if last.get("kind") != ADMIN or not last.get("key"):
+        return "", None
+    try:
+        ends = datetime.fromisoformat(last.get("ends") or "")
+    except (TypeError, ValueError):
+        return "", None
+    if ends.tzinfo is None or ends <= (now or _now()):
+        return "", None
+    return last["key"], ends
 
 
 # ---- Device credential --------------------------------------------------------
@@ -391,6 +432,24 @@ def _redeem_locked(request, session, screen, token, now):
         return refuse(ScreenGrant.NO_REPLY)
     if grant.generation != lease.generation:
         return refuse(ScreenGrant.FAILED, "signed out meanwhile")
+    # Still the page it was sent to: the same live socket, on this screen, with the same session.
+    from hub import screens
+
+    conn = screens.channel_screen(grant.channel)
+    if conn is None or conn.device != screen.public_id or not conn.session_key \
+            or not hmac.compare_digest(conn.session_key, grant.session_key):
+        return refuse(ScreenGrant.FAILED, "connection changed")
+    if grant.reason == ScreenLease.STAY:
+        # The switch, its account and the stay are what they were when it was sent.
+        # set_rule and a guest arrival change them under the same lease lock.
+        current = rule()
+        if not current["on"] or current["user"] is None or current["user"].pk != grant.principal_id:
+            return refuse(ScreenGrant.CANCELLED, "switch changed")
+        last = last_seen_stay()
+        if last.get("kind") != ADMIN or last.get("key") != grant.stay_id:
+            return refuse(ScreenGrant.CANCELLED, "stay changed")
+        if lease.vetoed_stay_id and lease.vetoed_stay_id == grant.stay_id:
+            return refuse(ScreenGrant.CANCELLED, "signed out by hand")
     if not session.session_key or not hmac.compare_digest(session.session_key, grant.session_key):
         return refuse(ScreenGrant.FAILED, "wrong session")
     if session.get(SESSION_DEVICE) != screen.public_id:
@@ -409,9 +468,13 @@ def _redeem_locked(request, session, screen, token, now):
     session.save()
     lease.session_key = session.session_key
     lease.principal, lease.actor, lease.reason = grant.principal, grant.actor, grant.reason
-    lease.stay_id = grant.stay_id
+    # During an admin stay every sign-in ends with it, by hand or not.
+    key, ends = admin_stay_ends(now)
+    if grant.reason == ScreenLease.STAY and key != grant.stay_id:
+        key, ends = grant.stay_id, grant.stay_ends
+    lease.stay_id = key
     lease.since = now
-    lease.expires = grant.stay_ends if grant.reason == ScreenLease.STAY else None
+    lease.expires = ends
     lease.save()
     grant.state = ScreenGrant.REDEEMED
     grant.save(update_fields=["state"])
@@ -500,8 +563,10 @@ def _adopt_session(public_id, session_key, user):
             _store(lease.session_key).delete(lease.session_key)
         lease.session_key = session_key
         lease.principal = lease.actor = user
-        lease.reason, lease.stay_id = ScreenLease.LOCAL, ""
-        lease.since, lease.expires = now, None
+        lease.reason = ScreenLease.LOCAL
+        # Signed in at the screen during an admin stay: it ends with the stay too.
+        lease.stay_id, lease.expires = admin_stay_ends(now)
+        lease.since = now
         lease.save()
     audit("wall_signin", True, f"Signed in {lease.screen.name} as {display_name(user)} (at the screen)",
           screen=lease.screen, actor=user, principal=user, reason=ScreenLease.LOCAL, outcome="redeemed")
@@ -516,16 +581,27 @@ def signed_out_locally(sender, request=None, user=None, **kwargs):
     if not public_id:
         return
     key = session.session_key
+    now = _now()
+    veto = current_admin_stay_key()
     with transaction.atomic():
         lease = ScreenLease.objects.select_for_update().filter(screen__public_id=public_id).first()
         if lease is None or not lease.session_key or lease.session_key != key:
             return
+        was_in = lease.expires is None or lease.expires > now
         lease.generation += 1
         lease.session_key = ""
         lease.principal = lease.actor = None
         lease.reason = lease.stay_id = ""
         lease.since = lease.expires = None
+        if was_in:
+            # Signed out at the screen: like Sign out in Settings, it stays out for this admin stay.
+            lease.out_at = now
+            lease.out_by = user if getattr(user, "is_authenticated", False) else None
+            if veto:
+                lease.vetoed_stay_id = veto
         lease.save()
+        ScreenGrant.objects.filter(screen_id=lease.screen_id, state=ScreenGrant.PENDING).update(
+            state=ScreenGrant.CANCELLED, detail="signed out")
 
 
 # ---- Enrolment -----------------------------------------------------------------
@@ -662,8 +738,10 @@ def stay_now(now=None):
     """``(kind, stay)`` from the Stays app only, strictly.
 
     ``kind`` is ADMIN or GUEST for a stay in progress (``arrival <= now <
-    checkout``, both tz-aware, a stable id), NONE when Stays answered fresh
-    with no stay now, UNKNOWN when it is missing, stale, failed or malformed.
+    checkout``, both tz-aware), NONE when Stays answered fresh with no stay
+    now, NOID for an admin stay without a stable id (never followed), UNKNOWN
+    when it is missing, stale, failed or malformed. A guest stay without an id
+    gets one from its arrival: it only ever signs screens out.
     ``stay`` is ``{"key", "arrival", "checkout", "guest"}``.
     """
     from hub import status
@@ -696,10 +774,15 @@ def stay_now(now=None):
     if not (arrival <= now < checkout):
         return NONE, None
     stay_id = value.get("id")
-    if not status.valid_stay_id(stay_id):
-        return UNKNOWN, None
+    admin = value.get("admin") is True
     stay = {"key": stay_id, "arrival": arrival, "checkout": checkout, "guest": value.get("guest") or ""}
-    return (ADMIN if value.get("admin") is True else GUEST), stay
+    if not status.valid_stay_id(stay_id):
+        if admin:
+            # An admin stay that can't be told from the next one is never followed.
+            return NOID, {**stay, "key": ""}
+        # A guest stay only ever signs screens out, which needs no stable id.
+        stay["key"] = "guest-at:" + arrival.isoformat()
+    return (ADMIN if admin else GUEST), stay
 
 
 # ---- Reconcile -----------------------------------------------------------------
@@ -744,6 +827,19 @@ def reconcile(now=None):
         return _reconcile(now or _now())
 
 
+def _cancel_pending(why, reason=None):
+    """Withdraw grants still waiting, each under its screen's lease lock (the
+    lock a redemption holds), so none can be redeemed after this."""
+    for screen_id in ScreenGrant.objects.filter(state=ScreenGrant.PENDING).values_list(
+            "screen_id", flat=True).distinct():
+        with transaction.atomic():
+            ScreenLease.objects.select_for_update().filter(screen_id=screen_id).first()
+            pending = ScreenGrant.objects.filter(screen_id=screen_id, state=ScreenGrant.PENDING)
+            if reason:
+                pending = pending.filter(reason=reason)
+            pending.update(state=ScreenGrant.CANCELLED, detail=why)
+
+
 def _reconcile(now):
     done = {"expired": 0, "signed_out": 0, "adopted": 0, "granted": 0}
     settle_pending(now)
@@ -753,8 +849,23 @@ def _reconcile(now):
         done["expired"] += 1
     kind, stay = stay_now(now)
     last = last_seen_stay()
-    key = stay["key"] if stay else ""
+    key = (stay or {}).get("key", "")
+    ends = stay["checkout"].isoformat() if stay and stay.get("checkout") else ""
     changed = (last.get("kind"), last.get("key", "")) != (kind, key)
+    if kind in (ADMIN, GUEST, NONE, NOID) and (changed or last.get("ends", "") != ends):
+        # Saved first: a redemption checks it under the lease lock taken below.
+        _save_setting(LAST_KEY, {"kind": kind, "key": key, "ends": ends})
+    if kind in (GUEST, NONE):
+        # A confirmed answer that no admin stay is on: its grants go, and so does
+        # every sign-in that was held to an admin stay. (Stays not answering, or an
+        # admin stay without an id, keeps the stored deadline.) A guest arrival
+        # withdraws every grant, by hand too.
+        _cancel_pending("stay ended", None if kind == GUEST and changed else ScreenLease.STAY)
+        for lease in ScreenLease.objects.select_related("screen").exclude(session_key="").exclude(stay_id=""):
+            if kind == GUEST and changed:
+                continue   # signed out just below, as a guest arrival
+            sign_out(lease.screen, why="expired")
+            done["signed_out"] += 1
     if kind == GUEST and changed:
         # A guest stay starting signs every wall screen out, the switch on or off.
         for lease in ScreenLease.objects.select_related("screen").exclude(session_key=""):
@@ -762,6 +873,7 @@ def _reconcile(now):
             done["signed_out"] += 1
     if kind == ADMIN:
         if changed:
+            _cancel_pending("stay changed", ScreenLease.STAY)
             for lease in ScreenLease.objects.select_related("screen").filter(reason=ScreenLease.STAY) \
                     .exclude(session_key="").exclude(stay_id=key):
                 sign_out(lease.screen, why="rollover")
@@ -776,16 +888,13 @@ def _reconcile(now):
                         locked.save(update_fields=["stay_id", "expires"])
                         done["adopted"] += 1
         done["granted"] = _rule_sign_ins(stay, now)
-    if kind in (ADMIN, GUEST, NONE) and changed:
-        _save_setting(LAST_KEY, {"kind": kind, "key": key,
-                                 "ends": stay["checkout"].isoformat() if stay else ""})
     return done
 
 
 def _rule_sign_ins(stay, now):
     current = rule()
     user = current["user"]
-    if not current["on"] or not _is_staff(user):
+    if not current["on"] or not _is_staff(user) or not stay_ids_ok():
         return 0
     sent = 0
     for screen in WallScreen.objects.select_related("lease"):

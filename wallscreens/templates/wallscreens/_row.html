@@ -19,8 +19,12 @@
     <div class="wsc-panel" data-panel hidden>
         <div class="wsc-panel-name">
             <label for="wsc-n-{{ r.id }}">Name</label>
-            <input class="hst-in" id="wsc-n-{{ r.id }}" maxlength="40" value="{{ r.name }}" autocomplete="off" data-rename>
+            <div class="wsc-name-line">
+                <input class="hst-in" id="wsc-n-{{ r.id }}" maxlength="40" value="{{ r.name }}" autocomplete="off" data-rename>
+                <button type="button" class="hst-btn" data-act="save" disabled>Save name</button>
+            </div>
         </div>
+        <hr class="wsc-panel-div">
         <p class="wsc-panel-say" data-say></p>
         <div class="wsc-panel-acts">
             <button type="button" class="hst-btn ghost" data-act="back">Back</button>

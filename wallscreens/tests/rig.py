@@ -115,3 +115,18 @@ def stay(key="stay-1", hours=48, admin_stay=True, start=None):
     now = start or timezone.now()
     return (core.ADMIN if admin_stay else core.GUEST,
             {"key": key, "arrival": now - timedelta(hours=1), "checkout": now + timedelta(hours=hours), "guest": ""})
+
+
+def stays_with_ids(on=True):
+    """The Stays app's source setting: its own bookings (stable stay ids) or not."""
+    from hub_settings.models import AppSetting
+
+    AppSetting.objects.filter(app_id=core.STAYS_APP, key=core.STAYS_SOURCE_KEY).delete()
+    AppSetting.objects.create(app_id=core.STAYS_APP, key=core.STAYS_SOURCE_KEY,
+                              value=core.STAYS_SOURCE_WITH_IDS if on else "ha_sensor")
+
+
+def last_stay(kind, st):
+    """What reconcile last saw from Stays (a redemption checks a stay grant against it)."""
+    core._save_setting(core.LAST_KEY, {"kind": kind, "key": st["key"] if st else "",
+                                       "ends": st["checkout"].isoformat() if st else ""})

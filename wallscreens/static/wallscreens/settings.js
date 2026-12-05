@@ -82,16 +82,29 @@
         var lab = el('label', null, 'Name'); lab.htmlFor = 'wsc-n-' + r.id;
         var inp = el('input', 'hst-in'); inp.id = lab.htmlFor; inp.maxLength = 40; inp.value = r.name;
         inp.autocomplete = 'off'; inp.setAttribute('data-rename', '');
-        pn.appendChild(lab); pn.appendChild(inp);
+        var nl = el('div', 'wsc-name-line');
+        var save = el('button', 'hst-btn', 'Save name'); save.type = 'button'; save.dataset.act = 'save';
+        save.disabled = true;
+        nl.appendChild(inp); nl.appendChild(save);
+        pn.appendChild(lab); pn.appendChild(nl);
+        var div = el('hr', 'wsc-panel-div');
         var say = el('p', 'wsc-panel-say'); say.setAttribute('data-say', '');
         var acts = el('div', 'wsc-panel-acts');
         var back = el('button', 'hst-btn ghost', 'Back'); back.type = 'button'; back.dataset.act = 'back';
         var rm = holdBtn('wsc-remove', 'remove', 'Remove ' + r.name, 'Removing\u2026', true);
         acts.appendChild(back); acts.appendChild(rm);
-        panel.appendChild(pn); panel.appendChild(say); panel.appendChild(acts);
+        [pn, div, say, acts].forEach(function (x) { panel.appendChild(x); });
         [ico, lbl, ctl, panel].forEach(function (x) { row.appendChild(x); });
         return row;
     }
+
+    // Until the pointer leaves it, a button that took the place of the one pressed has no hover look.
+    function noHover(btn) {
+        btn.classList.add('wsc-nohover');
+        btn.addEventListener('pointerleave', function () { btn.classList.remove('wsc-nohover'); }, { once: true });
+    }
+
+    var FAILED = 'The screen hit an error and stayed in the guest view. Try again.';
 
     function Row(node) {
         var self = this;
@@ -105,11 +118,13 @@
         this.panel = node.querySelector('[data-panel]');
         this.editBtn = node.querySelector('[data-act=edit]');
         this.nameIn = node.querySelector('[data-rename]');
+        this.saveBtn = node.querySelector('[data-act=save]');
         this.removeBtn = node.querySelector('[data-act=remove]');
         this.editBtn.addEventListener('click', function () { self.openEdit(); });
         node.querySelector('[data-act=back]').addEventListener('click', function () { self.closeEdit(); });
         this.nameIn.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); self.rename(); } });
-        this.nameIn.addEventListener('change', function () { self.rename(); });
+        this.nameIn.addEventListener('input', function () { self.saveState(); });
+        this.saveBtn.addEventListener('click', function () { self.rename(); });
         this.removeName = this.r.name;
         bdh.hold(this.removeBtn, function () { return self.remove(); });
         this.control(true);
@@ -131,6 +146,7 @@
         }
         if (cur) cur.remove();
         var btn;
+        // The button that replaces the one just pressed doesn't take on its hover look.
         if (want === 'out') {
             btn = el('button', 'hst-btn ghost wsc-out', 'Sign out');
             btn.type = 'button'; btn.dataset.act = 'out';
@@ -138,6 +154,7 @@
             btn = holdBtn('wsc-hold', 'in', '', 'Signing in\u2026');
             btn.disabled = !r.online;
         }
+        if (!first) noHover(btn);
         this.ctl.insertBefore(btn, this.editBtn);
         if (want === 'in') this.attachHold(btn); else this.attachOut(btn);
     };
@@ -166,7 +183,7 @@
                 var ms = state === 'ok' ? 3000 : 5000;
                 self.res.textContent = line || '';
                 if (toastText) toast(toastText, tone);
-                resolve({ state: state, label: state === 'ok' ? 'Signed in' : 'Not signed in', reset: ms });
+                resolve({ state: state, label: state === 'ok' ? 'Signed in' : 'Not signed in as ' + me, reset: ms });
                 refresh();   // the row's state lines catch up with the outcome now
                 setTimeout(function () { self.busy = false; refresh(); }, ms);
             }
@@ -194,11 +211,11 @@
                     done('err', 'It\u2019s already signed in as ' + (j.already || 'someone else') + '.', null);
                     return;
                 default:
-                    done('err', 'The screen couldn\u2019t sign in. Try again.', null);
+                    done('err', FAILED, null);
                 }
             }
             post(url(self.id, 'sign-in')).then(function (j) {
-                if (j._status !== 200) { done('err', 'The screen couldn\u2019t sign in. Try again.', null); return; }
+                if (j._status !== 200) { done('err', FAILED, null); return; }
                 settle(j);
             }, function () { done('err', 'Couldn\u2019t reach the hub. Try again.', null); });
         });
@@ -241,10 +258,16 @@
         }
     };
 
+    Row.prototype.saveState = function () {
+        var name = this.nameIn.value.trim();
+        this.saveBtn.disabled = !name || name === this.r.name || this.renaming === name;
+    };
+
     Row.prototype.openEdit = function () {
         this.panel.hidden = false;
         this.editBtn.setAttribute('aria-expanded', 'true');
         this.nameIn.value = this.r.name;
+        this.saveState();
         this.sayRemove();
         this.nameIn.focus();
     };
@@ -261,12 +284,14 @@
         var name = this.nameIn.value.trim();
         if (!name || name === this.r.name || this.renaming === name) return;
         this.renaming = name;
+        this.saveState();
         post(url(this.id, 'rename'), { name: name }).then(function (j) {
             self.renaming = null;
-            if (j._status !== 200) { toast(j.error || 'Couldn\u2019t rename it. Try again.', 'error'); return; }
+            if (j._status !== 200) { toast(j.error || 'Couldn\u2019t rename it. Try again.', 'error'); self.saveState(); return; }
             self.update(Object.assign({}, self.r, { name: j.name }));
+            self.saveState();
             toast('Saved \u2713');
-        }, function () { self.renaming = null; toast('Couldn\u2019t reach the hub. Try again.', 'error'); });
+        }, function () { self.renaming = null; self.saveState(); toast('Couldn\u2019t reach the hub. Try again.', 'error'); });
     };
 
     // The hold shows "Removing…", then the outcome. A lost reply may still have removed it.
@@ -284,7 +309,7 @@
             self.drop();
             return 'ok';
         }, function () {
-            toast('Couldn\u2019t reach the hub. The list shows whether it went.', 'warning');
+            toast('No reply from the hub. It may have been removed. Reload the page to check.', 'warning');
             refresh();
             return { state: 'maybe', label: 'No reply', reset: 5000 };
         });
@@ -363,26 +388,37 @@
         var nameIn = document.getElementById('wsc-setup-name');
         var line = setup.querySelector('[data-res]');
         // base.html loads wallscreen.js after this page's own scripts: look for it once the page is parsed.
+        // The row shows once the kiosk app has offered this page its bridge (never on a phone).
         var offer = function () {
             bridge = window.BDHWallScreen;
-            if (bridge && bridge.canEnrol() && !phone.matches) setup.hidden = false;
+            if (!bridge) return;
+            bridge.whenReady(function () { if (bridge.canEnrol() && !phone.matches) setup.hidden = false; });
         };
         if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', offer); else offer();
+        var working = false;
+        var ready = function () { go.disabled = working || !nameIn.value.trim(); };
+        nameIn.addEventListener('input', ready);
+        nameIn.addEventListener('keydown', function (e) { if (e.key === 'Enter' && !go.disabled) { e.preventDefault(); go.click(); } });
+        ready();
         go.addEventListener('click', function () {
             var name = nameIn.value.trim();
-            if (!name) { line.textContent = 'Give it a name.'; nameIn.focus(); return; }
-            go.disabled = true;
+            if (!name || working) return;
+            working = true;
+            ready();
             line.textContent = '';
             post(card.dataset.enrol, { name: name }).then(function (j) {
                 if (j._status !== 200 || !j.code) throw new Error(j.error || 'refused');
                 return bridge.enrol(j.code, csrf).then(function (r) {
-                    if (!r || r.ok !== true) throw new Error(r && r.error || 'failed');
+                    if (!r || r.ok !== true) throw new Error(r && r.error === 'timeout' ? 'timeout' : 'failed');
                     BDHUi.toast((r.name || j.name) + ' can now be signed in from Settings', { tone: 'success', afterReload: true });
                     location.reload();
                 });
-            }).catch(function () {
-                go.disabled = false;
-                line.textContent = 'Couldn\u2019t set up this screen. Try again.';
+            }).catch(function (e) {
+                working = false;
+                ready();
+                line.textContent = e && e.message === 'timeout'
+                    ? 'No reply from the screen\u2019s app. Reload the page to check if it\u2019s set up.'
+                    : 'Couldn\u2019t set up this screen. Try again.';
             });
         });
     }

@@ -18,7 +18,7 @@ from hub import screens
 from wallscreens import core
 from wallscreens.models import ScreenGrant, ScreenLease, WallScreen
 
-from .rig import IP, Sent, Wall, admin, guest_user, stay
+from .rig import IP, Sent, Wall, admin, guest_user, last_stay, stay, stays_with_ids
 
 
 class WallTestCase(TestCase):
@@ -33,6 +33,14 @@ class WallTestCase(TestCase):
         self.addCleanup(screens.reset)
         self.stefan = admin()
         self.sarah = admin("sarah", "Sarah")
+        stays_with_ids()
+
+    def in_admin_stay(self, key="stay-1", hours=48, rule_on=True):
+        """An admin stay reconcile has seen, with the switch on: what a stay grant needs."""
+        kind, st = stay(key, hours)
+        core.set_rule(rule_on, self.stefan, self.stefan)
+        last_stay(kind, st)
+        return st
 
     def signed_in(self, wall, by=None, reason=ScreenLease.MANUAL, st=None):
         with Sent() as sent:
@@ -249,7 +257,7 @@ class RedeemTests(WallTestCase):
 
     def test_stay_grant_after_checkout_is_refused(self):
         wall = Wall().boot()
-        kind, st = stay(hours=48)
+        st = self.in_admin_stay()
         with Sent() as sent:
             core.sign_in(wall.screen, self.stefan, None, ScreenLease.STAY, st)
         ScreenGrant.objects.update(stay_ends=timezone.now() - timedelta(seconds=1))
@@ -330,7 +338,7 @@ class LeaseTests(WallTestCase):
     def test_expired_lease_signs_out_on_next_request_even_after_a_restart(self):
         """Checkout passed while the hub was down: nothing ran at checkout, the next request is a guest."""
         wall = Wall().boot()
-        kind, st = stay()
+        st = self.in_admin_stay()
         self.signed_in(wall, reason=ScreenLease.STAY, st=st)
         self.assertEqual(wall.lease().expires, st["checkout"])
         ScreenLease.objects.filter(screen=wall.screen).update(expires=timezone.now() - timedelta(minutes=1))
@@ -341,7 +349,7 @@ class LeaseTests(WallTestCase):
 
     def test_reconcile_ends_expired_leases(self):
         wall = Wall().boot()
-        kind, st = stay()
+        st = self.in_admin_stay()
         self.signed_in(wall, reason=ScreenLease.STAY, st=st)
         key = wall.session_key
         ScreenLease.objects.filter(screen=wall.screen).update(expires=timezone.now() - timedelta(minutes=1))
@@ -620,13 +628,22 @@ class StayNowTests(TestCase):
             "naive": self.value(arrival=datetime.now() - timedelta(hours=1)),
             "string": self.value(checkout="2099-01-01T00:00:00Z"),
             "backwards": self.value(arrival=now + timedelta(days=1), checkout=now - timedelta(hours=1)),
-            "no id": self.value(id=None),
-            "blank id": self.value(id="  "),
-            "long id": self.value(id="x" * 65),
             "infinite": self.value(checkout=None),
         }
         for name, entry in cases.items():
             self.assertEqual(self.run_with(entry)[0], core.UNKNOWN, name)
+
+    def test_admin_stay_without_a_stable_id_is_noid(self):
+        for name, sid in (("no id", None), ("blank", "  "), ("long", "x" * 65), ("not a string", 42)):
+            kind, st = self.run_with(self.value(id=sid))
+            self.assertEqual(kind, core.NOID, name)
+            self.assertEqual(st["key"], "", name)
+
+    def test_guest_stay_without_an_id_gets_a_key_from_its_arrival(self):
+        entry = self.value(id=None, admin=False)
+        kind, st = self.run_with(entry)
+        self.assertEqual(kind, core.GUEST)
+        self.assertEqual(st["key"], "guest-at:" + entry["value"]["arrival"].isoformat())
 
     def test_lookup_raising_is_unknown(self):
         with patch("hub.modes.plugins", return_value=self.spec()), \
@@ -730,3 +747,387 @@ class VoiceTests(TestCase):
 
         text = (pathlib.Path(settings.BASE_DIR) / "hub" / "tools.py").read_text(encoding="utf-8")
         self.assertNotIn("wallscreens", text)
+
+
+class RedeemRechecksTests(WallTestCase):
+    """Under the redemption's lease lock the grant must still fit: the same live page and
+    session, and for a stay grant the same switch, account and stay, and no veto."""
+
+    def grant(self, wall, st=None):
+        stay_grant = st is not None
+        with Sent() as sent:
+            g = core.sign_in(wall.screen, self.stefan, None if stay_grant else self.stefan,
+                             ScreenLease.STAY if stay_grant else ScreenLease.MANUAL, st)
+        self.assertEqual(g.state, ScreenGrant.PENDING, g.detail)
+        return g, sent.last_grant()
+
+    def assert_refused(self, wall, g, token, state, detail):
+        r = wall.redeem(token)
+        self.assertNotEqual(r.status_code, 200, r.content)
+        self.assertFalse(wall.user().is_authenticated)
+        g.refresh_from_db()
+        self.assertEqual((g.state, g.detail), (state, detail))
+        self.assertEqual(wall.lease().session_key, "")
+
+    def test_the_page_is_no_longer_connected(self):
+        wall = Wall().boot()
+        g, token = self.grant(wall)
+        with patch("hub.screens.channel_screen", return_value=None):
+            self.assert_refused(wall, g, token, ScreenGrant.FAILED, "connection changed")
+
+    def test_the_socket_now_belongs_to_another_session(self):
+        wall = Wall().boot()
+        g, token = self.grant(wall)
+        wall.connect(wall.channel, session_key="x" * 32)   # same channel, said hello again with another cookie
+        self.assert_refused(wall, g, token, ScreenGrant.FAILED, "connection changed")
+
+    def test_the_socket_now_belongs_to_another_screen(self):
+        wall, other = Wall().boot(), Wall("Bunk room").boot()
+        g, token = self.grant(wall)
+        screens.hello(wall.channel, IP, wall.session_key, kiosk=True, width=1920, height=1080, device=other.id)
+        self.assert_refused(wall, g, token, ScreenGrant.FAILED, "connection changed")
+
+    def test_switch_off_withdraws_a_stay_grant(self):
+        wall = Wall().boot()
+        st = self.in_admin_stay()
+        g, token = self.grant(wall, st)
+        core.set_rule(False, self.stefan, self.stefan)
+        g.refresh_from_db()
+        self.assertEqual((g.state, g.detail), (ScreenGrant.CANCELLED, "switch changed"))
+        self.assertNotEqual(wall.redeem(token).status_code, 200)
+        self.assertFalse(wall.user().is_authenticated)
+
+    def test_switch_off_is_checked_at_redemption_too(self):
+        # The rule changed without set_rule's withdrawal (e.g. a race): the lock-time check refuses.
+        wall = Wall().boot()
+        st = self.in_admin_stay()
+        g, token = self.grant(wall, st)
+        core._save_setting(core.RULE_KEY, {"on": False, "user": self.stefan.pk})
+        self.assert_refused(wall, g, token, ScreenGrant.CANCELLED, "switch changed")
+
+    def test_account_change_withdraws_and_is_checked(self):
+        wall = Wall().boot()
+        st = self.in_admin_stay()
+        g, token = self.grant(wall, st)
+        core.set_rule(True, self.sarah, self.stefan)
+        g.refresh_from_db()
+        self.assertEqual((g.state, g.detail), (ScreenGrant.CANCELLED, "switch changed"))
+        # And at redemption, if only the setting changed.
+        g2, token2 = self.grant(wall, st)   # principal Stefan, rule now Sarah
+        self.assert_refused(wall, g2, token2, ScreenGrant.CANCELLED, "switch changed")
+
+    def test_the_stay_changed_before_redemption(self):
+        wall = Wall().boot()
+        st = self.in_admin_stay()
+        g, token = self.grant(wall, st)
+        last_stay(*stay("stay-2"))
+        self.assert_refused(wall, g, token, ScreenGrant.CANCELLED, "stay changed")
+
+    def test_vetoed_before_redemption(self):
+        wall = Wall().boot()
+        st = self.in_admin_stay()
+        g, token = self.grant(wall, st)
+        ScreenLease.objects.filter(screen=wall.screen).update(vetoed_stay_id="stay-1")
+        self.assert_refused(wall, g, token, ScreenGrant.CANCELLED, "signed out by hand")
+
+    def test_guest_arrival_withdraws_a_grant_made_by_hand(self):
+        wall = Wall().boot()
+        g, token = self.grant(wall)
+        self.stay.return_value = stay("guest-9", admin_stay=False)
+        with Sent():
+            core.reconcile()
+        g.refresh_from_db()
+        self.assertEqual(g.state, ScreenGrant.CANCELLED)
+        self.assertNotEqual(wall.redeem(token).status_code, 200)
+        self.assertFalse(wall.user().is_authenticated)
+
+    def test_stay_end_withdraws_a_stay_grant_but_not_one_by_hand(self):
+        wall, other = Wall().boot(), Wall("Bunk room").boot()
+        st = self.in_admin_stay()
+        g, token = self.grant(wall, st)
+        g2, token2 = self.grant(other)
+        self.stay.return_value = (core.NONE, None)
+        with Sent():
+            core.reconcile()
+        g.refresh_from_db()
+        g2.refresh_from_db()
+        self.assertEqual((g.state, g2.state), (ScreenGrant.CANCELLED, ScreenGrant.PENDING))
+        self.assertEqual(other.redeem(token2).status_code, 200)
+
+
+class StayLifetimeTests(WallTestCase):
+    """How long a sign-in lasts around admin stays."""
+
+    def test_a_confirmed_end_signs_stay_sign_ins_out_at_once(self):
+        wall = Wall().boot()
+        core.set_rule(True, self.stefan, self.stefan)
+        self.stay.return_value = stay()
+        with Sent() as sent:
+            core.reconcile()
+        wall.redeem(sent.last_grant())
+        self.assertTrue(wall.user().is_authenticated)
+        # The stay was cut short or cancelled: Stays answers fresh, with no stay.
+        self.stay.return_value = (core.NONE, None)
+        with Sent() as sent:
+            done = core.reconcile()
+        self.assertEqual(done["signed_out"], 1)
+        self.assertFalse(wall.user().is_authenticated)
+        self.assertTrue(sent.signouts(wall.channel))
+
+    def test_stays_unavailable_keeps_the_stored_end(self):
+        wall = Wall().boot()
+        core.set_rule(True, self.stefan, self.stefan)
+        self.stay.return_value = stay()
+        with Sent() as sent:
+            core.reconcile()
+        wall.redeem(sent.last_grant())
+        ends = wall.lease().expires
+        for value in ((core.UNKNOWN, None), (core.NOID, {"key": ""})):
+            self.stay.return_value = value
+            with Sent():
+                core.reconcile()
+            self.assertTrue(wall.user().is_authenticated)
+            self.assertEqual(wall.lease().expires, ends)
+
+    def test_a_sign_in_by_hand_during_an_admin_stay_ends_with_it(self):
+        wall = Wall().boot()
+        self.stay.return_value = stay()
+        with Sent():
+            core.reconcile()           # switch off: nothing signs in, but the stay is known
+        self.signed_in(wall, self.sarah)
+        lease = wall.lease()
+        self.assertEqual((lease.reason, lease.stay_id, lease.expires),
+                         (ScreenLease.MANUAL, "stay-1", self.stay.return_value[1]["checkout"]),
+                         "the checkout is its end from the start, not from the next tick")
+        self.stay.return_value = (core.NONE, None)
+        with Sent():
+            core.reconcile()
+        self.assertFalse(wall.user().is_authenticated)
+
+    def test_a_password_sign_in_at_the_screen_during_an_admin_stay_ends_with_it(self):
+        wall = Wall().boot()
+        self.stay.return_value = stay()
+        with Sent():
+            core.reconcile()
+        wall.client.post("/accounts/login/", {"username": "sarah", "password": "pw-sarah"},
+                         HTTP_X_CSRFTOKEN=wall.csrf)
+        lease = wall.lease()
+        self.assertEqual((lease.reason, lease.stay_id, lease.expires),
+                         (ScreenLease.LOCAL, "stay-1", self.stay.return_value[1]["checkout"]))
+
+    def test_a_moved_checkout_moves_the_end(self):
+        wall = Wall().boot()
+        core.set_rule(True, self.stefan, self.stefan)
+        self.stay.return_value = stay(hours=48)
+        with Sent() as sent:
+            core.reconcile()
+        wall.redeem(sent.last_grant())
+        later = stay(hours=96)
+        self.stay.return_value = later
+        with Sent() as sent:
+            core.reconcile()
+        self.assertEqual(sent.signouts(), [], "the same stay: no sign-out")
+        self.assertEqual(wall.lease().expires, later[1]["checkout"])
+        self.assertEqual(core.admin_stay_ends()[1], later[1]["checkout"])
+
+    def test_signing_out_at_the_screen_vetoes_the_stay(self):
+        wall = Wall().boot()
+        core.set_rule(True, self.stefan, self.stefan)
+        self.stay.return_value = stay()
+        with Sent() as sent:
+            core.reconcile()
+        wall.redeem(sent.last_grant())
+        wall.check_in()   # login() rotated the CSRF token
+        r = wall.client.post("/accounts/logout/", HTTP_X_CSRFTOKEN=wall.csrf)
+        self.assertIn(r.status_code, (200, 302))
+        self.assertEqual(wall.lease().vetoed_stay_id, "stay-1")
+        # The page reloads and reconnects; the tick runs: it stays out for this stay.
+        screens.reset()
+        wall.check_in()
+        wall.connect("test.chan.after")
+        with Sent() as sent:
+            core.reconcile()
+            core.reconcile()
+        self.assertEqual(sent.grants(), [])
+
+    def test_admin_to_admin_rollover_signs_in_again_on_the_new_session(self):
+        wall = Wall().boot()
+        core.set_rule(True, self.stefan, self.stefan)
+        self.stay.return_value = stay("stay-1")
+        with Sent() as sent:
+            core.reconcile()
+        wall.redeem(sent.last_grant())
+        first_key = wall.session_key
+        nxt = stay("stay-2", hours=72)
+        self.stay.return_value = nxt
+        with Sent() as sent:
+            core.reconcile()
+        self.assertFalse(core._store().exists(first_key))
+        self.assertTrue(sent.signouts(wall.channel))
+        # The page reloads into the guest view: its old socket goes, a new session checks in
+        # and connects, and the screen is signed in for the new stay.
+        screens.gone(wall.channel)
+        wall.check_in()
+        self.assertNotEqual(wall.session_key, first_key)
+        wall.connect("test.chan.rollover")
+        with Sent() as sent:
+            core.reconcile()
+        self.assertEqual(len(sent.grants("test.chan.rollover")), 1)
+        r = wall.redeem(sent.grants("test.chan.rollover")[0])
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(wall.user(), self.stefan)
+        lease = wall.lease()
+        self.assertEqual((lease.reason, lease.stay_id, lease.expires),
+                         (ScreenLease.STAY, "stay-2", nxt[1]["checkout"]))
+
+
+class NoStableIdTests(WallTestCase):
+    """Fail closed when Stays can't tell one stay from the next."""
+
+    def test_admin_stay_without_an_id_signs_nothing_in(self):
+        Wall().boot()
+        core.set_rule(True, self.stefan, self.stefan)
+        kind, st = stay()
+        self.stay.return_value = (core.NOID, {**st, "key": ""})
+        with Sent() as sent:
+            core.reconcile()
+        self.assertEqual(sent.grants(), [])
+        self.assertEqual(core.last_seen_stay()["kind"], core.NOID)
+        self.assertEqual(core.current_admin_stay_key(), "")
+
+    def test_stays_source_without_ids_signs_nothing_in(self):
+        Wall().boot()
+        stays_with_ids(False)
+        core.set_rule(True, self.stefan, self.stefan)
+        self.stay.return_value = stay()
+        with Sent() as sent:
+            core.reconcile()
+        self.assertEqual(sent.grants(), [])
+        stays_with_ids(True)
+        with Sent() as sent:
+            core.reconcile()
+        self.assertEqual(len(sent.grants()), 1, "control: with ids it would")
+
+    def test_no_source_setting_is_no_ids(self):
+        from hub_settings.models import AppSetting
+
+        AppSetting.objects.filter(app_id=core.STAYS_APP).delete()
+        self.assertFalse(core.stay_ids_ok())
+
+    def test_a_guest_stay_without_an_id_still_signs_everyone_out(self):
+        wall = Wall().boot()
+        self.signed_in(wall)
+        now = timezone.now()
+        self.stay.return_value = (core.GUEST, {"key": "guest-at:" + (now - timedelta(hours=1)).isoformat(),
+                                               "arrival": now - timedelta(hours=1),
+                                               "checkout": now + timedelta(days=2), "guest": "Pat"})
+        with Sent():
+            core.reconcile()
+        self.assertFalse(wall.user().is_authenticated)
+
+
+class StaysContractTests(WallTestCase):
+    """stay_now against what the installed Stays app really sends: the SDK serialises its
+    Stay, the app runtime sends it as JSON, and the hub's remote hook parses it back."""
+
+    def setUp(self):
+        super().setUp()
+        from django.core.cache import cache
+
+        cache.clear()
+        self.addCleanup(cache.clear)
+        patch.stopall()   # the real stay_now this time
+        self.addCleanup(patch.stopall)
+        patch("wallscreens.core.kick").start()
+        patch("wallscreens.core._push_offline").start()
+
+    def through_the_app(self, stay_obj):
+        from types import SimpleNamespace
+
+        from bdh_sdk.hooks import stay_value
+        from django.core.serializers.json import DjangoJSONEncoder
+
+        wire = json.loads(json.dumps(stay_value(stay_obj), cls=DjangoJSONEncoder))
+        spec = SimpleNamespace(id="stays", stay="remote:stays:stay")
+        with patch("hub.modes.plugins", return_value=[spec]), \
+                patch("broker.remote.call_hook", return_value=wire) as hook:
+            out = core.stay_now()
+        self.assertTrue(hook.called)
+        return out
+
+    def booking(self, **kw):
+        from bdh_sdk.plugins import Stay
+
+        now = timezone.now()
+        args = dict(guest="Stefan", arrival=now - timedelta(hours=2), checkout=now + timedelta(days=2), admin=True)
+        args.update(kw)
+        return Stay(**args)
+
+    def test_the_app_source_with_ids_is_an_admin_stay(self):
+        kind, st = self.through_the_app(self.booking(id="42"))
+        self.assertEqual(kind, core.ADMIN)
+        self.assertEqual(st["key"], "42")
+        self.assertIsNotNone(st["checkout"].tzinfo)
+
+    def test_the_ha_source_without_ids_is_noid(self):
+        kind, st = self.through_the_app(self.booking())
+        self.assertEqual(kind, core.NOID)
+
+    def test_a_guest_stay(self):
+        self.assertEqual(self.through_the_app(self.booking(id="43", admin=False))[0], core.GUEST)
+
+    def test_no_stay(self):
+        from types import SimpleNamespace
+
+        spec = SimpleNamespace(id="stays", stay="remote:stays:stay")
+        with patch("hub.modes.plugins", return_value=[spec]), \
+                patch("broker.remote.call_hook", return_value=None):
+            self.assertEqual(core.stay_now(), (core.NONE, None))
+
+    def test_the_real_stays_app_marks_its_own_bookings_with_ids(self):
+        """The installed Stays app: its "app" source gives each stay its booking id."""
+        try:
+            from stays import homepage
+        except ImportError:
+            self.skipTest("Stays app not installed")
+        if not hasattr(homepage, "_from_app"):
+            self.skipTest("this Stays version has no app source")
+        import inspect
+
+        self.assertIn("id=", inspect.getsource(homepage._from_app))
+
+
+class RevokeAllTests(WallTestCase):
+    """wallscreens_revoke_all: the rollback step. Every kiosk session is gone afterwards."""
+
+    def test_sessions_from_before_are_rejected(self):
+        from io import StringIO
+
+        from django.contrib.sessions.models import Session
+        from django.core.management import call_command
+
+        a, b = Wall().boot(), Wall("Bunk room").boot()
+        self.signed_in(a)
+        key_a, key_b = a.session_key, b.session_key
+        with Sent() as sent:
+            g = core.sign_in(b.screen, self.stefan, self.stefan)
+        token = sent.last_grant()
+        browser = Client()
+        browser.login(username="stefan", password="pw-stefan")
+        out = StringIO()
+        with Sent():
+            call_command("wallscreens_revoke_all", stdout=out)
+        self.assertIn("Deleted 2 wall screen session(s); withdrew 1 grant(s).", out.getvalue())
+        self.assertFalse(Session.objects.filter(session_key__in=[key_a, key_b]).exists())
+        # The old cookie is a guest now, on this image and on one without wall screens.
+        stale = Client()
+        stale.cookies["sessionid"] = key_a
+        self.assertEqual(stale.get("/settings/wall-screens/").status_code, 302)
+        g.refresh_from_db()
+        self.assertEqual(g.state, ScreenGrant.CANCELLED)
+        self.assertNotEqual(b.redeem(token).status_code, 200)
+        self.assertEqual(a.lease().session_key, "")
+        # Sessions that aren't a wall screen's are untouched.
+        self.assertEqual(browser.get("/settings/wall-screens/").status_code, 200)
+        self.assertTrue(AuditEntry.objects.filter(op="wall_revoke_all", allowed=True).exists())
+
