@@ -9,7 +9,11 @@ on test_holds_ui.HoldCancelTests.
 
 HOLD_PAGES = {
     "hub_settings/templates/hub_settings/app_manage.html": "manage",
+    "hub_settings/templates/hub_settings/_leftover_card.html": "leftover",
+    "hub_settings/templates/hub_settings/apps.html": "leftover",
     "appliances/templates/appliances/connectors.html": "connectors",
     "hub_settings/templates/hub_settings/ha.html": "home_assistant",
     "hub/static/hub/home_edit.js": "home_edit",
+    "wallscreens/templates/wallscreens/_row.html": "wall_screens",
+    "wallscreens/static/wallscreens/settings.js": "wall_screens",
 }

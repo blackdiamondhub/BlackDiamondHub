@@ -44,6 +44,10 @@ class FakeSupervisor:
         self.requests = []
         self.apps = {}
         self.status = "installed"
+        # GET /data (#477): its rows; None = an old supervisor without the route.
+        self.leftovers = []
+        # DELETE /data/{id}: (status, body) to answer, default 200 deleting the listed volumes.
+        self.data_reply = None
 
     def view(self, app_id):
         rec = self.apps[app_id]
@@ -62,6 +66,8 @@ class FakeSupervisor:
         if path == "/apps":
             return httpx.Response(200, json={"apps": [self.view(a) for a in self.apps]})
         parts = path.strip("/").split("/")
+        if parts[0] == "data":
+            return self.data(request, parts)
         app_id = parts[1]
         if method == "PUT":
             body = json.loads(request.content)
@@ -78,6 +84,32 @@ class FakeSupervisor:
         if len(parts) == 3 and parts[2] == "logs":
             return httpx.Response(200, text="line1\nline2\n")
         return httpx.Response(200, json=self.view(app_id))
+
+    def data(self, request, parts):
+        if self.leftovers is None:  # FastAPI's answer for a route it doesn't have
+            return httpx.Response(404, json={"detail": "Not Found"})
+        if request.method == "GET" and len(parts) == 1:
+            return httpx.Response(200, json={"supported": 1, "leftovers": self.leftovers})
+        if request.method == "DELETE" and len(parts) == 2:
+            if self.data_reply is not None:
+                status, body = self.data_reply
+                return httpx.Response(status, json=body)
+            row = next((r for r in self.leftovers if r["app_id"] == parts[1]), None)
+            if row is None:
+                return httpx.Response(404, json={"kind": "no_data"})
+            if json.loads(request.content).get("generation") != row["generation"]:
+                return httpx.Response(409, json={"kind": "changed"})
+            self.leftovers.remove(row)
+            return httpx.Response(200, json={"deleted": [v["name"] for v in row["volumes"]]})
+        return httpx.Response(405, json={"detail": "Method Not Allowed"})
+
+
+def leftover(app_id="hello", generation="a" * 32, state="not_installed", snapshot=True):
+    """A row of the supervisor's GET /data."""
+    volumes = [{"name": f"bdh-app-{app_id}-data", "role": "data"}]
+    if snapshot:
+        volumes.append({"name": f"bdh-app-{app_id}-data-snap", "role": "snapshot"})
+    return {"app_id": app_id, "generation": generation, "state": state, "volumes": volumes}
 
 
 class SupervisorMixin:

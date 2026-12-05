@@ -765,8 +765,7 @@ class OwnedSettingsTests(RebuildTestCase):
         self.publish(version())
         self.make()
         refused = [supervisor.Invalid("no", 422), supervisor.NotFound("gone", 404),
-                   supervisor.Conflict("slot taken", 409)]
-        refused[2].kind = "slot_taken"
+                   supervisor.Conflict("slot taken", 409, {"kind": "slot_taken"})]
         for exc in refused:
             with patch.object(services, "_send", side_effect=exc):
                 with self.assertRaises(type(exc)):

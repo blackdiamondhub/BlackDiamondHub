@@ -221,6 +221,19 @@ class HoldCancelTests(SeleniumTestCase):
         return (reverse("hub_settings_app_manage", args=["hello"]), "#ap-uninstall-btn",
                 lambda: not AppInstall.objects.filter(app_id="hello").exists())
 
+    def case_leftover(self):
+        # Settings -> Apps -> Leftover data (#477): a row's "Delete <App> data".
+        from broker import services
+
+        deleted = []
+        self.patch("hub_settings.apps_views.services.leftover_data", side_effect=lambda *a, **kw: services.Leftovers(
+            "ok", [] if deleted else [{"app_id": "hello", "generation": "a" * 32, "state": "not_installed",
+                                       "volumes": [{"name": "bdh-app-hello-data", "role": "data"}]}]))
+        self.patch("hub_settings.apps_views.services.delete_data",
+                   side_effect=lambda app_id, generation, by="": (deleted.append(app_id), services.DataDeleted(
+                       "deleted", ["bdh-app-hello-data"]))[1])
+        return (reverse("hub_settings_apps"), ".ap-left-del [data-bdh-hold]", lambda: bool(deleted))
+
     def case_connectors(self):
         from appliances.models import Appliance
         from appliances.tests.base import appliance, connector_install
@@ -270,6 +283,27 @@ class HoldCancelTests(SeleniumTestCase):
 
         return ("/", ".he-menu .bdh-hold",
                 lambda: not AppInstall.objects.filter(app_id=SPEAKERS.id).exists(), open_panel)
+
+    def case_wall_screens(self):
+        # Settings -> Wall screens: Edit opens the row's panel with the red "Remove <name>" hold.
+        from hub import screens
+        from wallscreens import core
+        from wallscreens.models import WallScreen
+        from wallscreens.tests import rig
+
+        self.patch("wallscreens.core.kick")
+        self.patch("wallscreens.core.stay_now", return_value=(core.NONE, None))
+        self.patch("wallscreens.core._push_offline")
+        screens.reset()
+        self.addCleanup(screens.reset)
+        rig.Wall("Kitchen").boot()
+
+        def open_panel():
+            WebDriverWait(self.browser, 10).until(lambda d: d.find_element(
+                By.CSS_SELECTOR, '#wsc-rows .scr [data-act="edit"]')).click()
+
+        return (reverse("hub_settings_wallscreens"), '#wsc-rows .scr [data-act="remove"]',
+                lambda: not WallScreen.objects.exists(), open_panel)
 
     # -- helpers ----------------------------------------------------------------------------------
 
@@ -350,7 +384,9 @@ class HoldCancelTests(SeleniumTestCase):
             btn, x, y, ms = self.open(path, selector, touch=False)
             self.press_down(btn)
             self.assert_holding(btn)
-            ActionChains(self.browser).move_by_offset(0, 80).perform()
+            # Well past the slop, below the button, or above it when it sits at the foot of the page.
+            room = self.browser.execute_script("return innerHeight") - y
+            ActionChains(self.browser).move_by_offset(0, 80 if room > 90 else -80).perform()
             ActionChains(self.browser).release().perform()
             self.assert_cancelled(btn, ms, acted, {"slide"})
         self.each_page(check)

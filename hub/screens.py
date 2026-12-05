@@ -17,9 +17,8 @@ socket's own peer (daphne runs without ``--proxy-headers``).
 """
 import secrets
 import threading
+import time
 from dataclasses import dataclass
-from importlib import import_module
-from types import SimpleNamespace
 
 from django.core import signing
 
@@ -41,6 +40,9 @@ class Screen:
     kiosk: bool
     width: int
     height: int
+    # The enrolled wall screen whose kiosk app tied this page's session to it (wallscreens).
+    device: str | None = None
+    since: float = 0.0
 
     @property
     def display_sized(self):
@@ -60,7 +62,7 @@ def connected(channel, ip):
         _anonymous[channel] = ip
 
 
-def hello(channel, ip, session_key, previous=None, kiosk=False, width=0, height=0):
+def hello(channel, ip, session_key, previous=None, kiosk=False, width=0, height=0, device=None):
     """Register ``channel``'s page and return its signed screen id.
 
     ``previous`` (the id the tab had) is kept when it is ours, was issued to
@@ -71,7 +73,8 @@ def hello(channel, ip, session_key, previous=None, kiosk=False, width=0, height=
         _drop(channel)
         if key is None or key in _by_key:
             key = secrets.token_urlsafe(12)
-        screen = Screen(key, channel, ip, session_key or None, bool(kiosk), _int(width), _int(height))
+        screen = Screen(key, channel, ip, session_key or None, bool(kiosk), _int(width), _int(height),
+                        device or None, time.monotonic())
         _by_key[key] = _by_channel[channel] = screen
     return signing.dumps({"k": key, "ip": ip}, salt=SALT)
 
@@ -152,15 +155,44 @@ def signed_in_staff(screen):
 
 
 def staff_user(screen):
-    """The active admin signed in on ``screen`` right now, or None."""
-    from django.conf import settings
-    from django.contrib.auth import get_user
+    """The active admin signed in on ``screen`` right now, or None (a wall
+    screen's sign-in only while its lease holds, ``wallscreens``)."""
+    from wallscreens.core import user_for_session
 
     if screen is None or not screen.session_key:
         return None
-    session = import_module(settings.SESSION_ENGINE).SessionStore(session_key=screen.session_key)
-    user = get_user(SimpleNamespace(session=session))
+    user = user_for_session(screen.session_key)
     return user if user.is_authenticated and user.is_active and user.is_staff else None
+
+
+def for_device(device):
+    """The newest live page of enrolled wall screen ``device``, or None."""
+    found = all_for_device(device)
+    return found[-1] if found else None
+
+
+def all_for_device(device):
+    if not device:
+        return []
+    with _lock:
+        found = [s for s in _by_channel.values() if s.device == device]
+    return sorted(found, key=lambda s: s.since)
+
+
+def channel_screen(channel):
+    """The live page on ``channel``, or None."""
+    with _lock:
+        return _by_channel.get(channel) if channel else None
+
+
+def bind_device(session_key, device):
+    """The kiosk app tied ``session_key`` to ``device``: its open pages are that screen's."""
+    if not session_key or not device:
+        return
+    with _lock:
+        for screen in _by_channel.values():
+            if screen.session_key == session_key:
+                screen.device = device
 
 
 def reset():
