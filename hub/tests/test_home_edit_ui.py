@@ -65,54 +65,6 @@ window.fetch = function (url, opts) {
         : held.apply(self, args).then(resolve, reject)));
 };
 """
-# A controlled clock for hold.js (it reads performance.now and setTimeout when it runs, so the rig
-# swaps those for the length of one synchronous script and puts them back after). ``advance(ms)``
-# moves the clock and runs the timers that come due, in order; ``fireEarly()`` runs the pending
-# ones before they are due. Buttons stay out of the document, so no page handler sees the events.
-# ``look(b)`` = [data-armed shown, a pointer press taken, an Enter press taken].
-HOLD_RIG = """
-const real = {setTimeout: window.setTimeout, clearTimeout: window.clearTimeout};
-let now = 1000, seq = 0;
-const timers = new Map();
-performance.now = () => now;
-window.setTimeout = (fn, ms) => {
-    const id = 'rig' + (++seq);
-    timers.set(id, {fn: fn, at: now + Math.max(0, ms || 0)});
-    return id;
-};
-window.clearTimeout = id => { if (!timers.delete(id)) real.clearTimeout.call(window, id); };
-const restore = () => {
-    delete performance.now;
-    window.setTimeout = real.setTimeout;
-    window.clearTimeout = real.clearTimeout;
-};
-const advance = ms => {
-    const end = now + ms;
-    for (;;) {
-        let due = null;
-        timers.forEach((t, id) => { if (t.at <= end && (due === null || t.at < timers.get(due).at)) due = id; });
-        if (due === null) break;
-        const t = timers.get(due);
-        timers.delete(due);
-        now = t.at;
-        t.fn();
-    }
-    now = end;
-};
-const fireEarly = () => { const all = [...timers.values()]; timers.clear(); all.forEach(t => t.fn()); };
-const make = () => { const b = document.createElement('button'); b.type = 'button'; b.className = 'bdh-hold'; return b; };
-const ev = type => new PointerEvent(type, {bubbles: true, cancelable: true, pointerId: 41,
-                                           pointerType: 'mouse', button: 0, isPrimary: true});
-const kev = type => new KeyboardEvent(type, {key: 'Enter', bubbles: true, cancelable: true});
-const took = (b, down, up) => {
-    b.dispatchEvent(down);
-    const yes = b.getAttribute('data-state') === 'holding';
-    b.dispatchEvent(up);
-    return yes;
-};
-const look = b => [b.hasAttribute('data-armed'), took(b, ev('pointerdown'), ev('pointerup')),
-                   took(b, kev('keydown'), kev('keyup'))];
-"""
 
 
 @tag("selenium")
@@ -639,16 +591,7 @@ class HomeEditUiTest(SeleniumTestCase):
         next(r for r in self.menu_rows() if r.text.strip() == "Uninstall app").click()
         button = WebDriverWait(self.browser, 5).until(
             lambda d: d.find_elements(By.CSS_SELECTOR, ".he-menu .bdh-hold"))[0]
-        self.wait_armed(button)
         return button, self.browser.find_element(By.CSS_SELECTOR, ".he-menu .he-note")
-
-    def wait_armed(self, button):
-        """Wait until hold.js takes presses on a new hold button (its first 300 ms are ignored).
-
-        Only the time rule: whether the button's state (pending, disabled...) takes a press is
-        separate, and tests check that themselves."""
-        WebDriverWait(self.browser, 3, poll_frequency=0.02).until(
-            lambda d: button.get_attribute("data-armed") is not None, "the hold button never armed")
 
     def press(self, element, seconds):
         ActionChains(self.browser).move_to_element(element).click_and_hold().pause(seconds).release().perform()
@@ -672,7 +615,6 @@ class HomeEditUiTest(SeleniumTestCase):
         button = WebDriverWait(self.browser, 5).until(
             lambda d: d.find_elements(By.CSS_SELECTOR, ".he-menu .bdh-hold"))[0]
         note = self.browser.find_element(By.CSS_SELECTOR, ".he-menu .he-note")
-        self.wait_armed(button)
         self.assertEqual(posts(), 0)
         # A hold let go early is a cancel.
         self.press(button, 0.6)
@@ -1151,84 +1093,46 @@ class HomeEditUiTest(SeleniumTestCase):
         self.assertIn("uninstalled", self.js("return document.querySelector('.bdh-toast').textContent"))
         self.assertEqual(self.js("return document.querySelectorAll('.he-menu').length"), 0)
 
-    # --- the hold button's arming rule, and the signal tests wait on -------------------------
+    # --- a press that opened the panel is not a press on the hold ------------------------------
 
-    def hold_rig(self, body):
-        """Run ``body`` (JS, may ``return``) with HOLD_RIG's clock, restoring the real one after."""
-        WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.BDHHold"))
-        return self.js(HOLD_RIG + "try {" + body + "} finally { restore(); }")
-
-    def test_a_hold_button_shows_armed_only_once_it_takes_presses(self):
-        # hold.js ignores a new button's first 300 ms; data-armed tells tests that time is up. It
-        # never shows while presses are refused, even if its timer fires early; a stalled timer
-        # only makes it late. A state that takes no presses (pending) refuses one while armed.
+    @override_settings(HUB_PLUGINS=_full_homepage_plugins() + (SPEAKERS,))
+    def test_only_a_new_press_on_the_hold_counts_and_it_counts_at_once(self):
+        # The shared hold (bdh/hold.js) starts only on a new press on the button itself: Enter
+        # still auto-repeating from the row that opened the panel never starts it. Nothing has to
+        # arm first, so a new press straight after the panel appears is taken (no hidden window
+        # in which presses are dropped, which is what made the old hub hold's tests flaky).
         self.admin_home()
-        seen = self.hold_rig("""
-            const b = make(), out = {};
-            const h = BDHHold.attach(b, {ms: 1500, label: 'Probe', onFire: () => {}});
-            out.start = look(b);
-            advance(150);
-            fireEarly();
-            out.early = look(b);
-            advance(149);
-            out.at299 = look(b);
-            advance(1);
-            out.at300 = look(b);
-            h.state('pending');
-            out.pending = look(b);
-            h.state('idle');
-            out.idle = look(b);
-            h.destroy();
-            const c = make();
-            const k = BDHHold.attach(c, {ms: 1500, label: 'Stalled', onFire: () => {}});
-            now += 350;
-            out.stalled = look(c);
-            advance(0);
-            out.caughtUp = look(c);
-            k.destroy();
-            return out;
-        """)
-        refused, taken = [False, False, False], [True, True, True]
-        self.assertEqual(seen["start"], refused, "pressed straight away")
-        self.assertEqual(seen["early"], refused, "its timer fired at 150 ms")
-        self.assertEqual(seen["at299"], refused, "at 299 ms")
-        self.assertEqual(seen["at300"], taken, "at 300 ms")
-        self.assertEqual(seen["pending"], [True, False, False], "pending and armed")
-        self.assertEqual(seen["idle"], taken, "back to idle")
-        self.assertEqual(seen["stalled"], [False, True, True], "350 ms with its timer held up")
-        self.assertEqual(seen["caughtUp"], taken, "once its timer ran")
-
-    def test_a_hold_button_attached_again_starts_over(self):
-        # destroy() leaves the button as it was: no data-armed and no listeners, so attaching it
-        # again waits the full 300 ms, and a full hold fires only the new handle, once.
-        self.admin_home()
-        seen = self.hold_rig("""
-            const b = make(), out = {}, fired = [0, 0];
-            const one = BDHHold.attach(b, {ms: 1500, label: 'One', onFire: () => { fired[0] += 1; }});
-            advance(300);
-            out.first = look(b);
-            one.destroy();
-            out.destroyed = look(b);
-            const two = BDHHold.attach(b, {ms: 1500, label: 'Two', onFire: () => { fired[1] += 1; }});
-            out.again = look(b);
-            advance(299);
-            out.at299 = look(b);
-            advance(1);
-            out.at300 = look(b);
-            b.dispatchEvent(ev('pointerdown'));
-            advance(1500);
-            b.dispatchEvent(ev('pointerup'));
-            out.fired = fired;
-            two.destroy();
-            return out;
-        """)
-        refused, taken = [False, False, False], [True, True, True]
-        self.assertEqual(seen["first"], taken)
-        self.assertEqual(seen["destroyed"], refused, "a destroyed button still armed or took a press")
-        self.assertEqual(seen["again"], refused, "attached again: armed or taking presses at once")
-        self.assertEqual(seen["at299"], refused, "attached again: at 299 ms")
-        self.assertEqual(seen["at300"], taken, "attached again: at 300 ms")
-        self.assertEqual(seen["fired"], [0, 1], "a full hold after attaching again")
+        AppInstall.objects.create(app_id=SPEAKERS.id, runtime=AppInstall.CONTAINER, port=9150,
+                                  upstream="http://127.0.0.1:9250")
+        self.home()
+        WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
+        self.js(GATE)
+        posts = lambda: self.js("return window.__posts.filter(u => u.includes('/uninstall/')).length")  # noqa: E731
+        self.hold(next(c for c in self.tiles() if c.get_attribute("data-plugin") == SPEAKERS.id))
+        row = next(r for r in self.menu_rows() if r.text.strip() == "Uninstall app")
+        row.click()
+        button = WebDriverWait(self.browser, 5).until(
+            lambda d: d.find_elements(By.CSS_SELECTOR, ".he-menu .bdh-hold"))[0]
+        self.js("""
+            const b = arguments[0], o = {key: 'Enter', repeat: true, bubbles: true, cancelable: true};
+            b.focus();
+            window.__rep = setInterval(() => b.dispatchEvent(new KeyboardEvent('keydown', o)), 30);
+        """, button)
+        time.sleep(2.0)
+        held = [posts(), button.get_attribute("data-hold")]
+        self.js("clearInterval(window.__rep);"
+                "arguments[0].dispatchEvent(new KeyboardEvent('keyup', {key: 'Enter', bubbles: true}))", button)
+        self.assertEqual(held, [0, "idle"], "auto-repeating Enter started the hold")
+        # A new press, at once, on a freshly opened panel.
+        self.home()
+        WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
+        self.js(GATE)
+        self.hold(next(c for c in self.tiles() if c.get_attribute("data-plugin") == SPEAKERS.id))
+        next(r for r in self.menu_rows() if r.text.strip() == "Uninstall app").click()
+        button = WebDriverWait(self.browser, 5).until(
+            lambda d: d.find_elements(By.CSS_SELECTOR, ".he-menu .bdh-hold"))[0]
+        self.press(button, 1.9)
+        WebDriverWait(self.browser, 3).until(lambda d: posts() == 1, "a press straight away was dropped")
 
     # --- an answer that never finishes arriving is not an answer -----------------------------
 
