@@ -22,6 +22,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 from tests.selenium_helpers import SeleniumTestCase, login_via_browser, wait_for_paint
 
+from . import test_home_edit_ui as home_ui
 from .hold_pages import HOLD_PAGES
 
 # Records hold events and anything that would post, so a cancelled hold can be
@@ -108,8 +109,9 @@ window.fetch = function (url, opts) {
 # Settings' "Unsaved changes" bar is showing.
 BAR_UP = "return document.getElementById('hst-dirty').classList.contains('on')"
 
-# Every state the button shows, kept across the page change that may follow.
-STATES = """
+# Every state the button shows, kept across the page change that may follow. A log of every
+# change, read afterwards, not a state read at a moment the test picks (test_selenium_hold_lint).
+HOLD_LOG = """
 const b = arguments[0];
 sessionStorage.setItem('holdlog', '[]');
 new MutationObserver(function () {
@@ -271,19 +273,22 @@ class HoldCancelTests(SeleniumTestCase):
         ms = int(btn.get_attribute("data-hold-ms") or (1500 if btn.get_attribute("data-hold-variant") == "compact" else 3000))
         return btn, x, y, ms
 
-    def touch(self, kind, x=None, y=None):
-        points = [] if kind in ("touchEnd", "touchCancel") else [{"x": x, "y": y}]
-        self.browser.execute_cdp_cmd("Input.dispatchTouchEvent", {"type": kind, "touchPoints": points})
+    # Presses go through the home screen tests' guarded helpers, which wait for the hold button
+    # under the press point to take presses (test_selenium_hold_lint allows no other).
+    arm_if_hold = home_ui.HomeEditUiTest.arm_if_hold
+    wait_armed = home_ui.HomeEditUiTest.wait_armed
+    press_down = home_ui.HomeEditUiTest.press_down
+    touch = home_ui.HomeEditUiTest.touch
 
     def assert_holding(self, btn):
-        time.sleep(0.35)
-        self.assertEqual(btn.get_attribute("data-hold"), "holding", "the hold never started")
+        WebDriverWait(self.browser, 1, poll_frequency=0.05).until(
+            lambda d: btn.get_attribute("data-hold") == "holding", "the hold never started")
 
     def assert_cancelled(self, btn, ms, acted, reasons):
+        self.wait_state(btn, "idle", timeout=2)
         time.sleep(ms / 1000 + 0.6)  # well past the hold time: a hold that wasn't cancelled has fired
         log = self.browser.execute_script("return window.__holdLog")
         kinds = [k for k, _ in log]
-        self.assertEqual(btn.get_attribute("data-hold"), "idle")
         self.assertIn("bdh:holdstart", kinds)
         self.assertNotIn("bdh:hold", kinds)
         self.assertIn([k for k in log if k[0] == "bdh:holdcancel"][0][1], reasons)
@@ -298,7 +303,7 @@ class HoldCancelTests(SeleniumTestCase):
             self.touch("touchStart", x, y)
             self.assert_holding(btn)
             self.touch("touchMove", x + 6, y)  # inside the slop: still holding
-            self.assertEqual(btn.get_attribute("data-hold"), "holding")
+            self.assertNotIn("bdh:holdcancel", [k for k, _ in self.js("return window.__holdLog")])
             # Well past the 16 px slop below the button (a wide button can't be left sideways).
             self.touch("touchMove", x, y + btn.rect["height"] / 2 + 40)
             self.touch("touchEnd")
@@ -317,7 +322,7 @@ class HoldCancelTests(SeleniumTestCase):
     def test_mouse_sliding_off_cancels_every_hold(self):
         def check(name, path, selector, acted):
             btn, x, y, ms = self.open(path, selector, touch=False)
-            ActionChains(self.browser).move_to_element(btn).click_and_hold().perform()
+            self.press_down(btn)
             self.assert_holding(btn)
             ActionChains(self.browser).move_by_offset(0, 80).perform()
             ActionChains(self.browser).release().perform()
@@ -558,7 +563,7 @@ class HoldCancelTests(SeleniumTestCase):
                 btn, x, y, ms = self.open(url, "#ap-uninstall-btn")
                 self.js("document.querySelector('.ap-purge').click()")
                 self.assertTrue(self.js("return document.querySelector('[name=purge]').checked"))
-                self.js(STATES, btn)
+                self.js(HOLD_LOG, btn)
                 if answer != "hub":
                     self.js(GATE + "document.getElementById('ap-uninstall').dataset.waitMs = '600';")
                 if answer == "gone":
