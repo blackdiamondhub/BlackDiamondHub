@@ -20,6 +20,9 @@ SPEAKERS = replace(_SPEAKERS, tiles=tuple(replace(t, icon="android-chrome-192x19
 NEWAPP = PluginSpec(id="newapp", app="newapp", tiles=(
     Tile(title="New", url_name="hub_settings_apps", icon="android-chrome-192x192.png", section="more"),))
 NEW_ID = "newapp:hub_settings_apps"
+# A new hold button ignores presses for ARM_AFTER (300 ms, hub/static/hub/hold.js); wait this long
+# after it appears before pressing it.
+HOLD_ARMS_AFTER = 0.4
 from hub_settings.models import AppSetting
 from tests.selenium_helpers import SeleniumTestCase, login_via_browser, wait_for_paint
 
@@ -288,6 +291,9 @@ class HomeEditUiTest(SeleniumTestCase):
             button = self.browser.find_element(By.CSS_SELECTOR, ".he-menu .bdh-hold")
             style = "const s = getComputedStyle(arguments[0]); return [s.color, s.borderTopColor, s.backgroundColor];"
             self.assertEqual(self.js(style, button)[:2], ["rgb(254, 202, 202)", "rgb(248, 113, 113)"])
+            # hold.js ignores presses in the button's first 300 ms (ARM_AFTER); on a fast runner
+            # the checks above can take less than that, and the press would then do nothing.
+            time.sleep(HOLD_ARMS_AFTER)
             ActionChains(self.browser).move_to_element(button).click_and_hold().pause(0.3).perform()
             self.assertRegex(button.text.strip(), "^Keep holding\u2026 [12]$")
             # ... and while it is held (it goes once the uninstall has started: see the POST test).
@@ -587,7 +593,7 @@ class HomeEditUiTest(SeleniumTestCase):
         button = WebDriverWait(self.browser, 5).until(
             lambda d: d.find_elements(By.CSS_SELECTOR, ".he-menu .bdh-hold"))[0]
         note = self.browser.find_element(By.CSS_SELECTOR, ".he-menu .he-note")
-        time.sleep(0.4)
+        time.sleep(HOLD_ARMS_AFTER)
         self.assertEqual(posts(), 0)
         # A hold let go early is a cancel.
         self.press(button, 0.6)
@@ -618,7 +624,7 @@ class HomeEditUiTest(SeleniumTestCase):
             WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
             self.js(SPY)
             button, note = self.uninstall_panel()
-            time.sleep(0.4)
+            time.sleep(HOLD_ARMS_AFTER)
             self.press(button, 1.9)
             WebDriverWait(self.browser, 5, poll_frequency=0.05).until(lambda d: state(button) == "ok")
             self.assertFalse(note.is_displayed(), "the keep-data note shows after an uninstall")
@@ -898,7 +904,7 @@ class HomeEditUiTest(SeleniumTestCase):
         posts = lambda: self.js("return window.__posts.filter(u => u.includes('/uninstall/')).length")  # noqa: E731
         state = lambda b: b.get_attribute("data-state")  # noqa: E731
         button, note = self.uninstall_panel()
-        time.sleep(0.4)
+        time.sleep(HOLD_ARMS_AFTER)
         self.press(button, 1.9)
         WebDriverWait(self.browser, 3).until(lambda d: posts() == 1)
         # Closed while it runs (Escape, then a tap outside), and opened again each time.
@@ -910,7 +916,7 @@ class HomeEditUiTest(SeleniumTestCase):
                         " {bubbles: true, pointerId: 77}))")
             WebDriverWait(self.browser, 3).until(lambda d: not d.find_elements(By.CSS_SELECTOR, ".he-menu"))
             button, note = self.uninstall_panel()
-            time.sleep(0.4)
+            time.sleep(HOLD_ARMS_AFTER)
             self.assertEqual(state(button), "pending", f"reopened after {close}: not shown as uninstalling")
             self.assertFalse(note.is_displayed(), "the keep-data note shows while uninstalling")
             self.press(button, 1.9)
@@ -932,7 +938,7 @@ class HomeEditUiTest(SeleniumTestCase):
         WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
         self.js(GATE)
         button, _ = self.uninstall_panel()
-        time.sleep(0.4)
+        time.sleep(HOLD_ARMS_AFTER)
         self.press(button, 1.9)
         WebDriverWait(self.browser, 3).until(lambda d: d.execute_script("return window.__posts.length") == 1)
         ActionChains(self.browser).send_keys("\ue00c").perform()
