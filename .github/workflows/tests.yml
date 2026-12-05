@@ -111,98 +111,38 @@ jobs:
         DB_PASSWORD: postgres
       run: python manage.py hub_smoke
 
+  # The Selenium suite runs as 3 shards in parallel (#515); see
+  # selenium-shard.yml and tests/selenium_shards.py.
+  selenium-1:
+    uses: ./.github/workflows/selenium-shard.yml
+    with: {shard: 1, of: 3}
+  selenium-2:
+    uses: ./.github/workflows/selenium-shard.yml
+    with: {shard: 2, of: 3}
+  selenium-3:
+    uses: ./.github/workflows/selenium-shard.yml
+    with: {shard: 3, of: 3}
+
+  # The required check. Green only when every shard succeeded: a failed,
+  # cancelled or skipped shard fails it.
   selenium-tests:
+    if: always()
+    needs: [selenium-1, selenium-2, selenium-3]
     runs-on: ubuntu-22.04
-
-    services:
-      postgres:
-        image: postgres:13
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
+    timeout-minutes: 5
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v7
-
-    - name: Set up Python
-      uses: actions/setup-python@v7
-      with:
-        python-version: '3.12'
-
-    - name: Start go2rtc
-      run: |
-        mkdir -p /tmp/go2rtc
-        printf 'api:\n  listen: ":1984"\n  origin: "*"\nwebrtc:\n  listen: ":8555"\n' > /tmp/go2rtc/go2rtc.yaml
-        docker run -d --name go2rtc \
-          -p 1984:1984 -p 8555:8555 \
-          -v /tmp/go2rtc:/config \
-          alexxit/go2rtc
-        for i in $(seq 1 30); do
-          if curl -sf http://localhost:1984/api/streams > /dev/null 2>&1; then
-            echo "go2rtc is ready"
-            break
-          fi
-          echo "Waiting for go2rtc... ($i)"
-          sleep 1
-        done
-
-    - name: Install Chrome and ChromeDriver
-      timeout-minutes: 8
-      run: |
-          sudo apt-get update
-          sudo apt-get install -y wget unzip xvfb libxi6 libgconf-2-4
-          wget -q -O - https://dl.google.com/linux/linux_signing_key.pub | sudo apt-key add -
-          sudo sh -c 'echo "deb [arch=amd64] http://dl.google.com/linux/chrome/deb/ stable main" >> /etc/apt/sources.list.d/google-chrome.list'
-          sudo apt-get update
-          # Install Google Chrome
-          sudo apt-get install -y google-chrome-stable
-          # Fetch the installed Chrome version
-          CHROME_VERSION=$(google-chrome --version | grep -oP '\d+\.\d+\.\d+')
-          # Fetch the matching ChromeDriver version from the JSON file
-          CHROMEDRIVER_VERSION=$(curl -s https://googlechromelabs.github.io/chrome-for-testing/known-good-versions-with-downloads.json | jq -r --arg CHROME_VERSION "$CHROME_VERSION" '.versions[] | select(.version | startswith($CHROME_VERSION)) | .downloads.chromedriver[] | select(.platform == "linux64").url')
-          # Download and install ChromeDriver
-          wget -N $CHROMEDRIVER_VERSION -P ~/
-          unzip ~/chromedriver-linux64.zip -d ~/
-          sudo mv -f ~/chromedriver-linux64/chromedriver /usr/local/bin/chromedriver
-          sudo chown root:root /usr/local/bin/chromedriver
-          sudo chmod 0755 /usr/local/bin/chromedriver
-          # Install libzbar shared library
-          sudo apt-get install libzbar0
-
-    - name: Install Python dependencies
-      timeout-minutes: 8
-      run: |
-          pip install --upgrade pip
-          pip install -r requirements.txt
-          sh docker/install_apps.sh sunpeaks
-
-    - name: Run Selenium Tests
-      timeout-minutes: 15
-      run: python manage.py test --tag=selenium -v 2
+    - name: Every shard passed
       env:
-        DATABASE_URL: postgres://postgres:postgres@localhost:5432/test_db
-        ALLOWED_HOSTS: localhost
-        DJANGO_SECRET_KEY: ci-test-only
-        DB_NAME: test_db
-        DB_HOST: localhost
-        DB_USER: postgres
-        DB_PASSWORD: postgres
-        GO2RTC_URL: http://localhost:1984
-
-    - name: Upload screenshot on failure
-      if: failure()
-      uses: actions/upload-artifact@v7
-      with:
-        name: test-screenshot
-        path: "**/*.png"
-
+        SHARD_1: ${{ needs.selenium-1.result }}
+        SHARD_2: ${{ needs.selenium-2.result }}
+        SHARD_3: ${{ needs.selenium-3.result }}
+      run: |
+        failed=0
+        for result in "$SHARD_1" "$SHARD_2" "$SHARD_3"; do
+          echo "shard: ${result:-<none>}"
+          [ "$result" = success ] || failed=1
+        done
+        exit $failed
   image-smoke-test:
     # Build the production image and boot it the way homehub does:
     # entrypoint backup + migrate, Daphne, WhiteNoise static, health check.
