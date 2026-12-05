@@ -10,17 +10,21 @@ Error and other standalone pages don't extend base.html, so they get no
 marker; they are scanned as the kiosk sees them instead. Phones and browsers
 keep the blur.
 """
+import json
 import logging
+import re
 from unittest import mock
 
 from django.contrib.auth.models import User
 from django.core.exceptions import PermissionDenied, SuspiciousOperation
 from django.test import TestCase, override_settings, tag
 from django.urls import path, reverse
+from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
+from BlackDiamondHub import views as hub_views
 from BlackDiamondHub.urls import urlpatterns as hub_urlpatterns
 from display.views import kiosk_tint
 from hub import feedback as hub_feedback
@@ -84,6 +88,91 @@ def set_theme(tiles, dim=None):
     AppSetting.objects.update_or_create(app_id="display", key="home_tiles", defaults={"value": tiles})
     if dim is not None:
         AppSetting.objects.update_or_create(app_id="display", key="home_dim", defaults={"value": dim})
+
+
+RGBA = re.compile(r"rgba?\([^)]*\)|color\(srgb[^)]*\)")
+
+
+def parse_color(css):
+    """(r, g, b, a) from a computed ``rgb()``, ``rgba()`` or ``color(srgb ...)``."""
+    parts = [float(x) for x in re.findall(r"[\d.]+", css)]
+    if css.startswith("color("):
+        parts = [x * 255 for x in parts[:3]] + parts[3:]
+    return (parts + [1.0])[:4]
+
+
+def blend(under, over):
+    """``over`` (r, g, b, a) composited on the opaque ``under`` (r, g, b)."""
+    return [u * (1 - over[3]) + o * over[3] for u, o in zip(under, over[:3])]
+
+
+def _tile(plugin, title, size, subtitle=""):
+    return {"kind": "app", "id": plugin, "plugin": plugin, "title": title, "subtitle": subtitle,
+            "url": "/", "icon": "", "size": size}
+
+
+# The home page fixture: a tile for each kind of status text.
+HOME_TILES = [("main", "In the home", [
+    _tile("calendar", "Calendar", "l"),      # rows on chips, one dimmed, and a count
+    _tile("speakers", "Speakers", "l"),      # rows on chips and "1 playing"
+    _tile("doors", "Doors", "m"),            # the first row (no chip) and a "+1" badge
+    _tile("weather", "Weather", "l"),        # readings: big, sub and minis on chips
+    _tile("heat", "Heat", "m"),              # an "on" subtitle in the accent
+    _tile("notes", "Notes", "m", "Two new"),  # a plain subtitle on the tint
+]), ("more", "More", [_tile("music", "Music", "m", "Idle")])]
+HOME_DATA = {
+    "refreshing": False, "grouped": True,
+    "shortcuts": [{"plugin": "lights", "app": "Lights", "id": "on", "title": "Lights on", "icon": "fas fa-bolt",
+                   "order": 0, "pinned": False}],
+    "status": {
+        "calendar": {"level": "on", "text": "3 today", "actions": [], "rows": [
+            {"id": "a", "title": "Ski lesson", "detail": "9:00 – 11:00 · Sundance", "actions": []},
+            {"id": "b", "title": "Dinner at the lodge", "detail": "6:30 pm", "actions": []},
+            {"id": "c", "title": "Hot tub service", "detail": "Done", "dimmed": True, "actions": []}]},
+        "speakers": {"level": "on", "text": "1 playing", "actions": [], "rows": [
+            {"id": "k", "title": "Kitchen", "detail": "Playing · Bon Iver", "actions": []},
+            {"id": "l", "title": "Living room", "detail": "Paused", "dimmed": True, "actions": []}]},
+        "doors": {"level": "off", "text": "2 locked", "actions": [], "rows": [
+            {"id": "f", "title": "Front door", "detail": "Locked", "actions": []},
+            {"id": "g", "title": "Garage", "detail": "Locked", "actions": []}]},
+        "weather": {"level": "off", "text": "Snow", "readings": [
+            {"value": "-5", "unit": "C", "label": "Summit"}, {"value": "2", "unit": "C", "label": "Village"},
+            {"value": "0", "unit": "C", "label": "Mid"}]},
+        "heat": {"level": "on", "text": "Heating to 21°"},
+    },
+}
+
+# Each visible text in a tile: its colour and the layers under it, from the
+# tile down (background colours, gradient stops, inset shadows that cover the
+# whole box). Elements hidden by display:none or zero size are skipped.
+TEXT_LAYERS = """
+    const tile = arguments[0], out = [];
+    const walker = document.createTreeWalker(tile, NodeFilter.SHOW_TEXT);
+    const seen = new Set();
+    while (walker.nextNode()) {
+        const node = walker.currentNode, el = node.parentElement;
+        if (!node.textContent.trim() || seen.has(el)) continue;
+        seen.add(el);
+        if (!el.getClientRects().length || el.closest('[aria-hidden="true"]')) continue;
+        const chain = [];
+        for (let n = el; n; n = n.parentElement) { chain.unshift(n); if (n === tile) break; }
+        const layers = chain.map(n => {
+            const s = getComputedStyle(n), colors = [];
+            const img = s.backgroundImage;
+            const stops = img.includes('gradient')
+                ? (img.match(/rgba?\\([^)]*\\)|color\\(srgb[^)]*\\)/g) || []) : [];
+            colors.push(s.backgroundColor);
+            for (const m of s.boxShadow.matchAll(/(rgba?\\([^)]*\\)|color\\(srgb[^)]*\\))([^,]*)/g)) {
+                const px = (m[2].match(/-?[\\d.]+px/g) || []).map(parseFloat);
+                if (m[2].includes('inset') && (px[3] || 0) >= 100) colors.push(m[1]);
+            }
+            return {stops: stops, colors: colors};
+        });
+        out.push({text: node.textContent.trim().slice(0, 40), cls: el.className,
+                  color: getComputedStyle(el).color, layers: layers});
+    }
+    return out;
+"""
 
 
 def srgb_luminance(rgb):
@@ -190,7 +279,18 @@ class KioskNoBlurTest(SeleniumTestCase):
             self.assertTrue(self.browser.find_elements(By.CSS_SELECTOR, f"body.tiles-{tiles}"), tiles)
             self.assertEqual(self.blurred(), [], tiles)
 
+    def with_home_fixture(self):
+        """Tiles with every kind of text a status can put on them (rows on
+        chips, a count, a badge, readings on minis, an "on" subtitle) and a
+        quick-action group, so none of them can silently go missing."""
+        patcher = mock.patch.object(hub_views, "tiles_for_mode", lambda mode, **kw: json.loads(json.dumps(HOME_TILES)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch("hub.status.home_data", lambda mode, timeout=None: json.loads(json.dumps(HOME_DATA)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
     def test_home_tiles_are_tinted_and_keep_their_shadows(self):
+        self.with_home_fixture()
         for dim in (0, 45):
             k = kiosk_tint(dim)
             glass = f"rgba(12, 18, 30, {float(k['dark'])})"
@@ -204,8 +304,7 @@ class KioskNoBlurTest(SeleniumTestCase):
                         "const e = document.querySelector(arguments[0]); if (!e) return null;"
                         "const s = getComputedStyle(e); return [s.backgroundImage + ' ' + s.backgroundColor, s.boxShadow];",
                         sel)
-                    if found is None:
-                        continue
+                    self.assertIsNotNone(found, f"{sel} isn't on the page ({tiles}, dim {dim})")
                     bg, shadow = found
                     self.assertIn(tint, bg, (dim, tiles, sel))
                     self.assertIn("rgba(0, 0, 0, 0.25) 0px 8px 24px", shadow, (dim, tiles, sel))
@@ -214,6 +313,87 @@ class KioskNoBlurTest(SeleniumTestCase):
                 want = "0.85" if tiles == "dark" else str(float(k["nav"]))
                 self.assertEqual(navbar, f"rgba(13, 20, 32, {want})", (dim, tiles))
 
+    def worst_contrast(self, tile, dim):
+        """The lowest contrast of any visible text in the tile over a pure
+        white picture under the home dim (the white control), as
+        (ratio, text, class). Each text is blended down through every layer
+        from the tile to it: background colours, a gradient's most
+        see-through stop and full-cover inset shadows."""
+        worst = None
+        texts = self.browser.execute_script(TEXT_LAYERS, tile)
+        self.assertTrue(texts, "no text in the tile")
+        for item in texts:
+            bg = [255 * (1 - dim / 100)] * 3
+            for layer in item["layers"]:
+                stops = [parse_color(x) for x in layer["stops"]]
+                fills = [min(stops, key=lambda c: c[3])] if stops else []
+                fills += [parse_color(x) for x in layer["colors"]]
+                for c in fills:
+                    bg = blend(bg, c)
+            ratio = (srgb_luminance(parse_color(item["color"])[:3]) + 0.05) / (srgb_luminance(bg) + 0.05)
+            if worst is None or ratio < worst[0]:
+                worst = (round(ratio, 2), item["text"], item["cls"], [round(x) for x in bg], item["color"],
+                         [layer["stops"] + layer["colors"] for layer in item["layers"]])
+        return worst
+
+    def park_pointer(self):
+        # The pointer stays where the last page left it: park it on the navbar.
+        ActionChains(self.browser).move_to_element(self.browser.find_element(By.CSS_SELECTOR, ".navbar")).perform()
+
+    def test_text_on_tiles_and_chips_reaches_4_5_to_1(self):
+        """Over a white picture, every text in a glass tile (on the tint, on a
+        row or reading chip, accent text) by day and night, at rest, touched
+        and focused; focus also draws a ring outside the tile."""
+        self.with_home_fixture()
+        for dim in (0, 20, 30, 45, 80):
+            for tiles in ("crystal", "clear", "frosted", "dark"):
+                set_theme(tiles, dim)
+                self.open("/")
+                self.park_pointer()
+                missing = self.browser.execute_script(
+                    "return ['.hub-row', '.hub-rows-count', '.hub-rows-badge', '.hub-wx-mini div',"
+                    " '.hub-tile-sub.lvl-on'].filter(s => !document.querySelector('a.hub-tile ' + s))")
+                self.assertEqual(missing, [], "fixture text missing")
+                cells = self.browser.find_elements(By.CSS_SELECTOR, "a.hub-tile")
+                for night in (False, True):
+                    self.browser.execute_script("document.body.classList.toggle('theme-night', arguments[0])", night)
+                    for tile in cells:
+                        where = (tiles, dim, "night" if night else "day", tile.get_attribute("data-plugin"))
+                        rest = self.worst_contrast(tile, dim)
+                        self.assertGreaterEqual(rest[0], 4.5, where + ("rest",) + rest)
+                        if dim not in (0, 45):
+                            continue
+                        self.browser.execute_script("arguments[0].focus()", tile)
+                        self.assertTrue(self.browser.execute_script(
+                            "return arguments[0].matches(':focus-visible')", tile), where)
+                        ring = self.browser.execute_script(
+                            "const c = getComputedStyle(arguments[0]);"
+                            "return [c.outlineStyle, parseFloat(c.outlineWidth), parseFloat(c.outlineOffset)]", tile)
+                        self.assertEqual(ring[0], "solid", where)
+                        self.assertGreaterEqual(ring[1], 2, where)
+                        self.assertGreaterEqual(ring[2], 0, where)
+                        focused = self.worst_contrast(tile, dim)
+                        self.assertGreaterEqual(focused[0], max(4.5, rest[0] - 0.01), where + ("focus",) + focused)
+                        self.browser.execute_script("arguments[0].blur()", tile)
+                        ActionChains(self.browser).move_to_element(tile).perform()
+                        self.assertTrue(self.browser.execute_script("return arguments[0].matches(':hover')", tile), where)
+                        hovered = self.worst_contrast(tile, dim)
+                        self.assertGreaterEqual(hovered[0], max(4.5, rest[0] - 0.01), where + ("hover",) + hovered)
+                        self.park_pointer()
+
+    def test_accent_text_is_lighter_but_borders_and_controls_keep_the_accent(self):
+        self.with_home_fixture()
+        set_theme("clear", 45)
+        self.open("/")
+        for night, text, acc in ((False, "rgb(181, 221, 255)", "rgb(91, 164, 230)"),
+                                 (True, "rgb(255, 211, 163)", "rgb(242, 166, 90)")):
+            self.browser.execute_script("document.body.classList.toggle('theme-night', arguments[0])", night)
+            got = self.browser.execute_script(
+                "const c = s => getComputedStyle(document.querySelector(s));"
+                "return [c('a.hub-tile .hub-rows-count').color, c('a.hub-tile .hub-tile-sub.lvl-on').color,"
+                " c('a.hub-tile .hub-rows-badge').color, c('a.hub-tile.has-rows').borderTopColor,"
+                " c('.hub-quick-btn i').color]")
+            self.assertEqual(got, [text, text, text, acc, acc], night)
     def test_signed_in_menu_and_settings(self):
         login_via_browser(self.browser, self.live_server_url, "stefan")
         set_theme("frosted")

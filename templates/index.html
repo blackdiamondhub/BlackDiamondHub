@@ -180,7 +180,7 @@
     /* .hub-rows prefix: outrank the tile-icon sizes (.hub-tile-l img etc). */
     .hub-rows .hub-rows-head img { width: 28px; height: 28px; margin: 0; }
     .hub-rows-count { margin-left: auto; font-size: 15px; font-weight: 400; color: var(--acc); white-space: nowrap; }
-    .hub-row { display: flex; align-items: center; gap: 12px; min-height: 0; padding: 8px 10px; background: var(--card2); border-radius: 14px; }
+    .hub-row { display: flex; align-items: center; gap: 12px; min-height: 0; padding: 8px 10px; background: var(--chip, var(--card2)); box-shadow: var(--chip-edge, none); border-radius: 14px; }
     .hub-rows .hub-row-art { flex: none; margin: 0; width: 58px; height: 58px; border-radius: 10px; object-fit: cover; background: var(--line); }
     .hub-row-txt { flex: 1; min-width: 0; }
     .hub-row-title, .hub-row-detail { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -205,7 +205,7 @@
     .hub-act.is-error { background: #c0392b; color: #fff; }
     .hub-rows-more { margin-top: auto; text-align: center; color: var(--mut); font-size: 15px; }
     .hub-rows-m { justify-content: center; padding: 0 16px; }
-    .hub-rows-m .hub-row { background: transparent; padding: 0; }
+    .hub-rows-m .hub-row { background: transparent; box-shadow: none; padding: 0; }
     .hub-rows-m .hub-row-art { width: 86px; height: 86px; border-radius: 14px; }
     .hub-rows-m .hub-row-title { font-size: 20px; }
     .hub-rows-m .hub-row-detail { font-size: 16px; }
@@ -236,7 +236,7 @@
     .hub-wx-sub { font-size: 19px; color: var(--mut); margin-top: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .hub-wx-sub .elevation { font-size: inherit; color: inherit; margin: 0; }
     .hub-wx-mini { display: flex; gap: 10px; margin-top: 14px; }
-    .hub-wx-mini div { flex: 1; min-width: 0; background: var(--card2); border-radius: 10px; padding: 8px 10px; font-size: 15px; color: var(--mut); }
+    .hub-wx-mini div { flex: 1; min-width: 0; background: var(--chip, var(--card2)); box-shadow: var(--chip-edge, none); border-radius: 10px; padding: 8px 10px; font-size: 15px; color: var(--mut); }
     .hub-wx-mini span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .hub-wx-mini .temperature { display: block; font-size: 24px; font-weight: 600; color: var(--fg); }
     .hub-tile-m .hub-wx-in, .hub-tile-s .hub-wx-in { padding: 14px 20px; }
@@ -266,7 +266,7 @@
     .hub-card-alerts { list-style: none; margin: 0; padding: 0; font-size: 17px; color: #f0b429; }
     .hub-card-alerts li { display: flex; align-items: center; gap: 10px; padding: 2px 0; margin: 0; min-width: 0; }
     .hub-card-readings { display: flex; gap: 10px; margin-top: auto; }
-    .hub-reading { flex: 1; min-width: 0; background: var(--card2); border-radius: 14px; padding: 8px 12px; text-align: center; }
+    .hub-reading { flex: 1; min-width: 0; background: var(--chip, var(--card2)); box-shadow: var(--chip-edge, none); border-radius: 14px; padding: 8px 12px; text-align: center; }
     .hub-reading .hub-reading-value { display: block; font-size: 28px; font-weight: 600; color: var(--fg); white-space: nowrap; }
     .hub-reading-label { display: block; font-size: 14px; color: var(--mut); text-transform: uppercase; letter-spacing: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .hub-card-go { position: absolute; top: 24px; right: 22px; color: var(--mut); font-size: 22px; }
@@ -505,6 +505,29 @@
     html.bdh-kiosk body.hub-home:not(.tiles-solid) .navbar.bg-dark { background: rgba(13, 20, 32, {{ k.nav }}) !important; }
     html.bdh-kiosk body.hub-home.tiles-dark .navbar.bg-dark { background: rgba(13, 20, 32, .85) !important; }
     {% endwith %}
+    /* Text chips inside tiles (calendar and speaker rows, weather minis, lodge
+       readings) darken the tint instead of lightening it, and accent-coloured
+       text gets a lighter accent; borders and controls keep the normal one. */
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) {
+        --chip: rgba(0, 0, 0, .10); --chip-edge: inset 0 0 0 1px rgba(255, 255, 255, .08); --acc-text: #b5ddff;
+    }
+    html.bdh-kiosk body.hub-home.theme-night:not(.tiles-solid) { --acc-text: #ffd3a3; }
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-cell .hub-tile-sub.lvl-on,
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-cell .hub-rows-count,
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-cell .hub-rows-badge,
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-card.lvl-on .hub-card-main h1 { color: var(--acc-text); }
+    /* A touched or focused tile darkens rather than lightens, so its text
+       keeps the tint's contrast; focus also gets a ring outside the tile. */
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-tile:hover,
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-tile:focus-visible,
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) a.hub-card:hover,
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) a.hub-card:focus-visible {
+        box-shadow: inset 0 0 0 999px rgba(0, 0, 0, .14), 0 8px 24px rgba(0, 0, 0, .25);
+    }
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-tile:focus-visible,
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) a.hub-card:focus-visible {
+        outline: 3px solid var(--acc); outline-offset: 3px;
+    }
 </style>
 {% endblock %}
 
