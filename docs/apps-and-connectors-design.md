@@ -1,8 +1,11 @@
 # BDH apps and connectors: capabilities, control, bridges and egress — design v2
 
-Status: draft (v2, 2026-12-03). v1 came from a design discussion with Stefan; v2 follows three
-reviews by claude-opus-5.5 (security, architecture, operations/DX), summarised in §16. Not yet
-implemented.
+Status: v2.1 (2026-12-05). v1 came from a design discussion with Stefan; v2 follows three
+reviews by claude-opus-5.5 (security, architecture, operations/DX), summarised in §16. v2.1
+refreshes it against what shipped since: milestone 1 (#459), guest visibility and principals
+(#469), app data sharing ([app-data-sharing-design.md](app-data-sharing-design.md), #465), and
+the guest/admin role names (SDK 0.59; "staff" in v2 now reads "admin"). Milestones 2 and 4 are
+being planned (§14).
 Author: Stefan.
 Companion to [appliances-design.md](appliances-design.md) (v3). Where the two disagree, this
 document wins; §13 lists exactly which parts of v3 it changes.
@@ -73,7 +76,7 @@ Non-goals (v2)
 | **Binding** | The approved link from an appliance to the connector install serving it, with its sources (§4.2). Replaceable. |
 | **Contract** | A versioned schema in the hub-owned registry: a base type (`water_heater/1`) or a namespaced extension (`gemstone.lights/1`). |
 | **Transport** | How a validated command reaches the device: a bridge, or the connector's own `execute`. |
-| **Principal** | Who a command is for: a person (staff, guest screen, voice session) or the hub itself (plan, safety). Never an app on its own (§5.2). |
+| **Principal** | Who a command is for: a person (admin, guest screen, voice session) or the hub itself (plan, safety). Never an app on its own (§5.2). |
 
 ## 4. The model: capabilities, not kinds
 
@@ -130,8 +133,8 @@ Every command goes through one pipeline in the hub, whichever surface asked. It 
 2. **Validate against the contract:** the control exists, the value is in range or in the
    appliance's current allowed set (dynamic enums, §6.3), and the rate limit allows it.
    - **Rate limits are per contract and per principal class.** A dimmer or pattern control
-     needs far more than v3's ≤6/hour; a guest screen can't exhaust staff's or the plan's
-     budget; staff can override.
+     needs far more than v3's ≤6/hour; a guest screen can't exhaust admin's or the plan's
+     budget; admin can override.
 3. **Policy:** the principal's grants; guest rules and screen confirmation (replacing per-app
    gates such as petkit's `DeviceGate`); trust tier (§9); appliance locks (local override,
    lockout, sensitive types).
@@ -147,7 +150,7 @@ Every command goes through one pipeline in the hub, whichever surface asked. It 
 ### 5.2 Principals and identity
 
 The broker must never trust an identity an app asserts. Today the hub → app identity headers
-are HMAC-signed with the app's own token (bdh_sdk/identity.py), so an app could mint "staff"
+are HMAC-signed with the app's own token (bdh_sdk/identity.py), so an app could mint "admin"
 headers for itself.
 
 - **Principal tickets:** when the hub proxies a person's request to an app, it also issues a
@@ -159,6 +162,16 @@ headers for itself.
   only `learned` intents within its `appliances.intent` grant (v3 §10.2), never admin or guest
   authority.
 - The built-in Appliances app gets no exception.
+- **Reuse #469's principal resolution.** Since #469 the hub resolves the principal fresh at
+  ingress: `admin` means an active admin user signed in right now (on a wall screen, only while
+  its lease holds), everything else is `guest`. Tickets carry that resolved principal and the
+  broker re-resolves it on use; there is no second notion of who is admin.
+- **Single-use doesn't suit sliders.** A ticket is valid for one operation class for a short
+  window (seconds) and a bounded number of commands, not one command, so a dimmer drag is one
+  ticket.
+- **Guest control needs sharing.** A guest principal may control an appliance only when its
+  connector is shared with guests (#469 visibility); `appliances.read` grants follow the same
+  rule as data shares (`reads:`, [app-data-sharing-design.md](app-data-sharing-design.md)).
 
 ### 5.3 Transport: bridge-sourced
 
@@ -203,7 +216,7 @@ transport rule fixes that. What we actually have:
    log. It raises a signal only when:
    - the contract marks the control `alert_external=True` (default on for sensitive
      contracts, off for lights and feeders), or
-   - the appliance is set to "BDH only" by staff, and the house is unoccupied per the plan.
+   - the appliance is set to "BDH only" by admin, and the house is unoccupied per the plan.
    Connectors can label their vendor's own schedules so they're never classed as external.
    This catches people, wall switches and vendor apps; it does **not** catch a connector
    lying about its own readback (layer 2 does what it can there).
@@ -254,7 +267,7 @@ bdh-app-gemstone/
 ### 6.3 Contracts and extensions
 
 - **Hub-owned contract registry.** Base types ship with the SDK. Extensions are published by
-  connectors but stored and versioned in the hub when the connector is installed, and **staff
+  connectors but stored and versioned in the hub when the connector is installed, and **admin
   review the schema** at install (shown with the permissions).
 - **Namespaces belong to a catalog app id** (`gemstone.*` only from the `gemstone` app).
 - **Extensions inherit their base type's sensitivity.** A lock can't be laundered as
@@ -285,7 +298,7 @@ Extends v3 §10.2:
 
 | Grant | Allows |
 |---|---|
-| `appliances.read:<contract\|*>` | current values, freshness, verdicts, identity (staff projection only with a staff ticket) |
+| `appliances.read:<contract\|*>` | current values, freshness, verdicts, identity (admin projection only with a admin ticket) |
 | `appliances.history:<contract>` | history (implies read) |
 | `appliances.control:<contract>[.<control\|*>]` | submit commands **with a principal ticket**; the hub still applies policy |
 | `appliances.intent:<contract>.<control\|*>` | unchanged: `learned` (later `guest`) intents |
@@ -340,7 +353,8 @@ bypass.
   versions of an app, so rotating CDN and regional hostnames don't look new.
 - **App admin page:** "Talks to" (domains, hosts, last seen, volume).
 - **Promotion gate:** each beta's egress diff (domains new to that app) is shown on the catalog
-  promotion. A beta isn't promoted to stable until its diff has been reviewed on the beta hub.
+  promotion. A beta isn't promoted to stable until its diff has been reviewed on Mercer Island
+(the soak hub; both hubs currently follow the beta channel).
 - **At runtime**, a domain new to the app raises a calm `check`, including inside the window
   after an install or update. A CONNECT host and SNI that don't match is always a `check`.
 - **The Inspector** reviews the report on a schedule and after every update. Hostnames are
@@ -442,7 +456,7 @@ The broker is request/response (~20 ms per call). Bridges need a stream:
   in-hub worker (`APPLIANCES_WORKER`) stays for at least one stable release after the bridge
   is promoted.
 - **Debugging:** command and correlation ids at every hop; bridges are added to the MCP's
-  `mcp_log_apps` (they carry no guest content); a staff command-log view shows requested,
+  `mcp_log_apps` (they carry no guest content); a admin command-log view shows requested,
   dispatched, observed and outcome.
 
 ### 10.5 The rest of HA in the hub (later)
@@ -456,8 +470,10 @@ bridge, `ha.call` must check target entities, not just domain and service.
 
 ## 11. Memory
 
-New always-on memory against the 2 GB Sun Peaks budget (Sun Peaks used ~1.5 GB after the
-container cutover):
+Budgets are per site in `site.toml` `memory_budget`: **Sun Peaks 3072 MB, Mercer Island
+2048 MB** (v2 assumed 2 GB at Sun Peaks). Sun Peaks apps already sit near their budget (about
+3.1 GB of app limits on 2026-12-05), so each milestone re-measures both sites before and after.
+New always-on memory:
 
 | Item | Estimate |
 |---|---|
@@ -497,12 +513,12 @@ or asking Stefan about VM RAM.
   admin note.
 - **Automatic rebind only for the same catalog app id and publisher** (a reinstall or update of
   the same app). Anything else, including a different connector serving the same contract, is
-  **staff-approved rebinding** in Settings → Connectors with a diff (connector, publisher,
+  **admin-approved rebinding** in Settings → Connectors with a diff (connector, publisher,
   sources, mapping).
 - **Keys** are hub-assigned and unique per hub. Self-sourced connectors propose appliances
-  through a new `appliances.register` op; the hub creates them unapproved, visible to staff,
+  through a new `appliances.register` op; the hub creates them unapproved, visible to admin,
   and refuses any key colliding with an existing appliance, bound or not.
-- **A new connector doesn't see history from before its binding** unless staff grant it.
+- **A new connector doesn't see history from before its binding** unless admin grant it.
 - **History series** stay keyed as today (`appliance_key, sensor, kind, unit,
   mapping_version`); the binding is recorded as time intervals on the appliance, not in series
   identity, so rebinding doesn't fork series.
@@ -525,12 +541,14 @@ or asking Stefan about VM RAM.
 ## 14. Milestones (in value order)
 
 1. **`PROTECT` on `Appliance.install`, full removal** (shipped; §12.2).
-2. **Bindings:** additive `Binding`, unbound state, staff rebinding, explicit delete.
+2. **Bindings:** additive `Binding`, unbound state, admin rebinding, explicit delete.
+   *Planning (2026-12-05).*
 3. **Control for Rheem** (with v3 Beta 2): command pipeline over a **transport interface**
    with an in-hub adapter (so bridge dispatch isn't written twice), principal tickets, consumer
    broker ops and grants, per-contract rate limits, external-change classification.
 4. **Egress report** (gateway-only; can ship any time): authenticated rollups, eTLD+1
    baseline, SNI, DNS blocking test, OSV/`pip-audit` in the app template, promotion diff.
+   *Planning (2026-12-05), in parallel with 2.*
 5. **SDK model + gemstone/petkit** (one SDK release, one runtime pin bump): capabilities,
    `register`, `execute`, contract registry and extensions, `lights/1`, `pet_feeder/1`, the
    template and fake client.
@@ -543,6 +561,17 @@ or asking Stefan about VM RAM.
 
 ## 15. Open questions
 
+Decided by Stefan (2026-12-05):
+- **Control starts with Rheem.** Arctic gets a firmware write path later; until then the
+  `arctic` connector stays read-only.
+- **A fake Rheem device is required** for milestone 3: an ESPHome-protocol simulator, so CI
+  control tests never touch the real Sun Peaks water heater.
+
+Still open for Stefan:
+- **`ha.call` target checks** (§14 item 9) are a real gap today: an app with `ha.call:<domain.service>`
+  can target any entity. Pull this forward as a small standalone hub fix?
+
+Design:
 - Are the `lights/1` and `pet_feeder/1` base types small enough, and what goes in extensions?
 - Should the Appliances app stay an app if the memory budget is tight (§7.3, §11)?
 - Is `accepted`-then-pushed verification enough for the UI, or do some controls (feed now)
@@ -558,7 +587,7 @@ Three reviews of v1 (claude-opus-5.5): security (13 findings), architecture (15)
 - **Identity:** app-signed identity is forgeable; added hub-signed principal tickets and a
   restricted background policy (§5.2).
 - **Rebinding:** automatic rebind by key was a hijack path; now same app id/publisher only,
-  hub-assigned keys, staff-approved otherwise, no pre-binding history by default (§12).
+  hub-assigned keys, admin-approved otherwise, no pre-binding history by default (§12).
 - **Enforcement honesty:** self-sourced readback is connector-attested; external-change
   detection only catches other actors (§5.5).
 - **Alert fatigue:** external changes are recorded, not alerted, by default; egress compares by
