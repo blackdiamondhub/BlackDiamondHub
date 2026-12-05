@@ -221,7 +221,12 @@ def uninstall_api(request, app_id):
     except (services.ServiceError, supervisor.SupervisorError) as exc:
         log.warning("home: couldn't uninstall %s: %s", app_id, exc)
         return JsonResponse({"code": "failed", "detail": str(exc)[:300]}, status=502)
-    return JsonResponse({"ok": True, "purged_data": bool(result.get("purged_data"))})
+    purged = bool(result.get("purged_data"))
+    reply = {"ok": True, "purged_data": purged}
+    # Data that stayed is pointed at Settings → Apps → Leftover data only when that card lists it now.
+    if not purged and services.leftover_row(app_id) is not None:
+        reply["leftover_url"] = reverse("hub_settings_apps") + "#leftover-data"
+    return JsonResponse(reply)
 
 
 def page_context(request, value, rev):

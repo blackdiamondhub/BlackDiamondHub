@@ -901,6 +901,48 @@ class HomeEditUiTest(SeleniumTestCase):
         self.assertEqual(self.ax_name(button), button.get_attribute("aria-label"))
 
     @override_settings(HUB_PLUGINS=_full_homepage_plugins() + (SPEAKERS,))
+    def test_the_leftover_data_toast_action_is_a_pill_under_the_text_on_a_phone(self):
+        # #477 (UX): kept data the card lists: the warning toast's "Leftover data" goes there. It is
+        # a pill (no underline) at both widths; on a phone it sits under the text, full width, 48 px.
+        self.admin_home()
+        AppInstall.objects.create(app_id=SPEAKERS.id, runtime=AppInstall.CONTAINER, port=9150,
+                                  upstream="http://127.0.0.1:9250")
+        read = """
+            const t = document.querySelector('.bdh-toast'), a = t && t.querySelector('.bdh-toast-act');
+            if (!a) return null;
+            const s = t.querySelector('.bdh-toast-text').getBoundingClientRect(), r = a.getBoundingClientRect();
+            const tr = t.getBoundingClientRect(), cs = getComputedStyle(t);
+            return {label: a.textContent, line: getComputedStyle(a).textDecorationLine,
+                    below: r.top >= s.bottom - 0.5, height: r.height,
+                    full: r.width >= t.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) - 1};
+        """
+        for width, height in ((390, 844), (1920, 1080)):
+            with self.subTest(width=width):
+                self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+                    "width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
+                self.home()
+                WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
+                self.js(GATE)
+                button, _note = self.uninstall_panel()
+                time.sleep(0.4)
+                self.press(button, 1.9)
+                WebDriverWait(self.browser, 3).until(lambda d: self.js("return window.__gate.length"))
+                self.js("window.__gate.shift()(200, {ok: true, purged_data: false, "
+                        "leftover_url: '/settings/apps/#leftover-data'})")
+                WebDriverWait(self.browser, 5).until(lambda d: self.js(read))
+                got = self.js(read)
+                self.assertEqual(got["label"], "Leftover data")
+                self.assertEqual(got["line"], "none")
+                if width < 600:
+                    self.assertTrue(got["below"], got)
+                    self.assertTrue(got["full"], got)
+                    self.assertGreaterEqual(got["height"], 48)
+                else:
+                    self.assertFalse(got["below"], got)  # the wall keeps it beside the text
+        self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+            "width": 1920, "height": 1080, "deviceScaleFactor": 1, "mobile": False})
+
+    @override_settings(HUB_PLUGINS=_full_homepage_plugins() + (SPEAKERS,))
     def test_the_uninstall_hold_reads_uninstall_and_tells_screen_readers_to_hold(self):
         # UX ruling: the button shows "Uninstall <App>" only; "Press and hold to uninstall <App>" is
         # its accessible name, for screen readers, and nowhere on screen.

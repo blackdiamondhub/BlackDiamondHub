@@ -3,7 +3,7 @@
    pages use these instead of building their own; there's no native
    alert/confirm/prompt anywhere (hub/tests/test_no_native_dialogs.py).
 
-   BDHUi.toast(text, {tone: 'info'|'success'|'warning'|'error', ms, action: {label, run}, persist})
+   BDHUi.toast(text, {tone: 'info'|'success'|'warning'|'error', ms, action: {label, run, below}, persist})
      A short message above the bottom of the screen; a new one replaces the one
      showing. `persist` keeps it across one page reload (sessionStorage);
      `afterReload` only shows it after the reload the caller is about to do, for
@@ -115,6 +115,7 @@
             var b = document.createElement('button');
             b.type = 'button';
             b.className = 'bdh-toast-act';
+            if (opts.action.below) t.classList.add('act-below');  // on a phone, under the text
             b.textContent = opts.action.label;
             b.addEventListener('click', function () { close(); opts.action.run(); });
             t.appendChild(b);
@@ -354,5 +355,5 @@
     window.addEventListener('resize', holdWidths);
     if (document.fonts && document.fonts.ready) document.fonts.ready.then(holdWidths);
 
-    window.BDHUi = { toast: toast, sheet: sheet, confirm: confirmSheet, clearToast: clear };
+    window.BDHUi = { toast: toast, sheet: sheet, confirm: confirmSheet, clearToast: clear, holdWidths: holdWidths };
 })();
