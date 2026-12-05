@@ -19,8 +19,9 @@ checks it in this order:
 6. the sections keep the rules in :mod:`hub.sections`, which Settings → Home
    layout checks too: built-ins all there, at most 12, names non-blank, short
    and unique (else 400 ``sections`` with the rule broken as ``reason`` and a
-   message as ``detail``). Sections may be renamed, added and removed; a
-   removed section's tiles, if any, go back to their default section.
+   message as ``detail``). Sections may be renamed, added and removed; the
+   page moves a removed section's tiles out first (step 4), and tiles it
+   couldn't see go back to their default section.
 
 Tiles the editor can't see (another mode's) keep their stored place in the
 section with the same key. Success and 409 both answer with the new ``rev``, a

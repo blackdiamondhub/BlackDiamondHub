@@ -13,7 +13,7 @@ from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils.html import escape
 
 from hub import layout_store, sections
-from hub.modes import layout_groups
+from hub.modes import layout_groups, tiles_for_mode
 from hub_settings import store as hub_store
 from hub_settings.models import AppSetting
 
@@ -47,7 +47,7 @@ class RulesTests(SimpleTestCase):
     def test_every_rule(self):
         cases = {
             "blank": secs(("g-a", "   "), *BUILTIN),
-            "duplicate": secs(("g-a", "  mORe "), *BUILTIN),
+            "duplicate": secs(*BUILTIN, ("g-a", "  mORe ")),
             "too_long": secs(("g-a", "x" * 41), *BUILTIN),
             "too_many": secs(*BUILTIN, *[(f"g-{i}", f"S{i}") for i in range(10)]),
             "builtin": secs(("mountain", "Outside"), ("more", "More")),
@@ -190,21 +190,30 @@ class HomeEditSectionsTests(TestCase):
         data = json.loads(re.search(r'id="hub-edit-data"[^>]*>(.*?)</script>', page, re.S).group(1))
         self.assertIn("g-empty", [g["key"] for g in data["layout"]["groups"]])
 
-    def test_removing_a_section_sends_its_tiles_home(self):
+    def test_removing_a_section_never_loses_a_tile(self):
         state = self.state()
         groups = [{"key": g["key"], "title": g["title"], "tiles": list(g["tiles"])} for g in state["layout"]["groups"]]
         moved = groups[-1]["tiles"].pop(0)
         groups.append({"key": "g-x", "title": "Mine", "tiles": [moved]})
-        self.assertEqual(self.post(state, groups).status_code, 200)
+        # A tile only some modes see sits in the section too.
+        groups[-1]["tiles"].append({"id": "guesty:hub_settings_ha", "size": "l"})
+        layout_store.write(state["rev"], {"groups": groups})
         state = self.state()
-        groups = [{"key": g["key"], "title": g["title"], "tiles": list(g["tiles"])}
-                  for g in state["layout"]["groups"] if g["key"] != "g-x"]
-        response = self.post(state, groups)
+        mine = [{"key": g["key"], "title": g["title"], "tiles": list(g["tiles"])} for g in state["layout"]["groups"]]
+        # Dropping the section and the tile the page showed in it is refused...
+        dropped = [g for g in mine if g["key"] != "g-x"]
+        self.assertEqual(self.post(state, dropped).json()["code"], "missing_tile")
+        self.assertIn("g-x", [g["key"] for g in self.stored()["groups"]])
+        # ...the page moves it out first, and the tile it couldn't see goes back to its own section.
+        dropped[-1]["tiles"].append(moved)
+        response = self.post(state, dropped)
         self.assertEqual(response.status_code, 200, response.content)
         layout = response.json()["layout"]
         self.assertNotIn("g-x", [g["key"] for g in layout["groups"]])
-        # Its tile wasn't lost: it's back in its app's own section.
-        self.assertIn(moved["id"], ids(layout)[[g["key"] for g in layout["groups"]].index("more")])
+        self.assertIn(moved["id"], ids(layout)[-1])
+        placed = {t["id"]: key for key, _title, items in
+                  tiles_for_mode(None, include_empty=True, layout=self.stored()) for t in items}
+        self.assertIn(placed["guesty:hub_settings_ha"], sections.BUILTIN)
 
     def test_tiles_the_editor_cannot_see_stay_in_their_section_by_key(self):
         # A guest-only tile in a section of its own keeps it when sections are reordered.

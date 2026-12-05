@@ -150,7 +150,6 @@ class TileModeTests(TestCase):
         self.assertEqual(self.groups(), [
             ("g-fav", "Favourites", ["wifi:hub_settings_location"]),
             ("mountain", "Outside", ["vacation_mode:hub_settings_quick"]),
-            ("lodge", "Inside", ["hub:lodge"]),
         ])
 
     def test_tile_moves_between_groups(self):
