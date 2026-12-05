@@ -34,6 +34,8 @@ urlpatterns = [
     path('apps/', include('broker.urls')),
     # Appliances read by connector apps (appliances/), and their settings.
     path('appliances/', include('appliances.urls')),
+    # Wall screens: the BDH Display kiosk app's native calls (remote sign-in).
+    path('wall-screens/', include('wallscreens.urls')),
 ]
 
 # Hub apps are mounted from their PluginSpec (see settings.HUB_PLUGINS).

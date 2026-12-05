@@ -6,6 +6,7 @@ index is the supervisor's slot) and what the admin approved. An update that
 asks for more than was approved (permissions, network, companions) raises
 :class:`ReapprovalRequired` until it is approved.
 """
+import json
 import logging
 import re
 import time
@@ -650,6 +651,237 @@ def _uninstall(app_id, record, purge):
         with transaction.atomic():
             guest_access.on_uninstall(app_id)
             record.delete()
+    return result
+
+
+# --- Leftover data: what the supervisor kept after an uninstall (#477) ---------
+#
+# GET /data lists apps that have no supervisor record but still own data
+# volumes, each with an opaque ``generation`` that changes whenever an install
+# claims the data or a volume is replaced. DELETE /data/{id} deletes only that
+# generation (409 ``changed`` otherwise), so a page opened before a reinstall
+# can never delete what the reinstall used.
+
+APP_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+GENERATION_RE = re.compile(r"^[0-9a-f]{32}$")
+LEFTOVER_STATES = ("not_installed", "partly_deleted")
+REASON_CODES = ("in_use", "driver", "not_found", "not_tried")
+DATA_ROLES = ("data", "snapshot")
+
+
+class Leftovers:
+    """What Settings → Apps shows under Leftover data.
+
+    ``status`` is ``ok`` (``rows`` is the list, maybe empty), ``hidden`` (no
+    supervisor, or one too old to list data: no card) or ``error`` (it
+    couldn't be asked just now).
+    """
+
+    def __init__(self, status, rows=()):
+        self.status, self.rows = status, list(rows)
+
+    def __repr__(self):
+        return f"Leftovers({self.status!r}, {self.rows!r})"
+
+
+class DataDeleted:
+    """The outcome of :func:`delete_data`: one of ``DATA_OUTCOMES``, with the
+    volume names the supervisor confirmed deleted and the ones it kept."""
+
+    def __init__(self, outcome, deleted=(), kept=()):
+        self.outcome, self.deleted, self.kept = outcome, list(deleted), list(kept)
+
+    def __repr__(self):
+        return f"DataDeleted({self.outcome!r}, deleted={self.deleted!r}, kept={self.kept!r})"
+
+
+DATA_OUTCOMES = ("deleted", "already_gone", "busy", "partial", "unknown", "changed", "installed",
+                 "in_use", "failed", "unreachable", "unsupported")
+# Outcomes where nothing was tried because the hub or the supervisor refused first.
+_REFUSED = ("busy", "installed", "changed", "in_use")
+
+
+def _data_volumes(app_id):
+    return (f"bdh-app-{app_id}-data", f"bdh-app-{app_id}-data-snap")
+
+
+class _Malformed(ValueError):
+    """A supervisor reply that isn't the shape it promised: nothing in it is believed."""
+
+
+def _names(app_id, value):
+    """``value`` as a non-empty list of ``app_id``'s own data volume names, each once; else :class:`_Malformed`."""
+    own = _data_volumes(app_id)
+    if not (isinstance(value, list) and value and all(isinstance(n, str) and n in own for n in value)
+            and len(set(value)) == len(value)):
+        raise _Malformed("volume names")
+    return list(value)
+
+
+def _kept(app_id, value):
+    """``value`` as a non-empty list of ``{name, reason_code}`` for ``app_id``'s volumes; else :class:`_Malformed`."""
+    if not (isinstance(value, list) and value and all(isinstance(k, dict) for k in value)):
+        raise _Malformed("kept")
+    names = _names(app_id, [k.get("name") for k in value])
+    if not all(k.get("reason_code") in REASON_CODES for k in value):
+        raise _Malformed("reason code")
+    return [{"name": n, "reason_code": k["reason_code"]} for n, k in zip(names, value)]
+
+
+def _leftover_row(item):
+    """One row of the supervisor's listing, checked; :class:`_Malformed` if it isn't the promised shape."""
+    if not isinstance(item, dict):
+        raise _Malformed("row")
+    app_id, generation, state = item.get("app_id"), item.get("generation"), item.get("state", "not_installed")
+    if not (isinstance(app_id, str) and APP_ID_RE.fullmatch(app_id)
+            and isinstance(generation, str) and GENERATION_RE.fullmatch(generation) and isinstance(state, str)):
+        raise _Malformed("row")
+    volumes = item.get("volumes")
+    if not (isinstance(volumes, list) and all(isinstance(v, dict) for v in volumes)):
+        raise _Malformed("volumes")
+    names = _names(app_id, [v.get("name") for v in volumes])
+    roles = dict(zip(_data_volumes(app_id), DATA_ROLES))
+    if any(v.get("role") != roles[n] for n, v in zip(names, volumes)):
+        raise _Malformed("role")
+    return {"app_id": app_id, "generation": generation,
+            # Anything but a confirmed partial delete reads "Not installed" (never worked out from volumes).
+            "state": state if state in LEFTOVER_STATES else "not_installed",
+            "volumes": [{"name": n, "role": roles[n]} for n in names]}
+
+
+def leftover_data(timeout=None):
+    """:class:`Leftovers` from the supervisor: rows for apps not installed here and not being changed.
+
+    A listing that isn't the promised shape (any row) is ``error``: the card offers
+    "Check again" and nothing in it is shown or deletable.
+    """
+    if not supervisor.enabled():
+        return Leftovers("hidden")
+    try:
+        reply = supervisor.leftover_data(timeout=timeout or supervisor.TIMEOUT)
+    except supervisor.SupervisorDisabled:
+        return Leftovers("hidden")
+    except supervisor.SupervisorError as exc:
+        if exc.status in (404, 405) and not exc.kind:
+            return Leftovers("hidden")  # a supervisor from before GET /data
+        log.warning("leftover data: couldn't list it (%s)", type(exc).__name__)
+        return Leftovers("error")
+    if isinstance(reply, dict) and not reply.get("supported"):
+        return Leftovers("hidden")  # an answer from before GET /data could list data
+    try:
+        if not (isinstance(reply, dict) and isinstance(reply.get("leftovers"), list)):
+            raise _Malformed("listing")
+        rows = [_leftover_row(item) for item in reply["leftovers"]]
+        if len({r["app_id"] for r in rows}) != len(rows):
+            raise _Malformed("an app listed twice")
+    except _Malformed as exc:
+        log.warning("leftover data: the listing isn't the expected shape (%s)", exc)
+        return Leftovers("error")
+    installed = set(AppInstall.objects.filter(app_id__in=[r["app_id"] for r in rows])
+                    .values_list("app_id", flat=True))
+    return Leftovers("ok", [r for r in rows if r["app_id"] not in installed and not leases.busy(r["app_id"])])
+
+
+def leftover_row(app_id):
+    """The Leftover data row for ``app_id`` (a quick look, 3 s), or None if there isn't one or nobody can say.
+
+    Never raises: it only decides whether an uninstall message links to the card.
+    """
+    try:
+        listing = leftover_data(timeout=supervisor.QUICK_TIMEOUT)
+    except Exception:  # noqa: BLE001 - the uninstall already happened; only the link is lost
+        log.warning("leftover data: couldn't look for %s's row", app_id, exc_info=True)
+        return None
+    return next((r for r in listing.rows if r["app_id"] == app_id), None) if listing.status == "ok" else None
+
+
+def _data_reply(app_id, generation):
+    """Ask the supervisor to delete ``app_id``'s data of ``generation``; one outcome per reply.
+
+    ``deleted`` and ``partial`` are claimed only on their own status with every
+    confirmation field well formed; any other reply that may have acted is ``unknown``.
+    """
+    try:
+        status, reply = supervisor.delete_data(app_id, generation)
+    except supervisor.SupervisorNoReply:
+        return DataDeleted("unknown")  # it may have acted: never "not deleted"
+    except supervisor.SupervisorDisabled:
+        return DataDeleted("unsupported")
+    except supervisor.SupervisorUnavailable:
+        return DataDeleted("unreachable")
+    except supervisor.SupervisorError as exc:
+        kind, status, body = exc.kind, exc.status, exc.body or {}
+        if not kind:
+            # An old supervisor has no such route; any other untyped reply (a proxy's 502,
+            # a body that isn't JSON) doesn't say what happened.
+            return DataDeleted("unsupported" if status in (404, 405) else "unknown")
+        typed = {(404, "no_data"): "already_gone", (409, "changed"): "changed",
+                 (409, "installed"): "installed", (409, "in_use"): "in_use",
+                 (500, "partial"): "partial", (502, "unknown"): "unknown", (502, "driver"): "failed"}
+        outcome = typed.get((status, kind), "failed")
+        if outcome == "partial":
+            try:
+                deleted, kept = _names(app_id, body.get("deleted")), _kept(app_id, body.get("kept"))
+                after = body.get("generation")
+                # A confirmed partial delete moves the data to a new generation: one that isn't
+                # exactly 32 hex characters, or is the one we sent, confirms nothing.
+                if (set(deleted) & {k["name"] for k in kept}
+                        or not (isinstance(after, str) and GENERATION_RE.fullmatch(after))
+                        or after == generation):
+                    raise _Malformed("partial")
+            except _Malformed:
+                log.warning("leftover data: %s: a partial reply that doesn't add up", app_id)
+                return DataDeleted("unknown")
+            return DataDeleted("partial", deleted, kept)
+        if outcome == "failed" and (status, kind) == (502, "driver"):
+            try:
+                return DataDeleted("failed", kept=_kept(app_id, body.get("kept")))
+            except _Malformed:
+                return DataDeleted("failed")
+        return DataDeleted(outcome)
+    try:
+        if status != 200 or not isinstance(reply, dict):
+            raise _Malformed(f"HTTP {status}")
+        return DataDeleted("deleted", _names(app_id, reply.get("deleted")))
+    except _Malformed:
+        log.warning("leftover data: %s: a delete reply that doesn't confirm it (HTTP %s)", app_id, status)
+        return DataDeleted("unknown")
+
+
+def delete_data(app_id, generation, *, by=""):
+    """Delete the data ``app_id`` left behind, as listed with ``generation``; returns :class:`DataDeleted`.
+
+    Refused, with no supervisor call, while a job runs for the app or its
+    lease is held (``busy``), or once it is installed again (``installed``,
+    checked under the lease and again inside its fence). Every attempt is
+    audited (``app.data_delete``), with confirmed names only.
+    """
+    from . import jobs
+    from .models import AuditEntry
+
+    if not (isinstance(app_id, str) and APP_ID_RE.fullmatch(app_id)
+            and isinstance(generation, str) and GENERATION_RE.fullmatch(generation)):
+        raise ValueError("not an app id and generation")
+    result = None
+    try:
+        if jobs.running(app_id):
+            result = DataDeleted("busy")
+        else:
+            with leases.held(app_id, "data_delete"):
+                if jobs.running(app_id) or AppInstall.objects.filter(app_id=app_id).exists():
+                    result = DataDeleted("busy" if jobs.running(app_id) else "installed")
+                else:
+                    with leases.fence():
+                        if AppInstall.objects.filter(app_id=app_id).exists():
+                            result = DataDeleted("installed")
+                        else:
+                            result = _data_reply(app_id, generation)
+    except (leases.Busy, leases.Lost):
+        result = DataDeleted("busy")
+    detail = {"by": str(by or "")[:150], "outcome": result.outcome}
+    if result.outcome in ("deleted", "partial", "failed"):
+        detail.update(deleted=result.deleted, kept=result.kept)
+    AuditEntry.record(app_id, "app.data_delete", result.outcome not in _REFUSED, json.dumps(detail))
     return result
 
 

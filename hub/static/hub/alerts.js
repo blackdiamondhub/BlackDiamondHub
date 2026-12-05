@@ -285,6 +285,11 @@
             else if (msg && msg.type === 'clear') cleared(msg);
             else if (msg && msg.type === 'dismiss' && current
                 && current.app === msg.app && current.key === msg.key) close();
+            // Wall screens (wallscreens): only the top-level hub page acts on these.
+            else if (msg && msg.type === 'wall_signin' && window.top === window && window.BDHWallScreen)
+                BDHWallScreen.signin(msg.grant);
+            else if (msg && msg.type === 'wall_signout' && window.top === window && window.BDHWallScreen)
+                BDHWallScreen.signedOut(msg.why);
         };
         ws.onclose = () => {
             ws = null;
@@ -324,6 +329,12 @@
     setInterval(sync, SYNC_MS);
     setInterval(deadline, 1000);
     // isOpen: base.html holds an update reload while a pop-up is showing.
-    window.BDHAlerts = {show, close, keepOpen, isOpen: () => !!current};
+    // reconnect: the kiosk app changed this page's session cookie (wallscreens), so say hello again with it.
+    function reconnect() {
+        clearTimeout(retry);
+        if (ws) { ws.onclose = null; ws.close(); ws = null; }
+        connect();
+    }
+    window.BDHAlerts = {show, close, keepOpen, isOpen: () => !!current, reconnect};
     connect();
 })();

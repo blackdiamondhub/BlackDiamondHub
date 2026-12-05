@@ -12,6 +12,8 @@
         sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
         allow="autoplay; fullscreen" data-app-origin="{{ app_origin }}"
         data-app-id="{{ spec.id }}" data-nav-url="{% url 'broker:navigate' %}" data-bare="1"></iframe>
+<link rel="stylesheet" href="{% static 'hub/ui.css' %}">
+<script src="{% static 'hub/ui.js' %}"></script>
 <script src="{% static 'broker/embed-host.js' %}"></script>
 </body>
 </html>

@@ -7,7 +7,7 @@ checks again, since a pinned bar or a scroll hint can cover what scrolls under i
 from pathlib import Path
 
 JS = (Path(__file__).with_name("phone_layout.js")).read_text()
-KEYS = ("covered", "clipped", "hit", "missing")
+KEYS = ("covered", "clipped", "hit", "missing", "cut")
 
 SCROLLERS = """
 const out = [document.scrollingElement];
@@ -20,7 +20,7 @@ return [...new Set(out)].filter(e => e.scrollHeight - e.clientHeight > 8);
 
 
 def check_layout(driver, expect=()):
-    """``{"covered", "clipped", "hit", "missing", "controls"}`` for the page as it is now."""
+    """``{"covered", "clipped", "hit", "missing", "cut", "controls"}`` for the page as it is now."""
     return driver.execute_script("return (" + JS + ")(arguments[0])", list(expect))
 
 
@@ -28,6 +28,47 @@ FRAMES = """
 const done = arguments[arguments.length - 1];
 requestAnimationFrame(() => requestAnimationFrame(() => done()));
 """
+
+# Rescan (scrollhint.js would on its 1 s timer), then wait until every hint
+# has settled: fully faded in if it is on (a finite 0.3 s transition), gone
+# if not (no transition), and its class, opacity and place unchanged over two
+# frames. The chevron inside bounces forever, so page animations never stop
+# and can't be what we wait for.
+SCROLL_HINTS_SETTLED = """
+const done = arguments[arguments.length - 1], limit = arguments[0];
+const hints = () => [...document.querySelectorAll('.hub-scroll-hint')];
+const snap = () => hints().map(h => {
+    const r = h.getBoundingClientRect();
+    return [h.className, getComputedStyle(h).opacity, r.left, r.top, r.width, r.height].join(' ');
+}).join('|');
+const settled = () => hints().every(h => {
+    const o = parseFloat(getComputedStyle(h).opacity);
+    return h.classList.contains('on') ? o === 1 : o === 0;
+});
+(document.fonts ? document.fonts.ready : Promise.resolve()).then(() => {
+    if (window.hubScrollHint) window.hubScrollHint.refresh();
+    const start = performance.now();
+    let last = null;
+    (function tick() {
+        requestAnimationFrame(() => {
+            const now = snap();
+            if (settled() && now === last) return done(null);
+            if (performance.now() - start > limit) return done(now || '(no hints)');
+            last = now;
+            tick();
+        });
+    })();
+});
+"""
+
+
+def wait_for_scroll_hints(driver, limit_ms=5000):
+    """Wait (at most ``limit_ms``) until the page's scroll hints are placed
+    and done fading; fail if they don't settle."""
+    driver.set_script_timeout(limit_ms / 1000 + 10)
+    unsettled = driver.execute_async_script(SCROLL_HINTS_SETTLED, limit_ms)
+    if unsettled is not None:
+        raise AssertionError(f"scroll hints didn't settle within {limit_ms} ms: {unsettled}")
 
 
 def check_scrolled(driver, expect=(), settle=None):

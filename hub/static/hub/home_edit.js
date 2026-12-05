@@ -428,7 +428,7 @@
             return;
         }
         if (res.kind === 'stale') return;
-        toast(res.kind === 'conflict' ? T.notSaved409 : T.notSaved, { afterReload: true, tone: 'amber', ms: 8000 });
+        toast(res.kind === 'conflict' ? T.notSaved409 : T.notSaved, { afterReload: true, tone: 'warning', ms: 8000 });
         requestReload();
     }
 
@@ -496,10 +496,13 @@
         m.box.remove();
         m.cell.classList.remove('he-lift');
         document.removeEventListener('keydown', m.onKey, true);
+        if (window.BDHUi && BDHUi.clearToast) BDHUi.clearToast();
         settled();
     }
 
     function place(box, cell) {
+        // A toast moves above the menu where they'd meet (the phone's bottom sheet).
+        if (window.BDHUi && BDHUi.clearToast) requestAnimationFrame(BDHUi.clearToast);
         if (phoneMenu.matches) return;
         var r = cell.getBoundingClientRect();
         var w = box.offsetWidth, h = box.offsetHeight, gap = 14;
@@ -571,6 +574,7 @@
         var scrim = el('div', 'he-scrim');
         var box = el('div', 'he-menu');
         box.setAttribute('role', 'menu');
+        box.setAttribute('data-bdh-toast-clear', '');
         box.setAttribute('aria-label', app.name);
         menu = { cell: cell, scrim: scrim, box: box, hold: null, app: app };
 
@@ -606,13 +610,6 @@
                 app.info.read_by.forEach(function (line) { ul.appendChild(el('li', '', line)); });
                 p.appendChild(ul);
             }
-            var btn = el('button', 'bdh-hold');
-            btn.type = 'button';
-            btn.appendChild(el('span', 'bdh-hold-label'));
-            p.appendChild(btn);
-            var hint = el('div', 'he-hint');
-            hint.setAttribute('aria-live', 'polite');
-            p.appendChild(hint);
             var note = null;
             if (app.info.manage_url) {
                 note = el('div', 'he-note', 'To keep its data, uninstall it from ');
@@ -622,27 +619,36 @@
                 note.appendChild(document.createTextNode('\u00a0instead.'));
                 p.appendChild(note);
             }
+            // The shared hold (bdh/hold.js), last in the panel: nothing renders under it.
+            var btn = el('button', 'bdh-hold');
+            btn.type = 'button';
+            btn.setAttribute('data-bdh-hold', '');
+            btn.setAttribute('data-hold-tone', 'danger');
+            btn.setAttribute('data-hold-variant', 'bar');
+            btn.setAttribute('data-hold-ms', '1500');
+            btn.setAttribute('data-hold-pending', 'Uninstalling\u2026');
+            btn.setAttribute('aria-label', 'Press and hold to uninstall ' + app.name);
+            btn.appendChild(el('span', 'lbl', 'Uninstall ' + app.name));
+            p.appendChild(btn);
             box.appendChild(p);
-            var label = 'Hold to uninstall ' + app.name;
-            var h = BDHHold.attach(btn, {
-                ms: 1500, label: label, hintEl: hint,
-                holding: function (n) { return 'Keep holding\u2026 ' + n; },
-                hint: 'Press and hold for 1.5 seconds. Let go to cancel.',
-                tapHint: 'Keep your finger on the button for 1.5 seconds.',
-                onFire: function () { uninstall(cell, app, btn, h, hint, note); },
+            var view = { btn: btn, note: note, destroy: function () { bdh.hold.cancel(btn); } };
+            menu.hold = view;
+            bdh.hold(btn, function () {
+                uninstall(cell, app, view);
+                return new Promise(function () { /* the uninstall sets the result */ });
             });
-            menu.hold = h;
-            menu.busyText = app.name + ' is updating. Try again when it\u2019s finished.';
             if (unJobs[app.plugin]) {
                 // Already uninstalling (the menu was closed and opened again): show that one.
-                uninstall(cell, app, btn, h, hint, note);
+                uninstall(cell, app, view);
             } else {
                 // Disabled before the hold when the app is already being changed.
                 timed(CFG.uninstall_url.replace('__app__', encodeURIComponent(app.plugin)), { method: 'GET' }, 5000)
                     .then(function (res) {
-                        if (res.status === 200 && res.d.busy && menu && menu.hold === h && !unJobs[app.plugin]) {
+                        if (res.status === 200 && res.d.busy && menu && menu.hold === view && !unJobs[app.plugin]) {
+                            // Short on the button (it would wrap at 28 px); the full name for screen readers.
+                            bdh.hold.label(btn, 'Updating', 'Try again in a minute.');
+                            btn.setAttribute('aria-label', app.name + ' is updating');
                             btn.disabled = true;
-                            hint.textContent = menu.busyText;
                         }
                     }, function () { /* the server checks again anyway */ });
             }
@@ -676,7 +682,7 @@
     function sizeFailed(cell, app, was) {
         var back = savedSize(cell, was);
         flip(function () { setSize(cell, back); });
-        toast('Couldn\u2019t save the new size, so ' + app.name + ' is back to ' + SIZE_NAMES[back] + '. Check the connection and try again.', { tone: 'amber', ms: 8000 });
+        toast('Couldn\u2019t save the new size, so ' + app.name + ' is back to ' + SIZE_NAMES[back] + '. Check the connection and try again.', { tone: 'warning', ms: 8000 });
     }
     function changeSize(cell, app, size) {
         var was = sizeOf(cell);
@@ -691,7 +697,7 @@
             } else if (res.kind === 'fail') {
                 sizeFailed(cell, app, was);
             } else if (res.kind === 'conflict') {
-                toast(T.sizeConflict, { afterReload: true, tone: 'amber', ms: 8000 });
+                toast(T.sizeConflict, { afterReload: true, tone: 'warning', ms: 8000 });
                 requestReload();
             }
         }));
@@ -703,7 +709,7 @@
             if (res.kind === 'ok') reconcile(res.data);
             else if (res.kind === 'fail') sizeFailed(cell, app, now);
             else if (res.kind === 'conflict') {
-                toast(T.sizeConflict, { afterReload: true, tone: 'amber', ms: 8000 });
+                toast(T.sizeConflict, { afterReload: true, tone: 'warning', ms: 8000 });
                 requestReload();
             }
         }));
@@ -712,31 +718,31 @@
     // Uninstalls in progress, per app, outside any panel: closing the menu and
     // opening it again shows the same uninstall, never starts a second one.
     var unJobs = {};
+    // A result shows this long before the panel closes (ok, or uninstalled with the data kept).
+    var RESULT_MS = 600;
+    // A failure shows this long, then the button is back to "Uninstall <App>" with the note.
+    var ERR_RESET_MS = 5000;
     function unView(job) {
         // The panel showing this uninstall now, if one is open.
         var v = job.view;
-        return v && menu && menu.hold === v.h ? v : null;
+        return v && menu && menu.hold === v ? v : null;
     }
-    function unPending(v, app) {
-        v.h.state('pending', 'Uninstalling\u2026');
-        if (v.note) v.note.hidden = true;
-        v.hint.classList.remove('he-err');
-        v.hint.textContent = '';
+    // The button shows the state; the keep-data note only while the choice is open.
+    function unShow(v, state, opts) {
+        bdh.hold.state(v.btn, state, opts);
+        if (v.note) v.note.hidden = !(state === 'idle' || state === 'err');
+        if (window.BDHUi && BDHUi.clearToast) requestAnimationFrame(BDHUi.clearToast);
     }
-    function uninstall(cell, app, btn, h, hint, note) {
-        var view = { btn: btn, h: h, hint: hint, note: note };
+    function uninstall(cell, app, view) {
         var job = unJobs[app.plugin];
-        if (job) { job.view = view; unPending(view, app); return; }
+        if (job) { job.view = view; unShow(view, 'pending'); return; }
         job = unJobs[app.plugin] = { view: view };
-        unPending(view, app);
+        unShow(view, 'pending');
         var myGen = gen;
-        function failed(text) {
+        function failed(sub, text) {
+            toast(text, { tone: 'error', ms: 8000 });
             var v = unView(job);
-            if (!v) { toast(text, { tone: 'amber', ms: 8000 }); return; }
-            v.h.state('err', 'Hold to uninstall ' + app.name);
-            if (v.note) v.note.hidden = false;  // the keep-data choice is back
-            v.hint.classList.add('he-err');
-            v.hint.textContent = text;
+            if (v) unShow(v, 'err', { label: 'Not uninstalled', sub: sub, reset: ERR_RESET_MS });
         }
         var url = CFG.uninstall_url.replace('__app__', encodeURIComponent(app.plugin));
         timed(url, { method: 'POST', headers: { 'X-CSRFToken': cookie('csrftoken') } }, 180000).then(function (res) {
@@ -746,28 +752,33 @@
             if (res.status === 200 && d.ok) {
                 gone(cell, app);
                 var purged = !!d.purged_data;
-                if (v) v.h.state(purged ? 'ok' : 'maybe', app.name + ' uninstalled');
-                setTimeout(function () { if (unView(job)) closeMenu(); fade(cell); }, purged ? 600 : 1500);
-                if (purged) toast(app.name + ' uninstalled');
-                else toast(app.name + ' was uninstalled, but its data couldn\u2019t be deleted, so it\u2019s still on the hub.', { tone: 'amber', ms: 10000 });
+                if (v) {
+                    unShow(v, purged ? 'ok' : 'maybe', purged ? { label: 'Uninstalled', reset: 0 }
+                        : { label: 'Uninstalled', sub: 'Its data is still on the hub', reset: 0 });
+                }
+                // Both results show briefly, then the panel closes; the toast stays with the detail.
+                setTimeout(function () { if (unView(job)) closeMenu(); fade(cell); }, RESULT_MS);
+                if (purged) toast(app.name + ' uninstalled', { tone: 'success' });
+                else {
+                    // Its data stayed: when Settings → Apps lists it under Leftover data, the toast goes there.
+                    var where = d.leftover_url;
+                    toast(app.name + ' was uninstalled, but its data couldn\u2019t be deleted, so it\u2019s still on the hub.',
+                          where ? { tone: 'warning', ms: 10000, action: { label: 'Leftover data', below: true, run: function () { location.assign(where); } } }
+                                : { tone: 'warning', ms: 10000 });
+                }
                 return;
             }
             if (res.status === 403 && d.code === 'not_staff') { demote(); return; }
             if (res.status === 409 && d.code === 'busy') {
-                if (!v) return;
-                v.h.state('idle');
-                if (v.note) v.note.hidden = false;
-                v.btn.disabled = true;
-                v.hint.textContent = menu.busyText || '';
+                if (v) unShow(v, 'err', { label: 'Not uninstalled', sub: 'It\u2019s updating. Try again soon.', reset: ERR_RESET_MS });
                 return;
             }
-            var why = res.status === 404 ? 'It isn\u2019t installed any more.'
-                    : 'The hub couldn\u2019t remove it. Try again in a minute.';
-            failed('Couldn\u2019t uninstall ' + app.name + '. ' + why);
+            if (res.status === 404) failed('It isn\u2019t installed any more.', 'Couldn\u2019t uninstall ' + app.name + '. It isn\u2019t installed any more.');
+            else failed('Try again in a minute.', 'Couldn\u2019t uninstall ' + app.name + '. Try again in a minute.');
         }, function () {
             delete unJobs[app.plugin];
             if (myGen !== gen) return;
-            failed('Couldn\u2019t uninstall ' + app.name + '. Check the connection and try again.');
+            failed('Check the connection.', 'Couldn\u2019t uninstall ' + app.name + '. Check the connection and try again.');
         });
     }
     // The app is gone from the hub: its tiles leave the layout we edit against.
@@ -1113,7 +1124,7 @@
         if (res.who === 'unattended') return unattended(res);
         if (res.kind === 'stale') return;
         if (res.kind === 'ok') { reconcile(res.data); leave(); toast(withRemoved(T.saved), reloadAt ? { persist: true } : undefined); return; }
-        if (res.kind === 'fail') { toast(T.saveFailed, { tone: 'amber', ms: 8000 }); bump(); return; }
+        if (res.kind === 'fail') { toast(T.saveFailed, { tone: 'warning', ms: 8000 }); bump(); return; }
         conflictSheet(res.data);
     }
 

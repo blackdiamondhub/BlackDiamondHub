@@ -385,10 +385,16 @@
     .hub-pop[hidden] { display: none; }
     .hub-pop-h {
         font-size: 12px; font-weight: 700; letter-spacing: .16em; text-transform: uppercase;
-        color: var(--dim, #6f86a3); padding: 6px 10px 2px;
+        color: #8fa3bd; padding: 6px 10px 2px;
     }
     .hub-pop .hub-quick-btn { justify-content: flex-start; background: var(--card2, #1d2b45); }
     body.theme-night .hub-pop { background: #1e160e; border-color: #4a3826; }
+    body.theme-night .hub-pop-h { color: #a28f74; }
+    body.theme-night .hub-pop .hub-quick-btn { color: #f5e6d3; background: #2a2017; border-color: #4a3826; }
+    body.theme-night .hub-pop .hub-quick-btn i { color: #f2a65a; }
+    body.theme-night .hub-pop .hub-quick-btn:active,
+    body.theme-night .hub-quick-btn.is-open { background: #3a2a18; border-color: #f2a65a; }
+    body.theme-night .hub-pop .hub-quick-btn:focus-visible { outline: 3px solid #f2a65a; outline-offset: 2px; }
     /* A long press belongs to the hub: no link callout, no text selection, no image drag. */
     .hub-cell { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
     .hub-cell img { -webkit-user-drag: none; }
@@ -1726,7 +1732,6 @@ function textOf(node) {
 {% if hub_edit %}
 {{ hub_edit|json_script:"hub-edit-data" }}
 <link rel="stylesheet" href="{% static 'hub/home_edit.css' %}">
-<script src="{% static 'hub/hold.js' %}" defer></script>
 <script src="{% static 'hub/home_edit.js' %}" defer></script>
 {% endif %}
 {% endblock %}

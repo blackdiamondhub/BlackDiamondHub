@@ -10,6 +10,10 @@
     // hit:     each control takes a tap at its middle: pinned ones where they
     //          are, the rest scrolled to the middle of the screen.
     // missing: selectors in `expect` with no element on the page to see.
+    // cut:     hold labels or second lines cut off ("..." or running out of the button).
+    // "Shown" means two things here: what paints here now (covered, header) and
+    // what scrolling, the page's or an inner scroller's, can bring into view
+    // (controls to tap, missing, cut).
     var SEL = 'a[href], button, input:not([type=hidden]), select, textarea, summary, '
         + '[role=button], [role=switch], [role=link], [tabindex]:not([tabindex="-1"])';
     var MIN = 48;
@@ -17,7 +21,74 @@
     // <body> scrolls itself when html and body are 100% high with overflow set.
     function boxes() { return [document.documentElement, document.body].concat(Array.prototype.slice.call(document.querySelectorAll('body *'))); }
 
-    function shown(el) {
+    // The part of an element's box that can paint: its border box cut by every
+    // clip that really applies to it. A clip-path clips all of an element's
+    // descendants; `clip` and overflow only clip what has the element in its
+    // containing-block chain (an absolute child of a static box escapes it).
+    // `reach`: what scrolling can bring into view, so a scroller (overflow auto or
+    // scroll, the page's or an inner one) doesn't cut; hidden and clip still do.
+    // Without it: what paints here now.
+    function cbOf(e) {
+        var pos = getComputedStyle(e).position;
+        if (pos !== 'absolute' && pos !== 'fixed') return e.parentElement;
+        for (var a = e.parentElement; a; a = a.parentElement) {
+            var s = getComputedStyle(a);
+            if (s.transform !== 'none' || s.perspective !== 'none' || s.filter !== 'none'
+                || /paint|layout|strict|content/.test(s.contain || '')) return a;
+            if (pos === 'absolute' && s.position !== 'static') return a;
+        }
+        return null;  // the viewport
+    }
+    function len(v, size) {
+        var m = /^(-?[\d.]+)(px|%)?$/.exec(v);
+        if (!m) return null;
+        return m[2] === '%' ? size * parseFloat(m[1]) / 100 : parseFloat(m[1]);
+    }
+    function clipPathBox(e, r) {
+        var m = /^inset\(([^)]*)\)/.exec(getComputedStyle(e).clipPath);
+        if (!m) return null;  // none, or a shape we don't measure: treated as not clipping
+        var v = m[1].split(/\s+round\s+/)[0].trim().split(/\s+/);
+        v = [v[0], v[1] || v[0], v[2] || v[0], v[3] || v[1] || v[0]];
+        var t = len(v[0], r.height), rt = len(v[1], r.width), b = len(v[2], r.height), l = len(v[3], r.width);
+        if ([t, rt, b, l].indexOf(null) >= 0) return null;
+        return { left: r.left + l, top: r.top + t, right: r.right - rt, bottom: r.bottom - b };
+    }
+    function clipRectBox(e, r) {
+        var s = getComputedStyle(e);
+        if (s.position !== 'absolute' && s.position !== 'fixed') return null;
+        var m = /^rect\(([^)]*)\)/.exec(s.clip);
+        if (!m) return null;
+        var v = m[1].split(/[\s,]+/).filter(Boolean);
+        function at(i, auto) { return v[i] === 'auto' ? auto : len(v[i], 0); }
+        var t = at(0, 0), rt = at(1, r.width), b = at(2, r.height), l = at(3, 0);
+        if ([t, rt, b, l].indexOf(null) >= 0) return null;
+        return { left: r.left + l, top: r.top + t, right: r.left + rt, bottom: r.top + b };
+    }
+    function cut(a, b) {
+        return { left: Math.max(a.left, b.left), top: Math.max(a.top, b.top),
+                 right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom) };
+    }
+    function scrolls(v) { return v === 'auto' || v === 'scroll'; }
+    function paintable(el, reach) {
+        var r = el.getBoundingClientRect(), v = { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, c;
+        for (var e = el; e && e.nodeType === 1; e = e.parentElement) {
+            c = clipPathBox(e, e.getBoundingClientRect());
+            if (c) v = cut(v, c);
+        }
+        for (var a = el; a; a = cbOf(a)) {
+            var ar = a.getBoundingClientRect();
+            c = clipRectBox(a, ar);
+            if (c) v = cut(v, c);
+            if (a === el || a === document.documentElement || a === document.body) continue;
+            var s = getComputedStyle(a), pad = {
+                left: ar.left + a.clientLeft, top: ar.top + a.clientTop,
+                right: ar.left + a.clientLeft + a.clientWidth, bottom: ar.top + a.clientTop + a.clientHeight };
+            if (s.overflowX !== 'visible' && !(reach && scrolls(s.overflowX))) v = cut(v, { left: pad.left, right: pad.right, top: -Infinity, bottom: Infinity });
+            if (s.overflowY !== 'visible' && !(reach && scrolls(s.overflowY))) v = cut(v, { top: pad.top, bottom: pad.bottom, left: -Infinity, right: Infinity });
+        }
+        return v;
+    }
+    function shown(el, reach) {
         if (el.closest('[aria-hidden="true"], [inert], .visually-hidden, .sr-only')) return false;
         // Inside a closed <details>, only its summary is on the page.
         for (var d = el.closest('details:not([open])'); d; d = d.parentElement && d.parentElement.closest('details:not([open])')) {
@@ -29,9 +100,13 @@
             if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
             if (e !== el && parseFloat(cs.opacity) < 0.05) return false;
         }
-        var r = el.getBoundingClientRect();
-        return r.width >= 2 && r.height >= 2;
+        // Screen-reader-only by any technique (clipped to nothing, or inside a box
+        // too small to show it) leaves less than 2 px that can paint.
+        var v = paintable(el, reach);
+        return v.right - v.left >= 2 && v.bottom - v.top >= 2;
     }
+    function now(el) { return shown(el, false); }
+    function reachable(el) { return shown(el, true); }
     function name(el) {
         var s = el.tagName.toLowerCase();
         if (el.id) s += '#' + el.id;
@@ -62,13 +137,14 @@
 
     // 0. What the page must show.
     var missing = (expect || []).filter(function (sel) {
-        return !Array.prototype.some.call(document.querySelectorAll(sel), shown);
+        return !Array.prototype.some.call(document.querySelectorAll(sel), reachable);
     });
 
-    var all = Array.prototype.filter.call(document.querySelectorAll(SEL), shown);
+    // Controls count where scrolling (the page's or an inner scroller's) can bring them.
+    var all = Array.prototype.filter.call(document.querySelectorAll(SEL), reachable);
     var overlays = Array.prototype.filter.call(document.querySelectorAll('body *'), function (e) {
         var p = getComputedStyle(e).position;
-        return (p === 'fixed' || p === 'sticky') && shown(e) && parseFloat(getComputedStyle(e).opacity) >= 0.05;
+        return (p === 'fixed' || p === 'sticky') && now(e) && parseFloat(getComputedStyle(e).opacity) >= 0.05;
     });
     var scrolled = scrollY > 0 || boxes().some(function (e) { return e.scrollTop > 0; });
     var view = { left: 0, top: 0, right: vw, bottom: vh };
@@ -81,16 +157,19 @@
     var covered = [], clipped = [], hit = [], seen = {};
 
     // 1. Nothing pinned paints over text, a control or a row, whole or cut off.
-    var targets = all.concat(Array.prototype.filter.call(
-        document.querySelectorAll('.hst-row, .hst-app, [role=listitem], li'), shown)).map(function (el) {
-        return { el: el, r: el.getBoundingClientRect(), label: null };
+    //    Only what paints here now: a control scrolled out of an inner scroller
+    //    can't be covered where it isn't (step 4 still taps it once scrolled in).
+    var targets = all.filter(now).concat(Array.prototype.filter.call(
+        document.querySelectorAll('.hst-row, .hst-app, [role=listitem], li'), now)).map(function (el) {
+        return { el: el, r: cut(el.getBoundingClientRect(), paintable(el, false)), label: null };
     });
     var walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT), range = document.createRange();
     for (var n = walk.nextNode(); n; n = walk.nextNode()) {
-        if (!/\S/.test(n.nodeValue) || !n.parentElement || !shown(n.parentElement)) continue;
+        if (!/\S/.test(n.nodeValue) || !n.parentElement || !now(n.parentElement)) continue;
         range.selectNodeContents(n);
+        var box = paintable(n.parentElement, false);
         Array.prototype.forEach.call(range.getClientRects(), function (r) {
-            targets.push({ el: n.parentElement, r: r, label: 'text "' + n.nodeValue.trim().slice(0, 40) + '"' });
+            targets.push({ el: n.parentElement, r: cut(r, box), label: 'text "' + n.nodeValue.trim().slice(0, 40) + '"' });
         });
     }
     targets.forEach(function (t) {
@@ -117,7 +196,7 @@
     // 2. Header controls: whole, on screen, not cut off, big enough to tap.
     var bar = document.querySelector('nav.navbar');
     if (bar) {
-        Array.prototype.filter.call(bar.querySelectorAll(SEL), shown).forEach(function (el) {
+        Array.prototype.filter.call(bar.querySelectorAll(SEL), now).forEach(function (el) {
             if (el.closest('.dropdown-menu, .hub-menu')) return;
             var r = el.getBoundingClientRect();
             if (r.left < -0.5 || r.right > vw + 0.5 || r.top < -0.5) clipped.push(name(el) + ' off screen');
@@ -135,7 +214,30 @@
         });
     }
 
-    // 3. Each control takes the tap. Pinned ones are tried where they are; the
+    // 3. Hold text is never cut: a hold's label and second line wrap, they never
+    //    end in "..." or run out of the button.
+    var holdCut = [];
+    Array.prototype.forEach.call(document.querySelectorAll('[data-bdh-hold], .bdh-hold'), function (b) {
+        if (!reachable(b)) return;
+        var bb = b.getBoundingClientRect();
+        Array.prototype.forEach.call(b.querySelectorAll('.lbl, .sub'), function (s) {
+            if (!/\S/.test(s.textContent) || !reachable(s)) return;
+            var why = null;
+            if (s.scrollWidth > s.clientWidth + 1 || s.scrollHeight > s.clientHeight + 1) why = 'overflows its box';
+            else {
+                range.selectNodeContents(s);
+                var box = cut(paintable(s, true), { left: bb.left, top: bb.top, right: bb.right, bottom: bb.bottom });
+                Array.prototype.some.call(range.getClientRects(), function (r) {
+                    if (r.width < 1) return false;
+                    if (r.left < box.left - 1 || r.right > box.right + 1 || r.top < box.top - 1 || r.bottom > box.bottom + 1) { why = 'runs out of the button'; return true; }
+                    return false;
+                });
+            }
+            if (why) holdCut.push(name(b) + ' ' + (s.classList.contains('sub') ? 'second line' : 'label') + ' ' + why);
+        });
+    });
+
+    // 4. Each control takes the tap. Pinned ones are tried where they are; the
     //    rest scrolled to the middle of the screen. (Scroll positions are put back.)
     var sx = scrollX, sy = scrollY, inner = [];
     boxes().forEach(function (e) { if (e.scrollTop) inner.push([e, e.scrollTop]); });
@@ -157,5 +259,5 @@
     inner.forEach(function (p) { p[0].scrollTop = p[1]; });
     scrollTo({ left: sx, top: sy, behavior: 'instant' });
 
-    return { covered: covered, clipped: clipped, hit: hit, missing: missing, controls: all.length };
+    return { covered: covered, clipped: clipped, hit: hit, missing: missing, cut: holdCut, controls: all.length };
 }

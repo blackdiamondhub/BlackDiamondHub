@@ -1,4 +1,6 @@
-from django.urls import path
+from django.urls import include, path
+
+from wallscreens.urls import settings_urlpatterns as wallscreen_urls
 
 from . import (
     apps_views, assistant_views, guests_views, ha_views, mcp_views, phone_views, prefs_views, speech_views, views,
@@ -27,6 +29,8 @@ urlpatterns = [
     path("apps/live/", apps_views.installed_live, name="hub_settings_apps_live"),
     path("apps/budget/", apps_views.memory_budget, name="hub_settings_apps_budget"),
     path("apps/update-all/", apps_views.update_all, name="hub_settings_apps_update_all"),
+    path("apps/leftover/", apps_views.leftover, name="hub_settings_apps_leftover"),
+    path("apps/leftover/<str:app_id>/delete/", apps_views.leftover_delete, name="hub_settings_leftover_delete"),
     path("apps/store/", apps_views.store, name="hub_settings_store"),
     path("apps/store/<str:app_id>/", apps_views.store_app, name="hub_settings_store_app"),
     path("apps/<str:app_id>/manage/", apps_views.manage, name="hub_settings_app_manage"),
@@ -39,6 +43,7 @@ urlpatterns = [
     path("app/<str:app_id>/", views.app_settings, name="hub_settings_app"),
     path("push/", views.push_stats, name="hub_settings_push"),
     path("away-home/", views.occupancy_page, name="hub_settings_occupancy"),
+    path("wall-screens/", include(wallscreen_urls)),
     path("mcp/", mcp_views.mcp, name="hub_settings_mcp"),
     path("mcp/activity/", mcp_views.mcp_activity, name="hub_settings_mcp_activity"),
 ]

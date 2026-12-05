@@ -836,40 +836,26 @@ class StayModeTests(TestCase):
         HOOK_STATE["stay"] = "The Smiths"
         self.assertIsNone(current_stay())
 
-    @override_settings(HUB_ADMIN_STAY_USER="lodge")
-    def test_admin_stay_signs_the_hub_in(self):
+    def test_admin_stay_leaves_an_anonymous_request_a_guest(self):
+        # The hub no longer signs every request in during an admin stay (that was
+        # HUB_ADMIN_STAY_USER); only enrolled wall screens are signed in (wallscreens).
         User.objects.create_user("lodge", is_staff=True)
         HOOK_STATE["stay"] = Stay("Household", checkout=self.checkout, admin=True)
         response = self.client.get("/")
-        self.assertEqual(response.context["hub_mode"], ADMIN)
-        self.assertEqual(response.context["user"].username, "lodge")
-        self.assertEqual(self.client.get("/hub/api/status/").json()["mode"], ADMIN)
-        # Not remembered: the hub is back to guest once the stay ends.
-        cache.clear()
-        HOOK_STATE["stay"] = None
-        self.assertEqual(self.client.get("/").context["hub_mode"], GUEST)
+        self.assertEqual(response.context["hub_mode"], GUEST)
+        self.assertFalse(response.context["user"].is_authenticated)
+        self.assertEqual(self.client.get("/hub/api/status/").json()["mode"], GUEST)
 
-    @override_settings(HUB_ADMIN_STAY_USER="lodge")
-    def test_guest_stay_or_missing_user_does_not_sign_in(self):
-        self.assertEqual(self.client.get("/").context["hub_mode"], GUEST)
-        HOOK_STATE["stay"] = Stay("Household", checkout=self.checkout, admin=True)
-        cache.clear()
-        self.assertEqual(self.client.get("/").context["hub_mode"], GUEST)
-
-    def test_admin_stay_without_setting_is_guest_mode(self):
-        User.objects.create_user("lodge", is_staff=True)
-        HOOK_STATE["stay"] = Stay("Household", checkout=self.checkout, admin=True)
-        self.assertEqual(self.client.get("/").context["hub_mode"], GUEST)
-
-    def test_admin_stay_user_comes_from_its_env_var(self):
+    def test_admin_stay_user_setting_is_retired(self):
         import importlib
         import os
         from unittest import mock
 
         from BlackDiamondHub import settings as hub_settings
         with mock.patch.dict(os.environ, {"HUB_ADMIN_STAY_USER": "house"}):
-            self.assertEqual(importlib.reload(hub_settings).HUB_ADMIN_STAY_USER, "house")
+            self.assertFalse(hasattr(importlib.reload(hub_settings), "HUB_ADMIN_STAY_USER"))
         importlib.reload(hub_settings)
+        self.assertNotIn("hub.admin_stay.AdminStayMiddleware", hub_settings.MIDDLEWARE)
 
     def test_production_databases_pool_connections(self):
         # A new Postgres connection per request cost ~40 ms on every broker call, and

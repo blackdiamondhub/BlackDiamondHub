@@ -11,6 +11,7 @@ https://docs.djangoproject.com/en/5.1/ref/settings/
 """
 
 from pathlib import Path
+import importlib.util
 import os
 from dotenv import load_dotenv
 from django.core.exceptions import ImproperlyConfigured
@@ -94,6 +95,7 @@ INSTALLED_APPS = [
     'hub_mcp',
     'appliances',
     'appliance_history',
+    'wallscreens',
 ]
 
 # Hub apps. Each one describes itself in <app>/plugin.py; apps installed from
@@ -170,7 +172,8 @@ MIDDLEWARE = [
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
-    'hub.admin_stay.AdminStayMiddleware',
+    # A wall screen's sign-in holds only while its lease does (wallscreens).
+    'wallscreens.middleware.LeaseMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
@@ -320,7 +323,12 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/5.1/howto/static-files/
 
 STATIC_URL = '/static/'
-STATICFILES_DIRS = [os.path.join(BASE_DIR, 'static')]
+STATICFILES_DIRS = [
+    os.path.join(BASE_DIR, 'static'),
+    # The SDK's shared UI (hold buttons) under static/sdk/, so hub pages and
+    # app pages run the same pinned code: {% static 'sdk/bdh/hold.js' %}.
+    ('sdk', os.path.join(importlib.util.find_spec('bdh_sdk').submodule_search_locations[0], 'runtime', 'static')),
+]
 STATIC_ROOT = os.path.join(BASE_DIR, 'staticfiles')
 # Static files are served by WhiteNoise (collected at image build time).
 STORAGES = {
@@ -377,10 +385,7 @@ SPOTIFY_CLIENT_SECRET = os.getenv('SPOTIFY_CLIENT_SECRET')
 SPOTIFY_REDIRECT_URI = f'{os.getenv("HOST")}/sonos_control/spotify/auth/callback/'
 SPOTIFY_SCOPE= ['user-read-recently-played', 'user-top-read', 'user-library-read']
 
-# During an admin stay (a stay its app marks admin) the hub acts as signed in
-# as this user. Blank turns automatic sign-in off. Use a non-staff account:
-# anyone on the LAN gets its access for the stay.
-HUB_ADMIN_STAY_USER = os.environ.get('HUB_ADMIN_STAY_USER', '')
+
 
 ############################################
 ### Security headers (internal LAN app)  ###

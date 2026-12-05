@@ -40,6 +40,12 @@ def saved_redirect(request, default):
     return redirect(default)
 
 
+def wants_json(request):
+    """A hold button posting with fetch asks for JSON so it can show the result
+    on the button; a plain form post still gets a redirect."""
+    return "application/json" in request.headers.get("Accept", "")
+
+
 _label = quick.app_label
 
 
@@ -95,6 +101,8 @@ def _lodge_sections():
     return [
         {"id": "location", "label": "General", "icon": "fa-gear", "url": reverse("hub_settings_location")},
     ] + custom + [
+        {"id": "wallscreens", "label": "Wall screens", "icon": "fa-desktop",
+         "url": reverse("hub_settings_wallscreens")},
         {"id": "home", "label": "Home layout", "icon": "fa-table-cells-large", "url": reverse("hub_settings_home")},
         {"id": "quick", "label": "Quick actions", "icon": "fa-bolt", "url": reverse("hub_settings_quick")},
         {"id": "ha", "label": "Home Assistant", "icon": "fa-home", "url": reverse("hub_settings_ha")},

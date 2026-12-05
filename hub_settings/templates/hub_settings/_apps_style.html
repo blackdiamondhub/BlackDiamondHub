@@ -45,10 +45,19 @@
     {% include 'hub_settings/_app_icon_style.html' %}
     .ap-perm > i:first-child { width: 22px; text-align: center; color: var(--acc2); font-size: 18px; }
     .ap-logs { margin: 0; padding: 16px 22px; max-height: 340px; overflow: auto; background: #0d1420; color: #b9c8db; font: 12.5px/1.5 ui-monospace, Consolas, monospace; white-space: pre-wrap; word-break: break-all; }
-    .ap-hold { position: relative; overflow: hidden; background: rgba(255,107,107,.12); color: var(--red); }
-    .ap-hold::before { content: ""; position: absolute; inset: 0; width: 0; background: rgba(255,107,107,.30); }
-    .ap-hold.go::before { width: 100%; transition: width 1.5s linear; }
-    .ap-hold span { position: relative; }
+    .ap-uninstall { display: flex; flex-direction: column; align-items: flex-start; gap: 14px; margin-bottom: 24px; }
+    .ap-uninstall p { margin: 0; }
+    .ap-uninstall .hst-note { align-self: stretch; margin: 0; }
+    .ap-purge { display: flex; align-items: center; gap: 10px; min-height: 48px; cursor: pointer; }
+    /* The whole row is the target, so the focus ring goes round the row, not the box. */
+    .ap-uninstall .ap-purge { align-self: stretch; padding: 0 10px; margin: 0 -10px; border-radius: 10px; }
+    @supports selector(:has(*)) {
+        .ap-purge input:focus-visible { outline: none; }
+        .ap-purge:has(input:focus-visible) { outline: 2px solid var(--acc2); outline-offset: 0; }
+    }
+    .ap-purge input { width: 22px; height: 22px; accent-color: #f87171; }
+    .ap-purge:has(input:disabled) { opacity: .5; cursor: default; }
+    .ap-uninstall .bdh-hold { width: auto; max-width: 100%; }
     .ap-sub { color: var(--mut); font-size: 14px; }
     .ap-empty { padding: 26px 22px; color: var(--mut); }
     .hst-row a.hst-btn { display: inline-flex; align-items: center; text-decoration: none; }
@@ -68,6 +77,21 @@
     .ap-prog i { display: block; height: 100%; width: 40%; background: var(--acc); border-radius: 3px; animation: ap-slide 1.4s ease-in-out infinite; }
     @keyframes ap-slide { from { margin-left: -40%; } to { margin-left: 100%; } }
     .ap-guests-lock { color: var(--dim); font-size: 18px; width: 48px; text-align: center; flex: none; }
+    /* Leftover data (#477) */
+    .ap-left-intro { margin: 0; padding: 4px 22px 12px; color: var(--mut); font-size: 14px; line-height: 1.45; }
+    #leftover-data { scroll-margin-top: 80px; }
+    #ap-leftover-msg .hst-note:last-child { margin-bottom: 16px; }
+    /* Wall: the name keeps at least the hold's width; the hold is at most 360 px and its
+       label wraps, centred (a short one stays on one line). */
+    .ap-left-row > .lbl { flex: 1 1 0; min-width: min(360px, 45%); }
+    .ap-left-row > .lbl b { overflow-wrap: anywhere; }
+    .ap-left-del { flex: 0 1 auto; max-width: 360px; min-width: 0; margin: 0; }
+    .ap-left-del .bdh-hold { width: auto; max-width: 100%; }
+    .ap-left-del .bdh-hold .lbl { white-space: normal; text-align: center; }
+    .ap-left-err { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; padding: 10px 22px 18px; color: var(--mut); }
+    .ap-left-err .hst-btn { min-height: 48px; }
+    /* A link in a message is a 48 px target without making the line taller. */
+    .hst-note a.ap-msg-link { display: inline-block; padding: 12px 0; margin: -12px 0; color: var(--acc2); }
     @media (max-width: 1100px) { .ap-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
     @media (max-width: 760px) { .ap-grid, .ap-resource-grid { grid-template-columns: 1fr; } .ap-mem { display: none; } }
     /* Manage header buttons are touch targets at every width (the wall screen is touch). */
@@ -86,5 +110,9 @@
         .ap-mhead > .act { grid-area: act; margin-left: 0; flex-wrap: wrap; gap: 8px; }
         .ap-mhead .ap-restart { width: 48px; height: 48px; padding: 0; display: grid; place-items: center; }
         .ap-mhead .ap-btxt { display: none; }
+        .ap-left-row { flex-wrap: wrap; row-gap: 10px; }
+        .ap-left-row > .lbl { min-width: 0; }
+        .ap-left-del { flex: 1 0 100%; max-width: none; }
+        .ap-left-del .bdh-hold { width: 100%; min-height: 48px; }  /* fills its row; a long name wraps, never cut */
     }
 </style>
