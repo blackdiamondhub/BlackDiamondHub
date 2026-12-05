@@ -1,4 +1,5 @@
 {% extends 'hub_settings/_layout.html' %}
+{% load broker_tags %}
 
 {% block section %}
 <style>
@@ -16,7 +17,7 @@
     <div class="hst-head">
         <div>
             <h2>{{ appliance.name }}</h2>
-            <p>{{ type_title }}, read by {{ appliance.install.app_id }}. What the device reports fills in on its own; anything you enter here wins. Staff only: guests never see these.</p>
+            <p>{{ type_title }}, read by {{ appliance.install|app_name }}. What the device reports fills in on its own; anything you enter here wins. Staff only: guests never see these.</p>
         </div>
     </div>
     {% if saved %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Saved.</div>{% endif %}

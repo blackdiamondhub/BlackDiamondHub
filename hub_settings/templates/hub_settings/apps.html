@@ -64,7 +64,7 @@
     {% for a in builtin %}
     <div class="hst-app">
         {% include 'hub_settings/_app_icon.html' with src=a.img %}
-        <div class="lbl"><b>{{ a.label }}</b><small>{{ a.id }}{% if a.version %} · v{{ a.version }}{% endif %} · part of this hub</small></div>
+        <div class="lbl"><b>{{ a.label }}</b><small>{{ a.id }}{# id-ok: diagnostic, under the name #}{% if a.version %} · v{{ a.version }}{% endif %} · part of this hub</small></div>
         {% if a.settings_url %}<a href="{{ a.settings_url }}">Settings <i class="fas fa-chevron-right" aria-hidden="true"></i></a>{% endif %}
     </div>
     {% endfor %}

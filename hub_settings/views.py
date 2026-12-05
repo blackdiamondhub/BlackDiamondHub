@@ -44,7 +44,9 @@ _label = quick.app_label
 
 
 def _icon(spec):
-    return spec.tiles[0].icon if spec.tiles else ""
+    from broker.names import app_icon
+
+    return app_icon(spec.id, spec=spec)
 
 
 @lru_cache(maxsize=1)

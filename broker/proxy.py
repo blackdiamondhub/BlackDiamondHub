@@ -32,7 +32,7 @@ from django.utils.encoding import escape_uri_path, iri_to_uri
 
 from hub import guest_access
 
-from . import conf, lifecycle, push, remote, starting
+from . import conf, lifecycle, names, push, remote, starting
 
 log = logging.getLogger(__name__)
 
@@ -367,20 +367,12 @@ async def app_proxy(scope, receive, send):
     return await _http(scope, receive, send, install, who, cacheable)
 
 
-def display_name(install):
-    """What guests call the app: its first tile's title, not its id."""
-    for tile in (install.manifest or {}).get("tiles") or ():
-        if isinstance(tile, dict) and tile.get("title"):
-            return str(tile["title"])
-    return install.app_id
-
-
 async def _starting(scope, receive, send, install):
     if scope["type"] == "websocket":
         await receive()  # websocket.connect
         await send({"type": "websocket.close", "code": 1013})
         return
-    body = starting.page(display_name(install), STARTING_RETRY).encode()
+    body = starting.page(names.install_name(install), STARTING_RETRY).encode()
     await _plain(send, 503, body, b"text/html; charset=utf-8",
                  [(b"retry-after", str(STARTING_RETRY).encode()), NO_STORE])
 

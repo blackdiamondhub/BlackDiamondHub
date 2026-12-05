@@ -1,4 +1,5 @@
 {% extends 'hub_settings/_layout.html' %}
+{% load broker_tags %}
 
 {% block section %}
 <style>
@@ -129,7 +130,7 @@
             <div class="ctl mcp-picks">
                 {% for a in log_apps %}
                 <label class="hst-pick"><input type="checkbox" name="log_apps" value="{{ a.id }}"{% if a.checked %} checked{% endif %}{% if not can_edit %} disabled{% endif %}>
-                    {{ a.id }}{% if not a.installed %} <small>(not installed)</small>{% endif %}</label>
+                    {{ a.id|app_name }} <small>{{ a.id }}{# id-ok: the id MCP's app_logs takes #}{% if not a.installed %} · not installed{% endif %}</small></label>
                 {% empty %}<small>No container apps installed.</small>
                 {% endfor %}
             </div>

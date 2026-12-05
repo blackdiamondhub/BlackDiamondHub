@@ -18,7 +18,7 @@ from django.utils.cache import patch_vary_headers
 from django.utils.encoding import escape_uri_path, iri_to_uri
 from django.views.decorators.csrf import csrf_exempt
 
-from . import lifecycle, remote, rpc as ops, starting, visitor
+from . import lifecycle, names, remote, rpc as ops, starting, visitor
 from .models import AppInstall, AuditEntry
 from .ratelimit import limiter
 from .tokens import authenticate, bearer
@@ -128,10 +128,8 @@ def _spec(app_id):
 def _starting(request, app_id):
     """An installed app whose manifest isn't in yet (it's starting or updating):
     a page that reloads itself, so a wall display isn't stranded on a 404."""
-    from .proxy import display_name
-
     install = AppInstall.objects.filter(app_id=app_id).first()
-    name = display_name(install) if install else app_id
+    name = names.install_name(install) if install else names.app_name(app_id)
     resp = HttpResponse(starting.page(name, STARTING_RETRY), status=503)
     resp["Retry-After"] = str(STARTING_RETRY)
     resp["Cache-Control"] = "private, no-store"
@@ -148,10 +146,11 @@ def _app_src(request, spec, path):
 
 
 def _title(spec, request):
-    """The navbar title until the app sends its own: the best-matching tile's."""
+    """The navbar title until the app sends its own: the best-matching tile's
+    (a tile's own label), else the app's name."""
     tiles = sorted(spec.tiles, key=lambda t: len(t.url), reverse=True)
     tile = next((t for t in tiles if request.path.startswith(t.url)), None) or next(iter(tiles), None)
-    return tile.title if tile else spec.id
+    return tile.title if tile else names.app_name(spec.id, spec=spec)
 
 
 def _who(request):

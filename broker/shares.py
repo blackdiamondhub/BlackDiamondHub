@@ -23,7 +23,7 @@ from django.db import IntegrityError, transaction
 from django.db.models import Sum
 from django.utils import timezone
 
-from . import catalog, contracts
+from . import contracts, names
 from .models import AppInstall, ShareBlob, ShareGrant, ShareRevision
 
 log = logging.getLogger(__name__)
@@ -360,7 +360,7 @@ def list_for(install):
         if share["contract"] and provider != install.app_id and not may_read(install, provider, share):
             continue
         rev = latest(provider, name)
-        out.append({"provider": provider, "provider_title": catalog.display_name(installs[provider]),
+        out.append({"provider": provider, "provider_title": names.install_name(installs[provider]),
                     "name": name, "title": share["title"], "type": share["type"],
                     "contract": share["contract"], "revision": rev.revision if rev else 0,
                     "rev": rev.pk if rev else 0, "updated": rev.created if rev else None})

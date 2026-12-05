@@ -344,12 +344,28 @@ class HelperTests(TestCase):
                          "bdh_cams_session=2; bdh_cams_csrf=3")
         self.assertEqual(proxy.app_cookies(None, names), "")
 
-    def test_display_name_falls_back_to_id(self):
+    def test_starting_page_names_the_app_never_by_its_id(self):
+        # #483: the catalog's name, else the tile title, else the id made readable.
+        from unittest.mock import patch
+
+        from broker import names
+
         install = AppInstall(app_id="snow_report", manifest={"tiles": [{"title": "Mountain Conditions"}]})
-        self.assertEqual(proxy.display_name(install), "Mountain Conditions")
-        for manifest in (None, {}, {"tiles": []}, {"tiles": [{"title": ""}]}):
-            install.manifest = manifest
-            self.assertEqual(proxy.display_name(install), "snow_report")
+        with patch.object(names, "_catalog_app", return_value={}):
+            self.assertEqual(names.install_name(install), "Mountain Conditions")
+            for manifest in (None, {}, {"tiles": []}, {"tiles": [{"title": ""}]}):
+                install.manifest = manifest
+                self.assertEqual(names.install_name(install), "Snow Report")
+        with patch.object(names, "_catalog_app", return_value={"name": "Snow & Lifts"}):
+            sent = []
+
+            async def send(message):
+                sent.append(message)
+
+            async_to_sync(proxy._starting)({"type": "http"}, None, send, install)
+        body = b"".join(m.get("body", b"") for m in sent)
+        self.assertIn(b"Snow &amp; Lifts", body)
+        self.assertNotIn(b"snow_report", body)
 
     def test_app_ids_sharing_cookie_names_refused(self):
         reset_broker()

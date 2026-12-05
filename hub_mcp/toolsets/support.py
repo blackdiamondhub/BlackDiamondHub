@@ -165,7 +165,7 @@ def _memory(record, view, with_stats=False):
 
 
 def _app_row(record, view, data, with_stats=False):
-    from broker import catalog
+    from broker import names
 
     running = None
     status = None
@@ -176,7 +176,7 @@ def _app_row(record, view, data, with_stats=False):
             running = view.get("container_status") == "running"
     return {
         "id": record.app_id,
-        "name": catalog.display_name(record),
+        "name": names.install_name(record, data=data),
         "version": record.version,
         "runtime": record.runtime,
         "enabled": record.enabled,
