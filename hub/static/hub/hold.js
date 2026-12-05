@@ -32,8 +32,10 @@
         label.textContent = o.label;
         function hint(text) { if (o.hintEl) o.hintEl.textContent = text; }
         hint(o.hint || '');
-        // Mark the button once usable()'s time check passes, from the same clock.
+        // Mark the button once usable()'s time check passes, from the same clock. The timer only
+        // decides when to look again, so an early or late one can't mark it before that.
         var armTimer = null;
+        btn.removeAttribute('data-armed');
         function armed() { return performance.now() - since >= ARM_AFTER; }
         (function arm() {
             if (!armed()) { armTimer = setTimeout(arm, ARM_AFTER - (performance.now() - since)); return; }
@@ -112,28 +114,25 @@
         function onVis() { if (document.hidden) stop(false); }
         function noClick(e) { e.preventDefault(); }
 
-        btn.addEventListener('pointerdown', onDown);
-        btn.addEventListener('pointermove', onMove);
-        btn.addEventListener('pointerup', onUp);
-        btn.addEventListener('pointercancel', onCancel);
-        btn.addEventListener('lostpointercapture', onCancel);
-        btn.addEventListener('keydown', onKeyDown);
-        btn.addEventListener('keyup', onKeyUp);
-        btn.addEventListener('blur', away);
-        btn.addEventListener('click', noClick);
-        btn.addEventListener('contextmenu', noClick);
-        window.addEventListener('blur', away);
-        document.addEventListener('visibilitychange', onVis);
+        var on = [
+            [btn, 'pointerdown', onDown], [btn, 'pointermove', onMove], [btn, 'pointerup', onUp],
+            [btn, 'pointercancel', onCancel], [btn, 'lostpointercapture', onCancel],
+            [btn, 'keydown', onKeyDown], [btn, 'keyup', onKeyUp], [btn, 'blur', away],
+            [btn, 'click', noClick], [btn, 'contextmenu', noClick],
+            [window, 'blur', away], [document, 'visibilitychange', onVis],
+        ];
+        on.forEach(function (l) { l[0].addEventListener(l[1], l[2]); });
 
         return {
             state: state,
             cancel: away,
             hint: hint,
+            // Leaves the button as it was before attach(), so it can be attached again.
             destroy: function () {
                 stop(false);
                 clearTimeout(armTimer);
-                window.removeEventListener('blur', away);
-                document.removeEventListener('visibilitychange', onVis);
+                btn.removeAttribute('data-armed');
+                on.forEach(function (l) { l[0].removeEventListener(l[1], l[2]); });
             },
         };
     }

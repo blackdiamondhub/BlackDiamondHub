@@ -65,6 +65,54 @@ window.fetch = function (url, opts) {
         : held.apply(self, args).then(resolve, reject)));
 };
 """
+# A controlled clock for hold.js (it reads performance.now and setTimeout when it runs, so the rig
+# swaps those for the length of one synchronous script and puts them back after). ``advance(ms)``
+# moves the clock and runs the timers that come due, in order; ``fireEarly()`` runs the pending
+# ones before they are due. Buttons stay out of the document, so no page handler sees the events.
+# ``look(b)`` = [data-armed shown, a pointer press taken, an Enter press taken].
+HOLD_RIG = """
+const real = {setTimeout: window.setTimeout, clearTimeout: window.clearTimeout};
+let now = 1000, seq = 0;
+const timers = new Map();
+performance.now = () => now;
+window.setTimeout = (fn, ms) => {
+    const id = 'rig' + (++seq);
+    timers.set(id, {fn: fn, at: now + Math.max(0, ms || 0)});
+    return id;
+};
+window.clearTimeout = id => { if (!timers.delete(id)) real.clearTimeout.call(window, id); };
+const restore = () => {
+    delete performance.now;
+    window.setTimeout = real.setTimeout;
+    window.clearTimeout = real.clearTimeout;
+};
+const advance = ms => {
+    const end = now + ms;
+    for (;;) {
+        let due = null;
+        timers.forEach((t, id) => { if (t.at <= end && (due === null || t.at < timers.get(due).at)) due = id; });
+        if (due === null) break;
+        const t = timers.get(due);
+        timers.delete(due);
+        now = t.at;
+        t.fn();
+    }
+    now = end;
+};
+const fireEarly = () => { const all = [...timers.values()]; timers.clear(); all.forEach(t => t.fn()); };
+const make = () => { const b = document.createElement('button'); b.type = 'button'; b.className = 'bdh-hold'; return b; };
+const ev = type => new PointerEvent(type, {bubbles: true, cancelable: true, pointerId: 41,
+                                           pointerType: 'mouse', button: 0, isPrimary: true});
+const kev = type => new KeyboardEvent(type, {key: 'Enter', bubbles: true, cancelable: true});
+const took = (b, down, up) => {
+    b.dispatchEvent(down);
+    const yes = b.getAttribute('data-state') === 'holding';
+    b.dispatchEvent(up);
+    return yes;
+};
+const look = b => [b.hasAttribute('data-armed'), took(b, ev('pointerdown'), ev('pointerup')),
+                   took(b, kev('keydown'), kev('keyup'))];
+"""
 
 
 @tag("selenium")
@@ -952,53 +1000,82 @@ class HomeEditUiTest(SeleniumTestCase):
 
     # --- the hold button's arming rule, and the signal tests wait on -------------------------
 
+    def hold_rig(self, body):
+        """Run ``body`` (JS, may ``return``) with HOLD_RIG's clock, restoring the real one after."""
+        WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.BDHHold"))
+        return self.js(HOLD_RIG + "try {" + body + "} finally { restore(); }")
+
     def test_a_hold_button_shows_armed_only_once_it_takes_presses(self):
-        # hold.js ignores a new button's first 300 ms; data-armed tells tests that time is up.
-        # Pressed straight away it does nothing; once data-armed shows, a press always starts a
-        # hold; and a state that takes no presses (pending) refuses one while armed.
+        # hold.js ignores a new button's first 300 ms; data-armed tells tests that time is up. It
+        # never shows while presses are refused, even if its timer fires early; a stalled timer
+        # only makes it late. A state that takes no presses (pending) refuses one while armed.
         self.admin_home()
-        self.browser.set_script_timeout(10)
-        seen, pending = self.browser.execute_async_script("""
-            const done = arguments[arguments.length - 1];
-            const b = document.createElement('button');
-            b.type = 'button';
-            b.className = 'bdh-hold';
-            document.body.appendChild(b);
-            const t0 = performance.now();
-            const h = BDHHold.attach(b, {ms: 5000, label: 'Probe', onFire: () => {}});
-            const ev = t => new PointerEvent(t, {bubbles: true, cancelable: true, pointerId: 41,
-                                                 pointerType: 'mouse', button: 0, isPrimary: true});
-            const press = () => {
-                b.dispatchEvent(ev('pointerdown'));
-                const took = b.getAttribute('data-state') === 'holding';
-                b.dispatchEvent(ev('pointerup'));
-                return took;
-            };
-            const seen = [];
-            (function probe() {
-                const shown = b.hasAttribute('data-armed');
-                seen.push([performance.now() - t0, shown, press()]);
-                if (seen.filter(s => s[1]).length < 5 && performance.now() - t0 < 3000) {
-                    setTimeout(probe, 5);
-                    return;
-                }
-                h.state('pending');
-                const pending = [b.hasAttribute('data-armed'), press()];
-                h.destroy();
-                b.remove();
-                done([seen, pending]);
-            })();
+        seen = self.hold_rig("""
+            const b = make(), out = {};
+            const h = BDHHold.attach(b, {ms: 1500, label: 'Probe', onFire: () => {}});
+            out.start = look(b);
+            advance(150);
+            fireEarly();
+            out.early = look(b);
+            advance(149);
+            out.at299 = look(b);
+            advance(1);
+            out.at300 = look(b);
+            h.state('pending');
+            out.pending = look(b);
+            h.state('idle');
+            out.idle = look(b);
+            h.destroy();
+            const c = make();
+            const k = BDHHold.attach(c, {ms: 1500, label: 'Stalled', onFire: () => {}});
+            now += 350;
+            out.stalled = look(c);
+            advance(0);
+            out.caughtUp = look(c);
+            k.destroy();
+            return out;
         """)
-        self.assertEqual(seen[0][1:], [False, False], "a press straight away was taken")
-        self.assertTrue(any(s[1] for s in seen), f"never armed: {seen[-1]}")
-        for at, shown, took in seen:
-            if shown:
-                self.assertTrue(took, f"armed at {at:.0f} ms but the press was refused")
-            if at < 290:
-                self.assertFalse(took or shown, f"taken or armed at {at:.0f} ms, before 300 ms")
-        first = next(at for at, shown, _ in seen if shown)
-        self.assertGreaterEqual(first, 300, "armed before 300 ms")
-        self.assertEqual(pending, [True, False], "a pending button took a press")
+        refused, taken = [False, False, False], [True, True, True]
+        self.assertEqual(seen["start"], refused, "pressed straight away")
+        self.assertEqual(seen["early"], refused, "its timer fired at 150 ms")
+        self.assertEqual(seen["at299"], refused, "at 299 ms")
+        self.assertEqual(seen["at300"], taken, "at 300 ms")
+        self.assertEqual(seen["pending"], [True, False, False], "pending and armed")
+        self.assertEqual(seen["idle"], taken, "back to idle")
+        self.assertEqual(seen["stalled"], [False, True, True], "350 ms with its timer held up")
+        self.assertEqual(seen["caughtUp"], taken, "once its timer ran")
+
+    def test_a_hold_button_attached_again_starts_over(self):
+        # destroy() leaves the button as it was: no data-armed and no listeners, so attaching it
+        # again waits the full 300 ms, and a full hold fires only the new handle, once.
+        self.admin_home()
+        seen = self.hold_rig("""
+            const b = make(), out = {}, fired = [0, 0];
+            const one = BDHHold.attach(b, {ms: 1500, label: 'One', onFire: () => { fired[0] += 1; }});
+            advance(300);
+            out.first = look(b);
+            one.destroy();
+            out.destroyed = look(b);
+            const two = BDHHold.attach(b, {ms: 1500, label: 'Two', onFire: () => { fired[1] += 1; }});
+            out.again = look(b);
+            advance(299);
+            out.at299 = look(b);
+            advance(1);
+            out.at300 = look(b);
+            b.dispatchEvent(ev('pointerdown'));
+            advance(1500);
+            b.dispatchEvent(ev('pointerup'));
+            out.fired = fired;
+            two.destroy();
+            return out;
+        """)
+        refused, taken = [False, False, False], [True, True, True]
+        self.assertEqual(seen["first"], taken)
+        self.assertEqual(seen["destroyed"], refused, "a destroyed button still armed or took a press")
+        self.assertEqual(seen["again"], refused, "attached again: armed or taking presses at once")
+        self.assertEqual(seen["at299"], refused, "attached again: at 299 ms")
+        self.assertEqual(seen["at300"], taken, "attached again: at 300 ms")
+        self.assertEqual(seen["fired"], [0, 1], "a full hold after attaching again")
 
     # --- an answer that never finishes arriving is not an answer -----------------------------
 
