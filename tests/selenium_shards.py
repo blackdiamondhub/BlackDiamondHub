@@ -26,8 +26,16 @@ def _setup():
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "BlackDiamondHub.settings")
     import django
     from django.apps import apps
-    if not apps.ready:
+    if apps.ready:
+        return
+    # Load the settings as `manage.py test` does: settings.py switches on
+    # argv[1] == "test" (no connection pool, the test history database).
+    argv = sys.argv
+    sys.argv = [argv[0], "test"]
+    try:
         django.setup()
+    finally:
+        sys.argv = argv
 
 
 def suite_ids(labels=()):
