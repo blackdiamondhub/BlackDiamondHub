@@ -493,6 +493,14 @@
         background: rgba(13, 20, 32, .45) !important;
         -webkit-backdrop-filter: blur(20px) saturate(160%); backdrop-filter: blur(20px) saturate(160%);
     }
+    /* The wall display has no blur (base.html): a flat navy tint keeps text
+       readable over the sharp picture; edges and shadows stay. */
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) {
+        --glass: linear-gradient(135deg, rgba(12, 18, 30, .42), rgba(12, 18, 30, .30));
+    }
+    html.bdh-kiosk body.hub-home.tiles-dark { --glass: rgba(16, 24, 38, .72); }
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .navbar.bg-dark { background: rgba(13, 20, 32, .70) !important; }
+    html.bdh-kiosk body.hub-home.tiles-dark .navbar.bg-dark { background: rgba(13, 20, 32, .85) !important; }
 </style>
 {% endblock %}
 

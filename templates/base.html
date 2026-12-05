@@ -1,8 +1,10 @@
 {% load static display_tags %}
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en"{% if hub_kiosk %} class="bdh-kiosk"{% endif %}>
 <head>
     <meta charset="UTF-8">
+    {# Kiosks whose user agent lacks the marker still have the bridge before any paint. #}
+    <script>if (window.BDHDisplay) document.documentElement.classList.add('bdh-kiosk');</script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{{ hub_brand.name }}</title>
     <meta property="og:type" content="website">
@@ -31,6 +33,12 @@
             height: 100%;
             margin: 0;
             overflow-x: hidden;
+        }
+        /* No live blur on the BDH Display: every backdrop-filter costs the
+           kiosk's GPU half its frame rate (#473). Frosted surfaces there get a
+           flat tint instead; phones and browsers keep the blur. */
+        html.bdh-kiosk *, html.bdh-kiosk *::before, html.bdh-kiosk *::after {
+            -webkit-backdrop-filter: none !important; backdrop-filter: none !important;
         }
 
         body {

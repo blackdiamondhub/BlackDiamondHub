@@ -177,6 +177,13 @@
         background: rgba(13, 20, 32, .45); border-color: rgba(255, 255, 255, .22);
         -webkit-backdrop-filter: blur(7px) saturate(160%); backdrop-filter: blur(7px) saturate(160%);
     }
+    /* On the wall display, preview the kiosk's tinted tiles (index.html). */
+    html.bdh-kiosk .dsp-mini:not(.tiles-solid), html.bdh-kiosk .dsp-sw:not(.tiles-solid) {
+        --glass: linear-gradient(135deg, rgba(12, 18, 30, .42), rgba(12, 18, 30, .30));
+    }
+    html.bdh-kiosk .dsp-mini.tiles-dark, html.bdh-kiosk .dsp-sw.tiles-dark { --glass: rgba(16, 24, 38, .72); }
+    html.bdh-kiosk .dsp-mini:not(.tiles-solid) .bar { background: rgba(13, 20, 32, .70); }
+    html.bdh-kiosk .dsp-mini.tiles-dark .bar { background: rgba(13, 20, 32, .85); }
     @media (max-width: 1100px) { .dsp, .dsp-bg { grid-template-columns: 1fr; } }
     @media (max-width: 760px) { .dsp-src, .dsp-dates { grid-template-columns: 1fr 1fr; } }
 </style>
@@ -355,6 +362,7 @@
                             </label>
                             {% endfor %}
                         </div>
+                        <p class="dsp-note" id="dsp-tiles-note">On the wall display, tiles are tinted instead of blurred so scrolling stays smooth.</p>
                     </div>
                 </div>
             </section>
