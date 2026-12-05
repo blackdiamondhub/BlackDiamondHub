@@ -516,6 +516,9 @@
     html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-cell .hub-rows-count,
     html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-cell .hub-rows-badge,
     html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-card.lvl-on .hub-card-main h1 { color: var(--acc-text); }
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-cell .hub-rows-badge {
+        background: var(--chip); box-shadow: var(--chip-edge);
+    }
     /* A touched or focused tile darkens rather than lightens, so its text
        keeps the tint's contrast; focus also gets a ring outside the tile. */
     html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-tile:hover,
