@@ -11,7 +11,7 @@ from unittest.mock import patch
 from django.test import TestCase, tag
 
 from display.options import BY_KEY
-from display.templatetags.display_tags import BURN_EVERY_MS, BURN_KEY
+from display.templatetags.display_tags import BURN_EVERY_MS, BURN_KEY, BURN_RULES
 from tests.selenium_helpers import SeleniumTestCase, wait_for_paint
 
 T0 = 1_900_000_000_000
@@ -93,21 +93,40 @@ class BurnInShiftTests(SeleniumTestCase):
         self.assertEqual(later["saved"], {"x": 0, "y": 0, "at": late})
         self.assertEqual((later["bx"], later["by"]), ("0px", "0px"))
 
-    def test_the_offset_is_set_before_the_page_paints(self):
-        # Applied by the inline script in <head>, before saver.js (deferred) runs: a
-        # script at the top of <body> already sees it.
-        self.browser.execute_script("sessionStorage.setItem(arguments[0], arguments[1])",
-                                    BURN_KEY, '{"x": -4, "y": -5, "at": %d}' % T0)
+    def test_the_page_paints_shifted_from_the_first_frame(self):
+        # The offset and the rules that move the page are both in <head>. A stylesheet at the
+        # end of <body> applies after the first paint (wall screens also block on a script
+        # before it), so the top bar painted at 0 and then jumped. Here that sheet never
+        # loads, and the navbar and content are read as the parser adds them, before any
+        # deferred script: they must already sit at the saved offset.
+        b = self.browser
+        b.execute_script("sessionStorage.setItem(arguments[0], arguments[1])",
+                         BURN_KEY, '{"x": -4, "y": -5, "at": %d}' % T0)
         self.at(T0 + 1000, 0.0)
-        seen = self.browser.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": """
-            new MutationObserver((m, o) => { if (document.body) { o.disconnect();
-                window.__atBody = document.documentElement.style.getPropertyValue('--by'); } })
-                .observe(document, {childList: true, subtree: true});
+        b.execute_cdp_cmd("Network.enable", {})
+        b.execute_cdp_cmd("Network.setBlockedURLs", {"urls": ["*/display/saver.css*"]})
+        self.addCleanup(b.execute_cdp_cmd, "Network.setBlockedURLs", {"urls": []})
+        seen = b.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": """
+            window.__first = {};
+            const read = {
+                '.navbar.fixed-top': el => getComputedStyle(el).translate,
+                '.content-wrapper': el => { const c = getComputedStyle(el); return [c.left, c.top].join(' '); },
+            };
+            new MutationObserver((m, o) => {
+                for (const sel in read) {
+                    const el = !(sel in window.__first) && document.querySelector(sel);
+                    if (el) window.__first[sel] = read[sel](el);
+                }
+                if (Object.keys(window.__first).length === 2) o.disconnect();
+            }).observe(document, {childList: true, subtree: true});
         """})
-        self.addCleanup(self.browser.execute_cdp_cmd, "Page.removeScriptToEvaluateOnNewDocument",
+        self.addCleanup(b.execute_cdp_cmd, "Page.removeScriptToEvaluateOnNewDocument",
                         {"identifier": seen["identifier"]})
-        self.load()
-        self.assertEqual(self.browser.execute_script("return window.__atBody"), "-5px")
+        for path in ("/", "/accounts/login/"):
+            with self.subTest(path=path):
+                self.load(path)
+                self.assertEqual(b.execute_script("return window.__first"), {
+                    ".navbar.fixed-top": "-4px -5px", ".content-wrapper": "-4px -5px"})
 
 
 class BurnInRestoreTagTests(TestCase):
@@ -117,6 +136,7 @@ class BurnInRestoreTagTests(TestCase):
 
     def test_the_restore_is_in_the_head_when_burn_in_is_on(self):
         head = self.head()
+        self.assertIn(BURN_RULES, head)
         self.assertIn(f"sessionStorage.getItem('{BURN_KEY}')", head)
         self.assertIn(f"a<{BURN_EVERY_MS}", head)
         self.assertNotIn("localStorage", head)
@@ -124,4 +144,6 @@ class BurnInRestoreTagTests(TestCase):
     def test_no_restore_with_burn_in_off(self):
         off = {**{k: s.default for k, s in BY_KEY.items()}, "burn_in": False}
         with patch("display.options.value", side_effect=off.__getitem__):
-            self.assertNotIn(BURN_KEY, self.head())
+            head = self.head()
+            self.assertNotIn(BURN_KEY, head)
+            self.assertNotIn("--bx", head)

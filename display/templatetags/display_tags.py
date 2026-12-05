@@ -8,6 +8,10 @@ register = template.Library()
 # trade theirs), kept across page loads and picked again every BURN_EVERY_MS.
 BURN_KEY = "bdh-burn-shift"
 BURN_EVERY_MS = 3 * 60 * 1000
+# What the offset moves. In <head> with the restore: a stylesheet at the end of <body>
+# applies after the first paint, so the page would paint unshifted and then jump.
+BURN_RULES = (".content-wrapper{position:relative;left:var(--bx,0);top:var(--by,0)}"
+              ".navbar.fixed-top{translate:var(--bx,0) var(--by,0)}")
 
 
 def _config():
@@ -38,9 +42,9 @@ def screensaver():
 
 @register.simple_tag
 def burn_in_restore():
-    """In <head>: this tab's burn-in offset, set before the first paint, so a page load
-    (signing in or out, any navigation) paints where the last page was. saver.js picks
-    the offset and moves it on schedule."""
+    """In <head>: this tab's burn-in offset and the rules that apply it, both before the
+    first paint, so a page load (signing in or out, any navigation) paints where the last
+    page was. saver.js picks the offset and moves it on schedule."""
     try:
         reverse("display_saver_api")
     except NoReverseMatch:
@@ -48,6 +52,7 @@ def burn_in_restore():
     if not _config()["burn_in"]:
         return ""
     return mark_safe(
+        "<style>%s</style>" % BURN_RULES +
         "<script>try{var s=JSON.parse(sessionStorage.getItem('%s')||'null'),a=s&&Date.now()-s.at;"
         "if(a>=0&&a<%d){var d=document.documentElement.style;d.setProperty('--bx',s.x+'px');"
         "d.setProperty('--by',s.y+'px')}}catch(e){}</script>" % (BURN_KEY, BURN_EVERY_MS))

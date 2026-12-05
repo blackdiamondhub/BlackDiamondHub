@@ -1,6 +1,5 @@
-/* Burn-in protection: base.html content shifts by a few pixels (set by saver.js). */
-.content-wrapper { position: relative; left: var(--bx, 0); top: var(--by, 0); }
-.navbar.fixed-top { translate: var(--bx, 0) var(--by, 0); }
+/* The burn-in shift's rules are in <head> (display_tags.burn_in_restore), not here: this
+   sheet loads at the end of <body>, after the first paint. */
 
 .bdh-saver {
     position: fixed; inset: 0; z-index: 2147483000; overflow: hidden; background: #000;

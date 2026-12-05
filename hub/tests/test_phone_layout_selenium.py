@@ -182,10 +182,17 @@ class PhoneLayoutTest(SeleniumTestCase):
     # the 1400 px rule that hides the admin's name.
     SWEEP = sorted(set(range(601, 1921, 40)) | {1400, 1401, 1920})
     NAMED = (601, 1000, 1400, 1401, 1920)
+    ONE_ROW = 65
+    # Known follow-up (index.html, the home header): between about 1101 and 1240 px the
+    # home bar's time, date, voice switch and °C/°F don't fit beside the brand, so it
+    # wraps to two rows, for guest and admin alike. Exempt from the one-row check only;
+    # guest and admin must still match there.
+    HOME_WRAPS = range(1101, 1241)
 
     def test_the_top_bar_is_the_same_height_signed_in_at_every_width(self):
-        # The admin's bar (fullest header: Feedback, voice switch, °C/°F, a 12-letter
-        # first name) is never taller than the guest's: on home against the guest's home,
+        # The bar is one row at every width (but HOME_WRAPS), and the admin's bar (fullest
+        # header: Feedback, voice switch, °C/°F, a 12-letter first name) is the guest's
+        # height: on home against the guest's home,
         # on a Settings page against what a guest gets there (the sign-in page). Each
         # control in the bar has a name, the avatar too where its name is hidden.
         make_install(app_id="feedback")
@@ -200,6 +207,9 @@ class PhoneLayoutTest(SeleniumTestCase):
             for path in pages:
                 self.open(path)
                 guest[w, path] = self.browser.execute_script(height)
+                if not (path == "/" and w in self.HOME_WRAPS):
+                    with self.subTest(width=w, path=path, who="guest"):
+                        self.assertEqual(guest[w, path], self.ONE_ROW, "the top bar wrapped")
         login_via_browser(self.browser, self.live_server_url)
         for w in self.SWEEP:
             self.size(w, 900)
