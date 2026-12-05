@@ -5,7 +5,8 @@ from django.conf import settings
 from django.contrib.staticfiles import finders
 from django.test import SimpleTestCase
 
-from hub.icons import contrast_problem, top_stop, white_contrast
+from bdh_sdk import PluginSpec, Tile
+from hub.icons import UnsupportedColor, contrast_problem, parse_color, spec_icon_problems, top_stop, white_contrast
 
 
 def icon(top, bottom="#23794F"):
@@ -27,15 +28,53 @@ class IconContrastTests(SimpleTestCase):
     def test_styles_and_rgb(self):
         svg = icon("#000").replace('stop-color="#000"', 'style="stop-color: rgb(250, 240, 200)"')
         self.assertTrue(contrast_problem(svg))
+        svg = icon("#000").replace('stop-color="#000"', 'style="stop-opacity:1;stop-color:#E6AC3A"')
+        self.assertEqual(contrast_problem(svg), "")
+
+    def test_colour_syntax(self):
+        for text, rgb in (("#fff", (255, 255, 255)), ("#FFFA", (255, 255, 255)), ("#e6ac3a", (230, 172, 58)),
+                          ("#E6AC3AFF", (230, 172, 58)), ("rgb(100%,100%,100%)", (255, 255, 255)),
+                          ("rgb(100% 100% 100%)", (255, 255, 255)), ("rgba(230, 172, 58, 0.5)", (230, 172, 58)),
+                          ("rgb(230 172 58 / 50%)", (230, 172, 58)), ("rgb(300, -5, 50%)", (255, 0, 128))):
+            self.assertEqual(parse_color(text), rgb, text)
+        # Percent white is white (1:1), never scored as near-black.
+        self.assertAlmostEqual(white_contrast(parse_color("rgb(100%,100%,100%)")), 1.0)
+        self.assertIn("needs 2:1", contrast_problem(icon("rgb(100%,100%,100%)")))
+        for bad in ("white", "currentColor", "var(--x)", "#ab", "#abcde", "rgb(1,2)", "hsl(0, 0%, 100%)", ""):
+            with self.assertRaises(UnsupportedColor, msg=bad):
+                parse_color(bad)
+            if bad:
+                self.assertIn("unsupported", contrast_problem(icon(bad)), bad)
 
     def test_no_gradient_is_not_checked(self):
         self.assertEqual(contrast_problem('<svg><rect fill="#fff"/></svg>'), "")
         self.assertEqual(contrast_problem(""), "")
 
+    def test_tile_less_apps_conventional_icon_is_checked(self):
+        # Announcements and Sun Peaks Events have no tiles; the catalog still draws hub/icon.svg.
+        light, good = Path(self.tmp("light.svg", icon("#F5D27A"))), Path(self.tmp("good.svg", icon("#E6AC3A")))
+        spec = PluginSpec(id="events", app="events")
+        found = {"events/hub/icon.svg": light}
+        self.assertEqual(len(spec_icon_problems(spec, found.get)), 1)
+        self.assertIn("events: icon 'events/hub/icon.svg'", spec_icon_problems(spec, found.get)[0])
+        self.assertEqual(spec_icon_problems(spec, {"events/hub/icon.svg": good}.get), [])
+        self.assertEqual(spec_icon_problems(spec, {}.get), [])  # no icon at all: nothing to check
+
+    def test_tile_icons_are_found_and_checked_once(self):
+        light = Path(self.tmp("light.svg", icon("#F5D27A")))
+        tile = Tile(title="T", url_name="hub_settings_location", icon="events/hub/icon.svg", section="more")
+        spec = PluginSpec(id="events", app="events", tiles=(tile,))
+        self.assertEqual(len(spec_icon_problems(spec, {"events/hub/icon.svg": light}.get)), 1)  # not twice
+        self.assertIn("not found", spec_icon_problems(spec, {}.get)[0])
+
+    def tmp(self, name, text):
+        import tempfile
+
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: [p.unlink() for p in d.iterdir()] and None)
+        (d / name).write_text(text, encoding="utf-8")
+        return d / name
+
     def test_every_installed_tile_icon_passes(self):
         for spec in settings.HUB_PLUGINS:
-            for tile in spec.tiles:
-                found = finders.find(tile.icon) if tile.icon else None
-                if found and str(found).lower().endswith(".svg"):
-                    svg = Path(found).read_text(encoding="utf-8", errors="replace")
-                    self.assertEqual(contrast_problem(svg), "", f"{spec.id}: {tile.icon}")
+            self.assertEqual(spec_icon_problems(spec, finders.find), [], spec.id)

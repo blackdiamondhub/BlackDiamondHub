@@ -34,7 +34,7 @@
         {% for a in apps %}
         <div class="gv-app" id="app-{{ a.id }}">
             <label class="gv-row{% if not a.shared %} off{% endif %}{% if not a.enabled %} dis{% endif %}">
-                {% if a.img %}<img src="{{ a.img|tile_icon }}" alt="">{% else %}<span class="ph"><i class="fas fa-puzzle-piece" aria-hidden="true"></i></span>{% endif %}
+                {% include 'hub_settings/_app_icon.html' with src=a.img %}
                 <span class="lbl"><b>{{ a.label }}</b><small>
                     <span class="on-txt">Guests get: {{ a.parts|join:" · "|default:"its pages" }}</span><span class="off-txt"><span class="hid"><i class="fas fa-eye-slash" aria-hidden="true"></i> Hidden from guests</span>{% if a.popups %} · its pop-ups too{% endif %}</span>
                     {% if a.stay %}<span class="gv-sub">Its lodge card is always shown.</span>{% endif %}
@@ -55,7 +55,7 @@
     <section class="hst-card">
         <h3>Always need sign-in</h3>
         {% for a in locked %}
-        <div class="gv-lock" id="app-{{ a.id }}">{% if a.img %}<img src="{{ a.img|tile_icon }}" alt="">{% else %}<span class="ph"><i class="fas fa-puzzle-piece" aria-hidden="true"></i></span>{% endif %}<span class="lbl"><b>{{ a.label }}</b>
+        <div class="gv-lock" id="app-{{ a.id }}">{% include 'hub_settings/_app_icon.html' with src=a.img %}<span class="lbl"><b>{{ a.label }}</b>
             <small>Has nothing for guests, so it can't be shared.</small></span><span class="st"><i class="fas fa-lock" role="img" aria-label="Sign-in only"></i></span></div>
         {% endfor %}
     </section>

@@ -42,10 +42,7 @@
     .ap-tile .top small { color: var(--mut); font-size: 13px; }
     .ap-tile p { color: var(--mut); font-size: 14px; margin: 0; flex: 1; line-height: 1.4; }
     .ap-tile .ft { display: flex; justify-content: space-between; align-items: center; font-size: 13px; color: var(--dim); }
-    .ap-ic { width: 48px; height: 48px; border-radius: 12px; background: #22324d; display: grid; place-items: center; flex: none; overflow: hidden; }
-    .ap-ic img { width: 34px; height: 34px; object-fit: contain; }
-    .ap-ic i { color: var(--dim); font-size: 22px; }
-    .ap-ic.lg { width: 64px; height: 64px; border-radius: 16px; } .ap-ic.lg img { width: 46px; height: 46px; }
+    {% include 'hub_settings/_app_icon_style.html' %}
     .ap-perm > i:first-child { width: 22px; text-align: center; color: var(--acc2); font-size: 18px; }
     .ap-logs { margin: 0; padding: 16px 22px; max-height: 340px; overflow: auto; background: #0d1420; color: #b9c8db; font: 12.5px/1.5 ui-monospace, Consolas, monospace; white-space: pre-wrap; word-break: break-all; }
     .ap-hold { position: relative; overflow: hidden; background: rgba(255,107,107,.12); color: var(--red); }
@@ -73,4 +70,19 @@
     .ap-guests-lock { color: var(--dim); font-size: 18px; width: 48px; text-align: center; flex: none; }
     @media (max-width: 1100px) { .ap-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
     @media (max-width: 760px) { .ap-grid, .ap-resource-grid { grid-template-columns: 1fr; } .ap-mem { display: none; } }
+    /* Phone Manage header (#483): Back and an icon-only Restart on the first row, so the
+       name and its status line get the whole second row next to the icon. */
+    @media (max-width: 600px) {
+        .ap-mhead { display: grid; grid-template-columns: 48px minmax(0, 1fr); grid-template-areas: "back act" "ic title";
+            column-gap: 12px; row-gap: 14px; align-items: center; }
+        .ap-mhead > .ap-back { grid-area: back; width: 48px; height: 48px; padding: 0 !important; }
+        .ap-mhead > .ap-ic { grid-area: ic; width: 48px; height: 48px; border-radius: 12px; align-self: start; }
+        .ap-mhead > .ap-ic img { width: 34px; height: 34px; }
+        .ap-mhead > .ap-title { grid-area: title; min-width: 0; }
+        .ap-mhead h2 { font-size: 28px; line-height: 1.15; overflow-wrap: anywhere; }
+        .ap-mhead > .act { grid-area: act; margin-left: 0; flex-wrap: wrap; gap: 8px; }
+        .ap-mhead .ap-restart { width: 48px; height: 48px; padding: 0; display: grid; place-items: center; }
+        .ap-mhead .ap-btxt { display: none; }
+        .ap-mhead .act .hst-btn:not(.ap-restart) { height: 48px; }
+    }
 </style>

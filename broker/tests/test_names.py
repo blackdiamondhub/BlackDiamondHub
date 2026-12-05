@@ -173,6 +173,52 @@ class IconTests(SimpleTestCase):
         self.assertEqual(names.app_icon("rheem_hpwh", manifest={"tiles": [{"title": "T"}]}, data=DATA), "")
 
 
+class NameForTests(SimpleTestCase):
+    """``name_for`` (an id and nothing else): the catalog first, specs only on a miss."""
+
+    def test_a_catalog_hit_never_loads_specs(self):
+        with patch.object(names, "_spec") as spec_loader, patch("hub.modes.plugins") as plugins:
+            self.assertEqual(names.name_for("rheem_hpwh", data=DATA), "Rheem Water Heater")
+            with _snapshot(DATA):
+                self.assertEqual(names.name_for("sunpeaks_events"), "Sun Peaks Events")
+        spec_loader.assert_not_called()
+        plugins.assert_not_called()
+
+    def test_a_miss_falls_back_to_the_running_spec(self):
+        spec = PluginSpec(id="lift_status", app="lift_status", tiles=(_tile("Lift Status"),))
+        with patch.object(names, "_spec", return_value=spec) as spec_loader:
+            self.assertEqual(names.name_for("lift_status", data=DATA), "Lift Status")  # catalog name is ""
+            self.assertEqual(names.name_for("frame_tv", data={}), "Lift Status")
+        self.assertEqual(spec_loader.call_count, 2)
+
+
+SKIPPED_FIRST = {"id": "x", "tiles": [
+    {"title": "Bad route", "url": "//evil.example/", "url_name": "a", "icon": "x/bad.svg", "section": "lodge"},
+    {"title": "No section", "url": "/x/a/", "url_name": "b", "icon": "x/nosec.svg", "section": "nowhere"},
+    {"title": "", "url": "/x/c/", "url_name": "c", "icon": "x/untitled.svg", "section": "lodge"},
+    "not a tile",
+    {"title": "Good", "url": "/x/", "url_name": "d", "icon": "x/good.svg", "section": "lodge"},
+]}
+
+
+class TileSelectionTests(SimpleTestCase):
+    """The tile a name or icon falls back to is one the hub would show (``remote._tiles``)."""
+
+    def test_skipped_tiles_are_passed_over(self):
+        manifest = dict(SKIPPED_FIRST, tiles=[t for t in SKIPPED_FIRST["tiles"] if isinstance(t, dict)])
+        self.assertEqual(names.app_name("x", manifest=manifest, data={}), "Good")
+        self.assertEqual(names.app_icon("x", manifest=manifest, data={}), remote.static_url("x", "x/good.svg"))
+
+    def test_a_malformed_manifest_is_no_tile(self):
+        self.assertEqual(names.app_name("x", manifest=SKIPPED_FIRST, data={}), "X")
+        self.assertEqual(names.app_icon("x", manifest={"tiles": "nope"}, data={}), "")
+
+    def test_an_iconless_tile_falls_through_to_the_catalog_icon(self):
+        manifest = {"tiles": [{"title": "Events", "url": "/sunpeaks_events/", "url_name": "a", "icon": "",
+                               "section": "lodge"}]}
+        self.assertEqual(names.app_icon("sunpeaks_events", manifest=manifest, data=DATA), ICON)
+
+
 class SnapshotTests(CatalogTestCase):
     """Naming reads the snapshot: it never fetches, and never waits for a refresh."""
 

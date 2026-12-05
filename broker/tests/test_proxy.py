@@ -350,7 +350,7 @@ class HelperTests(TestCase):
 
         from broker import names
 
-        install = AppInstall(app_id="snow_report", manifest={"tiles": [{"title": "Mountain Conditions"}]})
+        install = AppInstall(app_id="snow_report", manifest={"tiles": [{"title": "Mountain Conditions", "url": "/snow_report/", "section": "lodge"}]})
         with patch.object(names, "_catalog_app", return_value={}):
             self.assertEqual(names.install_name(install), "Mountain Conditions")
             for manifest in (None, {}, {"tiles": []}, {"tiles": [{"title": ""}]}):

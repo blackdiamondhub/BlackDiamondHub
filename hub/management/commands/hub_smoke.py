@@ -6,8 +6,9 @@ app's wheel has been installed next to the hub:
     python manage.py hub_smoke --app wifi
 
 For each selected plugin it checks that every hook path imports, every tile
-icon is found by the static finders (and an SVG icon's top gradient stop
-gives its white glyph at least 2:1, ``hub.icons``), and every tile page
+icon is found by the static finders (and every SVG tile icon, plus the
+app's conventional ``hub/icon.svg`` even when it has no tiles, has a top
+gradient stop that gives its white glyph at least 2:1, ``hub.icons``), and every tile page
 renders (status below 500) for a signed-in superuser. Pages run against a throwaway test
 database, so it is safe to point at any settings module.
 """
@@ -22,7 +23,7 @@ from django.test import Client
 from django.test.utils import setup_test_environment, teardown_test_environment
 from django.urls import reverse
 
-from hub.icons import contrast_problem
+from hub.icons import spec_icon_problems
 from hub.loader import DOTTED_FIELDS
 
 
@@ -60,17 +61,7 @@ class Command(BaseCommand):
                         _resolve(path)
                     except Exception as exc:  # noqa: BLE001
                         problems.append(f"{spec.id}: {name} {path!r}: {exc!r}")
-            for tile in spec.tiles:
-                for attr in ("icon", "icon_on"):
-                    path = getattr(tile, attr, "")
-                    found = finders.find(path) if path else None
-                    if (path or attr == "icon") and not found:
-                        problems.append(f"{spec.id}: {attr} {path!r} not found")
-                    elif found and str(found).lower().endswith(".svg"):
-                        with open(found, encoding="utf-8", errors="replace") as f:
-                            problem = contrast_problem(f.read())
-                        if problem:
-                            problems.append(f"{spec.id}: {attr} {path!r}: {problem}")
+            problems += spec_icon_problems(spec, finders.find)
 
         problems += self._render(selected)
         for spec in selected:

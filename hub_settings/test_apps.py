@@ -584,6 +584,27 @@ class AppNamesOnPagesTests(SupervisorMixin, CatalogTestCase, TestCase):
         self.assertIn("Sun Peaks Events", guests)
         self.assertNotIn("Sunpeaks Events", guests)
 
+    def test_guests_skip_hidden_tiles_and_draw_catalog_icons(self):
+        # A tile the hub won't show (bad route, unknown section) is passed over for the name and icon;
+        # a tile-less install draws its catalog icon; anything else gets the same fallback tile as Installed.
+        self.installed("skipper", {"id": "skipper", "tiles": [
+            {"title": "Hidden", "url": "//evil.example/", "url_name": "a", "icon": "skipper/bad.svg", "section": "lodge"},
+            {"title": "Odd", "url": "/skipper/odd/", "url_name": "b", "icon": "skipper/odd.svg", "section": "nowhere"},
+            {"title": "Skipper", "url": "/skipper/", "url_name": "c", "icon": "skipper/good.svg", "section": "lodge"}]})
+        self.installed("sunpeaks_events", {"id": "sunpeaks_events", "tiles": []})
+        self.installed("unnamed_app", {"id": "unnamed_app", "tiles": []})
+        remote.installs_changed()
+        html = self.client.get(reverse("hub_settings_guests")).content.decode()
+        good = remote.static_url("skipper", "skipper/good.svg")
+        self.assertIn(f'<span class="ap-ic"><img src="{good}" alt=""></span><span class="lbl"><b>Skipper</b>',
+                      " ".join(html.split()).replace("> <", "><"))
+        self.assertNotIn("skipper/bad.svg", html)
+        self.assertNotIn("skipper/odd.svg", html)
+        self.assertNotIn(">Hidden<", html)
+        self.assertIn(f'<span class="ap-ic"><img src="{self.ICON}" alt=""></span>', html)
+        self.assertIn('<span class="ap-ic"><i class="fas fa-puzzle-piece" aria-hidden="true"></i></span>', html)
+        self.assertNotIn('class="ph"', html)  # no bare glyph: one fallback tile everywhere
+
     def test_a_tiled_container_apps_icon_is_drawn_once_normalised(self):
         # Regression: the spec's resolved icon is used as is, never normalised twice.
         from broker.tests.base import manifest as make_manifest

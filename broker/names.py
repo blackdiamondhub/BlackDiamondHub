@@ -69,12 +69,22 @@ def _spec_tile(spec):
     return tiles[0] if tiles else None
 
 
-def _manifest_tile(manifest):
-    tiles = manifest.get("tiles") if isinstance(manifest, dict) else None
-    if isinstance(tiles, list):
-        for tile in tiles:
-            if isinstance(tile, dict) and _clean(tile.get("title")):
-                return tile
+def _manifest_tile(app_id, manifest):
+    """The first tile the hub would actually show for this manifest: the
+    same filter as ``remote._tiles`` (a valid route, a known section, a
+    title), with its icon already normalised. None if there is none."""
+    if not isinstance(manifest, dict) or not manifest.get("tiles"):
+        return None
+    from . import remote
+
+    try:
+        tiles = remote._tiles(app_id, manifest)
+    except Exception:  # noqa: BLE001 - a malformed manifest must not break a label
+        log.debug("%s: unreadable manifest tiles", app_id, exc_info=True)
+        return None
+    for tile in tiles:
+        if _clean(tile.title):
+            return tile
     return None
 
 
@@ -91,9 +101,9 @@ def app_name(app_id, spec=None, manifest=None, data=None):
     tile = _spec_tile(spec)
     if tile is not None and _clean(getattr(tile, "title", "")):
         return _clean(tile.title)
-    tile = _manifest_tile(manifest)
+    tile = _manifest_tile(app_id, manifest)
     if tile is not None:
-        return _clean(tile["title"])
+        return _clean(tile.title)
     if isinstance(manifest, dict) and _clean(manifest.get("name")) not in ("", app_id):
         return _clean(manifest["name"])  # never the bare id passed off as a name
     return readable_id(app_id)
@@ -105,8 +115,13 @@ def install_name(install, data=None):
 
 
 def name_for(app_id, data=None):
-    """``app_name`` when all you have is the id: finds the running spec, if any."""
-    return app_name(app_id, spec=_spec(app_id), data=data)
+    """``app_name`` when all you have is the id. The catalog answers first;
+    only when it has no name is the running spec looked up (loading specs
+    can touch every installed app, so a cache hit must never do it)."""
+    name = _clean(_catalog_app(app_id, data).get("name"))
+    if name:
+        return name
+    return app_name(app_id, spec=_spec(app_id), data={})
 
 
 def _spec(app_id):
@@ -149,12 +164,17 @@ def app_icon(app_id, spec=None, manifest=None, data=None):
     if tile is not None and getattr(tile, "icon", ""):
         return tile.icon  # already resolved by the spec: never re-normalise it
     if spec is None:
-        tile = _manifest_tile(manifest)
-        if tile is not None and isinstance(tile.get("icon"), str) and tile["icon"].strip():
-            from . import remote
-
-            return remote.static_url(app_id, tile["icon"].strip())  # as remote._tiles does
+        tile = _manifest_tile(app_id, manifest)
+        if tile is not None and tile.icon and tile.icon != remote_static_root(app_id):
+            return tile.icon  # normalised by remote._tiles, like the Home tile
     return catalog_icon(app_id, _catalog_app(app_id, data))
+
+
+def remote_static_root(app_id):
+    """What ``remote._tiles`` makes of a tile with no icon (not an icon)."""
+    from . import remote
+
+    return remote.static_url(app_id, "")
 
 
 def install_icon(install, data=None):
