@@ -340,7 +340,7 @@ class AppsRebuildPageTests(RebuildTestCase):
             page = self.manage()
             self.assertContains(page, self.unconfirmed())
             self.assertNotContains(page, "Update failed:")  # the note (the CSS mentions the words)
-            self.assertNotContains(page, "hst-note bad")
+            self.assertContains(page, '<div class="hst-note warn" role="status" id="ap-note">')
         job = jobs.get("hello")
         self.assertEqual(job["info"]["failed_before"]["image"], IMG_B)
         self.assertEqual(job["info"]["outcome"], "unknown")
