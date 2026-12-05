@@ -157,10 +157,18 @@
     .hub-tile-sub.lvl-on { color: var(--acc); }
     .hub-tile-sub.lvl-warn { color: #f0b429; }
     /* Stale status: full-contrast text marked by a clock-with-arrow glyph
-       (staleMark) in the muted colour, never faded. */
-    .hub-stale { display: inline-flex; vertical-align: -2px; margin-right: 6px; color: var(--mut); }
-    .hub-stale svg { width: 16px; height: 16px; }
-    @media (max-width: 600px) { .hub-stale svg { width: 14px; height: 14px; } }
+       (staleMark) in the muted colour, never faded. A warning status gets a
+       triangle. Every tile size shows the glyph somewhere: the title carries
+       the subtitle's glyphs where the subtitle is hidden. */
+    .hub-stale, .hub-warn { display: inline-flex; vertical-align: -2px; margin-right: 6px; color: var(--mut); }
+    .hub-warn { color: #ffd666; }
+    .hub-stale svg, .hub-warn svg { width: 16px; height: 16px; }
+    @media (max-width: 600px) { .hub-stale svg, .hub-warn svg { width: 14px; height: 14px; } }
+    .hub-title-marks { display: none; }
+    .hub-tile-s .hub-title-marks { display: inline; }
+    .hub-row > .hub-stale { flex: none; margin: 0; }
+    .hub-card-main h1 > .hub-stale { display: none; }
+    .hub-tile-s .hub-card-main h1 > .hub-stale { display: inline-flex; }
 
     .hub-tile-m .hub-tile-in { flex-direction: row; align-items: center; gap: 20px; padding: 0 24px; }
     .hub-tile-m img { width: 76px; height: 76px; }
@@ -232,7 +240,7 @@
     /* Readings without rows (e.g. resort temperatures): the first big, the others as minis. */
     .hub-tile.has-readings .hub-tile-in { display: none; }
     .hub-wx-in { display: flex; flex-direction: column; height: 100%; padding: 22px 24px; }
-    .hub-tile-l .hub-wx-head .hub-stale { display: none; }  /* the sub line carries it */
+    .hub-tile-l .hub-wx-head .hub-stale, .hub-tile-m .hub-wx-head .hub-stale { display: none; }  /* the sub line carries it */
     .hub-wx-head { display: flex; align-items: center; gap: 12px; font-size: 20px; font-weight: 600; }
     .hub-tile .hub-wx-head img { width: 30px; height: 30px; margin: 0; }
     .hub-wx-big { font-size: 84px; font-weight: 300; line-height: 1; margin-top: auto; color: var(--fg); }
@@ -326,6 +334,7 @@
     }
     @container (max-height: 110px) {
         .hub-tile-m .hub-tile-sub { display: none; }
+        .hub-tile-m .hub-title-marks { display: inline; }
         .hub-tile-s img { width: 48px; height: 48px; }
     }
 
@@ -689,19 +698,34 @@
 var STALE_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" '
     + 'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
     + '<path d="M4.5 9.5A8 8 0 1 1 4 13"/><path d="M4 4.5v5h5"/><path d="M12 8v4.5l3 2"/></svg>';
-function staleMark(node) {
-    var mark = document.createElement('span');
-    mark.className = 'hub-stale';
+// A warning status gets the warning triangle the same way.
+var WARN_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" '
+    + 'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
+    + '<path d="M10.3 4.2 2.6 17.6A2 2 0 0 0 4.3 20.6h15.4a2 2 0 0 0 1.7-3L13.7 4.2a2 2 0 0 0-3.4 0z"/>'
+    + '<path d="M12 9.5v4.5"/><path d="M12 17.2h.01"/></svg>';
+var GLYPHS = {
+    stale: ['hub-stale', 'Not updated recently', STALE_SVG],
+    warn: ['hub-warn', 'Warning', WARN_SVG],
+};
+function glyph(kind) {
+    var g = GLYPHS[kind], mark = document.createElement('span');
+    mark.className = g[0];
     mark.setAttribute('role', 'img');
-    mark.setAttribute('aria-label', 'Not updated recently');
-    mark.innerHTML = STALE_SVG;
+    mark.setAttribute('aria-label', g[1]);
+    mark.innerHTML = g[2];
+    return mark;
+}
+// Empties node and puts the glyphs for kinds ('warn', 'stale') in front of
+// a text span (textOf) that callers fill.
+function markText(node, kinds) {
     var txt = document.createElement('span');
     txt.className = 'hub-txt';
     node.textContent = '';
-    node.appendChild(mark);
+    kinds.forEach(function (k) { node.appendChild(glyph(k)); });
     node.appendChild(txt);
     return node;
 }
+function staleMark(node) { return markText(node, ['stale']); }
 function textOf(node) {
     return node.querySelector(':scope > .hub-txt') || node;
 }
@@ -809,12 +833,11 @@ function textOf(node) {
             return setCount(node, s.text, s.text_tpl, s.ends_at);
         }
 
-        function rowText(row, stale) {
+        function rowText(row) {
             var txt = el('span', 'hub-row-txt');
             txt.appendChild(el('span', 'hub-row-title', row.title));
             if (row.detail) {
                 var detail = el('span', 'hub-row-detail');
-                if (stale) staleMark(detail);
                 txt.appendChild(setCount(detail, row.detail, row.detail_tpl, row.ends_at));
             }
             return txt;
@@ -876,7 +899,9 @@ function textOf(node) {
                 var first = rows[0];
                 var mrow = el('div', 'hub-row' + (first.dimmed ? ' is-dimmed' : ''));
                 mrow.appendChild(art(first.image, icon, 'hub-row-art'));
-                mrow.appendChild(rowText(first, s.stale));
+                // Beside the text, not in it: the detail is optional.
+                if (s.stale) mrow.appendChild(glyph('stale'));
+                mrow.appendChild(rowText(first));
                 mrow.appendChild(actions(s, first.id, first.actions));
                 box.appendChild(mrow);
                 if (rows.length > 1) box.appendChild(el('span', 'hub-rows-badge', '+' + (rows.length - 1)));
@@ -976,8 +1001,18 @@ function textOf(node) {
                 swapIcon(tile, s);
                 sub.className = 'hub-tile-sub';
                 sub.textContent = '';
+                var kinds = s ? [s.level === 'warn' && 'warn', s.stale && 'stale'].filter(Boolean) : [];
+                // Where the size hides the subtitle, the title carries its glyphs.
+                var title = tile.querySelector('.hub-tile-title');
+                var old = title.querySelector('.hub-title-marks');
+                if (old) old.remove();
+                if (kinds.length) {
+                    var marks = el('span', 'hub-title-marks');
+                    kinds.forEach(function (k) { marks.appendChild(glyph(k)); });
+                    title.insertBefore(marks, title.firstChild);
+                }
                 if (s) {
-                    if (s.stale) staleMark(sub);
+                    if (kinds.length) markText(sub, kinds);
                     statusText(sub, s);
                     sub.classList.add('is-status', 'lvl-' + s.level);
                     if (s.stale) sub.classList.add('is-stale');
@@ -1402,6 +1437,8 @@ function textOf(node) {
         main.className = 'hub-card-main';
         var h = document.createElement('h1');
         h.textContent = card.title;
+        // Shown only where the size hides the detail line below.
+        if (card.stale) h.insertBefore(glyph('stale'), h.firstChild);
         main.appendChild(h);
         if (card.detail || card.stale) {
             var p = document.createElement('p');

@@ -150,6 +150,7 @@ HOME_TILES = [("main", "In the home", [
     _tile("smoke", "Smoke", "m"),            # a warning subtitle
     _tile("pets", "Pets", "m"),              # a stale (faded) subtitle
     _tile("garage", "Garage", "l"),          # stale rows
+    _tile("gate", "Gate", "m"),              # stale rows, the first one title-only
     _tile("snow", "Snow", "l"),              # stale readings
     {"kind": "lodge", "id": "lodge", "size": "l"},  # the lodge card, stale, with an alert
 ]), ("more", "More", [_tile("music", "Music", "m", "Idle")])]
@@ -180,6 +181,8 @@ HOME_DATA = {
         "garage": {"level": "off", "text": "1 open", "stale": True, "actions": [], "rows": [
             {"id": "d1", "title": "Bay 1", "detail": "Open", "actions": []},
             {"id": "d2", "title": "Bay 2", "detail": "Closed", "actions": []}]},
+        "gate": {"level": "off", "text": "Shut", "stale": True, "actions": [], "rows": [
+            {"id": "g1", "title": "Driveway gate", "actions": []}]},
         "snow": {"level": "off", "text": "Fresh", "stale": True, "readings": [
             {"value": "12", "unit": "cm", "label": "Overnight"}, {"value": "180", "unit": "cm", "label": "Base"}]},
     },
@@ -572,6 +575,66 @@ class KioskNoBlurTest(SeleniumTestCase):
             self.assertFalse(f["italic"], f)
             if "hub-wx-in" in f["box"] or "hub-card" in f["box"]:
                 self.assertIn("· Not updating", f["text"], f)
+
+    # Per visible tile with a stale or warning status: the glyphs a person
+    # can actually see (a box, not display:none or hidden), and every warning
+    # subtitle, shown or not, with its glyphs.
+    MARKS = """
+        const seen = n => { const r = n.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && getComputedStyle(n).visibility === 'visible'; };
+        const marks = (cell, sel) => [...cell.querySelectorAll(sel)].filter(seen).map(m => ({
+            label: m.getAttribute('aria-label'), color: getComputedStyle(m).color,
+            size: m.querySelector('svg').getBoundingClientRect().width}));
+        const out = [];
+        for (const cell of document.querySelectorAll('.hub-cell')) {
+            if (!seen(cell)) continue;
+            const stale = !!cell.querySelector('.is-stale'), warn = !!cell.querySelector('.hub-tile-sub.lvl-warn');
+            if (!stale && !warn) continue;
+            out.push({tile: cell.dataset.plugin || 'lodge', size: cell.dataset.size, stale: stale, warn: warn,
+                      staleMarks: marks(cell, '.hub-stale[role="img"]'), warnMarks: marks(cell, '.hub-warn[role="img"]')});
+        }
+        const subs = [...document.querySelectorAll('.hub-tile-sub.lvl-warn')].map(s =>
+            [s.closest('.hub-cell').dataset.plugin, !!s.querySelector(':scope > .hub-warn[role="img"] svg')]);
+        return [out, subs];
+    """
+    MARKED = ("pets", "smoke", "garage", "gate", "snow")
+
+    def check_marks(self, size, px, where):
+        found, subs = self.browser.execute_script(self.MARKS)
+        self.assertEqual(sorted(f["tile"] for f in found), sorted(self.MARKED + ("lodge",)), (where, found))
+        with self.subTest(where=where, tile="warning subtitles"):
+            self.assertEqual(subs, [["smoke", True]], where)
+        for f in found:
+            with self.subTest(where=where, tile=f["tile"]):
+                self.assertEqual(f["size"], size, f)
+                self.assertEqual(f["warn"], f["tile"] == "smoke", f)
+                for kind, label, want in (("stale", "Not updated recently", f["stale"]), ("warn", "Warning", f["warn"])):
+                    got = f[kind + "Marks"]
+                    self.assertEqual(len(got), 1 if want else 0, (kind, f))
+                    for m in got:
+                        self.assertEqual((m["label"], m["size"]), (label, px), (kind, f))
+                        if kind == "warn":
+                            self.assertEqual(m["color"], "rgb(255, 214, 102)", f)
+
+    def test_status_glyphs_show_at_every_tile_size(self):
+        """A stale or warning tile shows its glyph at every size (small tiles
+        hide the subtitle, a medium row may have no detail, a small lodge card
+        hides its detail line), on the kiosk and on a phone."""
+        self.with_home_fixture()
+        set_theme("clear", 45)
+        phone_ua = KIOSK_UA.replace(" BDHDisplay/1.17", "")
+        self.addCleanup(self.browser.set_window_size, 1920, 1080)
+        self.addCleanup(self.browser.execute_cdp_cmd, "Emulation.setUserAgentOverride", {"userAgent": KIOSK_UA})
+        for (w, h, ua, px) in ((1920, 1080, KIOSK_UA, 16), (390, 844, phone_ua, 14)):
+            self.browser.set_window_size(w, h)
+            self.browser.execute_cdp_cmd("Emulation.setUserAgentOverride", {"userAgent": ua})
+            for size in ("s", "m", "l"):
+                tiles = [("main", "Marked", [_tile(p, p.title(), size) for p in self.MARKED]
+                          + [{"kind": "lodge", "id": "lodge", "size": size}])]
+                with mock.patch.object(hub_views, "tiles_for_mode", lambda mode, tiles=tiles, **kw: json.loads(json.dumps(tiles))):
+                    self.browser.get(self.live_server_url + "/")
+                    wait_for_paint(self.browser)
+                    self.check_marks(size, px, (w, size))
 
     def test_stale_text_is_full_contrast_and_marked(self):
         """Stale status keeps full contrast and carries the clock glyph (16 px
