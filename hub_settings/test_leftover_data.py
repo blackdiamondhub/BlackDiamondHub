@@ -25,6 +25,7 @@ GEN = "a" * 32
 OTHER = "b" * 32
 APPS = "/settings/apps/"
 CARD = "/settings/apps/leftover/"
+CARD_MARK = 'class="hst-card ap-left"'  # the card itself (the page's #leftover-data wraps it and the outcome)
 # What a supervisor or Docker error might carry that must never reach a page or the audit.
 SECRET_TOKEN = "t" * 64
 SOCKET = "/run/test.sock"
@@ -128,10 +129,8 @@ class ListingTests(LeftoverTestCase):
         self.answer(slow)
         self.assertEqual(services.leftover_data().status, "error")
 
-    def test_ok_hides_installed_and_leased_apps_and_bad_rows(self):
-        self.sup.leftovers = [leftover("hello"), leftover("cams", generation=OTHER), leftover("lights"),
-                              {"app_id": "Bad Id", "generation": GEN, "state": "not_installed", "volumes": []},
-                              {"app_id": "short", "generation": "abc", "state": "not_installed", "volumes": []}]
+    def test_ok_hides_installed_and_leased_apps(self):
+        self.sup.leftovers = [leftover("hello"), leftover("cams", generation=OTHER), leftover("lights")]
         AppInstall.objects.create(app_id="cams", runtime=AppInstall.CONTAINER)
         lease = leases.acquire("lights", "install")
         self.addCleanup(lease.release)
@@ -144,13 +143,90 @@ class ListingTests(LeftoverTestCase):
         got = services.leftover_data()
         self.assertEqual((got.status, got.rows), ("ok", []))
 
-    def test_rows_keep_only_this_apps_volumes_and_known_states(self):
-        row = leftover("hello", state="half_done")
-        row["volumes"].append({"name": "bdh-app-other-data", "role": "data"})
-        self.sup.leftovers = [row]
+    def test_an_unknown_state_reads_not_installed(self):
+        self.sup.leftovers = [leftover("hello", state="half_done")]
         got = services.leftover_data().rows[0]
         self.assertEqual(got["state"], "not_installed")
-        self.assertEqual([v["name"] for v in got["volumes"]], ["bdh-app-hello-data", "bdh-app-hello-data-snap"])
+        self.assertEqual(got["volumes"], [{"name": "bdh-app-hello-data", "role": "data"},
+                                          {"name": "bdh-app-hello-data-snap", "role": "snapshot"}])
+
+
+def malformed_listings():
+    """Replies to GET /data that aren't the promised shape, each with a well-formed row beside it
+    where it can have one: none of them may be shown (or offered for deleting) in part."""
+    def row(**change):
+        out = leftover("hello")
+        out.update(change)
+        return {k: v for k, v in out.items() if v is not DROP}
+
+    def vols(*volumes):
+        return row(volumes=list(volumes))
+
+    data = {"name": "bdh-app-hello-data", "role": "data"}
+    good = leftover("cams")
+    rows = {
+        "a row that isn't an object": ["hello"],
+        "a bad app id": [row(app_id="Bad Id")],
+        "an app id that isn't a string": [row(app_id=7)],
+        "no app id": [row(app_id=DROP)],
+        "a short generation": [row(generation="abc")],
+        "no generation": [row(generation=DROP)],
+        "a state that isn't a string": [row(state=["partly_deleted"])],
+        "no volumes": [row(volumes=DROP)],
+        "empty volumes": [vols()],
+        "volumes not a list": [row(volumes={"name": "bdh-app-hello-data"})],
+        "a volume that isn't an object": [vols("bdh-app-hello-data")],
+        "another app's volume": [vols(data, {"name": "bdh-app-other-data", "role": "data"})],
+        "a foreign name": [vols({"name": "/etc/passwd", "role": "data"})],
+        "a volume twice": [vols(data, data)],
+        "a role that doesn't match": [vols({"name": "bdh-app-hello-data", "role": "snapshot"})],
+        "a missing role": [vols({"name": "bdh-app-hello-data-snap"})],
+        "an app twice": [leftover("hello"), leftover("hello", generation=OTHER)],
+    }
+    out = {name: {"supported": 1, "leftovers": [good, *bad]} for name, bad in rows.items()}
+    out.update({"leftovers missing": {"supported": 1}, "leftovers not a list": {"supported": 1, "leftovers": {}},
+                "leftovers null": {"supported": 1, "leftovers": None},
+                "a list, not an object": [good], "a string": "ok", "null": None})
+    return out
+
+
+DROP = object()
+
+
+class MalformedListingTests(LeftoverTestCase):
+    """Strict listing shape (#477 review): any malformed listing is "couldn't check", never a partial list."""
+
+    def listing(self, body):
+        self.answer(lambda r: httpx.Response(200, json=body) if r.url.path == "/data" else self.sup(r))
+
+    def test_every_malformed_shape_is_an_error(self):
+        for name, body in malformed_listings().items():
+            with self.subTest(name):
+                self.listing(body)
+                got = services.leftover_data()
+                self.assertEqual((got.status, got.rows), ("error", []))
+
+    def test_every_malformed_shape_shows_check_again(self):
+        for name, body in malformed_listings().items():
+            with self.subTest(name):
+                self.listing(body)
+                page = self.page()
+                self.assertContains(page, "Couldn\u2019t check for leftover data just now.")
+                self.assertContains(page, "ap-recheck")
+                self.assertNotContains(page, 'class="hst-app ap-left-row"')
+                self.assertNotContains(page, "<form")
+
+    def test_a_snapshot_alone_is_a_row(self):
+        self.sup.leftovers = [{"app_id": "hello", "generation": GEN, "state": "partly_deleted",
+                               "volumes": [{"name": "bdh-app-hello-data-snap", "role": "snapshot"}]}]
+        self.assertEqual(services.leftover_data().status, "ok")
+
+    def test_the_card_reply_is_marked(self):
+        # The page inserts only a reply carrying this (never a sign-in page it was redirected to).
+        for leftovers in ([leftover("hello")], [], None):
+            with self.subTest(leftovers=leftovers):
+                self.sup.leftovers = leftovers
+                self.assertEqual(self.page()["X-Leftover-Card"], "1")
 
 
 class CardTests(LeftoverTestCase):
@@ -162,17 +238,17 @@ class CardTests(LeftoverTestCase):
         page = self.client.get(APPS)
         self.assertContains(page, f'<div id="ap-leftover" data-url="{CARD}"></div>')
         self.assertEqual(self.data_calls(), [])
-        self.assertContains(self.page(), 'id="leftover-data"')
+        self.assertContains(self.page(), CARD_MARK)
 
     def test_hidden_listing_shows_no_card(self):
         self.sup.leftovers = None
-        self.assertNotContains(self.page(), 'id="leftover-data"')
+        self.assertNotContains(self.page(), CARD_MARK)
 
     def test_error_shows_the_card_with_check_again_and_no_list(self):
         self.answer(lambda r: httpx.Response(500, text="boom") if r.url.path == "/data"
                     else httpx.Response(200, json={"apps": []}))
         page = self.page()
-        self.assertContains(page, 'id="leftover-data"')
+        self.assertContains(page, CARD_MARK)
         self.assertContains(page, "Couldn\u2019t check for leftover data just now.")
         self.assertContains(page, '<a class="hst-btn ap-recheck" href="/settings/apps/#leftover-data">Check again</a>',
                             html=False)
@@ -190,15 +266,16 @@ class CardTests(LeftoverTestCase):
         self.assertContains(page, f'<input type="hidden" name="generation" value="{GEN}">', html=False)
         self.assertContains(page, 'aria-label="Press and hold to delete Hello data"')
         self.assertContains(page, 'data-hold-variant="compact" data-hold-tone="danger"')
-        self.assertContains(page, '<i class="fas fa-trash" aria-hidden="true"></i> Delete Hello data</span>',
-                            html=False)
+        self.assertContains(page, '<span class="lbl">Delete Hello data</span>', html=False)  # no icon (UX)
+        self.assertNotContains(page, "fa-trash")
+        self.assertContains(page, 'data-hold-pending="Deleting\u2026"', html=False)
         # Below Built in.
         body = page.content.decode()
         if "<h3>Built in</h3>" in body:
-            self.assertLess(body.index("<h3>Built in</h3>"), body.index('id="leftover-data"'))
+            self.assertLess(body.index("<h3>Built in</h3>"), body.index(CARD_MARK))
 
     def test_no_rows_shows_no_card(self):
-        self.assertNotContains(self.page(), 'id="leftover-data"')
+        self.assertNotContains(self.page(), CARD_MARK)
 
     def sub_line(self, row):
         self.sup.leftovers = [row]
@@ -355,7 +432,7 @@ class RefusalTests(LeftoverTestCase):
         def delete_data(app_id, generation):
             self.assertEqual(inside, [True], "called outside the fence")
             self.assertEqual(AppLease.objects.get(app_id="hello").op, "data_delete")
-            return {"deleted": ["bdh-app-hello-data"]}
+            return 200, {"deleted": ["bdh-app-hello-data"]}
 
         with patch("broker.leases.fence", fence), patch.object(supervisor, "delete_data", side_effect=delete_data) as d:
             self.post()
@@ -402,7 +479,7 @@ class OutcomeTests(LeftoverTestCase):
         self.check(response, "success", "Hello data deleted.", "deleted", True,
                    deleted=["bdh-app-hello-data", "bdh-app-hello-data-snap"])
         self.assertEqual(json.loads(self.data_calls("DELETE")[0].content), {"generation": GEN})
-        self.assertNotContains(self.page(), 'id="leftover-data"')  # no rows left: no card
+        self.assertNotContains(self.page(), CARD_MARK)  # no rows left: no card
 
     def test_404_no_data_is_already_gone_never_deleted(self):
         response = self.deleting((404, {"kind": "no_data"}))
@@ -416,7 +493,7 @@ class OutcomeTests(LeftoverTestCase):
         self.check(response, "warning", "Only some of Hello data was deleted. The rest is still on the hub. "
                                         "Delete it again to finish.", "partial", True,
                    deleted=["bdh-app-hello-data-snap"], kept=[{"name": "bdh-app-hello-data", "reason_code": "driver"}])
-        self.assertContains(self.page(), 'id="leftover-data"')  # still listed
+        self.assertContains(self.page(), CARD_MARK)  # still listed
 
     def assert_unknown(self, response):
         text = self.said(response)[1]
@@ -476,15 +553,23 @@ class OutcomeTests(LeftoverTestCase):
     def test_502_driver(self):
         body = {"kind": "driver", "detail": LEAKY,
                 "kept": [{"name": "bdh-app-hello-data", "reason_code": "driver"},
-                         {"name": "bdh-app-hello-data-snap", "reason_code": "not_tried"},
-                         {"name": "/etc/passwd", "reason_code": "driver"},
-                         {"name": "bdh-app-hello-data", "reason_code": LEAKY}]}
+                         {"name": "bdh-app-hello-data-snap", "reason_code": "not_tried"}]}
         response = self.deleting((502, body))
         self.check(response, "error", "Couldn\u2019t delete Hello data, so it\u2019s still on the hub. Try again, or "
                                       "check the hub log.", "failed", True, deleted=[],
                    kept=[{"name": "bdh-app-hello-data", "reason_code": "driver"},
-                         {"name": "bdh-app-hello-data-snap", "reason_code": "not_tried"},
-                         {"name": "bdh-app-hello-data", "reason_code": "driver"}])
+                         {"name": "bdh-app-hello-data-snap", "reason_code": "not_tried"}])
+
+    def test_502_driver_with_a_malformed_kept_names_nothing(self):
+        # Nothing was deleted either way; a kept list that doesn't add up isn't repeated in the audit.
+        for kept in ([{"name": "/etc/passwd", "reason_code": "driver"}],
+                     [{"name": "bdh-app-hello-data", "reason_code": LEAKY}],
+                     [{"name": "bdh-app-hello-data", "reason_code": "driver"}] * 2, "x", None):
+            with self.subTest(kept=kept):
+                AuditEntry.objects.all().delete()
+                response = self.deleting((502, {"kind": "driver", "kept": kept}))
+                self.check(response, "error", "Couldn\u2019t delete Hello data, so it\u2019s still on the hub. Try "
+                                              "again, or check the hub log.", "failed", True, deleted=[], kept=[])
 
     def test_another_typed_error_is_failed(self):
         for status, kind in ((500, "boom"), (409, "partial"), (400, "nope")):
@@ -510,6 +595,68 @@ class OutcomeTests(LeftoverTestCase):
                 response = self.deleting((status, {"detail": "Not Found"}))
                 self.check(response, "error", "Couldn\u2019t delete Hello data. This hub can\u2019t do that yet.",
                            "unsupported", True)
+
+    def test_a_success_status_that_doesnt_confirm_it_is_unknown(self):
+        # "deleted" needs 200 and the app's own names, each once; anything else names nothing.
+        bodies = {"no deleted": {}, "deleted null": {"deleted": None}, "deleted empty": {"deleted": []},
+                  "deleted a string": {"deleted": "bdh-app-hello-data"},
+                  "a foreign name": {"deleted": ["bdh-app-hello-data", "/etc/passwd"]},
+                  "another app's volume": {"deleted": ["bdh-app-other-data"]},
+                  "a name twice": {"deleted": ["bdh-app-hello-data", "bdh-app-hello-data"]},
+                  "a name that isn't a string": {"deleted": [7]},
+                  "a list body": ["bdh-app-hello-data"]}
+        for status in (200, 202, 302):
+            for name, body in bodies.items():
+                with self.subTest(status=status, body=name):
+                    AuditEntry.objects.all().delete()
+                    self.sup.leftovers = [leftover("hello")]
+                    self.assert_unknown(self.deleting((status, body)))
+        for status in (202, 302):  # well formed, but not the status that confirms it
+            with self.subTest(status=status, body="valid"):
+                AuditEntry.objects.all().delete()
+                self.assert_unknown(self.deleting((status, {"deleted": ["bdh-app-hello-data"]})))
+
+    def test_a_partial_that_doesnt_add_up_is_unknown(self):
+        good = {"kind": "partial", "deleted": ["bdh-app-hello-data-snap"],
+                "kept": [{"name": "bdh-app-hello-data", "reason_code": "driver"}], "generation": OTHER}
+        bad = {"no deleted": {"deleted": DROP}, "deleted empty": {"deleted": []},
+               "a foreign deleted": {"deleted": ["/etc/passwd"]},
+               "no kept": {"kept": DROP}, "kept empty": {"kept": []}, "kept a string": {"kept": "x"},
+               "a bad reason code": {"kept": [{"name": "bdh-app-hello-data", "reason_code": LEAKY}]},
+               "no reason code": {"kept": [{"name": "bdh-app-hello-data"}]},
+               "a foreign kept": {"kept": [{"name": "/etc/passwd", "reason_code": "driver"}]},
+               "deleted and kept overlap": {"kept": [{"name": "bdh-app-hello-data-snap", "reason_code": "driver"}]},
+               "no generation": {"generation": DROP}, "a bad generation": {"generation": "abc"}}
+        for name, change in bad.items():
+            with self.subTest(name):
+                AuditEntry.objects.all().delete()
+                body = {k: v for k, v in {**good, **change}.items() if v is not DROP}
+                self.assert_unknown(self.deleting((500, body)))
+
+    def test_the_outcome_is_shown_with_the_card(self):
+        # Not at the top of the page: the page comes back to #leftover-data, which wraps both.
+        self.sup.data_reply = (500, {"kind": "partial", "deleted": ["bdh-app-hello-data-snap"],
+                                     "kept": [{"name": "bdh-app-hello-data", "reason_code": "driver"}],
+                                     "generation": OTHER})
+        self.post()
+        body = self.client.get(APPS).content.decode()
+        text = "Only some of Hello data was deleted."
+        self.assertEqual(body.count(text), 1)
+        start = body.index('<div id="leftover-data"')
+        self.assertLess(body.index('<div id="ap-leftover-msg">'), body.index(text))
+        self.assertLess(start, body.index(text))
+        self.assertLess(body.index(text), body.index('<div id="ap-leftover"'))
+
+    def test_other_messages_stay_at_the_top(self):
+        # An uninstall (no leftover tag) says it above the tabs' content, not in the card's slot.
+        AppInstall.objects.create(app_id="hello", runtime=AppInstall.CONTAINER)
+        self.sup.apps["hello"] = {"version": "1.0.0", "network": "none", "slot": 1}
+        with patch("appliances.remove.remove_all"):
+            self.client.post(reverse("hub_settings_app_uninstall", args=["hello"]))
+        body = self.client.get(APPS).content.decode()
+        self.assertLess(body.index("Uninstalled."), body.index('<div id="leftover-data"'))
+        self.assertIn('<div id="ap-leftover-msg"></div>', body)
+        self.assertNotIn("{#", body)  # no template comment leaks onto the page
 
     def test_every_outcome_has_one_message(self):
         from .apps_views import LEFTOVER_MESSAGES
@@ -572,6 +719,25 @@ class UninstallLinkTests(LeftoverTestCase):
     def test_purge_is_plain(self):
         self.assertEqual(self.uninstall(purge=True, keeps=False), ("success", "Uninstalled."))
 
+    def test_a_malformed_listing_is_plain_success(self):
+        for name, body in malformed_listings().items():
+            with self.subTest(name):
+                AppInstall.objects.all().delete()
+
+                def handler(request, body=body):
+                    if request.url.path == "/data":
+                        return httpx.Response(200, json={**body, "leftovers": [*body["leftovers"], leftover("hello")]}
+                                              if isinstance(body, dict) and isinstance(body.get("leftovers"), list)
+                                              else body)
+                    return self.sup(request)
+
+                with patch.object(supervisor, "transport", httpx.MockTransport(handler)):
+                    self.assertEqual(self.uninstall(listed=False), ("success", "Uninstalled."))
+
+    def test_a_look_that_raises_is_plain_success(self):
+        with patch("broker.services.leftover_data", side_effect=RuntimeError("anything")):
+            self.assertEqual(self.uninstall(), ("success", "Uninstalled."))
+
     def test_purge_that_kept_the_data_links_when_listed(self):
         level, text = self.uninstall(purge=True, keeps=True)
         self.assertEqual(level, "warning")
@@ -632,6 +798,19 @@ class HomeUninstallLinkTests(LeftoverTestCase):
                     if failure == "down":
                         raise httpx.ConnectError("no")
                     return httpx.Response(500, text="boom")
+
+                with patch.object(supervisor, "transport", httpx.MockTransport(handler)):
+                    self.assertEqual(self.reply(False), {"ok": True, "purged_data": False})
+
+    def test_a_malformed_listing_is_plain(self):
+        for name, body in malformed_listings().items():
+            with self.subTest(name):
+                AppInstall.objects.get_or_create(app_id="hello", runtime=AppInstall.CONTAINER)
+
+                def handler(request, body=body):
+                    if isinstance(body, dict) and isinstance(body.get("leftovers"), list):
+                        body = {**body, "leftovers": [*body["leftovers"], leftover("hello")]}
+                    return httpx.Response(200, json=body)
 
                 with patch.object(supervisor, "transport", httpx.MockTransport(handler)):
                     self.assertEqual(self.reply(False), {"ok": True, "purged_data": False})

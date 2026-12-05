@@ -140,7 +140,8 @@ _NO_REPLY = (httpx.ReadTimeout, httpx.WriteTimeout, httpx.WriteError, httpx.Read
              httpx.RemoteProtocolError)
 
 
-def request(method, path, *, json=None, params=None, timeout=TIMEOUT, text=False):
+def request(method, path, *, json=None, params=None, timeout=TIMEOUT, text=False, with_status=False):
+    """The reply's JSON (or text); with ``with_status``, ``(HTTP status, JSON)`` for a reply under 400."""
     _check()
     try:
         with _sync_client(timeout) as client:
@@ -149,7 +150,8 @@ def request(method, path, *, json=None, params=None, timeout=TIMEOUT, text=False
         raise SupervisorNoReply(f"no reply from the supervisor: {exc}") from exc
     except (httpx.TransportError, OSError) as exc:
         raise SupervisorUnavailable(f"supervisor unreachable: {exc}") from exc
-    return _result(resp, text)
+    result = _result(resp, text)
+    return (resp.status_code, result) if with_status else result
 
 
 async def arequest(method, path, *, json=None, params=None, timeout=TIMEOUT):
@@ -239,8 +241,12 @@ def leftover_data(timeout=TIMEOUT):
 
 
 def delete_data(app_id, generation):
-    """``DELETE /data/{app_id}``: delete the kept data of ``generation`` (an opaque token from the listing)."""
-    return request("DELETE", f"/data/{app_id}", json={"generation": generation}, timeout=DATA_DELETE_TIMEOUT)
+    """``DELETE /data/{app_id}``: delete the kept data of ``generation`` (an opaque token from the listing).
+
+    Returns ``(HTTP status, JSON)``: only a 200 confirms a delete, so the caller checks the status too.
+    """
+    return request("DELETE", f"/data/{app_id}", json={"generation": generation}, timeout=DATA_DELETE_TIMEOUT,
+                   with_status=True)
 
 
 def refresh_catalog():

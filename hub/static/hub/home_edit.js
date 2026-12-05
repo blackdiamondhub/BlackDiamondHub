@@ -763,7 +763,7 @@
                     // Its data stayed: when Settings → Apps lists it under Leftover data, the toast goes there.
                     var where = d.leftover_url;
                     toast(app.name + ' was uninstalled, but its data couldn\u2019t be deleted, so it\u2019s still on the hub.',
-                          where ? { tone: 'warning', ms: 10000, action: { label: 'Leftover data', run: function () { location.assign(where); } } }
+                          where ? { tone: 'warning', ms: 10000, action: { label: 'Leftover data', below: true, run: function () { location.assign(where); } } }
                                 : { tone: 'warning', ms: 10000 });
                 }
                 return;

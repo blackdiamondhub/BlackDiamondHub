@@ -1,8 +1,10 @@
 {# Settings -> Apps -> Leftover data (#477), fetched after the page from apps/leftover/. Empty: no card. #}
 {% if leftover %}
-<section class="hst-card ap-left" id="leftover-data">
+<section class="hst-card ap-left">
     <h3>Leftover data</h3>
-    {% if leftover.status == "error" %}
+    {% if leftover.status == "checking" %}
+    <div class="ap-left-err ap-left-wait" role="status"><span>Checking for leftover data…</span></div>
+    {% elif leftover.status == "error" %}
     <div class="ap-left-err" role="status">
         <span>Couldn’t check for leftover data just now.</span>
         <a class="hst-btn ap-recheck" href="{% url 'hub_settings_apps' %}#leftover-data">Check again</a>
@@ -16,8 +18,8 @@
         <form method="post" action="{{ r.url }}" class="ap-left-del">{% csrf_token %}
             <input type="hidden" name="generation" value="{{ r.generation }}">
             <button type="button" data-bdh-hold data-hold-variant="compact" data-hold-tone="danger"
-                    data-hold-pending="Delete {{ r.label }} data"
-                    aria-label="Press and hold to delete {{ r.label }} data"><span class="lbl"><i class="fas fa-trash" aria-hidden="true"></i> Delete {{ r.label }} data</span></button>
+                    data-hold-pending="Deleting…"
+                    aria-label="Press and hold to delete {{ r.label }} data"><span class="lbl">Delete {{ r.label }} data</span></button>
         </form>
     </div>
     {% endfor %}

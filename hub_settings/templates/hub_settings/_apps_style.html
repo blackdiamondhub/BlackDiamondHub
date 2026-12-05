@@ -79,14 +79,19 @@
     .ap-guests-lock { color: var(--dim); font-size: 18px; width: 48px; text-align: center; flex: none; }
     /* Leftover data (#477) */
     .ap-left-intro { margin: 0; padding: 4px 22px 12px; color: var(--mut); font-size: 14px; line-height: 1.45; }
-    .ap-left-row .lbl b { overflow-wrap: anywhere; }
-    .ap-left-del { flex: none; margin: 0; }
+    #leftover-data { scroll-margin-top: 80px; }
+    #ap-leftover-msg .hst-note:last-child { margin-bottom: 16px; }
+    /* Wall: the name keeps at least the hold's width; the hold is at most 360 px and its
+       label wraps, centred (a short one stays on one line). */
+    .ap-left-row > .lbl { flex: 1 1 0; min-width: min(360px, 45%); }
+    .ap-left-row > .lbl b { overflow-wrap: anywhere; }
+    .ap-left-del { flex: 0 1 auto; max-width: 360px; min-width: 0; margin: 0; }
     .ap-left-del .bdh-hold { width: auto; max-width: 100%; }
-    .ap-left-del .bdh-hold .lbl { white-space: nowrap; }
+    .ap-left-del .bdh-hold .lbl { white-space: normal; text-align: center; }
     .ap-left-err { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; padding: 10px 22px 18px; color: var(--mut); }
     .ap-left-err .hst-btn { min-height: 48px; }
     /* A link in a message is a 48 px target without making the line taller. */
-    .hst-note a.ap-msg-link { display: inline-block; padding: 12px 2px; margin: -12px 0; color: var(--acc2); }
+    .hst-note a.ap-msg-link { display: inline-block; padding: 12px 0; margin: -12px 0; color: var(--acc2); }
     @media (max-width: 1100px) { .ap-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
     @media (max-width: 760px) { .ap-grid, .ap-resource-grid { grid-template-columns: 1fr; } .ap-mem { display: none; } }
     /* Manage header buttons are touch targets at every width (the wall screen is touch). */
@@ -106,8 +111,8 @@
         .ap-mhead .ap-restart { width: 48px; height: 48px; padding: 0; display: grid; place-items: center; }
         .ap-mhead .ap-btxt { display: none; }
         .ap-left-row { flex-wrap: wrap; row-gap: 10px; }
-        .ap-left-del { flex: 1 0 100%; }
-        .ap-left-del .bdh-hold { min-height: 48px; }
-        .ap-left-del .bdh-hold .lbl { white-space: normal; }  /* full width; a very long name wraps, never cut */
+        .ap-left-row > .lbl { min-width: 0; }
+        .ap-left-del { flex: 1 0 100%; max-width: none; }
+        .ap-left-del .bdh-hold { width: 100%; min-height: 48px; }  /* fills its row; a long name wraps, never cut */
     }
 </style>

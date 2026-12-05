@@ -316,6 +316,7 @@ def installed(request):
     return _render(request, "hub_settings/apps.html", "apps",
                    tabs=_tabs("installed"), rows=[r for r in rows if r not in approval],
                    approval=approval, builtin=builtin, leftover_error={"status": "error"},
+                   leftover_checking={"status": "checking"},
                    total=len(rows) + len(builtin), resources=resources.snapshot(records),
                    updates=sum(1 for r in rows if r["update"] and not r["approval"]),
                    busy=any(r["busy"] for r in rows) or jobs.running("*"),
@@ -327,7 +328,9 @@ def installed(request):
 def leftover(request):
     """The Leftover data card, fetched by the Apps page after it loads (the page itself never
     waits on the app manager). Empty when there is nothing to show."""
-    return render(request, "hub_settings/_leftover_card.html", {"leftover": _leftover_card(_catalog())})
+    response = render(request, "hub_settings/_leftover_card.html", {"leftover": _leftover_card(_catalog())})
+    response["X-Leftover-Card"] = "1"  # the page inserts only this, never a sign-in page it was sent to
+    return response
 
 
 @staff_page
@@ -820,8 +823,9 @@ def leftover_delete(request, app_id):
     result = services.delete_data(app_id, generation, by=request.user.get_username())
     level, text = LEFTOVER_MESSAGES[result.outcome]
     name = names.app_name(app_id, data=_catalog())
+    # Shown with the card (not at the top), so the page comes back to both.
     messages.add_message(request, level, format_html(text, name, _leftover_link("check again"))
-                         if result.outcome == "unknown" else text.format(name))
+                         if result.outcome == "unknown" else text.format(name), extra_tags="leftover")
     return redirect(reverse("hub_settings_apps") + "#leftover-data")
 
 

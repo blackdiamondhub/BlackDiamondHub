@@ -80,21 +80,48 @@
     {% endfor %}
 </section>
 {% endif %}
-<div id="ap-leftover" data-url="{% url 'hub_settings_apps_leftover' %}"></div>
+{% comment %}Leftover data: what a delete said, then the card. The anchor is both, so arriving after a
+delete shows the outcome with the card under it, even when no rows are left.{% endcomment %}
+<div id="leftover-data" class="ap-left-wrap">
+    <div id="ap-leftover-msg">{% for m in messages %}{% if 'leftover' in m.tags %}<div class="hst-note {% if m.level_tag == 'error' %}bad{% elif m.level_tag == 'warning' %}warn{% else %}ok{% endif %}" role="status">{{ m }}</div>{% endif %}{% endfor %}</div>
+    <div id="ap-leftover" data-url="{% url 'hub_settings_apps_leftover' %}"></div>
+</div>
 <template id="ap-leftover-err">{% include 'hub_settings/_leftover_card.html' with leftover=leftover_error %}</template>
+<template id="ap-leftover-wait">{% include 'hub_settings/_leftover_card.html' with leftover=leftover_checking %}</template>
+<script>
+    // Opened at #leftover-data (a link, or back from a delete): the card is there at once,
+    // checking, so the page lands on it; the list fills it in when it comes.
+    (function () {
+        if (location.hash !== '#leftover-data') return;
+        var slot = document.getElementById('ap-leftover');
+        slot.innerHTML = document.getElementById('ap-leftover-wait').innerHTML;
+        slot.dataset.waiting = '1';
+    })();
+</script>
 {% if not rows and not approval and not builtin %}<section class="hst-card"><div class="ap-empty">No apps yet. Browse the <a href="{% url 'hub_settings_store' %}">Store</a>.</div></section>{% endif %}
 {{ resources|json_script:"ap-resources-data" }}
 <script src="{% static 'hub_settings/app_resources.js' %}" defer></script>
 <script>
     // Leftover data: the card is fetched after the page (the page never waits on the app
-    // manager). Delete is a 1.5 s hold (bdh/hold.js); a full hold posts the row's form once
-    // and the button stays pending until the page comes back with the outcome.
+    // manager). Only the card itself is accepted: a redirect (to sign in) or any other page
+    // is "couldn't check". Delete is a 1.5 s hold (bdh/hold.js); a full hold posts the row's
+    // form once and the button stays pending until the page comes back with the outcome.
     // "Check again" (on the card, or in a message) reloads the list, even when the address
     // is already this one.
     document.addEventListener('DOMContentLoaded', function () {
         var slot = document.getElementById('ap-leftover');
+        var anchored = location.hash === '#leftover-data', landed = null;
+        function reveal() {
+            // The outcome of a delete and the card under it (the anchor wraps both).
+            var at = document.getElementById('leftover-data');
+            if (!at) return;
+            at.scrollIntoView({block: 'start'});
+            landed = at.getBoundingClientRect().top;  // the page or a box inside it may be what scrolled
+        }
+        if (anchored) reveal();
         function show(html) {
             slot.innerHTML = html;
+            delete slot.dataset.waiting;
             slot.dataset.loaded = '1';
             slot.querySelectorAll('.ap-left-del [data-bdh-hold]').forEach(function (btn) {
                 window.bdh.hold(btn, function () {
@@ -103,12 +130,18 @@
                     return new Promise(function () {});
                 });
             });
-            var card = document.getElementById('leftover-data');
-            if (card && location.hash === '#leftover-data') card.scrollIntoView({block: 'start'});
+            // Settings' compact holds keep their idle width (ui.js), measured now they're here.
+            if (window.BDHUi && BDHUi.holdWidths) BDHUi.holdWidths();
+            // Filled in where it landed, unless the page has been scrolled since.
+            var at = document.getElementById('leftover-data');
+            if (anchored && at && (landed === null || Math.abs(at.getBoundingClientRect().top - landed) < 1)) reveal();
         }
         if (slot) {
-            fetch(slot.dataset.url, {credentials: 'same-origin'})
-                .then(function (r) { if (!r.ok) throw new Error(r.status); return r.text(); })
+            fetch(slot.dataset.url, {credentials: 'same-origin', redirect: 'error'})
+                .then(function (r) {
+                    if (!r.ok || r.redirected || r.headers.get('X-Leftover-Card') !== '1') throw new Error(r.status);
+                    return r.text();
+                })
                 .then(show)
                 .catch(function () { show(document.getElementById('ap-leftover-err').innerHTML); });
         }
