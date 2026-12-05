@@ -14,6 +14,8 @@ from display.options import BY_KEY
 from display.templatetags.display_tags import BURN_EVERY_MS, BURN_KEY, BURN_RULES
 from tests.selenium_helpers import SeleniumTestCase, wait_for_paint
 
+from . import test_home_edit_ui as home_ui
+
 T0 = 1_900_000_000_000
 
 # Before any page script: Date.now and Math.random read from sessionStorage when the
@@ -156,10 +158,13 @@ class SaverWakeTests(SeleniumTestCase):
     """Waking the wall screen (a touch on the screensaver) must not move the page: the
     saver fades away over a page that is already where it stays."""
 
+    # Presses go through the home screen tests' guarded helpers (test_selenium_hold_lint).
+    js = home_ui.HomeEditUiTest.js
+    arm_if_hold = home_ui.HomeEditUiTest.arm_if_hold
+    wait_armed = home_ui.HomeEditUiTest.wait_armed
+    touch = home_ui.HomeEditUiTest.touch
+
     def test_waking_the_saver_with_a_touch_never_moves_the_page(self):
-        from selenium.webdriver.common.actions import interaction
-        from selenium.webdriver.common.actions.action_builder import ActionBuilder
-        from selenium.webdriver.common.actions.pointer_input import PointerInput
         from selenium.webdriver.support.ui import WebDriverWait
 
         b = self.browser
@@ -174,9 +179,12 @@ class SaverWakeTests(SeleniumTestCase):
         before = b.execute_script("const d = document.documentElement.style;"
                                   "return [d.getPropertyValue('--bx'), d.getPropertyValue('--by')]")
         b.execute_script(RECORD)
-        touch = ActionBuilder(b, mouse=PointerInput(interaction.POINTER_TOUCH, "finger"))
-        touch.pointer_action.move_to_location(960, 540).pointer_down().pause(0.08).pointer_up()
-        touch.perform()
+        # A finger, as on the wall screen: touch events, which the browser turns into the
+        # pointer events the saver wakes on.
+        b.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
+        self.addCleanup(b.execute_cdp_cmd, "Emulation.setTouchEmulationEnabled", {"enabled": False})
+        self.touch("touchStart", 960, 540)
+        self.touch("touchEnd")
         # Settled: the saver is gone (display none after its 1.2 s fade), plus a few frames.
         WebDriverWait(b, 10).until(lambda d: d.execute_script(
             "return getComputedStyle(document.querySelector('.bdh-saver')).display === 'none'"))
