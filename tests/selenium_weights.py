@@ -7,7 +7,7 @@ counts as selenium_shards.DEFAULT_WEIGHT.
 WEIGHTS = {
     "hub.tests.test_home_edit_ui": 252,
     "hub.tests.test_kiosk_blur": 146,
-    "hub.tests.test_phone_layout_selenium": 112,
+    "hub.tests.test_phone_layout_selenium": 40,  # 112 before the scroll-hint wait
     "hub.tests.test_holds_ui": 110,
     "hub.tests.test_guest_selenium": 65,
     "display.tests": 45,
