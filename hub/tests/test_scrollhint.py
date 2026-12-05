@@ -181,7 +181,7 @@ box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;
     const [art, bar] = arguments;
     const wrap = document.createElement('div');
     wrap.id = 'sh-page';
-    wrap.style.cssText = 'position:relative;z-index:30;width:600px;margin:0 auto';
+    wrap.style.cssText = 'position:absolute;z-index:30;top:70px;left:calc(50% - 300px);width:600px';
     wrap.innerHTML = Array.from({length: 40}, (_, i) =>
         `<p class="sh-row" style="margin:0 0 20px;line-height:40px;background:#234;color:#fff">Line ${i}</p>`).join('');
     document.body.appendChild(wrap);
@@ -198,8 +198,9 @@ box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;
     if (bar) {
         const b = document.createElement('div');
         b.id = 'sh-bar';
-        b.style.cssText = 'position:fixed;left:0;right:0;bottom:0;height:56px;z-index:40;display:flex;justify-content:center;align-items:center';
-        b.innerHTML = '<button id="sh-bar-btn" style="width:200px;height:44px">Save</button>';
+        b.style.cssText = 'position:fixed;left:0;right:0;bottom:0;height:56px;z-index:40';
+        // Where the chevron would sit in the left gutter if the bar were skipped whole.
+        b.innerHTML = '<button id="sh-bar-btn" style="position:absolute;left:200px;top:6px;width:120px;height:44px">Save</button>';
         document.body.appendChild(b);
     }
     window.hubScrollHint.refresh();
