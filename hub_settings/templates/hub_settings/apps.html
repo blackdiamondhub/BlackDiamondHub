@@ -44,11 +44,15 @@
         {% include 'hub_settings/_app_icon.html' with src=a.img %}
         <a class="lbl ap-go" href="{{ a.manage_url }}{% if a.updated and not a.update %}#whats-new{% endif %}">
             <b>{{ a.label }}{% if a.updated and not a.update %}<span class="ap-pill new">Updated</span>{% endif %}</b>
-            <small>v{{ a.version }}{% if a.beta %}<span class="ap-pill beta">Beta</span>{% endif %}{% if a.lifecycle %} · {{ a.lifecycle }}{% endif %}{% if a.lan %} · <span style="color:#ffd36b">local network</span>{% endif %}</small>
+            <small>v{{ a.version }}{% if a.beta %}<span class="ap-pill beta">Beta</span>{% endif %}{% if a.lifecycle %} · {{ a.lifecycle }}{% endif %}{% if a.lan %} · <span style="color:#ffd36b">local network</span>{% endif %}{% if a.update_failed and not a.update %} · <span class="ap-upfail">Update failed</span>{% endif %}</small>
         </a>
         {% if a.update %}
         <form method="post" action="{% url 'hub_settings_app_update' a.id %}">{% csrf_token %}<input type="hidden" name="next" value="apps">
             <button class="hst-btn sm" type="submit"{% if a.busy %} disabled{% endif %}>Update to v{{ a.update }}{% if a.update_beta %} · Beta{% endif %}</button>
+        </form>
+        {% elif a.build %}
+        <form method="post" action="{% url 'hub_settings_app_update' a.id %}">{% csrf_token %}<input type="hidden" name="next" value="apps"><input type="hidden" name="kind" value="new_build">
+            <button class="hst-btn sm ap-build" type="submit"{% if a.busy %} disabled{% endif %} aria-label="{% if a.busy %}Updating {{ a.label }}{% elif a.retry %}Retry the update for {{ a.label }}{% else %}Update {{ a.label }} to the latest build{% endif %}">{% if a.busy %}Updating…{% elif a.retry %}Retry{% else %}Update{% endif %}</button>
         </form>
         {% endif %}
         <span class="ap-st" data-app="{{ a.id }}"{% if a.status %} data-job="1"{% endif %}><span class="ap-dot {{ a.dot }}"></span><span class="t">{{ a.status|default:"…" }}</span></span>

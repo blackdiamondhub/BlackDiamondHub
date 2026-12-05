@@ -578,7 +578,8 @@ class LifecycleOpTests(RpcTestCase):
                     {"key": "x", "until": "2030-01-01T00:00:00Z", "reason": 3}):
             self.refused("lifecycle.hold", bad, code="invalid", status=400)
         self.refused("lifecycle.release", {"key": "a/b"}, code="invalid", status=400)
-        self.assertEqual(self.requests, [])
+        # Only reads of which image runs (#505's live-image gate) may happen; no hold or release.
+        self.assertEqual([r for r in self.requests if r[:2] != ("GET", "/apps")], [])
 
     def test_supervisor_refusals(self):
         import httpx

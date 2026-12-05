@@ -263,8 +263,14 @@ def supervisor_views():
 
 def running_image(view, version):
     """The image the supervisor runs for this version right now, or None
-    (installing, mid-upgrade, failed, another version)."""
-    if not isinstance(view, dict) or view.get("status") != "installed" or view.get("upgrade_stage"):
+    (installing, mid-upgrade, failed, another version). A failed new build of
+    the running version (``rebuild_failed``) left the old image in place and
+    running, so that image still counts."""
+    if not isinstance(view, dict) or view.get("upgrade_stage"):
+        return None
+    status = view.get("status")
+    kept = status == "failed" and bool(view.get("rebuild_failed")) and not view.get("rebuild_target")
+    if status != "installed" and not kept:
         return None
     if version and view.get("installed_version") != version:
         return None

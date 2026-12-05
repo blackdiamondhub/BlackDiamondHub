@@ -35,6 +35,18 @@ class Command(BaseCommand):
         parser.add_argument("--timeout", type=float, default=services.INSTALL_TIMEOUT)
 
     def handle(self, *args, nightly, all, timeout, **opts):
+        if supervisor.enabled():
+            # Every pass, at any hour: tell a supervisor that applies new builds
+            # in its own 03:00 window each app's auto-update setting and the
+            # hub's time zone (a settings sync; versions and pins stay). Does
+            # nothing for an older or unreachable supervisor (#505).
+            try:
+                synced = services.backfill_auto_update()
+            except Exception as exc:  # noqa: BLE001 - never stops the version pass
+                self.stderr.write(f"auto-update sync failed: {exc}")
+            else:
+                if synced and not nightly:
+                    self.stdout.write("synced auto-update: " + ", ".join(synced))
         if nightly and local_hour() != NIGHT_HOUR:
             return
         if not supervisor.enabled():

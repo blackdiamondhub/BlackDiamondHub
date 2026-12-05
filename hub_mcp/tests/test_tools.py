@@ -35,10 +35,14 @@ VOICE_LOG = [
 
 
 @override_settings(**SUPERVISOR)
-class ToolTests(McpTestCase):
+class ToolCase(McpTestCase):
+    supervisor_class = FakeSupervisor
+
     def setUp(self):
         super().setUp()
-        self.sup = FakeSupervisor()
+        self.sup = self.supervisor_class()
+        supervisor.forget_capabilities()
+        self.addCleanup(supervisor.forget_capabilities)
         patcher = patch.object(supervisor, "transport", httpx.MockTransport(self.sup))
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -94,6 +98,8 @@ class ToolTests(McpTestCase):
         for secret in self.secrets():
             self.assertNotIn(secret, everything)
 
+
+class ToolTests(ToolCase):
     # --- the tools -----------------------------------------------------------------
 
     def test_hub_status(self):

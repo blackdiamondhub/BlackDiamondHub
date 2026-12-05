@@ -12,7 +12,7 @@ from broker import lifecycle, remote
 from broker.tokens import token_for
 from hub import modes, provides, status
 
-from .base import make_install, manifest, open_to_guests, reset_broker
+from .base import TEST_IMAGE, make_install, manifest, open_to_guests, reset_broker, supervisor_runs_installs
 
 STATUS = {"text": "2 cameras", "level": "info",
           "rows": [{"id": "front", "title": "Front", "detail": "", "image": "/cameras/snap/front.jpg",
@@ -199,7 +199,8 @@ class SleepingAppTests(TestCase):
         cache.clear()
         self.addCleanup(reset_broker)
         self.install = make_install(runtime="container", lifecycle="on_demand",
-                                    manifest=manifest(wake_every=3600))
+                                    manifest=manifest(wake_every=3600), manifest_image=TEST_IMAGE)
+        supervisor_runs_installs(self)
         self.app = FakeApp(self.install, {"status": STATUS, "shortcuts": SHORTCUTS, "run_shortcut": "Done"})
         self.awake = True
         self.starts = 0
@@ -369,7 +370,8 @@ class UpgradeTests(TestCase):
         AppSetting.objects.create(app_id="hub", key="assistant_apps", value=["cams"])
         hooks = ["status", "tools", "run_tool"]
         self.install = make_install(runtime="container", lifecycle="on_demand",
-                                    manifest=manifest(hooks=hooks), version="1.2.0")
+                                    manifest=manifest(hooks=hooks), version="1.2.0", manifest_image=TEST_IMAGE)
+        supervisor_runs_installs(self)
         self.hooks = hooks
         self.replies = {"tools": self.OLD, "status": {"text": "old", "level": "info"}}
         self.delay, self.failing, self.awake, self.starts = 0, False, True, 0

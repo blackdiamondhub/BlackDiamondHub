@@ -1,0 +1,222 @@
+"""#505: nothing app-derived of a container app (hooks, providers, actions,
+cached results) is used unless the supervisor's current view shows it running
+the image its stored manifest was verified for."""
+from unittest import mock
+
+import requests
+from django.core.cache import cache
+from django.test import TestCase, override_settings
+
+from broker import remote, supervisor
+from broker.models import AppInstall
+from broker.tests.base import make_install, manifest, open_to_guests, reset_broker
+from broker.tests.test_remote import STATUS, FakeApp
+from hub import provides, status
+
+IMG_A = "ghcr.io/blackdiamondhub/bdh-app-cams@sha256:" + "a" * 64
+IMG_B = "ghcr.io/blackdiamondhub/bdh-app-cams@sha256:" + "b" * 64
+SOURCES = [{"key": "cams", "title": "Mountain cams", "kind": "photos"}]
+PHOTOS = [{"source": "cams", "id": "peak", "url": "/cam/peak.jpg", "label": "Peak"}]
+
+
+@override_settings(HUB_PLUGINS=())
+class LiveImageGateTests(TestCase):
+    def setUp(self):
+        open_to_guests(self)
+        reset_broker()
+        cache.clear()
+        self.addCleanup(reset_broker)
+        self.addCleanup(cache.clear)
+        self.install = make_install(
+            runtime=AppInstall.CONTAINER, lifecycle="on_demand", version="1.2.0", manifest_image=IMG_A,
+            manifest=manifest(wake_every=3600, provides=["saver"], saver_sources=SOURCES))
+        self.live = IMG_A  # what the supervisor runs; None: it can't be asked
+        self.app = FakeApp(self.install, {"status": STATUS, "provide": PHOTOS,
+                                          "manifest": manifest(version="1.2.0", name="Cams B")})
+        self.awake = True
+        self.starts = 0
+        patches = [
+            mock.patch("broker.remote.requests.request", side_effect=self.request),
+            mock.patch("broker.supervisor.enabled", return_value=True),
+            mock.patch("broker.supervisor.start", side_effect=self.start),
+            mock.patch("broker.supervisor.get_app", side_effect=self.get_app),
+            mock.patch("hub.guest_access.supervisor_views", side_effect=self.views),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def view(self):
+        return {"app_id": "cams", "status": "installed", "installed_version": "1.2.0", "image": self.live,
+                "upgrade_stage": None, "running": self.awake}
+
+    def views(self):
+        return None if self.live is None else {"cams": self.view()}
+
+    def get_app(self, app_id):
+        if self.live is None:
+            raise supervisor.SupervisorUnavailable("down")
+        return self.view()
+
+    def request(self, *args, **kwargs):
+        if not self.awake:
+            raise requests.ConnectionError("refused")
+        return self.app(*args, **kwargs)
+
+    def start(self, app_id, wait=False):
+        self.starts += 1
+        self.awake = True
+        return {"healthy": True}
+
+    def hook_calls(self):
+        return [c for c in self.app.calls if c[1] == "/_bdh/hook"]
+
+    def poll_status(self):
+        cache.delete(status._fresh_key("status", "cams", "guest"))
+        return status.home_data("guest")["status"].get("cams")
+
+    def warm(self):
+        self.assertEqual(self.poll_status()["text"], "2 cameras")
+        self.assertEqual([i["id"] for i in provides.saver_images(["cams.cams"])["cams.cams"]], ["peak"])
+        self.assertLessEqual({"status", "provide"}, {c[2].get("hook") for c in self.hook_calls()})
+        self.app.calls.clear()
+
+    def assert_nothing_served(self):
+        self.assertIsNone(self.poll_status())
+        self.assertEqual(provides.saver_images(["cams.cams"]), {})
+        self.assertEqual(provides.saver_sources(), [])
+        with self.assertRaises(remote.Held):
+            remote.call_hook("cams", "status", wake=False)
+        self.assertEqual(self.hook_calls(), [])
+        self.assertEqual(self.starts, 0)
+
+    def test_warm_results_of_a_are_not_served_once_b_runs(self):
+        self.warm()
+        self.live = IMG_B
+        self.awake = False  # and idle: the manifest refetch mustn't wake it either
+        self.assert_nothing_served()
+
+    def test_warm_results_are_not_served_while_the_supervisor_is_unreachable(self):
+        self.warm()
+        self.live = None
+        self.assert_nothing_served()
+
+    def test_provider_request_while_stale_and_idle_neither_calls_nor_wakes(self):
+        self.live, self.awake = IMG_B, False
+        self.assertEqual(provides.saver_images(), {})
+        self.assertEqual(provides.providers("saver"), [])
+        self.assertEqual(self.app.calls, [])
+        self.assertEqual(self.starts, 0)
+
+    def test_a_brief_loss_of_the_view_does_not_bring_back_the_old_spec(self):
+        self.live, self.awake = IMG_B, False
+        self.assertIsNone(self.poll_status())
+        self.live = None
+        self.assertIsNone(self.poll_status())
+        self.live = IMG_B
+        self.assertIsNone(self.poll_status())
+        self.assertEqual((self.hook_calls(), self.starts), ([], 0))
+
+    def test_dispatch_resumes_once_b_is_verified(self):
+        self.live = IMG_B
+        remote.fetch_manifest(self.install, wake=False)
+        self.install.refresh_from_db()
+        self.assertEqual((self.install.manifest_image, self.install.manifest["name"]), (IMG_B, "Cams B"))
+        remote.installs_changed()
+        self.assertEqual(self.poll_status()["text"], "2 cameras")
+
+    def test_revision_changes_with_the_verified_image(self):
+        before = remote.spec_from_manifest(self.install, self.install.manifest).revision
+        self.install.manifest_image = IMG_B
+        after = remote.spec_from_manifest(self.install, self.install.manifest).revision
+        self.assertNotEqual(before, after)
+        self.assertIn("a" * 12, before)
+        self.assertIn("b" * 12, after)
+
+    def test_external_apps_are_not_gated(self):
+        external = make_install(app_id="ext", upstream="http://127.0.0.1:9201", manifest=manifest(id="ext"))
+        self.live = None  # the supervisor can't be asked: only its containers are held
+        self.assertTrue(remote.dispatchable(external))
+        self.assertIsNotNone(remote.spec_for("ext").status)
+        self.assertIsNone(remote.spec_for("cams").status)
+
+    def test_no_supervisor_configured_is_not_gated(self):
+        with mock.patch("hub.guest_access.supervisor_views", return_value="off"):
+            self.assertTrue(remote.dispatchable(self.install))
+
+
+class BuiltInGateTests(TestCase):
+    def test_built_in_apps_are_not_gated(self):
+        from hub.modes import plugins
+
+        def served():
+            reset_broker()
+            return sorted(s.id for s in plugins() if s.status or s.provides)
+
+        with mock.patch("hub.guest_access.supervisor_views", return_value="off"):
+            off = served()
+        with mock.patch("broker.supervisor.enabled", return_value=True), \
+                mock.patch("hub.guest_access.supervisor_views", return_value=None):
+            unreachable = served()
+        if not off:
+            self.skipTest("no built-in app with a status hook or provider on this site")
+        self.assertEqual(unreachable, off)
+
+
+@override_settings(HUB_PLUGINS=())
+class FetchOrderTests(TestCase):
+    def setUp(self):
+        reset_broker()
+        self.addCleanup(reset_broker)
+        self.install = make_install(runtime=AppInstall.CONTAINER, version="1.2.0", manifest_image=IMG_A,
+                                    manifest=manifest(version="1.2.0", name="Cams A"))
+        self.live = IMG_B
+        self.app = FakeApp(self.install, {"manifest": manifest(version="1.2.0", name="Cams B")})
+        patches = [
+            mock.patch("broker.remote.requests.request", side_effect=self.app),
+            mock.patch("broker.supervisor.enabled", return_value=True),
+            mock.patch("broker.supervisor.get_app", side_effect=lambda _id: {
+                "app_id": "cams", "status": "installed", "installed_version": "1.2.0", "image": self.live,
+                "upgrade_stage": None, "running": True}),
+            mock.patch("hub.guest_access.supervisor_views", side_effect=lambda: {"cams": {
+                "app_id": "cams", "status": "installed", "installed_version": "1.2.0", "image": self.live,
+                "upgrade_stage": None}}),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_fetch_for_b_while_the_row_holds_a_records_b(self):
+        remote.fetch_manifest(self.install)
+        row = AppInstall.objects.get(pk=self.install.pk)
+        self.assertEqual((row.manifest_image, row.manifest["name"]), (IMG_B, "Cams B"))
+
+    def test_a_losing_fetch_writes_nothing(self):
+        from django.utils import timezone
+
+        def winner_writes_first(*args, **kwargs):
+            # Another process verifies B while this fetch is in flight.
+            AppInstall.objects.filter(pk=self.install.pk).update(
+                manifest_image=IMG_B, manifest=manifest(version="1.2.0", name="Winner"),
+                manifest_fetched_at=timezone.now())
+            return self.app(*args, **kwargs)
+
+        with mock.patch("broker.remote.requests.request", side_effect=winner_writes_first):
+            with self.assertRaises(remote.Stale):
+                remote.fetch_manifest(self.install)
+        row = AppInstall.objects.get(pk=self.install.pk)
+        self.assertEqual((row.manifest_image, row.manifest["name"]), (IMG_B, "Winner"))
+
+    def test_the_loser_of_a_fetch_builds_from_the_winners_row(self):
+        stale = AppInstall.objects.get(pk=self.install.pk)
+        remote.fetch_manifest(self.install)  # B wins
+
+        def lose(install, **kwargs):
+            raise remote.Stale("cams manifest: the install changed while it was fetched")
+
+        with mock.patch("broker.models.AppInstall.objects.filter", return_value=[stale]), \
+                mock.patch("broker.remote.fetch_manifest", side_effect=lose):
+            specs, _installs, _missing = remote._load(set())
+        self.assertEqual([s.version for s in specs], ["1.2.0"])
+        self.assertEqual(stale.manifest_image, IMG_B)  # reloaded, not the stale copy
+        self.assertIn("b" * 12, specs[0].revision)
