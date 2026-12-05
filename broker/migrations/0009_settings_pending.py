@@ -13,4 +13,11 @@ class Migration(migrations.Migration):
                 default=False,
                 help_text="A settings sync (a new token) was sent but not confirmed; resent until it is."),
         ),
+        migrations.AddField(
+            model_name="appinstall",
+            name="previous_generation",
+            field=models.PositiveIntegerField(
+                null=True, blank=True,
+                help_text="While a token change is pending, the generation it replaces (still accepted)."),
+        ),
     ]

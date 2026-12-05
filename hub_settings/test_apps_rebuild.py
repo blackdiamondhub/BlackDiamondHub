@@ -154,9 +154,15 @@ class AppsRebuildPageTests(RebuildTestCase):
                 try:
                     # The admin taps it to the other value.
                     response = self.client.post(reverse("hub_settings_app_auto_update", args=["hello"]),
-                                                {} if stored else {"auto_update": "on"})
+                                                {} if stored else {"auto_update": "on"}, follow=True)
                 finally:
                     lease.release()
+                # ux: neutral with the info icon, like the other "Not updated" notes; never green.
+                html = response.content.decode()
+                self.assertIn('<div class="hst-note" role="status"><i class="fas fa-circle-info" '
+                              f'aria-hidden="true"></i> Not changed: Hello is updating. '
+                              f'Update automatically is still {said}.</div>', html)
+                self.assertNotIn('hst-note ok', html)
                 self.assertEqual(self.messages(response),
                                  [f"Not changed: Hello is updating. Update automatically is still {said}."])
                 self.assertIs(AppInstall.objects.get().auto_update, stored)
@@ -314,7 +320,7 @@ class AppsRebuildPageTests(RebuildTestCase):
         self.build()
         page = self.manage()
         self.assertContains(page, "Not updated: a newer build of Hello just came out. Hello is unchanged. "
-                                  "Reload this page to update to it.")
+                                  "Update again to get it.")
         self.assert_plain_words(page)
         self.assertEqual(self.sup.state["hello"]["image"], IMG_A)
         self.sup.during_put = None

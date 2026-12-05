@@ -295,7 +295,7 @@ class AppsRebuildBrowserTests(RebuildMixin, CatalogTestCase, SeleniumTestCase):
         # Ruling item 3 with ux's words; the reloaded page offers the newer build.
         from broker.tests.test_supervisor import catalog_data
 
-        note = "Not updated: a newer build of Hello just came out. Hello is unchanged. Reload this page to update to it."
+        note = "Not updated: a newer build of Hello just came out. Hello is unchanged. Update again to get it."
         for size in SIZES:
             with self.subTest(size=size):
                 AppInstall.objects.all().delete()
@@ -314,7 +314,6 @@ class AppsRebuildBrowserTests(RebuildMixin, CatalogTestCase, SeleniumTestCase):
                 self.browser.refresh()
                 WebDriverWait(self.browser, 15).until(EC.visibility_of_element_located((By.ID, "ap-build")))
                 self.assert_target("#ap-build", "Update", "Update Hello to the latest build")
-                self.shot("manage-newer-build-reloaded", size)
                 self.browser.find_element(By.ID, "ap-build").click()
                 WebDriverWait(self.browser, 15).until(EC.text_to_be_present_in_element(
                     (By.ID, "updated"), "Updated to the latest build of v1.0.0."))

@@ -730,7 +730,7 @@ BUILD_REFUSED = {
     # Its catalog has a newer build than the one checked here: not retried;
     # the reloaded page offers the newer one.
     "digest_changed": ("Not updated: a newer build of {app} just came out. {app} is unchanged. "
-                       "Reload this page to update to it."),
+                       "Update again to get it."),
 }
 BUILD_LATER = "Not updated. Try again later."
 BUILD_UNCONFIRMED = ("{app} may not have updated: the hub's app manager didn't reply. "
@@ -872,8 +872,9 @@ def manage_auto_update(request, app_id):
     except services.Busy:
         # Say what the switch still is; the page shows the stored value (UX rule 12).
         state = "on" if AppInstall.objects.get(app_id=app_id).auto_update else "off"
+        # Neutral, like the other "Not updated" notes (nothing went wrong).
         messages.info(request, f"Not changed: {_app_name(record)} is updating. "
-                               f"Update automatically is still {state}.")
+                               f"Update automatically is still {state}.", extra_tags="neutral")
     return _back(app_id)
 
 

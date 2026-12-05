@@ -1068,10 +1068,10 @@ def _uninstall(app_id, record, purge):
 
 
 TOKEN_RESENDS = 3
-# The hub accepts only the current generation's token, so while a change is
-# pending an app the supervisor hasn't given the new token yet is refused.
-TOKEN_PENDING = ("Not changed: the last token change is still finishing. Until it does, {app} may not be "
-                 "able to reach the hub. Try again in a minute.")
+# While a change is pending the hub accepts the previous token as well as the
+# new one (tokens.previous_token), so the app keeps working either way.
+TOKEN_PENDING = ("Not changed: the last token change is still finishing. The current token still works. "
+                 "Try again in a minute.")
 
 
 class TokenChangePending(ServiceError):
@@ -1120,9 +1120,9 @@ def rotate_token(app_id):
         if caps != supervisor.NEW:
             raise supervisor.SupervisorUnavailable("the supervisor can't be asked; the token wasn't changed")
         old = record.generation
-        record.generation, record.settings_pending = old + 1, True
+        record.generation, record.settings_pending, record.previous_generation = old + 1, True, old
         with leases.fence():
-            record.save(update_fields=["generation", "settings_pending", "updated"])
+            record.save(update_fields=["generation", "settings_pending", "previous_generation", "updated"])
         try:
             _send(record, supervisor.SETTINGS, caps)
         except supervisor.SupervisorError as exc:
@@ -1149,16 +1149,19 @@ def rotate_token(app_id):
 
 
 def _put_back_generation(record, old):
-    record.generation, record.settings_pending = old, False
+    """Never applied: the previous token is the token again, the new one retired."""
+    record.generation, record.settings_pending, record.previous_generation = old, False, None
     with leases.fence():
-        record.save(update_fields=["generation", "settings_pending", "updated"])
+        record.save(update_fields=["generation", "settings_pending", "previous_generation", "updated"])
 
 
 def _settings_confirmed(record):
-    """A settings sync of ``record`` got an answer: a pending token is in place."""
+    """A settings sync of ``record`` got an answer: a pending token is in
+    place, and the one it replaced is retired."""
     if record.settings_pending:
-        AppInstall.objects.filter(pk=record.pk, generation=record.generation).update(settings_pending=False)
-        record.settings_pending = False
+        AppInstall.objects.filter(pk=record.pk, generation=record.generation).update(
+            settings_pending=False, previous_generation=None)
+        record.settings_pending, record.previous_generation = False, None
 
 
 def set_auto_update(app_id, on, *, by=""):

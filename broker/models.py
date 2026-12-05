@@ -70,6 +70,11 @@ class AppInstall(models.Model):
     settings_pending = models.BooleanField(
         default=False,
         help_text="A settings sync (a new token) was sent but not confirmed; resent until it is.")
+    # While that change is pending the app may still run the token it replaces,
+    # so the hub accepts both until it is confirmed (or put back).
+    previous_generation = models.PositiveIntegerField(
+        null=True, blank=True,
+        help_text="While a token change is pending, the generation it replaces (still accepted).")
     created = models.DateTimeField(auto_now_add=True)
     updated = models.DateTimeField(auto_now=True)
 

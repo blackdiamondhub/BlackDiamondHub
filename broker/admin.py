@@ -10,7 +10,7 @@ class AppInstallAdmin(admin.ModelAdmin):
     # auto_update too: only the code that owns it writes it (the Manage switch and an
     # approving update, under the app's lease) so the supervisor hears it (#505).
     readonly_fields = ("manifest", "manifest_fetched_at", "manifest_image", "generation", "install_attempt",
-                       "guest_opt_in_attempt", "auto_update", "settings_pending", "created", "updated")
+                       "guest_opt_in_attempt", "auto_update", "settings_pending", "previous_generation", "created", "updated")
 
     def save_model(self, request, obj, form, change):
         if not change:

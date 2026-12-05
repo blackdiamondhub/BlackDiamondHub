@@ -800,20 +800,58 @@ class OwnedSettingsTests(RebuildTestCase):
         with self.assertRaises(services.TokenChangePending) as ctx:
             services.rotate_token("hello")
         self.assertEqual(str(ctx.exception),
-                         "Not changed: the last token change is still finishing. Until it does, Hello may not be "
-                         "able to reach the hub. Try again in a minute.")
+                         "Not changed: the last token change is still finishing. The current token still works. "
+                         "Try again in a minute.")
         row = AppInstall.objects.get()
-        self.assertEqual((row.generation, row.settings_pending, len(self.sup.puts())), (2, True, puts))
-        # True while pending: the hub takes only the new token, so an app still
-        # running the old one is refused until the supervisor has the new one.
+        self.assertEqual((row.generation, row.settings_pending, row.previous_generation, len(self.sup.puts())),
+                         (2, True, 1, puts))
+        # Token ruling: while pending, the app works with either token.
         from broker.tokens import authenticate, token_for
 
-        old = AppInstall(app_id="hello", generation=1)
-        self.assertIsNone(authenticate(token_for(old)))
-        self.assertEqual(authenticate(token_for(row)).app_id, "hello")
+        old, new = token_for(AppInstall(app_id="hello", generation=1)), token_for(row)
+        self.assertEqual(authenticate(old).app_id, "hello")
+        self.assertEqual(authenticate(new).app_id, "hello")
         services.backfill_auto_update()  # the nightly resend confirms it
+        row = AppInstall.objects.get()
+        self.assertEqual((row.settings_pending, row.previous_generation), (False, None))
+        self.assertIsNone(authenticate(old))  # retired once confirmed
+        self.assertEqual(authenticate(new).app_id, "hello")
         services.rotate_token("hello")
         self.assertEqual(AppInstall.objects.get().generation, 3)
+        self.assertIsNone(authenticate(new))  # confirmed at once: the one it replaced is retired
+
+    def test_a_put_back_token_change_retires_the_new_token(self):
+        from broker.tokens import authenticate, token_for
+
+        self.publish(version())
+        self.make()
+        old = token_for(AppInstall.objects.get())
+        new = token_for(AppInstall(app_id="hello", generation=2))
+        seen = []
+
+        def refused(record, *args):
+            seen.append((authenticate(old) is not None, authenticate(new) is not None))
+            raise supervisor.Invalid("no", 422)
+
+        with patch.object(services, "_send", side_effect=refused):
+            with self.assertRaises(supervisor.Invalid):
+                services.rotate_token("hello")
+        self.assertEqual(seen, [(True, True)])  # both while it was being sent
+        row = AppInstall.objects.get()
+        self.assertEqual((row.generation, row.settings_pending, row.previous_generation), (1, False, None))
+        self.assertEqual(authenticate(old).app_id, "hello")
+        self.assertIsNone(authenticate(new))
+
+    def test_only_a_pending_change_keeps_the_previous_token(self):
+        # A stray previous generation without a pending change is never accepted.
+        from broker.tokens import authenticate, previous_token, token_for
+
+        self.publish(version())
+        self.make()
+        AppInstall.objects.update(generation=2, previous_generation=1, settings_pending=False)
+        row = AppInstall.objects.get()
+        self.assertEqual(previous_token(row), "")
+        self.assertIsNone(authenticate(token_for(AppInstall(app_id="hello", generation=1))))
 
     def test_an_old_supervisor_never_gets_a_token_change(self):
         self.publish(version())
