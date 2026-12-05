@@ -100,6 +100,31 @@ class RemotePendingTokenTests(TestCase):
         self.assertEqual(app.signed, [1, 2], "exactly one retry")
         self.assertEqual(self.row(), {"generation": 2, "settings_pending": True, "previous_generation": 1})
 
+    def test_a_failed_retry_never_confirms(self):
+        # Reviewer delta item 5: the old token refused, the new one answered
+        # with an error: not the specified confirmation.
+        app = SignedApp(2)
+
+        def broken(*args, **kwargs):
+            resp = app(*args, **kwargs)
+            if resp.status_code == 200:
+                resp.status_code, resp.text = 500, "Internal Server Error"
+            return resp
+
+        with self.assertRaisesMessage(remote.RemoteError, "HTTP 500"):
+            self.call(broken)
+        self.assertEqual(app.signed, [1, 2], "exactly one retry")
+        self.assertEqual(self.row(), {"generation": 2, "settings_pending": True, "previous_generation": 1})
+
+    def test_the_app_signing_with_its_new_token_confirms(self):
+        from broker.tokens import authenticate
+
+        self.assertEqual(authenticate(token(1)).app_id, "cams")  # the old token: still pending
+        self.assertTrue(self.row()["settings_pending"])
+        self.assertEqual(authenticate(token(2)).app_id, "cams")
+        self.assertEqual(self.row(), {"generation": 2, "settings_pending": False, "previous_generation": None})
+        self.assertIsNone(authenticate(token(1)))
+
     def test_the_apps_own_403_is_not_retried(self):
         resp = mock.Mock(status_code=403, text="Admins only")
         with mock.patch("broker.remote.requests.request", return_value=resp) as req:
@@ -172,6 +197,18 @@ class ProxyPendingTokenTests(ProxyTestCase):
         self.assertFalse(self.pending())
         app, status, _b = self.get(2)
         self.assertEqual((status, app.signed), (200, [2]))
+
+    def test_a_page_retry_that_fails_never_confirms(self):
+        app = SignedUpstream(2)
+
+        def broken(request):
+            resp = app(request)
+            return httpx.Response(502, stream=Body(b"bad gateway")) if resp.status_code == 200 else resp
+
+        proxy.transport = httpx.MockTransport(broken)
+        status, _h, _b = response(run(proxy.app_proxy, scope(self.port, "/cameras/")))
+        self.assertEqual((status, app.signed), (502, [1, 2]))
+        self.assertTrue(self.pending())
 
     def test_page_refused_by_both_passes_the_403_through(self):
         app, status, body = self.get(None)

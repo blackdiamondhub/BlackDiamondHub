@@ -356,6 +356,58 @@ class AppsRebuildPageTests(RebuildTestCase):
         self.assertFalse(jobs.set_info("hello", expect_id=job["id"], outcome="failed"))
         self.assertEqual(jobs.get("hello")["info"]["outcome"], "unknown")
 
+    def between_enqueue_and_worker(self, change):
+        """Run ``change`` after the POST queued the job, before the worker's preflight."""
+        real = services.update_build
+
+        def worker(*args, **kwargs):
+            change()
+            return real(*args, **kwargs)
+
+        return patch.object(services, "update_build", side_effect=worker)
+
+    def test_the_amber_note_follows_the_build_the_worker_sent(self):
+        # Reviewer delta item 4: the catalog names C by the time the worker
+        # runs; the worker sends C and its reply is lost. C running settles it.
+        from broker import catalog
+
+        self.offered()
+
+        def published():
+            self.served = catalog_data(version("1.0.0", image=IMG_C))
+            catalog.refresh(force=True)
+            self.sup.offer(image=IMG_C)
+
+        self.sup.drop_reply = self.sup.down_after_put = True
+        with self.between_enqueue_and_worker(published):
+            self.build()
+        self.assertEqual(self.sup.rebuild_puts()[-1].get("expect_image"), IMG_C)
+        self.assertEqual(jobs.get("hello")["info"]["image"], IMG_C)
+        self.assertContains(self.manage(), self.unconfirmed())
+        self.sup.down_after_put = False
+        page = self.manage()
+        self.assertEqual(self.sup.state["hello"]["image"], IMG_C)
+        self.assertNotContains(page, self.unconfirmed())
+        self.assertContains(page, "Updated to the latest build of v1.0.0.")
+
+    def test_a_failure_recorded_before_the_worker_ran_does_not_settle_its_attempt(self):
+        # The nightly pass failed B after the POST queued the job; the worker's
+        # own attempt then times out unapplied: still unconfirmed, not "failed".
+        self.offered()
+
+        def nightly_failed():
+            self.sup.state["hello"]["rebuild_failed"] = {"image": IMG_B, "kind": "download",
+                                                         "error": "nightly", "at": 1}
+
+        self.sup.lost_put = lambda: None
+        with self.between_enqueue_and_worker(nightly_failed):
+            self.build()
+        self.assertEqual(jobs.get("hello")["info"]["failed_before"]["error"], "nightly")
+        for _ in range(2):
+            page = self.manage()
+            self.assertContains(page, self.unconfirmed())
+            self.assertNotContains(page, '<div class="hst-note bad"')
+
     def two_apps(self):
         from broker import catalog
         from broker.tests.base import make_install, manifest

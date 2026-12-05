@@ -42,8 +42,11 @@ def signing_tokens(install):
 
 
 def confirm_token(install, generation):
-    """The app accepted ``generation``'s token: the pending change is in place,
-    and the token it replaced is retired. Only if that is still the pending one."""
+    """The app was seen using ``generation``'s token (it accepted a call signed
+    with it, or signed one of its own): the pending change is in place, and
+    the token it replaced is retired. Only if that is still the pending one.
+    A supervisor's acknowledgement of the settings is not this: it may not
+    have restarted the app yet."""
     done = AppInstall.objects.filter(pk=install.pk, generation=generation, settings_pending=True).update(
         settings_pending=False, previous_generation=None)
     if done and install.generation == generation:
@@ -65,13 +68,17 @@ def authenticate(token):
     """
     if not token:
         return None
-    found = None
+    found, current = None, False
     for install in AppInstall.objects.filter(enabled=True):
         if is_reserved(install.app_id):
             continue
         if hmac.compare_digest(token_for(install), token):
-            found = install
+            found, current = install, True
         previous = previous_token(install)
         if previous and hmac.compare_digest(previous, token):
-            found = install
+            found, current = install, False
+    if found is not None and current and found.settings_pending:
+        # The app signs with its new token: it runs it, so the change is
+        # confirmed and the one it replaced retired (#505).
+        confirm_token(found, found.generation)
     return found

@@ -279,6 +279,10 @@ def _run_hook(kind, plugin_id, path, convert, ttl, mode=None):
         try:
             value = convert(_call(hook, mode))
         except Asleep as asleep:
+            if not _deliverable(plugin_id, stamp):
+                # Checked again before the fallback read (#505): the view may
+                # have gone during the call. No cache read, no wake.
+                raise Held(f"{plugin_id} {kind}: its running build isn't confirmed")
             last = cache.get(last_key)
             if last is not None and time.time() - last["updated"] < asleep.wake_every \
                     and _deliverable(plugin_id, stamp):
@@ -336,6 +340,10 @@ def _gather(jobs, timeout, grace=None, executors=None, fallback=None):
     stamps = {}
 
     def last_good(kind, plugin_id, mode):
+        # Gated where it's read (#505): the build can change, or the view go,
+        # while the pass waits on a call.
+        if not _deliverable(plugin_id, stamps[plugin_id]):
+            return None
         last = cache.get(_last_key(kind, plugin_id, mode, stamps[plugin_id]))
         if last is None and fallback is not None:
             last = fallback(kind, plugin_id, mode)

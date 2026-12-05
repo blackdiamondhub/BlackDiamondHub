@@ -165,9 +165,9 @@ def put_settings(install):
         if caps == supervisor.UNKNOWN:
             log.info("%s: settings not synced; the supervisor can't be reached", install.app_id)
             return None
-    view = _send(install, supervisor.SETTINGS, caps)
-    _settings_confirmed(install)
-    return view
+    # A pending token stays pending: the supervisor has it, but the app may
+    # still run the previous one until it's seen using the new one (#505).
+    return _send(install, supervisor.SETTINGS, caps)
 
 
 def wait_installed(app_id, timeout=INSTALL_TIMEOUT, target=None):
@@ -767,7 +767,7 @@ class RebuildRefused(ServiceError):
         self.kind = kind
 
 
-def update_build(app_id, *, timeout=INSTALL_TIMEOUT, by=""):
+def update_build(app_id, *, timeout=INSTALL_TIMEOUT, by="", on_attempt=None):
     """Install the catalog's current build of ``app_id``'s running version now
     (an admin's Update; the nightly window doesn't apply). ``by`` is the
     admin who asked (audited).
@@ -785,7 +785,12 @@ def update_build(app_id, *, timeout=INSTALL_TIMEOUT, by=""):
     Raises :class:`supervisor.Unsupported` (the supervisor is too old),
     :class:`supervisor.SupervisorUnavailable`, :class:`RebuildRefused`,
     :class:`OutcomeUnknown` or :class:`InstallFailed` (with ``kind`` verify
-    or download)."""
+    or download).
+
+    ``on_attempt(attempt)`` is called under the lease just before the request
+    is sent, with what this attempt targets as read then: ``version``,
+    ``image`` and ``failed_before`` (the failure the supervisor already
+    reported). A reply that never comes is settled against these (#505)."""
     from .models import AuditEntry
 
     who = f" by {by}" if by else ""
@@ -816,6 +821,8 @@ def update_build(app_id, *, timeout=INSTALL_TIMEOUT, by=""):
         # refuses (digest_changed) when its catalog names a newer one (#505).
         want = offer["entry"].get("image") or ""
         from_image = view.get("image") or "?"
+        if on_attempt is not None:
+            on_attempt({"version": live, "image": want, "failed_before": view.get("rebuild_failed") or {}})
         try:
             with leases.fence():
                 staged = supervisor.put_app(
@@ -1375,7 +1382,8 @@ def rotate_token(app_id):
             if not confirmed:
                 log.warning("%s: new token sent but not confirmed; app_autoupdate resends it", app_id)
                 raise OutcomeUnknown(str(exc)) from exc
-        _settings_confirmed(record)
+        # Taken, not yet in use: the previous token stays accepted (and signs
+        # first) until the app is seen using the new one (tokens.confirm_token).
     return record
 
 
@@ -1384,15 +1392,6 @@ def _put_back_generation(record, old):
     record.generation, record.settings_pending, record.previous_generation = old, False, None
     with leases.fence():
         record.save(update_fields=["generation", "settings_pending", "previous_generation", "updated"])
-
-
-def _settings_confirmed(record):
-    """A settings sync of ``record`` got an answer: a pending token is in
-    place, and the one it replaced is retired."""
-    if record.settings_pending:
-        AppInstall.objects.filter(pk=record.pk, generation=record.generation).update(
-            settings_pending=False, previous_generation=None)
-        record.settings_pending, record.previous_generation = False, None
 
 
 def set_auto_update(app_id, on, *, by=""):

@@ -809,15 +809,41 @@ class OwnedSettingsTests(RebuildTestCase):
 
         old, new = token_for(AppInstall(app_id="hello", generation=1)), token_for(row)
         self.assertEqual(authenticate(old).app_id, "hello")
-        self.assertEqual(authenticate(new).app_id, "hello")
-        services.backfill_auto_update()  # the nightly resend confirms it
+        services.backfill_auto_update()  # the nightly resend delivers it: still not in use
+        row = AppInstall.objects.get()
+        self.assertEqual((row.settings_pending, row.previous_generation), (True, 1))
+        self.assertEqual(authenticate(new).app_id, "hello")  # the app signs with it: confirmed
         row = AppInstall.objects.get()
         self.assertEqual((row.settings_pending, row.previous_generation), (False, None))
         self.assertIsNone(authenticate(old))  # retired once confirmed
-        self.assertEqual(authenticate(new).app_id, "hello")
         services.rotate_token("hello")
         self.assertEqual(AppInstall.objects.get().generation, 3)
-        self.assertIsNone(authenticate(new))  # confirmed at once: the one it replaced is retired
+        self.assertEqual(authenticate(new).app_id, "hello")  # taken, not in use yet: still accepted
+
+    def test_a_taken_token_change_keeps_the_old_token_until_the_app_uses_the_new_one(self):
+        # Reviewer delta item 5: the supervisor's 202 means it stored the token
+        # and spawned the restart, not that the app runs it. The old container
+        # still serving keeps working both ways until the new token is seen.
+        from broker.tokens import authenticate, signing_tokens, token_for
+
+        self.publish(version())
+        self.make()
+        old = token_for(AppInstall.objects.get())
+        services.rotate_token("hello")  # 202
+        row = AppInstall.objects.get()
+        new = token_for(row)
+        self.assertEqual(self.sup.apps["hello"]["token"], new)
+        self.assertEqual((row.generation, row.settings_pending, row.previous_generation), (2, True, 1))
+        self.assertEqual([t for t, _g in signing_tokens(row)], [old, new])  # hub→app: old first
+        self.assertEqual(authenticate(old).app_id, "hello")  # app→hub from the old container
+        self.assertTrue(AppInstall.objects.get().settings_pending)
+        services.put_settings(AppInstall.objects.get())  # another 202 confirms nothing either
+        self.assertTrue(AppInstall.objects.get().settings_pending)
+        self.assertEqual(authenticate(new).app_id, "hello")  # the restarted app signs with the new one
+        row = AppInstall.objects.get()
+        self.assertEqual((row.settings_pending, row.previous_generation), (False, None))
+        self.assertIsNone(authenticate(old))
+        self.assertEqual([t for t, _g in signing_tokens(row)], [new])
 
     def test_a_put_back_token_change_retires_the_new_token(self):
         from broker.tokens import authenticate, token_for
@@ -872,13 +898,13 @@ class OwnedSettingsTests(RebuildTestCase):
         self.assertEqual((row.generation, row.settings_pending), (2, True))
         self.assertEqual(services.backfill_auto_update(), ["hello"])  # the next pass resends it
         row = AppInstall.objects.get()
-        self.assertEqual((row.generation, row.settings_pending), (2, False))
+        self.assertEqual((row.generation, row.settings_pending), (2, True))  # delivered, not yet in use
         from broker.tokens import token_for
 
         self.assertEqual(self.sup.apps["hello"]["token"], token_for(row))
         self.assertEqual(self.sup.puts()[-1]["mode"], "settings")
 
-    def test_a_resend_that_gets_through_confirms_it(self):
+    def test_a_resend_that_gets_through_delivers_it(self):
         self.publish(version())
         self.make()
         real = services._send
@@ -891,9 +917,9 @@ class OwnedSettingsTests(RebuildTestCase):
             return real(*a, **kw)
 
         with patch.object(services, "_send", side_effect=flaky):
-            services.rotate_token("hello")
+            services.rotate_token("hello")  # no OutcomeUnknown: the supervisor has it
         row = AppInstall.objects.get()
-        self.assertEqual((row.generation, row.settings_pending, len(calls)), (2, False, 2))
+        self.assertEqual((row.generation, row.settings_pending, len(calls)), (2, True, 2))
 
 
 class AutoupdateCommandTests(RebuildTestCase):

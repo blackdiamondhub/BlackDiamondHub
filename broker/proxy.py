@@ -275,8 +275,8 @@ async def _send_signed(client, install, tokens, build):
 
     Like ``remote.send_signed``: while a token change is pending the previous
     token signs first and, after the app refuses the signature, the new one
-    once; its acceptance confirms the change. ``raw`` is the body when it had
-    to be read to tell a refusal (a 403), else None.
+    once; only a successful answer to it (< 400) confirms the change. ``raw``
+    is the body when it had to be read to tell a refusal (a 403), else None.
     """
     for i, (token, generation) in enumerate(tokens):
         resp = await client.send(await build(client, token), stream=True)
@@ -288,7 +288,7 @@ async def _send_signed(client, install, tokens, build):
                     await resp.aclose()
                     continue
                 return resp, raw
-        if i:
+        if i and resp.status_code < 400:
             await sync_to_async(_confirm_token)(install, generation)
         return resp, raw
 

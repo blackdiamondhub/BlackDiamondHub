@@ -180,6 +180,62 @@ class LiveImageGateTests(TestCase):
             self.assertEqual([k for k in read if k.startswith("hub:status:cams")], [], live)
         self.assertEqual((fallbacks, self.hook_calls()[calls:], self.starts), ([], [], starts))
 
+    def _watch_reads(self):
+        real_get, read = cache.get, []
+
+        def watched(key, *args, **kwargs):
+            read.append(key)
+            return real_get(key, *args, **kwargs)
+
+        return read, mock.patch.object(status.cache, "get", side_effect=watched)
+
+    def test_a_view_lost_while_a_call_runs_reads_no_last_good_or_fallback(self):
+        # Reviewer delta item 3: admitted while A ran; the view goes while the
+        # pass waits on the call. Neither the grace nor the timeout path may
+        # then read A's last good entry or ask the fallback.
+        import time as _time
+
+        self.warm()
+        self.poll_status()
+        job = status._status_job(remote.spec_for("cams"), "guest")
+
+        def slow_hook(*args, **kwargs):
+            self.live = None
+            _time.sleep(0.6)
+            return STATUS
+
+        for grace in (0.05, None):
+            self.live = IMG_A
+            cache.delete(status._fresh_key("status", "cams", "guest"))
+            fallbacks = []
+            read, watching = self._watch_reads()
+            with watching, mock.patch.object(status, "_resolve", return_value=slow_hook):
+                got = status._gather([job], 0.2, grace=grace,
+                                     fallback=lambda *a: fallbacks.append(a) or {"value": "A", "updated": 0})
+            self.assertEqual(got, {}, grace)
+            self.assertEqual([k for k in read if k.endswith(":last")], [], grace)
+            self.assertEqual(fallbacks, [], grace)
+            _time.sleep(0.7)  # let the call finish before the next round
+
+    def test_a_view_lost_during_an_asleep_call_reads_no_fallback_and_wakes_nothing(self):
+        self.warm()
+        self.poll_status()
+        job = status._status_job(remote.spec_for("cams"), "guest")
+        calls, starts = len(self.hook_calls()), self.starts
+
+        def asleep_hook(*args, **kwargs):
+            self.live = None  # the view goes while the call runs
+            raise remote.Asleep("cams", 3600)
+
+        read, watching = self._watch_reads()
+        # Run here, not in the hook pool: keep the test's own connection open.
+        with watching, mock.patch.object(status, "_resolve", return_value=asleep_hook), \
+                mock.patch.object(status, "close_old_connections"):
+            with self.assertRaises(remote.Held):
+                status._run_hook(*job)
+        self.assertEqual([k for k in read if k.startswith("hub:status:cams")], [])
+        self.assertEqual((self.hook_calls()[calls:], self.starts), ([], starts))
+
     def test_a_brief_loss_of_the_view_does_not_bring_back_the_old_spec(self):
         self.live, self.awake = IMG_B, False
         self.assertIsNone(self.poll_status())

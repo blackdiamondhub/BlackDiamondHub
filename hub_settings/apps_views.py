@@ -761,8 +761,15 @@ BUILD_UNCONFIRMED = ("{app} may not have updated: the hub's app manager didn't r
 def _update_build(app_id, name, by=""):
     """The Updating job for a new build: the outcome goes in the job's info
     and its one-time note, never the raw error (that's in the log and audit)."""
+    job_id = (jobs.get(app_id) or {}).get("id")  # this worker's job (one runs per app)
+
+    def attempt(snapshot):
+        # What the worker actually sends replaces the POST's snapshot (#505
+        # item 8): the catalog or the failure marker may have moved meanwhile.
+        jobs.set_info(app_id, expect_id=job_id, **snapshot)
+
     try:
-        services.update_build(app_id, by=by)
+        services.update_build(app_id, by=by, on_attempt=attempt)
     except supervisor.Unsupported:
         _build_outcome(app_id, "refused", BUILD_TOO_OLD.format(app=name))
     except services.RebuildRefused as exc:

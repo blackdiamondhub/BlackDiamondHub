@@ -224,8 +224,9 @@ def send_signed(install, send):
     """``send(token)`` → Response, signed for ``install`` (#505).
 
     While a token change is pending the previous token signs first; after an
-    auth refusal the new one is tried once, and its acceptance confirms the
-    change (:func:`tokens.confirm_token`). No other retries.
+    auth refusal the new one is tried once, and only a successful answer to
+    it (< 400) confirms the change (:func:`tokens.confirm_token`). No other
+    retries.
     """
     from .tokens import confirm_token, signing_tokens
 
@@ -236,7 +237,7 @@ def send_signed(install, send):
     resp.close()
     token, generation = tokens[1]
     resp = send(token)
-    if not _rejected(resp) and confirm_token(install, generation):
+    if resp.status_code < 400 and confirm_token(install, generation):
         log.info("%s runs its new token: change confirmed", install.app_id)
     return resp
 
