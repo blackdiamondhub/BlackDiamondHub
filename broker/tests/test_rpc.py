@@ -12,6 +12,7 @@ from broker.ratelimit import limiter
 from broker.tokens import authenticate, token_for
 
 from .base import auth, make_install, reset_broker
+from broker.tests.base import save_all
 
 
 class RpcTestCase(TestCase):
@@ -52,7 +53,7 @@ class TokenTests(RpcTestCase):
 
     def test_disabled_app(self):
         self.app.enabled = False
-        self.app.save()
+        save_all(self.app)
         self.refused("state.keys", {"app": "cams"})
 
     def test_a_call_marks_the_app_running(self):
@@ -68,7 +69,7 @@ class TokenTests(RpcTestCase):
     def test_rotated_generation_invalidates_old_token(self):
         old = auth(self.app)
         self.app.generation += 1
-        self.app.save()
+        save_all(self.app)
         self.refused("state.keys", {"app": "cams"}, token=old)
         self.ok("state.keys", {"app": "cams"})
 
@@ -146,7 +147,7 @@ class OwnDataTests(RpcTestCase):
 class AlertTests(RpcTestCase):
     def test_push_needs_grant(self):
         self.app.granted_permissions = []
-        self.app.save()
+        save_all(self.app)
         self.refused("alerts.push", {"app": "cams", "key": "door", "title": "Door"})
 
     def test_push_rewrites_paths_onto_hub(self):
@@ -222,7 +223,7 @@ class HomeAssistantTests(RpcTestCase):
 
     def test_instances_needs_a_read_grant(self):
         self.app.granted_permissions = ["alerts"]
-        self.app.save()
+        save_all(self.app)
         self.refused("ha.instances")
 
     def test_all_states_filtered(self):
@@ -231,7 +232,7 @@ class HomeAssistantTests(RpcTestCase):
             got = self.ok("ha.get_all_states")
         self.assertEqual([s["entity_id"] for s in got], ["sensor.a", "sensor.c"])
         self.app.granted_permissions = ["alerts"]
-        self.app.save()
+        save_all(self.app)
         self.refused("ha.get_all_states")
 
     def test_history_is_json(self):
@@ -265,7 +266,7 @@ class HomeAssistantTests(RpcTestCase):
         self.refused("ha.get_static", {"path": "/local/x.png"})
         self.refused("ha.get_tts", {"engine_id": "tts.x", "message": "hi"})
         self.app.granted_permissions = self.app.requested_permissions = ["media"]
-        self.app.save()
+        save_all(self.app)
         with mock.patch("bdh_sdk.ha.get_static", return_value=b"png") as static:
             self.assertEqual(self.ok("ha.get_static", {"path": "/local/x.png"}), base64.b64encode(b"png").decode())
             self.refused("ha.get_static", {"path": "http://evil/"}, code="invalid", status=400)
@@ -280,13 +281,13 @@ class HomeAssistantTests(RpcTestCase):
     def test_ws_commands_need_ha_ws(self):
         self.refused("ha.ws_commands", {"messages": [{"type": "get_config"}]})
         self.app.granted_permissions = self.app.requested_permissions = [g.HA_WS]
-        self.app.save()
+        save_all(self.app)
         with mock.patch("bdh_sdk.ha.ws_commands", return_value=[{"ok": 1}]):
             self.assertEqual(self.ok("ha.ws_commands", {"messages": [{"type": "get_config"}]}), [{"ok": 1}])
 
     def test_registry_needs_a_read_grant(self):
         self.app.granted_permissions = self.app.requested_permissions = [g.HA_WS]
-        self.app.save()
+        save_all(self.app)
         with mock.patch("bdh_sdk.ha.get_registry") as reg:
             self.refused("ha.registry")
         reg.assert_not_called()
@@ -338,7 +339,7 @@ class HomeAssistantTests(RpcTestCase):
 
     def test_grant_must_also_be_requested(self):
         self.app.granted_permissions = ["ha.read:*"]
-        self.app.save()
+        save_all(self.app)
         self.refused("ha.get_entity_state", {"entity_id": "sensor.a"})
 
 
@@ -347,7 +348,7 @@ class SpeakerTests(RpcTestCase):
         self.refused("speakers.list")
         self.refused("speakers.announce", {"message": "hi", "speakers": ["a"]})
         self.app.granted_permissions = self.app.requested_permissions = ["speakers"]
-        self.app.save()
+        save_all(self.app)
         with mock.patch("bdh_sdk.speakers.list_speakers", return_value=[("a", "Kitchen")]):
             self.assertEqual(self.ok("speakers.list"), [["a", "Kitchen"]])
         with mock.patch("bdh_sdk.speakers.announce", return_value=[]) as announce:
@@ -356,7 +357,7 @@ class SpeakerTests(RpcTestCase):
 
     def grant(self):
         self.app.granted_permissions = self.app.requested_permissions = ["speakers"]
-        self.app.save()
+        save_all(self.app)
 
     def test_devices_and_announce_detail(self):
         self.refused("speakers.devices")
@@ -418,7 +419,7 @@ class DisplaysStatusTests(RpcTestCase):
                                  path="/secret/page?token=x", user_agent="Mozilla/5.0 X11")
         self.refused("displays.status")
         self.app.granted_permissions = self.app.requested_permissions = [g.DISPLAYS_READ]
-        self.app.save()
+        save_all(self.app)
         result = self.ok("displays.status")
         self.assertEqual(set(result), {"ready_since", "now", "clients"})
         [client] = result["clients"]
@@ -445,7 +446,7 @@ class StaysCurrentTests(RpcTestCase):
             self.refused("stays.current")
             cur.assert_not_called()
             self.app.granted_permissions = self.app.requested_permissions = [g.STAYS_READ]
-            self.app.save()
+            save_all(self.app)
             result = self.ok("stays.current")
             page_key = stay_key(RequestFactory().get("/"))["hub_stay_key"]()
         self.assertEqual(result, {"stay": {
@@ -460,7 +461,7 @@ class StaysCurrentTests(RpcTestCase):
 
         mt = timezone(timedelta(hours=-7))
         self.app.granted_permissions = self.app.requested_permissions = [g.STAYS_READ]
-        self.app.save()
+        save_all(self.app)
         keys = []
         for guest, day in (("The Smiths", 4), ("The Smith family", 5)):
             stay = {"guest": guest, "arrival": datetime(2027, 1, day, 16, tzinfo=mt),
@@ -475,7 +476,7 @@ class StaysCurrentTests(RpcTestCase):
 
     def test_no_stay(self):
         self.app.granted_permissions = self.app.requested_permissions = [g.STAYS_READ]
-        self.app.save()
+        save_all(self.app)
         with mock.patch("hub.status.current_stay", return_value=None):
             self.assertEqual(self.ok("stays.current"), {"stay": None})
         household = {"guest": "Household", "arrival": None, "checkout": None, "admin": True}
@@ -501,7 +502,7 @@ class AssistantSwitchOpTests(RpcTestCase):
         from hub_settings import assistant_switch
 
         self.app.granted_permissions = self.app.requested_permissions = [g.ASSISTANT_CONTROL]
-        self.app.save()
+        save_all(self.app)
         got = self.ok("assistant.set", {"enabled": False, "reason": "x" * 500})
         self.assertFalse(got["enabled"])
         self.assertEqual(got["source"], f"app:{self.app.app_id}")
@@ -513,7 +514,7 @@ class AssistantSwitchOpTests(RpcTestCase):
 
     def test_bad_payload(self):
         self.app.granted_permissions = self.app.requested_permissions = [g.ASSISTANT_CONTROL]
-        self.app.save()
+        save_all(self.app)
         for bad in ({}, {"enabled": "false"}, {"enabled": 0}, {"enabled": False, "reason": 3}):
             self.refused("assistant.set", bad, code="invalid", status=400)
 
@@ -530,7 +531,7 @@ class LifecycleOpTests(RpcTestCase):
         from broker import supervisor
 
         self.app.runtime = AppInstall.CONTAINER
-        self.app.save()
+        save_all(self.app)
         self.requests, self.reply = [], None
         self.holds, self.wakes = {}, {}
 
@@ -593,7 +594,7 @@ class LifecycleOpTests(RpcTestCase):
 
     def test_unsupervised_apps_get_a_harmless_answer(self):
         self.app.runtime = AppInstall.EXTERNAL
-        self.app.save()
+        save_all(self.app)
         got = self.ok("lifecycle.hold", {"key": "x", "until": "2030-01-01T00:00:00Z"})
         self.assertEqual(got, {"supervised": False, "holds": {}, "wakes": {}})
         self.assertEqual(self.requests, [])
@@ -612,7 +613,7 @@ class NotifyPhoneOpTests(RpcTestCase):
 
     def grant(self):
         self.app.granted_permissions = self.app.requested_permissions = [g.NOTIFY_PHONE]
-        self.app.save()
+        save_all(self.app)
 
     def test_needs_the_permission(self):
         self.refused("notify.phone", {"title": "Backup failed", "message": "Disk full"})

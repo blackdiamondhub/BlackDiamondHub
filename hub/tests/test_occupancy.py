@@ -7,7 +7,7 @@ from django.test import TestCase, override_settings
 
 from broker import remote
 from broker.models import AuditEntry
-from broker.tests.base import make_install, manifest, reset_broker
+from broker.tests.base import make_install, manifest, reset_broker, save_all
 from broker.tests.test_remote import FakeApp
 from hub import occupancy
 from hub_mcp import tokens
@@ -66,7 +66,7 @@ class OccupancyHubTests(TestCase):
     def test_participants_are_only_occupancy_apps(self):
         self.assertEqual([s.id for s in occupancy.participants()], ["frame"])
         self.frame.enabled = False
-        self.frame.save()
+        save_all(self.frame)
         self.assertEqual(occupancy.participants(), [])
 
     def test_request_sends_state_and_audits(self):

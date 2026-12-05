@@ -5,6 +5,7 @@ from django.core.cache import cache
 from django.test import TestCase
 
 from .base import make_install, manifest, open_to_guests, reset_broker
+from broker.tests.base import save_all
 
 
 def _drain(resp):
@@ -42,12 +43,12 @@ class ShellPageTests(TestCase):
     def test_unknown_or_disabled_app(self):
         self.assertEqual(self.client.get("/apps/nope/").status_code, 404)
         self.install.enabled = False
-        self.install.save()
+        save_all(self.install)
         self.assertEqual(self.client.get("/apps/cams/").status_code, 404)
 
     def test_app_without_manifest_yet_gets_a_self_refreshing_page(self):
         self.install.manifest = None
-        self.install.save()
+        save_all(self.install)
         with mock.patch("broker.remote.requests.request", side_effect=requests.ConnectionError("refused")):
             for url in ("/apps/cams/", "/apps/cams/_bare/cameras/popup/1"):
                 resp = self.client.get(url)
@@ -60,7 +61,7 @@ class ShellPageTests(TestCase):
 
     def test_stale_manifest_keeps_the_page_up(self):
         self.install.version = "9.9.9"
-        self.install.save()
+        save_all(self.install)
         with mock.patch("broker.remote.requests.request", side_effect=requests.ConnectionError("refused")):
             self.assertEqual(self.client.get("/apps/cams/").status_code, 200)
 

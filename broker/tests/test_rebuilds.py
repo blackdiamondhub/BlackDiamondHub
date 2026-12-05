@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import httpx
 from django.contrib.admin.sites import AdminSite
-from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
 from broker import catalog, services, supervisor
@@ -43,6 +43,10 @@ class NewSupervisor(FakeSupervisor):
         self.drop_reply = False     # a rebuild PUT is applied but its answer is lost
         self.down_after_put = False  # ... and the supervisor can't be asked afterwards
         self.healthz_down = False
+        self.finish_after = 0       # GETs of the app a staged rebuild stays installing for
+        self.no_target = False      # a rebuild's 202 doesn't say which build it staged
+        self.staged = None          # (app_id, target, GETs left)
+        self.during_put = None      # called as a rebuild PUT is taken (another writer's turn)
 
     def seed(self, app_id="hello", version="1.0.0", image=IMG_A, slot=1, network="none", **fields):
         self.apps[app_id] = {"version": version, "slot": slot, "network": network, "token": "x"}
@@ -59,8 +63,34 @@ class NewSupervisor(FakeSupervisor):
     def puts(self):
         return [json.loads(r.content) for r in self.requests if r.method == "PUT"]
 
+    def rebuild_puts(self):
+        return [b for b in self.puts() if b.get("mode") == "rebuild"]
+
+    def _settle(self, app_id, target):
+        st = self.state[app_id]
+        if self.outcome == "ok":
+            st.update(image=target, rebuild_available=False, catalog_image=target, rebuild_target=None,
+                      rebuild_failed=None, pinned=False)
+            self.status = "installed"
+        else:
+            st.update(rebuild_failed={"image": target, "kind": self.outcome, "error": "nope",
+                                      "at": "2026-12-05T11:00:00Z"}, rebuild_target=None)
+            self.status = "failed"
+
+    def _tick(self, path):
+        if not self.staged or path != f"/apps/{self.staged[0]}":
+            return
+        app_id, target, left = self.staged
+        if left > 0:
+            self.staged = (app_id, target, left - 1)
+            return
+        self.staged = None
+        self._settle(app_id, target)
+
     def __call__(self, request):
         path, method = request.url.path, request.method
+        if method == "GET":
+            self._tick(path)
         if path == "/healthz":
             self.requests.append(request)
             if self.healthz_down:
@@ -102,14 +132,17 @@ class NewSupervisor(FakeSupervisor):
             if not st["rebuild_available"]:
                 return httpx.Response(409, json={"detail": "current", "kind": "current"})
             target = st["catalog_image"]
+            if self.during_put:
+                self.during_put()
             staged = {**self.view(app_id), "status": "installing", "rebuild_target": {"image": target}}
-            if self.outcome == "ok":
-                st.update(image=target, rebuild_available=False, catalog_image=target, rebuild_target=None,
-                          rebuild_failed=None, pinned=False)
+            if self.no_target:
+                staged["rebuild_target"] = None
+            if self.finish_after:
+                st["rebuild_target"] = {"image": target}
+                self.status = "installing"
+                self.staged = (app_id, target, self.finish_after)
             else:
-                st.update(rebuild_failed={"image": target, "kind": self.outcome, "error": "nope",
-                                          "at": "2026-12-05T11:00:00Z"}, rebuild_target=None)
-                self.status = "failed"
+                self._settle(app_id, target)
             if self.drop_reply:
                 raise httpx.ReadTimeout("lost")
             return httpx.Response(202, json=staged)
@@ -349,6 +382,128 @@ class RebuildServiceTests(RebuildTestCase):
             services.update_build("hello")
         self.assertIn("outcome unknown", self.ops()[-1][2])
 
+    def test_a_queued_build_is_checked_again_before_anything_is_sent(self):
+        # H2: Update all lists the build, then (before its turn) the catalog
+        # entry starts asking for more, is yanked, or the offer goes.
+        self.make()
+        for change, kind in ((dict(permissions=["alerts", "speakers"]), "needs_approval"),
+                             (dict(yanked=True), "not_eligible"),
+                             (dict(hub_api=3), "not_eligible")):
+            self.publish(version("1.0.0", image=IMG_B))
+            self.sup.offer()
+            self.assertEqual(len(services.pending_updates(views=services.views_by_id())), 1)
+            self.publish(version("1.0.0", image=IMG_B, **change))
+            with self.assertRaises(services.RebuildRefused) as ctx:
+                services.update_build("hello")
+            self.assertEqual(ctx.exception.kind, kind)
+        self.sup.state["hello"]["rebuild_available"] = False  # the supervisor no longer offers one
+        self.publish(version("1.0.0", image=IMG_B))
+        with self.assertRaises(services.RebuildRefused):
+            services.update_build("hello")
+        self.assertEqual(self.sup.rebuild_puts(), [])
+        self.assertEqual(self.fetched, [])
+        self.assertTrue(all(not ok for _op, ok, _d in self.ops()))
+
+    def test_a_queued_build_in_update_all_is_refused_not_sent(self):
+        self.publish(version("1.0.0", image=IMG_B))
+        self.make()
+        self.sup.offer()
+        views = services.views_by_id()
+        self.publish(version("1.0.0", image=IMG_B, yanked=True))
+        results = services.update_all(views=views)  # the list was made before the change
+        self.assertFalse(results.get("hello", "").startswith("updated"), results)
+        self.assertEqual(self.sup.rebuild_puts(), [])
+        # ... and when the list still holds it, the send rechecks and refuses.
+        self.publish(version("1.0.0", image=IMG_B))
+        listed = services.pending_updates(views=views)
+        self.publish(version("1.0.0", image=IMG_B, yanked=True))
+        with patch.object(services, "pending_updates", return_value=listed):
+            results = services.update_all(views=views)
+        self.assertTrue(results["hello"].startswith("failed"), results)
+        self.assertEqual(self.sup.rebuild_puts(), [])
+
+    def test_a_lost_reply_while_staged_follows_the_target(self):
+        self.publish(version("1.0.0", image=IMG_B))
+        self.make()
+        self.sup.offer()
+        self.sup.drop_reply, self.sup.finish_after = True, 2
+        services.update_build("hello")
+        self.assertEqual(self.sup.state["hello"]["image"], IMG_B)
+        self.assertIn(f"updated to {IMG_B}", self.ops()[-1][2])
+
+    def test_a_lost_reply_and_another_build_is_unknown_not_updated(self):
+        # H5: the supervisor took a build other than the one asked for (its
+        # catalog moved on); nothing ties it to this request.
+        self.publish(version("1.0.0", image=IMG_B))
+        self.make()
+        self.sup.offer(image=IMG_C)
+        self.sup.drop_reply = True
+        with self.assertRaises(services.OutcomeUnknown):
+            services.update_build("hello")
+        self.assertIn("outcome unknown", self.ops()[-1][2])
+        self.assertFalse(any("updated to" in d for _op, _ok, d in self.ops()))
+
+    def test_a_reply_without_a_target_is_unknown_not_updated(self):
+        self.publish(version("1.0.0", image=IMG_B))
+        self.make()
+        self.sup.offer()
+        self.sup.no_target = True
+        with self.assertRaises(services.OutcomeUnknown):
+            services.update_build("hello")
+        self.assertIn("outcome unknown (build not reported)", self.ops()[-1][2])
+        self.assertFalse(any(ok and "updated to" in d for _op, ok, d in self.ops()))
+
+    def test_still_installing_at_the_deadline_is_unknown(self):
+        self.publish(version("1.0.0", image=IMG_B))
+        self.make()
+        self.sup.offer()
+        self.sup.finish_after = 1000
+        with self.assertRaises(services.OutcomeUnknown):
+            services.update_build("hello", timeout=0)
+        self.assertIn("outcome unknown", self.ops()[-1][2])
+
+    def test_the_admin_is_audited(self):
+        self.publish(version("1.0.0", image=IMG_B))
+        self.make()
+        self.sup.offer()
+        services.update_build("hello", by="stefan")
+        self.assertTrue(all(d.endswith(" by stefan") for _op, _ok, d in self.ops()))
+        self.sup.state["hello"].update(image=IMG_A)
+        self.sup.offer()
+        services.update_all(views=services.views_by_id(), by="stefan")
+        self.assertEqual(len(self.ops()), 4)
+        self.assertTrue(all(d.endswith(" by stefan") for _op, _ok, d in self.ops()))
+
+    def test_pinned_apps_are_never_in_update_all_or_the_nightly_pass(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        self.publish(version("1.1.0", image=IMG_C), version("1.0.0", image=IMG_B))
+        self.make("1.1.0", live="1.0.0")
+        self.sup.state["hello"]["pinned"] = True
+        self.sup.offer()
+        self.assertEqual(services.pending_updates(views=services.views_by_id()), [])
+        self.assertEqual(services.update_all(views=services.views_by_id()), {})
+        with patch("broker.management.commands.app_autoupdate.local_hour", return_value=3):
+            call_command("app_autoupdate", "--nightly", stdout=StringIO(), stderr=StringIO())
+        self.assertEqual([b for b in self.sup.puts() if b.get("mode") != "settings"], [])
+        self.assertEqual(self.sup.state["hello"]["installed_version"], "1.0.0")
+
+    def test_the_nightly_pass_waits_when_the_supervisor_cant_list_its_apps(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        self.publish(version("1.1.0"), version("1.0.0"))
+        self.make()
+        err = StringIO()
+        with patch.object(services, "views_by_id", return_value=None), \
+                patch("broker.management.commands.app_autoupdate.local_hour", return_value=3):
+            call_command("app_autoupdate", "--nightly", stdout=StringIO(), stderr=err)
+        self.assertIn("app list is unavailable", err.getvalue())
+        self.assertEqual([b for b in self.sup.puts() if b.get("mode") != "settings"], [])
+
     def test_update_all_includes_builds_whatever_the_auto_update_setting(self):
         self.publish(version("1.0.0", image=IMG_B))
         self.make(auto_update=False)
@@ -433,6 +588,110 @@ class SettingsSyncTests(RebuildTestCase):
         self.assertTrue(AuditEntry.objects.filter(app_id="hello", op="apps.auto_update").exists())
 
 
+class OwnedSettingsTests(RebuildTestCase):
+    """H3: only the operation that owns ``auto_update`` writes or sends it;
+    H4: a new token stands only once the supervisor was sent it."""
+
+    def test_a_stale_record_in_an_update_never_sends_or_writes_the_old_setting(self):
+        self.publish(version("1.1.0"), version("1.0.0"))
+        stale = self.make()
+        self.assertTrue(stale.auto_update)
+        AppInstall.objects.filter(pk=stale.pk).update(auto_update=False)  # the switch, meanwhile
+        services.upgrade(stale, catalog.find("hello", "1.1.0"))
+        self.assertIs(self.sup.puts()[-1]["auto_update"], False)
+        self.assertFalse(AppInstall.objects.get().auto_update)
+
+    def test_the_nightly_turn_off_still_owns_it(self):
+        self.publish(version("1.1.0"), version("1.0.0"))
+        self.make()
+        services.update_to_locked("hello", "1.1.0", disable_autoupdate=True)
+        self.assertIs(self.sup.puts()[-1]["auto_update"], False)
+        self.assertFalse(AppInstall.objects.get().auto_update)
+
+    def test_the_switch_waits_for_a_running_update(self):
+        from django.contrib.auth import get_user_model
+        from django.contrib.messages import get_messages
+        from django.urls import reverse
+
+        from broker import leases
+
+        self.publish(version())
+        self.make()
+        staff = get_user_model().objects.create_user("staff", password="pw", is_staff=True)
+        self.client.force_login(staff)
+        lease = leases.acquire("hello", "update")  # another worker's update
+        try:
+            response = self.client.post(reverse("hub_settings_app_auto_update", args=["hello"]), {})
+        finally:
+            lease.release()
+        self.assertEqual([str(m) for m in get_messages(response.wsgi_request)],
+                         ["Not changed: wait for the current update to finish first."])
+        self.assertTrue(AppInstall.objects.get().auto_update)
+        self.assertEqual(self.sup.puts(), [])
+        self.assertFalse(AuditEntry.objects.filter(op="apps.auto_update").exists())
+
+    def test_a_token_is_not_changed_when_the_supervisor_cant_be_asked(self):
+        self.publish(version())
+        self.make()
+        self.sup.healthz_down = True
+        with self.assertRaises(supervisor.SupervisorUnavailable):
+            services.rotate_token("hello")
+        row = AppInstall.objects.get()
+        self.assertEqual((row.generation, row.settings_pending), (1, False))
+        self.assertEqual(self.sup.puts(), [])
+
+    def test_a_token_that_never_left_is_put_back(self):
+        self.publish(version())
+        self.make()
+        with patch.object(services, "_send", side_effect=supervisor.NotSent("refused connection")):
+            with self.assertRaises(supervisor.NotSent):
+                services.rotate_token("hello")
+        row = AppInstall.objects.get()
+        self.assertEqual((row.generation, row.settings_pending), (1, False))
+
+    def test_a_refused_token_is_put_back(self):
+        self.publish(version())
+        self.make()
+        with patch.object(services, "_send", side_effect=supervisor.Invalid("no")):
+            with self.assertRaises(supervisor.Invalid):
+                services.rotate_token("hello")
+        self.assertEqual(AppInstall.objects.get().generation, 1)
+
+    def test_a_token_sent_without_an_answer_stays_pending_and_is_resent(self):
+        self.publish(version())
+        self.make()
+        lost = supervisor.SupervisorUnavailable("timed out")
+        with patch.object(services, "_send", side_effect=[lost] * (services.TOKEN_RESENDS + 1)):
+            with self.assertRaises(services.OutcomeUnknown):
+                services.rotate_token("hello")
+        row = AppInstall.objects.get()
+        self.assertEqual((row.generation, row.settings_pending), (2, True))
+        self.assertEqual(services.backfill_auto_update(), ["hello"])  # the next pass resends it
+        row = AppInstall.objects.get()
+        self.assertEqual((row.generation, row.settings_pending), (2, False))
+        from broker.tokens import token_for
+
+        self.assertEqual(self.sup.apps["hello"]["token"], token_for(row))
+        self.assertEqual(self.sup.puts()[-1]["mode"], "settings")
+
+    def test_a_resend_that_gets_through_confirms_it(self):
+        self.publish(version())
+        self.make()
+        real = services._send
+        calls = []
+
+        def flaky(*a, **kw):
+            calls.append(1)
+            if len(calls) == 1:
+                raise supervisor.SupervisorUnavailable("timed out")
+            return real(*a, **kw)
+
+        with patch.object(services, "_send", side_effect=flaky):
+            services.rotate_token("hello")
+        row = AppInstall.objects.get()
+        self.assertEqual((row.generation, row.settings_pending, len(calls)), (2, False, 2))
+
+
 class AutoupdateCommandTests(RebuildTestCase):
     def test_every_pass_syncs_before_the_hour_check(self):
         from io import StringIO
@@ -473,15 +732,20 @@ class SaveFieldsTests(TestCase):
             manifest=manifest(id="hello", version="1.0.0", name="B"), manifest_image=IMG_B,
             manifest_fetched_at=timezone.now())
 
-    def test_a_stale_full_save_keeps_the_winners_manifest(self):
+    def test_a_full_save_of_an_existing_row_is_refused(self):
+        # H6: the backstop needs explicit fields; a stale full save can't
+        # write back the manifest or the image the winner verified.
         record = make_install("hello", runtime=AppInstall.CONTAINER, version="1.0.0", manifest_image=IMG_A,
                               manifest_fetched_at=timezone.now())
         stale = AppInstall.objects.get(pk=record.pk)
         self.winner(record)
         stale.auto_update = False
-        stale.save()
+        for call in (lambda: stale.save(), lambda: stale.save(force_update=True), lambda: stale.save(using="default")):
+            with self.assertRaises(TypeError):
+                call()
         row = AppInstall.objects.get(pk=record.pk)
-        self.assertEqual((row.manifest_image, row.manifest["name"], row.auto_update), (IMG_B, "B", False))
+        self.assertEqual((row.manifest_image, row.manifest["name"], row.auto_update), (IMG_B, "B", True))
+        AppInstall(app_id="other", runtime=AppInstall.CONTAINER, version="1.0.0").save()  # a new row still saves
 
     def test_a_stale_token_or_settings_change_keeps_it_too(self):
         record = make_install("hello", runtime=AppInstall.CONTAINER, version="1.0.0", manifest_image=IMG_A,
@@ -490,7 +754,8 @@ class SaveFieldsTests(TestCase):
         self.winner(record)
         stale.generation += 1
         stale.save(update_fields=["generation", "updated"])
-        with patch.object(services, "_send"):
+        with patch.object(services, "_send"), \
+                patch.object(supervisor, "capabilities", return_value=supervisor.NEW):
             services.rotate_token("hello")
         row = AppInstall.objects.get(pk=record.pk)
         self.assertEqual((row.manifest_image, row.generation), (IMG_B, 3))
@@ -499,32 +764,41 @@ class SaveFieldsTests(TestCase):
         record = make_install("hello", runtime=AppInstall.CONTAINER, version="1.0.0")
         record = AppInstall.objects.get(pk=record.pk)
         record.manifest = manifest(id="hello", name="Mine")
-        record.save()
+        record.save(update_fields=["manifest"])
         self.assertEqual(AppInstall.objects.get(pk=record.pk).manifest["name"], "Mine")
 
     def test_the_admin_change_form_saves_only_what_changed(self):
         from django.contrib.auth import get_user_model
+        from django.forms import MultiWidget
+        from django.urls import reverse
 
         record = make_install("hello", runtime=AppInstall.CONTAINER, version="1.0.0", manifest_image=IMG_A,
                               manifest_fetched_at=timezone.now())
         admin = AppInstallAdmin(AppInstall, AdminSite())
-        for field in ("manifest", "manifest_image", "manifest_fetched_at", "generation", "install_attempt"):
+        for field in ("manifest", "manifest_image", "manifest_fetched_at", "generation", "install_attempt",
+                      "auto_update", "settings_pending"):
             self.assertIn(field, admin.get_readonly_fields(None, record))
-        request = RequestFactory().post("/")
-        request.user = get_user_model().objects.create_superuser("root", password="pw")
-        stale = AppInstall.objects.get(pk=record.pk)
-        self.winner(record)
-        Form = admin.get_form(request, stale, change=True)
-        data = {}
-        for bound in Form(instance=stale):  # as the browser posts the rendered form
-            value = bound.value()
-            data[bound.name] = "" if value is None else value
+        root = get_user_model().objects.create_superuser("root", password="pw")
+        self.client.force_login(root)
+        url = reverse("admin:broker_appinstall_change", args=[record.pk])
+        page = self.client.get(url)  # the admin opens the form (a copy from before the winner's fetch)
+        self.assertEqual(page.status_code, 200)
+        form = page.context["adminform"].form
+        data = {"_save": "Save"}
+        for bound in form:  # what the browser posts back for the rendered form
+            value = bound.field.prepare_value(bound.value())
+            widget = bound.field.widget
+            if isinstance(widget, MultiWidget):
+                for i, part in enumerate(widget.decompress(value)):
+                    data[f"{bound.html_name}_{i}"] = "" if part is None else str(part)
+            elif value is not None and value is not False:
+                data[bound.html_name] = "on" if value is True else value
             if bound.field.show_hidden_initial:  # fields with a callable default
-                data[bound.html_initial_name] = data[bound.name]
-        data["auto_update"] = False
-        form = Form(data=data, instance=stale)
-        self.assertTrue(form.is_valid(), form.errors)
-        self.assertEqual(form.changed_data, ["auto_update"])
-        admin.save_model(request, form.save(commit=False), form, change=True)
+                data[bound.html_initial_name] = data.get(bound.html_name, "")
+        self.winner(record)  # a verified fetch for B lands while the form is open
+        data.pop("enabled", None)  # the admin turns the app off
+        response = self.client.post(url, data)
+        self.assertEqual(response.status_code, 302, getattr(response, "context", None)
+                         and response.context["adminform"].form.errors)
         row = AppInstall.objects.get(pk=record.pk)
-        self.assertEqual((row.auto_update, row.manifest_image, row.manifest["name"]), (False, IMG_B, "B"))
+        self.assertEqual((row.enabled, row.manifest_image, row.manifest["name"]), (False, IMG_B, "B"))

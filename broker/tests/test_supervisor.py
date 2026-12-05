@@ -19,6 +19,7 @@ from broker.tokens import token_for
 
 from .base import make_install, reset_broker
 from .test_proxy import FakeUpstream, ProxyTestCase, response, run, scope
+from broker.tests.base import save_all
 
 SUPERVISOR = {"BDH_SUPERVISOR_SOCKET": "/run/test.sock", "BDH_SUPERVISOR_TOKEN": "t" * 64}
 
@@ -452,7 +453,7 @@ class ServiceTests(SupervisorMixin, CatalogTestCase, TestCase):
         record = AppInstall.objects.get()
         self.assertEqual(services.update_available(record)["version"], "1.1.0")
         record.auto_update = False
-        record.save()
+        save_all(record)
         self.assertEqual(services.update_all(only_auto=True), {})
         self.assertEqual(services.update_all(), {"hello": "updated 1.1.0"})
         self.served = catalog_data(version("1.2.0", permissions=["alerts", "speakers"]), version("1.1.0"))
@@ -596,7 +597,7 @@ class ContainerProxyTests(ProxyTestCase):
         lifecycle.reset()
         self.addCleanup(lifecycle.reset)
         self.install.runtime = AppInstall.CONTAINER
-        self.install.save()
+        save_all(self.install)
         reset_broker()
         self.starts, self.activity = [], []
         self.start_delay = 0
@@ -693,7 +694,7 @@ class ContainerProxyTests(ProxyTestCase):
 
     def test_external_apps_are_left_alone(self):
         self.install.runtime = AppInstall.EXTERNAL
-        self.install.save()
+        save_all(self.install)
         reset_broker()
         self.assertEqual(self.get()[0], 200)
         self.assertEqual((self.starts, self.activity), ([], []))

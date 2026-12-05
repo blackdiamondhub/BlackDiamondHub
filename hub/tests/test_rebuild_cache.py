@@ -35,6 +35,7 @@ class LiveImageGateTests(TestCase):
                                           "manifest": manifest(version="1.2.0", name="Cams B")})
         self.awake = True
         self.starts = 0
+        self.during_call = None  # live image -> live image, applied as a call returns
         patches = [
             mock.patch("broker.remote.requests.request", side_effect=self.request),
             mock.patch("broker.supervisor.enabled", return_value=True),
@@ -61,7 +62,10 @@ class LiveImageGateTests(TestCase):
     def request(self, *args, **kwargs):
         if not self.awake:
             raise requests.ConnectionError("refused")
-        return self.app(*args, **kwargs)
+        reply = self.app(*args, **kwargs)
+        if self.during_call is not None:
+            self.live = self.during_call(self.live)
+        return reply
 
     def start(self, app_id, wait=False):
         self.starts += 1
@@ -107,6 +111,41 @@ class LiveImageGateTests(TestCase):
         self.assertEqual(provides.providers("saver"), [])
         self.assertEqual(self.app.calls, [])
         self.assertEqual(self.starts, 0)
+
+    # Reviewer H1: the check also runs when a result is delivered, so a call
+    # that was allowed to start can't hand over the other build's answer.
+
+    def test_a_status_answered_while_b_took_over_is_not_served(self):
+        self.during_call = lambda _live: IMG_B
+        self.assertIsNone(self.poll_status())
+        self.assertEqual([c[2]["hook"] for c in self.hook_calls()], ["status"])
+        self.during_call = None
+        self.live = IMG_A  # even back on A, the result wasn't kept
+        cache.delete(status._fresh_key("status", "cams", "guest"))
+        self.assertIsNone(cache.get(status._last_key("status", "cams", "guest")))
+
+    def test_a_warm_status_is_not_served_when_the_view_goes_during_a_refresh(self):
+        self.warm()
+        self.during_call = lambda _live: None
+        self.assertIsNone(self.poll_status())  # neither the new answer nor A's last good one
+
+    def test_a_provider_answer_from_a_swapped_build_is_not_served(self):
+        self.during_call = lambda _live: IMG_B
+        self.assertEqual(provides.saver_images(["cams.cams"]), {})
+        self.assertEqual([c[2]["hook"] for c in self.hook_calls()], ["provide"])
+
+    def test_a_cached_answer_is_checked_again_when_it_is_delivered(self):
+        self.warm()
+        self.poll_status()
+        # Jobs built while A ran; A's fresh entry is in the cache; B takes over
+        # before the result is handed out.
+        job = status._status_job(remote.spec_for("cams"), "guest")
+        self.live = IMG_B
+        self.assertEqual(status._gather([job], 1), {})
+        self.live = None
+        self.assertEqual(status._gather([job], 1), {})
+        self.live = IMG_A
+        self.assertIn(("status", "cams"), status._gather([job], 1))
 
     def test_a_brief_loss_of_the_view_does_not_bring_back_the_old_spec(self):
         self.live, self.awake = IMG_B, False

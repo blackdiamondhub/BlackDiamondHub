@@ -29,6 +29,12 @@ MANIFEST = {
 }
 
 
+def save_all(install):
+    """Save every field of an existing ``install``: tests set up rows this way;
+    the hub itself never does (``AppInstall.save`` needs ``update_fields``)."""
+    install.save(update_fields=[f.name for f in install._meta.concrete_fields if not f.primary_key])
+
+
 def manifest(**changes):
     out = copy.deepcopy(MANIFEST)
     out.update(changes)

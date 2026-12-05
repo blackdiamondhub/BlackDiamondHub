@@ -65,6 +65,11 @@ class AppInstall(models.Model):
     # "Show to guests" ticked on the install screen, for that attempt only.
     guest_opt_in = models.BooleanField(default=False)
     guest_opt_in_attempt = models.UUIDField(null=True, blank=True)
+    # A settings sync carrying a new token went out but wasn't confirmed: the
+    # supervisor may run either token, so app_autoupdate sends it again (#505).
+    settings_pending = models.BooleanField(
+        default=False,
+        help_text="A settings sync (a new token) was sent but not confirmed; resent until it is.")
     created = models.DateTimeField(auto_now_add=True)
     updated = models.DateTimeField(auto_now=True)
 
@@ -138,31 +143,15 @@ class AppInstall(models.Model):
             raise ValueError(f"{self.app_id!r} is reserved for the hub")
         if not self.port:
             self.port = self.free_port()
-        if (not self._state.adding and kwargs.get("update_fields") is None and not kwargs.get("force_insert")
-                and len(args) == 0 and self._manifest_untouched()):
-            # A full save of a loaded row never writes back the manifest it
-            # loaded: a verified fetch (a conditional update) may have
-            # replaced it since. Code that sets a manifest on purpose still saves it.
-            kwargs["update_fields"] = [f.attname for f in self._meta.concrete_fields
-                                       if not f.primary_key and f.name not in self.MANIFEST_FIELDS]
+        if not self._state.adding and kwargs.get("update_fields") is None and not kwargs.get("force_insert") \
+                and not args:
+            # An existing row is only ever saved field by field (#505): a full
+            # save of a loaded copy would write back a manifest (or a token
+            # generation, or a setting) another process has replaced since.
+            raise TypeError("AppInstall.save() of an existing row needs update_fields")
         super().save(*args, **kwargs)
 
     MANIFEST_FIELDS = ("manifest", "manifest_image", "manifest_fetched_at")
-
-    @classmethod
-    def from_db(cls, db, field_names, values):
-        instance = super().from_db(db, field_names, values)
-        instance._loaded_manifest = tuple(instance.__dict__.get(f) for f in cls.MANIFEST_FIELDS)
-        return instance
-
-    def refresh_from_db(self, *args, **kwargs):
-        super().refresh_from_db(*args, **kwargs)
-        self._loaded_manifest = tuple(self.__dict__.get(f) for f in self.MANIFEST_FIELDS)
-
-    def _manifest_untouched(self):
-        loaded = getattr(self, "_loaded_manifest", None)
-        return loaded is not None and all(
-            self.__dict__.get(f) is old for f, old in zip(self.MANIFEST_FIELDS, loaded))
 
 
 class AppSubscription(models.Model):

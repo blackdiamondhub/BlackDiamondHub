@@ -55,8 +55,8 @@
     .ap-pill.appr { background: rgba(255,193,77,.16); color: #ffc94d; }
     .ap-upfail { color: #ff8a80; font-weight: 600; }
     .ap-note.bad { color: #ff8a80; }
-    .hst-btn.sm.ap-build, #ap-build-row .hst-btn { height: 48px; min-width: 48px; } /* touch targets (UI rules) */
     .hst-btn.sm { height: 34px; padding: 0 14px; font-size: 13.5px; }
+    .hst-btn.sm.ap-upd, #ap-build-row .hst-btn { height: 48px; min-width: 48px; } /* touch targets (UI rules) */
     .hst-btn.amber { background: #ffc94d; color: #1a1300; }
     a.hst-btn { display: inline-flex; align-items: center; gap: 8px; text-decoration: none; }
     .hst-card.appr { border-color: rgba(255,193,77,.45); }
@@ -89,5 +89,8 @@
         .ap-mhead > .act { grid-area: act; margin-left: 0; flex-wrap: wrap; gap: 8px; }
         .ap-mhead .ap-restart { width: 48px; height: 48px; padding: 0; display: grid; place-items: center; }
         .ap-mhead .ap-btxt { display: none; }
+        /* "Update failed" on its own line under the version (#505 UX 4). */
+        .ap-item .ap-upsep { display: none; }
+        .ap-item .ap-upfail { display: block; }
     }
 </style>

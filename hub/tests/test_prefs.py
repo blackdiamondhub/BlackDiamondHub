@@ -19,6 +19,7 @@ from hub.tests.test_assist import APPS, KITCHEN, AssistTestCase
 from hub.tests.test_tools import STATE, Recorder, _tile
 from hub_settings import prefs
 from hub_settings.models import Preference
+from broker.tests.base import save_all
 
 PREF_TOOLS = set(prefs.TOOLS)
 NUTS = "Nut allergy (Stefan)"
@@ -161,10 +162,10 @@ class PushTests(PrefsTestCase):
         session = self.admin_session()
         # Requested but not approved.
         self.menu.granted_permissions = []
-        self.menu.save()
+        save_all(self.menu)
         tools.call(session, "menu__suggest", {})
         self.menu.granted_permissions = ["prefs.read"]
-        self.menu.save()
+        save_all(self.menu)
         # Not one of the assistant's apps: no tools at all, nothing pushed.
         self.allow("menu")
         self.assertIsNone(prefs.for_app(session, ADMIN, "old"))

@@ -102,6 +102,27 @@ def dispatchable(install):
     return bool(image) and image == install.manifest_image
 
 
+def deliverable(app_id):
+    """:func:`dispatchable` by id, for results already in hand: True for apps
+    the hub runs itself (not installed apps)."""
+    with _lock:
+        install = _installs.get(app_id)
+    if install is None:
+        from django.conf import settings
+
+        from .models import AppInstall
+
+        if any(getattr(s, "id", None) == app_id for s in getattr(settings, "HUB_PLUGINS", ())):
+            return True  # built in
+        try:
+            install = AppInstall.objects.filter(app_id=app_id, enabled=True).first()
+        except Exception as exc:  # before migrations, or from async code
+            log.debug("deliverable(%s): %s", app_id, exc)
+            return False
+        if install is None:
+            return True
+    return dispatchable(install)
+
 class Asleep(RemoteError):
     """An on-demand app is stopped and the hook may not wake it: serve what the
     hub has cached, or call again inside :func:`waking`."""
@@ -427,7 +448,6 @@ def fetch_manifest(install, timeout=MANIFEST_TIMEOUT, wake=True, attempt=None):
         result = guest_access.on_manifest(install, manifest, attempt)
     for name, value in fields.items():
         setattr(install, name, value)
-    install._loaded_manifest = tuple(getattr(install, f) for f in AppInstall.MANIFEST_FIELDS)
     install.guest_result = result
     return manifest
 

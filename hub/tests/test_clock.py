@@ -11,6 +11,7 @@ from django.urls import reverse
 
 from hub import clock
 from hub.clock import build_id, utc_offset_minutes
+from broker.tests.base import save_all
 
 EDMONTON = ZoneInfo("America/Edmonton")
 ROOT = Path(settings.BASE_DIR)
@@ -68,7 +69,7 @@ class BuildIdTests(TestCase):
         installed = self.fresh()
         self.assertNotEqual(installed, before)
         app.version = "1.0.0"
-        app.save()
+        save_all(app)
         self.assertNotEqual(self.fresh(), installed)
 
     def test_stable_between_requests(self):

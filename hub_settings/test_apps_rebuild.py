@@ -1,13 +1,14 @@
 """Settings -> Apps and Manage for a new build of an app's running version
 (#505, UI rule 22): the offer, the outcome notes, and the words used."""
 import re
+import threading
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.messages import get_messages
 from django.urls import reverse
 
-from broker import jobs
+from broker import jobs, services
 from broker.models import AppInstall, AuditEntry
 from broker.tests.test_rebuilds import IMG_B, IMG_C, RebuildTestCase
 from broker.tests.test_supervisor import version
@@ -121,19 +122,77 @@ class AppsRebuildPageTests(RebuildTestCase):
         self.assertNotContains(page, 'id="ap-build"')
         self.assert_plain_words(page)
 
-    def test_pinned_after_a_rollback_shows_the_live_version(self):
+    def pinned(self):
         self.publish(version("1.1.0", image=IMG_C), version("1.0.0", image=IMG_B))
         self.make("1.1.0", live="1.0.0")
         self.sup.state["hello"]["pinned"] = True
         self.sup.offer()
+
+    def test_pinned_after_a_rollback_compares_with_the_live_version(self):
+        # UX 2: the header offers v1.1.0 against the live v1.0.0, and the build
+        # of v1.0.0 sits in Details.
+        self.pinned()
         page = self.manage()
         self.assertEqual(page.context["app"]["version"], "1.0.0")
-        # No newer version than the hub's row: the header itself offers the build (no Details row).
-        self.assertContains(page, 'id="ap-build"')
-        self.assertNotContains(page, 'id="ap-build-row"')
+        self.assertContains(page, "Update to v1.1.0")
+        self.assertContains(page, 'id="ap-build-row"')
+        self.assertContains(page, "Latest build of v1.0.0")
+        self.assertNotContains(page, 'id="ap-build"')
+        self.assert_plain_words(page)
         self.build()
         self.assertEqual(AppInstall.objects.get().version, "1.0.0")
         self.assertContains(self.manage(), "Updated to the latest build of v1.0.0.")
+
+    def test_the_pinned_header_update_installs_the_newer_version(self):
+        self.pinned()
+        self.client.post(reverse("hub_settings_app_update", args=["hello"]))
+        self.assertEqual(self.sup.puts()[-1]["version"], "1.1.0")
+        self.assertFalse(self.sup.state["hello"]["pinned"])
+
+    def test_a_pinned_app_gets_no_apps_list_button_and_no_update_all(self):
+        self.pinned()
+        page = self.apps()
+        row = page.context["rows"][0]
+        self.assertEqual((row["update"], row["build"]), ("", ""))
+        self.assertEqual(page.context["updates"], 0)
+        self.assertNotContains(page, "Update all")
+        self.assertNotContains(page, 'name="next" value="apps"')
+        response = self.client.post(reverse("hub_settings_apps_update_all"))
+        self.assertIn("Nothing to update", self.messages(response)[0])
+        self.assertEqual(self.sup.rebuild_puts(), [])
+        self.assertEqual(len(self.sup.puts()), 0)
+
+    def test_update_all_leaves_out_running_updates_and_hides_at_zero(self):
+        # UX 3 and 4: a row whose update runs shows its status only.
+        self.offered()
+        self.assertEqual(self.apps().context["updates"], 1)
+        jobs.inline = False
+        release = threading.Event()
+        self.addCleanup(release.set)
+        jobs.start("hello", "Updating", release.wait, 20, info={"version": "1.0.0", "kind": services.NEW_BUILD})
+        page = self.apps()
+        self.assertEqual(page.context["updates"], 0)
+        self.assertNotContains(page, "Update all")
+        self.assertNotContains(page, 'name="next" value="apps"')  # no row button
+        self.assertContains(page, "Updating…")
+        response = self.client.post(reverse("hub_settings_apps_update_all"))
+        self.assertIn("Nothing to update", self.messages(response)[0])
+        self.assertEqual(self.sup.rebuild_puts(), [])
+
+    def test_every_apps_row_update_button_is_a_touch_target(self):
+        # UX 5: 48 px, the version update too (the class carries the size).
+        self.offered(version("1.1.0", image=IMG_C), version("1.0.0", image=IMG_B))
+        page = self.apps().content.decode()
+        self.assertIn('class="hst-btn sm ap-upd" type="submit">Update to v1.1.0', page)
+        self.assertIn(".hst-btn.sm.ap-upd", page)
+
+    def test_update_failed_has_its_own_line_on_phones(self):
+        self.offered()
+        self.sup.outcome = "download"
+        self.build()
+        page = self.apps().content.decode()
+        self.assertIn('<span class="ap-upsep"> · </span><span class="ap-upfail">Update failed</span>', page)
+        self.assertIn(".ap-item .ap-upfail { display: block; }", page)
 
     def test_too_old_supervisor_says_so_once_instead_of_updating(self):
         self.offered()
@@ -149,14 +208,54 @@ class AppsRebuildPageTests(RebuildTestCase):
         response = self.build(next="apps")
         self.assertEqual(self.messages(response), [apps_views.BUILD_UNREACHABLE.format(app="Hello")])
 
+    def unconfirmed(self):
+        return apps_views.BUILD_UNCONFIRMED.format(app="Hello").replace("'", "&#x27;")
+
     def test_a_lost_reply_never_says_not_updated(self):
+        # UX 1: amber, and it stays (reload to check) until the real result.
         self.offered()
         self.sup.drop_reply = True
         self.sup.down_after_put = True
         self.build()
+        for _ in range(2):
+            page = self.manage()
+            self.assertContains(page, self.unconfirmed())
+            self.assertContains(page, 'class="hst-note warn"')
+            self.assertNotContains(page, "Not updated")
+            self.assert_plain_words(page)
+
+    def test_the_real_result_replaces_the_amber_note(self):
+        self.offered()
+        self.sup.drop_reply = self.sup.down_after_put = True
+        self.build()
+        self.assertContains(self.manage(), self.unconfirmed())
+        self.sup.down_after_put = False  # it answers again, and runs the build
         page = self.manage()
-        self.assertContains(page, apps_views.BUILD_UNCONFIRMED.replace("'", "&#x27;"))
-        self.assertNotContains(page, "Not updated")
+        self.assertNotContains(page, self.unconfirmed())
+        self.assertContains(page, "Updated to the latest build of v1.0.0.")
+
+    def test_a_failed_result_replaces_the_amber_note(self):
+        self.offered()
+        self.sup.outcome = "download"
+        self.sup.drop_reply = self.sup.down_after_put = True
+        self.build()
+        self.sup.down_after_put = False
+        page = self.manage()
+        self.assertNotContains(page, self.unconfirmed())
+        self.assertContains(page, "Update failed: the download didn&#x27;t finish.")
+
+    def test_the_admin_is_named_in_the_audit(self):
+        self.offered()
+        self.build()
+        self.assertTrue(all(d.endswith(" by staff") for op, ok, d in self.ops() if op == "apps.update_build"))
+        AuditEntry.objects.all().delete()
+        AppInstall.objects.all().delete()
+        self.sup.apps.clear()
+        self.offered(version("1.0.0", image=IMG_C))
+        self.sup.offer(image=IMG_C)
+        self.client.post(reverse("hub_settings_apps_update_all"))
+        details = [d for op, ok, d in self.ops() if op == "apps.update_build"]
+        self.assertTrue(details and all(d.endswith(" by staff") for d in details), details)
 
     def test_update_all_applies_builds_whatever_auto_update_says(self):
         self.offered()

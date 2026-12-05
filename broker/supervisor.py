@@ -44,6 +44,10 @@ class SupervisorUnavailable(SupervisorError):
     """The socket isn't there, refused the connection or timed out."""
 
 
+class NotSent(SupervisorUnavailable):
+    """The request never reached the supervisor (no socket, connection refused)."""
+
+
 class NotFound(SupervisorError):
     pass
 
@@ -141,6 +145,8 @@ def request(method, path, *, json=None, params=None, timeout=TIMEOUT, text=False
     try:
         with _sync_client(timeout) as client:
             resp = client.request(method, path, json=json, params=params)
+    except (httpx.ConnectError, httpx.ConnectTimeout, FileNotFoundError, ConnectionRefusedError) as exc:
+        raise NotSent(f"supervisor unreachable: {exc}") from exc
     except (httpx.TransportError, OSError) as exc:
         raise SupervisorUnavailable(f"supervisor unreachable: {exc}") from exc
     return _result(resp, text)

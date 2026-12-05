@@ -20,7 +20,7 @@
 </div>
 {% include 'hub_settings/_apps_messages.html' %}
 {% if job and job.state == 'failed' %}<div class="hst-note bad">{{ job.label }} failed: {{ job.error }}</div>{% endif %}
-{% if note %}<div class="hst-note{% if note_bad %} bad{% endif %}" role="status"><i class="fas {% if note_bad %}fa-circle-exclamation{% else %}fa-circle-info{% endif %}" aria-hidden="true"></i> {{ note }}</div>{% endif %}
+{% if note %}<div class="hst-note{% if note_bad %} bad{% elif note_warn %} warn{% endif %}" role="status" id="ap-note"><i class="fas {% if note_bad or note_warn %}fa-circle-exclamation{% else %}fa-circle-info{% endif %}" aria-hidden="true"></i> {{ note }}</div>{% endif %}
 {% if error %}<div class="hst-note bad">{{ error }}</div>{% endif %}
 {% if app.busy and job.label == 'Updating' and job.info.kind == 'new_build' %}
 <section class="hst-card" id="updating">

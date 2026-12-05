@@ -54,6 +54,17 @@ class RebuildToolTests(ToolCase):
         self.assertFalse(is_error, got)
         self.assertEqual(got["rebuild"]["catalog_image"], IMG_B)
 
+    def test_unknown_stays_null_never_false(self):
+        # The supervisor can't say yet (no catalog poll): null, not "nothing to install".
+        self.sup.state["cameras"].update(rebuild_available=None, pinned=None)
+        payload, is_error = self.tool("app_get", {"app": "cameras"})
+        self.assertFalse(is_error, payload)
+        self.assertIsNone(payload["rebuild"]["available"])
+        self.assertIsNone(payload["rebuild"]["pinned"])
+        rows = {r["id"]: r for r in self.tool("apps_list")[0]["apps"]}
+        self.assertIsNone(rows["cameras"]["rebuild"]["available"])
+        self.assertIs(rows["voice"]["rebuild"]["available"], False)
+
     def test_catalog_versions_names_the_build_update(self):
         payload, is_error = self.tool("catalog_versions", {"app": "sentinel"})
         self.assertFalse(is_error, payload)

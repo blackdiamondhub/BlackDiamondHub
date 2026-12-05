@@ -11,6 +11,7 @@ from broker.models import AppInstall
 from broker.tokens import token_for
 
 from .base import make_install, open_to_guests, reset_broker
+from broker.tests.base import save_all
 
 
 async def _run(app, scope, body=b""):
@@ -175,7 +176,7 @@ class AppProxyTests(ProxyTestCase):
     def test_unknown_or_disabled_port(self):
         self.assertEqual(response(run(proxy.app_proxy, scope(self.port + 1)))[0], 404)
         self.install.enabled = False
-        self.install.save()
+        save_all(self.install)
         self.assertEqual(response(run(proxy.app_proxy, scope(self.port)))[0], 404)
 
     def test_app_down(self):

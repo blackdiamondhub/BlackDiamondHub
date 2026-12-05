@@ -114,14 +114,20 @@ def _rebuild(view):
     if not isinstance(view, dict) or "rebuild_available" not in view:
         return None
     failed = view.get("rebuild_failed") or None
-    return {"available": bool(view.get("rebuild_available")), "installed_version": view.get("installed_version"),
+    # null is "the supervisor can't say yet" (no catalog poll, image unknown):
+    # never folded into false, which says there's nothing to install.
+    return {"available": _known(view.get("rebuild_available")), "installed_version": view.get("installed_version"),
             "image": view.get("image"), "catalog_image": view.get("catalog_image"),
-            "blocked": view.get("rebuild_blocked") or None, "pinned": bool(view.get("pinned")),
+            "blocked": view.get("rebuild_blocked") or None, "pinned": _known(view.get("pinned")),
             "auto_update": view.get("auto_update"), "last_poll": view.get("last_catalog_poll"),
             "target": (view.get("rebuild_target") or {}).get("image"),
             "failed": ({"image": failed.get("image"), "kind": failed.get("kind"), "at": failed.get("at"),
                         "untrusted_text": {"error": str(failed.get("error") or "")[:300]}}
                        if isinstance(failed, dict) else None)}
+
+
+def _known(value):
+    return None if value is None else bool(value)
 
 
 def _rebuild_views():

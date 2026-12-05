@@ -13,6 +13,7 @@ from broker.tokens import token_for
 from hub import modes, provides, status
 
 from .base import TEST_IMAGE, make_install, manifest, open_to_guests, reset_broker, supervisor_runs_installs
+from broker.tests.base import save_all
 
 STATUS = {"text": "2 cameras", "level": "info",
           "rows": [{"id": "front", "title": "Front", "detail": "", "image": "/cameras/snap/front.jpg",
@@ -85,7 +86,7 @@ class RemoteSpecTests(TestCase):
                                      (["owner"], False, False), (["dashboard"], False, False)):
             m["tiles"][0]["modes"] = listed
             self.install.manifest = m
-            self.install.save()
+            save_all(self.install)
             remote.installs_changed()
             self.assertEqual((shown("guest"), shown("admin")), (guest, admin), listed)
 
@@ -103,7 +104,7 @@ class RemoteSpecTests(TestCase):
         m = manifest()
         m["tiles"][0]["icon_on"] = "cams/icon-on.svg"
         self.install.manifest = m
-        self.install.save()
+        save_all(self.install)
         remote.installs_changed()
         self.assertEqual(self.spec().tiles[0].icon_on, "/apps/cams/_raw/static/cams/icon-on.svg")
         tile = next(t for t in modes._catalog("guest")["lodge"] if t["plugin"] == "cams")
@@ -112,7 +113,7 @@ class RemoteSpecTests(TestCase):
     def test_disabled_app_disappears(self):
         self.assertIsNotNone(self.spec())
         self.install.enabled = False
-        self.install.save()
+        save_all(self.install)
         self.assertIsNone(self.spec())
 
     def test_clash_with_in_process_app_is_ignored(self):
@@ -152,7 +153,7 @@ class RemoteSpecTests(TestCase):
 
         AppSetting.objects.create(app_id="hub", key="assistant_apps", value=["cams"])
         self.install.manifest = manifest(hooks=["tools", "run_tool"])
-        self.install.save()
+        save_all(self.install)
         remote.installs_changed()
         reply = [{"id": "snap", "title": "Snap", "description": "Take a snapshot.", "params": {},
                   "modes": ["guest"], "confirm": False, "readonly": False}]
@@ -253,10 +254,10 @@ class SleepingAppTests(TestCase):
         hook = status._resolve("remote:cams:status")
         self.assertEqual(status._keep_for(hook), status.LAST_GOOD_TTL)
         self.install.manifest = manifest(wake_every=12 * 3600)
-        self.install.save()
+        save_all(self.install)
         self.assertEqual(status._keep_for(hook), 13 * 3600)
         self.install.lifecycle = "always"
-        self.install.save()
+        save_all(self.install)
         self.assertEqual(status._keep_for(hook), status.LAST_GOOD_TTL)
 
     def test_shortcut_wakes_it(self):
@@ -297,7 +298,7 @@ class SleepingAppTests(TestCase):
 
     def test_always_on_app_is_still_woken(self):
         self.install.lifecycle = "always"
-        self.install.save()
+        save_all(self.install)
         remote.installs_changed()
         self.awake = False
         self.assertEqual(self.poll()["text"], "2 cameras")
@@ -305,7 +306,7 @@ class SleepingAppTests(TestCase):
 
     def make_tileless(self):
         self.install.manifest = manifest(wake_every=3600, tiles=[], hooks=["status"])
-        self.install.save()
+        save_all(self.install)
         remote.installs_changed()
 
     def test_tileless_app_is_woken_by_the_waker(self):
@@ -475,7 +476,7 @@ class ManifestFetchTests(TestCase):
     def test_fetch_saves_manifest_and_requested_permissions(self):
         install = make_install(manifest={"id": "cams"}, requested=[])
         install.manifest = None
-        install.save()
+        save_all(install)
         app = FakeApp(install, {"manifest": manifest(permissions=["alerts", "speakers"], memory_mb=128)})
         with mock.patch("broker.remote.requests.request", side_effect=app):
             got = remote.fetch_manifest(install)
@@ -526,7 +527,7 @@ class StaleManifestTests(TestCase):
 
     def test_current_manifest_is_not_refetched(self):
         self.install.manifest = manifest(version="2.0.0")
-        self.install.save()
+        save_all(self.install)
         with mock.patch("broker.remote.requests.request") as req:
             later = time.monotonic() + remote.STALE_RETRY + 1
             self.assertIsNotNone(remote.spec_for("cams"))

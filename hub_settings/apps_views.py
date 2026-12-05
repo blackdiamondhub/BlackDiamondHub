@@ -219,11 +219,14 @@ def _live_fields(record, live, job):
             "pct": min(100, round(100 * used_mb / limit)) if used_mb and limit else 0}
 
 
-def _row(record, data, view=None):
+def _row(record, data, view=None, listed=True):
     """A row without the supervisor's live status; the page fetches that
     afterwards. ``view`` (the supervisor's list entry, only from a supervisor
     that reports new builds) adds the offer of a new build of the version it
-    runs (UI rule 22)."""
+    runs (UI rule 22). Updates are offered against the live version (after a
+    rollback the hub's record still names the one rolled back from); an app
+    pinned there gets no update in the Apps list (``listed``), only on its
+    Manage page."""
     spec = _spec(record.app_id)
     meta = _meta(record.app_id, data, spec=spec, manifest=record.manifest)
     job = jobs.get(record.app_id)
@@ -231,12 +234,14 @@ def _row(record, data, view=None):
         dot, text = _status(record, {}, job)
     else:
         dot, text = "", ""
-    update = services.update_available(record, data) if data else None
+    version = (view or {}).get("installed_version") or record.version
+    pinned = bool((view or {}).get("pinned"))
+    held = pinned and listed
+    update = services.update_available(record, data, version=version) if data and not held else None
     extra = services.widened(record, update) if update else {}
-    offer = services.rebuild_offer(record, view, data) if data and view else None
+    offer = services.rebuild_offer(record, view, data) if data and view and not held else None
     failed = (view or {}).get("rebuild_failed") or {}
     build_failed = bool(offer and failed.get("image") and failed.get("image") == view.get("catalog_image"))
-    version = (view or {}).get("installed_version") or record.version
     return {
         "id": record.app_id, "label": meta["name"], "img": meta["icon"], "version": version,
         "lifecycle": LIFECYCLES.get(record.lifecycle, ""), "lan": record.approved_network == "lan",
@@ -250,6 +255,7 @@ def _row(record, data, view=None):
         "update_kind": services.NEW_VERSION if update else (services.NEW_BUILD if offer else ""),
         "update_failed": build_failed,
         "retry": bool(offer and (build_failed or (view or {}).get("status") == "failed")),
+        "pinned": pinned,
         "updated": _recently_updated(record),
         "manage_url": reverse("hub_settings_app_manage", args=[record.app_id]),
     }
@@ -321,7 +327,8 @@ def installed(request):
                    tabs=_tabs("installed"), rows=[r for r in rows if r not in approval],
                    approval=approval, builtin=builtin,
                    total=len(rows) + len(builtin), resources=resources.snapshot(records),
-                   updates=sum(1 for r in rows if (r["update"] and not r["approval"]) or (r["build"] and not r["update"])),
+                   updates=sum(1 for r in rows if not r["busy"]
+                               and ((r["update"] and not r["approval"]) or (r["build"] and not r["update"]))),
                    busy=any(r["busy"] for r in rows) or jobs.running("*"),
                    enabled=supervisor.enabled(), catalog_ok=data is not None)
 
@@ -471,7 +478,7 @@ def manage(request, app_id):
     data = _catalog()
     view = live if supervisor.enabled() and "unreachable" not in live \
         and supervisor.capabilities() == supervisor.NEW else None
-    row = {**_row(record, data, view), **_live_fields(record, live, jobs.get(app_id))}
+    row = {**_row(record, data, view, listed=False), **_live_fields(record, live, jobs.get(app_id))}
     logs = ""
     if supervisor.enabled() and "unreachable" not in live:
         try:
@@ -486,10 +493,21 @@ def manage(request, app_id):
     # The install screen's "nothing for guests" line: shown once, then gone (UX 7).
     note = jobs.take_note(app_id) if job and job.get("state") == jobs.DONE else ""
     build = (job or {}).get("info", {}).get("kind") == services.NEW_BUILD
+    note_warn = False
+    if build and job.get("state") == jobs.DONE and (job.get("info") or {}).get("outcome") == "unknown":
+        # The app manager didn't reply: the amber note stays until what it
+        # reports settles it, then the real result replaces it (#505, UX 1).
+        settled = _settle_build(job["info"], view)
+        if settled:
+            jobs.set_info(app_id, outcome=settled)
+            job = jobs.get(app_id)
+            note = BUILD_DOWNLOAD.format(app=_app_name(record)) if settled == "failed" else ""
+        else:
+            note, note_warn = BUILD_UNCONFIRMED.format(app=_app_name(record)), True
     note_bad = bool(note and build and (job.get("info") or {}).get("outcome") == "failed")
     return _render(request, "hub_settings/app_manage.html", "apps", app=row, record=record,
                    appliances=[a.name for a in record.appliances.order_by("name")],
-                   job=job, note=note, note_bad=note_bad, guests=_guests_row(record),
+                   job=job, note=note, note_bad=note_bad, note_warn=note_warn, guests=_guests_row(record),
                    error=(live.get("error") if live.get("status") == "failed" and not live.get("rebuild_failed")
                           else ""),
                    logs=logs, settings_url=settings_url,
@@ -500,7 +518,21 @@ def manage(request, app_id):
                    network=NETWORK_INFO.get(record.approved_network),
                    changelog=_changelog(record, data),
                    sharing=_sharing(record), receives=_receives(record),
-                   review=_review(record, data), done=_done(record, job, settings_url))
+                   review=_review(record, data, row["version"]), done=_done(record, job, settings_url))
+
+
+def _settle_build(info, view):
+    """What the app manager now reports about a build the hub didn't hear back
+    on: "updated" (it runs that build), "failed" (that build failed), or None
+    (still running, or it can't say yet)."""
+    target = str(info.get("image") or "").rsplit("@", 1)[-1]
+    if not target or not isinstance(view, dict) or view.get("rebuild_target"):
+        return None
+    if str(view.get("image") or "").rsplit("@", 1)[-1] == target:
+        return "updated"
+    if str((view.get("rebuild_failed") or {}).get("image") or "").rsplit("@", 1)[-1] == target:
+        return "failed"
+    return None
 
 
 def _guests_row(record):
@@ -546,9 +578,9 @@ def _read_by(record):
     return out
 
 
-def _review(record, data):
+def _review(record, data, version=None):
     """The review card for an update that needs approval, or None."""
-    entry = services.update_available(record, data) if data is not None else None
+    entry = services.update_available(record, data, version=version) if data is not None else None
     if entry is None:
         return None
     extra = services.widened(record, entry)
@@ -685,16 +717,18 @@ BUILD_REFUSED = {
     "needs_approval": BUILD_ASKS_MORE,
     "current": "Already up to date.",
     "upgrading": "An update is already running.",
+    "version_pending": "An update is already running.",
 }
 BUILD_LATER = "Not updated. Try again later."
-BUILD_UNCONFIRMED = "The hub couldn't confirm the update yet. Check back in a few minutes."
+BUILD_UNCONFIRMED = ("{app} may not have updated: the hub's app manager didn't reply. "
+                     "Reload this page in a few minutes to check.")
 
 
-def _update_build(app_id, name):
+def _update_build(app_id, name, by=""):
     """The Updating job for a new build: the outcome goes in the job's info
     and its one-time note, never the raw error (that's in the log and audit)."""
     try:
-        services.update_build(app_id)
+        services.update_build(app_id, by=by)
     except supervisor.Unsupported:
         _build_outcome(app_id, "refused", BUILD_TOO_OLD.format(app=name))
     except services.RebuildRefused as exc:
@@ -706,7 +740,7 @@ def _update_build(app_id, name):
         _build_outcome(app_id, "refused", BUILD_REFUSED["upgrading"])
     except services.OutcomeUnknown:
         # The request may be running: don't say "Not updated" (#505).
-        _build_outcome(app_id, "unknown", BUILD_UNCONFIRMED)
+        _build_outcome(app_id, "unknown", BUILD_UNCONFIRMED.format(app=name))
     except supervisor.SupervisorError:
         _build_outcome(app_id, "refused", BUILD_UNREACHABLE.format(app=name))
     except (services.ServiceError, catalog.CatalogError) as exc:
@@ -725,6 +759,7 @@ def _start_build(request, record, to_list):
     """An admin's Update of the running version's new build. Refusals known
     before anything is sent show once, in place of the "Updating" toast."""
     name = _app_name(record)
+    by = request.user.get_username()
     caps = supervisor.capabilities(fresh=True)
     if caps == supervisor.OLD:
         messages.info(request, BUILD_TOO_OLD.format(app=name))
@@ -742,8 +777,8 @@ def _start_build(request, record, to_list):
         messages.info(request, BUILD_ASKS_MORE.format(app=name) if _build_widened(record, view)
                       else "Already up to date.")
         return
-    info = {"version": offer["version"], "kind": services.NEW_BUILD}
-    if not jobs.start(record.app_id, "Updating", _update_build, record.app_id, name, info=info):
+    info = {"version": offer["version"], "kind": services.NEW_BUILD, "image": offer["entry"].get("image", "")}
+    if not jobs.start(record.app_id, "Updating", _update_build, record.app_id, name, by, info=info):
         messages.info(request, "Something is already running for this app.")
     elif to_list:
         messages.success(request, f"Updating {name}.")
@@ -764,6 +799,17 @@ def _build_widened(record, view):
     return bool(view.get("rebuild_available") and services.widened(record, entry))
 
 
+def _live_version(record):
+    """The version the supervisor runs (after a rollback it differs from the
+    record's), or None when it can't say."""
+    if not supervisor.enabled() or supervisor.capabilities() != supervisor.NEW:
+        return None
+    try:
+        return (supervisor.get_app(record.app_id) or {}).get("installed_version") or None
+    except supervisor.SupervisorError:
+        return None
+
+
 @staff_page
 @require_POST
 def manage_update(request, app_id):
@@ -773,7 +819,7 @@ def manage_update(request, app_id):
     if request.POST.get("kind") == services.NEW_BUILD:
         _start_build(request, record, to_list)
         return back
-    entry = services.update_available(record)
+    entry = services.update_available(record, version=_live_version(record))
     if entry is None:
         messages.info(request, "Already up to date.")
         return back
@@ -801,19 +847,14 @@ def manage_update(request, app_id):
 @staff_page
 @require_POST
 def manage_auto_update(request, app_id):
-    record = _record(app_id)
-    record.auto_update = request.POST.get("auto_update") == "on"
-    record.save(update_fields=["auto_update", "updated"])
-    AuditEntry.record(app_id, "apps.auto_update", True,
-                      json.dumps({"on": record.auto_update, "by": request.user.get_username()}))
-    # The supervisor applies new builds overnight only to apps with it on: tell
-    # it now (a settings sync; the version and the pin stay). If it can't be
-    # told, the next app_autoupdate pass does it.
-    if supervisor.enabled() and supervisor.capabilities() == supervisor.NEW:
-        try:
-            services.put_settings(record)
-        except supervisor.SupervisorError as exc:
-            log.info("%s: auto-update not synced yet: %s", app_id, exc)
+    _record(app_id)
+    # Under the app's lease (an update running now would otherwise send the
+    # old value after this one); the supervisor is told as a settings sync.
+    try:
+        services.set_auto_update(app_id, request.POST.get("auto_update") == "on",
+                                 by=request.user.get_username())
+    except services.Busy:
+        messages.info(request, "Not changed: wait for the current update to finish first.")
     return _back(app_id)
 
 
@@ -865,20 +906,21 @@ def manage_uninstall(request, app_id):
     return redirect("hub_settings_apps")
 
 
-def _update_all():
-    services.update_all(views=services.views_by_id())
+def _update_all(by=""):
+    services.update_all(views=services.views_by_id(), by=by)
 
 
 @staff_page
 @require_POST
 def update_all(request):
     pending = services.pending_updates(views=services.views_by_id())
+    pending = [(r, e, k) for r, e, k in pending if not jobs.running(r.app_id)]
     ready = [r for r, e, _kind in pending if not services.widened(r, e)]
     held = [_app_name(r) for r, e, _kind in pending if services.widened(r, e)]
     wait = f" {', '.join(held)} {'needs' if len(held) == 1 else 'need'} your approval first." if held else ""
     if not ready:
         messages.info(request, "Nothing to update without your approval." + wait)
-    elif not jobs.start("*", "Updating all", _update_all):
+    elif not jobs.start("*", "Updating all", _update_all, request.user.get_username()):
         messages.info(request, "An update is already running.")
     else:
         n = len(ready)
