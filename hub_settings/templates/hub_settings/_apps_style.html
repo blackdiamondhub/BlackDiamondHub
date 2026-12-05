@@ -1,6 +1,6 @@
 <style>
     .ap-tabs { display: flex; gap: 6px; margin: 0 0 18px; }
-    .ap-tabs a { padding: 10px 22px; border-radius: 12px; color: var(--mut); text-decoration: none; font-size: 15.5px; background: rgba(255,255,255,.04); }
+    .ap-tabs a { display: inline-flex; align-items: center; min-height: 48px; padding: 0 22px; border-radius: 12px; color: var(--mut); text-decoration: none; font-size: 15.5px; background: rgba(255,255,255,.04); }
     .ap-tabs a.on { background: #1d3352; color: var(--fg); font-weight: 600; box-shadow: inset 0 -2px 0 var(--acc); }
     .ap-st { display: inline-flex; align-items: center; gap: 7px; font-size: 13.5px; color: var(--mut); white-space: nowrap; }
     .ap-dot { width: 9px; height: 9px; border-radius: 50%; background: #5b6b82; flex: none; }
@@ -23,7 +23,7 @@
     .ap-resource.over progress::-moz-progress-bar { background: var(--red); }
     .ap-reading { font-size: 14px; margin: 10px 0 8px; overflow-wrap: anywhere; }
     .ap-budget-settings { padding: 0 22px 18px; }
-    .ap-budget-settings summary { cursor: pointer; color: var(--acc2); min-height: 44px; align-content: center; }
+    .ap-budget-settings summary { cursor: pointer; color: var(--acc2); min-height: 48px; align-content: center; }
     .ap-budget-settings form { margin-top: 12px; }
     .ap-budget-settings label { display: block; margin-bottom: 8px; font-size: 14px; }
     .ap-budget-controls { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 10px; }
@@ -64,7 +64,7 @@
     .ap-pill.appr { background: rgba(255,193,77,.16); color: #ffc94d; }
     .ap-upfail { color: #ff8a80; font-weight: 600; }
     .ap-note.bad { color: #ff8a80; }
-    .hst-btn.sm { height: 34px; padding: 0 14px; font-size: 13.5px; }
+    .hst-btn.sm { height: 48px; padding: 0 14px; font-size: 13.5px; }
     .hst-btn.sm.ap-upd, #ap-build-row .hst-btn { height: 48px; min-width: 48px; } /* touch targets (UI rules) */
     .hst-btn.amber { background: #ffc94d; color: #1a1300; }
     a.hst-btn { display: inline-flex; align-items: center; gap: 8px; text-decoration: none; }
@@ -74,7 +74,7 @@
     .ap-perm .less { color: #6ecf8c; font-size: 11.5px; font-weight: 700; letter-spacing: .04em; margin-left: 8px; }
     .ap-item { position: relative; }
     .ap-item > a.ap-go::after { content: ""; position: absolute; inset: 0; }
-    .ap-item > a.ap-go { color: inherit; text-decoration: none; }
+    .ap-item > a.ap-go { color: inherit; text-decoration: none; min-height: 48px; display: flex; flex-direction: column; justify-content: center; }
     .ap-item form, .ap-item .hst-btn { position: relative; z-index: 1; }
     .ap-prog { height: 6px; border-radius: 3px; background: #26354f; overflow: hidden; margin-top: 10px; }
     .ap-prog i { display: block; height: 100%; width: 40%; background: var(--acc); border-radius: 3px; animation: ap-slide 1.4s ease-in-out infinite; }

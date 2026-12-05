@@ -131,17 +131,38 @@ class SharedHoldStaticTests(SimpleTestCase):
 
 
 class HoldGuardTests(SimpleTestCase):
+    # A hold the file writes: the attribute on an element or set from script, not a selector
+    # ('[data-bdh-hold]', ':not([data-bdh-hold])').
+    HOLD_ATTR = re.compile(r"(?<!\[)data-bdh-hold(?![\]\w-])")
+
+    def holds_in(self, text):
+        return len(self.HOLD_ATTR.findall(COMMENTS.sub("", text)))
+
     def test_every_file_with_a_hold_has_a_browser_case(self):
         from . import test_holds_ui
 
-        found = {rel for rel, text in ui_files() if "data-bdh-hold" in text}
+        files = {rel: text for rel, text in ui_files() if self.holds_in(text)}
+        found = set(files)
         self.assertTrue(found, "no holds found; is the scan looking in the right place?")
         missing = sorted(found - set(HOLD_PAGES))
         self.assertEqual(missing, [], "add these to hub/tests/hold_pages.py with a case in test_holds_ui.py")
         self.assertEqual(sorted(set(HOLD_PAGES) - found), [], "HOLD_PAGES lists files with no hold")
-        for name in set(HOLD_PAGES.values()):
-            with self.subTest(case=name):
-                self.assertTrue(hasattr(test_holds_ui.HoldCancelTests, f"case_{name}"))
+        for rel, cases in HOLD_PAGES.items():
+            with self.subTest(file=rel):
+                self.assertIsInstance(cases, tuple, "list the file's cases as a tuple")
+                # A second hold in a file that already has one needs its own case (the wall
+                # screen's sign-in hold shipped beside the tested Remove hold, untested).
+                self.assertGreaterEqual(len(set(cases)), self.holds_in(files[rel]),
+                                        f"{rel} renders more holds than it has cases in hold_pages.py")
+                for name in cases:
+                    self.assertTrue(hasattr(test_holds_ui.HoldCancelTests, f"case_{name}"), name)
+
+    def test_the_hold_count_sees_each_hold_and_no_selector(self):
+        text = ('<button data-bdh-hold data-hold-variant="compact">A</button>\n'
+                "b.setAttribute('data-bdh-hold', '');\n"
+                "document.querySelectorAll('.x [data-bdh-hold]'); /* data-bdh-hold in a comment */\n"
+                "#f button:not([data-bdh-hold]) { opacity: .4 }")
+        self.assertEqual(self.holds_in(text), 2)
 
     def test_no_hold_instructions_or_hand_rolled_holds(self):
         bad = []

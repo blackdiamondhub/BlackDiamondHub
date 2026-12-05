@@ -91,6 +91,38 @@ class SharedUiTests(SeleniumTestCase):
         self.assertEqual(seen["text"], "No reply from the hub.")
         self.assertIn("tone-warning", seen["classes"])
 
+    def test_a_toast_without_an_action_has_its_content_in_the_middle(self):
+        # The wall screen's info toast sat 12 px right of centre: the padding kept room for an
+        # action button it didn't have. Every tone, short and wrapping text, both screens.
+        insets = """
+            const t = document.querySelector('.bdh-toast'), r = t.getBoundingClientRect();
+            let l = Infinity, rt = -Infinity;
+            for (const c of t.children) {
+                let rects = [c.getBoundingClientRect()];
+                if (c.classList.contains('bdh-toast-text')) {
+                    const g = document.createRange(); g.selectNodeContents(c); rects = [...g.getClientRects()];
+                }
+                for (const q of rects) { l = Math.min(l, q.left); rt = Math.max(rt, q.right); }
+            }
+            return [Math.round(l - r.left), Math.round(r.right - rt)];
+        """
+        long = "The wall screen in the kitchen is signed in as you until someone signs it out"
+        for width, height in ((1920, 1080), (390, 844)):
+            self.size(width, height)
+            self.page()
+            for tone in ("info", "success", "warning", "error"):
+                for text in ("Saved", long):
+                    with self.subTest(width=width, tone=tone, text=text[:10]):
+                        self.js("BDHUi.toast(arguments[0], {tone: arguments[1]})", text, tone)
+                        time.sleep(0.25)
+                        left, right = self.js(insets)
+                        self.assertLessEqual(abs(left - right), 1, (left, right))
+            # With an action the button's side stays narrow (its own padding frames it).
+            self.js("BDHUi.toast('Removed', {action: {label: 'Undo', run() {}}})")
+            time.sleep(0.25)
+            left, right = self.js(insets)
+            self.assertLess(right, left, (width, left, right))
+
     def test_saved_toast_is_the_shared_one(self):
         self.page(reverse("hub_settings_ha") + "?saved=1")
         WebDriverWait(self.browser, 3).until(lambda d: d.execute_script(TOASTS))
@@ -344,6 +376,8 @@ class SharedUiTests(SeleniumTestCase):
         bottom = "return innerHeight - document.querySelector('.bdh-toasts').getBoundingClientRect().bottom"
         self.size(390, 844)
         self.page()
+        # Only the panels here: the page's own controls also move the toast (the next tests).
+        self.js("document.querySelector('.hst').style.visibility = 'hidden'")
         self.js("""
             const p = document.createElement('div');
             p.id = 'panel'; p.setAttribute('data-bdh-toast-clear', '');
@@ -377,6 +411,134 @@ class SharedUiTests(SeleniumTestCase):
         """)
         time.sleep(0.3)
         self.assertLess(self.js(bottom), 40)
+
+    def test_a_toast_moves_off_the_controls_under_it(self):
+        # Settings' toasts sat on the wall-screens "Admin stays" switch: a toast is placed
+        # clear of any control that shows under its spot, as the page scrolls too, and
+        # stays put for one that is hidden behind something else.
+        overlap = """
+            const a = document.querySelector('.bdh-toast').getBoundingClientRect();
+            const b = document.getElementById(arguments[0]).getBoundingClientRect();
+            return a.bottom > b.top && a.top < b.bottom && a.right > b.left && a.left < b.right;
+        """
+        bottom = "return innerHeight - document.querySelector('.bdh-toasts').getBoundingClientRect().bottom"
+        for width, height in ((1920, 1080), (390, 844)):
+            with self.subTest(width=width):
+                self.size(width, height)
+                self.page()
+                self.js("document.querySelector('.hst').style.visibility = 'hidden'")
+                self.js("""
+                    document.body.insertAdjacentHTML('beforeend',
+                        '<button id="pinned" style="position:fixed;left:calc(50% - 100px);bottom:30px;width:200px;height:48px">Admin stays</button>');
+                    BDHUi.toast('Signed in', {ms: 60000});
+                """)
+                time.sleep(0.3)
+                self.assertFalse(self.js(overlap, "pinned"), "the toast covers a pinned control")
+                # In the page, brought under the toast by scrolling.
+                self.js("""
+                    document.getElementById('pinned').remove(); BDHUi.clearToast();
+                    document.body.insertAdjacentHTML('beforeend',
+                        '<div style="height:3000px"></div><button id="inpage" style="display:block;margin:0 auto;width:200px;height:48px">Admin stays</button><div style="height:20px"></div>');
+                    window.scrollTo(0, 0);
+                    BDHUi.toast('Signed in', {ms: 60000});
+                """)
+                time.sleep(0.3)
+                self.assertLess(self.js(bottom), 40, "nothing under it at the top of the page")
+                self.js("window.scrollTo(0, document.scrollingElement.scrollHeight)")
+                time.sleep(0.3)
+                self.assertFalse(self.js(overlap, "inpage"), "the toast covers a control scrolled under it")
+                # Behind a scrim it isn't in the way.
+                self.js("""
+                    document.body.insertAdjacentHTML('beforeend',
+                        '<div id="scrim" style="position:fixed;inset:0;z-index:1090;background:rgba(0,0,0,.5)"></div>');
+                    BDHUi.toast('Signed in', {ms: 60000});
+                """)
+                time.sleep(0.3)
+                self.assertLess(self.js(bottom), 40, "a control behind a scrim moved the toast")
+
+    OVERLAP = """
+        const a = document.querySelector('.bdh-toast').getBoundingClientRect();
+        const el = typeof arguments[0] === 'string' ? document.querySelector(arguments[0]) : arguments[0];
+        const b = el.getBoundingClientRect();
+        return a.bottom > b.top && a.top < b.bottom && a.right > b.left && a.left < b.right;
+    """
+
+    def test_a_toast_clears_a_control_that_only_partly_shows(self):
+        # A control cut off by a box that clips it: the part that shows is in the way even
+        # when its middle is cut off (the toast looked at the middle only).
+        for width, height in ((1920, 1080), (390, 844)):
+            with self.subTest(width=width):
+                self.size(width, height)
+                self.page()
+                self.js("document.querySelector('.hst').style.visibility = 'hidden'")
+                self.js("""
+                    document.body.insertAdjacentHTML('beforeend',
+                        '<div id="clipper" style="position:fixed;left:calc(50% - 150px);bottom:30px;width:300px;height:60px;overflow:hidden">'
+                        + '<button id="tall" style="position:relative;top:-100px;width:300px;height:140px">Admin stays</button></div>');
+                    BDHUi.toast('Signed in', {ms: 60000});
+                """)
+                time.sleep(0.3)
+                self.assertTrue(self.js("""
+                    const r = document.getElementById('tall').getBoundingClientRect();
+                    const hit = document.elementFromPoint(r.left + r.width / 2, Math.min(r.top + r.height / 2, innerHeight - 1));
+                    return !document.getElementById('tall').contains(hit);"""), "the test needs its middle cut off")
+                self.assertFalse(self.js(self.OVERLAP, "#clipper"), "the toast covers the part that shows")
+
+    def test_a_toast_moves_when_the_save_bar_opens_under_it(self):
+        # The toast shows first, then an edit opens Settings' Save/Discard bar where it is.
+        for width, height in ((1920, 1080), (390, 844)):
+            with self.subTest(width=width):
+                self.size(width, height)
+                self.page()
+                self.js("BDHUi.toast('Saved', {ms: 60000})")
+                time.sleep(0.3)
+                bar = self.browser.find_element(By.ID, "hst-dirty")
+                self.js("window.scrollTo(0, 0)")
+                # What an edit does (_layout.html refresh()): the bar slides in.
+                self.js("const b = document.getElementById('hst-dirty'); b.classList.add('on');"
+                        "b.setAttribute('aria-hidden', 'false')")
+                time.sleep(0.6)
+                self.assertTrue(self.js("const r = arguments[0].getBoundingClientRect(); return r.top < innerHeight",
+                                        bar), "the bar shows")
+                self.assertFalse(self.js(self.OVERLAP, bar), "the toast covers the Save/Discard bar")
+
+    def test_a_toast_on_a_crowded_screen(self):
+        # Controls everywhere, so no place clears them all: the toast still never covers
+        # the Save/Discard bar, the top bar or the focused control, and a tap dismisses it.
+        for width, height in ((1920, 1080), (390, 844)):
+            with self.subTest(width=width):
+                self.size(width, height)
+                self.page()
+                self.js("""
+                    const g = document.createElement('div');
+                    g.id = 'crowd';
+                    g.style.cssText = 'position:fixed;inset:0;z-index:5;overflow:hidden;display:grid;'
+                        + 'grid-template-columns:repeat(auto-fill, 60px);grid-auto-rows:60px';
+                    for (let i = 0; i < 700; i++) g.insertAdjacentHTML('beforeend', '<button style="width:56px;height:56px">' + i + '</button>');
+                    document.body.appendChild(g);
+                    const b = document.getElementById('hst-dirty'); b.classList.add('on'); b.setAttribute('aria-hidden', 'false');
+                """)
+                time.sleep(0.4)
+                focused = self.js("""
+                    const bar = document.getElementById('hst-dirty').getBoundingClientRect();
+                    const f = document.elementFromPoint(innerWidth / 2, bar.top - 70).closest('button');
+                    f.focus(); return f;""")
+                self.js("BDHUi.toast('Saved', {ms: 60000})")
+                time.sleep(0.3)
+                self.assertTrue(self.js("return document.querySelector('.bdh-toasts').classList.contains('is-crowded')"))
+                self.assertFalse(self.js(self.OVERLAP, "#hst-dirty"), "over the Save/Discard bar")
+                self.assertFalse(self.js(self.OVERLAP, focused), "over the focused control")
+                self.assertFalse(self.js(self.OVERLAP, "nav.navbar"), "over the top bar")
+                self.browser.find_element(By.CSS_SELECTOR, ".bdh-toast-text").click()
+                WebDriverWait(self.browser, 3).until(
+                    lambda d: not d.find_elements(By.CSS_SELECTOR, ".bdh-toast"), "a tap dismisses it")
+                # With room to spare, a tap on the toast is only a tap: it stays.
+                self.js("document.getElementById('crowd').remove(); BDHUi.toast('Saved', {ms: 60000})")
+                time.sleep(0.3)
+                self.assertFalse(self.js("return document.querySelector('.bdh-toasts').classList.contains('is-crowded')"))
+                self.browser.find_element(By.CSS_SELECTOR, ".bdh-toast-text").click()
+                time.sleep(0.4)
+                self.assertTrue(self.browser.find_elements(By.CSS_SELECTOR, ".bdh-toast"))
 
     def test_night_variants(self):
         self.page()

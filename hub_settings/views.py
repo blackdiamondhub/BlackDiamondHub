@@ -107,7 +107,7 @@ def _lodge_sections():
         {"id": "quick", "label": "Quick actions", "icon": "fa-bolt", "url": reverse("hub_settings_quick")},
         {"id": "ha", "label": "Home Assistant", "icon": "fa-home", "url": reverse("hub_settings_ha")},
         {"id": "speech", "label": "Speech", "icon": "fa-volume-up", "url": reverse("hub_settings_speech")},
-        {"id": "phone", "label": "Phone notifications", "icon": "fa-mobile-screen",
+        {"id": "phone", "label": "Phone notifications", "icon": "fa-mobile-screen-button",
          "url": reverse("hub_settings_phone")},
     ] + ([
         {"id": "assistant", "label": "Voice assistant", "icon": "fa-microphone",

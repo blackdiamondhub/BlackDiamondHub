@@ -5,11 +5,16 @@ Settings page, so a new page or a new overlay is covered without a new test.
 Found as #480 (the Settings menu above the page), #481 (the bar cutting off
 the voice switch) and #484 (the scroll chevron over a list row).
 """
+import time
+from unittest.mock import patch
+
 from django.contrib.auth import get_user_model
 from django.test import tag
+from django.urls import reverse
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
+from broker.models import AppInstall
 from broker.tests.base import make_install, manifest, reset_broker
 from tests.phone_layout import check_layout, check_scrolled, problems, wait_for_scroll_hints
 from tests.selenium_helpers import SeleniumTestCase, login_via_browser, wait_for_paint
@@ -32,7 +37,11 @@ class PhoneLayoutTest(SeleniumTestCase):
         reset_broker()
         self.addCleanup(reset_broker)
         make_install(app_id="voice", manifest=VOICE)
-        make_install(app_id="cams")
+        # A container app, so its Manage page (a Settings page outside the menu) renders.
+        make_install(app_id="cams", runtime=AppInstall.CONTAINER, enabled=True, memory_mb=96)
+        catalog = patch("hub_settings.apps_views._catalog", return_value=None)
+        catalog.start()
+        self.addCleanup(catalog.stop)
         reset_broker()
         get_user_model().objects.create_user("testuser", password="testpassword", is_staff=True, is_superuser=True)
         self.addCleanup(self.browser.set_window_size, *WALL)
@@ -55,7 +64,16 @@ class PhoneLayoutTest(SeleniumTestCase):
         urls = self.browser.execute_script(
             "return [...document.querySelectorAll('.hst-nav-list a[href]')].map(a => a.getAttribute('href'))")
         self.assertGreater(len(urls), 10, "the Settings menu lists its pages")
-        return urls
+        # An app's own Manage page isn't in the menu; it is a Settings page all the same.
+        return urls + [reverse("hub_settings_app_manage", args=["cams"])]
+
+    # Settings > Home layout is being reworked in another change (home-edit sections); its
+    # group controls are 44 px today. Remove this once that lands.
+    def assert_tap_boxes(self, size, url):
+        # UI rule 1: every control on a Settings page is at least 48x48 (the control or its <label>).
+        if url == reverse("hub_settings_home"):
+            return
+        self.assertEqual(problems(check_layout(self.browser), ("small",)), {}, size)
 
     # The bar's controls in the order they're seen: row 1 left to right, then row 2.
     HEADER = """
@@ -138,6 +156,76 @@ class PhoneLayoutTest(SeleniumTestCase):
         self.assertLess(items["va-tog"][2], items["unit-seg"][2])
         self.assertLessEqual(abs(items["va-tog"][1] - items["unit-seg"][1]), 8)
 
+    def test_the_top_bar_keeps_its_place_on_sign_in(self):
+        # The bar must not jump when a guest signs in or out, or on any other page load: the
+        # same box (burn-in shift included) for guest and admin, with the fullest home header
+        # (Feedback, voice switch, °C/°F), at the wall, the 1280 screen and a phone.
+        make_install(app_id="feedback")
+        reset_broker()
+        bar = ("const r = document.querySelector('nav.navbar').getBoundingClientRect();"
+               "return [r.left, r.top, r.width, r.height].map(Math.round)")
+        self.open("/")
+        self.browser.execute_script("sessionStorage.removeItem('bdh-burn-shift')")  # a fresh 3-minute shift
+        for size in (WALL, (1280, 800), PHONE):
+            self.size(*size)
+            self.browser.delete_all_cookies()
+            seen = {}
+            for who in ("guest", "guest again", "admin", "admin again"):
+                if who == "admin":
+                    login_via_browser(self.browser, self.live_server_url)
+                self.open("/")
+                seen[who] = self.browser.execute_script(bar)
+            with self.subTest(size=size):
+                self.assertEqual(len({tuple(v) for v in seen.values()}), 1, seen)
+
+    # Every width from just above a phone to the wall, 40 px apart, with both sides of
+    # the 1400 px rule that hides the admin's name.
+    SWEEP = sorted(set(range(601, 1921, 40)) | {1400, 1401, 1920})
+    NAMED = (601, 1000, 1400, 1401, 1920)
+    ONE_ROW = 65
+    # Known follow-up (index.html, the home header): below about 1240 px the home bar's
+    # time, date, voice switch and °C/°F don't all fit beside the brand, so at most of
+    # these widths it wraps to two rows (three at 601), for guest and admin alike. Exempt
+    # from the one-row check only; guest and admin must still match there.
+    HOME_WRAPS = range(601, 1241)
+
+    def test_the_top_bar_is_the_same_height_signed_in_at_every_width(self):
+        # The bar is one row at every width (but HOME_WRAPS), and the admin's bar (fullest
+        # header: Feedback, voice switch, °C/°F, a 12-letter first name) is the guest's
+        # height: on home against the guest's home,
+        # on a Settings page against what a guest gets there (the sign-in page). Each
+        # control in the bar has a name, the avatar too where its name is hidden.
+        make_install(app_id="feedback")
+        reset_broker()
+        get_user_model().objects.filter(username="testuser").update(first_name="Maximilianus")
+        height = "return Math.round(document.querySelector('nav.navbar').getBoundingClientRect().height)"
+        pages = ("/", "/settings/location/")
+        self.browser.delete_all_cookies()
+        guest = {}
+        for w in self.SWEEP:
+            self.size(w, 900)
+            for path in pages:
+                self.open(path)
+                guest[w, path] = self.browser.execute_script(height)
+                if not (path == "/" and w in self.HOME_WRAPS):
+                    with self.subTest(width=w, path=path, who="guest"):
+                        self.assertEqual(guest[w, path], self.ONE_ROW, "the top bar wrapped")
+        login_via_browser(self.browser, self.live_server_url)
+        for w in self.SWEEP:
+            self.size(w, 900)
+            for path in pages:
+                with self.subTest(width=w, path=path):
+                    self.open(path)
+                    self.assertTrue(self.browser.find_elements(By.ID, "user-menu-button"), "signed in")
+                    self.assertEqual(self.browser.execute_script(height), guest[w, path])
+                    if w in self.NAMED:
+                        ava = self.browser.find_element(By.ID, "user-menu-button")
+                        self.assertEqual(ava.accessible_name, "Maximilianus")
+                        for el in self.browser.find_elements(By.CSS_SELECTOR, "nav.navbar a[href], nav.navbar button"):
+                            if el.is_displayed() and not el.find_elements(By.XPATH, "ancestor::*[contains(@class,'hub-menu')]"):
+                                self.assertTrue(el.accessible_name.strip(),
+                                                f"{el.get_attribute('id') or el.get_attribute('class')} has no name")
+
     def settle(self):
         self.browser.execute_async_script(
             "const done = arguments[arguments.length - 1];"
@@ -152,6 +240,8 @@ class PhoneLayoutTest(SeleniumTestCase):
                     self.open(url)
                     self.assertEqual(check_scrolled(
                         self.browser, ("#home-button", "#user-menu-button", ".hst-nav-tog"), self.settle), {})
+                    if size == PHONE:
+                        self.assert_tap_boxes(size, url)
                     # The page starts on the first screen, not under the menu.
                     top = self.browser.execute_script(
                         "return document.querySelector('.hst-main').getBoundingClientRect().top")
@@ -167,8 +257,47 @@ class PhoneLayoutTest(SeleniumTestCase):
         for url in self.settings_urls():
             with self.subTest(url):
                 self.open(url)
+                # A page that didn't render (a 404) has nothing to fail; that is a failure too.
+                self.assertTrue(self.browser.find_elements(By.CSS_SELECTOR, ".hst-main"), "not a Settings page")
                 found = check_scrolled(self.browser, ("#home-button", "#user-menu-button"), self.settle)
                 self.assertEqual({k: v for k, v in found.items() if set(v) - {"clipped"}}, {})
+                self.assert_tap_boxes(WALL, url)
+
+    # Controls a showing toast is over, at the middle of where they meet (the toast hidden
+    # while it looks, so it isn't what is hit).
+    UNDER_TOAST = """
+    const box = document.querySelector('.bdh-toasts'), t = box.getBoundingClientRect(), out = [];
+    box.style.visibility = 'hidden';
+    try {
+        document.querySelectorAll('a[href], button, input:not([type=hidden]), select, textarea, summary, '
+                                  + '[role=switch], [role=button], [data-bdh-hold], .hst-dirty.on').forEach(el => {
+            if (box.contains(el)) return;
+            const q = el.getBoundingClientRect();
+            const l = Math.max(q.left, t.left, 0), r = Math.min(q.right, t.right, innerWidth);
+            const tp = Math.max(q.top, t.top, 0), b = Math.min(q.bottom, t.bottom, innerHeight);
+            if (r - l < 1 || b - tp < 1) return;
+            const hit = document.elementFromPoint((l + r) / 2, (tp + b) / 2);
+            if (hit && (hit === el || el.contains(hit))) out.push((el.id || el.className || el.tagName) + ' ' + el.textContent.trim().slice(0, 30));
+        });
+    } finally { box.style.visibility = ''; }
+    return out;
+    """
+
+    def test_a_toast_never_covers_a_settings_control(self):
+        # The Settings toast sat on the wall-screens "Admin stays" switch: on every Settings
+        # page, at rest and scrolled through, a toast is over no control the user can see.
+        login_via_browser(self.browser, self.live_server_url)
+        for size in (WALL, PHONE):
+            self.size(*size)
+            for url in self.settings_urls():
+                self.open(url)
+                self.browser.execute_script("BDHUi.toast('Saved', {tone: 'success', ms: 120000})")
+                end = self.browser.execute_script("return document.scrollingElement.scrollHeight - innerHeight")
+                for y in sorted({0, end // 2, end}):
+                    with self.subTest(url=url, size=size, y=y):
+                        self.browser.execute_script("window.scrollTo(0, arguments[0])", y)
+                        time.sleep(0.15)
+                        self.assertEqual(self.browser.execute_script(self.UNDER_TOAST), [])
 
     def test_voice_switch_reports_its_state(self):
         # role="switch": aria-checked is the real state, on -> off -> on, after
@@ -408,4 +537,92 @@ class LayoutCheckerTest(SeleniumTestCase):
             "return document.querySelector('#wraps .sub').getClientRects().length > 0 &&"
             " document.querySelector('#wraps .sub').getBoundingClientRect().top -"
             " document.querySelector('#wraps .lbl').getBoundingClientRect().bottom"), -1, "#wraps should wrap")
+
+    def test_an_inner_scroller_inside_a_clipping_panel(self):
+        # A list that scrolls inside a card with overflow:hidden (a Settings card): what is
+        # below the list's fold is still on the page, since scrolling the list brings it
+        # into the card. The card's clip applies to where the scroll puts it, not to where
+        # it sits before. A control the card hides for good (outside it, not scrollable
+        # into it) is still missing.
+        self.add('<div style="position:absolute;top:100px;left:400px;width:320px;height:260px;overflow:hidden;'
+                 'border:1px solid #888">'
+                 '<div id="list" style="height:200px;overflow:auto">'
+                 '<div style="height:700px">Rows</div><button id="below-fold" style="height:48px">Below</button></div>'
+                 '<button id="gone-for-good" style="position:relative;top:400px;height:48px">Gone</button></div>')
+        self.assertGreater(self.browser.execute_script(
+            "return document.getElementById('below-fold').getBoundingClientRect().top"), 360,
+            "the test needs the control below the card")
+        report = check_layout(self.browser, ["#below-fold", "#gone-for-good"])
+        self.assertEqual(report["missing"], ["#gone-for-good"])
+        self.assertNotIn("below-fold", " ".join(report["hit"]))
+        # A scroller that has run out of scroll can't bring it: then the card's clip stands.
+        self.browser.execute_script("document.getElementById('list').style.overflow = 'hidden'")
+        self.assertEqual(check_layout(self.browser, ["#below-fold"])["missing"], ["#below-fold"])
+
+    def test_a_scroller_taller_than_its_clipping_panel(self):
+        # The list is taller than the card that clips it: scrolling the list only far enough
+        # to reach its own bottom edge leaves a control below the card, but scrolling on
+        # brings it in. It is on the page and takes the tap. The list's last control can't
+        # come above the card's bottom, so that one is missing.
+        self.add('<div style="position:absolute;top:100px;left:400px;width:320px;height:260px;overflow:hidden">'
+                 '<div id="tall-list" style="height:500px;overflow:auto">'
+                 '<div style="height:900px">Rows</div><button id="mid-list" style="height:48px">Mid</button>'
+                 '<div style="height:600px">More rows</div><button id="list-end" style="height:48px">End</button>'
+                 '</div></div>')
+        report = check_layout(self.browser, ["#mid-list", "#list-end"])
+        self.assertEqual(report["missing"], ["#list-end"])
+        self.assertNotIn("mid-list", " ".join(report["hit"]))
+        self.assertEqual(self.browser.execute_script("return document.getElementById('tall-list').scrollTop"), 0,
+                         "the scroll is put back")
+
+    def test_hold_text_below_an_inner_scrollers_fold(self):
+        # A hold below the fold of a list: its text and its button are measured at the same
+        # scroll position, so a label that fits isn't reported, and one that spills still is.
+        hold = ('<button id="{id}" class="bdh-hold" data-bdh-hold style="width:{w}px;min-height:48px;display:flex;'
+                'flex-wrap:wrap;{extra}"><span class="lbl">Uninstall</span><span class="sub"{sub}>'
+                'Its data is still on the hub</span></button>')
+        self.add('<div id="hold-list" style="position:absolute;top:100px;left:400px;width:360px;height:200px;'
+                 'overflow:auto"><div style="height:700px">Rows</div>'
+                 + hold.format(id="fits-below", w=300, extra="", sub="")
+                 + hold.format(id="spills-below", w=140, extra="overflow:hidden;height:48px",
+                               sub=' style="white-space:nowrap"')
+                 + '<div style="height:400px"></div></div>')
+        cut = " ".join(check_layout(self.browser)["cut"])
+        self.assertNotIn("fits-below", cut)
+        self.assertIn("button#spills-below", cut)
+
+    def test_text_running_out_of_a_visible_parent_still_counts(self):
+        # A parent shorter than its text with overflow visible: every line paints, so a
+        # pinned box over a line past the parent's bottom covers it. With overflow
+        # hidden that line isn't painted, so nothing covers it.
+        for oid, overflow, left in (("spill", "visible", 80), ("kept", "hidden", 500)):
+            self.add(f'<div style="position:absolute;top:200px;left:{left}px;width:300px;height:20px;'
+                     f'overflow:{overflow};line-height:20px;font-size:16px">'
+                     f'<span>First {oid} line</span><br><span>Second {oid} line</span><br>'
+                     f'<span>Third {oid} line</span></div>')
+            self.add(f'<div id="lid-{oid}" style="position:fixed;left:{left}px;top:241px;width:300px;'
+                     'height:24px;background:#000;pointer-events:none"></div>')
+        covered = " ".join(check_layout(self.browser)["covered"])
+        self.assertIn('text "Third spill line" under div#lid-spill', covered)
+        self.assertNotIn("kept", covered)
+
+    def test_small_tap_boxes(self):
+        # Opt-in: a control under 48x48 with no label that is, but not a link in a sentence.
+        # A big enough control passes beside a wider, shorter label (the row's text).
+        self.add('<div style="position:absolute;top:120px;left:700px">'
+                 '<button id="short" style="height:44px;width:120px">Short</button>'
+                 '<label id="row" style="display:flex;align-items:center;height:48px;width:200px">'
+                 '<input type="checkbox" id="in-row" style="width:20px;height:20px">Row</label>'
+                 '<input type="checkbox" id="bare" style="width:20px;height:20px">'
+                 '<label for="tall-in" style="display:block;width:400px;height:40px">Name</label>'
+                 '<input id="tall-in" style="width:200px;height:48px;box-sizing:border-box">'
+                 '<p>Read <a href="#x" id="inline">the guide</a> first.</p></div>')
+        report = check_layout(self.browser)
+        self.assertNotIn("small", problems(report))  # not one of the default checks
+        small = " ".join(report["small"])
+        self.assertIn("button#short \"Short\" 120x44", small)
+        self.assertIn("input#bare", small)
+        self.assertNotIn("in-row", small)
+        self.assertNotIn("tall-in", small)
+        self.assertNotIn("inline", small)
 

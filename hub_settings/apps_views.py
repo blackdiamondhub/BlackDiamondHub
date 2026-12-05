@@ -37,17 +37,17 @@ LIFECYCLES = {"always": "always on", "on_demand": "starts when opened"}
 
 # (prefix, icon, title, detail-or-None); detail None shows what follows the prefix.
 PERMISSIONS = (
-    ("ha.read:", "fa-house-signal", "Read Home Assistant", None),
+    ("ha.read:", "fa-house", "Read Home Assistant", None),
     ("ha.call:", "fa-sliders", "Control Home Assistant", None),
     ("ha.ws", "fa-bolt", "Live Home Assistant updates", ""),
     ("speakers", "fa-volume-high", "Announce on speakers", ""),
     ("alerts", "fa-bell", "Show alerts on the hub", ""),
     ("media", "fa-photo-film", "Upload media", ""),
-    ("displays.read", "fa-display", "See which screens are checking in", ""),
+    ("displays.read", "fa-desktop", "See which screens are checking in", ""),
     ("stays.read", "fa-suitcase-rolling", "See who is staying at the lodge", ""),
     ("tools", "fa-robot", "Use other apps' assistant tools", ""),
     ("assistant.control", "fa-microphone", "Turn the voice assistant on or off", ""),
-    ("notify.phone", "fa-mobile-screen", "Send notifications to the admin's phone", ""),
+    ("notify.phone", "fa-mobile-screen-button", "Send notifications to the admin's phone", ""),
     ("prefs.read", "fa-heart", "Read the household's preferences in admin conversations", ""),
     ("events.subscribe:", "fa-tower-broadcast", "Listen to hub events", None),
     ("events.publish:", "fa-paper-plane", "Send hub events", None),

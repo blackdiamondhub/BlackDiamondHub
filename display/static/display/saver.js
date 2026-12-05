@@ -82,16 +82,31 @@
     }
 
     /* ---------- burn-in: shift every screen by a few pixels ---------- */
-    const SHIFT = 6;
-    function shift() {
+    // One offset per tab (sessionStorage: two tabs never trade theirs), kept across page
+    // loads. <head> restores it, or picks the first one, before the first paint
+    // (display_tags.burn_in_restore), so the page only moves every few minutes, never on a
+    // page load: signing in or out, any navigation, a fresh tab. Picked here only if <head>
+    // couldn't (no sessionStorage).
+    const SHIFT = cfg.burn_shift || 6, EVERY = cfg.burn_every || 3 * 60 * 1000, SHIFT_KEY = cfg.burn_key || 'bdh-burn-shift';
+    function apply(s) {
+        document.documentElement.style.setProperty('--bx', s.x + 'px');
+        document.documentElement.style.setProperty('--by', s.y + 'px');
+    }
+    function pick() {
         // Up/left only: a positive offset would push the page past the viewport and make it scroll.
-        const r = () => -Math.round(Math.random() * SHIFT) + 'px';
-        document.documentElement.style.setProperty('--bx', r());
-        document.documentElement.style.setProperty('--by', r());
+        const r = () => -Math.round(Math.random() * SHIFT);
+        const s = {x: r(), y: r(), at: Date.now()};
+        try { sessionStorage.setItem(SHIFT_KEY, JSON.stringify(s)); } catch (e) {}
+        return s;
     }
     if (cfg.burn_in) {
-        shift();
-        setInterval(shift, 3 * 60 * 1000);
+        let s = null;
+        try { s = JSON.parse(sessionStorage.getItem(SHIFT_KEY) || 'null'); } catch (e) {}
+        const age = s ? Date.now() - s.at : -1;
+        if (!(age >= 0 && age < EVERY)) s = pick();
+        apply(s);
+        const next = () => { apply(pick()); setTimeout(next, EVERY); };
+        setTimeout(next, s.at + EVERY - Date.now());
     }
 
     /* ---------- the overlay ---------- */

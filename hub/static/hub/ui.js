@@ -52,22 +52,130 @@
         return box;
     }
 
-    // A toast never covers what the user is working in: it sits above any open
-    // panel marked data-bdh-toast-clear (the home tile menu, a confirm sheet)
-    // that reaches down into its spot, e.g. a phone's bottom sheet.
+    // A toast never covers what the user is working in: an open panel marked
+    // data-bdh-toast-clear (the home tile menu, a confirm sheet, Settings' save
+    // bar), the top bar, or any control that shows (a switch, a button, a field),
+    // even where only part of it shows. It stays in its spot at the bottom when
+    // that is clear, else it moves up to the lowest place on the screen that is.
+    // With no such place (a crowded screen) it still never covers the panels, the
+    // top bar or the focused control, and a tap on it dismisses it. Placed again
+    // when the page scrolls, the screen changes size, or anything on the page
+    // changes while it shows (a panel opening under it).
+    var CONTROLS = 'a[href], button, input:not([type=hidden]), select, textarea, summary, label, '
+        + '[role=button], [role=switch], [role=link], [role=checkbox], [role=tab], [role=menuitem], '
+        + '[tabindex]:not([tabindex="-1"]), [contenteditable=""], [contenteditable="true"], [data-bdh-hold]';
+    var GAP = 8;
+    // The part of el that shows: its box cut by the screen and by every box
+    // around it that clips (overflow other than visible).
+    function shows(el, vw, vh) {
+        var q = el.getBoundingClientRect();
+        var v = { left: Math.max(q.left, 0), top: Math.max(q.top, 0), right: Math.min(q.right, vw), bottom: Math.min(q.bottom, vh) };
+        for (var a = el.parentElement; a && a !== document.body && a !== document.documentElement; a = a.parentElement) {
+            if (v.right - v.left < 1 || v.bottom - v.top < 1) return null;
+            var s = getComputedStyle(a);
+            if (s.position === 'fixed') break;  // nothing further out clips a fixed box's content
+            if (s.overflowX === 'visible' && s.overflowY === 'visible') continue;
+            var r = a.getBoundingClientRect();
+            var l = r.left + a.clientLeft, t = r.top + a.clientTop;
+            if (s.overflowX !== 'visible') { v.left = Math.max(v.left, l); v.right = Math.min(v.right, l + a.clientWidth); }
+            if (s.overflowY !== 'visible') { v.top = Math.max(v.top, t); v.bottom = Math.min(v.bottom, t + a.clientHeight); }
+        }
+        return v.right - v.left >= 1 && v.bottom - v.top >= 1 ? v : null;
+    }
+    // Something of el paints in its showing part: tried across it (a 3x3 grid),
+    // not only at the middle, so a control mostly behind a sheet's scrim or
+    // scrolled under the top bar isn't in the way, and one partly cut off is.
+    function onTop(el, v) {
+        for (var i = 0; i < 3; i++) {
+            for (var j = 0; j < 3; j++) {
+                var x = v.left + (v.right - v.left) * (1 + 2 * i) / 6, y = v.top + (v.bottom - v.top) * (1 + 2 * j) / 6;
+                var hit = document.elementFromPoint(x, y);
+                if (hit && (el === hit || el.contains(hit))) return true;
+            }
+        }
+        return false;
+    }
+    // The lowest bottom edge at or above `from` for a toast `h` high that clears
+    // every box in `list` (each in the toast's columns), or null when none does.
+    function band(list, from, h) {
+        var y = from;
+        for (;;) {
+            var hitTop = Infinity;
+            list.forEach(function (q) {
+                if (q.top < y + GAP && q.bottom > y - h - GAP) hitTop = Math.min(hitTop, q.top);
+            });
+            if (hitTop === Infinity) return y;
+            y = hitTop - GAP;
+            if (y - h < GAP) return null;
+        }
+    }
     function clear() {
         if (!box || !box.isConnected) return;
         box.style.bottom = '';
+        box.classList.remove('is-crowded');
         if (!box.firstChild) return;
-        var vh = window.innerHeight, r = box.getBoundingClientRect(), top = vh;
-        document.querySelectorAll('[data-bdh-toast-clear]').forEach(function (p) {
-            if (!p.isConnected || !p.getClientRects().length) return;
-            var q = p.getBoundingClientRect();
-            if (q.bottom > r.top && q.top < r.bottom && q.right > r.left && q.left < r.right) top = Math.min(top, q.top);
-        });
-        if (top < vh) box.style.bottom = Math.max(8, vh - top + 12) + 'px';
+        var vw = window.innerWidth, vh = window.innerHeight, r = box.getBoundingClientRect();
+        var panels = [], blocks = [], keep = [];
+        var focused = document.activeElement;
+        if (focused === document.body || focused === document.documentElement || box.contains(focused)) focused = null;
+        // Hidden while it looks, so the toast itself is never what is hit.
+        box.style.visibility = 'hidden';
+        try {
+            document.querySelectorAll('[data-bdh-toast-clear], nav.navbar, ' + CONTROLS).forEach(function (el) {
+                if (box.contains(el) || !el.getClientRects().length) return;
+                var v = shows(el, vw, vh);
+                if (!v || v.right <= r.left || v.left >= r.right) return;
+                if (el.hasAttribute('data-bdh-toast-clear')) panels.push(v);
+                else if (el.matches('nav.navbar')) { if (getComputedStyle(el).position === 'fixed') keep.push(v); }
+                else if (onTop(el, v)) blocks.push(v);
+            });
+            if (focused) {
+                var fv = shows(focused, vw, vh);
+                if (fv && fv.right > r.left && fv.left < r.right) keep.push(fv);
+            }
+        } finally { box.style.visibility = ''; }
+        var y = band(panels.concat(keep, blocks), r.bottom, r.height);
+        if (y === null) {
+            // A crowded screen: nowhere clears every control. Still never over the
+            // panels (the save bar), the top bar or the focused control, the lowest
+            // place that clears those; then a tap dismisses it.
+            box.classList.add('is-crowded');
+            y = band(panels.concat(keep), r.bottom, r.height);
+            if (y === null) {
+                var top = 0;
+                keep.concat(panels).forEach(function (q) { if (q.top < vh / 3) top = Math.max(top, q.bottom); });
+                y = Math.min(r.bottom, top + GAP + r.height);
+            }
+        }
+        if (y < r.bottom - 0.5) box.style.bottom = (vh - y) + 'px';
+    }
+    var placing = false;
+    function later() {
+        if (placing || !box || !box.firstChild) return;
+        placing = true;
+        requestAnimationFrame(function () { placing = false; clear(); });
     }
     window.addEventListener('resize', clear);
+    // Capture: an inner scroller's scroll moves its controls too.
+    document.addEventListener('scroll', later, { capture: true, passive: true });
+    // A panel that opens, or slides in, under a showing toast (Settings' save bar),
+    // and focus moving to another control: placed again.
+    document.addEventListener('transitionend', function (e) { if (!box || !box.contains(e.target)) later(); }, true);
+    document.addEventListener('focusin', later, true);
+    // (At most every 100 ms: a page that changes all the time, a clock, doesn't keep it busy.)
+    var soon = null;
+    var watch = typeof MutationObserver === 'function' ? new MutationObserver(function (list) {
+        if (soon) return;
+        for (var i = 0; i < list.length; i++) {
+            if (!box || !box.contains(list[i].target)) { soon = setTimeout(function () { soon = null; later(); }, 100); return; }
+        }
+    }) : null;
+    function watching(on) {
+        if (!watch) return;
+        watch.disconnect();
+        if (on) watch.observe(document.body, { subtree: true, childList: true, attributes: true,
+                                               attributeFilter: ['class', 'style', 'hidden', 'open', 'aria-hidden'] });
+    }
 
     function toast(text, opts) {
         opts = opts || {};
@@ -107,6 +215,7 @@
                     if (saved && saved.id === id) sessionStorage.removeItem(KEY);
                 } catch (e) { /* ignore */ }
             }
+            if (!current) watching(false);
             if (now === true) { t.remove(); return; }
             t.classList.remove('is-in');
             setTimeout(function () { t.remove(); }, 220);
@@ -115,6 +224,7 @@
             var b = document.createElement('button');
             b.type = 'button';
             b.className = 'bdh-toast-act';
+            t.classList.add('has-act');  // the button's own side is narrower (ui.css)
             if (opts.action.below) t.classList.add('act-below');  // on a phone, under the text
             b.textContent = opts.action.label;
             b.addEventListener('click', function () { close(); opts.action.run(); });
@@ -126,7 +236,12 @@
         var holder = stack();
         while (holder.firstChild) holder.removeChild(holder.firstChild);
         holder.appendChild(t);
+        // On a crowded screen (no free place; is-crowded) a tap on the toast dismisses it.
+        t.addEventListener('click', function (e) {
+            if (holder.classList.contains('is-crowded') && !(e.target.closest && e.target.closest('.bdh-toast-act'))) close();
+        });
         clear();
+        watching(true);
         requestAnimationFrame(function () { t.classList.add('is-in'); });
         timer = setTimeout(close, ms);
         current = { close: close, el: t };

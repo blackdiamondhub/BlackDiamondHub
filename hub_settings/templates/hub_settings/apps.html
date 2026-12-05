@@ -33,7 +33,7 @@
 {% if not catalog_ok and rows %}<div class="hst-note bad">The app catalog can't be reached; updates aren't shown.</div>{% endif %}
 {% if approval %}
 <section class="hst-card appr" id="needs-approval">
-    <h3><i class="fas fa-shield-halved" aria-hidden="true"></i> Needs your approval</h3>
+    <h3><i class="fas fa-shield-alt" aria-hidden="true"></i> Needs your approval</h3>
     {% for a in approval %}
     <div class="hst-row hst-link ap-item">
         {% include 'hub_settings/_app_icon.html' with src=a.img %}

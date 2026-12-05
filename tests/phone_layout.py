@@ -20,7 +20,8 @@ return [...new Set(out)].filter(e => e.scrollHeight - e.clientHeight > 8);
 
 
 def check_layout(driver, expect=()):
-    """``{"covered", "clipped", "hit", "missing", "cut", "controls"}`` for the page as it is now."""
+    """``{"covered", "clipped", "hit", "missing", "cut", "small", "controls"}`` for the page as it is now.
+    ``small`` (tap boxes under 48x48) isn't in KEYS: callers that hold a page to it ask for it."""
     return driver.execute_script("return (" + JS + ")(arguments[0])", list(expect))
 
 
