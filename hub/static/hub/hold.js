@@ -8,7 +8,9 @@
      the first 300 ms, nor a held-down key's auto-repeat.
    - Cancels on release, sliding 16 px or off the button, pointercancel, the
      window losing focus or the page being hidden.
-   - States on the button itself: idle, holding, pending, ok, err, maybe. */
+   - States on the button itself: idle, holding, pending, ok, err, maybe.
+   - data-armed appears on the button once the 300 ms has passed (for tests;
+     it changes nothing: whether a state takes a press is separate). */
 (function () {
     'use strict';
     var down = new Set();
@@ -30,6 +32,14 @@
         label.textContent = o.label;
         function hint(text) { if (o.hintEl) o.hintEl.textContent = text; }
         hint(o.hint || '');
+        // Mark the button once usable()'s time check passes, from the same clock.
+        var armTimer = null;
+        function armed() { return performance.now() - since >= ARM_AFTER; }
+        (function arm() {
+            if (!armed()) { armTimer = setTimeout(arm, ARM_AFTER - (performance.now() - since)); return; }
+            armTimer = null;
+            btn.setAttribute('data-armed', '');
+        })();
 
         function state(name, text) {
             btn.setAttribute('data-state', name);
@@ -66,7 +76,7 @@
         }
         function usable() {
             var s = btn.getAttribute('data-state');
-            return !btn.disabled && (s === 'idle' || s === 'err') && performance.now() - since >= ARM_AFTER;
+            return !btn.disabled && (s === 'idle' || s === 'err') && armed();
         }
 
         function onDown(e) {
@@ -121,6 +131,7 @@
             hint: hint,
             destroy: function () {
                 stop(false);
+                clearTimeout(armTimer);
                 window.removeEventListener('blur', away);
                 document.removeEventListener('visibilitychange', onVis);
             },

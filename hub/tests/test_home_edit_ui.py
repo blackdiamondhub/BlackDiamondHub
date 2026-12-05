@@ -20,9 +20,6 @@ SPEAKERS = replace(_SPEAKERS, tiles=tuple(replace(t, icon="android-chrome-192x19
 NEWAPP = PluginSpec(id="newapp", app="newapp", tiles=(
     Tile(title="New", url_name="hub_settings_apps", icon="android-chrome-192x192.png", section="more"),))
 NEW_ID = "newapp:hub_settings_apps"
-# A new hold button ignores presses for ARM_AFTER (300 ms, hub/static/hub/hold.js); wait this long
-# after it appears before pressing it.
-HOLD_ARMS_AFTER = 0.4
 from hub_settings.models import AppSetting
 from tests.selenium_helpers import SeleniumTestCase, login_via_browser, wait_for_paint
 
@@ -291,9 +288,7 @@ class HomeEditUiTest(SeleniumTestCase):
             button = self.browser.find_element(By.CSS_SELECTOR, ".he-menu .bdh-hold")
             style = "const s = getComputedStyle(arguments[0]); return [s.color, s.borderTopColor, s.backgroundColor];"
             self.assertEqual(self.js(style, button)[:2], ["rgb(254, 202, 202)", "rgb(248, 113, 113)"])
-            # hold.js ignores presses in the button's first 300 ms (ARM_AFTER); on a fast runner
-            # the checks above can take less than that, and the press would then do nothing.
-            time.sleep(HOLD_ARMS_AFTER)
+            self.wait_armed(button)
             ActionChains(self.browser).move_to_element(button).click_and_hold().pause(0.3).perform()
             self.assertRegex(button.text.strip(), "^Keep holding\u2026 [12]$")
             # ... and while it is held (it goes once the uninstall has started: see the POST test).
@@ -569,7 +564,16 @@ class HomeEditUiTest(SeleniumTestCase):
         next(r for r in self.menu_rows() if r.text.strip() == "Uninstall app").click()
         button = WebDriverWait(self.browser, 5).until(
             lambda d: d.find_elements(By.CSS_SELECTOR, ".he-menu .bdh-hold"))[0]
+        self.wait_armed(button)
         return button, self.browser.find_element(By.CSS_SELECTOR, ".he-menu .he-note")
+
+    def wait_armed(self, button):
+        """Wait until hold.js takes presses on a new hold button (its first 300 ms are ignored).
+
+        Only the time rule: whether the button's state (pending, disabled...) takes a press is
+        separate, and tests check that themselves."""
+        WebDriverWait(self.browser, 3, poll_frequency=0.02).until(
+            lambda d: button.get_attribute("data-armed") is not None, "the hold button never armed")
 
     def press(self, element, seconds):
         ActionChains(self.browser).move_to_element(element).click_and_hold().pause(seconds).release().perform()
@@ -593,7 +597,7 @@ class HomeEditUiTest(SeleniumTestCase):
         button = WebDriverWait(self.browser, 5).until(
             lambda d: d.find_elements(By.CSS_SELECTOR, ".he-menu .bdh-hold"))[0]
         note = self.browser.find_element(By.CSS_SELECTOR, ".he-menu .he-note")
-        time.sleep(HOLD_ARMS_AFTER)
+        self.wait_armed(button)
         self.assertEqual(posts(), 0)
         # A hold let go early is a cancel.
         self.press(button, 0.6)
@@ -624,7 +628,6 @@ class HomeEditUiTest(SeleniumTestCase):
             WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
             self.js(SPY)
             button, note = self.uninstall_panel()
-            time.sleep(HOLD_ARMS_AFTER)
             self.press(button, 1.9)
             WebDriverWait(self.browser, 5, poll_frequency=0.05).until(lambda d: state(button) == "ok")
             self.assertFalse(note.is_displayed(), "the keep-data note shows after an uninstall")
@@ -904,7 +907,6 @@ class HomeEditUiTest(SeleniumTestCase):
         posts = lambda: self.js("return window.__posts.filter(u => u.includes('/uninstall/')).length")  # noqa: E731
         state = lambda b: b.get_attribute("data-state")  # noqa: E731
         button, note = self.uninstall_panel()
-        time.sleep(HOLD_ARMS_AFTER)
         self.press(button, 1.9)
         WebDriverWait(self.browser, 3).until(lambda d: posts() == 1)
         # Closed while it runs (Escape, then a tap outside), and opened again each time.
@@ -915,8 +917,8 @@ class HomeEditUiTest(SeleniumTestCase):
                 self.js("document.querySelector('.he-scrim').dispatchEvent(new PointerEvent('pointerdown',"
                         " {bubbles: true, pointerId: 77}))")
             WebDriverWait(self.browser, 3).until(lambda d: not d.find_elements(By.CSS_SELECTOR, ".he-menu"))
+            # uninstall_panel waited for it to arm, so a press is refused only for being pending.
             button, note = self.uninstall_panel()
-            time.sleep(HOLD_ARMS_AFTER)
             self.assertEqual(state(button), "pending", f"reopened after {close}: not shown as uninstalling")
             self.assertFalse(note.is_displayed(), "the keep-data note shows while uninstalling")
             self.press(button, 1.9)
@@ -938,7 +940,6 @@ class HomeEditUiTest(SeleniumTestCase):
         WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
         self.js(GATE)
         button, _ = self.uninstall_panel()
-        time.sleep(HOLD_ARMS_AFTER)
         self.press(button, 1.9)
         WebDriverWait(self.browser, 3).until(lambda d: d.execute_script("return window.__posts.length") == 1)
         ActionChains(self.browser).send_keys("\ue00c").perform()
@@ -948,6 +949,56 @@ class HomeEditUiTest(SeleniumTestCase):
             By.CSS_SELECTOR, f'.hub-cell[data-plugin="{SPEAKERS.id}"]'))
         self.assertIn("uninstalled", self.js("return document.querySelector('.bdh-toast').textContent"))
         self.assertEqual(self.js("return document.querySelectorAll('.he-menu').length"), 0)
+
+    # --- the hold button's arming rule, and the signal tests wait on -------------------------
+
+    def test_a_hold_button_shows_armed_only_once_it_takes_presses(self):
+        # hold.js ignores a new button's first 300 ms; data-armed tells tests that time is up.
+        # Pressed straight away it does nothing; once data-armed shows, a press always starts a
+        # hold; and a state that takes no presses (pending) refuses one while armed.
+        self.admin_home()
+        self.browser.set_script_timeout(10)
+        seen, pending = self.browser.execute_async_script("""
+            const done = arguments[arguments.length - 1];
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'bdh-hold';
+            document.body.appendChild(b);
+            const t0 = performance.now();
+            const h = BDHHold.attach(b, {ms: 5000, label: 'Probe', onFire: () => {}});
+            const ev = t => new PointerEvent(t, {bubbles: true, cancelable: true, pointerId: 41,
+                                                 pointerType: 'mouse', button: 0, isPrimary: true});
+            const press = () => {
+                b.dispatchEvent(ev('pointerdown'));
+                const took = b.getAttribute('data-state') === 'holding';
+                b.dispatchEvent(ev('pointerup'));
+                return took;
+            };
+            const seen = [];
+            (function probe() {
+                const shown = b.hasAttribute('data-armed');
+                seen.push([performance.now() - t0, shown, press()]);
+                if (seen.filter(s => s[1]).length < 5 && performance.now() - t0 < 3000) {
+                    setTimeout(probe, 5);
+                    return;
+                }
+                h.state('pending');
+                const pending = [b.hasAttribute('data-armed'), press()];
+                h.destroy();
+                b.remove();
+                done([seen, pending]);
+            })();
+        """)
+        self.assertEqual(seen[0][1:], [False, False], "a press straight away was taken")
+        self.assertTrue(any(s[1] for s in seen), f"never armed: {seen[-1]}")
+        for at, shown, took in seen:
+            if shown:
+                self.assertTrue(took, f"armed at {at:.0f} ms but the press was refused")
+            if at < 290:
+                self.assertFalse(took or shown, f"taken or armed at {at:.0f} ms, before 300 ms")
+        first = next(at for at, shown, _ in seen if shown)
+        self.assertGreaterEqual(first, 300, "armed before 300 ms")
+        self.assertEqual(pending, [True, False], "a pending button took a press")
 
     # --- an answer that never finishes arriving is not an answer -----------------------------
 
