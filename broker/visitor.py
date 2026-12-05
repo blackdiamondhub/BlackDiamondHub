@@ -3,8 +3,6 @@ import threading
 import time
 from types import SimpleNamespace
 
-from django.conf import settings
-from django.contrib.auth import get_user
 from django.contrib.auth.models import AnonymousUser
 
 from .remote import hub_origin
@@ -32,16 +30,11 @@ def for_request(request):
 
 
 def user_for_session(session_key):
-    """The hub user signed in with ``session_key`` (the hub's session cookie)."""
-    if not session_key:
-        return AnonymousUser()
-    from importlib import import_module
+    """The hub user signed in with ``session_key`` (the hub's session cookie),
+    held to its wall screen's lease (``wallscreens``)."""
+    from wallscreens.core import user_for_session as held
 
-    store = import_module(settings.SESSION_ENGINE).SessionStore(session_key)
-    try:
-        return get_user(SimpleNamespace(session=store))
-    except Exception:
-        return AnonymousUser()
+    return held(session_key)
 
 
 def principal(session_key, host, *, native=False):

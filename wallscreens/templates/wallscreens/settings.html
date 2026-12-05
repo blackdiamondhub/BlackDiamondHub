@@ -1,0 +1,90 @@
+{% extends 'hub_settings/_layout.html' %}
+{% load static %}
+
+{% block section %}
+<link rel="stylesheet" href="{% static 'wallscreens/settings.css' %}">
+<div class="hst-head"><div>
+    <h2>Wall screens</h2>
+    <p>The wall screens at {{ brand }}. A signed-in screen shows admin controls to anyone standing at it, so sign it out before guests arrive.</p>
+</div></div>
+
+<section class="hst-card wsc" id="wsc"
+         data-rows="{% url 'hub_settings_wallscreens_rows' %}"
+         data-enrol="{% url 'hub_settings_wallscreens_enrol' %}"
+         data-op="{% url 'hub_settings_wallscreens_op' 'OP' %}"
+         data-base="{% url 'hub_settings_wallscreens' %}"
+         data-me="{{ me }}"
+         data-this="{{ this_device }}">
+    {% csrf_token %}
+    <h3>Screens</h3>
+    <div class="wsc-stale" id="wsc-stale" hidden>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" role="img" aria-label="Not updated recently"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+        <span>Not updating. Reload the page to check.</span>
+    </div>
+    {# Set up this screen: only on a wall screen that isn't set up, with an admin signed in at it (settings.js shows it when the kiosk app can). #}
+    {% if hub_kiosk and not this_device %}
+    <div class="hst-row scr wsc-setup" id="wsc-setup" hidden>
+        <span class="ico" aria-hidden="true"><i class="fas fa-desktop"></i></span>
+        <div class="lbl">
+            <b>This screen</b>
+            <span class="state st-off"><span class="dot"></span>Not set up for remote sign-in</span>
+            <span class="meta">Set it up to sign it in and out from Settings on a phone.</span>
+            <span class="res-line" data-res></span>
+        </div>
+        <div class="ctl wsc-setup-ctl">
+            <div class="wsc-setup-field">
+                <label for="wsc-setup-name">Name</label>
+                <input class="hst-in" id="wsc-setup-name" maxlength="40" placeholder="Like Great room" autocomplete="off" data-clean>
+            </div>
+            <button type="button" class="hst-btn" id="wsc-setup-go" disabled>Set up remote sign-in</button>
+        </div>
+    </div>
+    {% endif %}
+    <div id="wsc-rows">
+    {% for r in rows %}
+        {% include 'wallscreens/_row.html' %}
+    {% endfor %}
+    </div>
+    <div class="hst-foot wsc-empty" id="wsc-empty"{% if rows %} hidden{% endif %}>No wall screen is set up yet. Sign in at a wall screen, open Settings → Wall screens there, and choose Set up remote sign-in.</div>
+    <div class="hst-foot wsc-tz">{{ tz_note }}</div>
+</section>
+
+<section class="hst-card">
+    <h3>Admin stays</h3>
+    <form method="post" action="{% url 'hub_settings_wallscreens_stays' %}" id="wsc-stays">
+        {% csrf_token %}
+        {% if saved_text %}<span hidden data-saved-text="{{ saved_text }}"></span>{% endif %}
+        <div class="hst-row">
+            <div class="lbl">
+                <b{% if not stays_installed or not ids_ok %} class="dis"{% endif %}>Sign in during admin stays</b>
+                {% if stays_installed and not ids_ok %}
+                <small id="wsc-noid">Can't be used yet: Stays doesn't tell one stay from the next. In Stays settings, choose the Stays app's own bookings as the source.</small>
+                {% elif stays_installed %}
+                <small>When an admin stay starts in Stays, every wall screen signs in. When it ends, or a guest stay starts, every wall screen signs out, including ones signed in by hand.</small>
+                {% else %}
+                <small>Needs the Stays app. Add it in Settings → Apps.</small>
+                {% endif %}
+            </div>
+            <div class="ctl">
+                <label class="hst-tog"><input type="checkbox" name="on" value="1" id="wsc-on" aria-label="Sign in during admin stays"{% if rule.on and stays_installed and ids_ok %} checked{% endif %}{% if not stays_installed or not ids_ok %} disabled{% endif %}{% if stays_installed and not ids_ok %} aria-describedby="wsc-noid"{% endif %}><span></span></label>
+            </div>
+        </div>
+        {% if stays_installed %}
+        <div class="hst-row sel">
+            <div class="lbl"><b id="wsc-as-l"{% if not rule.on or not ids_ok %} class="dis"{% endif %}>Sign in as</b><small>One of this hub's admins.</small></div>
+            <div class="ctl">
+                <select class="hst-in" name="user" id="wsc-as" aria-labelledby="wsc-as-l"{% if not rule.on or not ids_ok %} disabled{% endif %}>
+                    {% for a in admins %}<option value="{{ a.pk }}"{% if rule.user %}{% if rule.user.pk == a.pk %} selected{% endif %}{% elif a.pk == request.user.pk %} selected{% endif %}>{{ a.first_name|default:a.get_username }}</option>{% endfor %}
+                </select>
+            </div>
+        </div>
+        <div class="hst-row">
+            <div class="lbl"><b>Now</b><small>{{ now_line }}</small></div>
+        </div>
+        <div class="hst-row wsc-save"><div class="lbl"></div><div class="ctl"><button type="submit" class="hst-btn" data-save>Save</button></div></div>
+        {% endif %}
+    </form>
+</section>
+
+<script src="{% static 'wallscreens/settings.js' %}"></script>
+{% endblock %}

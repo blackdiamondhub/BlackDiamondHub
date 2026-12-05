@@ -284,6 +284,27 @@ class HoldCancelTests(SeleniumTestCase):
         return ("/", ".he-menu .bdh-hold",
                 lambda: not AppInstall.objects.filter(app_id=SPEAKERS.id).exists(), open_panel)
 
+    def case_wall_screens(self):
+        # Settings -> Wall screens: Edit opens the row's panel with the red "Remove <name>" hold.
+        from hub import screens
+        from wallscreens import core
+        from wallscreens.models import WallScreen
+        from wallscreens.tests import rig
+
+        self.patch("wallscreens.core.kick")
+        self.patch("wallscreens.core.stay_now", return_value=(core.NONE, None))
+        self.patch("wallscreens.core._push_offline")
+        screens.reset()
+        self.addCleanup(screens.reset)
+        rig.Wall("Kitchen").boot()
+
+        def open_panel():
+            WebDriverWait(self.browser, 10).until(lambda d: d.find_element(
+                By.CSS_SELECTOR, '#wsc-rows .scr [data-act="edit"]')).click()
+
+        return (reverse("hub_settings_wallscreens"), '#wsc-rows .scr [data-act="remove"]',
+                lambda: not WallScreen.objects.exists(), open_panel)
+
     # -- helpers ----------------------------------------------------------------------------------
 
     def each_page(self, check):

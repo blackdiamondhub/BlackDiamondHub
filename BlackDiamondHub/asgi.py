@@ -25,6 +25,7 @@ from broker.proxy import PortDispatcher  # noqa: E402
 from hub.alerts import AlertConsumer  # noqa: E402
 from hub.loader import websocket_urlpatterns  # noqa: E402
 from hub.remote import RemoteConsumer  # noqa: E402
+from wallscreens.middleware import LeaseGuard  # noqa: E402
 
 core_websocket_urlpatterns = [
     path("ws/hub/alerts/", AlertConsumer.as_asgi()),
@@ -36,8 +37,9 @@ core_websocket_urlpatterns = [
 application = PortDispatcher(ProtocolTypeRouter({
     "http": django_asgi_app,
     "websocket": AllowedHostsOriginValidator(
-        AuthMiddlewareStack(
+        # LeaseGuard: a wall screen whose sign-in has ended opens sockets as a guest.
+        AuthMiddlewareStack(LeaseGuard(
             URLRouter(core_websocket_urlpatterns + websocket_urlpatterns())
-        )
+        ))
     ),
 }))

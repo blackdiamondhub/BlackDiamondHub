@@ -485,6 +485,15 @@
                 offset: function () { return offset; },
                 // Whether an update reload would go ahead now (tests pass a later `now`).
                 canReload: function (now) { return !alertOpen() && !editing() && (now || Date.now()) - touched >= 60000; },
+                // Reload once the screen is idle (UI rule 20); `tag` stops a second reload for the same reason.
+                reloadWhenIdle: reloadWhenIdle,
+                // Reload as soon as no pop-up is open (taking something away, UI rule 20).
+                reloadSoon: function () {
+                    (function wait() {
+                        if (alertOpen()) { setTimeout(wait, 1000); return; }
+                        location.reload();
+                    })();
+                },
                 hours: function (d) { return shift(d).getUTCHours(); },
                 format: function (d, locale, opts) {
                     return new Intl.DateTimeFormat(locale || [], Object.assign({}, opts, { timeZone: 'UTC' })).format(shift(d));
@@ -781,6 +790,7 @@
     <link rel="stylesheet" href="{% static 'hub/alerts.css' %}">
     <script src="{% static 'hub/chimes.js' %}"></script>
     <script src="{% static 'hub/alerts.js' %}"></script>
+    {% if hub_kiosk %}<script src="{% static 'hub/wallscreen.js' %}"></script>{% endif %}
     <link rel="stylesheet" href="{% static 'hub/keyboard.css' %}">
     <script src="{% static 'hub/keyboard.js' %}"></script>
     <script src="{% static 'hub/scrollhint.js' %}"></script>

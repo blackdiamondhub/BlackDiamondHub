@@ -157,6 +157,8 @@
     // Once it's off, the saver closes behind the dark screen: the tap that wakes the backlight never
     // reaches the page, so a saver left up would stay black under a lit screen until the next tap.
     let askedSleep = false;
+    // When the backlight last went off, and when the screen was last touched (isAsleep).
+    let sleptAt = 0, touchedAt = 0;
     function sleepAtNight() {
         applyNight();
         if (cfg.sleep && !askedSleep && isNight()) {
@@ -166,6 +168,7 @@
                 .then(d => {
                     const asleep = !!(d && d.asleep);
                     if (root) root.dataset.sleep = asleep ? 'asleep' : 'awake';
+                    if (asleep) sleptAt = Date.now();
                     // Up = begun and not hidden; the 'on' class only lands on the next frame, which
                     // the answer can beat (a saver that faded in after it stayed up behind the dark screen).
                     if (asleep && timers.length) hide(false);
@@ -579,8 +582,10 @@
         if (!paused && !held && isDisplay()) idleTimer = setTimeout(show, idleMs);
     }
     ['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchstart'].forEach(type =>
-        document.addEventListener(type, () => { if (!root || !root.classList.contains('on')) arm(); },
-            {passive: true, capture: true}));
+        document.addEventListener(type, () => {
+            touchedAt = Date.now();
+            if (!root || !root.classList.contains('on')) arm();
+        }, {passive: true, capture: true}));
     document.addEventListener('keydown', e => { if (e.key === 'Escape') hide(); });
     window.addEventListener('resize', arm);
 
@@ -600,6 +605,20 @@
     }
     const wake = () => hide(false);
 
-    window.BDHSaver = {show, hide, wake, pause, resume, scene, isNight};
-    if (params.get('saver') === '1') show(); else arm();
+    // Up: begun and not hidden. Asleep: the backlight went off and nobody has touched the screen since.
+    const isUp = () => timers.length > 0 || preparing !== 0;
+    const isAsleep = () => sleptAt > 0 && sleptAt >= touchedAt;
+    // A reload behind the saver (a wall screen signed in from elsewhere, UI rule 20) keeps it up.
+    const KEEP = 'bdh-saver-keep';
+    function keepThroughReload() {
+        try { sessionStorage.setItem(KEEP, String(Date.now())); } catch (e) { /* shown again after idle */ }
+    }
+    function kept() {
+        let at = null;
+        try { at = sessionStorage.getItem(KEEP); sessionStorage.removeItem(KEEP); } catch (e) { return false; }
+        return !!at && Date.now() - Number(at) < 60000;
+    }
+
+    window.BDHSaver = {show, hide, wake, pause, resume, scene, isNight, isUp, isAsleep, keepThroughReload};
+    if (params.get('saver') === '1' || (kept() && isDisplay() && !held)) show(); else arm();
 })();
