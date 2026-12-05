@@ -17,6 +17,69 @@
     // <body> scrolls itself when html and body are 100% high with overflow set.
     function boxes() { return [document.documentElement, document.body].concat(Array.prototype.slice.call(document.querySelectorAll('body *'))); }
 
+    // The part of an element's box that can paint: its border box cut by every
+    // clip that really applies to it. A clip-path clips all of an element's
+    // descendants; `clip` and overflow only clip what has the element in its
+    // containing-block chain (an absolute child of a static box escapes it).
+    function cbOf(e) {
+        var pos = getComputedStyle(e).position;
+        if (pos !== 'absolute' && pos !== 'fixed') return e.parentElement;
+        for (var a = e.parentElement; a; a = a.parentElement) {
+            var s = getComputedStyle(a);
+            if (s.transform !== 'none' || s.perspective !== 'none' || s.filter !== 'none'
+                || /paint|layout|strict|content/.test(s.contain || '')) return a;
+            if (pos === 'absolute' && s.position !== 'static') return a;
+        }
+        return null;  // the viewport
+    }
+    function len(v, size) {
+        var m = /^(-?[\d.]+)(px|%)?$/.exec(v);
+        if (!m) return null;
+        return m[2] === '%' ? size * parseFloat(m[1]) / 100 : parseFloat(m[1]);
+    }
+    function clipPathBox(e, r) {
+        var m = /^inset\(([^)]*)\)/.exec(getComputedStyle(e).clipPath);
+        if (!m) return null;  // none, or a shape we don't measure: treated as not clipping
+        var v = m[1].split(/\s+round\s+/)[0].trim().split(/\s+/);
+        v = [v[0], v[1] || v[0], v[2] || v[0], v[3] || v[1] || v[0]];
+        var t = len(v[0], r.height), rt = len(v[1], r.width), b = len(v[2], r.height), l = len(v[3], r.width);
+        if ([t, rt, b, l].indexOf(null) >= 0) return null;
+        return { left: r.left + l, top: r.top + t, right: r.right - rt, bottom: r.bottom - b };
+    }
+    function clipRectBox(e, r) {
+        var s = getComputedStyle(e);
+        if (s.position !== 'absolute' && s.position !== 'fixed') return null;
+        var m = /^rect\(([^)]*)\)/.exec(s.clip);
+        if (!m) return null;
+        var v = m[1].split(/[\s,]+/).filter(Boolean);
+        function at(i, auto) { return v[i] === 'auto' ? auto : len(v[i], 0); }
+        var t = at(0, 0), rt = at(1, r.width), b = at(2, r.height), l = at(3, 0);
+        if ([t, rt, b, l].indexOf(null) >= 0) return null;
+        return { left: r.left + l, top: r.top + t, right: r.left + rt, bottom: r.top + b };
+    }
+    function cut(a, b) {
+        return { left: Math.max(a.left, b.left), top: Math.max(a.top, b.top),
+                 right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom) };
+    }
+    function paintable(el) {
+        var r = el.getBoundingClientRect(), v = { left: r.left, top: r.top, right: r.right, bottom: r.bottom }, c;
+        for (var e = el; e && e.nodeType === 1; e = e.parentElement) {
+            c = clipPathBox(e, e.getBoundingClientRect());
+            if (c) v = cut(v, c);
+        }
+        for (var a = el; a; a = cbOf(a)) {
+            var ar = a.getBoundingClientRect();
+            c = clipRectBox(a, ar);
+            if (c) v = cut(v, c);
+            if (a === el || a === document.documentElement || a === document.body) continue;
+            var s = getComputedStyle(a), pad = {
+                left: ar.left + a.clientLeft, top: ar.top + a.clientTop,
+                right: ar.left + a.clientLeft + a.clientWidth, bottom: ar.top + a.clientTop + a.clientHeight };
+            if (s.overflowX !== 'visible') v = cut(v, { left: pad.left, right: pad.right, top: -Infinity, bottom: Infinity });
+            if (s.overflowY !== 'visible') v = cut(v, { top: pad.top, bottom: pad.bottom, left: -Infinity, right: Infinity });
+        }
+        return v;
+    }
     function shown(el) {
         if (el.closest('[aria-hidden="true"], [inert], .visually-hidden, .sr-only')) return false;
         // Inside a closed <details>, only its summary is on the page.
@@ -28,17 +91,11 @@
             var cs = getComputedStyle(e);
             if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
             if (e !== el && parseFloat(cs.opacity) < 0.05) return false;
-            // Screen-reader-only by any technique, not just the two class names:
-            // clipped to nothing, or inside a box too small to show it.
-            if (/^rect\(0(px)?,? 0(px)?,? 0(px)?,? 0(px)?\)$/.test(cs.clip) && cs.position !== 'static') return false;
-            if (/^inset\(50%/.test(cs.clipPath)) return false;
-            if (e !== el && (cs.overflowX !== 'visible' || cs.overflowY !== 'visible')) {
-                var box = e.getBoundingClientRect();
-                if (box.width < 2 || box.height < 2) return false;
-            }
         }
-        var r = el.getBoundingClientRect();
-        return r.width >= 2 && r.height >= 2;
+        // Screen-reader-only by any technique (clipped to nothing, or inside a box
+        // too small to show it) leaves less than 2 px that can paint.
+        var v = paintable(el);
+        return v.right - v.left >= 2 && v.bottom - v.top >= 2;
     }
     function name(el) {
         var s = el.tagName.toLowerCase();

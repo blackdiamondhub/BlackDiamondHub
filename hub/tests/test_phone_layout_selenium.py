@@ -326,6 +326,31 @@ class LayoutCheckerTest(SeleniumTestCase):
         for hint in ("Clipped hint", "Tiny box hint", "Inset hint"):
             self.assertNotIn(hint, covered)
 
+    def test_partly_clipped_text_and_controls_still_count(self):
+        # Clipped only in part, or clipped by a box that doesn't contain it, they still
+        # show, so the top bar painting over them is a fault: inset(50% 0 0 0) keeps the
+        # lower half; an absolute child of a tiny static overflow box escapes the box.
+        self.add('<div style="position:absolute;top:20px;left:80px;line-height:40px">'
+                 '<span style="position:absolute;white-space:nowrap;clip-path:inset(50% 0 0 0)">Lower half text</span>'
+                 '<button id="half-btn" style="position:absolute;left:200px;height:40px;clip-path:inset(50% 0 0 0)">'
+                 'Half button</button>'
+                 '<span style="position:absolute;left:360px;white-space:nowrap;clip:rect(20px, auto, auto, 0)">'
+                 'Rect clipped text</span>'
+                 '<div style="position:absolute;left:560px;width:1px;height:1px;overflow:hidden">'
+                 '<div style="width:1px;height:1px;overflow:hidden">'
+                 '<span style="position:absolute;top:0;left:0;white-space:nowrap">Escaped text</span></div></div>'
+                 '</div>')
+        covered = " ".join(check_layout(self.browser)["covered"])
+        for text in ('text "Lower half text"', 'button#half-btn', 'text "Rect clipped text"'):
+            self.assertIn(text, covered)
+        # The outer tiny box is the span's containing block, so that one does hide it ...
+        self.assertNotIn("Escaped text", covered)
+        # ... but a static tiny box alone doesn't.
+        self.add('<div style="position:absolute;top:20px;left:700px;line-height:40px">'
+                 '<div style="position:static;width:1px;height:1px;overflow:hidden">'
+                 '<span style="position:absolute;white-space:nowrap">Escaped text</span></div></div>')
+        self.assertIn('text "Escaped text"', " ".join(check_layout(self.browser)["covered"]))
+
     def test_expected_controls_missing_or_hidden(self):
         self.add('<button id="hidden-one" style="display:none">h</button>')
         self.assertEqual(check_layout(self.browser, ["#ok-btn", "#nope", "#hidden-one"])["missing"],
