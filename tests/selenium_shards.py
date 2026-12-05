@@ -15,6 +15,7 @@ tests/test_selenium_shards.py checks that the shards' labels select every
 Selenium test exactly once.
 """
 import argparse
+import contextlib
 import os
 import sys
 
@@ -98,18 +99,19 @@ def main(argv=None):
     a = p.parse_args(argv)
     if (a.shard is None) != (a.of is None):
         p.error("--shard and --of go together")
-    labels = shard_labels(a.shard, a.of) if a.shard else []
+    # Test modules may print when imported; keep stdout for the result only.
+    with contextlib.redirect_stdout(sys.stderr):
+        labels = shard_labels(a.shard, a.of) if a.shard else []
+        ids = suite_ids(labels) if (a.summary or a.ids) else []
     if a.summary:
         known = weights()
-        ids = suite_ids(labels)
         print(f"### Selenium shard {a.shard}/{a.of}: {len(labels)} modules, {len(ids)} tests\n")
         print("| module | weight (s) |\n|---|---|")
         for m in labels:
             w = known.get(m)
             print(f"| `{m}` | {w:g} |" if w is not None else f"| `{m}` | {DEFAULT_WEIGHT} (not in selenium_weights.py) |")
         return 0
-    out = suite_ids(labels) if a.ids else labels
-    print("\n".join(out) if a.ids else " ".join(out))
+    print("\n".join(ids) if a.ids else " ".join(labels))
     return 0
 
 

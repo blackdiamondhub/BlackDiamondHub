@@ -15,7 +15,6 @@ WEIGHTS = {
     "hub.tests.test_shared_ui_ui": 27,
     "hub.tests.test_alerts": 22,
     "BlackDiamondHub.tests": 20,
-    "hub_settings.test_apps_rebuild_ui": 15,
     "broker.tests.test_share_blob_selenium": 7,
     "hub_settings.test_manage_header_ui": 6,
     "hub_settings.test_apps_resources_ui": 4,
