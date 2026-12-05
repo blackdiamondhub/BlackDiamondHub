@@ -49,6 +49,12 @@
     .ap-uninstall p { margin: 0; }
     .ap-uninstall .hst-note { align-self: stretch; margin: 0; }
     .ap-purge { display: flex; align-items: center; gap: 10px; min-height: 48px; cursor: pointer; }
+    /* The whole row is the target, so the focus ring goes round the row, not the box. */
+    .ap-uninstall .ap-purge { align-self: stretch; padding: 0 10px; margin: 0 -10px; border-radius: 10px; }
+    @supports selector(:has(*)) {
+        .ap-purge input:focus-visible { outline: none; }
+        .ap-purge:has(input:focus-visible) { outline: 2px solid var(--acc2); outline-offset: 0; }
+    }
     .ap-purge input { width: 22px; height: 22px; accent-color: #f87171; }
     .ap-uninstall .bdh-hold { width: auto; max-width: 100%; }
     .ap-sub { color: var(--mut); font-size: 14px; }

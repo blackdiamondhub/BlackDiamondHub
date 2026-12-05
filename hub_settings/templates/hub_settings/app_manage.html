@@ -123,7 +123,7 @@
     <label class="ap-sub ap-purge"><input type="checkbox" name="purge"> Also delete its data</label>
     <p class="hst-note bad" id="ap-uninstall-err" role="alert" hidden></p>
     <button type="button" id="ap-uninstall-btn" data-bdh-hold data-hold-variant="compact" data-hold-tone="danger" data-hold-pending="Uninstalling…"
-            {% if app.busy %}disabled aria-label="{{ app.label }} is updating"{% else %}aria-label="Press and hold to uninstall {{ app.label }}"{% endif %}><span class="lbl">{% if app.busy %}{{ app.label }} is updating{% else %}Uninstall {{ app.label }}{% endif %}</span></button>
+            {% if app.busy %}disabled aria-label="{{ app.label }} is updating"{% else %}aria-label="Press and hold to uninstall {{ app.label }}"{% endif %}>{% if app.busy %}<span class="lbl">Updating</span><span class="sub">Try again in a minute.</span>{% else %}<span class="lbl">Uninstall {{ app.label }}</span>{% endif %}</button>
 </form>
 <script>
 (function () {
@@ -134,7 +134,8 @@
 document.addEventListener('DOMContentLoaded', function () {
     var btn = document.getElementById('ap-uninstall-btn'), form = document.getElementById('ap-uninstall');
     var err = document.getElementById('ap-uninstall-err');
-    var failed = { state: 'err', label: 'Not uninstalled', sub: 'Try again in a minute.' };
+    // A failure shows for 5 s, then the button is back to "Uninstall <App>" (the reason stays above it).
+    var failed = { state: 'err', label: 'Not uninstalled', sub: 'Try again in a minute.', reset: 5000 };
     window.bdh.hold(btn, function () {
         err.hidden = true;
         return fetch(form.action, {

@@ -142,6 +142,18 @@ class HomeEditUiTest(SeleniumTestCase):
     def js(self, script, *args):
         return self.browser.execute_script(script, *args)
 
+    def ax_name(self, element):
+        """The accessible name Chrome gives ``element`` (what a screen reader says)."""
+        self.js("arguments[0].setAttribute('data-ax-probe', '')", element)
+        try:
+            ref = self.browser.execute_cdp_cmd("Runtime.evaluate", {
+                "expression": "document.querySelector('[data-ax-probe]')"})["result"]["objectId"]
+            nodes = self.browser.execute_cdp_cmd("Accessibility.getPartialAXTree", {
+                "objectId": ref, "fetchRelatives": False})["nodes"]
+            return next(n for n in nodes if not n.get("ignored"))["name"]["value"]
+        finally:
+            self.js("arguments[0].removeAttribute('data-ax-probe')", element)
+
     def tiles(self):
         return self.browser.find_elements(By.CSS_SELECTOR, ".hub-pane:not([hidden]) a.hub-cell[data-tile-id]")
 
@@ -743,6 +755,22 @@ class HomeEditUiTest(SeleniumTestCase):
                     self.assertEqual(len(got[3]), 1, got[3])
                     self.assertIn(toast[0], got[3][0][0])
                     self.assertEqual(got[3][0][1], toast[1].format(n=name))
+                if state == "err":
+                    # A failure goes back to "Uninstall <App>" by itself, note and all, ready to retry.
+                    WebDriverWait(self.browser, 7, poll_frequency=0.1).until(
+                        lambda d: self.js(read, button)[0] == "idle")
+                    got = self.js(read, button)
+                    self.assertEqual(got[1:3], [f"Uninstall {name}", ""])
+                    self.assertTrue(got[4], "the keep-data note isn't back after a failure")
+                    self.assertTrue(button.is_enabled())
+                    self.assertEqual(self.ax_name(button), f"Press and hold to uninstall {name}")
+                else:
+                    # Uninstalled (data deleted or kept): the result shows briefly, then the panel
+                    # closes and the toast stays with the detail.
+                    WebDriverWait(self.browser, 2, poll_frequency=0.05).until(
+                        lambda d: not d.find_elements(By.CSS_SELECTOR, ".he-menu"))
+                    toasts = self.js("return [...document.querySelectorAll('.bdh-toast')].map(t => t.textContent.trim())")
+                    self.assertEqual(toasts, [toast[1].format(n=name)])
         # On a phone the menu is a bottom sheet: the failure's toast must not land on the hold,
         # so holding again right away retries.
         self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
@@ -781,9 +809,32 @@ class HomeEditUiTest(SeleniumTestCase):
         """)
         button, _note = self.uninstall_panel()
         WebDriverWait(self.browser, 3).until(lambda d: not button.is_enabled())
-        name = self.js("return arguments[0].getAttribute('aria-label')", button)
-        self.assertRegex(button.text.strip(), r"^\S.* is updating$")
-        self.assertEqual(name, button.text.strip())
+        got = self.js(read, button)
+        self.assertEqual(got[1:3], ["Updating", "Try again in a minute."])
+        self.assertRegex(self.ax_name(button), r"^\S.* is updating$")
+        self.assertEqual(self.ax_name(button), button.get_attribute("aria-label"))
+
+    @override_settings(HUB_PLUGINS=_full_homepage_plugins() + (SPEAKERS,))
+    def test_the_uninstall_hold_reads_uninstall_and_tells_screen_readers_to_hold(self):
+        # UX ruling: the button shows "Uninstall <App>" only; "Press and hold to uninstall <App>" is
+        # its accessible name, for screen readers, and nowhere on screen.
+        self.admin_home()
+        AppInstall.objects.create(app_id=SPEAKERS.id, runtime=AppInstall.CONTAINER, port=9150,
+                                  upstream="http://127.0.0.1:9250")
+        for width, height in ((1920, 1080), (390, 844)):
+            self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+                "width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
+            self.home()
+            WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
+            button, _note = self.uninstall_panel()
+            time.sleep(0.4)
+            self.assertRegex(button.text.strip(), r"^Uninstall \S")
+            name = button.text.strip()[len("Uninstall "):]
+            self.assertEqual(self.ax_name(button), f"Press and hold to uninstall {name}", width)
+            shown = self.js("return document.querySelector('.he-menu').innerText")
+            self.assertNotIn("hold", shown.lower(), f"{width}: a hold instruction is on screen")
+        self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+            "width": 1920, "height": 1080, "deviceScaleFactor": 1, "mobile": False})
 
     # --- nothing changes the draft while its save is out ---------------------------------
 

@@ -66,16 +66,22 @@ function stops(img) {
         return (g.match(/rgba?\\([^)]+\\)/g) || []).map(rgba);
     }).filter(function (l) { return l.length; });
 }
-var btn = arguments[0], lbl = btn.querySelector('.lbl') || btn;
+var btn = arguments[0], lbl = btn.querySelector('.lbl') || btn, sub = btn.querySelector('.sub');
 var fill = btn.querySelector('.bdh-hold-fill');
+// The sub line's colour with every opacity between it and the button folded into its alpha.
+function seen(el) {
+    var c = rgba(getComputedStyle(el).color);
+    for (var e = el; e && e !== btn.parentElement; e = e.parentElement) c[3] *= Number(getComputedStyle(e).opacity);
+    return c;
+}
 var layers = [];
 for (var n = btn; n && n.nodeType === 1; n = n.parentElement) {
     var s = getComputedStyle(n), bg = rgba(s.backgroundColor), imgs = stops(s.backgroundImage);
     if (bg[3] > 0 || imgs.length) layers.push({color: bg, images: imgs});
     if (bg[3] >= 1 || imgs.some(function (l) { return l.every(function (c) { return c[3] >= 1; }); })) break;
 }
-return {fg: rgba(getComputedStyle(lbl).color), fill: fill ? rgba(getComputedStyle(fill).backgroundColor) : null,
-        layers: layers};
+return {fg: seen(lbl), sub: sub && sub.textContent.trim() ? seen(sub) : null,
+        fill: fill ? rgba(getComputedStyle(fill).backgroundColor) : null, layers: layers};
 """
 # Pages whose hold can be shown under the home screen's night theme.
 NIGHT_PAGES = {"home_edit"}
@@ -284,34 +290,121 @@ class HoldCancelTests(SeleniumTestCase):
     def test_every_danger_hold_label_keeps_contrast_as_rendered(self):
         # ui-surfaces rule 11: a danger label keeps 4.5:1 over the surface it is drawn on and over
         # that surface plus the full red fill, measured in the browser (day, and night where the
-        # page has a night theme), so a new surface or theme can't slip under it.
+        # page has a night theme), so a new surface or theme can't slip under it. The same hold
+        # disabled because the app is busy ("Updating", "Try again in a minute.") keeps 4.5:1 too.
         def measure(btn):
             got = self.browser.execute_script(SURFACE, btn)
-            fg = got["fg"][:3]
-            fill = got["fill"]
-            self.assertIsNotNone(fill, "no fill element")
             self.assertTrue(got["layers"], f"no background found behind the hold: {got}")
             surfaces = _surfaces(got["layers"])
-            on_surface = min(_contrast(fg, s) for s in surfaces)
-            on_fill = min(_contrast(fg, _over(fill, s)) for s in surfaces)
-            return round(on_surface, 2), round(on_fill, 2), got
+            on_surface = min(_contrast(_over(got["fg"], s), s) for s in surfaces)
+            on_fill = (min(_contrast(_over(got["fg"], f), f) for f in (_over(got["fill"], s) for s in surfaces))
+                       if got["fill"] else None)
+            on_sub = min(_contrast(_over(got["sub"], s), s) for s in surfaces) if got["sub"] else None
+            return round(on_surface, 2), on_fill and round(on_fill, 2), on_sub and round(on_sub, 2), got
+
+        def themes_for(name):
+            return ("day", "night") if name in NIGHT_PAGES else ("day",)
+
+        def set_theme(theme):
+            self.browser.execute_script(
+                "document.body.classList.toggle('theme-night', arguments[0])", theme == "night")
 
         def check(name, path, selector, acted):
             btn, _x, _y, _ms = self.open(path, selector)
             self.assertEqual(btn.get_attribute("data-hold-tone"), "danger")
-            themes = ("day", "night") if name in NIGHT_PAGES else ("day",)
-            for theme in themes:
-                self.browser.execute_script(
-                    "document.body.classList.toggle('theme-night', arguments[0])", theme == "night")
-                on_surface, on_fill, got = measure(btn)
+            for theme in themes_for(name):
+                set_theme(theme)
+                on_surface, on_fill, _sub, got = measure(btn)
+                self.assertIsNotNone(got["fill"], "no fill element")
                 self.measured[f"{name}/{theme}"] = (on_surface, on_fill)
                 with self.subTest(theme=theme):
                     self.assertGreaterEqual(on_surface, 4.5, f"{name} {theme}: label over the surface {got}")
                     self.assertGreaterEqual(on_fill, 4.5, f"{name} {theme}: label over the full fill {got}")
+            # Busy: the same button, disabled, with the reason on two lines.
+            self.browser.execute_script(
+                "arguments[0].disabled = true; bdh.hold.label(arguments[0], 'Updating', 'Try again in a minute.')", btn)
+            for theme in themes_for(name):
+                set_theme(theme)
+                on_surface, _fill, on_sub, got = measure(btn)
+                self.measured[f"{name}/{theme}/busy"] = (on_surface, on_sub)
+                with self.subTest(theme=theme, state="busy"):
+                    self.assertIsNotNone(on_sub, f"{name}: the busy hold has no second line {got}")
+                    self.assertGreaterEqual(on_surface, 4.5, f"{name} {theme}: busy label {got}")
+                    self.assertGreaterEqual(on_sub, 4.5, f"{name} {theme}: busy second line {got}")
 
         self.measured = {}
         self.each_page(check)
-        print("\ndanger hold contrast (surface, full fill):", self.measured)
+        # The home screen's quick-controls popover header (.hub-pop-h), day and night, in the
+        # page's own popover (one is made with the page's classes when the test hub has no
+        # grouped quick actions to open).
+        self.browser.get(self.live_server_url + "/")
+        wait_for_paint(self.browser)
+        head = self.browser.execute_script("""
+            let pop = document.querySelector('.hub-pop');
+            if (!pop) { pop = document.createElement('div'); pop.className = 'hub-pop'; document.body.appendChild(pop); }
+            pop.textContent = '';
+            const h = document.createElement('div'); h.className = 'hub-pop-h'; h.textContent = 'Lights';
+            pop.appendChild(h); pop.hidden = false;
+            return h;
+        """)
+        for theme in ("day", "night"):
+            set_theme(theme)
+            on_surface, _fill, _sub, got = measure(head)
+            self.measured[f"hub-pop-h/{theme}"] = on_surface
+            with self.subTest(popover=theme):
+                self.assertGreaterEqual(on_surface, 4.5, f"popover header {theme}: {got}")
+        print("\nhold and popover contrast (surface, full fill or second line):", self.measured)
+
+    def test_the_also_delete_its_data_row_is_one_target(self):
+        # Settings -> Apps -> Manage: "Also delete its data" is a <label> round its checkbox, so the
+        # whole row (at least 48 px tall) is the target, tapping the words ticks the box, and the
+        # keyboard focus ring goes round the row.
+        path, _selector, _acted = self.case_manage()
+        self.prepare = None
+        b = self.browser
+        b.get(self.live_server_url + path)
+        wait_for_paint(b)
+        box = b.find_element(By.CSS_SELECTOR, '#ap-uninstall input[name="purge"]')
+        row = b.execute_script("return arguments[0].closest('label')", box)
+        self.assertIsNotNone(row, "the checkbox isn't inside a <label>")
+        self.assertEqual(row.text.strip(), "Also delete its data")
+        b.execute_script("arguments[0].scrollIntoView({block: 'center'})", row)
+        self.assertGreaterEqual(row.rect["height"], 48)
+        # Every point across the row (the box, the words, the space after them) is the row.
+        hits = b.execute_script("""
+            const r = arguments[0].getBoundingClientRect(), y = r.top + r.height / 2;
+            return [0.02, 0.3, 0.6, 0.98].map(f => {
+                const e = document.elementFromPoint(r.left + r.width * f, y);
+                return !!e && arguments[0].contains(e);
+            });
+        """, row)
+        self.assertEqual(hits, [True, True, True, True])
+        # A tap on the words ticks it, a second unticks it.
+        words = b.execute_script("""
+            const t = [...arguments[0].childNodes].find(n => n.nodeType === 3 && n.textContent.trim());
+            const range = document.createRange(); range.selectNodeContents(t);
+            const r = range.getBoundingClientRect();
+            return [r.left + r.width / 2, r.top + r.height / 2];
+        """, row)
+        self.set_touch(True)
+        for want in (True, False):
+            self.touch("touchStart", *words)
+            self.touch("touchEnd")
+            WebDriverWait(b, 2).until(lambda d: box.is_selected() == want)
+        self.set_touch(False)
+        # Keyboard focus: the ring is on the row, not on the box.
+        from selenium.webdriver.common.keys import Keys
+
+        b.execute_script("arguments[0].focus()", box)
+        ActionChains(b).key_down(Keys.SHIFT).send_keys(Keys.TAB).key_up(Keys.SHIFT).send_keys(Keys.TAB).perform()
+        self.assertTrue(b.execute_script("return document.activeElement === arguments[0]", box))
+        ring = b.execute_script("""
+            const s = getComputedStyle(arguments[0]), i = getComputedStyle(arguments[1]);
+            return [s.outlineStyle, parseFloat(s.outlineWidth), i.outlineStyle];
+        """, row, box)
+        self.assertEqual(ring[0], "solid", f"no focus ring on the row: {ring}")
+        self.assertGreaterEqual(ring[1], 2)
+        self.assertEqual(ring[2], "none", "a second ring on the box")
 
     def test_a_full_hold_acts(self):
         # The control: the same press, held to the end, does act.

@@ -143,7 +143,9 @@ class AppsPageTests(SupervisorMixin, CatalogTestCase, TestCase):
         jobs._jobs["hello"] = {"label": "Restarting", "state": jobs.RUNNING, "error": "", "ended": 0.0, "info": {}}
         manage = self.client.get(reverse("hub_settings_app_manage", args=["hello"]))
         self.assertContains(manage, 'disabled aria-label="Hello is updating"')
-        self.assertContains(manage, '<span class="lbl">Hello is updating</span>', html=False)
+        # Short on the button (one line in the compact hold), the full name for screen readers.
+        self.assertContains(manage, '<span class="lbl">Updating</span><span class="sub">Try again in a minute.</span>',
+                            html=False)
 
     def test_uninstall_answers_json_for_the_hold(self):
         self.install(perm=["alerts"])

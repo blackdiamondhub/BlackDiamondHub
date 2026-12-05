@@ -645,7 +645,8 @@
                 timed(CFG.uninstall_url.replace('__app__', encodeURIComponent(app.plugin)), { method: 'GET' }, 5000)
                     .then(function (res) {
                         if (res.status === 200 && res.d.busy && menu && menu.hold === view && !unJobs[app.plugin]) {
-                            bdh.hold.label(btn, app.name + ' is updating');
+                            // Short on the button (it would wrap at 28 px); the full name for screen readers.
+                            bdh.hold.label(btn, 'Updating', 'Try again in a minute.');
                             btn.setAttribute('aria-label', app.name + ' is updating');
                             btn.disabled = true;
                         }
@@ -717,6 +718,10 @@
     // Uninstalls in progress, per app, outside any panel: closing the menu and
     // opening it again shows the same uninstall, never starts a second one.
     var unJobs = {};
+    // A result shows this long before the panel closes (ok, or uninstalled with the data kept).
+    var RESULT_MS = 600;
+    // A failure shows this long, then the button is back to "Uninstall <App>" with the note.
+    var ERR_RESET_MS = 5000;
     function unView(job) {
         // The panel showing this uninstall now, if one is open.
         var v = job.view;
@@ -737,7 +742,7 @@
         function failed(sub, text) {
             toast(text, { tone: 'error', ms: 8000 });
             var v = unView(job);
-            if (v) unShow(v, 'err', { label: 'Not uninstalled', sub: sub, reset: 0 });
+            if (v) unShow(v, 'err', { label: 'Not uninstalled', sub: sub, reset: ERR_RESET_MS });
         }
         var url = CFG.uninstall_url.replace('__app__', encodeURIComponent(app.plugin));
         timed(url, { method: 'POST', headers: { 'X-CSRFToken': cookie('csrftoken') } }, 180000).then(function (res) {
@@ -751,14 +756,15 @@
                     unShow(v, purged ? 'ok' : 'maybe', purged ? { label: 'Uninstalled', reset: 0 }
                         : { label: 'Uninstalled', sub: 'Its data is still on the hub', reset: 0 });
                 }
-                setTimeout(function () { if (unView(job)) closeMenu(); fade(cell); }, purged ? 600 : 1500);
+                // Both results show briefly, then the panel closes; the toast stays with the detail.
+                setTimeout(function () { if (unView(job)) closeMenu(); fade(cell); }, RESULT_MS);
                 if (purged) toast(app.name + ' uninstalled', { tone: 'success' });
                 else toast(app.name + ' was uninstalled, but its data couldn\u2019t be deleted, so it\u2019s still on the hub.', { tone: 'warning', ms: 10000 });
                 return;
             }
             if (res.status === 403 && d.code === 'not_staff') { demote(); return; }
             if (res.status === 409 && d.code === 'busy') {
-                if (v) unShow(v, 'err', { label: 'Not uninstalled', sub: 'It\u2019s updating. Try again soon.', reset: 0 });
+                if (v) unShow(v, 'err', { label: 'Not uninstalled', sub: 'It\u2019s updating. Try again soon.', reset: ERR_RESET_MS });
                 return;
             }
             if (res.status === 404) failed('It isn\u2019t installed any more.', 'Couldn\u2019t uninstall ' + app.name + '. It isn\u2019t installed any more.');

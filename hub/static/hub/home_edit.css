@@ -42,7 +42,8 @@ body.hub-editing.he-saving .hub-pane .hub-cell[data-tile-id][data-size] { cursor
 /* The hold (bdh/hold.js, bar, danger) is last in the panel. The menu is dark in
    both themes, so the label is the pale red that keeps 4.5:1 over the fill
    (hub/tests/test_holds.py). */
-.he-menu { --bdh-hold-danger-fg: #ff9a9a; --bdh-hold-danger-fill: rgba(248, 113, 113, .22); }
+.he-menu { --bdh-hold-danger-fg: #ff9a9a; --bdh-hold-danger-fill: rgba(248, 113, 113, .22); --bdh-hold-muted: #8fa3bd; }
+body.theme-night .he-menu { --bdh-hold-muted: #a28f74; }
 /* 16 px: clear of the keep-data link's 48 px touch area (12 px past its line), so a tap just
    under the link never lands on the hold. */
 .he-un .bdh-hold { margin-top: 16px; }
