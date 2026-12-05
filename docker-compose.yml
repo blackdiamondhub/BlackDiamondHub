@@ -81,7 +81,10 @@ services:
     # the bdh-gateway container, bdh-* networks and the bdh-app-* containers and
     # volumes itself (don't add those here or to watchtower). The cameras app's
     # go2rtc runs as one of its companions, not as a service here.
-    image: ghcr.io/blackdiamondhub/bdh-supervisor:latest
+    # BDH_SUPERVISOR_TAG pins a site to one build (sha-<full commit sha>) while a new
+    # supervisor soaks at the other site; unset means :latest. Watchtower
+    # follows whatever tag is pinned, so a sha tag never moves.
+    image: ghcr.io/blackdiamondhub/bdh-supervisor:${BDH_SUPERVISOR_TAG:-latest}
     container_name: bdh-supervisor
     labels:
       # Watchtower updates only labelled containers (WATCHTOWER_LABEL_ENABLE).
