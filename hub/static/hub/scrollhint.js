@@ -102,6 +102,13 @@
     // found node by node; these have no text of their own to find (icons, inputs).
     var TARGET = 'a[href], button, input, select, textarea, summary, label, img, svg, [role=button], '
         + '[role=switch], [role=checkbox], [role=link], [role=listitem], li, tr, .hst-row, .hst-app';
+    // What you can tap or type in. It is content wherever it is, and so is
+    // anything inside it (an icon in a button): this check comes before any
+    // decorative one (see decor() below).
+    var CONTROL = 'a[href], button, summary, input, select, textarea, label, [role=button], [role=link], '
+        + '[role=menuitem], [role=tab], [role=checkbox], [role=switch], [tabindex]:not([tabindex="-1"]), '
+        + '[onclick], [contenteditable]:not([contenteditable="false"])';
+    var GRAPHIC = 'svg, img, canvas, picture';
     var GUTTER = 64, MIN_BAND = 32, PAD = 6;
     // Phones: a row cut off by the screen edge is cue enough, and there is no room beside it.
     var PHONE = window.matchMedia ? window.matchMedia('(max-width: 600px)') : { matches: false };
@@ -135,11 +142,46 @@
         return cs.visibility !== 'hidden' && cs.display !== 'none';
     }
 
+    // True if n or an ancestor below scope is a control.
+    function inControl(n, scope) {
+        var c = n.closest(CONTROL);
+        return !!c && c !== scope && scope.contains(c);
+    }
+
+    // True if a holds nothing to read or tap: no control in or around it, and
+    // either a graphic itself or a box with no visible text inside.
+    function graphicOnly(a) {
+        if (a.matches(CONTROL) || a.querySelector(CONTROL)) return false;
+        if (a.matches(GRAPHIC)) return true;
+        var t = document.createTreeWalker(a, NodeFilter.SHOW_TEXT);
+        for (var x = t.nextNode(); x; x = t.nextNode()) {
+            if (/\S/.test(x.nodeValue) && x.parentElement && visible(x.parentElement)) return false;
+        }
+        return true;
+    }
+
+    // True if n lies in decorative art: a layer that is aria-hidden or, when the
+    // page scrolls, position:fixed, and that is graphic-only. Art pinned along
+    // the bottom (e.g. a mountain silhouette) would otherwise leave the hint
+    // nowhere to go. Neither mark alone makes a layer art: text and controls in
+    // a fixed footer or under aria-hidden still count, as content always does.
+    function decor(n, scope, page, memo) {
+        if (!n || n === scope || n === document.body) return false;
+        var k = memo.get(n);
+        if (k !== undefined) return k;
+        var layer = n.getAttribute('aria-hidden') === 'true'
+            || (page && getComputedStyle(n).position === 'fixed');
+        k = (layer && graphicOnly(n)) || decor(n.parentElement, scope, page, memo);
+        memo.set(n, k);
+        return k;
+    }
+
     // What lies in the band: content (text, controls, rows) and, for choosing a
     // gutter, cards (boxes with a background or border narrower than the scroller).
+    // Decorative art (decor() above) is neither. Text is never art.
     function contents(el, box) {
-        var scope = isPage(el) ? document.body : el, wide = (box.right - box.left) * 0.9;
-        var memo = new Map(), content = [], cards = [];
+        var page = isPage(el), scope = page ? document.body : el, wide = (box.right - box.left) * 0.9;
+        var memo = new Map(), art = new Map(), content = [], cards = [];
         var walk = document.createTreeWalker(scope, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
             acceptNode: function (n) {
                 return n.nodeType === 1 && n.classList.contains('hub-scroll-hint')
@@ -165,6 +207,9 @@
             if (!visible(n)) continue;
             var cb = clipped(n, r, scope, memo);
             if (!cb || !inBand(cb, box)) continue;
+            // Controls first: an icon-only button or summary is never art.
+            if (inControl(n, scope)) { content.push(cb); continue; }
+            if (decor(n, scope, page, art)) continue;
             if (n.matches(TARGET)) { content.push(cb); continue; }
             if (r.width < wide) {
                 var cs = getComputedStyle(n);
