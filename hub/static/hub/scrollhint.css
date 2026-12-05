@@ -17,5 +17,7 @@
 }
 .hub-scroll-hint.small { padding-bottom: 6px; }
 .hub-scroll-hint.small i { font-size: 18px; }
+/* Beside the content (scrollhint.js fit()): just the chevron, no fade. */
+.hub-scroll-hint.gutter { background: none; }
 @keyframes hub-scroll-bounce { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-8px); } }
 @media (prefers-reduced-motion: reduce) { .hub-scroll-hint i { animation: none; } }

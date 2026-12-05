@@ -613,14 +613,19 @@ class UXHomeTests(SurfaceTestCase):
             with self.subTest(name):
                 self.assertEqual(words(html), {"alexa"})
         self.assertIn("Listening for “Alexa”", pages()["guest home"])
-        self.assertIn("Turn the “Alexa” assistant on or off", pages()["settings"])
+        # Phones hide the "Listening for" line, so the switch's label names the word too.
+        self.assertIn('aria-label="Voice assistant on, listening for “Alexa”. Tap to turn it off"', pages()["guest home"])
+        self.assertIn('data-wake="Alexa"', pages()["guest home"])
+        # The word is what it listens for, not the assistant's name.
+        self.assertIn("Turn the voice assistant on or off. Off, it stops listening for “Alexa”.", pages()["settings"])
 
         AppSetting.objects.update_or_create(app_id="voice", key="wake_word", defaults={"value": "nonsense"})
         for name, html in pages().items():
             with self.subTest(f"{name}, unreadable"):
                 self.assertEqual(words(html), set())
         self.assertIn('<small class="va-on">Listening</small>', pages()["guest home"])
-        self.assertIn("Turn the assistant on or off", pages()["settings"])
+        self.assertIn('aria-label="Voice assistant on. Tap to turn it off"', pages()["guest home"])
+        self.assertIn("Turn the voice assistant on or off. Off, it stops listening for its wake word.", pages()["settings"])
 
 
 class UXQuickActionsTests(SurfaceTestCase):
