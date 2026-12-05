@@ -12,10 +12,11 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.contrib import messages
-from django.http import Http404, JsonResponse
-from django.shortcuts import redirect
+from django.http import Http404, HttpResponseBadRequest, JsonResponse
+from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.html import format_html
 from django.views.decorators.http import require_POST
 
 from broker import catalog, contracts, grants, jobs, leases, names, services, shares, supervisor
@@ -295,6 +296,16 @@ def _tabs(active):
             {"label": "Store", "url": reverse("hub_settings_store"), "on": active == "store"}]
 
 
+def _leftover_card(data):
+    """The Leftover data card: None (not shown), or its status and rows with names and icons."""
+    listing = services.leftover_data()
+    if listing.status == "hidden" or (listing.status == "ok" and not listing.rows):
+        return None
+    rows = [{**r, "label": names.app_name(r["app_id"], data=data), "img": names.app_icon(r["app_id"], data=data),
+             "url": reverse("hub_settings_leftover_delete", args=[r["app_id"]])} for r in listing.rows]
+    return {"status": listing.status, "rows": rows}
+
+
 @staff_page
 def installed(request):
     data = _catalog()
@@ -304,12 +315,22 @@ def installed(request):
     approval = [r for r in rows if r["update"] and r["approval"]]
     return _render(request, "hub_settings/apps.html", "apps",
                    tabs=_tabs("installed"), rows=[r for r in rows if r not in approval],
-                   approval=approval, builtin=builtin,
+                   approval=approval, builtin=builtin, leftover_error={"status": "error"},
+                   leftover_checking={"status": "checking"},
                    total=len(rows) + len(builtin), resources=resources.snapshot(records),
                    updates=sum(1 for r in rows if r["update"] and not r["approval"]),
                    busy=any(r["busy"] for r in rows) or jobs.running("*"),
                    enabled=supervisor.enabled(), catalog_ok=data is not None,
                    data_unconfirmed=request.GET.get("data_unconfirmed", "")[:80])
+
+
+@staff_page
+def leftover(request):
+    """The Leftover data card, fetched by the Apps page after it loads (the page itself never
+    waits on the app manager). Empty when there is nothing to show."""
+    response = render(request, "hub_settings/_leftover_card.html", {"leftover": _leftover_card(_catalog())})
+    response["X-Leftover-Card"] = "1"  # the page inserts only this, never a sign-in page it was sent to
+    return response
 
 
 @staff_page
@@ -744,9 +765,15 @@ def manage_uninstall(request, app_id):
         messages.error(request, text)
         return _back(app_id)
     purged = isinstance(result, dict) and bool(result.get("purged_data"))
+    # Data that stayed is pointed at Leftover data only when that card lists it now.
+    leftover = not purged and services.leftover_row(app_id) is not None
     if purge and not purged:
         # Uninstalled, but the data asked to go with it is still on the hub: say so.
-        messages.warning(request, f"{_app_name(record)} was uninstalled, but its data couldn\u2019t be deleted, so it\u2019s still on the hub.")
+        text = f"{_app_name(record)} was uninstalled, but its data couldn\u2019t be deleted, so it\u2019s still on the hub."
+        messages.warning(request, format_html("{} You can delete it under {}.", text, _leftover_link())
+                         if leftover else text)
+    elif leftover:
+        messages.success(request, format_html("Uninstalled. Its data is kept under {}.", _leftover_link()))
     else:
         messages.success(request, "Uninstalled.")
     if as_json:
@@ -756,6 +783,50 @@ def manage_uninstall(request, app_id):
 
 def _update_all():
     services.update_all()
+
+
+def _leftover_link(text="Leftover data"):
+    """A link to the Leftover data card, for a message (48 px tall, like any other target)."""
+    return format_html('<a class="ap-msg-link" href="{}#leftover-data">{}</a>', reverse("hub_settings_apps"), text)
+
+
+# What a Leftover data delete says (level, text; {} is the app's name). UX-approved copy.
+LEFTOVER_MESSAGES = {
+    "deleted": (messages.SUCCESS, "{} data deleted."),
+    "already_gone": (messages.SUCCESS, "{} data was already gone."),
+    "busy": (messages.WARNING, "{} is being installed or updated, so its data wasn\u2019t deleted. "
+                               "Try again when it\u2019s finished."),
+    "partial": (messages.WARNING, "Only some of {} data was deleted. The rest is still on the hub. "
+                                  "Delete it again to finish."),
+    "unknown": (messages.WARNING, "The hub couldn\u2019t confirm whether {} data was deleted. "
+                                  "Wait a minute, then {}."),
+    "changed": (messages.WARNING, "Nothing was deleted. {} data changed after this page opened. "
+                                  "Look at the list again, then delete it if you still want to."),
+    "installed": (messages.WARNING, "{} is installed again, so its data is in use. Nothing was deleted."),
+    "in_use": (messages.ERROR, "Couldn\u2019t delete {} data, so it\u2019s still on the hub. "
+                               "Something on the hub is still using it."),
+    "failed": (messages.ERROR, "Couldn\u2019t delete {} data, so it\u2019s still on the hub. "
+                               "Try again, or check the hub log."),
+    "unreachable": (messages.ERROR, "Couldn\u2019t delete {} data, so it\u2019s still on the hub. "
+                                    "The hub couldn\u2019t reach its app manager. Try again in a minute."),
+    "unsupported": (messages.ERROR, "Couldn\u2019t delete {} data. This hub can\u2019t do that yet."),
+}
+
+
+@staff_page
+@require_POST
+def leftover_delete(request, app_id):
+    """Settings → Apps → Leftover data: delete what an uninstalled app left, as the page listed it."""
+    generation = request.POST.get("generation", "")
+    if not services.APP_ID_RE.fullmatch(app_id) or not services.GENERATION_RE.fullmatch(generation):
+        return HttpResponseBadRequest("Not an app or not a listed generation.")
+    result = services.delete_data(app_id, generation, by=request.user.get_username())
+    level, text = LEFTOVER_MESSAGES[result.outcome]
+    name = names.app_name(app_id, data=_catalog())
+    # Shown with the card (not at the top), so the page comes back to both.
+    messages.add_message(request, level, format_html(text, name, _leftover_link("check again"))
+                         if result.outcome == "unknown" else text.format(name), extra_tags="leftover")
+    return redirect(reverse("hub_settings_apps") + "#leftover-data")
 
 
 @staff_page

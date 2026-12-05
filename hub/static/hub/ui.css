@@ -23,7 +23,7 @@
     font: inherit; font-weight: 700; color: #5ba4e6; background: rgba(255, 255, 255, .06);
 }
 .bdh-toast.tone-success .bdh-toast-act, .bdh-toast.tone-warning .bdh-toast-act,
-.bdh-toast.tone-error .bdh-toast-act { color: #fff; background: rgba(0, 0, 0, .18); text-decoration: underline; }
+.bdh-toast.tone-error .bdh-toast-act { color: #fff; background: rgba(0, 0, 0, .18); }
 body.theme-night .bdh-toast.tone-info { color: #f5e6d3; background: #1e160e; border-color: #4a3826; }
 body.theme-night .bdh-toast.tone-info .bdh-toast-act { color: #f2a65a; }
 
@@ -75,6 +75,10 @@ body.theme-night .bdh-sheet-btn.is-primary { color: #1d1204; background: #f2a65a
     .bdh-toasts { bottom: calc(16px + var(--bdh-toast-lift, 0px)); width: calc(100vw - 24px); }
     .bdh-toast { width: 100%; font-size: 17px; min-height: 52px; padding-left: 16px; }
     .bdh-toast-act { min-width: 72px; min-height: 48px; }
+    /* An action that is a destination, not a word: under the text, full width. */
+    .bdh-toast.act-below { flex-wrap: wrap; row-gap: 4px; padding-right: 16px; padding-bottom: 12px; }
+    .bdh-toast.act-below .bdh-toast-text { flex: 1 1 0; min-width: 0; }
+    .bdh-toast.act-below .bdh-toast-act { flex: 1 0 100%; }
     .bdh-sheet-scrim { align-items: flex-end; padding: 0; }
     .bdh-sheet { border-radius: 22px 22px 0 0; padding: 22px 18px calc(18px + env(safe-area-inset-bottom)); }
     .bdh-sheet h2 { font-size: 22px; }

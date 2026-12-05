@@ -91,7 +91,8 @@ The hub has a Model Context Protocol server for Copilot CLI and other MCP client
 ## CI/CD
 
 - **Test workflow** (`tests.yml`): Runs on every push/PR
-  - Three jobs: `unit-tests` (excludes selenium tag), `selenium-tests` (selenium tag only, with retry via nick-fields/retry), and `image-smoke-test` (builds the Docker image, boots it against Postgres 16 and checks backup, migrate, health, pages and static files)
+  - Jobs: `unit-tests` (excludes selenium tag), `site-smoke`, the Selenium suite, `image-smoke-test` (builds the Docker image, boots it against Postgres 16 and checks backup, migrate, health, pages and static files) and `stack-e2e`
+  - The Selenium suite (selenium tag only, no retries) runs as three parallel shards, `selenium-1..3` (`selenium-shard.yml`), split by test module by `tests/selenium_shards.py` with the per-module seconds in `tests/selenium_weights.py`; refresh a weight from a shard job's summary when a module grows. The required check `selenium-tests` passes only when every shard succeeded. `tests/test_selenium_shards.py` (in `unit-tests`) checks the shards run every Selenium test exactly once
   - Test jobs run on `ubuntu-22.04` with a PostgreSQL service container
   - Selenium tests use headless Chrome with shared helpers in `tests/selenium_helpers.py`
 - **Docker publish workflow** (`docker-publish.yml`): Runs on push to `main`
@@ -103,7 +104,7 @@ The hub has a Model Context Protocol server for Copilot CLI and other MCP client
 - **All changes must go into a feature branch** — never commit directly to `main`
 - **Only I (the user) merge PRs to main** — Copilot should push branches and may suggest creating a PR, but should not merge
 - Branch naming: `feature/description`, `fix/description`
-- `main` branch has protection rules: require PR, require status checks (unit-tests, selenium-tests), no force push, no deletion
+- `main` branch has protection rules: require PR, require status checks (unit-tests, selenium-tests, image-smoke-test, stack-e2e), no force push, no deletion
 
 ## Pull Requests
 
