@@ -1134,6 +1134,126 @@ class HomeEditUiTest(SeleniumTestCase):
         self.press(button, 1.9)
         WebDriverWait(self.browser, 3).until(lambda d: posts() == 1, "a press straight away was dropped")
 
+    @override_settings(HUB_PLUGINS=_full_homepage_plugins() + (SPEAKERS,))
+    def test_a_press_that_began_before_the_hold_was_ready_never_starts_it(self):
+        # The race the old hub hold's 300 ms arming covered, for a finger and a mouse. A press
+        # that went down before the hold could take it never starts it, however long it then
+        # stays on the button:
+        #   opened under it  - down on the "Uninstall app" row, the panel opens under the press;
+        #   from elsewhere   - down on the panel's text, then slid onto the button;
+        #   enabled under it - down on the button while it's disabled, then it's enabled.
+        # Nothing is posted and the real endpoint is never called. A new full press of the same
+        # kind straight after reaches it exactly once.
+        from unittest.mock import patch
+
+        self.admin_home()
+        AppInstall.objects.create(app_id=SPEAKERS.id, runtime=AppInstall.CONTAINER, port=9150,
+                                  upstream="http://127.0.0.1:9250")
+        # Counts what the page posts, and passes it on to the hub untouched.
+        count = """
+            window.__posts = [];
+            const f = window.fetch;
+            window.fetch = function (url, opts) {
+                if (opts && String(opts.method || '').toUpperCase() === 'POST') window.__posts.push(String(url));
+                return f.apply(this, arguments);
+            };
+        """
+        posts = lambda: self.js("return window.__posts.filter(u => u.includes('/uninstall/')).length")  # noqa: E731
+        centre = "const r = arguments[0].getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2];"
+        # Something in the open panel that isn't the hold or a control.
+        elsewhere = """
+            const menu = document.querySelector('.he-menu'), btn = menu.querySelector('.bdh-hold');
+            return [...menu.querySelectorAll('*')].find(e => !e.closest('.bdh-hold, button, a, input, label')
+                && !e.contains(btn) && e.getBoundingClientRect().height >= 12 && e.textContent.trim());
+        """
+
+        def mouse(kind, x, y):
+            self.browser.execute_cdp_cmd("Input.dispatchMouseEvent", {
+                "type": kind, "x": x, "y": y, "button": "left", "buttons": 0 if kind == "mouseReleased" else 1,
+                "clickCount": 1})
+
+        def down(kind, x, y):
+            if kind == "touch":
+                self.touch("touchStart", x, y)
+            else:
+                mouse("mousePressed", x, y)
+
+        def move(kind, x, y):
+            if kind == "touch":
+                self.touch("touchMove", x, y)
+            else:
+                mouse("mouseMoved", x, y)
+
+        def up(kind, x, y):
+            if kind == "touch":
+                self.touch("touchEnd")
+            else:
+                mouse("mouseReleased", x, y)
+
+        def open_menu():
+            self.home()
+            WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!window.hubEdit"))
+            self.js(count)
+            self.hold(next(c for c in self.tiles() if c.get_attribute("data-plugin") == SPEAKERS.id))
+            return next(r for r in self.menu_rows() if r.text.strip() == "Uninstall app")
+
+        def panel_button():
+            return WebDriverWait(self.browser, 5).until(lambda d: d.find_elements(By.CSS_SELECTOR, ".he-menu .bdh-hold"))[0]
+
+        def slide(kind, x, y, button):
+            bx, by = self.js(centre, button)
+            move(kind, (x + bx) / 2, (y + by) / 2)
+            move(kind, bx, by)
+            return bx, by
+
+        with patch("hub_settings.apps_views.uninstall_app", return_value={"purged_data": True}) as endpoint:
+            for kind in ("mouse", "touch"):
+                if kind == "touch":
+                    self.browser.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5})
+                    self.addCleanup(self.browser.execute_cdp_cmd, "Emulation.setTouchEmulationEnabled", {"enabled": False})
+                for case in ("opened under it", "from elsewhere", "enabled under it"):
+                    with self.subTest(kind=kind, case=case):
+                        row = open_menu()
+                        if case == "opened under it":
+                            x, y = self.js(centre, row)
+                            down(kind, x, y)
+                            self.js("arguments[0].click()", row)  # the panel opens while the press is still down
+                            bx, by = slide(kind, x, y, panel_button())
+                        elif case == "from elsewhere":
+                            self.js("arguments[0].click()", row)
+                            button = panel_button()
+                            x, y = self.js(centre, self.js(elsewhere))
+                            down(kind, x, y)
+                            bx, by = slide(kind, x, y, button)
+                        else:
+                            self.js("arguments[0].click()", row)
+                            button = panel_button()
+                            self.js("arguments[0].disabled = true", button)
+                            bx, by = self.js(centre, button)
+                            down(kind, bx, by)
+                            time.sleep(0.2)
+                            self.js("arguments[0].disabled = false", button)
+                        button = panel_button()
+                        time.sleep(2.0)
+                        held = [posts(), button.get_attribute("data-hold")]
+                        up(kind, bx, by)
+                        time.sleep(0.3)
+                        self.assertEqual(held, [0, "idle"], f"a {kind} press {case} started the hold")
+                        self.assertEqual(posts(), 0)
+                        self.assertEqual(endpoint.call_count, 0, f"a {kind} press {case} reached the endpoint")
+                with self.subTest(kind=kind, case="a new full press"):
+                    # A new press of the same kind, straight away, is a hold: one POST, one call.
+                    row = open_menu()
+                    self.js("arguments[0].click()", row)
+                    bx, by = self.js(centre, panel_button())
+                    down(kind, bx, by)
+                    time.sleep(1.9)
+                    up(kind, bx, by)
+                    WebDriverWait(self.browser, 5).until(lambda d: endpoint.call_count >= 1, f"a new {kind} press was dropped")
+                    time.sleep(0.5)
+                    self.assertEqual((posts(), endpoint.call_count), (1, 1))
+                    endpoint.reset_mock()
+
     # --- an answer that never finishes arriving is not an answer -----------------------------
 
     def test_a_save_whose_body_never_arrives_is_checked_not_adopted(self):
