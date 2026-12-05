@@ -258,7 +258,7 @@ def adopt(app_id, token=None):
     :class:`Lost`), and it gets a new token, so the handoff can't be adopted
     twice and the caller that handed it off can't write any more. Without a
     token (finishing an install the hub lost track of) this is a plain
-    :func:`acquire`, which waits for any live lease.
+    :func:`acquire`, which raises :class:`Busy` while any lease is live.
     """
     from .models import AppLease
 

@@ -472,8 +472,10 @@ def finish(app_id, attempt=None, timeout=INSTALL_TIMEOUT, lease_token=None):
     ``attempt`` is the install attempt the caller started; when the app has
     been reinstalled or updated since, this does nothing.
 
-    Adopts the lease that install/update handed off (``lease_token``; without
-    one, takes it like an install would). Every way the lease can go to
+    Adopts the lease that install/update handed off (``lease_token``). Without
+    one it takes the lease like an install would, which is :class:`Busy` while
+    a handoff or any other lease is live, so a ``wait=False`` caller must pass
+    the token it was given. Every way the lease can go to
     someone else (the handoff was taken over, a live lease is in the way, it
     was taken over while finishing) ends in :func:`_lease_went`: SUPERSEDED
     when a newer attempt is confirmed, quietly when the app is gone, the lease

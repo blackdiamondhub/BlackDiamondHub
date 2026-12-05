@@ -12,10 +12,12 @@ GRANTS = {
 }
 VERSIONS = {"e2e_store": "1.0.0"}
 
-for app_id, grants in GRANTS.items():
-    services.install(app_id, VERSIONS.get(app_id), permissions=grants, wait=False)
-for app_id in GRANTS:
-    record = services.finish(app_id, timeout=180)
+records = {app_id: services.install(app_id, VERSIONS.get(app_id), permissions=grants, wait=False)
+           for app_id, grants in GRANTS.items()}
+for app_id, started in records.items():
+    # Finish with the lease the install handed off; without it the live
+    # handoff is Busy.
+    record = services.finish(app_id, started.install_attempt, timeout=180, lease_token=started.lease_token)
     print(app_id, record.version, "port", record.port, "granted", sorted(record.grants))
 missing = [a for a in GRANTS if not AppInstall.objects.get(app_id=a).manifest]
 if missing:

@@ -615,3 +615,35 @@ class LeaseBeatTests(SupervisorMixin, CatalogTestCase, TransactionTestCase):
         # So it goes stale and, with the supervisor idle, can be taken over.
         self.assertFalse(leases.busy("hello"))
         leases.acquire("hello", "uninstall").release()
+
+
+class FinishCallerTests(TestCase):
+    """Every caller outside the unit tests finishes with the lease it was handed.
+
+    ``install``/``update_to`` with ``wait=False`` hand off a live lease; a
+    ``finish`` without that token is Busy until the handoff goes stale, which
+    once broke the stack tests' install script.
+    """
+
+    def test_no_caller_finishes_without_the_handed_off_lease(self):
+        import ast
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[2]
+        bare = []
+        for path in root.rglob("*.py"):
+            rel = path.relative_to(root)
+            if {".venv", "node_modules", ".work"} & set(rel.parts):
+                continue
+            if "tests" in rel.parts[:-1] and rel.name.startswith("test_"):
+                continue  # unit tests call it bare on purpose, to test the refusal
+            source = path.read_text(encoding="utf-8", errors="replace")
+            if "finish(" not in source:
+                continue
+            for node in ast.walk(ast.parse(source)):
+                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and node.func.attr == "finish"
+                        and isinstance(node.func.value, ast.Name) and node.func.value.id == "services"
+                        and not any(k.arg == "lease_token" for k in node.keywords)):
+                    bare.append(f"{rel}:{node.lineno}")
+        self.assertEqual(bare, [], "services.finish() without lease_token=")
