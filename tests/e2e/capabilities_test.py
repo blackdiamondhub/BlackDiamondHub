@@ -11,6 +11,7 @@ import base64
 import io
 import json
 import re
+import subprocess
 import time
 import uuid
 from urllib.parse import unquote
@@ -30,6 +31,44 @@ pytestmark = pytest.mark.skipif(ENV.get("SUITE") != "caps", reason="needs the ca
 
 START = time.time()
 NONCE = uuid.uuid4().hex[:8]
+SUPERVISOR_CONTAINER = "bdh-e2e-supervisor"
+
+
+def idle_stops(since=None):
+    """The supervisor's idle-stop lines, since ``since`` (default: since it started,
+    i.e. the whole run on a fresh caps stack). Fails the test if the log can't be read."""
+    cmd = ["docker", "logs", *(["--since", f"{since:.3f}"] if since else []), SUPERVISOR_CONTAINER]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"can't read the supervisor log: {' '.join(cmd)} timed out")
+    if proc.returncode != 0:
+        pytest.fail(f"can't read the supervisor log: {' '.join(cmd)} exited {proc.returncode}: "
+                    f"{proc.stderr.strip()[:300]}")
+    # The supervisor logs to stderr; docker logs keeps the container's streams apart.
+    return [line for line in (proc.stdout + proc.stderr).splitlines() if "idle; stopping" in line]
+
+
+# Tests here stop apps themselves; the supervisor must not (run_stack.sh). An idle stop
+# lands whenever its timer says, and a container leaving its bridge is a host network
+# change: Chrome, on this host, fails requests still waiting for a connection, so a
+# page loading then can lose a script such as alerts.js (#508).
+
+@pytest.fixture(autouse=True, scope="module")
+def no_idle_stops_in_run():
+    """The whole run, gaps between tests included, also for a single-test run."""
+    yield
+    stops = idle_stops()
+    assert not stops, f"the supervisor idle-stopped apps during the run: {stops}"
+
+
+@pytest.fixture(autouse=True)
+def no_idle_stops():
+    """Names the test an idle stop landed in."""
+    since = time.time()
+    yield
+    stops = idle_stops(since)
+    assert not stops, f"the supervisor idle-stopped apps during the test: {stops}"
 
 
 def _calls(path):
@@ -533,3 +572,35 @@ def test_zz_no_server_errors():
     errors = [m.group(0) for m in re.finditer(r'"[A-Z]+ [^"]*" (5\d\d) ', log) if m.group(1) != "503"]
     assert not errors, errors[:20]
     assert "Traceback" not in log and "Internal Server Error" not in log, log[-4000:]
+
+
+# --- the idle-stop guard itself (#508) -----------------------------------------
+
+def _docker_logs(monkeypatch, code, out="", err=""):
+    calls = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, code, out, err)
+    monkeypatch.setattr(subprocess, "run", run)
+    return calls
+
+
+def test_idle_stop_guard_fails_when_the_log_cant_be_read(monkeypatch):
+    _docker_logs(monkeypatch, 1, err="Error response from daemon: No such container: bdh-e2e-supervisor")
+    with pytest.raises(pytest.fail.Exception, match="can't read the supervisor log.*No such container"):
+        idle_stops()
+
+    def hang(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+    monkeypatch.setattr(subprocess, "run", hang)
+    with pytest.raises(pytest.fail.Exception, match="timed out"):
+        idle_stops(time.time())
+
+
+def test_idle_stop_guard_reads_the_whole_run(monkeypatch):
+    # An idle stop between two tests' windows is in neither; the run check reads the full log.
+    line = "2026-12-05 03:57:57,873 INFO bdh.supervisor e2e_feed idle; stopping"
+    calls = _docker_logs(monkeypatch, 0, err=f"started\n{line}\n")
+    assert idle_stops() == [line]
+    assert "--since" not in calls[-1]
