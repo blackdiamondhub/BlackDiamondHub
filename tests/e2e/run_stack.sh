@@ -20,8 +20,8 @@
 #   HUB_SRC           hub checkout to build (default: this one), or
 #   HUB_IMAGE         a prebuilt hub image
 #   SUITE             core (default), caps or caps-life: also the capability tests'
-#                     identities (variants.py), a fake Home Assistant and a
-#                     short supervisor idle timeout
+#                     identities (variants.py) and a fake Home Assistant;
+#                     caps-life gets a short supervisor idle timeout, caps none
 #   EXTRA_APP_DIR     an app under test: bdh-app.json, its wheel, image.tar
 #                     (docker save of bdh-app-<id>:candidate) and base.txt
 #                     (the runtime it was built on, used unless RUNTIME_IMAGE)
@@ -179,8 +179,17 @@ if [[ $suite == caps* ]]; then
     echo $! > "$work/fake_ha.pid"
     wait_for 30 "fake Home Assistant" curl -fs "http://127.0.0.1:$ha_port/_calls"
     echo "::endgroup::"
-    # Idle apps stop after 75 s (the hub reports activity at most once a minute).
-    supervisor_env=(-e BDH_IDLE_TIMEOUT=75)
+    # caps-life waits for apps to idle out: they stop after 75 s (the hub reports
+    # activity at most once a minute). caps stops apps itself and must not see idle
+    # stops: one lands whenever its timer says, and a container leaving its bridge is
+    # a host network change. Chrome, on this host, then fails requests still waiting
+    # for a connection (ERR_NETWORK_CHANGED), so a page loading at that moment can
+    # lose a script, e.g. alerts.js and with it the alerts socket (#508).
+    if [[ $suite == caps-life ]]; then
+        supervisor_env=(-e BDH_IDLE_TIMEOUT=75)
+    else
+        supervisor_env=(-e BDH_IDLE_TIMEOUT=86400)
+    fi
     hub_env=(-e APP_PORTS=12 -e BDH_SECRETS_KEY_FILE=/tmp/bdh-secrets.key)
 fi
 

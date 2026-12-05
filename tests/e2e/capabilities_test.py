@@ -11,6 +11,7 @@ import base64
 import io
 import json
 import re
+import subprocess
 import time
 import uuid
 from urllib.parse import unquote
@@ -30,6 +31,23 @@ pytestmark = pytest.mark.skipif(ENV.get("SUITE") != "caps", reason="needs the ca
 
 START = time.time()
 NONCE = uuid.uuid4().hex[:8]
+SUPERVISOR_CONTAINER = "bdh-e2e-supervisor"
+
+
+@pytest.fixture(autouse=True)
+def no_idle_stops():
+    """Tests here stop apps themselves; the supervisor must not (run_stack.sh).
+
+    An idle stop lands whenever its timer says, and a container leaving its bridge is a
+    host network change: Chrome, on this host, fails requests still waiting for a
+    connection, so a page loading then can lose a script such as alerts.js (#508).
+    """
+    since = time.time()
+    yield
+    cmd = ["docker", "logs", "--since", f"{since:.3f}", SUPERVISOR_CONTAINER]
+    log = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+    stops = [line for line in log.splitlines() if "idle; stopping" in line]
+    assert not stops, f"the supervisor idle-stopped apps during the test: {stops}"
 
 
 def _calls(path):
