@@ -42,8 +42,6 @@ import logging
 import threading
 import time
 import uuid
-from importlib import import_module
-from types import SimpleNamespace
 
 from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
@@ -132,7 +130,10 @@ class AlertConsumer(AsyncJsonWebsocketConsumer):
         screens.connected(self.channel_name, self._ip())
 
     async def disconnect(self, code):
+        conn = screens.channel_screen(self.channel_name)
         screens.gone(self.channel_name)
+        if conn is not None and conn.device:
+            await database_sync_to_async(_wall_seen)(conn.device)
         if self.channel_layer is not None:
             await self.channel_layer.group_discard(GROUP, self.channel_name)
             if getattr(self, "session_group", None):
@@ -159,9 +160,24 @@ class AlertConsumer(AsyncJsonWebsocketConsumer):
         if not isinstance(content, dict) or content.get("type") != "hello":
             return
         key = getattr(self.scope.get("session"), "session_key", None)
+        kiosk = content.get("kiosk") is True
+        # A wall screen is known from its session, which only its kiosk app can
+        # tie to it (wallscreens.core.check_in); nothing the page says counts.
+        device = await database_sync_to_async(_device_of)(key) if kiosk and key else None
         screen_id = screens.hello(self.channel_name, self._ip(), key, content.get("screen"),
-                                  content.get("kiosk") is True, content.get("w"), content.get("h"))
+                                  kiosk, content.get("w"), content.get("h"), device)
         await self.send_json({"type": "screen", "id": screen_id})
+        if device:
+            await database_sync_to_async(_wall_connected)(device)
+
+    async def hub_wall_signin(self, event):
+        """A one-use sign-in for this page only (wallscreens.core.sign_in)."""
+        grant = event.get("grant")
+        if isinstance(grant, str):
+            await self.send_json({"type": "wall_signin", "grant": grant})
+
+    async def hub_wall_signout(self, event):
+        await self.send_json({"type": "wall_signout", "why": str(event.get("why") or "")})
 
     async def hub_assist(self, event):
         message = {k: v for k, v in event.items() if k != "type"} | {"type": "assist"}
@@ -214,16 +230,15 @@ class AlertConsumer(AsyncJsonWebsocketConsumer):
         return audience_allows(meta, False if signed_out else self._signed_in_admin_now())
 
     def _signed_in_admin_now(self):
-        from django.conf import settings
-        from django.contrib.auth import get_user
-
         from .guest_access import is_admin
+
+        from wallscreens.core import user_for_session
 
         key = self._session_key()
         if not key:
             return False
-        session = import_module(settings.SESSION_ENGINE).SessionStore(session_key=key)
-        return is_admin(get_user(SimpleNamespace(session=session)))
+        # Re-read, and held to a wall screen's lease: an expired or revoked sign-in is a guest.
+        return is_admin(user_for_session(key))
 
     async def _signed_in_admin(self):
         return await database_sync_to_async(self._signed_in_admin_now)()
@@ -265,6 +280,24 @@ class AlertConsumer(AsyncJsonWebsocketConsumer):
         if (event["app"], event["key"]) not in self.delivered.values():
             return
         await self.send_json({"type": "dismiss", "app": event["app"], "key": event["key"]})
+
+
+def _device_of(session_key):
+    from wallscreens.core import device_of_session
+
+    return device_of_session(session_key)
+
+
+def _wall_connected(device):
+    from wallscreens.core import connected
+
+    connected(device)
+
+
+def _wall_seen(device):
+    from wallscreens.core import seen
+
+    seen(device)
 
 
 def send(alert):

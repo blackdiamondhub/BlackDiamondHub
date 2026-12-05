@@ -299,13 +299,13 @@ class T13GateTests(BlobTestCase):
                 if username:
                     self.client.login(username=username, password="x")
                 self._sweep(f"{label} shared={shared}", probes, keep=bool(shared) and label == "admin")
-            # An anonymous request during an admin stay with a staff stay user.
+            # An anonymous request during an admin stay: still a guest.
             self.client.logout()
             self.addCleanup(test_hub.HOOK_STATE.clear)
             test_hub.HOOK_STATE["stay"] = test_hub.Stay("Household", checkout=timezone.now() + timedelta(days=2),
                                                         admin=True)
-            with self.settings(HUB_ADMIN_STAY_USER="household", HUB_PLUGINS=STAY_PLUGINS):
-                self._sweep(f"admin stay shared={shared}", probes, keep=bool(shared))
+            with self.settings(HUB_PLUGINS=STAY_PLUGINS):
+                self._sweep(f"admin stay shared={shared}", probes, keep=False)
             test_hub.HOOK_STATE.clear()
 
     def _sweep(self, label, probes, keep):

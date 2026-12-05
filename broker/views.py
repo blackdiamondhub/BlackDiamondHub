@@ -456,13 +456,13 @@ def _session_principal(request):
     """Who is asking, from the hub session alone (#470): an active staff
     account whose session is valid is an admin, anyone else a guest.
 
-    Not ``request.user``: AdminStayMiddleware may set that without a session.
+    Not ``request.user``, which a middleware could replace; a wall screen's
+    session counts only while its lease holds (``wallscreens``).
     App cookies, ``X-BDH-*`` headers, the query and ``Referer`` play no part."""
-    from django.contrib.auth import get_user
-
     from hub.guest_access import principal_for
+    from wallscreens.core import user_for_store
 
-    return principal_for(get_user(request), request.session.session_key or "")
+    return principal_for(user_for_store(request.session), request.session.session_key or "")
 
 
 def _blob_etag_matches(request, etag):
