@@ -561,11 +561,13 @@ or asking Stefan about VM RAM.
 
 ## 15. Open questions
 
-For Stefan (they decide milestone 3's shape):
-- **Arctic writes:** does the Arctic firmware get a write path (setpoint, mode) for hub
-  control, or does Arctic stay read-only and control start with Rheem only?
-- **A fake Rheem device for CI:** an ESPHome-protocol simulator so control tests never touch the
-  real Sun Peaks water heater. Build it as part of milestone 3?
+Decided by Stefan (2026-12-05):
+- **Control starts with Rheem.** Arctic gets a firmware write path later; until then the
+  `arctic` connector stays read-only.
+- **A fake Rheem device is required** for milestone 3: an ESPHome-protocol simulator, so CI
+  control tests never touch the real Sun Peaks water heater.
+
+Still open for Stefan:
 - **`ha.call` target checks** (§14 item 9) are a real gap today: an app with `ha.call:<domain.service>`
   can target any entity. Pull this forward as a small standalone hub fix?
 
