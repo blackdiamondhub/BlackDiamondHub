@@ -67,13 +67,18 @@ def white_contrast(rgb):
 
 
 def top_stop_text(svg):
-    """The first stop colour of the icon's first linear gradient, as written, or None."""
+    """The first stop colour of the icon's first linear gradient, as written.
+
+    None when the icon has no linear gradient (nothing to check); "" when it
+    has one but the top stop's colour isn't written on the stop (a CSS class,
+    an inherited colour, no stops, an ``href`` to another gradient), which
+    ``contrast_problem`` reports as unsupported rather than passing."""
     gradient = _GRADIENT.search(svg or "")
     if not gradient:
         return None
     stop = _STOP.search(gradient.group(0))
     color = _COLOR.search(stop.group(0)) if stop else None
-    return color.group(1).strip() if color else None
+    return color.group(1).strip() if color else ""
 
 
 def top_stop(svg):
@@ -90,6 +95,9 @@ def contrast_problem(svg):
     text = top_stop_text(svg)
     if text is None:
         return ""  # no gradient to check (an older or photo icon)
+    if not text:
+        return ("top gradient stop colour can't be determined (set stop-color on the first <stop>, "
+                "in hex or rgb(), not through a class)")
     try:
         rgb = parse_color(text)
     except UnsupportedColor:

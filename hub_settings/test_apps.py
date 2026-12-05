@@ -605,6 +605,33 @@ class AppNamesOnPagesTests(SupervisorMixin, CatalogTestCase, TestCase):
         self.assertIn('<span class="ap-ic"><i class="fas fa-puzzle-piece" aria-hidden="true"></i></span>', html)
         self.assertNotIn('class="ph"', html)  # no bare glyph: one fallback tile everywhere
 
+    def test_a_tile_with_no_icon_draws_the_catalog_icon_on_installed_and_manage(self):
+        # Reviewer: remote._tiles() turns an empty tile icon into the app's static root. That is not an
+        # icon, on the spec path (Installed, Manage) as much as the manifest path: the catalog icon (or
+        # the neutral fallback tile) is drawn instead of a broken image.
+        self.installed("sunpeaks_events", {"id": "sunpeaks_events", "tiles": [
+            {"title": "Events", "url": "/sunpeaks_events/", "url_name": "a", "section": "lodge"}]})
+        self.installed("unnamed_app", {"id": "unnamed_app", "tiles": [
+            {"title": "Unnamed", "url": "/unnamed_app/", "url_name": "a", "icon": "", "section": "lodge"}]})
+        remote.installs_changed()
+        placeholders = [remote.static_url(a, "") for a in ("sunpeaks_events", "unnamed_app")]
+        fallback = '<span class="ap-ic"><i class="fas fa-puzzle-piece" aria-hidden="true"></i></span>'
+        page = self.client.get(reverse("hub_settings_apps"))
+        rows = {r["id"]: r for r in page.context["rows"]}
+        self.assertEqual(rows["sunpeaks_events"]["img"], self.ICON)
+        self.assertEqual(rows["unnamed_app"]["img"], "")
+        html = page.content.decode()
+        self.assertIn(f'<img src="{self.ICON}" alt="">', html)
+        self.assertIn(fallback, " ".join(html.split()).replace("> <", "><"))
+        for app_id, url in zip(("sunpeaks_events", "unnamed_app"), placeholders):
+            self.assertNotIn(f'src="{url}"', html)
+            manage = self.client.get(reverse("hub_settings_app_manage", args=[app_id])).content.decode()
+            self.assertNotIn(f'src="{url}"', manage)
+            if app_id == "sunpeaks_events":
+                self.assertIn(f'<img src="{self.ICON}" alt="">', manage)
+            else:  # Manage draws the large tile
+                self.assertIn(fallback.replace('"ap-ic"', '"ap-ic lg"'), " ".join(manage.split()).replace("> <", "><"))
+
     def test_a_tiled_container_apps_icon_is_drawn_once_normalised(self):
         # Regression: the spec's resolved icon is used as is, never normalised twice.
         from broker.tests.base import manifest as make_manifest

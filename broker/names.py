@@ -124,6 +124,21 @@ def name_for(app_id, data=None):
     return app_name(app_id, spec=_spec(app_id), data={})
 
 
+def tile_casing_problems(spec, data=None):
+    """A tile titled like the app's catalog name must spell it the same way.
+
+    Tile titles stay tile titles (a tile's own label on Home), so a catalog
+    rename such as "Petkit" -> "PetKit" leaves a tile in the old casing until
+    the app changes it too. ``hub_smoke`` reports that drift. ``data`` is a
+    catalog in hand (default: the cached snapshot); no catalog, no problems."""
+    name = _clean(_catalog_app(spec.id, data).get("name"))
+    if not name:
+        return []
+    return [f"{spec.id}: tile title {tile.title!r} spells the catalog name {name!r} differently"
+            for tile in getattr(spec, "tiles", None) or ()
+            if _clean(tile.title).casefold() == name.casefold() and _clean(tile.title) != name]
+
+
 def _spec(app_id):
     try:
         from hub.modes import plugins
@@ -160,12 +175,13 @@ def catalog_icon(app_id, entry):
 def app_icon(app_id, spec=None, manifest=None, data=None):
     """The icon to draw for ``app_id`` (a URL or a static path for the
     ``tile_icon`` filter), or "" for the generic one."""
+    placeholder = remote_static_root(app_id)  # a remote tile with no icon: not an icon
     tile = _spec_tile(spec)
-    if tile is not None and getattr(tile, "icon", ""):
+    if tile is not None and getattr(tile, "icon", "") and tile.icon != placeholder:
         return tile.icon  # already resolved by the spec: never re-normalise it
     if spec is None:
         tile = _manifest_tile(app_id, manifest)
-        if tile is not None and tile.icon and tile.icon != remote_static_root(app_id):
+        if tile is not None and tile.icon and tile.icon != placeholder:
             return tile.icon  # normalised by remote._tiles, like the Home tile
     return catalog_icon(app_id, _catalog_app(app_id, data))
 

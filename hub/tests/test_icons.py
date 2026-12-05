@@ -50,6 +50,19 @@ class IconContrastTests(SimpleTestCase):
         self.assertEqual(contrast_problem('<svg><rect fill="#fff"/></svg>'), "")
         self.assertEqual(contrast_problem(""), "")
 
+    def test_an_unreadable_top_stop_is_unsupported_not_passed(self):
+        # Reviewer: a white top stop set through a class passed as "no gradient". A gradient whose
+        # top colour can't be read is reported; only an icon with no gradient at all is skipped.
+        by_class = ('<svg><style>.w{stop-color:#fff}</style><defs><linearGradient id="g">'
+                    '<stop class="w" offset="0"/><stop offset="1" stop-color="#23794F"/></linearGradient></defs>'
+                    '<rect width="64" height="64" fill="url(#g)"/></svg>')
+        no_stops = '<svg><defs><linearGradient id="g" href="#base"></linearGradient></defs></svg>'
+        for svg in (by_class, no_stops):
+            self.assertIn("can't be determined", contrast_problem(svg))
+            self.assertIsNone(top_stop(svg))
+        self.assertIn("unsupported", contrast_problem(icon("inherit")))
+        self.assertEqual(contrast_problem(icon("#E6AC3A")), "")
+
     def test_tile_less_apps_conventional_icon_is_checked(self):
         # Announcements and Sun Peaks Events have no tiles; the catalog still draws hub/icon.svg.
         light, good = Path(self.tmp("light.svg", icon("#F5D27A"))), Path(self.tmp("good.svg", icon("#E6AC3A")))

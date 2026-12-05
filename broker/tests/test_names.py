@@ -284,3 +284,23 @@ class SnapshotTests(CatalogTestCase):
         data, _thread = catalog.get_cached()
         self.assertEqual(data["apps"]["hello"]["name"], "Hello")
         self.assertEqual(len(self.fetches), 1)
+
+
+class TileCasingTests(SimpleTestCase):
+    """A catalog rename must not leave a tile in the old casing (hub_smoke reports it)."""
+
+    def spec(self, *titles):
+        return PluginSpec(id="petkit", app="petkit", tiles=tuple(
+            Tile(title=t, url_name="hub_settings_location", icon="petkit/hub/icon.svg", section="more")
+            for t in titles))
+
+    def test_drift_is_reported(self):
+        data = {"apps": {"petkit": {"name": "PetKit"}}}
+        problems = names.tile_casing_problems(self.spec("Petkit", "Litter box"), data)
+        self.assertEqual(problems, ["petkit: tile title 'Petkit' spells the catalog name 'PetKit' differently"])
+        self.assertEqual(names.tile_casing_problems(self.spec("PetKit", "Petkit feeder"), data), [])
+
+    def test_nothing_to_compare(self):
+        self.assertEqual(names.tile_casing_problems(self.spec("Petkit"), {"apps": {}}), [])
+        self.assertEqual(names.tile_casing_problems(self.spec("Petkit"), {"apps": {"petkit": {"name": ""}}}), [])
+        self.assertEqual(names.tile_casing_problems(self.spec(), {"apps": {"petkit": {"name": "PetKit"}}}), [])
