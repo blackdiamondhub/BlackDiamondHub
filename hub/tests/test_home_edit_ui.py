@@ -185,7 +185,8 @@ class HomeEditUiTest(SeleniumTestCase):
     def arm_if_hold(self, target):
         """Find the exact point a press on ``target`` (an element, or an (x, y) point; None: no
         press) lands on and, if a hold button is there, wait for it to take presses. Returns the
-        point; the caller presses there and nowhere else."""
+        point; the caller presses there and nowhere else. An (x, y) point is rounded to the
+        whole pixel elementFromPoint looks at; the caller presses that pixel."""
         if target is None:
             return None
         hit = self.js(PRESS_POINT, [round(v) for v in target] if isinstance(target, tuple) else target)
@@ -626,7 +627,9 @@ class HomeEditUiTest(SeleniumTestCase):
                     self.assertEqual(on_page[t["id"]][1], t["size"], t["id"])
 
     def touch(self, kind, x=0, y=0):
-        self.arm_if_hold((x, y) if kind == "touchStart" else None)
+        point = self.arm_if_hold((x, y) if kind == "touchStart" else None)
+        if point is not None:
+            x, y = point  # the point the guard probed, exactly
         points = [] if kind in ("touchEnd", "touchCancel") else [{"x": x, "y": y, "id": 1}]
         self.browser.execute_cdp_cmd("Input.dispatchTouchEvent", {"type": kind, "touchPoints": points})
 
@@ -1453,6 +1456,27 @@ class HomeEditUiTest(SeleniumTestCase):
             time.sleep(0.9)
             self.touch("touchEnd")
             WebDriverWait(self.browser, 2).until(lambda d: fired("touched"), "a touch on a new hold button was refused")
+            # Two hold buttons side by side, the edge between them at x = 500, and a touch asked
+            # for at 499.6. Chrome's elementFromPoint looks at whole pixels, so the guard probes
+            # the pixel (500, 930) and touch() must send the touch to that very pixel: the touch
+            # lands where the probe looked, on the button the guard waited for, and on no other.
+            # (border-box: a button's padding and border would push its edge past 500.)
+            for probe in (self.js(make, "left", 300, 900, [200, 60]), self.js(make, "right", 500, 900, [200, 60])):
+                self.js("arguments[0].style.boxSizing = 'border-box'", probe)
+            self.js("window.__touchAt = null; document.addEventListener('touchstart', e => {"
+                    " window.__touchAt = [e.touches[0].clientX, e.touches[0].clientY]; }, {capture: true, once: true})")
+            probed, wait_armed = [], self.wait_armed
+            self.wait_armed = lambda b: (probed.append(b.get_attribute("id")), wait_armed(b))[1]
+            try:
+                self.touch("touchStart", 499.6, 930.4)
+            finally:
+                self.wait_armed = wait_armed
+            time.sleep(0.9)
+            self.touch("touchEnd")
+            WebDriverWait(self.browser, 2).until(lambda d: fired("left") or fired("right"), "the edge touch fired nothing")
+            self.assertEqual(self.js("return window.__touchAt"), [500, 930], "the touch didn't go where the guard probed")
+            self.assertEqual(probed, ["right"], "the guard probed another point than the touch")
+            self.assertEqual((fired("left"), fired("right")), (False, True))
         finally:
             self.browser.execute_cdp_cmd("Emulation.setTouchEmulationEnabled", {"enabled": False})
             self.js("document.querySelectorAll('[data-probe]').forEach(b => b.remove())")

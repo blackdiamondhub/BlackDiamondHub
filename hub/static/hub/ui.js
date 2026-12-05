@@ -15,6 +15,8 @@
                 focus, dismiss}) -> {close(value), done: Promise<value>}
      A modal sheet that never blocks the page's scripts. `dismiss` (a value)
      lets Esc and a tap outside close it with that value; without it they do nothing.
+     One sheet shows at a time: a second one (from here or bdh.confirm) waits until
+     the first is answered; close() on a waiting one takes it out of the queue.
 
    bdh.toast(message, level)                      BDHUi.toast with tone = level
    bdh.confirm(message, {title, ok, cancel, danger}) -> Promise<bool>
@@ -130,7 +132,59 @@
         return current;
     }
 
+    // One sheet at a time on the page, whoever asks (bdh.confirm, data-bdh-confirm,
+    // BDHUi.sheet): a second request waits until the one showing is answered.
+    var waiting = [], showing = null;
     function sheet(opts) {
+        var req = { opts: opts, close: null };
+        var h = { el: null };
+        h.done = new Promise(function (r) { req.resolve = r; });
+        h.close = function (value) {
+            if (req.close) { req.close(value); return; }
+            var i = waiting.indexOf(req);
+            if (i >= 0) { waiting.splice(i, 1); req.resolve(value); }
+        };
+        req.h = h;
+        waiting.push(req);
+        next();
+        return h;
+    }
+    function next() {
+        if (showing || !waiting.length) return;
+        showing = waiting.shift();
+        show(showing);
+    }
+
+    // A sheet's button takes only a press or a key that began while the sheet was up:
+    // not the rest of the press or key that opened it (Enter held on a button that asks,
+    // its key repeats, a Space let go on the new sheet). Each press and key gets a number;
+    // a sheet remembers the last number given out before it opened.
+    var inputs = 0, pointerAt = 0, keysAt = {}, keysUp = {};
+    document.addEventListener('pointerdown', function () { pointerAt = ++inputs; }, true);
+    document.addEventListener('keydown', function (e) {
+        if ((e.key === 'Enter' || e.key === ' ') && !e.repeat && !keysAt[e.key]) keysAt[e.key] = ++inputs;
+    }, true);
+    document.addEventListener('keyup', function (e) {
+        // The click a key makes comes after its keyup: keep its number until then.
+        if (keysAt[e.key]) {
+            var k = e.key;
+            keysUp[k] = keysAt[k];
+            setTimeout(function () { delete keysUp[k]; }, 0);
+        }
+        delete keysAt[e.key];
+    }, true);
+    window.addEventListener('blur', function () { keysAt = {}; });
+    function startedBefore(at, e) {
+        if (e.detail > 0) return pointerAt <= at;  // a pointer's click
+        var k;
+        for (k in keysAt) if (keysAt[k] <= at) return true;
+        for (k in keysUp) if (keysUp[k] <= at) return true;
+        return false;
+    }
+
+    function show(req) {
+        var opts = req.opts;
+        var opened = inputs;
         var scrim = document.createElement('div');
         scrim.className = 'bdh-sheet-scrim';
         var s = document.createElement('div');
@@ -150,8 +204,7 @@
         }
         var row = document.createElement('div');
         row.className = 'bdh-sheet-btns';
-        var resolve, closed = false;
-        var done = new Promise(function (r) { resolve = r; });
+        var closed = false;
         // Focus goes back where it was when the sheet closes, if that is still on the page.
         var before = document.activeElement;
         openSheets++;
@@ -166,21 +219,32 @@
             if (before && before !== document.body && before.isConnected && typeof before.focus === 'function') {
                 try { before.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
             }
-            resolve(value);
+            if (showing === req) showing = null;
+            req.resolve(value);
+            next();
         }
+        req.close = close;
         var buttons = (opts.buttons || []).map(function (spec) {
             var b = document.createElement('button');
             b.type = 'button';
             b.className = 'bdh-sheet-btn' + (spec.kind ? ' is-' + spec.kind : '');
             b.textContent = spec.label;
-            b.addEventListener('click', function () { close(spec.value); });
+            b.addEventListener('click', function (e) {
+                if (startedBefore(opened, e)) return;
+                close(spec.value);
+            });
             row.appendChild(b);
             return b;
         });
         s.appendChild(row);
         scrim.appendChild(s);
+        req.h.el = scrim;
         function onKey(e) {
-            if (e.key === 'Escape') {
+            if (e.repeat && (e.key === 'Enter' || e.key === ' ')) {
+                // A key held down: its repeats never press a button here.
+                e.preventDefault();
+                e.stopPropagation();
+            } else if (e.key === 'Escape') {
                 e.stopPropagation();
                 e.preventDefault();
                 if ('dismiss' in opts) close(opts.dismiss);
@@ -206,7 +270,6 @@
         clear();
         var focus = buttons[opts.focus || 0];
         if (focus) focus.focus({ preventScroll: true });
-        return { close: close, done: done, el: scrim };
     }
 
     // A toast that was meant to outlive the reload that followed it.
@@ -223,14 +286,8 @@
     else replay();
 
     // The app-page API (bdh_sdk embed.js) on hub pages, drawn with the hub's own toast and sheet.
-    // One question at a time: a second call waits for the first to be answered.
-    var asking = Promise.resolve();
+    // One question at a time: a second call waits for the first to be answered (sheet()).
     function confirmSheet(message, opts) {
-        var answer = asking.then(function () { return ask(message, opts); });
-        asking = answer.then(null, function () {});
-        return answer;
-    }
-    function ask(message, opts) {
         opts = opts || {};
         var danger = !!opts.danger;
         var buttons = [];
@@ -278,6 +335,24 @@
             try { el.click(); } finally { el._bdhConfirmed = false; }
         });
     }, true);
+
+    // Settings' compact holds keep their idle width as their least, so a shorter result
+    // ("Removing…") never shrinks the button under the finger; on a phone they fill
+    // their row instead (ui.css). Measured again when the screen changes size.
+    function holdWidths() {
+        var phone = window.matchMedia && window.matchMedia('(max-width: 600px)').matches;
+        document.querySelectorAll('.hst .bdh-hold[data-hold-variant="compact"]').forEach(function (b) {
+            var st = b.getAttribute('data-hold');
+            if (st && st !== 'idle') return;
+            b.style.minWidth = '';
+            if (!phone) b.style.minWidth = Math.ceil(b.getBoundingClientRect().width) + 'px';
+        });
+    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', holdWidths);
+    else holdWidths();
+    window.addEventListener('load', holdWidths);
+    window.addEventListener('resize', holdWidths);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(holdWidths);
 
     window.BDHUi = { toast: toast, sheet: sheet, confirm: confirmSheet, clearToast: clear };
 })();

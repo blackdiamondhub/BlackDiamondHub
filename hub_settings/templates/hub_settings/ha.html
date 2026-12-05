@@ -18,6 +18,9 @@
     .hst-card h3 .st.bad { color: var(--red); }
     .hst-card h3 .st.chk i { box-shadow: none; opacity: .6; }
     .hst-card h3 .st small { color: var(--mut); font-weight: 500; }
+    /* While a Delete is on its way the form is locked (data-locked): its fields look it. */
+    #hst-ha .hst-in[data-locked], #hst-ha .hst-tog input[data-locked] + span,
+    #hst-ha button[data-locked]:not(.hst-btn):not([data-bdh-hold]) { opacity: .45; cursor: default; }
 </style>
 <form method="post" novalidate{% if has_errors %} data-dirty{% endif %} id="hst-ha" data-test-url="{% url 'hub_settings_ha_test' %}" data-status-url="{% url 'hub_settings_ha_status' %}">
     {% csrf_token %}
@@ -54,7 +57,7 @@
             <button type="button" class="hst-btn ghost" data-test>Test connection</button>
             <output aria-live="polite"></output>
             <button type="button" data-bdh-hold data-hold-variant="compact" data-hold-tone="danger" data-hold-pending="Deleting…"
-                    data-remove="{{ c.id }}" aria-label="Press and hold to delete {{ c.name|default:c.id }}"><span class="lbl">Delete {{ c.name|default:c.id }}</span></button>
+                    data-remove="{{ c.id }}" data-name="{{ c.name|default:c.id }}" aria-label="Press and hold to delete {{ c.name|default:c.id }}"><span class="lbl">Delete {{ c.name|default:c.id }}</span></button>
         </div>
     </section>
     {% endfor %}
@@ -166,7 +169,12 @@
         // rest of the form isn't sent, and shows the outcome on the button.
         form.querySelectorAll('[data-remove]').forEach(function (del) {
             var failed = { state: 'err', label: 'Not deleted', sub: 'Try again in a minute.', reset: 5000 };
-            var unsure = { state: 'maybe', label: 'Not sure it was deleted', sub: 'Check before trying again.', reset: 0 };
+            var unsure = { state: 'maybe', label: 'No reply', sub: 'Reopen this page to check', reset: 0 };
+            var name = del.getAttribute('data-name') || del.dataset.remove;
+            function noReply() {
+                bdh.toast('No reply from the hub. Open this page again to see whether ' + name + ' was deleted.', 'warning');
+                return unsure;
+            }
             function deleted(next) {
                 location.assign(next);
                 return new Promise(function () {}); // stays "Deleting…" until the page goes
@@ -188,7 +196,7 @@
                     // No answer: if the page no longer lists it, it went. Still listed, the
                     // delete may yet land, so that's as unsure as not being able to check.
                     return stillThere(del.dataset.remove).then(function (there) {
-                        return there === false ? deleted(location.pathname + '?saved=1') : unsure;
+                        return there === false ? deleted(location.pathname + '?saved=1') : noReply();
                     });
                 }).then(function (out) { lock(false); return out; });
             });

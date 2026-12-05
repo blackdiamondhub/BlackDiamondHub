@@ -134,52 +134,83 @@
 document.addEventListener('DOMContentLoaded', function () {
     var btn = document.getElementById('ap-uninstall-btn'), form = document.getElementById('ap-uninstall');
     var err = document.getElementById('ap-uninstall-err');
+    var NAME = '{{ app.label|escapejs }}';
     // A failure shows for 5 s, then the button is back to "Uninstall <App>" (the reason stays above it).
     var failed = { state: 'err', label: 'Not uninstalled', sub: 'Try again in a minute.', reset: 5000 };
-    var unsure = { state: 'maybe', label: 'Not sure it was uninstalled', sub: 'Check before trying again.', reset: 0 };
-    // Uninstalls can be slow, but the wait ends (form data-wait-ms, 3 min): no reply is
-    // "not sure", never "not uninstalled".
+    var unsure = { state: 'maybe', label: 'No reply', sub: 'Check the Apps list', reset: 0 };
+    // Uninstalls can be slow, but the wait ends (form data-wait-ms, 3 min), reading the
+    // reply included: no reply is "not sure", never "not uninstalled".
     var CHECK_MS = 8000, RESULT_MS = 600;
     var apps = '{% url "hub_settings_apps" %}';
+    // fetch, then the reply's JSON (null if it isn't JSON), all inside one deadline: a reply
+    // whose headers come but whose body never ends runs out like no reply at all.
     function timed(url, opts, ms) {
-        var ctrl = new AbortController(), timer = setTimeout(function () { ctrl.abort(); }, ms);
+        var ctrl = new AbortController(), timer;
         opts.signal = ctrl.signal;
         opts.credentials = 'same-origin';
-        return fetch(url, opts).finally(function () { clearTimeout(timer); });
+        var deadline = new Promise(function (resolve, reject) {
+            timer = setTimeout(function () { ctrl.abort(); reject(new Error('no reply')); }, ms);
+        });
+        var reply = fetch(url, opts).then(function (r) {
+            return r.json().then(function (d) { return { status: r.status, d: d && typeof d === 'object' ? d : null }; },
+                                 function () { return { status: r.status, d: null }; });
+        });
+        return Promise.race([reply, deadline]).then(function (res) {
+            clearTimeout(timer);
+            return res;
+        }, function (e) {
+            clearTimeout(timer);
+            throw e;
+        });
     }
     function go(next) {
         location.assign(next);
         return new Promise(function () {}); // keeps its state until the page goes
     }
-    function note(text) { err.textContent = text; err.hidden = !text; }
+    // Shown on the button for a moment, then off to the Apps page.
+    function showThenGo(result, next) {
+        bdh.hold.state(btn, 'maybe', result);
+        return new Promise(function () { setTimeout(function () { location.assign(next); }, RESULT_MS); });
+    }
+    function note(text, tone) {
+        err.textContent = text;
+        err.hidden = !text;
+        err.className = 'hst-note ' + (tone || 'bad');
+        err.setAttribute('role', tone === 'warn' ? 'status' : 'alert');
+    }
+    function noReply() {
+        note('No reply from the hub. Go back to Apps to see whether ' + NAME + ' is still installed.', 'warn');
+        return unsure;
+    }
     window.bdh.hold(btn, function () {
         note('');
         var purge = form.elements.purge && form.elements.purge.checked;
         return timed(form.action, { method: 'POST', body: new FormData(form), headers: { 'Accept': 'application/json' } }, Number(form.dataset.waitMs) || 180000)
-            .then(function (r) {
-                return r.json().then(function (d) { return d && typeof d === 'object' ? d : null; }, function () { return null; });
-            }, function () { return null; })
+            .then(function (res) { return res.d; }, function () { return null; })
             .then(function (d) {
                 if (d && d.ok) {
-                    if (purge && !d.purged_data) {
+                    if (purge && d.purged_data === false) {
                         // Uninstalled, but its data stayed: shown here briefly, and on the Apps page.
-                        bdh.hold.state(btn, 'maybe', { label: 'Uninstalled', sub: 'Its data is still on the hub', reset: 0 });
-                        return new Promise(function () { setTimeout(function () { location.assign(d.next); }, RESULT_MS); });
+                        return showThenGo({ label: 'Uninstalled', sub: 'Its data is still on the hub', reset: 0 }, d.next);
                     }
+                    if (purge && d.purged_data !== true) return dataUnknown(d.next);
                     return go(d.next);
                 }
                 if (d && d.ok === false) { note(d.error || ''); return failed; }  // the hub said no
                 // No reply we can read: is the app still installed?
-                return timed(location.pathname, { method: 'GET' }, CHECK_MS).then(function (r) {
-                    if (r.status === 404) return go(apps);
-                    note('No reply from the hub. Reload the page to see whether it\u2019s still installed.');
-                    return unsure;
-                }, function () {
-                    note('No reply from the hub. Reload the page to see whether it\u2019s still installed.');
-                    return unsure;
-                });
+                return timed(location.pathname, { method: 'GET' }, CHECK_MS).then(function (res) {
+                    if (res.status !== 404) return noReply();
+                    // Gone. Whether its data went with it, nothing here says.
+                    return purge ? dataUnknown(apps) : go(apps);
+                }, noReply);
             });
     });
+    // Uninstalled, but whether its data was deleted isn't known: amber here, and on the Apps page.
+    function dataUnknown(next) {
+        BDHUi.toast(NAME + ' was uninstalled, but the hub couldn\u2019t confirm its data was deleted.',
+                    { tone: 'warning', afterReload: true });
+        return showThenGo({ label: 'Uninstalled', sub: 'Couldn\u2019t confirm its data was deleted', reset: 0 }, next);
+    }
 });
 </script>
 {% endblock %}

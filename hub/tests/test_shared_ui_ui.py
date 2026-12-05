@@ -220,6 +220,92 @@ class SharedUiTests(SeleniumTestCase):
                 self.assertEqual(self.js("return window.__clicks"), 0, "a later click skipped the question")
                 self.answer("Cancel")
 
+    KEYS = {"Enter": ("Enter", 13, "\r"), " ": ("Space", 32, " ")}
+
+    def key(self, kind, key, repeat=False):
+        """A real key event from the browser (keyDown or keyUp), as a held key's repeats come."""
+        code, vk, text = self.KEYS[key]
+        params = {"type": kind, "key": key, "code": code, "windowsVirtualKeyCode": vk,
+                  "nativeVirtualKeyCode": vk, "autoRepeat": repeat}
+        if kind == "keyDown":
+            params["text"] = text
+        self.browser.execute_cdp_cmd("Input.dispatchKeyEvent", params)
+
+    def sheets(self):
+        return len(self.browser.find_elements(By.CSS_SELECTOR, ".bdh-sheet"))
+
+    def test_a_held_key_that_asked_never_answers(self):
+        # Enter held on a button that asks: the key that opened the sheet (its repeats, or a
+        # second keydown before it is let go) must not press the sheet's OK. Only a fresh press does.
+        for name, again in (
+            ("auto-repeat", lambda: [self.key("keyDown", "Enter", repeat=True) for _ in range(5)]),
+            ("keydown again before keyup", lambda: self.key("keyDown", "Enter")),
+        ):
+            with self.subTest(name):
+                self.page()
+                self.make_confirm_button()
+                self.js("const b = document.getElementById('cf'); b.setAttribute('data-bdh-confirm-danger', '0'); b.focus()")
+                self.key("keyDown", "Enter")
+                WebDriverWait(self.browser, 3).until(lambda d: d.find_element(By.CSS_SELECTOR, ".bdh-sheet"))
+                self.assertEqual(self.js("return document.activeElement.textContent"), "Clear")
+                again()
+                self.key("keyUp", "Enter")
+                time.sleep(0.3)
+                self.assertEqual((self.sheets(), self.js("return window.__clicks")), (1, 0),
+                                 "the key that opened the sheet answered it")
+                # A fresh press does answer.
+                self.key("keyDown", "Enter")
+                self.key("keyUp", "Enter")
+                WebDriverWait(self.browser, 3).until(lambda d: d.execute_script("return window.__clicks") == 1)
+                self.assertEqual(self.sheets(), 0)
+
+    def test_a_space_begun_before_the_sheet_never_answers(self):
+        # Space held when the sheet appears, let go on its focused OK: not an answer. A fresh
+        # Space press is.
+        self.page()
+        self.js("window.__r = 'unset'; document.activeElement && document.activeElement.blur()")
+        self.key("keyDown", " ")
+        self.js("bdh.confirm('Go on?').then(v => window.__r = v)")
+        WebDriverWait(self.browser, 3).until(lambda d: d.find_element(By.CSS_SELECTOR, ".bdh-sheet"))
+        self.assertEqual(self.js("return document.activeElement.textContent"), "OK")
+        self.key("keyDown", " ", repeat=True)
+        self.key("keyUp", " ")
+        time.sleep(0.3)
+        self.assertEqual((self.sheets(), self.js("return window.__r")), (1, "unset"))
+        self.key("keyDown", " ")
+        self.key("keyUp", " ")
+        WebDriverWait(self.browser, 3).until(lambda d: d.execute_script("return window.__r") is True)
+
+    def test_one_sheet_at_a_time_across_confirm_and_sheet(self):
+        # bdh.confirm and BDHUi.sheet (the home tile menu, the editor's questions) share one
+        # queue: never two sheets stacked, each shown in turn, and a waiting one can be withdrawn.
+        title = "return [...document.querySelectorAll('.bdh-sheet h2')].map(h => h.textContent)"
+        self.page()
+        self.js("""
+            window.__a = [];
+            bdh.confirm('First?').then(v => __a.push(['first', v]));
+            window.__s = BDHUi.sheet({title: 'Second', buttons: [{label: 'Fine', value: 'fine'}]});
+            __s.done.then(v => __a.push(['second', v]));
+            window.__w = BDHUi.sheet({title: 'Withdrawn', buttons: [{label: 'Never', value: 'never'}]});
+            __w.done.then(v => __a.push(['withdrawn', v]));
+        """)
+        time.sleep(0.2)
+        self.assertEqual(self.js(title), ["First?"])
+        self.js("__w.close('gone')")
+        self.answer("OK")
+        WebDriverWait(self.browser, 3).until(lambda d: d.execute_script(title) == ["Second"])
+        # A sheet first, then a confirm: the same.
+        self.js("bdh.confirm('Third?').then(v => __a.push(['third', v]))")
+        time.sleep(0.2)
+        self.assertEqual(self.js(title), ["Second"])
+        self.answer("Fine")
+        WebDriverWait(self.browser, 3).until(lambda d: d.execute_script(title) == ["Third?"])
+        self.answer("Cancel")
+        WebDriverWait(self.browser, 3).until(lambda d: len(d.execute_script("return __a")) == 4)
+        self.assertEqual(self.js("return __a"),
+                         [["withdrawn", "gone"], ["first", True], ["second", "fine"], ["third", False]])
+        self.assertEqual(self.sheets(), 0)
+
     def test_a_toast_never_covers_an_open_bottom_sheet(self):
         # A toast showing while a phone's bottom sheet is open (the home tile menu, a confirm)
         # sat on the sheet's buttons, so the press meant for them hit the toast. It moves above

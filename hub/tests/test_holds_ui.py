@@ -85,8 +85,9 @@ return {fg: seen(lbl), sub: sub && sub.textContent.trim() ? seen(sub) : null,
         fill: fill ? rgba(getComputedStyle(fill).backgroundColor) : null, layers: layers};
 """
 # Holds every POST the page makes until the test answers it: __gate.shift()(status, body);
-# status 0 is a network error. A request whose wait runs out (its AbortSignal) fails as
-# fetch does. Other requests go to the hub.
+# status 0 is a network error; (status, null, true) sends the headers and a body that never
+# ends (one that fails, as fetch's does, when the request is aborted). A request whose wait
+# runs out (its AbortSignal) fails as fetch does. Other requests go to the hub.
 GATE = """
 window.__gate = []; window.__sent = [];
 const real = window.fetch;
@@ -97,8 +98,17 @@ window.fetch = function (url, opts) {
         if (opts.signal) opts.signal.addEventListener('abort', function () {
             reject(new DOMException('The user aborted a request.', 'AbortError'));
         });
-        window.__gate.push(function (status, body) {
+        window.__gate.push(function (status, body, hung) {
             if (!status) { reject(new TypeError('Failed to fetch')); return; }
+            if (hung) {
+                resolve(new Response(new ReadableStream({start: function (c) {
+                    c.enqueue(new TextEncoder().encode('{"ok": '));
+                    if (opts.signal) opts.signal.addEventListener('abort', function () {
+                        c.error(new DOMException('The user aborted a request.', 'AbortError'));
+                    });
+                }}), {status: status, headers: {'Content-Type': 'application/json'}}));
+                return;
+            }
             resolve(new Response(typeof body === 'string' ? body : JSON.stringify(body),
                                  {status: status, headers: {'Content-Type': 'application/json'}}));
         });
@@ -119,6 +129,22 @@ new MutationObserver(function () {
     l.push(b.getAttribute('data-hold') + '|' + b.textContent.replace(/\\s+/g, ' ').trim());
     sessionStorage.setItem('holdlog', JSON.stringify(l));
 }).observe(b, {attributes: true, childList: true, subtree: true, characterData: true});
+"""
+
+# A hold button's label or second line that is cut: overflowing its own box ("…") or running
+# out of the button. The page-wide version is phone_layout.js's `cut`.
+HOLD_TEXT_CUT = """
+const b = arguments[0], bb = b.getBoundingClientRect(), out = [], range = document.createRange();
+b.querySelectorAll('.lbl, .sub').forEach(function (s) {
+    if (!/\\S/.test(s.textContent)) return;
+    if (s.scrollWidth > s.clientWidth + 1 || s.scrollHeight > s.clientHeight + 1) { out.push(s.className + ' overflows'); return; }
+    range.selectNodeContents(s);
+    [...range.getClientRects()].forEach(function (r) {
+        if (r.width >= 1 && (r.left < bb.left - 1 || r.right > bb.right + 1 || r.top < bb.top - 1 || r.bottom > bb.bottom + 1))
+            out.push(s.className + ' runs out of the button');
+    });
+});
+return out;
 """
 
 # Pages whose hold can be shown under the home screen's night theme.
@@ -507,11 +533,13 @@ class HoldCancelTests(SeleniumTestCase):
         self.assertEqual(HAInstance.objects.count(), 2)
 
     def test_ha_delete_tells_a_no_from_no_reply(self):
+        no_reply = "No reply from the hub. Open this page again to see whether One HA was deleted."
         for case, answer, gone, want, label in (
             ("the hub said no", "(500, {ok: false})", False, "err", "Not deleted"),
-            ("a reply it can't read", "(502, '<html>Bad gateway</html>')", False, "maybe", "Not sure it was deleted"),
-            ("the network broke", "(0)", False, "maybe", "Not sure it was deleted"),
-            ("no reply", None, False, "maybe", "Not sure it was deleted"),
+            ("a reply it can't read", "(502, '<html>Bad gateway</html>')", False, "maybe", "No reply"),
+            ("the network broke", "(0)", False, "maybe", "No reply"),
+            ("no reply", None, False, "maybe", "No reply"),
+            ("headers, then a body that never ends", "(200, null, true)", False, "maybe", "No reply"),
             ("no reply, but it went", None, True, "gone", ""),
         ):
             with self.subTest(case):
@@ -536,10 +564,51 @@ class HoldCancelTests(SeleniumTestCase):
                     self.wait_state(btn, want)
                     self.assertIn(label, btn.text)
                     if want == "maybe":
-                        self.assertIn("Check before trying again", btn.text)
+                        self.assertIn("Reopen this page to check", btn.text)
+                        # And an amber toast says what to do.
+                        toast = WebDriverWait(self.browser, 3).until(
+                            lambda d: d.find_element(By.CSS_SELECTOR, ".bdh-toast"))
+                        self.assertIn("tone-warning", toast.get_attribute("class"))
+                        self.assertEqual(toast.text.strip(), no_reply)
+                    else:
+                        self.assertFalse(self.browser.find_elements(By.CSS_SELECTOR, ".bdh-toast.tone-warning"))
                     # The form is usable again.
                     self.assertFalse(self.js("return document.querySelector('input[name=\"one__name\"]').disabled"))
                     self.assertFalse(self.js("return document.querySelector('[data-remove=\"two\"]').disabled"))
+                self.js("BDHUi.clearToast && BDHUi.clearToast()")
+                HAInstance.objects.all().delete()
+
+    def test_ha_delete_greys_the_locked_fields(self):
+        # While a Delete is on its way the form is locked, and its fields look it (UX): the
+        # instance's Name, Site, Address, token and Default, on the wall and on a phone.
+        faded = """
+            const card = document.querySelector('[data-instance="one"]');
+            const els = [...card.querySelectorAll('.hst-in')].concat(
+                [...card.querySelectorAll('.hst-tog input')].map(i => i.nextElementSibling));
+            return els.map(e => {
+                let o = 1;
+                for (let n = e; n && n !== card; n = n.parentElement) o *= parseFloat(getComputedStyle(n).opacity);
+                return [e.name || e.previousElementSibling && e.previousElementSibling.name || e.className, o];
+            });
+        """
+        for width, height in ((1920, 1080), (390, 844)):
+            with self.subTest(width=width):
+                self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+                    "width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
+                self.addCleanup(self.browser.execute_cdp_cmd, "Emulation.clearDeviceMetricsOverride", {})
+                HAInstance = self.ha_pair()
+                btn, x, y, ms = self.open(reverse("hub_settings_ha"), '[data-remove="one"]')
+                before = self.js(faded)
+                self.assertGreaterEqual(len(before), 4, before)
+                self.assertTrue(all(o > 0.9 for _n, o in before), before)
+                self.js(GATE)
+                self.full_hold(x, y, ms)
+                self.wait_state(btn, "pending")
+                during = self.js(faded)
+                self.assertTrue(all(o <= 0.5 for _n, o in during), f"a locked field doesn't look it: {during}")
+                self.js("window.__gate.shift()(500, {ok: false})")
+                self.wait_state(btn, "err")
+                self.assertTrue(all(o > 0.9 for _n, o in self.js(faded)))
                 HAInstance.objects.all().delete()
 
     def test_settings_uninstall_reports_each_outcome(self):
@@ -548,11 +617,18 @@ class HoldCancelTests(SeleniumTestCase):
         url = reverse("hub_settings_app_manage", args=["hello"])
         apps = reverse("hub_settings_apps")
         uninstall = self.patch("hub_settings.apps_views.services.uninstall")
-        for case, answer, want in (
-            ("data kept", "hub", "maybe"),
-            ("the hub said no", "(502, {ok: false, error: 'Couldn\u2019t uninstall: supervisor is down'})", "err"),
-            ("no reply", "wait", "maybe"),
-            ("no reply, but it went", "gone", "gone"),
+        no_reply = "No reply from the hub. Go back to Apps to see whether Hello is still installed."
+        unknown = "Hello was uninstalled, but the hub couldn\u2019t confirm its data was deleted."
+        log = lambda: self.js("return JSON.parse(sessionStorage.getItem('holdlog'))")  # noqa: E731
+        for case, purge, answer, want in (
+            ("data kept", True, "hub", "kept"),
+            ("the hub said no", True, "(502, {ok: false, error: 'Couldn\u2019t uninstall: supervisor is down'})", "err"),
+            ("no reply", True, "wait", "maybe"),
+            ("headers, then a body that never ends", True, "(200, null, true)", "maybe"),
+            ("data deleted, it says", True, f"(200, {{ok: true, next: '{apps}', purged_data: true}})", "gone"),
+            ("data deletion not reported", True, f"(200, {{ok: true, next: '{apps}'}})", "unknown"),
+            ("no reply, but it went", True, "gone", "unknown"),
+            ("no reply, but it went (data not asked about)", False, "gone", "gone"),
         ):
             with self.subTest(case):
                 AppInstall.objects.create(app_id="hello", runtime="container", memory_mb=128,
@@ -561,8 +637,10 @@ class HoldCancelTests(SeleniumTestCase):
                     AppInstall.objects.filter(app_id=app_id).delete(), {"deleted": app_id, "purged_data": False})[1]
                 self.prepare = None
                 btn, x, y, ms = self.open(url, "#ap-uninstall-btn")
-                self.js("document.querySelector('.ap-purge').click()")
-                self.assertTrue(self.js("return document.querySelector('[name=purge]').checked"))
+                self.js("sessionStorage.clear()")
+                if purge:
+                    self.js("document.querySelector('.ap-purge').click()")
+                self.assertEqual(self.js("return document.querySelector('[name=purge]').checked"), purge)
                 self.js(HOLD_LOG, btn)
                 if answer != "hub":
                     self.js(GATE + "document.getElementById('ap-uninstall').dataset.waitMs = '600';")
@@ -572,28 +650,124 @@ class HoldCancelTests(SeleniumTestCase):
                 if answer.startswith("("):
                     self.wait_state(btn, "pending")
                     self.js(f"window.__gate.shift(){answer}")
-                if case == "data kept":
+                if want == "kept":
                     WebDriverWait(self.browser, 10).until(lambda d: d.current_url.endswith(apps))
-                    log = self.js("return JSON.parse(sessionStorage.getItem('holdlog'))")
                     self.assertTrue(any(e.startswith("maybe|Uninstalled") and "Its data is still on the hub" in e
-                                        for e in log), log)
-                    body = self.browser.find_element(By.TAG_NAME, "body").text
-                    self.assertIn("Hello was uninstalled, but its data couldn\u2019t be deleted, so it\u2019s still on the hub.",
-                                  body)
-                    self.assertNotIn("Uninstalled.", body)
+                                        for e in log()), log())
+                    banner = self.browser.find_element(By.CSS_SELECTOR, ".hst-note.warn")
+                    self.assertEqual(banner.text.strip(), "Hello was uninstalled, but its data couldn\u2019t be "
+                                                          "deleted, so it\u2019s still on the hub.")
+
+                    self.assertNotIn("Uninstalled.", self.browser.find_element(By.TAG_NAME, "body").text)
+                elif want == "unknown":
+                    WebDriverWait(self.browser, 10).until(lambda d: d.current_url.endswith(apps))
+                    self.assertTrue(any(e.startswith("maybe|Uninstalled") and "Couldn\u2019t confirm its data was deleted"
+                                        in e for e in log()), log())
+                    toast = WebDriverWait(self.browser, 5).until(lambda d: d.find_element(By.CSS_SELECTOR, ".bdh-toast"))
+                    self.assertIn("tone-warning", toast.get_attribute("class"))
+                    self.assertEqual(toast.text.strip(), unknown)
                 elif want == "gone":
                     WebDriverWait(self.browser, 10).until(lambda d: d.current_url.endswith(apps))
+                    self.assertFalse([e for e in log() if e.startswith("maybe|")], log())
+                    self.assertFalse(self.browser.find_elements(By.CSS_SELECTOR, ".bdh-toast.tone-warning"))
                 else:
                     self.wait_state(btn, want)
                     note = self.browser.find_element(By.ID, "ap-uninstall-err")
                     if want == "err":
                         self.assertIn("Not uninstalled", btn.text)
                         self.assertEqual(note.text, "Couldn\u2019t uninstall: supervisor is down")
+                        self.assertEqual(note.get_attribute("class"), "hst-note bad")
                     else:
-                        self.assertIn("Not sure it was uninstalled", btn.text)
-                        self.assertIn("Check before trying again", btn.text)
-                        self.assertIn("No reply from the hub", note.text)
+                        self.assertIn("No reply", btn.text)
+                        self.assertIn("Check the Apps list", btn.text)
+                        self.assertEqual(note.text, no_reply)
+                        self.assertEqual(note.get_attribute("class"), "hst-note warn")
                 AppInstall.objects.filter(app_id="hello").delete()
+
+    def test_settings_warning_banner_keeps_contrast(self):
+        # The amber banner (data kept, no reply) keeps 4.5:1 on the Settings surface, measured
+        # as rendered.
+        from broker.models import AppInstall
+
+        AppInstall.objects.create(app_id="hello", runtime="container", memory_mb=128,
+                                  manifest={"id": "hello", "name": "Hello"})
+        self.prepare = None
+        self.open(reverse("hub_settings_app_manage", args=["hello"]), "#ap-uninstall-btn")
+        note = self.js("""
+            const n = document.getElementById('ap-uninstall-err');
+            n.className = 'hst-note warn'; n.hidden = false;
+            n.textContent = 'No reply from the hub. Go back to Apps to see whether Hello is still installed.';
+            return n;
+        """)
+        got = self.js(SURFACE, note)
+        self.assertEqual(got["fg"][:3], [252, 211, 77], got)
+        surfaces = _surfaces(got["layers"])
+        ratio = min(_contrast(_over(got["fg"], s), s) for s in surfaces)
+        print(f"\nSettings warning banner contrast: {ratio:.2f}")
+        self.assertGreaterEqual(ratio, 4.5, got)
+
+    def test_compact_holds_fill_a_phone_row_and_keep_their_wall_width(self):
+        # UX (#503 r6): a compact hold's label and second line wrap (never "…"); under 600 px it
+        # fills its row in every state; on the wall its idle width is its least and its right
+        # edge stays put.
+        from tests.phone_layout import check_layout
+
+        geom = """
+            const b = arguments[0], p = b.parentElement, r = b.getBoundingClientRect();
+            const pr = p.getBoundingClientRect(), s = getComputedStyle(p);
+            return {left: r.left, right: r.right, width: r.width, height: r.height,
+                    rowLeft: pr.left + p.clientLeft + parseFloat(s.paddingLeft),
+                    rowRight: pr.left + p.clientLeft + p.clientWidth - parseFloat(s.paddingRight),
+                    lblBottom: (b.querySelector('.lbl') || b).getBoundingClientRect().bottom,
+                    subTop: (b.querySelector('.sub') || b).getBoundingClientRect().top};
+        """
+        long_sub = "Open this page again to see whether it went"
+        results = [(s, {"label": "No reply from the hub at all", "sub": long_sub, "reset": 0})
+                   for s in ("ok", "maybe", "err")]
+
+        def states(btn, x, y):
+            yield "idle"
+            self.touch("touchStart", x, y)
+            self.assert_holding(btn)
+            yield "holding"
+            self.touch("touchCancel")
+            self.wait_state(btn, "idle", timeout=3)
+            self.js("bdh.hold.state(arguments[0], 'pending')", btn)
+            yield "pending"
+            for state, spec in results:
+                self.js("bdh.hold.state(arguments[0], arguments[1], arguments[2])", btn, state, spec)
+                yield state
+
+        def check(name, path, selector, acted):
+            if name == "home_edit":
+                return  # the bar variant (the SDK's wraps already)
+            for width, height in ((390, 844), (1920, 1080)):
+                with self.subTest(width=width):
+                    self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+                        "width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
+                    btn, x, y, _ms = self.open(path, selector)
+                    self.assertEqual(btn.get_attribute("data-hold-variant"), "compact")
+                    idle = None
+                    for state in states(btn, x, y):
+                        g = self.js(geom, btn)
+                        idle = idle or g
+                        # (While held, only the button's own text: the full check scrolls the page.)
+                        cut = self.js(HOLD_TEXT_CUT, btn) if state == "holding" else check_layout(self.browser)["cut"]
+                        self.assertEqual(cut, [], f"{name} {width} {state}: hold text cut")
+                        if width < 600:
+                            self.assertGreaterEqual(g["width"], g["rowRight"] - g["rowLeft"] - 1,
+                                                    f"{name} {state}: doesn't fill its row {g}")
+                        else:
+                            self.assertGreaterEqual(g["width"], idle["width"] - 0.5,
+                                                    f"{name} {state}: narrower than idle {g} {idle}")
+                            self.assertAlmostEqual(g["right"], idle["right"], delta=1,
+                                                   msg=f"{name} {state}: moved off the right {g} {idle}")
+                    if width < 600:
+                        # The longest one doesn't fit on one line: its second line went under the label.
+                        self.assertGreaterEqual(g["subTop"], g["lblBottom"] - 1, f"{name}: the result didn't wrap {g}")
+
+        self.addCleanup(self.browser.execute_cdp_cmd, "Emulation.clearDeviceMetricsOverride", {})
+        self.each_page(check)
 
     def test_a_full_hold_acts(self):
         # The control: the same press, held to the end, does act.

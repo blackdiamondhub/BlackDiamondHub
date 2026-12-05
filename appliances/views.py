@@ -3,6 +3,7 @@ import logging
 import re
 import time
 from datetime import datetime
+from urllib.parse import urlencode
 
 from django.db import transaction
 import requests
@@ -212,7 +213,8 @@ def connectors(request, errors=None, form=None, status=200):
     form = form or {}
     return _render(request, "appliances/connectors.html", "connectors", rows=rows,
                    errors_for=(errors or {}).get(form.get("app_id"), {}), form=form, created=request.GET.get("created", ""),
-                   deleted=request.GET.get("deleted") == "1", remove_failed=request.GET.get("remove_failed") == "1",
+                   deleted=request.GET.get("deleted") == "1", removed=request.GET.get("removed", "")[:80],
+                   remove_failed=request.GET.get("remove_failed") == "1",
                    status=status)
 
 
@@ -254,12 +256,14 @@ def appliance_delete(request, key):
     from . import remove
 
     appliance = get_object_or_404(Appliance, key=key)
+    name = appliance.name
     try:
         remove.remove(appliance)
     except Exception:  # noqa: BLE001 - usually the history database being unreachable
         logging.getLogger(__name__).warning("couldn't remove appliance %s", key, exc_info=True)
         return redirect(reverse("appliances_connectors") + "?remove_failed=1")
-    return redirect(reverse("appliances_connectors") + "?deleted=1")
+    # The banner names what went ("Water heater removed.").
+    return redirect(reverse("appliances_connectors") + "?" + urlencode({"removed": name}))
 
 
 # -- the mapping page ---------------------------------------------------------------------------------

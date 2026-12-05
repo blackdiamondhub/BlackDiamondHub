@@ -361,3 +361,54 @@ class LayoutCheckerTest(SeleniumTestCase):
         found = check_scrolled(self.browser)
         self.assertTrue(any("under div#foot" in " ".join(v.get("covered", [])) for v in found.values()), found)
 
+    def test_controls_in_an_inner_scroller_count_where_scrolling_brings_them(self):
+        # Below an inner scroller's scrollport a control doesn't paint now, but scrolling
+        # brings it: it is on the page (missing, hit), and a press there must reach it; it isn't
+        # covered by whatever is pinned where it would be if the scroller didn't clip it.
+        self.add('<div id="scroller" style="position:absolute;top:100px;left:400px;width:300px;height:200px;'
+                 'overflow:auto;background:#eee">'
+                 '<div style="height:600px">Top of the list</div>'
+                 '<div style="position:relative"><button id="deep" style="height:48px">Deep</button>'
+                 '<div style="position:absolute;inset:0"></div></div>'
+                 '<button id="deep-ok" style="height:48px">Deep ok</button></div>')
+        b = self.browser
+        at_rest = b.execute_script("return document.getElementById('deep-ok').getBoundingClientRect().toJSON()")
+        self.assertGreater(at_rest["top"], 300, "the test needs it below the scrollport")
+        self.add(f'<div id="pin" style="position:fixed;left:{at_rest["left"] - 4}px;top:{at_rest["top"] - 4}px;'
+                 f'width:{at_rest["width"] + 8}px;height:{at_rest["height"] + 8}px;background:#000"></div>')
+        report = check_layout(b, ["#deep-ok"])
+        self.assertEqual(report["missing"], [])
+        hit = " ".join(report["hit"])
+        self.assertIn("button#deep", hit)
+        self.assertNotIn("deep-ok", hit)
+        covered = " ".join(report["covered"])
+        self.assertNotIn("deep-ok", covered)
+        self.assertNotIn("Deep ok", covered)
+        # Scrolled into the scrollport, the same pinned box over it is a fault.
+        b.execute_script("const s = document.getElementById('scroller'); s.scrollTop = s.scrollHeight;"
+                         "const r = document.getElementById('deep-ok').getBoundingClientRect(), p = document.getElementById('pin');"
+                         "p.style.left = (r.left - 4) + 'px'; p.style.top = (r.top - 4) + 'px';")
+        self.assertIn("button#deep-ok", " ".join(check_layout(b)["covered"]))
+
+    def test_hold_text_cut_off(self):
+        # A hold's label or second line is never cut: not "…", not running out of the button.
+        # One that wraps is fine.
+        hold = ('<button id="{id}" class="bdh-hold" data-bdh-hold style="position:absolute;top:{top}px;left:600px;'
+                'width:140px;min-height:48px;display:flex;flex-wrap:wrap;{extra}">{inner}</button>')
+        ell = 'display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;max-width:100%'
+        self.add(hold.format(id="dots", top=200, extra="", inner=f'<span class="lbl" style="{ell}">Uninstall a very long name</span>'))
+        self.add(hold.format(id="spill", top=300, extra="overflow:hidden;height:48px",
+                             inner='<span class="lbl">Uninstall</span><span class="sub" style="white-space:nowrap">'
+                                   'Its data is still on the hub</span>'))
+        # (The SDK's default label is 28 px bold: the button is wide enough for the label, not for both.)
+        self.add(hold.format(id="wraps", top=400, extra="width:300px",
+                             inner='<span class="lbl">Uninstalled</span><span class="sub">Its data is still on the hub</span>'))
+        cut = " ".join(check_layout(self.browser)["cut"])
+        self.assertIn("button#dots", cut)
+        self.assertIn("button#spill", cut)
+        self.assertNotIn("button#wraps", cut)
+        self.assertGreater(self.browser.execute_script(
+            "return document.querySelector('#wraps .sub').getClientRects().length > 0 &&"
+            " document.querySelector('#wraps .sub').getBoundingClientRect().top -"
+            " document.querySelector('#wraps .lbl').getBoundingClientRect().bottom"), -1, "#wraps should wrap")
+
