@@ -25,15 +25,15 @@ def _hooks(manifest):
 def describe(install):
     """What the Settings pages show for one install: its name, icon, whether
     it can be shared and what guests get from it."""
-    from broker import remote
+    from broker import names, remote
 
     app_id, manifest = install.app_id, install.manifest if isinstance(install.manifest, dict) else {}
     try:
         tiles = remote._tiles(app_id, manifest) if manifest else ()
     except Exception:
         tiles = ()
-    label = tiles[0].title if tiles else str(manifest.get("name") or app_id.replace("_", " ").title())
-    icon = tiles[0].icon if tiles else ""
+    label = names.install_name(install)
+    icon = names.install_icon(install)
     hooks = _hooks(manifest)
     parts = []
     if any(GUEST in t.modes for t in tiles):

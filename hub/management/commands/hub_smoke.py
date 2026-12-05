@@ -6,10 +6,16 @@ app's wheel has been installed next to the hub:
     python manage.py hub_smoke --app wifi
 
 For each selected plugin it checks that every hook path imports, every tile
-icon is found by the static finders, and every tile page renders (status
-below 500) for a signed-in superuser. Pages run against a throwaway test
+icon is found by the static finders (and every SVG tile icon, plus the
+app's conventional ``hub/icon.svg`` even when it has no tiles, has a top
+gradient stop that gives its white glyph at least 2:1, ``hub.icons``), and every tile page
+renders (status below 500) for a signed-in superuser. A tile titled like the
+app's catalog name must spell it the same way (``broker.names``); the catalog
+is ``--catalog <file>`` or the hub's cached copy, and the check is skipped
+when there is neither. Pages run against a throwaway test
 database, so it is safe to point at any settings module.
 """
+import json
 from importlib import import_module
 
 from django.conf import settings
@@ -21,6 +27,8 @@ from django.test import Client
 from django.test.utils import setup_test_environment, teardown_test_environment
 from django.urls import reverse
 
+from broker import catalog, names
+from hub.icons import spec_icon_problems
 from hub.loader import DOTTED_FIELDS
 
 
@@ -37,6 +45,10 @@ class Command(BaseCommand):
             "--app", action="append", dest="apps", default=[],
             help="Plugin id to check (repeatable). Default: all plugins.",
         )
+        parser.add_argument(
+            "--catalog", default="",
+            help="catalog.json to compare tile titles with. Default: the hub's cached catalog.",
+        )
 
     def handle(self, *args, apps=(), **options):
         specs = {spec.id: spec for spec in settings.HUB_PLUGINS}
@@ -49,6 +61,7 @@ class Command(BaseCommand):
         selected = [specs[a] for a in apps] if apps else list(specs.values())
 
         problems = []
+        data = self._catalog(options.get("catalog") or "")
         for spec in selected:
             hooks = [(name, getattr(spec, name)) for name in DOTTED_FIELDS]
             hooks += [(f"provides[{cap}]", path) for cap, path in (spec.provides or {}).items()]
@@ -58,11 +71,9 @@ class Command(BaseCommand):
                         _resolve(path)
                     except Exception as exc:  # noqa: BLE001
                         problems.append(f"{spec.id}: {name} {path!r}: {exc!r}")
-            for tile in spec.tiles:
-                for attr in ("icon", "icon_on"):
-                    path = getattr(tile, attr, "")
-                    if (path or attr == "icon") and not finders.find(path):
-                        problems.append(f"{spec.id}: {attr} {path!r} not found")
+            problems += spec_icon_problems(spec, finders.find)
+            if data is not None:
+                problems += names.tile_casing_problems(spec, data)
 
         problems += self._render(selected)
         for spec in selected:
@@ -70,6 +81,18 @@ class Command(BaseCommand):
         if problems:
             raise CommandError("smoke test failed:\n  " + "\n  ".join(problems))
         self.stdout.write(self.style.SUCCESS("hub smoke OK"))
+
+    def _catalog(self, path):
+        if path:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    return json.load(f)
+            except (OSError, ValueError) as exc:
+                raise CommandError(f"--catalog {path}: {exc}") from exc
+        data = catalog.snapshot()
+        if data is None:
+            self.stdout.write("names: no catalog cached, tile titles not compared (pass --catalog)")
+        return data
 
     def _render(self, specs):
         problems = []

@@ -56,9 +56,12 @@ class OccupancyHubTests(TestCase):
         spec = remote.spec_from_manifest(make_install("half", manifest=half), half)
         self.assertIsNone(spec.occupancy)
         self.assertEqual(spec.occupancy_label, "")
-        unnamed = occupancy_manifest("tub", label="")
+        unnamed = occupancy_manifest("tub", label="")  # the fixture's tile is titled "Cameras"
         self.assertEqual(remote.spec_from_manifest(make_install("tub", manifest=unnamed), unnamed).occupancy_label,
-                         "tub")
+                         "Cameras")  # the app's name (#483), never its id
+        unnamed = dict(occupancy_manifest("spa", label=""), tiles=[], name="")
+        self.assertEqual(remote.spec_from_manifest(make_install("spa", manifest=unnamed), unnamed).occupancy_label,
+                         "Spa")  # no name anywhere: a readable id, never the raw one
 
     def test_participants_are_only_occupancy_apps(self):
         self.assertEqual([s.id for s in occupancy.participants()], ["frame"])

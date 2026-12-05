@@ -16,7 +16,7 @@ from django.db import transaction
 from django.utils import timezone
 from packaging.version import InvalidVersion, Version
 
-from . import catalog, contracts, leases, remote, supervisor
+from . import catalog, contracts, leases, names, remote, supervisor
 from .errors import ServiceError
 from .leases import Busy
 from .models import AppInstall, is_reserved
@@ -529,8 +529,9 @@ def _finish_attempt(app_id, attempt, timeout):
     if state == PENDING:
         log.info("%s: installed; its manifest isn't verified yet (guests can't use it until it is)", app_id)
     if guest == "nothing":
-        jobs.note(app_id, NOTHING_FOR_GUESTS.format(name=catalog.display_name(record)))
+        jobs.note(app_id, NOTHING_FOR_GUESTS.format(name=names.install_name(record)))
     return record
+
 
 def update_available(record, data=None):
     """The newest compatible catalog version newer than ``record``'s, or None."""

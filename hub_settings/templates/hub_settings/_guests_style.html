@@ -17,8 +17,10 @@
     .gv-app { border-bottom: 1px solid rgba(255,255,255,.05); }
     .gv-row { display: flex; align-items: center; gap: 16px; min-height: 68px; padding: 8px 14px 8px 22px; cursor: pointer; margin: 0; }
     .gv-row:hover { background: rgba(91,164,230,.05); }
-    .gv-row img, .gv-lock img { width: 40px; height: 40px; flex: none; object-fit: contain; }
-    .gv-row .ph, .gv-lock .ph { width: 40px; height: 40px; flex: none; display: grid; place-items: center; color: var(--dim); }
+    {% include 'hub_settings/_app_icon_style.html' %}
+    .gv-row .ap-ic, .gv-lock .ap-ic { width: 40px; height: 40px; border-radius: 10px; }
+    .gv-row .ap-ic img, .gv-lock .ap-ic img { width: 30px; height: 30px; }
+    .gv-row .ap-ic i, .gv-lock .ap-ic i { font-size: 18px; }
     .gv-row .lbl { flex: 1; min-width: 0; }
     .gv-row .lbl b { display: block; font-size: 17px; font-weight: 500; }
     .gv-row .lbl small { display: block; color: var(--mut); font-size: 13.5px; margin-top: 3px; line-height: 1.35; }
@@ -34,7 +36,7 @@
     .gv-hit { width: 84px; min-height: 48px; display: grid; place-items: center; flex: none; text-align: center; }
     .gv-lock { display: flex; align-items: center; gap: 16px; min-height: 64px; padding: 8px 22px; border-bottom: 1px solid rgba(255,255,255,.05); }
     .gv-lock:last-child { border-bottom: 0; }
-    .gv-lock img { opacity: .6; }
+    .gv-lock .ap-ic { opacity: .6; }
     .gv-lock .lbl { flex: 1; }
     .gv-lock .lbl b { display: block; font-size: 16px; font-weight: 500; color: var(--mut); }
     .gv-lock .lbl small { display: block; color: var(--mut); font-size: 13.5px; margin-top: 3px; }
@@ -62,7 +64,8 @@
     }
     @media (max-width: 760px) {
         .gv-row { padding: 8px 6px 8px 16px; gap: 12px; }
-        .gv-row img, .gv-row .ph { width: 36px; height: 36px; }
+        .gv-row .ap-ic { width: 36px; height: 36px; }
+        .gv-row .ap-ic img { width: 27px; height: 27px; }
         .gv-hit { width: 72px; }
         .gv-colhead { padding: 10px 6px 6px 16px; }
         .gv-tip, .gv-up, .gv-lock, .gv-link { padding-left: 16px; padding-right: 16px; }

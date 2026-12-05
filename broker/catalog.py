@@ -250,6 +250,27 @@ def get(refresh_stale=True):
         return _cache["data"]
 
 
+def snapshot():
+    """The catalog this process has, without ever waiting: no fetch, and no
+    ``_lock`` either (``refresh`` holds it across its HTTP request, up to
+    ``TIMEOUT``). Reads the one ``_cache["data"]`` reference, which a refresh
+    replaces whole. Loads (or reloads) the disk copy only when the lock is
+    free right now. None when nothing is cached yet.
+
+    For labels (``broker.names``): naming an app must never stall a page,
+    the app proxy or a notification on GitHub."""
+    root = str(cache_dir())
+    data = _cache["data"] if _cache["dir"] == root else None
+    if data is None or _disk_mtime() > _cache["disk_mtime"]:
+        if _lock.acquire(blocking=False):
+            try:
+                _ensure_loaded()
+                data = _cache["data"]
+            finally:
+                _lock.release()
+    return data
+
+
 # --- reading it ----------------------------------------------------------------
 
 def compatible(entry, api=None, sdk=None, channel=None):
@@ -281,28 +302,6 @@ def app(app_id, data=None):
     data = get() if data is None else data
     entry = ((data or {}).get("apps") or {}).get(app_id)
     return entry if isinstance(entry, dict) else None
-
-
-def display_name(install):
-    """What to call an installed app: its first tile's title, else its manifest or
-    store name, else its id made readable. Never fetches; uses the cached catalog."""
-    manifest = install.manifest if isinstance(install.manifest, dict) else {}
-    tiles = manifest.get("tiles")
-    if isinstance(tiles, list) and tiles and isinstance(tiles[0], dict):
-        title = tiles[0].get("title")
-        if isinstance(title, str) and title.strip():
-            return title.strip()
-    if isinstance(manifest.get("name"), str) and manifest["name"].strip():
-        return manifest["name"].strip()
-    try:
-        entry = app(install.app_id, get(refresh_stale=False) or {}) or {}
-    except Exception:
-        log.exception("catalog lookup for %s failed", install.app_id)
-        entry = {}
-    name = entry.get("name")
-    if isinstance(name, str) and name.strip():
-        return name.strip()
-    return install.app_id.replace("_", " ").title()
 
 
 def versions(app_id, data=None):

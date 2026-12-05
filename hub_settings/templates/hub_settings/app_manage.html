@@ -4,15 +4,15 @@
 {% block section %}
 {% if app.busy %}<meta http-equiv="refresh" content="3">{% endif %}
 {% include 'hub_settings/_apps_style.html' %}
-<div class="hst-head">
-    <a class="hst-btn ghost" href="{% url 'hub_settings_apps' %}" aria-label="Back to apps" style="display:grid;place-items:center;padding:0 16px"><i class="fas fa-chevron-left" aria-hidden="true"></i></a>
+<div class="hst-head ap-mhead">
+    <a class="hst-btn ghost ap-back" href="{% url 'hub_settings_apps' %}" aria-label="Back to apps"><i class="fas fa-chevron-left" aria-hidden="true"></i></a>
     {% include 'hub_settings/_app_icon.html' with src=app.img lg=1 %}
-    <div>
+    <div class="ap-title">
         <h2>{{ app.label }}</h2>
         <p><span class="ap-st"><span class="ap-dot {{ app.dot }}"></span>{{ app.status }}</span> · v{{ app.version }}{% if app.beta %}<span class="ap-pill beta">Beta</span>{% endif %}{% if app.used_mb %} · {{ app.used_mb }} of {{ app.limit_mb }} MB{% elif app.limit_mb %} · up to {{ app.limit_mb }} MB{% endif %}</p>
     </div>
     <div class="act">
-        <form method="post" action="{% url 'hub_settings_app_restart' app.id %}">{% csrf_token %}<button class="hst-btn ghost" type="submit"{% if app.busy %} disabled{% endif %}><i class="fas fa-rotate-right" aria-hidden="true"></i> Restart</button></form>
+        <form method="post" action="{% url 'hub_settings_app_restart' app.id %}">{% csrf_token %}<button class="hst-btn ghost ap-restart" type="submit" aria-label="Restart {{ app.label }}"{% if app.busy %} disabled{% endif %}><i class="fas fa-rotate-right" aria-hidden="true"></i><span class="ap-btxt"> Restart</span></button></form>
         {% if review and not app.busy %}<a class="hst-btn amber" href="#review"><i class="fas fa-shield-halved" aria-hidden="true"></i> Review update</a>
         {% elif app.update %}<form method="post" action="{% url 'hub_settings_app_update' app.id %}">{% csrf_token %}<button class="hst-btn" type="submit"{% if app.busy %} disabled{% endif %}>{% if app.busy and job.label == 'Updating' %}Updating…{% else %}Update to v{{ app.update }}{% if app.update_beta %} (beta){% endif %}{% endif %}</button></form>{% endif %}
     </div>

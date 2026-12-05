@@ -225,10 +225,11 @@ class PublishTests(ShareTestCase):
     def test_list_names_tileless_provider_not_by_id(self):
         provider = make_install("sunpeaks_events", manifest=manifest(id="sunpeaks_events", shares=EVENTS,
                                                                      tiles=[], name=""))
-        with mock.patch("broker.catalog.get", return_value={"apps": {"sunpeaks_events": {"name": "Sun Peaks Events"}}}):
+        with mock.patch("broker.catalog.snapshot",
+                        return_value={"apps": {"sunpeaks_events": {"name": "Sun Peaks Events"}}}):
             self.assertEqual(self.ok("shares.list", install=provider)["shares"][0]["provider_title"],
                              "Sun Peaks Events")
-        with mock.patch("broker.catalog.get", return_value=None):
+        with mock.patch("broker.catalog.snapshot", return_value=None):
             self.assertEqual(self.ok("shares.list", install=provider)["shares"][0]["provider_title"],
                              "Sunpeaks Events")
 

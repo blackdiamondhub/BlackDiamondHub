@@ -8,7 +8,7 @@ from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from broker import catalog, jobs, services
+from broker import catalog, jobs, remote, services
 from broker.models import AppInstall
 from broker.tests.base import reset_broker
 from broker.tests.test_supervisor import SUPERVISOR, CatalogTestCase, SupervisorMixin, catalog_data, version
@@ -514,3 +514,134 @@ class AppsPageTests(SupervisorMixin, CatalogTestCase, TestCase):
         self.assertEqual(describe("ha.read:sensor.*")["detail"], "sensor.*")
         self.assertEqual(describe("events.subscribe:#")["detail"], "everything")
         self.assertEqual(describe("weird")["title"], "weird")
+
+
+@override_settings(**SUPERVISOR)
+class AppNamesOnPagesTests(SupervisorMixin, CatalogTestCase, TestCase):
+    """#482/#483: every Settings surface names an app from the catalog (never
+    its id) and draws a validated icon with <img>."""
+
+    ICON = ("https://raw.githubusercontent.com/blackdiamondhub/bdh-app-sunpeaks-events/v1.2.0b3/"
+            "sunpeaks_events/static/sunpeaks_events/hub/icon.svg")
+
+    def setUp(self):
+        super().setUp()
+        reset_broker()
+        self.addCleanup(reset_broker)
+        patcher = patch("broker.remote.fetch_manifest", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        User = get_user_model()
+        self.client.force_login(User.objects.create_user("staff", password="pw", is_staff=True))
+        data = catalog_data(version(), app_id="sunpeaks_events")
+        data["apps"]["sunpeaks_events"].update(name="Sun Peaks Events", icon=self.ICON,
+                                               repo="blackdiamondhub/bdh-app-sunpeaks-events")
+        data["apps"]["rheem_hpwh"] = {"name": "Rheem Water Heater", "description": "",
+                                      "repo": "blackdiamondhub/bdh-connector-rheem-hpwh",
+                                      "icon": "http://evil.example/icon.svg", "versions": [version()]}
+        data["apps"]["unnamed_app"] = {"name": "", "description": "", "repo": "blackdiamondhub/bdh-app-unnamed-app",
+                                       "versions": [version()]}
+        self.served = data
+        catalog.refresh(force=True)
+
+    def test_the_store_before_install(self):
+        page = self.client.get(reverse("hub_settings_store"))
+        names = [a["name"] for a in page.context["apps"]]
+        self.assertEqual(names, ["Rheem Water Heater", "Sun Peaks Events", "Unnamed App"])  # sorted by name
+        html = page.content.decode()
+        self.assertIn(f'<img src="{self.ICON}" alt="">', html)
+        self.assertNotIn("evil.example", html)  # a rejected icon is not drawn
+        for app_id in ("sunpeaks_events", "rheem_hpwh"):
+            self.assertNotIn(f"<b>{app_id}</b>", html)
+        sheet = self.client.get(reverse("hub_settings_store_app", args=["sunpeaks_events"]))
+        self.assertContains(sheet, "Sun Peaks Events")
+        self.assertNotContains(sheet, "Sunpeaks Events")
+
+    def test_names_are_escaped(self):
+        self.served["apps"]["sunpeaks_events"]["name"] = 'Events & <b>"x"</b>'
+        catalog.refresh(force=True)
+        html = self.client.get(reverse("hub_settings_store")).content.decode()
+        self.assertIn("Events &amp; &lt;b&gt;&quot;x&quot;&lt;/b&gt;", html)
+        self.assertNotIn('<b>"x"</b>', html)
+
+    def installed(self, app_id, manifest):
+        return AppInstall.objects.create(app_id=app_id, version="1.0.0", runtime=AppInstall.CONTAINER, enabled=True,
+                                         upstream="http://127.0.0.1:9", manifest=manifest)
+
+    def test_installed_manage_and_guests_use_the_catalog_name(self):
+        self.installed("sunpeaks_events", {"id": "sunpeaks_events", "tiles": [
+            {"title": "Events", "url": "/sunpeaks_events/", "url_name": "x", "icon": "sunpeaks_events/hub/icon.svg",
+             "section": "lodge"}]})
+        self.installed("rheem_hpwh", {"id": "rheem_hpwh", "kind": "connector", "tiles": []})
+        remote.installs_changed()
+        rows = {r["id"]: r for r in self.client.get(reverse("hub_settings_apps")).context["rows"]}
+        self.assertEqual(rows["sunpeaks_events"]["label"], "Sun Peaks Events")
+        self.assertEqual(rows["rheem_hpwh"]["label"], "Rheem Water Heater")
+        self.assertEqual(rows["rheem_hpwh"]["img"], "")  # its catalog icon was rejected; no icon, not the URL
+        manage = self.client.get(reverse("hub_settings_app_manage", args=["rheem_hpwh"]))
+        self.assertContains(manage, "Rheem Water Heater")
+        guests = self.client.get(reverse("hub_settings_guests")).content.decode()
+        self.assertIn("Sun Peaks Events", guests)
+        self.assertNotIn("Sunpeaks Events", guests)
+
+    def test_guests_skip_hidden_tiles_and_draw_catalog_icons(self):
+        # A tile the hub won't show (bad route, unknown section) is passed over for the name and icon;
+        # a tile-less install draws its catalog icon; anything else gets the same fallback tile as Installed.
+        self.installed("skipper", {"id": "skipper", "tiles": [
+            {"title": "Hidden", "url": "//evil.example/", "url_name": "a", "icon": "skipper/bad.svg", "section": "lodge"},
+            {"title": "Odd", "url": "/skipper/odd/", "url_name": "b", "icon": "skipper/odd.svg", "section": "nowhere"},
+            {"title": "Skipper", "url": "/skipper/", "url_name": "c", "icon": "skipper/good.svg", "section": "lodge"}]})
+        self.installed("sunpeaks_events", {"id": "sunpeaks_events", "tiles": []})
+        self.installed("unnamed_app", {"id": "unnamed_app", "tiles": []})
+        remote.installs_changed()
+        html = self.client.get(reverse("hub_settings_guests")).content.decode()
+        good = remote.static_url("skipper", "skipper/good.svg")
+        self.assertIn(f'<span class="ap-ic"><img src="{good}" alt=""></span><span class="lbl"><b>Skipper</b>',
+                      " ".join(html.split()).replace("> <", "><"))
+        self.assertNotIn("skipper/bad.svg", html)
+        self.assertNotIn("skipper/odd.svg", html)
+        self.assertNotIn(">Hidden<", html)
+        self.assertIn(f'<span class="ap-ic"><img src="{self.ICON}" alt=""></span>', html)
+        self.assertIn('<span class="ap-ic"><i class="fas fa-puzzle-piece" aria-hidden="true"></i></span>', html)
+        self.assertNotIn('class="ph"', html)  # no bare glyph: one fallback tile everywhere
+
+    def test_a_tile_with_no_icon_draws_the_catalog_icon_on_installed_and_manage(self):
+        # Reviewer: remote._tiles() turns an empty tile icon into the app's static root. That is not an
+        # icon, on the spec path (Installed, Manage) as much as the manifest path: the catalog icon (or
+        # the neutral fallback tile) is drawn instead of a broken image.
+        self.installed("sunpeaks_events", {"id": "sunpeaks_events", "tiles": [
+            {"title": "Events", "url": "/sunpeaks_events/", "url_name": "a", "section": "lodge"}]})
+        self.installed("unnamed_app", {"id": "unnamed_app", "tiles": [
+            {"title": "Unnamed", "url": "/unnamed_app/", "url_name": "a", "icon": "", "section": "lodge"}]})
+        remote.installs_changed()
+        placeholders = [remote.static_url(a, "") for a in ("sunpeaks_events", "unnamed_app")]
+        fallback = '<span class="ap-ic"><i class="fas fa-puzzle-piece" aria-hidden="true"></i></span>'
+        page = self.client.get(reverse("hub_settings_apps"))
+        rows = {r["id"]: r for r in page.context["rows"]}
+        self.assertEqual(rows["sunpeaks_events"]["img"], self.ICON)
+        self.assertEqual(rows["unnamed_app"]["img"], "")
+        html = page.content.decode()
+        self.assertIn(f'<img src="{self.ICON}" alt="">', html)
+        self.assertIn(fallback, " ".join(html.split()).replace("> <", "><"))
+        for app_id, url in zip(("sunpeaks_events", "unnamed_app"), placeholders):
+            self.assertNotIn(f'src="{url}"', html)
+            manage = self.client.get(reverse("hub_settings_app_manage", args=[app_id])).content.decode()
+            self.assertNotIn(f'src="{url}"', manage)
+            if app_id == "sunpeaks_events":
+                self.assertIn(f'<img src="{self.ICON}" alt="">', manage)
+            else:  # Manage draws the large tile
+                self.assertIn(fallback.replace('"ap-ic"', '"ap-ic lg"'), " ".join(manage.split()).replace("> <", "><"))
+
+    def test_a_tiled_container_apps_icon_is_drawn_once_normalised(self):
+        # Regression: the spec's resolved icon is used as is, never normalised twice.
+        from broker.tests.base import manifest as make_manifest
+
+        self.installed("cams", make_manifest(id="cams"))
+        remote.installs_changed()
+        expected = remote.static_url("cams", "cams/icon.png")
+        rows = {r["id"]: r for r in self.client.get(reverse("hub_settings_apps")).context["rows"]}
+        self.assertEqual(rows["cams"]["img"], expected)
+        self.assertEqual(rows["cams"]["label"], "Cameras")  # not in the catalog: its tile title
+        html = self.client.get(reverse("hub_settings_apps")).content.decode()
+        self.assertIn(f'<img src="{expected}" alt="">', html)
+        self.assertEqual(html.count("_raw/static"), html.count(expected))

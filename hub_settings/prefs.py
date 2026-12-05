@@ -257,6 +257,7 @@ def apps_with_grant():
     """The installed apps holding ``prefs.read``: ``[(app_id, name, used by the assistant)]``."""
     if "broker" not in settings.INSTALLED_APPS:
         return []
+    from broker import names
     from broker.models import AppInstall
     from hub import quick
     from hub.modes import plugins
@@ -268,7 +269,7 @@ def apps_with_grant():
     for install in AppInstall.objects.order_by("app_id"):
         if GRANT in install.grants:
             spec = specs.get(install.app_id)
-            out.append({"id": install.app_id, "name": quick.app_label(spec) if spec else install.app_id,
+            out.append({"id": install.app_id, "name": quick.app_label(spec) if spec else names.install_name(install),
                         "enabled": install.enabled, "assistant": install.app_id in chosen})
     return out
 

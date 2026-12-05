@@ -525,7 +525,7 @@ class FinishTests(GuestTestCase):
         self.addCleanup(jobs.clear)
         with mock.patch.object(services, "_finish", return_value=(services.VERIFIED, "nothing")):
             AppInstall.objects.filter(pk=self.install.pk).update(
-                manifest={"id": "cams", "tiles": [{"title": "Lodge cameras"}]})
+                manifest={"id": "cams", "tiles": [{"title": "Lodge cameras", "url": "/cams/", "section": "lodge"}]})
             jobs.inline = True
             self.addCleanup(setattr, jobs, "inline", False)
             jobs.start("cams", "Installing", services.finish, "cams", self.attempt)

@@ -1,4 +1,5 @@
 {% extends 'hub_settings/_layout.html' %}
+{% load broker_tags %}
 
 {% block section %}
 <style>
@@ -18,7 +19,7 @@
     <div class="hst-head">
         <div>
             <h2>{{ appliance.name }}</h2>
-            <p>{{ type_title }}, read by {{ appliance.install.app_id }}. Pick its Home Assistant device, check the entity for each role, and approve. The hub reads the ESPHome board directly and falls back to Home Assistant when the board doesn't answer.</p>
+            <p>{{ type_title }}, read by {{ appliance.install|app_name }}. Pick its Home Assistant device, check the entity for each role, and approve. The hub reads the ESPHome board directly and falls back to Home Assistant when the board doesn't answer.</p>
         </div>
     </div>
     {% if approved %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Approved (version {{ mapping.version }}). The hub starts reading it now.</div>{% endif %}

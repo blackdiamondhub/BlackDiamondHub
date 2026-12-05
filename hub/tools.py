@@ -378,7 +378,7 @@ def app_tiles(mode):
                 continue
             if not isinstance(url, str) or not url.startswith("/") or url.startswith("//") or "\\" in url:
                 continue
-            out[tile["id"]] = (spec.id, str(tile.get("title") or spec.id), url)
+            out[tile["id"]] = (spec.id, str(tile.get("title") or quick.app_label(spec)), url)
     return out
 
 
@@ -687,6 +687,12 @@ def _redact(entry, name, args, result):
     return args, result
 
 
+def _app_name(app_id):
+    from broker.names import name_for
+
+    return name_for(app_id)
+
+
 def _page(session, entry, page):
     """Put ``page`` on ``session``'s screen: ``{"shown"|"opened": bool}``."""
     action, what = page
@@ -696,7 +702,7 @@ def _page(session, entry, page):
         return {"opened": shown}
     app_id = entry["target"][1]
     spec = next((s for s in plugins() if s.id == app_id), None)
-    title = quick.app_label(spec) if spec is not None else app_id
+    title = quick.app_label(spec) if spec is not None else _app_name(app_id)
     shown, _reason = assist.page(session, app_id, action, what, title)
     return {"shown" if action == "show" else "opened": shown}
 

@@ -14,6 +14,17 @@ INLINE_MAX = 32 * 1024
 
 
 @register.filter
+def app_name(app):
+    """What to call an app (``broker.names``): give it an ``AppInstall`` or an
+    app id. Plain text; autoescaping applies as for any other value."""
+    from broker import names
+
+    if hasattr(app, "app_id"):
+        return names.install_name(app)
+    return names.name_for(str(app or ""))
+
+
+@register.filter
 def tile_icon(icon):
     """A tile icon's URL: container apps' icons are already URLs on the hub,
     in-process apps' are static file paths."""
