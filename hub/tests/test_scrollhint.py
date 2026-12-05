@@ -174,11 +174,15 @@ box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;
         b.execute_cdp_cmd("Emulation.clearDeviceMetricsOverride", {})
         WebDriverWait(b, 5).until(lambda d: self.hint_on() is True)
 
-    # #512: decorative layers are not content. A page whose art is pinned along
+    # #512: decorative art is not content. A page whose art is pinned along
     # the bottom (e.g. snow report's mountain silhouette: fixed, full width,
-    # aria-hidden) still gets its chevron; controls pinned there still count.
+    # aria-hidden) still gets its chevron. Being fixed or aria-hidden does not
+    # make text or controls art: they still count.
+    #
+    # In a 1280-wide window the rows leave a gutter either side and the chevron
+    # takes the left one, centred near x 302; `extra` puts things there.
     PAGE = """
-    const [art, bar] = arguments;
+    const [art, bar, extra] = arguments;
     const wrap = document.createElement('div');
     wrap.id = 'sh-page';
     wrap.style.cssText = 'position:absolute;z-index:30;top:70px;left:calc(50% - 300px);width:600px';
@@ -203,9 +207,10 @@ box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;
         b.innerHTML = '<button id="sh-bar-btn" style="position:absolute;left:200px;top:6px;width:120px;height:44px">Save</button>';
         document.body.appendChild(b);
     }
+    if (extra) document.body.insertAdjacentHTML('beforeend', extra);
     window.hubScrollHint.refresh();
     """
-    # The page's own hint and what it lies over: .sh-row boxes, text in them,
+    # The page's own hint and what it lies over: .sh-row and .sh-block boxes,
     # and #sh-bar-btn.
     PAGE_HINT = """
     const hints = Array.from(document.querySelectorAll('body > .hub-scroll-hint'));
@@ -213,7 +218,7 @@ box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;
     if (!hint) return {count: hints.length, on: false, over: []};
     const h = hint.getBoundingClientRect(), out = [];
     const meet = (r) => r.width > 0 && r.left < h.right && h.left < r.right && r.top < h.bottom && h.top < r.bottom;
-    document.querySelectorAll('.sh-row, #sh-bar-btn').forEach(e => {
+    document.querySelectorAll('.sh-row, .sh-block, #sh-bar-btn').forEach(e => {
         if (meet(e.getBoundingClientRect())) out.push(e.textContent); });
     return {count: hints.length, on: true, over: out, gutter: hint.classList.contains('gutter'),
             box: [h.left, h.top, h.width, h.height].map(Math.round)};
@@ -224,7 +229,7 @@ box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;
 
     def test_fixed_decorative_art_does_not_hide_the_page_chevron(self):
         b = self.browser
-        b.execute_script(self.PAGE, True, False)
+        b.execute_script(self.PAGE, True, False, None)
         WebDriverWait(b, 5).until(lambda d: self.page_hint()["on"], "chevron beside the rows, over the art")
         hint = self.page_hint()
         self.assertTrue(hint["gutter"], hint)
@@ -234,14 +239,56 @@ box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;
         WebDriverWait(b, 5).until(lambda d: not self.page_hint()["on"])
 
     def test_controls_pinned_along_the_bottom_still_count(self):
-        # A fixed bar is skipped, but not the button in it: the chevron goes
-        # beside the rows and clear of the button, never over it.
+        # A fixed bar with a button is not art: the chevron goes beside the
+        # rows and clear of the button, never over it.
         b = self.browser
-        b.execute_script(self.PAGE, True, True)
+        b.execute_script(self.PAGE, True, True, None)
         WebDriverWait(b, 5).until(lambda d: self.page_hint()["on"])
         hint = self.page_hint()
         self.assertTrue(hint["gutter"], hint)
         self.assertEqual(hint["over"], [])
+
+    def assert_page_chevron_avoids(self, extra):
+        b = self.browser
+        b.execute_script(self.PAGE, True, False, extra)
+        WebDriverWait(b, 5).until(lambda d: self.page_hint()["on"], "chevron in the other gutter")
+        hint = self.page_hint()
+        self.assertTrue(hint["gutter"], hint)
+        self.assertEqual(hint["over"], [], hint)
+
+    def test_text_in_a_fixed_footer_still_counts(self):
+        self.assert_page_chevron_avoids(
+            '<div style="position:fixed;left:0;right:0;bottom:0;height:56px;z-index:40">'
+            '<span class="sh-block" style="position:absolute;left:200px;top:16px;width:120px;color:#fff">'
+            'Lifts open</span></div>')
+
+    def test_visible_aria_hidden_text_still_counts(self):
+        self.assert_page_chevron_avoids(
+            '<div class="sh-block" aria-hidden="true" style="position:absolute;z-index:40;left:200px;'
+            'top:calc(100vh - 50px);width:120px;line-height:30px;color:#fff">12 cm new</div>')
+
+    def test_control_inside_an_aria_hidden_wrapper_still_counts(self):
+        self.assert_page_chevron_avoids(
+            '<div aria-hidden="true" style="position:absolute;z-index:40;left:200px;top:calc(100vh - 50px);'
+            'width:120px"><span><button class="sh-block" style="width:120px;height:40px">Go</button></span></div>')
+
+    def test_control_inside_an_aria_hidden_wrapper_counts_in_an_inner_scroller(self):
+        # As the fade test below, but the strip along the bottom holds a button:
+        # the full-width fade would cover it, so the chevron goes beside it.
+        b = self.browser
+        b.execute_script(
+            "const box = document.createElement('div'); box.id = 'sh-box';"
+            "box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;height:300px;"
+            "overflow-y:auto;background:#123';"
+            "box.innerHTML = '<p class=\"sh-row\" style=\"margin:0;line-height:40px;color:#fff\">Line 0</p>'"
+            " + '<div style=\"height:1200px\"></div>'"
+            " + '<div aria-hidden=\"true\" style=\"position:sticky;bottom:0;height:60px\"><span>'"
+            " + '<button class=\"sh-row\" style=\"margin:10px 0 0 240px;width:120px;height:40px\">Go</button>'"
+            " + '</span></div>';"
+            "document.body.appendChild(box); window.hubScrollHint.refresh();")
+        WebDriverWait(b, 5).until(lambda d: self.hint_on() is True)
+        self.assertTrue(self.hint_box()[3], self.hint_box())
+        self.assertEqual(b.execute_script(self.PAINTED_OVER), [])
 
     def test_decorative_element_does_not_suppress_the_fade(self):
         # One line at the top and art stuck along the bottom of the scroller:
