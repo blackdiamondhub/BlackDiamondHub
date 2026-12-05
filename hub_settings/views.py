@@ -13,7 +13,7 @@ from django.views.decorators.debug import sensitive_post_parameters, sensitive_v
 
 from hub import quick, status
 from hub.modes import (
-    GROUP_KEY, MAX_GROUPS, MAX_TITLE, SIZES, plugins, tiles_for_mode,
+    MAX_GROUPS, MAX_TITLE, SIZES, plugins, tiles_for_mode,
 )
 from bdh_sdk import units
 from bdh_sdk.location import location as hub_location
@@ -195,50 +195,103 @@ def occupancy_page(request):
     return _render(request, "hub_settings/occupancy.html", "occupancy", participants=rows, recent=recent)
 
 
-def _parse_layout(raw, sections):
-    """Validate a posted ``{"groups": [...]}`` layout; None if it's malformed.
+SHOWN_SALT = "hub_settings.home_layout.shown"
 
-    Every group needs a unique key and a title, and every tile entry an id
-    and a size that are strings (anything else is malformed, never a 500).
-    Tiles that don't exist (or appear twice) and unknown sizes are dropped.
+
+def _sign_shown(sections):
+    """The signed ids of the tiles the Settings form shows (posted back as ``shown``)."""
+    from django.core import signing
+
+    return signing.dumps(sorted({t["id"] for _key, _title, tiles in sections for t in tiles}),
+                         salt=SHOWN_SALT, compress=True)
+
+
+def _load_shown(token):
+    """The tile ids a posted ``shown`` names; None when the form sent none (an older page)."""
+    from django.core import signing
+
+    from hub.sections import SectionError
+
+    if token is None:
+        return None
+    try:
+        ids = signing.loads(token, salt=SHOWN_SALT)
+    except signing.BadSignature:
+        ids = None
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        raise SectionError("shape", "That layout couldn't be saved. Try again.")
+    return set(ids)
+
+
+def _parse_layout(raw, sections, stored=None, shown=None):
+    """Validate a posted ``{"groups": [...]}`` layout and return the value to save.
+
+    Raises :class:`hub.sections.SectionError`: the sections must keep the
+    rules in :mod:`hub.sections` (shared with the home screen editor), and
+    every tile entry needs an id and a size that are strings (anything else
+    is malformed, never a 500). Tiles that don't exist (or appear twice) and
+    unknown sizes are dropped.
+
+    ``shown`` is the set of tiles the form showed (None if it didn't say).
+    A tile it showed and posted goes where it was posted, at the posted size,
+    whatever sections were removed; one it showed but didn't post is refused,
+    as the home screen refuses a drawn tile left out (``missing_tile``): the
+    form moves a removed section's tiles to its neighbour before it posts.
+    Only known tiles the form didn't show (installed since it was drawn) keep
+    their place and size in ``stored``, or go to their default section if
+    that section was removed (:func:`hub.sections.keep_unposted`, as on the
+    home screen).
     """
+    from hub import sections as rules
+    from hub.modes import layout_groups
+
+    malformed = rules.SectionError("shape", "That layout couldn't be saved. Try again.")
     try:
         posted = json.loads(raw)
     except ValueError:
-        return None
+        raise malformed from None
     groups = posted.get("groups") if isinstance(posted, dict) else None
-    if not isinstance(groups, list) or not 0 < len(groups) <= MAX_GROUPS:
-        return None
+    if not isinstance(groups, list):
+        raise malformed
+    stored_groups = layout_groups(stored or {})
+    try:
+        titles = rules.check(groups, stored_keys={g["key"] for g in stored_groups})
+    except rules.SectionError as exc:
+        raise malformed if exc.code == "shape" else exc from None
     known = {t["id"] for _key, _title, tiles in sections for t in tiles}
-    layout, keys, seen = [], set(), set()
-    for group in groups:
-        if not isinstance(group, dict):
-            return None
-        key, title, tiles = group.get("key"), group.get("title"), group.get("tiles")
-        if not isinstance(key, str) or not GROUP_KEY.match(key) or key in keys:
-            return None
-        if not isinstance(title, str) or not title.strip() or len(title.strip()) > MAX_TITLE:
-            return None
+    layout, seen = [], set()
+    for group, title in zip(groups, titles):
+        tiles = group.get("tiles")
         if not isinstance(tiles, list):
-            return None
+            raise malformed
         entries = []
         for entry in tiles:
             if not isinstance(entry, dict):
-                return None
+                raise malformed
             tile_id, size = entry.get("id"), entry.get("size")
             if not isinstance(tile_id, str) or not isinstance(size, str):
-                return None
+                raise malformed
             if tile_id in known and tile_id not in seen and size in SIZES:
                 entries.append({"id": tile_id, "size": size})
                 seen.add(tile_id)
-        layout.append({"key": key, "title": title.strip(), "tiles": entries})
-        keys.add(key)
-    return {"groups": layout}
+        layout.append({"key": group["key"], "title": title, "tiles": entries})
+    if shown is not None and (known & shown) - seen:
+        raise malformed
+    return {"groups": rules.keep_unposted(layout, stored_groups, known - seen)}
+
+
+def _layout_page(request, sections, rev, customised, **extra):
+    from hub.sections import BUILTIN
+
+    return _render(request, "hub_settings/home_layout.html", "home", sections=sections, rev=rev,
+                   shown=_sign_shown(sections), customised=customised, builtin=BUILTIN,
+                   max_title=MAX_TITLE, max_groups=MAX_GROUPS, **extra)
 
 
 @staff_page
 def home_layout(request):
     from hub import layout_store
+    from hub.sections import SectionError
 
     value, rev = layout_store.read()
     sections = tiles_for_mode(None, include_empty=True, layout=value or {})
@@ -248,26 +301,22 @@ def home_layout(request):
         if reset:
             new = layout_store.RESET
         else:
-            new = _parse_layout(request.POST.get("layout", ""), sections)
-            if new is None:
-                return _render(request, "hub_settings/home_layout.html", "home", sections=sections, rev=rev,
-                               customised=value is not None, has_errors=True,
-                               max_title=MAX_TITLE, max_groups=MAX_GROUPS, status=400)
+            try:
+                new = _parse_layout(request.POST.get("layout", ""), sections, value,
+                                    _load_shown(request.POST.get("shown")))
+            except SectionError as exc:
+                return _layout_page(request, sections, rev, value is not None, has_errors=True,
+                                    error=exc.message, status=400)
         try:
             layout_store.write(base, new, request.user)
         except layout_store.Conflict as exc:
             # Someone saved meanwhile (here or on the home screen): show theirs, keep nothing of ours.
-            return _render(request, "hub_settings/home_layout.html", "home",
-                           sections=tiles_for_mode(None, include_empty=True, layout=exc.value or {}),
-                           rev=exc.rev, customised=exc.value is not None,
-                           conflict="reset" if reset else "save",
-                           max_title=MAX_TITLE, max_groups=MAX_GROUPS, status=409)
+            return _layout_page(request, tiles_for_mode(None, include_empty=True, layout=exc.value or {}),
+                                exc.rev, exc.value is not None, conflict="reset" if reset else "save", status=409)
         if reset:
             return redirect(f"{request.path}?saved=1")
         return saved_redirect(request, f"{request.path}?saved=1")
-    return _render(request, "hub_settings/home_layout.html", "home", sections=sections, rev=rev,
-                   customised=value is not None, just_saved=request.GET.get("saved") == "1",
-                   max_title=MAX_TITLE, max_groups=MAX_GROUPS)
+    return _layout_page(request, sections, rev, value is not None, just_saved=request.GET.get("saved") == "1")
 
 
 def _quick_apps(prefs):

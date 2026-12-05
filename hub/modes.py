@@ -1,9 +1,8 @@
 """Homepage mode resolution and tile lookup."""
-import re
-
 from django.conf import settings
 from django.urls import NoReverseMatch, reverse
 
+from . import sections
 from .plugins import ADMIN, GUEST, SECTIONS
 from .site import section_titles
 
@@ -72,7 +71,7 @@ def plugins():
     return local + remote_specs(spec.id for spec in local)
 
 
-SIZES = ("s", "m", "l")
+SIZES = sections.SIZES
 
 # The home layout (tile order and size per section), saved from Settings.
 LAYOUT_APP, LAYOUT_KEY = "hub", "home_layout"
@@ -100,14 +99,19 @@ def home_layout():
     return layout if isinstance(layout, dict) else {}
 
 
-GROUP_KEY = re.compile(r"^[a-z0-9_-]{1,32}$")
-MAX_GROUPS, MAX_TITLE = 12, 40
+GROUP_KEY = sections.KEY
+MAX_GROUPS, MAX_TITLE = sections.MAX_SECTIONS, sections.MAX_NAME
 
 
 def layout_groups(layout=None):
     """The home screen's groups in order: ``[{"key", "title", "tiles"}]``.
 
     Without a saved layout these are the app sections, titled by the site.
+    Whatever is stored, the result keeps the :mod:`hub.sections` rules: the
+    built-in sections are always there (missing ones are added at the end)
+    and names are tidy, short and unique. Every stored section is kept, empty
+    or not, even past ``MAX_GROUPS`` (an older layout that got its built-ins
+    back): :mod:`hub.sections` only stops a save adding one.
     """
     layout = home_layout() if layout is None else layout
     if not isinstance(layout, dict):
@@ -123,13 +127,21 @@ def layout_groups(layout=None):
         key, title = group.get("key"), group.get("title")
         if not isinstance(key, str) or not GROUP_KEY.match(key) or key in seen:
             continue
-        if not isinstance(title, str) or not title.strip():
-            title = titles.get(key, "Group")
         tiles = group.get("tiles")
-        groups.append({"key": key, "title": title.strip()[:MAX_TITLE],
+        groups.append({"key": key, "title": sections.tidy(title)[:MAX_TITLE].strip(),
                        "tiles": [e for e in tiles if isinstance(e, dict)] if isinstance(tiles, list) else []})
         seen.add(key)
-    return groups[:MAX_GROUPS] or [{"key": key, "title": title, "tiles": []} for key, title in titles.items()]
+    groups += [{"key": key, "title": title, "tiles": []} for key, title in titles.items() if key not in seen]
+    names = set()
+    for group in groups:
+        base = group["title"] or titles.get(group["key"], "Section")
+        title, n = base, 2
+        while sections.same(title) in names:
+            suffix = f" {n}"
+            title, n = base[:MAX_TITLE - len(suffix)].rstrip() + suffix, n + 1
+        group["title"] = title
+        names.add(sections.same(title))
+    return groups
 
 
 def _catalog(mode=None):

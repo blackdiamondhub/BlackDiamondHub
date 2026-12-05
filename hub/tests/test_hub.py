@@ -145,10 +145,11 @@ class TileModeTests(TestCase):
             {"key": "g-fav", "title": "Favourites", "tiles": [{"id": "wifi:hub_settings_location", "size": "s"}]},
             {"key": "more", "title": "Everything else", "tiles": []},
             {"key": "mountain", "title": "Outside", "tiles": [{"id": "vacation_mode:hub_settings_quick", "size": "m"}]},
+            {"key": "lodge", "title": "Inside", "tiles": []},
         ]})
         self.assertEqual(self.groups(), [
             ("g-fav", "Favourites", ["wifi:hub_settings_location"]),
-            ("mountain", "Outside", ["vacation_mode:hub_settings_quick", "hub:lodge"]),
+            ("mountain", "Outside", ["vacation_mode:hub_settings_quick"]),
         ])
 
     def test_tile_moves_between_groups(self):
@@ -162,15 +163,19 @@ class TileModeTests(TestCase):
         self.assertEqual(groups[0][2], ["wifi:hub_settings_location", "hub:lodge"])
         self.assertEqual(groups[1][2], ["vacation_mode:hub_settings_quick"])
 
-    def test_new_tile_lands_in_last_group_when_its_section_was_removed(self):
+    def test_a_stored_layout_missing_a_built_in_section_gets_it_back(self):
+        # Built-in sections can't be removed (hub.sections); a layout stored
+        # without one (older data, a hand edit) shows it again at the end, and
+        # the tiles that belong there land in it, not in someone's own section.
         self.save_layout({"groups": [
             {"key": "mountain", "title": "Out", "tiles": []},
             {"key": "g-x", "title": "Mine", "tiles": [{"id": "wifi:hub_settings_location", "size": "s"}]},
         ]})
-        last = self.groups()[-1]
-        self.assertEqual(last[0], "g-x")
-        self.assertEqual(last[2][0], "wifi:hub_settings_location")
-        self.assertEqual(set(last[2]), {"wifi:hub_settings_location", "vacation_mode:hub_settings_quick", "hub:lodge"})
+        groups = self.groups(include_empty=True)
+        self.assertEqual([g[0] for g in groups], ["mountain", "g-x", "lodge", "more"])
+        self.assertEqual(groups[1][2], ["wifi:hub_settings_location"])
+        self.assertIn("hub:lodge", groups[2][2])
+        self.assertNotIn("vacation_mode:hub_settings_quick", groups[1][2])
 
     def test_empty_groups_only_listed_when_asked(self):
         self.save_layout({"groups": [

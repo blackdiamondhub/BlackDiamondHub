@@ -4,23 +4,32 @@ The layout is the one hub-wide ``AppSetting hub/home_layout`` that Settings →
 Home layout also edits; both write through :mod:`hub.layout_store` against a
 revision, so neither silently overwrites the other.
 
-A save posts the tiles the editor's page showed, group by group:
-``{"rev", "known", "groups": [{"key", "tiles": [{"id", "size"}]}]}``. ``known``
-is the signed set of tile ids the page was rendered with. The server checks it
-in this order:
+A save posts the tiles the editor's page showed, section by section:
+``{"rev", "known", "groups": [{"key", "title", "tiles": [{"id", "size"}]}]}``.
+``known`` is the signed set of tile ids the page was rendered with. The server
+checks it in this order:
 
 1. shape: types, sizes, no repeats, size limits (else 400 ``bad_shape``);
 2. every posted id was on the page (else 400 ``unknown_tile``);
 3. posted ids that are no longer installed are dropped (listed in ``removed``);
 4. every tile on the page that is still installed is posted exactly once (else
-   400 ``missing_tile``);
+   400 ``missing_tile``); a known tile the page lists in ``undrawn`` (it
+   didn't draw it, like the lodge card with nothing to show) may be left out:
+   it keeps its stored place, or goes back to its default section if that
+   section is gone;
 5. tiles installed since the page was rendered aren't posted; they keep their
    default place (listed in ``added``);
-6. the groups (keys and order) are the stored ones (else 400 ``groups``).
+6. the sections keep the rules in :mod:`hub.sections`, which Settings → Home
+   layout checks too: built-ins all there, at most 12 (an older layout past
+   that keeps its sections but can't add one), names non-blank, short
+   and unique (else 400 ``sections`` with the rule broken as ``reason`` and a
+   message as ``detail``). Sections may be renamed, added and removed; the
+   page moves a removed section's tiles out first (step 4), and tiles it
+   couldn't see go back to their default section.
 
-Tiles the editor can't see (another mode's) keep their stored place. Success
-and 409 both answer with the new ``rev``, a fresh ``known`` and the canonical
-``layout`` the page should show.
+Tiles the editor can't see (another mode's) keep their stored place in the
+section with the same key. Success and 409 both answer with the new ``rev``, a
+fresh ``known`` and the canonical ``layout`` the page should show.
 """
 import json
 import logging
@@ -31,8 +40,8 @@ from django.urls import NoReverseMatch, reverse
 from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_http_methods
 
-from . import layout_store
-from .modes import MAX_GROUPS, SIZES, _catalog, layout_groups, plugins, tiles_for_mode
+from . import layout_store, sections
+from .modes import SIZES, _catalog, layout_groups, plugins, tiles_for_mode
 from .plugins import ADMIN
 
 log = logging.getLogger(__name__)
@@ -40,12 +49,13 @@ log = logging.getLogger(__name__)
 MAX_BODY = 64 * 1024
 MAX_TILES = 300
 MAX_ID = 200
+MAX_POSTED_GROUPS = 50  # a shape limit; hub.sections allows far fewer
 KNOWN_SALT = "hub.home_edit.known"
 
 
 class Invalid(Exception):
-    def __init__(self, code, detail=""):
-        self.code, self.detail = code, detail
+    def __init__(self, code, detail="", **extra):
+        self.code, self.detail, self.extra = code, detail, extra
         super().__init__(f"{code}: {detail}")
 
 
@@ -99,12 +109,15 @@ def _parse(body):
     rev, known, groups = body.get("rev"), body.get("known"), body.get("groups")
     if not isinstance(rev, str) or not isinstance(known, str):
         raise Invalid("bad_shape", "rev and known are required")
-    if not isinstance(groups, list) or not 0 < len(groups) <= MAX_GROUPS:
+    if not isinstance(groups, list) or not 0 < len(groups) <= MAX_POSTED_GROUPS:
         raise Invalid("bad_shape", "groups")
     out, seen, total = [], set(), 0
     for group in groups:
         if not isinstance(group, dict) or not isinstance(group.get("key"), str):
             raise Invalid("bad_shape", "group")
+        title = group.get("title")
+        if title is not None and not isinstance(title, str):
+            raise Invalid("bad_shape", "title")
         tiles = group.get("tiles")
         if not isinstance(tiles, list):
             raise Invalid("bad_shape", "tiles")
@@ -124,12 +137,20 @@ def _parse(body):
                 raise Invalid("bad_shape", f"{tile_id} twice")
             seen.add(tile_id)
             entries.append({"id": tile_id, "size": size})
-        out.append({"key": group["key"], "tiles": entries})
-    return rev, known, out
+        out.append({"key": group["key"], "title": title, "tiles": entries})
+    undrawn = body.get("undrawn", [])
+    if not isinstance(undrawn, list) or len(undrawn) > MAX_TILES or not all(
+            isinstance(i, str) and 0 < len(i) <= MAX_ID for i in undrawn):
+        raise Invalid("bad_shape", "undrawn")
+    return rev, known, out, set(undrawn)
 
 
-def build(groups, known, stored):
+def build(groups, known, stored, undrawn=()):
     """Steps 2-6: the layout value to save from posted ``groups``, given ``stored``.
+
+    ``undrawn`` are the known tiles the page didn't draw (the lodge card
+    without a card to show): one it didn't post isn't missing, it keeps its
+    stored place or goes back to its default section.
 
     Returns ``(value, removed, added)``; raises :class:`Invalid`.
     """
@@ -139,25 +160,26 @@ def build(groups, known, stored):
         raise Invalid("unknown_tile", ", ".join(unknown))
     installed = visible_ids()
     removed = sorted(p for p in posted if p not in installed)
-    missing = sorted((known & installed) - set(posted))
+    missing = sorted((known & installed) - set(posted) - set(undrawn))
     if missing:
         raise Invalid("missing_tile", ", ".join(missing))
     added = sorted(installed - known)
     stored_groups = layout_groups(stored or {})
-    if [g["key"] for g in groups] != [g["key"] for g in stored_groups]:
-        raise Invalid("groups", "the groups changed")
-    everything, kept = _all_ids(), set(posted) - set(removed)
-    out = []
-    for mine, theirs in zip(groups, stored_groups):
-        tiles = [t for t in mine["tiles"] if t["id"] in installed]
-        # Tiles this page didn't show (another mode's, or saved elsewhere since)
-        # keep their stored place.
-        for index, entry in enumerate(theirs["tiles"]):
-            tile_id = entry.get("id")
-            if (isinstance(tile_id, str) and tile_id in everything and tile_id not in kept
-                    and entry.get("size") in SIZES and all(t["id"] != tile_id for t in tiles)):
-                tiles.insert(min(index, len(tiles)), {"id": tile_id, "size": entry["size"]})
-        out.append({"key": theirs["key"], "title": theirs["title"], "tiles": tiles})
+    by_key = {g["key"]: g for g in stored_groups}
+    # A section posted without a name (an older page) keeps the stored one.
+    named = [{"key": g["key"], "title": g["title"] if g["title"] is not None
+              else by_key.get(g["key"], {}).get("title")} for g in groups]
+    try:
+        titles = sections.check(named, stored_keys=by_key)
+    except sections.SectionError as exc:
+        if exc.code == "shape":
+            raise Invalid("bad_shape", "section key") from None
+        raise Invalid("sections", exc.message, reason=exc.code) from None
+    out = [{"key": mine["key"], "title": title, "tiles": [t for t in mine["tiles"] if t["id"] in installed]}
+           for mine, title in zip(groups, titles)]
+    # Tiles this page didn't post (another mode's, one it didn't draw, or saved
+    # elsewhere since) keep their stored place in the section with the same key.
+    sections.keep_unposted(out, stored_groups, _all_ids() - (set(posted) - set(removed)))
     return {"groups": out}, removed, added
 
 
@@ -180,19 +202,19 @@ def layout_api(request):
         value, rev = layout_store.read()
         return JsonResponse(_state(value, rev))
     try:
-        rev, known_token, groups = _parse(_body(request))
+        rev, known_token, groups, undrawn = _parse(_body(request))
         known = _load_known(known_token)
         result = {}
 
         def value(current):
             # Under the layout lock: build from what is stored now.
-            out, result["removed"], result["added"] = build(groups, known, current)
+            out, result["removed"], result["added"] = build(groups, known, current, known & undrawn)
             result["value"] = out
             return out
 
         new_rev = layout_store.write(rev, value, request.user)
     except Invalid as exc:
-        return JsonResponse({"code": exc.code, "detail": exc.detail}, status=400)
+        return JsonResponse({"code": exc.code, "detail": exc.detail, **exc.extra}, status=400)
     except layout_store.Conflict as exc:
         return JsonResponse({"code": "conflict", **_state(exc.value, exc.rev, removed=[], added=[])}, status=409)
     return JsonResponse(_state(result["value"], new_rev, removed=result["removed"], added=result["added"]))
@@ -252,6 +274,8 @@ def page_context(request, value, rev):
             "read_by": _read_by(record) if record is not None else [],
         }
     return {"rev": rev, "known": sign_known(visible_ids()), "layout": model(value), "apps": apps,
+            "builtin": list(sections.BUILTIN), "max_sections": sections.MAX_SECTIONS,
+            "max_name": sections.MAX_NAME,
             "save_url": reverse("hub_home_layout"),
             "uninstall_url": reverse("hub_home_uninstall", args=["__app__"]),
             "status_url": reverse("hub_status")}

@@ -19,6 +19,9 @@
     .hl-gbtn:hover:not(:disabled) { color: var(--acc2); background: rgba(91,164,230,.14); }
     .hl-gbtn.del:hover:not(:disabled) { color: var(--red); background: rgba(230,91,91,.14); }
     .hl-gbtn:disabled { opacity: .3; cursor: default; }
+    .hl-gbtn-gap { width: 44px; flex: none; }
+    .hl-err { margin: 0; padding: 8px 22px; color: var(--red); font-size: 14px; border-bottom: 1px solid var(--line); }
+    .hl-err[hidden] { display: none; }
     .hl-list { list-style: none; margin: 0; padding: 6px 0; min-height: 68px; }
     .hl-hint { display: none; margin: -62px 22px 12px; height: 56px; border: 2px dashed var(--line); border-radius: 14px;
         place-items: center; color: var(--dim); font-size: 14px; pointer-events: none; }
@@ -62,10 +65,11 @@
     {% csrf_token %}
     <input type="hidden" name="layout" id="hl-layout">
     <input type="hidden" name="rev" value="{{ rev }}">
+    <input type="hidden" name="shown" value="{{ shown }}">
     <div class="hst-head">
         <div>
             <h2>Home layout</h2>
-            <p>The groups on the home screen, and the order and size of their tiles.</p>
+            <p>The sections on the home screen, and the order and size of their tiles.</p>
         </div>
         <div class="act">
             {% if customised %}<button type="submit" name="reset" value="1" class="hst-btn ghost" formnovalidate>Reset</button>{% endif %}
@@ -73,20 +77,21 @@
         </div>
     </div>
     {% if just_saved %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Saved.</div>{% endif %}
-    {% if has_errors %}<div class="hst-note bad" role="alert">That layout couldn't be saved. Try again.</div>{% endif %}
+    {% if has_errors %}<div class="hst-note bad" role="alert" data-error><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> {{ error|default:"That layout couldn't be saved. Try again." }}</div>{% endif %}
     {% if conflict == "save" %}<div class="hst-note warn" role="alert" data-conflict="save"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> The home screen was changed somewhere else while this page was open, so your changes weren't saved. This is the layout as it is now. Make your changes again and save.</div>
     {% elif conflict == "reset" %}<div class="hst-note warn" role="alert" data-conflict="reset"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> The home screen was changed somewhere else while this page was open, so it wasn't reset. This is the layout as it is now. Reset again if you still want to.</div>{% endif %}
-    <p class="hl-tip">Drag <i class="fas fa-grip-vertical" aria-hidden="true"></i> to reorder tiles or move them to another group. Tap a group's name to rename it. S is one square, M two side by side, L a big two-by-two.</p>
+    <p class="hl-tip">Drag <i class="fas fa-grip-vertical" aria-hidden="true"></i> to reorder tiles or move them to another section. Tap a section's name to rename it. S is one square, M two side by side, L a big two-by-two.</p>
     <p class="hl-tip" data-hold-tip>Tip: you can also press and hold a tile on the home screen.</p>
     <div id="hl-groups">
     {% for key, title, tiles in sections %}
     <section class="hst-card hl-group" data-key="{{ key }}">
         <div class="hl-ghead">
-            <input class="hl-title" type="text" value="{{ title }}" maxlength="{{ max_title }}" aria-label="Group name" autocomplete="off">
-            <button type="button" class="hl-gbtn up" title="Move group up" aria-label="Move group up"><i class="fas fa-arrow-up"></i></button>
-            <button type="button" class="hl-gbtn down" title="Move group down" aria-label="Move group down"><i class="fas fa-arrow-down"></i></button>
-            <button type="button" class="hl-gbtn del" title="Remove group" aria-label="Remove group"><i class="fas fa-trash-can"></i></button>
+            <input class="hl-title" type="text" value="{{ title }}" maxlength="{{ max_title }}" aria-label="Section name" autocomplete="off">
+            <button type="button" class="hl-gbtn up" title="Move section up" aria-label="Move section up"><i class="fas fa-arrow-up"></i></button>
+            <button type="button" class="hl-gbtn down" title="Move section down" aria-label="Move section down"><i class="fas fa-arrow-down"></i></button>
+            {% if key in builtin %}<span class="hl-gbtn-gap" aria-hidden="true"></span>{% else %}<button type="button" class="hl-gbtn del" title="Remove section" aria-label="Remove section"><i class="fas fa-trash-can"></i></button>{% endif %}
         </div>
+        <p class="hl-err" role="alert" hidden></p>
         <ul class="hl-list">
             {% for tile in tiles %}
             <li class="hl-row" data-id="{{ tile.id }}" data-size="{{ tile.size }}">
@@ -110,7 +115,7 @@
     </section>
     {% endfor %}
     </div>
-    <button type="button" class="hl-add" id="hl-add" data-max="{{ max_groups }}"><i class="fas fa-plus" aria-hidden="true"></i> Add group</button>
+    <button type="button" class="hl-add" id="hl-add" data-max="{{ max_groups }}"><i class="fas fa-plus" aria-hidden="true"></i> New section</button>
 </form>
 
 <script>
@@ -120,6 +125,39 @@
         var addBtn = document.getElementById('hl-add');
 
         function groups() { return Array.prototype.slice.call(holder.querySelectorAll('.hl-group')); }
+        // Names compare the way the server does (hub/sections.py): tidied, ignoring case.
+        function tidy(s) { return s.replace(/\s+/g, ' ').trim(); }
+        function same(s) { return tidy(s).toLowerCase(); }
+        function titleOf(g) { return g.querySelector('.hl-title').value; }
+        function names() { return groups().map(function (g) { return same(titleOf(g)); }); }
+        // The message for a section's name, or '' when it's fine.
+        function problem(g) {
+            var name = tidy(titleOf(g));
+            if (!name) return 'Give this section a name.';
+            var dup = groups().filter(function (o) { return o !== g && same(titleOf(o)) === same(name); })[0];
+            return dup ? 'There\u2019s already a section called \u201c' + tidy(titleOf(dup)) + '\u201d.' : '';
+        }
+        function check(g) {
+            var msg = problem(g), err = g.querySelector('.hl-err');
+            g.querySelector('.hl-title').classList.toggle('bad', !!msg);
+            err.textContent = '';
+            if (msg) {
+                var ico = document.createElement('i');
+                ico.className = 'fas fa-triangle-exclamation';
+                ico.setAttribute('aria-hidden', 'true');
+                err.appendChild(ico);
+                err.appendChild(document.createTextNode(' ' + msg));
+            }
+            err.hidden = !msg;
+            return msg;
+        }
+        // Once a name is flagged, every flagged name updates as you type.
+        holder.addEventListener('input', function (e) {
+            if (!e.target.classList.contains('hl-title')) return;
+            groups().forEach(function (g) {
+                if (g.contains(e.target) || g.querySelector('.hl-title.bad')) check(g);
+            });
+        });
 
         // Empty groups get a drop hint; buttons that can't act are disabled.
         function refresh() {
@@ -128,7 +166,8 @@
                 g.classList.toggle('is-empty', !g.querySelector('.hl-row'));
                 g.querySelector('.up').disabled = i === 0;
                 g.querySelector('.down').disabled = i === all.length - 1;
-                g.querySelector('.del').disabled = all.length === 1;
+                var del = g.querySelector('.del');
+                if (del) del.disabled = all.length === 1;
             });
             addBtn.disabled = all.length >= +addBtn.getAttribute('data-max');
         }
@@ -165,9 +204,22 @@
             var group = groups()[0].cloneNode(true);
             group.setAttribute('data-key', 'g-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
             group.querySelectorAll('.hl-row').forEach(function (r) { r.remove(); });
+            var gap = group.querySelector('.hl-gbtn-gap');
+            if (gap) {
+                var del = document.createElement('button');
+                del.type = 'button';
+                del.className = 'hl-gbtn del';
+                del.title = 'Remove section';
+                del.setAttribute('aria-label', 'Remove section');
+                del.innerHTML = '<i class="fas fa-trash-can"></i>';
+                gap.replaceWith(del);
+            }
             var input = group.querySelector('.hl-title');
-            input.value = 'New group';
+            var taken = names(), name = 'New section', n = 2;
+            while (taken.indexOf(same(name)) >= 0) name = 'New section ' + n++;
+            input.value = name;
             input.classList.remove('bad');
+            group.querySelector('.hl-err').hidden = true;
             holder.appendChild(group);
             refresh();
             input.focus();
@@ -230,7 +282,7 @@
             return { groups: groups().map(function (g) {
                 return {
                     key: g.getAttribute('data-key'),
-                    title: g.querySelector('.hl-title').value.trim(),
+                    title: tidy(g.querySelector('.hl-title').value),
                     tiles: Array.prototype.map.call(g.querySelectorAll('.hl-row'), function (row) {
                         return { id: row.getAttribute('data-id'), size: row.getAttribute('data-size') };
                     }),
@@ -243,10 +295,7 @@
             if (e.submitter && e.submitter.name === 'reset') return;
             var bad = null;
             groups().forEach(function (g) {
-                var input = g.querySelector('.hl-title');
-                var empty = !input.value.trim();
-                input.classList.toggle('bad', empty);
-                if (empty && !bad) bad = input;
+                if (check(g) && !bad) bad = g.querySelector('.hl-title');
             });
             if (bad) { e.preventDefault(); bad.focus(); return; }
             document.getElementById('hl-layout').value = form.bdhState();

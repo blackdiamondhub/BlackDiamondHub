@@ -682,7 +682,7 @@ class HomeEditUiTest(SeleniumTestCase):
         accent = "rgb(242, 166, 90)" if night else "rgb(91, 164, 230)"
         self.assertEqual(ring, ["solid", "2px", accent, "rgba(0, 0, 0, 0)", "none"])
         # The pill of the section in view is lit, and follows the scroll.
-        active = "return [...document.querySelectorAll('.he-pills button')].map(b => b.classList.contains('is-active'))"
+        active = "return [...document.querySelectorAll('.he-pills button[data-key]')].map(b => b.classList.contains('is-active'))"
         pills = self.js(active)
         if len(pills) > 1 and self.js("const v = document.getElementById('hub-view'); return v.scrollWidth > v.clientWidth + 4"):
             self.assertEqual(pills[0], True)
