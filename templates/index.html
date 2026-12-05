@@ -156,7 +156,11 @@
     .hub-tile-sub.is-status { color: var(--fg); }
     .hub-tile-sub.lvl-on { color: var(--acc); }
     .hub-tile-sub.lvl-warn { color: #f0b429; }
-    .hub-tile-sub.is-stale { opacity: .55; }
+    /* Stale status: full-contrast text marked by a clock-with-arrow glyph
+       (staleMark) in the muted colour, never faded. */
+    .hub-stale { display: inline-flex; vertical-align: -2px; margin-right: 6px; color: var(--mut); }
+    .hub-stale svg { width: 16px; height: 16px; }
+    @media (max-width: 600px) { .hub-stale svg { width: 14px; height: 14px; } }
 
     .hub-tile-m .hub-tile-in { flex-direction: row; align-items: center; gap: 20px; padding: 0 24px; }
     .hub-tile-m img { width: 76px; height: 76px; }
@@ -175,7 +179,6 @@
     .hub-tile.has-rows .hub-tile-in { display: none; }
     .hub-tile:has(.hub-act:active) { transform: none; }
     .hub-rows { display: flex; flex-direction: column; gap: 8px; height: 100%; padding: 14px 14px 10px; }
-    .hub-rows.is-stale { opacity: .55; }
     .hub-rows-head { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 0 4px 2px; font-size: 20px; font-weight: 600; }
     /* .hub-rows prefix: outrank the tile-icon sizes (.hub-tile-l img etc). */
     .hub-rows .hub-rows-head img { width: 28px; height: 28px; margin: 0; }
@@ -229,7 +232,7 @@
     /* Readings without rows (e.g. resort temperatures): the first big, the others as minis. */
     .hub-tile.has-readings .hub-tile-in { display: none; }
     .hub-wx-in { display: flex; flex-direction: column; height: 100%; padding: 22px 24px; }
-    .hub-wx-in.is-stale { opacity: .55; }
+    .hub-tile-l .hub-wx-head .hub-stale { display: none; }  /* the sub line carries it */
     .hub-wx-head { display: flex; align-items: center; gap: 12px; font-size: 20px; font-weight: 600; }
     .hub-tile .hub-wx-head img { width: 30px; height: 30px; margin: 0; }
     .hub-wx-big { font-size: 84px; font-weight: 300; line-height: 1; margin-top: auto; color: var(--fg); }
@@ -258,7 +261,6 @@
     a.hub-card:active { transform: scale(.98); }
     .hub-card.lvl-on { border-color: var(--acc); }
     .hub-card.lvl-warn { border-color: #f0b429; }
-    .hub-card.is-stale { opacity: .7; }
     .hub-card-main { min-width: 0; padding-right: 28px; }
     .hub-card-main h1 { font-size: 30px; font-weight: 600; margin: 0; }
     .hub-card-main p { font-size: 18px; color: var(--mut); margin: 2px 0 0; }
@@ -519,6 +521,9 @@
     html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-cell .hub-rows-badge {
         background: var(--chip); box-shadow: var(--chip-edge);
     }
+    /* Warning text gets a lighter yellow; warning borders keep #f0b429. */
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-cell .hub-tile-sub.lvl-warn,
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-card-alerts { color: #ffd666; }
     /* A touched or focused tile darkens rather than lightens, so its text
        keeps the tint's contrast; focus also gets a ring outside the tile. */
     html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-tile:hover,
@@ -527,10 +532,17 @@
     html.bdh-kiosk body.hub-home:not(.tiles-solid) a.hub-card:focus-visible {
         box-shadow: inset 0 0 0 999px rgba(0, 0, 0, .14), 0 8px 24px rgba(0, 0, 0, .25);
     }
+    /* Focus: a light ring between two dark ones, so it shows over any
+       picture. The lodge card's cell clips, so its ring goes on the cell. */
     html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-tile:focus-visible,
-    html.bdh-kiosk body.hub-home:not(.tiles-solid) a.hub-card:focus-visible {
-        outline: 3px solid var(--acc); outline-offset: 3px;
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) .hub-lodge:has(a.hub-card:focus-visible) {
+        outline: none;
+        box-shadow: 0 0 0 2px rgba(11, 18, 32, .9), 0 0 0 5px var(--acc-text), 0 0 0 7px rgba(11, 18, 32, .9),
+            inset 0 0 0 999px rgba(0, 0, 0, .14), 0 8px 24px rgba(0, 0, 0, .25);
     }
+    html.bdh-kiosk body.hub-home:not(.tiles-solid) a.hub-card:focus-visible { outline: none; }
+    /* Focus scrolls a tile in with room for its ring. */
+    html.bdh-kiosk body.hub-home .hub-cell { scroll-margin: 10px; }
 </style>
 {% endblock %}
 
@@ -671,6 +683,29 @@
         };
     })();
 
+// Stale status (an app that hasn't reported lately): a clock-with-arrow
+// glyph before the text, which then lives in a .hub-txt child so updates
+// (and countdown ticks, via textOf) keep the glyph.
+var STALE_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" '
+    + 'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">'
+    + '<path d="M4.5 9.5A8 8 0 1 1 4 13"/><path d="M4 4.5v5h5"/><path d="M12 8v4.5l3 2"/></svg>';
+function staleMark(node) {
+    var mark = document.createElement('span');
+    mark.className = 'hub-stale';
+    mark.setAttribute('role', 'img');
+    mark.setAttribute('aria-label', 'Not updated recently');
+    mark.innerHTML = STALE_SVG;
+    var txt = document.createElement('span');
+    txt.className = 'hub-txt';
+    node.textContent = '';
+    node.appendChild(mark);
+    node.appendChild(txt);
+    return node;
+}
+function textOf(node) {
+    return node.querySelector(':scope > .hub-txt') || node;
+}
+
     (function () {
         var STATUS_URL = "{% url 'hub_status' %}";
         var HUB_MODE = "{{ hub_mode }}";
@@ -707,11 +742,11 @@
             if (tpl && ends) {
                 node.setAttribute('data-tpl', tpl);
                 node.setAttribute('data-ends', ends);
-                node.textContent = leftText(tpl, ends);
+                textOf(node).textContent = leftText(tpl, ends);
             } else {
                 node.removeAttribute('data-tpl');
                 node.removeAttribute('data-ends');
-                node.textContent = text || '';
+                textOf(node).textContent = text || '';
             }
             return node;
         }
@@ -723,7 +758,7 @@
             document.querySelectorAll('[data-ends]').forEach(function (n) {
                 var left = +n.getAttribute('data-ends') - now;
                 var txt = leftText(n.getAttribute('data-tpl'), +n.getAttribute('data-ends'));
-                if (n.textContent !== txt) n.textContent = txt;
+                if (textOf(n).textContent !== txt) textOf(n).textContent = txt;
                 if (left > 0) wait = Math.min(wait, (left - Math.floor(left)) || 1);
             });
             setTimeout(tick, wait * 1000 + 30);
@@ -774,10 +809,14 @@
             return setCount(node, s.text, s.text_tpl, s.ends_at);
         }
 
-        function rowText(row) {
+        function rowText(row, stale) {
             var txt = el('span', 'hub-row-txt');
             txt.appendChild(el('span', 'hub-row-title', row.title));
-            if (row.detail) txt.appendChild(setCount(el('span', 'hub-row-detail'), row.detail, row.detail_tpl, row.ends_at));
+            if (row.detail) {
+                var detail = el('span', 'hub-row-detail');
+                if (stale) staleMark(detail);
+                txt.appendChild(setCount(detail, row.detail, row.detail_tpl, row.ends_at));
+            }
             return txt;
         }
 
@@ -785,7 +824,9 @@
             var h = el('div', 'hub-rows-head');
             h.appendChild(art(tile.querySelector('.hub-tile-in img').src, '', ''));
             h.appendChild(el('span', '', tile.querySelector('.hub-tile-title').textContent));
-            h.appendChild(statusText(el('span', 'hub-rows-count'), s));
+            var count = el('span', 'hub-rows-count');
+            if (s.stale) staleMark(count);
+            h.appendChild(statusText(count, s));
             return h;
         }
 
@@ -835,7 +876,7 @@
                 var first = rows[0];
                 var mrow = el('div', 'hub-row' + (first.dimmed ? ' is-dimmed' : ''));
                 mrow.appendChild(art(first.image, icon, 'hub-row-art'));
-                mrow.appendChild(rowText(first));
+                mrow.appendChild(rowText(first, s.stale));
                 mrow.appendChild(actions(s, first.id, first.actions));
                 box.appendChild(mrow);
                 if (rows.length > 1) box.appendChild(el('span', 'hub-rows-badge', '+' + (rows.length - 1)));
@@ -844,7 +885,9 @@
                 var lead = rows[0];
                 if (lead) box.classList.toggle('is-dimmed', rows.every(function (r) { return r.dimmed; }));
                 box.appendChild(art(lead && lead.image, icon, 'hub-row-art'));
-                box.appendChild(statusText(el('span', 'hub-rows-count'), s));
+                var count = el('span', 'hub-rows-count');
+                if (s.stale) staleMark(count);
+                box.appendChild(statusText(count, s));
                 if (tileActs.length) box.appendChild(actions(s, '', tileActs.slice(0, 1)));
                 else if (lead) box.appendChild(actions(s, lead.id, lead.actions.slice(0, 1)));
             }
@@ -889,9 +932,13 @@
             img.alt = '';
             h.appendChild(img);
             h.appendChild(document.createTextNode(tile.querySelector('.hub-tile-title').textContent));
+            if (s.stale) h.appendChild(staleMark(el('span', 'hub-wx-stale')));
             box.appendChild(h);
             box.appendChild(readingText(el('div', 'hub-wx-big'), readings[0], imperial));
-            box.appendChild(el('div', 'hub-wx-sub', readings[0].label));
+            var sub = el('div', 'hub-wx-sub');
+            if (s.stale) staleMark(sub);
+            textOf(sub).textContent = readings[0].label + (s.stale ? ' · Not updating' : '');
+            box.appendChild(sub);
             if (readings.length > 1) {
                 var mini = el('div', 'hub-wx-mini');
                 readings.slice(1).forEach(function (r) {
@@ -928,7 +975,9 @@
                 renderReadings(tile, s);
                 swapIcon(tile, s);
                 sub.className = 'hub-tile-sub';
+                sub.textContent = '';
                 if (s) {
+                    if (s.stale) staleMark(sub);
                     statusText(sub, s);
                     sub.classList.add('is-status', 'lvl-' + s.level);
                     if (s.stale) sub.classList.add('is-stale');
@@ -1354,9 +1403,10 @@
         var h = document.createElement('h1');
         h.textContent = card.title;
         main.appendChild(h);
-        if (card.detail) {
+        if (card.detail || card.stale) {
             var p = document.createElement('p');
-            p.textContent = card.detail;
+            if (card.stale) staleMark(p);
+            textOf(p).textContent = [card.detail, card.stale ? 'Not updating' : ''].filter(Boolean).join(' · ');
             main.appendChild(p);
         }
         el.appendChild(main);

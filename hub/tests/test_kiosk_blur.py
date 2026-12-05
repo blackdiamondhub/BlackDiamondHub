@@ -106,6 +106,34 @@ def blend(under, over):
     return [u * (1 - over[3]) + o * over[3] for u, o in zip(under, over[:3])]
 
 
+def layer_fills(layer):
+    """A layer's paint, bottom first: a gradient's most see-through stop,
+    the background colour, then full-cover inset shadows."""
+    stops = [parse_color(x) for x in layer["stops"]]
+    return ([min(stops, key=lambda c: c[3])] if stops else []) + [parse_color(x) for x in layer["colors"]]
+
+
+def composite(under, layers, top=None):
+    """The colour at one pixel: ``layers`` (outermost first) painted on the
+    opaque ``under``, then ``top`` (a text or ring colour) on the innermost.
+    Each layer is a group with its own opacity, as in CSS: the group's
+    paint and everything inside it are blended onto what lies under it."""
+    if not layers:
+        return blend(under, top) if top is not None else list(under)
+    layer, inner = layers[0], layers[1:]
+    painted = list(under)
+    for c in layer_fills(layer):
+        painted = blend(painted, c)
+    group = composite(painted, inner, top)
+    o = layer.get("opacity", 1.0)
+    return [u * (1 - o) + g * o for u, g in zip(under, group)]
+
+
+def contrast(a, b):
+    la, lb = srgb_luminance(a), srgb_luminance(b)
+    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+
+
 def _tile(plugin, title, size, subtitle=""):
     return {"kind": "app", "id": plugin, "plugin": plugin, "title": title, "subtitle": subtitle,
             "url": "/", "icon": "", "size": size}
@@ -119,7 +147,15 @@ HOME_TILES = [("main", "In the home", [
     _tile("weather", "Weather", "l"),        # readings: big, sub and minis on chips
     _tile("heat", "Heat", "m"),              # an "on" subtitle in the accent
     _tile("notes", "Notes", "m", "Two new"),  # a plain subtitle on the tint
+    _tile("smoke", "Smoke", "m"),            # a warning subtitle
+    _tile("pets", "Pets", "m"),              # a stale (faded) subtitle
+    _tile("garage", "Garage", "l"),          # stale rows
+    _tile("snow", "Snow", "l"),              # stale readings
+    {"kind": "lodge", "id": "lodge", "size": "l"},  # the lodge card, stale, with an alert
 ]), ("more", "More", [_tile("music", "Music", "m", "Idle")])]
+LODGE_CARD = {"title": "Black Diamond Lodge", "detail": "Hot tub 39°", "level": "warn", "url": "/", "stale": True,
+              "alerts": ["Propane low"], "readings": [{"value": "-3", "unit": "C", "label": "Deck"},
+                                                    {"value": "41", "unit": "%", "label": "Humidity"}]}
 HOME_DATA = {
     "refreshing": False, "grouped": True,
     "shortcuts": [{"plugin": "lights", "app": "Lights", "id": "on", "title": "Lights on", "icon": "fas fa-bolt",
@@ -139,14 +175,77 @@ HOME_DATA = {
             {"value": "-5", "unit": "C", "label": "Summit"}, {"value": "2", "unit": "C", "label": "Village"},
             {"value": "0", "unit": "C", "label": "Mid"}]},
         "heat": {"level": "on", "text": "Heating to 21°"},
+        "smoke": {"level": "warn", "text": "Low battery"},
+        "pets": {"level": "off", "text": "Fed at 7:00", "stale": True},
+        "garage": {"level": "off", "text": "1 open", "stale": True, "actions": [], "rows": [
+            {"id": "d1", "title": "Bay 1", "detail": "Open", "actions": []},
+            {"id": "d2", "title": "Bay 2", "detail": "Closed", "actions": []}]},
+        "snow": {"level": "off", "text": "Fresh", "stale": True, "readings": [
+            {"value": "12", "unit": "cm", "label": "Overnight"}, {"value": "180", "unit": "cm", "label": "Base"}]},
     },
 }
 
+# One element's paint as a layer: gradient stops, background colour, inset
+# shadows that cover the whole box, and its opacity.
+LAYER_JS = """
+    const layerOf = n => {
+        const s = getComputedStyle(n), colors = [];
+        const img = s.backgroundImage;
+        const stops = img.includes('gradient')
+            ? (img.match(/rgba?\\([^)]*\\)|color\\(srgb[^)]*\\)/g) || []) : [];
+        colors.push(s.backgroundColor);
+        for (const m of s.boxShadow.matchAll(/(rgba?\\([^)]*\\)|color\\(srgb[^)]*\\))([^,]*)/g)) {
+            const px = (m[2].match(/-?[\\d.]+px/g) || []).map(parseFloat);
+            if (m[2].includes('inset') && (px[3] || 0) >= 100) colors.push(m[1]);
+        }
+        return {stops: stops, colors: colors, opacity: parseFloat(s.opacity)};
+    };
+    // The tile's ancestors below <body>, outermost first (the picture and
+    // the dim are the control under them).
+    const outerOf = tile => {
+        const out = [];
+        for (let n = tile.parentElement; n && n !== document.body && n !== document.documentElement; n = n.parentElement)
+            out.unshift(layerOf(n));
+        return out;
+    };
+"""
+
+# A focused tile's ring, drawn by its cell (the lodge card's cell clips, so
+# its ring is on the cell): the outline, the outer box-shadows (colour,
+# spread), the layers under them, and any ancestor that would clip the ring
+# (an overflow box that doesn't contain the cell plus the ring).
+RING = LAYER_JS + """
+    const cell = arguments[0].closest('.hub-cell'), s = getComputedStyle(cell);
+    const shadows = [];
+    for (const m of s.boxShadow.matchAll(/(rgba?\\([^)]*\\)|color\\(srgb[^)]*\\))([^,]*)/g)) {
+        if (m[2].includes('inset')) continue;
+        const px = (m[2].match(/-?[\\d.]+px/g) || []).map(parseFloat);
+        if (!px[0] && !px[1] && !px[2] && px[3] > 0) shadows.push({color: m[1], spread: px[3]});
+    }
+    const reach = Math.max(0, ...shadows.map(x => x.spread),
+        s.outlineStyle !== 'none' ? parseFloat(s.outlineOffset) + parseFloat(s.outlineWidth) : 0);
+    const r = cell.getBoundingClientRect(), clipped = [];
+    for (let n = cell.parentElement; n && n !== document.documentElement; n = n.parentElement) {
+        const c = getComputedStyle(n);
+        if (c.overflowX === 'visible' && c.overflowY === 'visible') continue;
+        const b = n.getBoundingClientRect();
+        // Only hidden/clip axes cut the ring (a scrolling axis scrolls it into
+        // view), and only around a cell that is itself inside the box.
+        const cuts = v => v === 'hidden' || v === 'clip';
+        const inX = r.left >= b.left && r.right <= b.right, inY = r.top >= b.top && r.bottom <= b.bottom;
+        if ((cuts(c.overflowX) && inX && inY && (r.left - reach < b.left || r.right + reach > b.right))
+            || (cuts(c.overflowY) && inX && inY && (r.top - reach < b.top || r.bottom + reach > b.bottom)))
+            clipped.push(n.className || n.tagName);
+    }
+    return {outline: s.outlineStyle === 'none' ? null : {color: s.outlineColor, width: parseFloat(s.outlineWidth)},
+            shadows: shadows, opacity: parseFloat(s.opacity), outer: outerOf(cell), reach: reach, clipped: clipped};
+"""
+
 # Each visible text in a tile: its colour and the layers under it, from the
-# tile down (background colours, gradient stops, inset shadows that cover the
-# whole box). Elements hidden by display:none or zero size are skipped.
-TEXT_LAYERS = """
-    const tile = arguments[0], out = [];
+# tile's container down to the text. Elements hidden by display:none, zero
+# size or opacity 0 (tiles fading out) are skipped.
+TEXT_LAYERS = LAYER_JS + """
+    const tile = arguments[0], out = [], outer = outerOf(tile);
     const walker = document.createTreeWalker(tile, NodeFilter.SHOW_TEXT);
     const seen = new Set();
     while (walker.nextNode()) {
@@ -156,18 +255,8 @@ TEXT_LAYERS = """
         if (!el.getClientRects().length || el.closest('[aria-hidden="true"]')) continue;
         const chain = [];
         for (let n = el; n; n = n.parentElement) { chain.unshift(n); if (n === tile) break; }
-        const layers = chain.map(n => {
-            const s = getComputedStyle(n), colors = [];
-            const img = s.backgroundImage;
-            const stops = img.includes('gradient')
-                ? (img.match(/rgba?\\([^)]*\\)|color\\(srgb[^)]*\\)/g) || []) : [];
-            colors.push(s.backgroundColor);
-            for (const m of s.boxShadow.matchAll(/(rgba?\\([^)]*\\)|color\\(srgb[^)]*\\))([^,]*)/g)) {
-                const px = (m[2].match(/-?[\\d.]+px/g) || []).map(parseFloat);
-                if (m[2].includes('inset') && (px[3] || 0) >= 100) colors.push(m[1]);
-            }
-            return {stops: stops, colors: colors};
-        });
+        const layers = outer.concat(chain.map(layerOf));
+        if (layers.some(l => l.opacity === 0)) continue;   // faded out (removed tiles)
         out.push({text: node.textContent.trim().slice(0, 40), cls: el.className,
                   color: getComputedStyle(el).color, layers: layers});
     }
@@ -289,6 +378,12 @@ class KioskNoBlurTest(SeleniumTestCase):
         patcher = mock.patch("hub.status.home_data", lambda mode, timeout=None: json.loads(json.dumps(HOME_DATA)))
         patcher.start()
         self.addCleanup(patcher.stop)
+        for target in (hub_views, "hub.status"):
+            patcher = (mock.patch.object(target, "lodge_card", lambda mode, **kw: dict(LODGE_CARD))
+                       if not isinstance(target, str) else
+                       mock.patch(target + ".lodge_card", lambda mode, **kw: dict(LODGE_CARD)))
+            patcher.start()
+            self.addCleanup(patcher.stop)
     def test_home_tiles_are_tinted_and_keep_their_shadows(self):
         self.with_home_fixture()
         for dim in (0, 45):
@@ -316,25 +411,62 @@ class KioskNoBlurTest(SeleniumTestCase):
     def worst_contrast(self, tile, dim):
         """The lowest contrast of any visible text in the tile over a pure
         white picture under the home dim (the white control), as
-        (ratio, text, class). Each text is blended down through every layer
-        from the tile to it: background colours, a gradient's most
-        see-through stop and full-cover inset shadows."""
+        (ratio, text, class, ...). The glyph and the pixel beside it are both
+        composited from the control up through every layer from the tile's
+        container to the text (background colours, a gradient's most
+        see-through stop, full-cover inset shadows), each layer's opacity
+        included, so a faded (stale) text is measured as it is seen."""
         worst = None
         texts = self.browser.execute_script(TEXT_LAYERS, tile)
         self.assertTrue(texts, "no text in the tile")
         for item in texts:
-            bg = [255 * (1 - dim / 100)] * 3
-            for layer in item["layers"]:
-                stops = [parse_color(x) for x in layer["stops"]]
-                fills = [min(stops, key=lambda c: c[3])] if stops else []
-                fills += [parse_color(x) for x in layer["colors"]]
-                for c in fills:
-                    bg = blend(bg, c)
-            ratio = (srgb_luminance(parse_color(item["color"])[:3]) + 0.05) / (srgb_luminance(bg) + 0.05)
+            under = [255 * (1 - dim / 100)] * 3
+            bg = composite(under, item["layers"])
+            fg = composite(under, item["layers"], parse_color(item["color"]))
+            ratio = contrast(fg, bg)
             if worst is None or ratio < worst[0]:
-                worst = (round(ratio, 2), item["text"], item["cls"], [round(x) for x in bg], item["color"],
-                         [layer["stops"] + layer["colors"] for layer in item["layers"]])
+                worst = (round(ratio, 2), item["text"], item["cls"], [round(x) for x in bg],
+                         [round(x) for x in fg], item["color"],
+                         [(layer["stops"] + layer["colors"], layer["opacity"]) for layer in item["layers"]])
         return worst
+
+    def ring_bands(self, ring, picture):
+        """The focus ring as bands outward from the tile edge, each
+        (width, colour), then the picture beside it, over an even ``picture``
+        grey under the home dim. An outline is one band with the picture on
+        both sides; box-shadow rings stack, the first listed on top."""
+        under = composite([picture] * 3, ring["outer"])
+        if ring["outline"]:
+            c = parse_color(ring["outline"]["color"])
+            return [(ring["outline"]["width"], blend(under, c[:3] + [c[3] * ring["opacity"]]))], under
+        shadows = sorted(ring["shadows"], key=lambda x: x["spread"])
+        bands, inner = [], 0
+        for i, sh in enumerate(shadows):
+            px = list(under)
+            for over in reversed(shadows[i:]):   # everything at least this wide, bottom first
+                c = parse_color(over["color"])
+                px = blend(px, c[:3] + [c[3] * ring["opacity"]])
+            bands.append((sh["spread"] - inner, px))
+            inner = sh["spread"]
+        return bands, under
+
+    def assert_ring_visible(self, tile, dim, where):
+        """The focus ring sits outside the tile, over the picture. Over the
+        brightest (white) and darkest (black) picture under the home dim, a
+        band at least 2 px wide must reach 3:1 against the band (or picture)
+        just outside it, and nothing may clip the ring."""
+        ring = self.browser.execute_script(RING, tile)
+        self.assertTrue(ring["outline"] or ring["shadows"], where + ("no focus ring",))
+        self.assertEqual(ring["clipped"], [], where + ("ring clipped", ring["reach"]))
+        for name, picture in (("white", 255 * (1 - dim / 100)), ("black", 0)):
+            bands, beside = self.ring_bands(ring, picture)
+            best = 0
+            for i, (width, px) in enumerate(bands):
+                outside = bands[i + 1][1] if i + 1 < len(bands) else beside
+                if width >= 2:
+                    best = max(best, contrast(px, outside))
+            self.assertGreaterEqual(best, 3, where + ("ring over " + name, round(best, 2),
+                                                      ring["outline"] or ring["shadows"]))
 
     def park_pointer(self):
         # The pointer stays where the last page left it: park it on the navbar.
@@ -352,34 +484,45 @@ class KioskNoBlurTest(SeleniumTestCase):
                 self.park_pointer()
                 missing = self.browser.execute_script(
                     "return ['.hub-row', '.hub-rows-count', '.hub-rows-badge', '.hub-wx-mini div',"
-                    " '.hub-tile-sub.lvl-on'].filter(s => !document.querySelector('a.hub-tile ' + s))")
+                    " '.hub-tile-sub.lvl-on', '.hub-tile-sub.lvl-warn', '.hub-tile-sub.is-stale',"
+                    " '.hub-rows.is-stale .hub-row', '.hub-wx-in.is-stale .hub-wx-mini div']"
+                    ".filter(s => !document.querySelector('a.hub-tile ' + s))"
+                    ".concat(['a.hub-card.is-stale .hub-card-alerts'].filter(s => !document.querySelector(s)))")
                 self.assertEqual(missing, [], "fixture text missing")
-                cells = self.browser.find_elements(By.CSS_SELECTOR, "a.hub-tile")
+                cells = self.browser.find_elements(By.CSS_SELECTOR, "a.hub-tile, a.hub-card")
                 for night in (False, True):
                     self.browser.execute_script("document.body.classList.toggle('theme-night', arguments[0])", night)
                     for tile in cells:
-                        where = (tiles, dim, "night" if night else "day", tile.get_attribute("data-plugin"))
-                        rest = self.worst_contrast(tile, dim)
-                        self.assertGreaterEqual(rest[0], 4.5, where + ("rest",) + rest)
-                        if dim not in (0, 45):
-                            continue
-                        self.browser.execute_script("arguments[0].focus()", tile)
-                        self.assertTrue(self.browser.execute_script(
-                            "return arguments[0].matches(':focus-visible')", tile), where)
-                        ring = self.browser.execute_script(
-                            "const c = getComputedStyle(arguments[0]);"
-                            "return [c.outlineStyle, parseFloat(c.outlineWidth), parseFloat(c.outlineOffset)]", tile)
-                        self.assertEqual(ring[0], "solid", where)
-                        self.assertGreaterEqual(ring[1], 2, where)
-                        self.assertGreaterEqual(ring[2], 0, where)
-                        focused = self.worst_contrast(tile, dim)
-                        self.assertGreaterEqual(focused[0], max(4.5, rest[0] - 0.01), where + ("focus",) + focused)
-                        self.browser.execute_script("arguments[0].blur()", tile)
-                        ActionChains(self.browser).move_to_element(tile).perform()
-                        self.assertTrue(self.browser.execute_script("return arguments[0].matches(':hover')", tile), where)
-                        hovered = self.worst_contrast(tile, dim)
-                        self.assertGreaterEqual(hovered[0], max(4.5, rest[0] - 0.01), where + ("hover",) + hovered)
-                        self.park_pointer()
+                        where = (tiles, dim, "night" if night else "day", tile.get_attribute("data-plugin") or "lodge")
+                        self.check_tile_states(tile, dim, where)
+
+    def check_tile_states(self, tile, dim, where):
+        """Rest, focus (text and ring) and touch, each its own subtest so one
+        run lists every failure; focus and touch are checked at dims 0 and 45."""
+        rest = self.worst_contrast(tile, dim)
+        with self.subTest(where=where, state="rest"):
+            self.assertGreaterEqual(rest[0], 4.5, where + ("rest",) + rest)
+        if dim not in (0, 45):
+            return
+        self.browser.execute_script("arguments[0].focus()", tile)
+        try:
+            self.assertTrue(self.browser.execute_script(
+                "return arguments[0].matches(':focus-visible')", tile), where)
+            with self.subTest(where=where, state="focus ring"):
+                self.assert_ring_visible(tile, dim, where)
+            focused = self.worst_contrast(tile, dim)
+            with self.subTest(where=where, state="focus"):
+                self.assertGreaterEqual(focused[0], max(4.5, rest[0] - 0.01), where + ("focus",) + focused)
+        finally:
+            self.browser.execute_script("arguments[0].blur()", tile)
+        ActionChains(self.browser).move_to_element(tile).perform()
+        try:
+            self.assertTrue(self.browser.execute_script("return arguments[0].matches(':hover')", tile), where)
+            hovered = self.worst_contrast(tile, dim)
+            with self.subTest(where=where, state="hover"):
+                self.assertGreaterEqual(hovered[0], max(4.5, rest[0] - 0.01), where + ("hover",) + hovered)
+        finally:
+            self.park_pointer()
 
     def test_accent_text_is_lighter_but_borders_and_controls_keep_the_accent(self):
         self.with_home_fixture()
@@ -394,6 +537,58 @@ class KioskNoBlurTest(SeleniumTestCase):
                 " c('a.hub-tile .hub-rows-badge').color, c('a.hub-tile.has-rows').borderTopColor,"
                 " c('.hub-quick-btn i').color]")
             self.assertEqual(got, [text, text, text, acc, acc], night)
+            warn = self.browser.execute_script(
+                "const c = s => getComputedStyle(document.querySelector(s));"
+                "return [c('a.hub-tile .hub-tile-sub.lvl-warn').color, c('.hub-card-alerts').color,"
+                " c('a.hub-card.lvl-warn').borderTopColor]")
+            self.assertEqual(warn, ["rgb(255, 214, 102)", "rgb(255, 214, 102)", "rgb(240, 180, 41)"], night)
+
+    STALE = """
+        const out = [];
+        for (const box of document.querySelectorAll('.is-stale')) {
+            if (!box.getClientRects().length) continue;
+            let o = 1;
+            for (let n = box; n; n = n.parentElement) o *= parseFloat(getComputedStyle(n).opacity);
+            const marks = [...box.querySelectorAll('.hub-stale[role="img"]')].filter(m => m.getClientRects().length);
+            const m = marks[0], svg = m && m.querySelector('svg');
+            const italic = [...box.querySelectorAll('*')].concat([box])
+                .some(n => getComputedStyle(n).fontStyle !== 'normal');
+            out.push({box: box.className, opacity: o, label: m ? m.getAttribute('aria-label') : null,
+                      size: svg ? svg.getBoundingClientRect().width : 0,
+                      glyph: m ? getComputedStyle(m).color : null, mut: getComputedStyle(box).getPropertyValue('--mut').trim(),
+                      text: box.textContent, italic: italic});
+        }
+        return out;
+    """
+
+    def check_stale(self, size):
+        found = self.browser.execute_script(self.STALE)
+        kinds = {re.search(r"hub-(tile-sub|rows|wx-in|card)\b", f["box"]).group(1) for f in found}
+        self.assertEqual(kinds, {"tile-sub", "rows", "wx-in", "card"}, found)
+        for f in found:
+            self.assertEqual(f["opacity"], 1, f)
+            self.assertEqual(f["label"], "Not updated recently", f)
+            self.assertEqual(f["size"], size, f)
+            self.assertFalse(f["italic"], f)
+            if "hub-wx-in" in f["box"] or "hub-card" in f["box"]:
+                self.assertIn("· Not updating", f["text"], f)
+
+    def test_stale_text_is_full_contrast_and_marked(self):
+        """Stale status keeps full contrast and carries the clock glyph (16 px
+        on the kiosk, 14 px on a phone); the lodge and weather cards also say
+        "Not updating". On every client, not only the kiosk."""
+        self.with_home_fixture()
+        set_theme("clear", 45)
+        self.open("/")
+        self.check_stale(16)
+        self.browser.set_window_size(390, 844)
+        self.addCleanup(self.browser.set_window_size, 1920, 1080)
+        self.browser.execute_cdp_cmd("Emulation.setUserAgentOverride",
+                                     {"userAgent": KIOSK_UA.replace(" BDHDisplay/1.17", "")})
+        self.addCleanup(self.browser.execute_cdp_cmd, "Emulation.setUserAgentOverride", {"userAgent": KIOSK_UA})
+        self.browser.get(self.live_server_url + "/")
+        wait_for_paint(self.browser)
+        self.check_stale(14)
     def test_signed_in_menu_and_settings(self):
         login_via_browser(self.browser, self.live_server_url, "stefan")
         set_theme("frosted")
