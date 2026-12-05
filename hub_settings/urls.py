@@ -1,4 +1,6 @@
-from django.urls import path
+from django.urls import include, path
+
+from wallscreens.urls import settings_urlpatterns as wallscreen_urls
 
 from . import (
     apps_views, assistant_views, guests_views, ha_views, mcp_views, phone_views, prefs_views, speech_views, views,
@@ -39,6 +41,7 @@ urlpatterns = [
     path("app/<str:app_id>/", views.app_settings, name="hub_settings_app"),
     path("push/", views.push_stats, name="hub_settings_push"),
     path("away-home/", views.occupancy_page, name="hub_settings_occupancy"),
+    path("wall-screens/", include(wallscreen_urls)),
     path("mcp/", mcp_views.mcp, name="hub_settings_mcp"),
     path("mcp/activity/", mcp_views.mcp_activity, name="hub_settings_mcp_activity"),
 ]

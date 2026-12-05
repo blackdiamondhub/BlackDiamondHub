@@ -19,7 +19,7 @@ REPO = Path(__file__).resolve().parents[2]
 # Every first-party dir that ships templates or static JS. New Django apps
 # must be added here; test_every_app_dir_is_scanned fails until they are.
 ROOTS = ("templates", "static", "hub", "hub_settings", "broker", "display",
-         "appliances", "appliance_history", "hub_mcp", "BlackDiamondHub")
+         "appliances", "appliance_history", "hub_mcp", "wallscreens", "BlackDiamondHub")
 NOT_SHIPPED = {"media", "docs", "tests", "tools", "deploy", "docker", "sites", "staticfiles",
                "node_modules", "venv", ".venv", "build", "dist"}
 

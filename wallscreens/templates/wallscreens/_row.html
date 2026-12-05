@@ -1,0 +1,30 @@
+{# One wall screen in Settings -> Wall screens. settings.js keeps it up to date (same structure). #}
+<div class="hst-row scr{% if not r.online %} offline{% endif %}" data-id="{{ r.id }}" data-name="{{ r.name }}"
+     data-in="{{ r.signed_in|yesno:'1,' }}" data-online="{{ r.online|yesno:'1,' }}">
+    <span class="ico" aria-hidden="true"><i class="fas fa-desktop"></i></span>
+    <div class="lbl">
+        <b><span data-name>{{ r.name }}</span>{% if r.this %}<span class="tag">This screen</span>{% endif %}</b>
+        <span class="state st-{{ r.state }}" data-state><span class="dot"></span><span data-text>{{ r.text }}</span></span>
+        <span class="meta" data-meta>{{ r.meta }}</span>
+        <span class="res-line" data-res></span>
+    </div>
+    <div class="ctl">
+        {% if r.signed_in %}
+        <button type="button" class="hst-btn ghost wsc-out" data-act="out">Sign out</button>
+        {% else %}
+        <button type="button" class="bdh-hold wsc-hold" data-act="in" data-bdh-hold data-hold-variant="compact" data-hold-ms="1500" data-hold-pending="Signing in…"{% if not r.online %} disabled{% endif %}><span class="lbl">{% if r.online %}Sign in as {{ me }}{% else %}Offline{% endif %}</span></button>
+        {% endif %}
+        <button type="button" class="wsc-edit" data-act="edit" aria-expanded="false">Edit</button>
+    </div>
+    <div class="wsc-panel" data-panel hidden>
+        <div class="wsc-panel-name">
+            <label for="wsc-n-{{ r.id }}">Name</label>
+            <input class="hst-in" id="wsc-n-{{ r.id }}" maxlength="40" value="{{ r.name }}" autocomplete="off" data-rename>
+        </div>
+        <p class="wsc-panel-say" data-say></p>
+        <div class="wsc-panel-acts">
+            <button type="button" class="hst-btn ghost" data-act="back">Back</button>
+            <button type="button" class="bdh-hold wsc-remove" data-act="remove" data-bdh-hold data-hold-variant="compact" data-hold-ms="1500" data-hold-tone="danger" data-hold-pending="Removing…"><span class="lbl">Remove {{ r.name }}</span></button>
+        </div>
+    </div>
+</div>

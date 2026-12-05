@@ -1,0 +1,71 @@
+/* Settings -> Wall screens (wallscreens/templates/wallscreens/settings.html). */
+.wsc .scr { min-height: 96px; flex-wrap: wrap; }
+.wsc .scr .ico {
+    width: 48px; height: 48px; border-radius: 12px; display: grid; place-items: center; flex: none;
+    background: #1d2b45; color: var(--acc2); font-size: 20px;
+}
+.wsc .scr.offline .ico { color: var(--dim); }
+.wsc .scr .lbl b { font-size: 18px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.wsc .tag {
+    font-size: 12px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--acc2);
+    border: 1px solid #2f4a6e; border-radius: 999px; padding: 2px 9px;
+}
+.wsc .state { display: inline-flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 600; margin-top: 6px; }
+.wsc .state .dot { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+.wsc .st-in { color: var(--ok); } .wsc .st-in .dot { background: var(--ok); }
+.wsc .st-guest { color: #c3d0e0; } .wsc .st-guest .dot { background: #8fa3bd; }
+.wsc .st-off { color: var(--mut); } .wsc .st-off .dot { border: 2px solid #8fa3bd; background: transparent; }
+.wsc .meta { display: block; color: var(--mut); font-size: 13.5px; margin-top: 4px; line-height: 1.4; }
+.wsc .res-line { display: block; font-size: 13.5px; margin-top: 4px; color: var(--red); }
+.wsc .res-line:empty { display: none; }
+.wsc .scr .ctl { width: 340px; justify-content: flex-end; }
+.wsc .scr .ctl > .hst-btn, .wsc .scr .ctl > .bdh-hold { flex: 1; min-width: 0; height: auto; min-height: 48px; }
+.wsc .wsc-edit {
+    flex: none; min-height: 48px; min-width: 48px; padding: 0 10px; border: 0; background: none;
+    color: var(--acc2); font-size: 15px; cursor: pointer;
+}
+.wsc .wsc-edit[aria-expanded="true"] { visibility: hidden; }
+.wsc-stale {
+    display: flex; align-items: center; gap: 8px; padding: 10px 22px; color: #ffd666; font-size: 14px;
+    border-bottom: 1px solid var(--line);
+}
+.wsc-stale[hidden] { display: none; }
+.wsc-empty { font-size: 15px; padding: 18px 22px; color: var(--mut); }
+.wsc-tz { padding-bottom: 16px; }
+.wsc-save .lbl { flex: 1; }
+.dis { opacity: .45; }
+select.hst-in:disabled { opacity: .45; }
+.hst-row.sel select.hst-in { min-width: 200px; }
+
+/* Sign in is the shared compact hold (blue; giving rights is a hold, UI rule 11), Remove its danger tone.
+   bdh/hold.css draws them; this only sizes them in the row. */
+.wsc .wsc-hold { white-space: nowrap; }
+/* Sign out is a plain tap, ghost style, but full-contrast text: it isn't disabled. */
+.wsc .wsc-out { color: #fff; font-weight: 600; }
+
+/* Edit: an in-row panel with the name, Back and a red hold to remove the screen. */
+.wsc-panel { flex-basis: 100%; display: grid; grid-template-columns: 1fr auto; gap: 12px 18px; padding: 6px 0 4px 66px; align-items: end; }
+.wsc-panel[hidden] { display: none; }
+.wsc-panel-name label { display: block; color: var(--mut); font-size: 13.5px; margin-bottom: 6px; }
+.wsc-panel-name .hst-in { width: 100%; height: 48px; }
+.wsc-panel-say { grid-column: 1 / -1; margin: 0; color: var(--mut); font-size: 14px; line-height: 1.4; order: -1; }
+.wsc-panel-acts { display: flex; gap: 10px; align-items: stretch; }
+.wsc-panel-acts .hst-btn { height: 48px; }
+.wsc .wsc-remove { width: 260px; }
+
+/* Set up this screen */
+.wsc .scr.wsc-setup .wsc-setup-ctl { width: auto; max-width: 100%; flex-wrap: wrap; }
+.wsc-setup .hst-in { width: 200px; height: 48px; }
+.wsc-setup .hst-btn { height: 48px; white-space: nowrap; flex: none; }
+
+@media (max-width: 760px) {
+    .wsc .scr .ctl { width: 100%; }
+    .wsc .scr .ctl > .hst-btn, .wsc .scr .ctl > .bdh-hold { min-height: 56px; }
+    .wsc .wsc-edit { min-height: 56px; }
+    .wsc-panel { grid-template-columns: 1fr; padding-left: 0; }
+    .wsc-panel-acts { flex-direction: column-reverse; }
+    .wsc-panel-acts .hst-btn { height: 56px; width: 100%; }
+    .wsc .wsc-remove { width: 100%; min-height: 56px; }
+    .hst-row.sel .ctl { width: 100%; } .hst-row.sel select.hst-in { width: 100%; }
+    .wsc-setup { display: none !important; }
+}

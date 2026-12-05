@@ -12,4 +12,6 @@ HOLD_PAGES = {
     "appliances/templates/appliances/connectors.html": "connectors",
     "hub_settings/templates/hub_settings/ha.html": "home_assistant",
     "hub/static/hub/home_edit.js": "home_edit",
+    "wallscreens/templates/wallscreens/_row.html": "wall_screens",
+    "wallscreens/static/wallscreens/settings.js": "wall_screens",
 }

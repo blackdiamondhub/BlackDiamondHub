@@ -16,7 +16,7 @@ from unittest import mock
 
 from django.contrib.auth.models import User
 from django.core.cache import cache
-from django.test import TestCase, override_settings
+from django.test import TestCase
 from django.utils import timezone
 from PIL import Image
 
@@ -394,10 +394,9 @@ class T9ClaimedIdentityTests(BlobTestCase):
         self.assertDenied(self.client.get(f"/apps/_share/{self.sha}?as=admin&mode=admin"))
 
 
-@override_settings(HUB_ADMIN_STAY_USER="household")
 class T10AdminStayTests(BlobTestCase):
-    """An admin stay signs anonymous LAN requests in as ``household``; even a
-    staff stay user doesn't make a blob request an admin."""
+    """During an admin stay an anonymous request is still a guest; a blob
+    request is denied (only enrolled wall screens are signed in for a stay)."""
 
     def setUp(self):
         super().setUp()
@@ -416,12 +415,12 @@ class T10AdminStayTests(BlobTestCase):
 
         with self.settings(HUB_PLUGINS=STAY_PLUGINS):
             home = self.client.get("/")
-            self.assertEqual(home.context["user"].username, "household")    # the stay is active
+            self.assertFalse(home.context["user"].is_authenticated)
             resp = self.fetch()
             self.assertDenied(resp)
             request = resp.wsgi_request
-            self.assertTrue(request.user.is_staff)                          # what _who would trust
-            self.assertTrue(views._who(request).admin)
+            self.assertFalse(request.user.is_authenticated)
+            self.assertFalse(views._who(request).admin)
             self.assertFalse(views._session_principal(request).admin)
 
 

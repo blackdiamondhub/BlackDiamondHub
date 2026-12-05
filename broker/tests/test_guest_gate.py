@@ -761,17 +761,17 @@ class R3NoStoreTests(GateTestCase):
                          "one fetch, as an anonymous guest; the guest got the copy")
 
 
-@override_settings(ALLOWED_HOSTS=[HOST, "testserver"], HUB_ADMIN_STAY_USER="household")
+@override_settings(ALLOWED_HOSTS=[HOST, "testserver"])
 class R8AdminStayTests(GateTestCase):
-    """R-8: an admin stay (Sun Peaks) signs anonymous LAN requests in as a
-    non-staff account. That must stay a guest at the app gate: no hidden app,
-    on the hub port or the app port."""
+    """R-8: during an admin stay (Sun Peaks) an anonymous LAN request is a
+    guest at the app gate: no hidden app, on the hub port or the app port.
+    (Only enrolled wall screens are signed in for a stay: ``wallscreens``.)"""
 
     def setUp(self):
         super().setUp()
         from hub.tests import test_hub
 
-        self.household = User.objects.create_user("household", is_staff=False)
+        self.household = User.objects.create_user("household", is_staff=True)
         self.addCleanup(test_hub.HOOK_STATE.clear)
         test_hub.HOOK_STATE["stay"] = test_hub.Stay("Household", checkout=timezone.now() + timedelta(days=2),
                                                     admin=True)
@@ -780,13 +780,13 @@ class R8AdminStayTests(GateTestCase):
         cache.clear()
         self.addCleanup(cache.clear)
 
-    def test_r8_anonymous_request_during_admin_stay_is_non_staff(self):
+    def test_r8_anonymous_request_during_admin_stay_is_a_guest(self):
         from broker import views as broker_views
         from hub.tests.test_hub import STAY_PLUGINS
 
         with self.settings(HUB_PLUGINS=STAY_PLUGINS):
             home = self.client.get("/")
-            self.assertEqual(home.context["user"].username, "household")  # the stay did sign in
+            self.assertFalse(home.context["user"].is_authenticated)  # the stay signs nobody in
             request = home.wsgi_request
             self.assertFalse(request.user.is_staff)
             self.assertFalse(broker_views._who(request).admin)
@@ -794,5 +794,4 @@ class R8AdminStayTests(GateTestCase):
             self.assertEqual(shell.status_code, 404)
             self.assertTemplateUsed(shell, "hub/not_available.html")
             self.assertEqual(self.client.get("/apps/cams/_access").status_code, 404)
-            # The app port has no stay sign-in at all: anonymous, so a guest.
             self.assertEqual(self.get()[0], 404)
