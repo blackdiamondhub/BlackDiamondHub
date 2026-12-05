@@ -5,15 +5,13 @@ Settings page, so a new page or a new overlay is covered without a new test.
 Found as #480 (the Settings menu above the page), #481 (the bar cutting off
 the voice switch) and #484 (the scroll chevron over a list row).
 """
-import time
-
 from django.contrib.auth import get_user_model
 from django.test import tag
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
 from broker.tests.base import make_install, manifest, reset_broker
-from tests.phone_layout import check_layout, check_scrolled, problems
+from tests.phone_layout import check_layout, check_scrolled, problems, wait_for_scroll_hints
 from tests.selenium_helpers import SeleniumTestCase, login_via_browser, wait_for_paint
 
 PHONE = (390, 844)
@@ -50,8 +48,7 @@ class PhoneLayoutTest(SeleniumTestCase):
     def open(self, path):
         self.browser.get(self.live_server_url + path)
         wait_for_paint(self.browser)
-        # The scroll chevron is placed on the next frame and fades in; transitions settle.
-        time.sleep(1.2)
+        wait_for_scroll_hints(self.browser)
 
     def settings_urls(self):
         self.open("/settings/location/")

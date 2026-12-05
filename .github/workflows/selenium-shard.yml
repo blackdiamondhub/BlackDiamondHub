@@ -1,0 +1,138 @@
+# One shard of the Selenium suite (issue #515). tests.yml calls this once per
+# shard (jobs selenium-1..N); its `selenium-tests` job, the required check,
+# passes only when every shard succeeded. tests/selenium_shards.py picks the
+# shard's test modules; tests/test_selenium_shards.py (in unit-tests) checks
+# that the shards together run every Selenium test exactly once.
+name: selenium-shard
+
+on:
+  workflow_call:
+    inputs:
+      shard:
+        type: number
+        required: true
+      of:
+        type: number
+        required: true
+
+jobs:
+  selenium:
+    name: selenium (shard ${{ inputs.shard }}/${{ inputs.of }})
+    runs-on: ubuntu-22.04
+    # Setup is ~2 min and a shard's tests ~5 min: both limits keep 2x headroom.
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:13
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.12'
+        cache: pip
+        cache-dependency-path: requirements.txt
+
+    - name: Start go2rtc
+      run: |
+        mkdir -p /tmp/go2rtc
+        printf 'api:\n  listen: ":1984"\n  origin: "*"\nwebrtc:\n  listen: ":8555"\n' > /tmp/go2rtc/go2rtc.yaml
+        docker run -d --name go2rtc \
+          -p 1984:1984 -p 8555:8555 \
+          -v /tmp/go2rtc:/config \
+          alexxit/go2rtc
+        for i in $(seq 1 30); do
+          if curl -sf http://localhost:1984/api/streams > /dev/null 2>&1; then
+            echo "go2rtc is ready"
+            break
+          fi
+          echo "Waiting for go2rtc... ($i)"
+          sleep 1
+        done
+
+    - name: Use the runner's Chrome and ChromeDriver
+      # The runner image ships Google Chrome with a matching ChromeDriver
+      # ($CHROMEWEBDRIVER); put that driver first on PATH.
+      timeout-minutes: 5
+      run: |
+        set -e
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq libzbar0
+        echo "$CHROMEWEBDRIVER" >> "$GITHUB_PATH"
+        chrome=$(google-chrome --version | grep -oP '\d+' | head -1)
+        driver=$("$CHROMEWEBDRIVER/chromedriver" --version | grep -oP '\d+' | head -1)
+        google-chrome --version; "$CHROMEWEBDRIVER/chromedriver" --version
+        if [ "$chrome" != "$driver" ]; then
+          echo "::error::Chrome $chrome and ChromeDriver $driver differ on this runner image"
+          exit 1
+        fi
+
+    - name: Install Python dependencies
+      timeout-minutes: 8
+      run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+          sh docker/install_apps.sh sunpeaks
+
+    - name: Pick the shard's test modules
+      id: shard
+      env:
+        DB_NAME: test_db
+        DB_HOST: localhost
+        DB_USER: postgres
+        DB_PASSWORD: postgres
+        DJANGO_SECRET_KEY: ci-test-only
+        ALLOWED_HOSTS: localhost
+      run: |
+        set -e
+        labels=$(python -m tests.selenium_shards --shard ${{ inputs.shard }} --of ${{ inputs.of }})
+        [ -n "$labels" ] || { echo "::error::no modules for this shard"; exit 1; }
+        echo "labels=$labels" >> "$GITHUB_OUTPUT"
+        python -m tests.selenium_shards --shard ${{ inputs.shard }} --of ${{ inputs.of }} --summary >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Run Selenium Tests
+      # At least 2x the shard's measured time (#515).
+      timeout-minutes: 12
+      run: |
+        set -o pipefail
+        python manage.py test --tag=selenium -v 2 --durations=15 ${{ steps.shard.outputs.labels }} 2>&1 | tee /tmp/selenium.log
+      env:
+        DATABASE_URL: postgres://postgres:postgres@localhost:5432/test_db
+        ALLOWED_HOSTS: localhost
+        DJANGO_SECRET_KEY: ci-test-only
+        DB_NAME: test_db
+        DB_HOST: localhost
+        DB_USER: postgres
+        DB_PASSWORD: postgres
+        GO2RTC_URL: http://localhost:1984
+
+    - name: Durations in the job summary
+      if: always()
+      run: |
+        [ -f /tmp/selenium.log ] || exit 0
+        {
+          echo '```'
+          grep -E '^Ran [0-9]+ tests? in' /tmp/selenium.log || true
+          grep -A 16 '^Slowest test durations' /tmp/selenium.log || true
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Upload screenshot on failure
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: test-screenshot-${{ inputs.shard }}
+        path: "**/*.png"
