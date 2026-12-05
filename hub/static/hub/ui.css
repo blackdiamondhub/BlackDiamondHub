@@ -13,6 +13,8 @@
 }
 /* Text alone sits in the middle; an action button keeps a narrow right edge. */
 .bdh-toast.has-act { padding-right: 10px; }
+/* No free place on the screen (ui.js): a tap on the toast dismisses it. */
+.bdh-toasts.is-crowded .bdh-toast { cursor: pointer; }
 .bdh-toast.is-in { opacity: 1; transform: none; }
 .bdh-toast-text { padding: 8px 0; }
 .bdh-toast-ico { flex: none; width: 26px; height: 26px; margin-right: -4px; }

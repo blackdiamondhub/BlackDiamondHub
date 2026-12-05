@@ -1,0 +1,127 @@
+"""The burn-in shift (display/static/display/saver.js) moves the page on a schedule,
+never on a page load: the top bar jumped a few pixels on every navigation, signing in
+and out among them, because each page picked a new offset.
+
+One offset per tab (sessionStorage), restored in <head> before the first paint, and
+picked again every BURN_EVERY_MS. Driven by a fake clock here, not by waiting.
+"""
+import re
+from unittest.mock import patch
+
+from django.test import TestCase, tag
+
+from display.options import BY_KEY
+from display.templatetags.display_tags import BURN_EVERY_MS, BURN_KEY
+from tests.selenium_helpers import SeleniumTestCase, wait_for_paint
+
+T0 = 1_900_000_000_000
+
+# Before any page script: Date.now and Math.random read from sessionStorage when the
+# test sets them, and saver.js's long timers are kept for the test to run by hand.
+FAKE = """
+(() => {
+    const realNow = Date.now.bind(Date), realRandom = Math.random, realSet = window.setTimeout;
+    Date.now = () => { const f = sessionStorage.getItem('fake-now'); return f ? Number(f) : realNow(); };
+    Math.random = () => { const f = sessionStorage.getItem('fake-rand'); return f ? Number(f) : realRandom(); };
+    window.__timers = [];
+    window.setTimeout = function (fn, ms, ...rest) {
+        if (typeof fn === 'function' && String(fn).includes('pick()')) { window.__timers.push([fn, ms]); return 0; }
+        return realSet.call(window, fn, ms, ...rest);
+    };
+})();
+"""
+
+STATE = """
+const d = document.documentElement.style, s = JSON.parse(sessionStorage.getItem(arguments[0]) || 'null');
+return {bx: d.getPropertyValue('--bx'), by: d.getPropertyValue('--by'), saved: s,
+        shared: localStorage.getItem(arguments[0]), timers: window.__timers.map(t => t[1])};
+"""
+
+
+@tag("selenium")
+class BurnInShiftTests(SeleniumTestCase):
+    def setUp(self):
+        super().setUp()
+        self.fake = self.browser.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": FAKE})
+        self.addCleanup(self.browser.execute_cdp_cmd, "Page.removeScriptToEvaluateOnNewDocument",
+                        {"identifier": self.fake["identifier"]})
+        self.browser.get(self.live_server_url + "/accounts/login/")
+        self.addCleanup(self.browser.execute_script, "sessionStorage.clear()")
+
+    def at(self, now, rand):
+        self.browser.execute_script(
+            "sessionStorage.setItem('fake-now', arguments[0]); sessionStorage.setItem('fake-rand', arguments[1])",
+            str(now), str(rand))
+
+    def load(self, path="/"):
+        self.browser.get(self.live_server_url + path)
+        wait_for_paint(self.browser)
+        return self.browser.execute_script(STATE, BURN_KEY)
+
+    def test_the_shift_moves_on_schedule_and_not_on_a_page_load(self):
+        b = self.browser
+        b.execute_script("sessionStorage.removeItem(arguments[0])", BURN_KEY)
+        self.at(T0, 0.5)
+        first = self.load()
+        self.assertEqual(first["saved"], {"x": -3, "y": -3, "at": T0})
+        self.assertEqual((first["bx"], first["by"]), ("-3px", "-3px"))
+        self.assertEqual(first["timers"], [BURN_EVERY_MS], "the next shift is one period away")
+        self.assertIsNone(first["shared"], "per tab: nothing in storage other tabs share")
+
+        # Page loads within the period (sign in, other pages): the same offset, and the
+        # next shift still due when the first page said.
+        for path, now in (("/accounts/login/", T0 + 60_000), ("/", T0 + BURN_EVERY_MS - 1000)):
+            with self.subTest(path=path, now=now):
+                self.at(now, 0.0)
+                again = self.load(path)
+                self.assertEqual(again["saved"], first["saved"])
+                self.assertEqual((again["bx"], again["by"]), ("-3px", "-3px"))
+                self.assertEqual(again["timers"], [T0 + BURN_EVERY_MS - now])
+
+        # The timer comes due: a new offset, and the one after a period later.
+        self.at(T0 + BURN_EVERY_MS, 1.0)
+        b.execute_script("window.__timers.shift()[0]()")
+        due = b.execute_script(STATE, BURN_KEY)
+        self.assertEqual(due["saved"], {"x": -6, "y": -6, "at": T0 + BURN_EVERY_MS})
+        self.assertEqual((due["bx"], due["by"]), ("-6px", "-6px"))
+        self.assertEqual(due["timers"], [BURN_EVERY_MS])
+
+        # A page loaded after the offset ran out (the tab was away): picked again on load.
+        late = T0 + 2 * BURN_EVERY_MS + 5000
+        self.at(late, 0.0)
+        later = self.load()
+        self.assertEqual(later["saved"], {"x": 0, "y": 0, "at": late})
+        self.assertEqual((later["bx"], later["by"]), ("0px", "0px"))
+
+    def test_the_offset_is_set_before_the_page_paints(self):
+        # Applied by the inline script in <head>, before saver.js (deferred) runs: a
+        # script at the top of <body> already sees it.
+        self.browser.execute_script("sessionStorage.setItem(arguments[0], arguments[1])",
+                                    BURN_KEY, '{"x": -4, "y": -5, "at": %d}' % T0)
+        self.at(T0 + 1000, 0.0)
+        seen = self.browser.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": """
+            new MutationObserver((m, o) => { if (document.body) { o.disconnect();
+                window.__atBody = document.documentElement.style.getPropertyValue('--by'); } })
+                .observe(document, {childList: true, subtree: true});
+        """})
+        self.addCleanup(self.browser.execute_cdp_cmd, "Page.removeScriptToEvaluateOnNewDocument",
+                        {"identifier": seen["identifier"]})
+        self.load()
+        self.assertEqual(self.browser.execute_script("return window.__atBody"), "-5px")
+
+
+class BurnInRestoreTagTests(TestCase):
+    def head(self):
+        html = self.client.get("/accounts/login/").content.decode()
+        return re.search(r"<head>(.*?)</head>", html, re.S).group(1)
+
+    def test_the_restore_is_in_the_head_when_burn_in_is_on(self):
+        head = self.head()
+        self.assertIn(f"sessionStorage.getItem('{BURN_KEY}')", head)
+        self.assertIn(f"a<{BURN_EVERY_MS}", head)
+        self.assertNotIn("localStorage", head)
+
+    def test_no_restore_with_burn_in_off(self):
+        off = {**{k: s.default for k, s in BY_KEY.items()}, "burn_in": False}
+        with patch("display.options.value", side_effect=off.__getitem__):
+            self.assertNotIn(BURN_KEY, self.head())

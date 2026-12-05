@@ -5,6 +5,7 @@
     <meta charset="UTF-8">
     {# Kiosks whose user agent lacks the marker still have the bridge before any paint. #}
     <script>if (window.BDHDisplay) document.documentElement.classList.add('bdh-kiosk');</script>
+    {% burn_in_restore %}
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{{ hub_brand.name }}</title>
     <meta property="og:type" content="website">
@@ -53,6 +54,9 @@
         /* ── Navbar ── */
         .navbar {
             padding: 0.5rem 1rem;
+            /* Every page's bar is the same height: the pages that draw a line under it
+               (home, sign-in) only colour this one. Transparent shows the bar's own background. */
+            border-bottom: 1px solid transparent;
         }
 
         .navbar-brand {
@@ -134,9 +138,14 @@
         .hub-menu .fb-n:empty { display: none; }
         .hub-menu hr { border: 0; border-top: 1px solid #26354f; margin: 6px 4px; opacity: 1; }
         @media (max-width: 520px) { .hub-ava .hub-name { display: none; } }
-        /* Below the wall's 1920: the name would push the admin's bar to two rows (the guest's lock
-           doesn't), so the top bar would change height on sign-in. The initial stays. */
-        @media (min-width: 601px) and (max-width: 1400px) { .hub-ava .hub-name { display: none; } }
+        /* Below the wall's 1920 the avatar takes no more room than the guest's sign-in button
+           (48 px, the same gap), so the admin's bar wraps exactly where the guest's does and the top
+           bar never changes height on sign-in. The initial stays; the button is named (aria-label). */
+        @media (min-width: 601px) and (max-width: 1400px) {
+            .hub-user { margin-left: 0; }
+            .hub-ava { gap: 0; padding: 0 6px; justify-content: center; }
+            .hub-ava .hub-name, .hub-ava .fa-chevron-down { display: none; }
+        }
         body.theme-night .feedback-button i, body.theme-night .hub-menu i { color: #ffc489; }
         body.theme-night .hub-ava .hub-ini { background: linear-gradient(135deg, #ffc489, #f2a65a); }
         body.theme-night .hub-ava .badge, body.theme-night .hub-menu .fb-n { background: #f2a65a; }
@@ -534,7 +543,7 @@
                     <i class="fas fa-house"></i>
                 </a>
                 {% endif %}
-                <a class="navhub-lodge" href="{{ home_url }}">
+                <a class="navhub-lodge" href="{{ home_url }}" aria-label="{{ hub_brand.name }}">
                     <img src="{{ hub_brand.monogram_light }}" alt="">
                     <span>
                         <span class="navhub-lodge-name">{{ hub_brand.name|upper }}</span>
@@ -568,7 +577,7 @@
                     <div class="hub-user" id="hub-user">
                         <button type="button" class="hub-ava" id="user-menu-button"
                                 aria-haspopup="menu" aria-expanded="false" aria-controls="user-menu"
-                                title="{{ hub_user_name }}">
+                                aria-label="{{ hub_user_name }}" title="{{ hub_user_name }}">
                             <span class="hub-ini">{{ hub_user_name|first|upper }}</span>
                             {% if user.is_staff and hub_feedback.unread > 0 %}
                                 <span class="badge" title="Unread feedback">{{ hub_feedback.unread }}</span>

@@ -165,7 +165,7 @@ class PhoneLayoutTest(SeleniumTestCase):
         bar = ("const r = document.querySelector('nav.navbar').getBoundingClientRect();"
                "return [r.left, r.top, r.width, r.height].map(Math.round)")
         self.open("/")
-        self.browser.execute_script("localStorage.removeItem('bdh-burn-shift')")  # a fresh 3-minute shift
+        self.browser.execute_script("sessionStorage.removeItem('bdh-burn-shift')")  # a fresh 3-minute shift
         for size in (WALL, (1280, 800), PHONE):
             self.size(*size)
             self.browser.delete_all_cookies()
@@ -177,6 +177,44 @@ class PhoneLayoutTest(SeleniumTestCase):
                 seen[who] = self.browser.execute_script(bar)
             with self.subTest(size=size):
                 self.assertEqual(len({tuple(v) for v in seen.values()}), 1, seen)
+
+    # Every width from just above a phone to the wall, 40 px apart, with both sides of
+    # the 1400 px rule that hides the admin's name.
+    SWEEP = sorted(set(range(601, 1921, 40)) | {1400, 1401, 1920})
+    NAMED = (601, 1000, 1400, 1401, 1920)
+
+    def test_the_top_bar_is_the_same_height_signed_in_at_every_width(self):
+        # The admin's bar (fullest header: Feedback, voice switch, °C/°F, a 12-letter
+        # first name) is never taller than the guest's: on home against the guest's home,
+        # on a Settings page against what a guest gets there (the sign-in page). Each
+        # control in the bar has a name, the avatar too where its name is hidden.
+        make_install(app_id="feedback")
+        reset_broker()
+        get_user_model().objects.filter(username="testuser").update(first_name="Maximilianus")
+        height = "return Math.round(document.querySelector('nav.navbar').getBoundingClientRect().height)"
+        pages = ("/", "/settings/location/")
+        self.browser.delete_all_cookies()
+        guest = {}
+        for w in self.SWEEP:
+            self.size(w, 900)
+            for path in pages:
+                self.open(path)
+                guest[w, path] = self.browser.execute_script(height)
+        login_via_browser(self.browser, self.live_server_url)
+        for w in self.SWEEP:
+            self.size(w, 900)
+            for path in pages:
+                with self.subTest(width=w, path=path):
+                    self.open(path)
+                    self.assertTrue(self.browser.find_elements(By.ID, "user-menu-button"), "signed in")
+                    self.assertEqual(self.browser.execute_script(height), guest[w, path])
+                    if w in self.NAMED:
+                        ava = self.browser.find_element(By.ID, "user-menu-button")
+                        self.assertEqual(ava.accessible_name, "Maximilianus")
+                        for el in self.browser.find_elements(By.CSS_SELECTOR, "nav.navbar a[href], nav.navbar button"):
+                            if el.is_displayed() and not el.find_elements(By.XPATH, "ancestor::*[contains(@class,'hub-menu')]"):
+                                self.assertTrue(el.accessible_name.strip(),
+                                                f"{el.get_attribute('id') or el.get_attribute('class')} has no name")
 
     def settle(self):
         self.browser.execute_async_script(
@@ -510,6 +548,38 @@ class LayoutCheckerTest(SeleniumTestCase):
         # A scroller that has run out of scroll can't bring it: then the card's clip stands.
         self.browser.execute_script("document.getElementById('list').style.overflow = 'hidden'")
         self.assertEqual(check_layout(self.browser, ["#below-fold"])["missing"], ["#below-fold"])
+
+    def test_a_scroller_taller_than_its_clipping_panel(self):
+        # The list is taller than the card that clips it: scrolling the list only far enough
+        # to reach its own bottom edge leaves a control below the card, but scrolling on
+        # brings it in. It is on the page and takes the tap. The list's last control can't
+        # come above the card's bottom, so that one is missing.
+        self.add('<div style="position:absolute;top:100px;left:400px;width:320px;height:260px;overflow:hidden">'
+                 '<div id="tall-list" style="height:500px;overflow:auto">'
+                 '<div style="height:900px">Rows</div><button id="mid-list" style="height:48px">Mid</button>'
+                 '<div style="height:600px">More rows</div><button id="list-end" style="height:48px">End</button>'
+                 '</div></div>')
+        report = check_layout(self.browser, ["#mid-list", "#list-end"])
+        self.assertEqual(report["missing"], ["#list-end"])
+        self.assertNotIn("mid-list", " ".join(report["hit"]))
+        self.assertEqual(self.browser.execute_script("return document.getElementById('tall-list').scrollTop"), 0,
+                         "the scroll is put back")
+
+    def test_hold_text_below_an_inner_scrollers_fold(self):
+        # A hold below the fold of a list: its text and its button are measured at the same
+        # scroll position, so a label that fits isn't reported, and one that spills still is.
+        hold = ('<button id="{id}" class="bdh-hold" data-bdh-hold style="width:{w}px;min-height:48px;display:flex;'
+                'flex-wrap:wrap;{extra}"><span class="lbl">Uninstall</span><span class="sub"{sub}>'
+                'Its data is still on the hub</span></button>')
+        self.add('<div id="hold-list" style="position:absolute;top:100px;left:400px;width:360px;height:200px;'
+                 'overflow:auto"><div style="height:700px">Rows</div>'
+                 + hold.format(id="fits-below", w=300, extra="", sub="")
+                 + hold.format(id="spills-below", w=140, extra="overflow:hidden;height:48px",
+                               sub=' style="white-space:nowrap"')
+                 + '<div style="height:400px"></div></div>')
+        cut = " ".join(check_layout(self.browser)["cut"])
+        self.assertNotIn("fits-below", cut)
+        self.assertIn("button#spills-below", cut)
 
     def test_text_running_out_of_a_visible_parent_still_counts(self):
         # A parent shorter than its text with overflow visible: every line paints, so a
