@@ -20,7 +20,7 @@ from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
-from tests.selenium_helpers import SeleniumTestCase, login_via_browser, wait_for_paint
+from tests.selenium_helpers import SeleniumTestCase, login_via_browser, shown_toast, wait_for_paint
 
 from . import test_home_edit_ui as home_ui
 from .hold_pages import HOLD_PAGES
@@ -602,10 +602,9 @@ class HoldCancelTests(SeleniumTestCase):
                     if want == "maybe":
                         self.assertIn("Reopen this page to check", btn.text)
                         # And an amber toast says what to do.
-                        toast = WebDriverWait(self.browser, 3).until(
-                            lambda d: d.find_element(By.CSS_SELECTOR, ".bdh-toast"))
-                        self.assertIn("tone-warning", toast.get_attribute("class"))
-                        self.assertEqual(toast.text.strip(), no_reply)
+                        toast = shown_toast(self.browser, 3)
+                        self.assertIn("tone-warning", toast["classes"])
+                        self.assertEqual(toast["text"], no_reply)
                     else:
                         self.assertFalse(self.browser.find_elements(By.CSS_SELECTOR, ".bdh-toast.tone-warning"))
                     # The form is usable again.

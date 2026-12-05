@@ -191,6 +191,29 @@ def type_into(driver, locator, text, attempts=3, timeout=20):
                 raise
 
 
+def shown_toast(driver, timeout=5):
+    """Wait for the hub toast (BDHUi.toast / bdh.toast) to be on screen and read it.
+
+    Returns ``{'text': ..., 'classes': ...}``. Read toasts with this, never with
+    ``find_element(...'.bdh-toast').text``: ui.js inserts a toast at opacity 0
+    and fades it in from the next animation frame, and WebDriver counts
+    opacity 0 as hidden, so the text of a toast read the moment it exists is
+    '' (#520). A toast's text is non-empty once it shows, so the text is
+    read in the same call that proves it is shown.
+    """
+    def shown(d):
+        for el in d.find_elements(By.CSS_SELECTOR, '.bdh-toast'):
+            try:
+                text = el.text.strip()
+                if text:
+                    return {'text': text, 'classes': el.get_attribute('class').split()}
+            except StaleElementReferenceException:
+                pass
+        return False
+
+    return WebDriverWait(driver, timeout).until(shown, 'no toast on screen')
+
+
 def _submit_login(driver, username, password):
     """Fill in and submit the login form on the current page."""
     wait_for_paint(driver)
