@@ -312,6 +312,45 @@ class LayoutCheckerTest(SeleniumTestCase):
         self.assertIn("button#under", hit)
         self.assertIn("button#ok-btn", hit)
 
+    def test_screen_reader_only_text_is_not_on_the_page(self):
+        # Hidden for sight by any technique (bdh.hold's own "Press and hold" hint
+        # uses its own class), under the top bar: not covered. Text that shows is.
+        self.add('<div style="position:absolute;top:8px;left:80px">'
+                 '<div style="position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;'
+                 'clip:rect(0 0 0 0);white-space:nowrap"><span>Clipped hint</span></div>'
+                 '<div style="width:1px;height:1px;overflow:hidden;white-space:nowrap"><span>Tiny box hint</span></div>'
+                 '<span style="position:absolute;clip-path:inset(50%);white-space:nowrap">Inset hint</span></div>')
+        self.add('<div style="position:absolute;top:20px;left:200px"><span id="seen">Shown text</span></div>')
+        covered = " ".join(check_layout(self.browser)["covered"])
+        self.assertIn('text "Shown text"', covered)
+        for hint in ("Clipped hint", "Tiny box hint", "Inset hint"):
+            self.assertNotIn(hint, covered)
+
+    def test_partly_clipped_text_and_controls_still_count(self):
+        # Clipped only in part, or clipped by a box that doesn't contain it, they still
+        # show, so the top bar painting over them is a fault: inset(50% 0 0 0) keeps the
+        # lower half; an absolute child of a tiny static overflow box escapes the box.
+        self.add('<div style="position:absolute;top:20px;left:80px;line-height:40px">'
+                 '<span style="position:absolute;white-space:nowrap;clip-path:inset(50% 0 0 0)">Lower half text</span>'
+                 '<button id="half-btn" style="position:absolute;left:200px;height:40px;clip-path:inset(50% 0 0 0)">'
+                 'Half button</button>'
+                 '<span style="position:absolute;left:360px;white-space:nowrap;clip:rect(20px, auto, auto, 0)">'
+                 'Rect clipped text</span>'
+                 '<div style="position:absolute;left:560px;width:1px;height:1px;overflow:hidden">'
+                 '<div style="width:1px;height:1px;overflow:hidden">'
+                 '<span style="position:absolute;top:0;left:0;white-space:nowrap">Escaped text</span></div></div>'
+                 '</div>')
+        covered = " ".join(check_layout(self.browser)["covered"])
+        for text in ('text "Lower half text"', 'button#half-btn', 'text "Rect clipped text"'):
+            self.assertIn(text, covered)
+        # The outer tiny box is the span's containing block, so that one does hide it ...
+        self.assertNotIn("Escaped text", covered)
+        # ... but a static tiny box alone doesn't.
+        self.add('<div style="position:absolute;top:20px;left:700px;line-height:40px">'
+                 '<div style="position:static;width:1px;height:1px;overflow:hidden">'
+                 '<span style="position:absolute;white-space:nowrap">Escaped text</span></div></div>')
+        self.assertIn('text "Escaped text"', " ".join(check_layout(self.browser)["covered"]))
+
     def test_expected_controls_missing_or_hidden(self):
         self.add('<button id="hidden-one" style="display:none">h</button>')
         self.assertEqual(check_layout(self.browser, ["#ok-btn", "#nope", "#hidden-one"])["missing"],
@@ -321,4 +360,55 @@ class LayoutCheckerTest(SeleniumTestCase):
         self.add('<div id="foot" style="position:fixed;left:0;right:0;bottom:0;height:80px;background:#333"></div>')
         found = check_scrolled(self.browser)
         self.assertTrue(any("under div#foot" in " ".join(v.get("covered", [])) for v in found.values()), found)
+
+    def test_controls_in_an_inner_scroller_count_where_scrolling_brings_them(self):
+        # Below an inner scroller's scrollport a control doesn't paint now, but scrolling
+        # brings it: it is on the page (missing, hit), and a press there must reach it; it isn't
+        # covered by whatever is pinned where it would be if the scroller didn't clip it.
+        self.add('<div id="scroller" style="position:absolute;top:100px;left:400px;width:300px;height:200px;'
+                 'overflow:auto;background:#eee">'
+                 '<div style="height:600px">Top of the list</div>'
+                 '<div style="position:relative"><button id="deep" style="height:48px">Deep</button>'
+                 '<div style="position:absolute;inset:0"></div></div>'
+                 '<button id="deep-ok" style="height:48px">Deep ok</button></div>')
+        b = self.browser
+        at_rest = b.execute_script("return document.getElementById('deep-ok').getBoundingClientRect().toJSON()")
+        self.assertGreater(at_rest["top"], 300, "the test needs it below the scrollport")
+        self.add(f'<div id="pin" style="position:fixed;left:{at_rest["left"] - 4}px;top:{at_rest["top"] - 4}px;'
+                 f'width:{at_rest["width"] + 8}px;height:{at_rest["height"] + 8}px;background:#000"></div>')
+        report = check_layout(b, ["#deep-ok"])
+        self.assertEqual(report["missing"], [])
+        hit = " ".join(report["hit"])
+        self.assertIn("button#deep", hit)
+        self.assertNotIn("deep-ok", hit)
+        covered = " ".join(report["covered"])
+        self.assertNotIn("deep-ok", covered)
+        self.assertNotIn("Deep ok", covered)
+        # Scrolled into the scrollport, the same pinned box over it is a fault.
+        b.execute_script("const s = document.getElementById('scroller'); s.scrollTop = s.scrollHeight;"
+                         "const r = document.getElementById('deep-ok').getBoundingClientRect(), p = document.getElementById('pin');"
+                         "p.style.left = (r.left - 4) + 'px'; p.style.top = (r.top - 4) + 'px';")
+        self.assertIn("button#deep-ok", " ".join(check_layout(b)["covered"]))
+
+    def test_hold_text_cut_off(self):
+        # A hold's label or second line is never cut: not "…", not running out of the button.
+        # One that wraps is fine.
+        hold = ('<button id="{id}" class="bdh-hold" data-bdh-hold style="position:absolute;top:{top}px;left:600px;'
+                'width:140px;min-height:48px;display:flex;flex-wrap:wrap;{extra}">{inner}</button>')
+        ell = 'display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;max-width:100%'
+        self.add(hold.format(id="dots", top=200, extra="", inner=f'<span class="lbl" style="{ell}">Uninstall a very long name</span>'))
+        self.add(hold.format(id="spill", top=300, extra="overflow:hidden;height:48px",
+                             inner='<span class="lbl">Uninstall</span><span class="sub" style="white-space:nowrap">'
+                                   'Its data is still on the hub</span>'))
+        # (The SDK's default label is 28 px bold: the button is wide enough for the label, not for both.)
+        self.add(hold.format(id="wraps", top=400, extra="width:300px",
+                             inner='<span class="lbl">Uninstalled</span><span class="sub">Its data is still on the hub</span>'))
+        cut = " ".join(check_layout(self.browser)["cut"])
+        self.assertIn("button#dots", cut)
+        self.assertIn("button#spill", cut)
+        self.assertNotIn("button#wraps", cut)
+        self.assertGreater(self.browser.execute_script(
+            "return document.querySelector('#wraps .sub').getClientRects().length > 0 &&"
+            " document.querySelector('#wraps .sub').getBoundingClientRect().top -"
+            " document.querySelector('#wraps .lbl').getBoundingClientRect().bottom"), -1, "#wraps should wrap")
 

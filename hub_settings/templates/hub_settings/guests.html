@@ -102,12 +102,7 @@
                 i.dispatchEvent(new Event('change', { bubbles: true }));
             }
         });
-        var t = document.createElement('div');
-        t.className = 'hst-toast'; t.setAttribute('role', 'status');
-        t.textContent = 'Hidden. Save to apply.';
-        document.body.appendChild(t);
-        setTimeout(function () { t.style.opacity = '0'; }, 2200);
-        setTimeout(function () { t.remove(); }, 2700);
+        BDHUi.toast('Hidden. Save to apply.');
     });
     document.addEventListener('keydown', function (e) {
         if (e.key === 'Escape' && modal.classList.contains('on')) close();

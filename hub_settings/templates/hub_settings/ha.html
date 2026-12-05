@@ -7,8 +7,7 @@
     .hst-ha-test output.ok { color: var(--ok); }
     .hst-ha-test output.bad { color: var(--red); }
     .hst-ha-test .hst-btn { height: 38px; padding: 0 16px; font-size: 14px; }
-    .hst-ha-test .hst-reset { margin-left: auto; }
-    .hst-ha-test .hst-reset.arm { color: var(--red); }
+    .hst-ha-test .bdh-hold { width: auto; max-width: 100%; margin-left: auto; }
     .hst-card h3 .tag { margin-left: 8px; color: var(--acc2); letter-spacing: .08em; }
     .hst-card h3 code { color: var(--mut); font-size: 12px; letter-spacing: 0; text-transform: none; margin-left: 8px; }
     .hst-card h3 { display: flex; align-items: center; }
@@ -19,6 +18,9 @@
     .hst-card h3 .st.bad { color: var(--red); }
     .hst-card h3 .st.chk i { box-shadow: none; opacity: .6; }
     .hst-card h3 .st small { color: var(--mut); font-weight: 500; }
+    /* While a Delete is on its way the form is locked (data-locked): its fields look it. */
+    #hst-ha .hst-in[data-locked], #hst-ha .hst-tog input[data-locked] + span,
+    #hst-ha button[data-locked]:not(.hst-btn):not([data-bdh-hold]) { opacity: .45; cursor: default; }
 </style>
 <form method="post" novalidate{% if has_errors %} data-dirty{% endif %} id="hst-ha" data-test-url="{% url 'hub_settings_ha_test' %}" data-status-url="{% url 'hub_settings_ha_status' %}">
     {% csrf_token %}
@@ -54,8 +56,8 @@
         <div class="hst-ha-test">
             <button type="button" class="hst-btn ghost" data-test>Test connection</button>
             <output aria-live="polite"></output>
-            <button type="submit" name="remove" value="{{ c.id }}" class="hst-reset" formnovalidate data-remove>
-                <i class="fas fa-trash" aria-hidden="true"></i> Delete</button>
+            <button type="button" data-bdh-hold data-hold-variant="compact" data-hold-tone="danger" data-hold-pending="Deleting…"
+                    data-remove="{{ c.id }}" data-name="{{ c.name|default:c.id }}" aria-label="Press and hold to delete {{ c.name|default:c.id }}"><span class="lbl">Delete {{ c.name|default:c.id }}</span></button>
         </div>
     </section>
     {% endfor %}
@@ -117,16 +119,89 @@
                 .finally(function () { setTimeout(pollStatus, 10000); });
         }
         pollStatus();
-        form.addEventListener('click', function (e) {
-            var del = e.target.closest('[data-remove]');
-            if (del && !del.classList.contains('arm')) {
-                // Two taps: a native confirm() would block the kiosk's remote control.
-                e.preventDefault();
-                del.classList.add('arm');
-                del.lastChild.textContent = ' Tap again to delete';
-                setTimeout(function () { del.classList.remove('arm'); del.lastChild.textContent = ' Delete'; }, 4000);
-                return;
+        // One change at a time: while a Delete or a Save is on its way, nothing
+        // else in the form can start (a second Delete, a Save, an edit that the
+        // page reload would lose).
+        var busy = false;
+        function lock(on, except) {
+            busy = on;
+            form.setAttribute('aria-busy', on ? 'true' : 'false');
+            form.querySelectorAll('input:not([type=hidden]), select, textarea, button').forEach(function (el) {
+                if (el === except) return;
+                if (on && !el.disabled) { el.disabled = true; el.setAttribute('data-locked', ''); }
+                else if (!on && el.hasAttribute('data-locked')) { el.disabled = false; el.removeAttribute('data-locked'); }
+            });
+        }
+        form.addEventListener('submit', function (e) {
+            // Blocked, the page isn't leaving: the Settings save bar mustn't think it is.
+            if (busy) { e.preventDefault(); e.stopPropagation(); return; }
+            busy = true;
+            // The inputs still have to be sent: only the buttons are locked.
+            form.querySelectorAll('button').forEach(function (b) {
+                if (!b.disabled) { b.disabled = true; b.setAttribute('data-locked', ''); }
+            });
+        });
+        // A wait that ends (form data-wait-ms, 20 s): a reply that never comes is
+        // "not sure", not "not deleted".
+        var CHECK_MS = 8000;
+        function timed(url, opts, ms) {
+            var ctrl = new AbortController(), timer = setTimeout(function () { ctrl.abort(); }, ms);
+            opts.signal = ctrl.signal;
+            opts.credentials = 'same-origin';
+            return fetch(url, opts).then(function (r) {
+                return r.json().then(function (d) { return { status: r.status, d: d || {} }; },
+                                     function () { return { status: r.status, d: null }; });
+            }).finally(function () { clearTimeout(timer); });
+        }
+        // After no reply: is the server still on the page? true, false or null (couldn't tell).
+        function stillThere(id) {
+            var ctrl = new AbortController(), timer = setTimeout(function () { ctrl.abort(); }, CHECK_MS);
+            return fetch(location.pathname, { credentials: 'same-origin', signal: ctrl.signal }).then(function (r) {
+                return r.ok ? r.text() : null;
+            }).then(function (html) {
+                if (!html) return null;
+                var doc = new DOMParser().parseFromString(html, 'text/html');
+                if (!doc.getElementById('hst-ha')) return null;  // not the page (signed out?)
+                return !!doc.querySelector('[data-instance="' + CSS.escape(id) + '"]');
+            }, function () { return null; }).finally(function () { clearTimeout(timer); });
+        }
+        // Delete is a 1.5 s hold (bdh/hold.js). It posts on its own, so the
+        // rest of the form isn't sent, and shows the outcome on the button.
+        form.querySelectorAll('[data-remove]').forEach(function (del) {
+            var failed = { state: 'err', label: 'Not deleted', sub: 'Try again in a minute.', reset: 5000 };
+            var unsure = { state: 'maybe', label: 'No reply', sub: 'Reopen this page to check', reset: 0 };
+            var name = del.getAttribute('data-name') || del.dataset.remove;
+            function noReply() {
+                bdh.toast('No reply from the hub. Open this page again to see whether ' + name + ' was deleted.', 'warning');
+                return unsure;
             }
+            function deleted(next) {
+                location.assign(next);
+                return new Promise(function () {}); // stays "Deleting…" until the page goes
+            }
+            window.bdh.hold(del, function () {
+                lock(true, del);
+                var body = new URLSearchParams();
+                body.set('csrfmiddlewaretoken', csrf);
+                body.set('remove', del.dataset.remove);
+                return timed(form.action, {
+                    method: 'POST', body: body,
+                    headers: { 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
+                }, Number(form.dataset.waitMs) || 20000).then(function (res) {
+                    if (res.d && res.d.ok) return deleted(res.d.next);
+                    if (res.d && res.d.ok === false) return failed;  // the hub said no
+                    return null;                                     // an answer we can't read
+                }, function () { return null; }).then(function (out) {
+                    if (out) return out;
+                    // No answer: if the page no longer lists it, it went. Still listed, the
+                    // delete may yet land, so that's as unsure as not being able to check.
+                    return stillThere(del.dataset.remove).then(function (there) {
+                        return there === false ? deleted(location.pathname + '?saved=1') : noReply();
+                    });
+                }).then(function (out) { lock(false); return out; });
+            });
+        });
+        form.addEventListener('click', function (e) {
             var btn = e.target.closest('[data-test]');
             if (!btn) return;
             var card = btn.closest('[data-instance]');

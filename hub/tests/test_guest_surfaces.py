@@ -567,7 +567,8 @@ class UXHomeTests(SurfaceTestCase):
 
         base = Path(settings.BASE_DIR).resolve()
         roots = [Path(d) for t in settings.TEMPLATES for d in t.get("DIRS", ())]
-        roots += [Path(d) for d in settings.STATICFILES_DIRS]
+        # An entry may be Django's (prefix, path) form, like the SDK's shared UI.
+        roots += [Path(d[1] if isinstance(d, (tuple, list)) else d) for d in settings.STATICFILES_DIRS]
         for config in registry.get_app_configs():
             for sub in ("templates", "static"):
                 path = Path(config.path) / sub
