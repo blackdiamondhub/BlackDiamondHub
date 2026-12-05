@@ -84,11 +84,12 @@ def keep_unposted(groups, stored, keep):
     ``groups`` is the layout being saved (``[{"key", "title", "tiles"}]``),
     ``stored`` the stored one's groups (:func:`hub.modes.layout_groups`) and
     ``keep`` the known tiles the save didn't post (another mode's, one the page
-    didn't draw, one a form left out). Each goes back in the section with the
-    same key, at its old index and size. One whose section is gone, or that
-    the stored layout didn't place, is left out, so it goes to its default
-    section. Both the home screen editor and Settings → Home layout save
-    through this, so a tile one of them didn't show never moves or resizes.
+    didn't draw, one installed since Settings' form was drawn). Each goes back
+    in the section with the same key, at its old index and size. One whose
+    section is gone, or that the stored layout didn't place, is left out, so it
+    goes to its default section. Both the home screen editor and Settings →
+    Home layout save through this, so a tile one of them didn't show never
+    moves or resizes.
     """
     by_key = {g["key"]: g for g in groups}
     placed = {t["id"] for g in groups for t in g["tiles"]}

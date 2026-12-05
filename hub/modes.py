@@ -108,10 +108,10 @@ def layout_groups(layout=None):
 
     Without a saved layout these are the app sections, titled by the site.
     Whatever is stored, the result keeps the :mod:`hub.sections` rules: the
-    built-in sections are always there (missing ones are added at the end),
-    there are at most ``MAX_GROUPS`` unless dropping empty ones you made isn't
-    enough (sections with tiles are never dropped) and names are tidy, short
-    and unique.
+    built-in sections are always there (missing ones are added at the end)
+    and names are tidy, short and unique. Every stored section is kept, empty
+    or not, even past ``MAX_GROUPS`` (an older layout that got its built-ins
+    back): :mod:`hub.sections` only stops a save adding one.
     """
     layout = home_layout() if layout is None else layout
     if not isinstance(layout, dict):
@@ -132,14 +132,6 @@ def layout_groups(layout=None):
                        "tiles": [e for e in tiles if isinstance(e, dict)] if isinstance(tiles, list) else []})
         seen.add(key)
     groups += [{"key": key, "title": title, "tiles": []} for key, title in titles.items() if key not in seen]
-    # Too many: drop the last empty sections a person made. A section with
-    # tiles is never dropped (an older layout that got its built-ins back may
-    # go past the limit; hub.sections stops it adding more), nor a built-in.
-    while len(groups) > MAX_GROUPS:
-        empty = [i for i, g in enumerate(groups) if g["key"] not in titles and not g["tiles"]]
-        if not empty:
-            break
-        groups.pop(empty[-1])
     names = set()
     for group in groups:
         base = group["title"] or titles.get(group["key"], "Section")

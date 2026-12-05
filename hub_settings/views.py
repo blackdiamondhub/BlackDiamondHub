@@ -195,16 +195,52 @@ def occupancy_page(request):
     return _render(request, "hub_settings/occupancy.html", "occupancy", participants=rows, recent=recent)
 
 
-def _parse_layout(raw, sections, stored=None):
+SHOWN_SALT = "hub_settings.home_layout.shown"
+
+
+def _sign_shown(sections):
+    """The signed ids of the tiles the Settings form shows (posted back as ``shown``)."""
+    from django.core import signing
+
+    return signing.dumps(sorted({t["id"] for _key, _title, tiles in sections for t in tiles}),
+                         salt=SHOWN_SALT, compress=True)
+
+
+def _load_shown(token):
+    """The tile ids a posted ``shown`` names; None when the form sent none (an older page)."""
+    from django.core import signing
+
+    from hub.sections import SectionError
+
+    if token is None:
+        return None
+    try:
+        ids = signing.loads(token, salt=SHOWN_SALT)
+    except signing.BadSignature:
+        ids = None
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        raise SectionError("shape", "That layout couldn't be saved. Try again.")
+    return set(ids)
+
+
+def _parse_layout(raw, sections, stored=None, shown=None):
     """Validate a posted ``{"groups": [...]}`` layout and return the value to save.
 
     Raises :class:`hub.sections.SectionError`: the sections must keep the
     rules in :mod:`hub.sections` (shared with the home screen editor), and
     every tile entry needs an id and a size that are strings (anything else
     is malformed, never a 500). Tiles that don't exist (or appear twice) and
-    unknown sizes are dropped. Known tiles the form didn't post keep their
-    place and size in ``stored`` (:func:`hub.sections.keep_unposted`, as on
-    the home screen).
+    unknown sizes are dropped.
+
+    ``shown`` is the set of tiles the form showed (None if it didn't say).
+    A tile it showed and posted goes where it was posted, at the posted size,
+    whatever sections were removed; one it showed but didn't post is refused,
+    as the home screen refuses a drawn tile left out (``missing_tile``): the
+    form moves a removed section's tiles to its neighbour before it posts.
+    Only known tiles the form didn't show (installed since it was drawn) keep
+    their place and size in ``stored``, or go to their default section if
+    that section was removed (:func:`hub.sections.keep_unposted`, as on the
+    home screen).
     """
     from hub import sections as rules
     from hub.modes import layout_groups
@@ -239,6 +275,8 @@ def _parse_layout(raw, sections, stored=None):
                 entries.append({"id": tile_id, "size": size})
                 seen.add(tile_id)
         layout.append({"key": group["key"], "title": title, "tiles": entries})
+    if shown is not None and (known & shown) - seen:
+        raise malformed
     return {"groups": rules.keep_unposted(layout, stored_groups, known - seen)}
 
 
@@ -246,7 +284,8 @@ def _layout_page(request, sections, rev, customised, **extra):
     from hub.sections import BUILTIN
 
     return _render(request, "hub_settings/home_layout.html", "home", sections=sections, rev=rev,
-                   customised=customised, builtin=BUILTIN, max_title=MAX_TITLE, max_groups=MAX_GROUPS, **extra)
+                   shown=_sign_shown(sections), customised=customised, builtin=BUILTIN,
+                   max_title=MAX_TITLE, max_groups=MAX_GROUPS, **extra)
 
 
 @staff_page
@@ -263,7 +302,8 @@ def home_layout(request):
             new = layout_store.RESET
         else:
             try:
-                new = _parse_layout(request.POST.get("layout", ""), sections, value)
+                new = _parse_layout(request.POST.get("layout", ""), sections, value,
+                                    _load_shown(request.POST.get("shown")))
             except SectionError as exc:
                 return _layout_page(request, sections, rev, value is not None, has_errors=True,
                                     error=exc.message, status=400)

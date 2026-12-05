@@ -1266,8 +1266,8 @@
             closeRename(true);
         }
         window.addEventListener('pointerdown', outside, true);
-        // Opening the wall keyboard shortens the frame and the sections with it:
-        // fit the card again once they've moved (and on any other resize).
+        // Fit the card again if its section changes size (a window resize, a
+        // tile that grows); the wall keyboard shortens the frame, not the sections.
         var ro = window.ResizeObserver ? new ResizeObserver(function () {
             if (rename && rename.card === card) fitRename(card, pane);
         }) : null;
@@ -1280,8 +1280,6 @@
         input.focus({ preventScroll: true });
         input.select();
         if (window.hubKeyboard) hubKeyboard.open(input);
-        // Under the wall keyboard the tiles are small: the empty sections drop their hint.
-        document.body.classList.toggle('he-kb', !!(window.hubKeyboard && hubKeyboard.isOpen && hubKeyboard.isOpen()));
         bump();
     }
     function closeOnClick(r) {
@@ -1313,7 +1311,6 @@
         var problem = keep ? nameProblem(r.key, name) : '';
         var use = keep && !problem;
         if (window.hubKeyboard && hubKeyboard.isOpen()) hubKeyboard.close();
-        document.body.classList.remove('he-kb');
         if (document.activeElement === r.input) r.input.blur();
         r.card.remove();
         unfitPhone();

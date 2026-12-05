@@ -97,7 +97,6 @@ body.he-static.hub-editing .he-glyph {
     background: rgba(12, 18, 30, .35); color: #8fa3bd; font-size: 20px; line-height: 1.35; text-align: center;
 }
 .he-empty-title { font-size: 26px; color: #eef3fa; }
-body.he-kb .he-empty-sub { display: none; }
 .he-empty-sub b { font-weight: 600; color: #c3d0e0; }
 .he-empty.is-over { border-color: var(--acc, #5ba4e6); color: var(--fg, #eef3fa); }
 .he-rm {

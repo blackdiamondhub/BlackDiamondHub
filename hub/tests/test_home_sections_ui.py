@@ -498,7 +498,7 @@ class HomeSectionsUiTest(SeleniumTestCase):
                 self.settle()
                 kb_top = self.js("return document.querySelector('.hub-kb').getBoundingClientRect().top")
                 self.assertLess(kb_top, 1080)
-                # The frame ends at the keyboard: the tiles give up the room.
+                # The frame ends at the keyboard (the tiles keep their size: rows are cut off).
                 self.assertLessEqual(self.js(
                     "return document.querySelector('.content-wrapper').getBoundingClientRect().bottom"), kb_top + 1)
                 # Every name box and the card sit wholly below the 62 px top bar.
@@ -534,9 +534,113 @@ class HomeSectionsUiTest(SeleniumTestCase):
                     self.assertTrue(tappable, f"{label} is covered")
                 self.card().find_element(By.CSS_SELECTOR, ".he-rename-in").send_keys(Keys.ESCAPE)
                 self.no_card()
-        # Closed, the tiles get their room back.
+        # Closed, the frame gets its room back.
         self.assertEqual(self.js("return document.querySelector('.content-wrapper').getBoundingClientRect().bottom"),
                          frame_bottom)
+
+    # The page as laid out: every drawn tile's and empty box's size, each section
+    # name's height and distance from the top, the tile labels that break inside a
+    # word, and the empty boxes whose parts leave the box or overlap.
+    LAYOUT_JS = r"""
+        // Layout size, not the drawn box: edit mode wiggles the tiles (a transform).
+        const size = (e) => [e.offsetWidth, e.offsetHeight];
+        const out = {cells: {}, heads: {}, broken: [], boxes: [], kinds: [], fonts: {}};
+        for (const c of document.querySelectorAll('.hub-pane .hub-cell[data-tile-id], .hub-pane .he-empty')) {
+            if (!c.getClientRects().length) continue;
+            const id = c.getAttribute('data-tile-id') || 'empty:' + c.getAttribute('data-key');
+            out.cells[id] = size(c);
+        }
+        for (const p of document.querySelectorAll('.hub-pane')) {
+            const h = p.querySelector('h2');
+            if (!h || !h.getClientRects().length) continue;
+            const r = h.getBoundingClientRect();
+            out.heads[p.dataset.group] = [Math.round(r.top * 10) / 10, Math.round(r.height * 10) / 10];
+        }
+        // A word split over two lines has a line box on each.
+        const words = (el) => {
+            const bad = [], walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+            for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+                for (const m of n.data.matchAll(/\S+/g)) {
+                    const range = document.createRange();
+                    range.setStart(n, m.index);
+                    range.setEnd(n, m.index + m[0].length);
+                    const tops = new Set([...range.getClientRects()].filter(r => r.width > 0).map(r => Math.round(r.top)));
+                    if (tops.size > 1) bad.push(m[0]);
+                }
+            }
+            return bad;
+        };
+        for (const t of document.querySelectorAll('.hub-pane .hub-cell .hub-tile-title, .hub-pane .he-empty > *')) {
+            if (!t.getClientRects().length) continue;
+            const bad = words(t);
+            if (bad.length) out.broken.push(t.textContent.trim() + ' (' + bad.join(', ') + ')');
+            const cell = t.closest('[data-tile-id]');
+            const id = cell ? cell.getAttribute('data-tile-id') : 'empty:' + t.closest('.he-empty').getAttribute('data-key');
+            out.fonts[id + ':' + t.className] = getComputedStyle(t).fontSize;
+        }
+        for (const box of document.querySelectorAll('.hub-pane .he-empty')) {
+            if (!box.getClientRects().length) continue;
+            const b = box.getBoundingClientRect(), parts = [...box.children].filter(e => e.getClientRects().length);
+            const rects = parts.map(e => e.getBoundingClientRect());
+            const name = box.getAttribute('data-key');
+            rects.forEach((r, i) => {
+                if (r.left < b.left || r.right > b.right || r.top < b.top || r.bottom > b.bottom)
+                    out.boxes.push(name + ': ' + parts[i].className + ' leaves the box');
+                rects.slice(i + 1).forEach((o, j) => {
+                    if (r.left < o.right && o.left < r.right && r.top < o.bottom && o.top < r.bottom)
+                        out.boxes.push(name + ': ' + parts[i].className + ' overlaps ' + parts[i + 1 + j].className);
+                });
+            });
+            out.kinds.push(name + (box.querySelector('.he-rm') ? ':remove' : ':builtin'));
+        }
+        return out;
+    """
+
+    def test_the_wall_keyboard_never_resizes_the_tiles(self):
+        """Opening the hub keyboard shrinks the frame, never the tiles, the empty boxes or their text.
+
+        The class of bug: the cell size followed the room left above the keyboard,
+        so renaming a section on the wall squeezed every tile to ~75 px, broke
+        labels mid-word ("Rest/aura/nts") and pushed an empty section's "Drag apps
+        here" into its Remove section button.
+        """
+        AppSetting.objects.filter(key="home_layout").delete()
+        self.home(WALL, keyboard=True)
+        self.js("hubEdit._enter()")
+        self.wait_editing(True)
+        # An empty section a person made (hint and Remove section), and an empty built-in one.
+        self.add_button().click()
+        self.card().find_element(By.CSS_SELECTOR, ".he-rename-in").send_keys(Keys.ENTER)
+        self.no_card()
+        new = self.keys()[-1]
+        for cell in [c for c in self.pane("more").find_elements(By.CSS_SELECTOR, ".hub-cell[data-tile-id]")
+                     if c.is_displayed()]:
+            next(r for r in self.move_rows(cell) if r.get_attribute("data-key") == "lodge").click()
+            WebDriverWait(self.browser, 5).until(lambda d: not d.find_elements(By.CSS_SELECTOR, ".he-menu"))
+        self.settle()
+
+        def layout(what):
+            got = self.js(self.LAYOUT_JS)
+            self.assertEqual(got["broken"], [], f"{what}: a tile label breaks inside a word")
+            self.assertEqual(got["boxes"], [], f"{what}: an empty box's hint and Remove button don't fit")
+            self.assertIn(f"{new}:remove", got["kinds"], what)
+            self.assertIn("more:builtin", got["kinds"], what)
+            return got
+
+        closed = layout("keyboard closed")
+        self.assertEqual(closed["cells"][f"empty:{new}"], closed["cells"]["empty:more"])
+        for key in ("lodge", new, "more", "mountain"):
+            with self.subTest(key=key):
+                self.open_rename(key)
+                self.go_key()
+                self.settle()
+                opened = layout(f"renaming {key}")
+                self.assertEqual(opened["cells"], closed["cells"], "a tile or empty box changed size")
+                self.assertEqual(opened["fonts"], closed["fonts"], "a label changed size")
+                self.assertEqual(opened["heads"], closed["heads"], "the section names moved")
+                self.card().find_element(By.CSS_SELECTOR, ".he-rename-in").send_keys(Keys.ESCAPE)
+                self.no_card()
+        self.assertEqual(self.js(self.LAYOUT_JS)["cells"], closed["cells"])
 
     def test_a_name_the_server_refuses_says_why(self):
         """The page compares names loosely (no casefold); the server's refusal is shown as what it is."""
