@@ -1,5 +1,6 @@
 import copy
 import json
+import logging
 import time
 from unittest import mock
 
@@ -534,6 +535,277 @@ class StaleManifestTests(TestCase):
             with mock.patch("broker.remote.time.monotonic", return_value=later):
                 self.assertIsNotNone(remote.spec_for("cams"))
         req.assert_not_called()
+
+
+@override_settings(HUB_PLUGINS=())
+class StoppedStaleManifestTests(TestCase):
+    """A stopped on-demand app whose stored manifest isn't its live image's
+    (a rebuild while it slept): the hub doesn't wake it for the manifest,
+    says so once instead of every retry, retries at a bounded rate, and
+    fetches it promptly once the app runs (#525)."""
+
+    OLD, NEW, NEWER = "img-old", "img-new", "img-newer"
+
+    def setUp(self):
+        reset_broker()
+        cache.clear()
+        self.addCleanup(reset_broker)
+        self.install = make_install(runtime="container", lifecycle="on_demand", version="1.0.0",
+                                    manifest=manifest(version="1.0.0"), manifest_image=self.OLD)
+        self.image, self.running, self.checks = self.NEW, False, 0
+        self.app = FakeApp(self.install, {"manifest": manifest(version="1.0.0", name="Cams rebuilt")})
+        self.now = time.monotonic()
+        patches = [
+            mock.patch("broker.supervisor.enabled", return_value=True),
+            mock.patch("broker.supervisor.get_app", side_effect=self.get_app),
+            mock.patch("broker.supervisor.start", side_effect=AssertionError("woken for its manifest")),
+            mock.patch("hub.guest_access.supervisor_views", side_effect=lambda: {"cams": self.view()}),
+            mock.patch("broker.remote.requests.request", side_effect=self.app),
+            mock.patch("broker.remote.time.monotonic", side_effect=lambda: self.now),
+            mock.patch("broker.lifecycle.time.monotonic", side_effect=lambda: self.now),
+            mock.patch("broker.remote.verify_later"),  # its background fetch is tested elsewhere
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def view(self):
+        return {"app_id": "cams", "status": "installed", "installed_version": "1.0.0",
+                "image": self.image, "upgrade_stage": None, "running": self.running}
+
+    def get_app(self, app_id):
+        self.checks += 1
+        return self.view()
+
+    def load_for(self, seconds, step=1.0):
+        """``remote._load`` every ``step`` seconds for ``seconds`` (what the hub's
+        homepage polls and hooks do while the manifest is stale)."""
+        end = self.now + seconds
+        while self.now < end:
+            remote._load(set())
+            self.now += step
+
+    def records(self, logs):
+        return [r for r in logs.records if "cams" in r.getMessage()]
+
+    def test_a_stopped_app_logs_once_across_many_retries(self):
+        with self.assertLogs("broker.remote", level="DEBUG") as logs:
+            self.load_for(30 * 60)  # 30 minutes: 180 STALE_RETRY windows
+        loud = [r for r in self.records(logs) if r.levelno >= logging.INFO]
+        self.assertEqual(len(loud), 1, [r.getMessage() for r in loud])
+        self.assertLess(loud[0].levelno, logging.WARNING)
+        self.assertIn("stopped", loud[0].getMessage())
+        self.assertEqual(self.app.calls, [])  # never reached, never woken
+
+    def test_retries_of_a_stopped_app_are_bounded(self):
+        with mock.patch("broker.remote.fetch_manifest", wraps=remote.fetch_manifest) as fetch:
+            self.load_for(30 * 60)
+        # At most about once a minute (the app is never woken for it).
+        self.assertLessEqual(fetch.call_count, 31)
+        self.assertGreaterEqual(fetch.call_count, 29)
+        # Each try only asks the supervisor (twice: the image, then running).
+        self.assertLessEqual(self.checks, 2 * fetch.call_count)
+
+    def test_it_refreshes_once_it_runs_and_a_later_stop_logs_again(self):
+        self.load_for(5 * 60)
+        # The hub sees it up (a broker call, a page visit starting it).
+        self.running = True
+        lifecycle.seen(self.install)
+        remote._load(set())
+        self.assertEqual([c[1] for c in self.app.calls], ["/_bdh/manifest"])
+        self.install.refresh_from_db()
+        self.assertEqual(self.install.manifest_image, self.NEW)
+        self.assertTrue(self.install.manifest_current)
+
+        # Rebuilt again while asleep: stopped, stale once more -> told once more.
+        self.running, self.image = False, self.NEWER
+        self.now += lifecycle.RUNNING_TTL + 1
+        with self.assertLogs("broker.remote", level="INFO") as logs:
+            self.load_for(10 * 60)
+        self.assertEqual(len(self.records(logs)), 1, [r.getMessage() for r in logs.records])
+
+    def test_a_start_the_hub_does_not_see_is_picked_up_within_a_minute(self):
+        self.load_for(5 * 60)
+        self.running = True  # the supervisor started it (a scheduled wake, say)
+        self.load_for(61)
+        self.install.refresh_from_db()
+        self.assertEqual(self.install.manifest_image, self.NEW)
+
+    def test_seeing_it_up_refreshes_the_cached_specs_at_once(self):
+        remote.remote_specs()
+        self.assertEqual(remote._installs["cams"].manifest_image, self.OLD)
+        self.running = True
+        lifecycle.seen(self.install)
+        remote.remote_specs()  # same instant: no cache expiry involved
+        self.assertEqual([c[1] for c in self.app.calls], ["/_bdh/manifest"])
+        self.assertEqual(remote._installs["cams"].manifest_image, self.NEW)
+
+    def test_a_running_app_whose_fetch_fails_still_warns_every_retry(self):
+        self.running = True
+        lifecycle.seen(self.install)
+        self.app.replies["manifest"] = manifest(id="other")
+        with self.assertLogs("broker.remote", level="WARNING") as logs:
+            self.load_for(5 * remote.STALE_RETRY, step=remote.STALE_RETRY)
+        self.assertEqual(len(self.records(logs)), 5)
+
+    # --- overlaps and resets (review of #525) ---
+
+    def fetches(self):
+        return [c for c in self.app.calls if c[1] == "/_bdh/manifest"]
+
+    def test_an_overlapping_load_does_not_log_the_stop_twice(self):
+        """A second load runs while the first one's slow try is in flight
+        (here: inside it, after the retry interval has passed)."""
+        real_ready, nested = remote._ready, []
+
+        def slow_ready(install, wake):
+            if not nested:
+                nested.append(1)
+                self.now += remote.STALE_RETRY + 1
+                remote._load(set())
+            return real_ready(install, wake)
+
+        with mock.patch("broker.remote._ready", side_effect=slow_ready), \
+                self.assertLogs("broker.remote", level="DEBUG") as logs:
+            remote._load(set())
+            self.load_for(5 * 60)
+        loud = [r for r in self.records(logs) if r.levelno >= logging.INFO]
+        self.assertEqual(len(loud), 1, [r.getMessage() for r in loud])
+
+    def test_seen_up_while_a_stopped_answer_is_in_flight_wins(self):
+        """The app is seen up between the supervisor's "stopped" and its
+        handling: that older answer must not start the minute's backoff."""
+        real_ready = remote._ready
+
+        def raced_ready(install, wake):
+            try:
+                return real_ready(install, wake)
+            except remote._NotRunning:
+                self.running = True
+                lifecycle.seen(self.install)
+                raise
+
+        with mock.patch("broker.remote._ready", side_effect=raced_ready):
+            remote._load(set())
+        self.assertEqual(self.fetches(), [])
+        self.now += remote.STALE_RETRY + 1  # well before a minute
+        remote._load(set())
+        self.assertEqual(len(self.fetches()), 1)
+        self.install.refresh_from_db()
+        self.assertEqual(self.install.manifest_image, self.NEW)
+
+    def test_specs_thrown_away_during_a_load_are_not_cached_by_it(self):
+        def get_app(app_id):
+            remote.installs_changed()  # e.g. another app saved meanwhile
+            return self.view()
+
+        with mock.patch("broker.supervisor.get_app", side_effect=get_app):
+            remote.remote_specs()
+        self.assertIsNone(remote._specs)
+
+    def test_an_unrelated_save_or_verify_keeps_the_stopped_backoff(self):
+        remote._load(set())  # stopped: told once
+        other = mock.Mock(app_id="other", enabled=True)
+        with mock.patch("broker.remote.fetch_manifest", wraps=remote.fetch_manifest) as fetch, \
+                self.assertNoLogs("broker.remote", level="INFO"):
+            self.now += 15
+            remote.installs_changed(instance=other)  # app B saved
+            remote.installs_changed()  # app B verified in the background
+            self.load_for(30)  # still inside the minute
+        self.assertEqual(fetch.call_count, 0)
+
+    def test_a_change_to_the_stopped_app_itself_retries_and_tells_again(self):
+        remote._load(set())
+        self.now += 15
+        remote.installs_changed(instance=self.install)
+        with mock.patch("broker.remote.fetch_manifest", wraps=remote.fetch_manifest) as fetch, \
+                self.assertLogs("broker.remote", level="INFO") as logs:
+            remote._load(set())
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(len(self.records(logs)), 1)
+
+    def test_a_page_visit_that_finds_it_already_up_refreshes_it(self):
+        """The proxy's start check finds it running (started elsewhere): that
+        counts as seeing it up, before the stopped backoff is over."""
+        import asyncio
+
+        remote.remote_specs()  # stopped: cached, backing off
+        self.running = True
+        with mock.patch("broker.supervisor.aactivity", side_effect=self.aactivity), \
+                mock.patch("broker.supervisor.astart", side_effect=AssertionError("restarted")):
+            self.assertTrue(asyncio.run(lifecycle.ensure_running(self.install, hold=5)))
+        remote.remote_specs()  # same instant
+        self.assertEqual(len(self.fetches()), 1)
+        self.assertEqual(remote._installs["cams"].manifest_image, self.NEW)
+
+    async def aactivity(self, app_id):
+        return {"running": self.running}
+
+    # --- second review of #525 ---
+
+    def test_an_older_stopped_answer_does_not_override_a_newer_try(self):
+        """Try A finds it stopped, but before A records that, try B (claimed
+        after A's retry interval) fails another way. B is newer: A's older
+        answer must not start the minute's backoff or log the stop."""
+        real_ready, tries = remote._ready, []
+
+        def ready(install, wake):
+            tries.append(self.now)
+            if len(tries) == 1:
+                try:
+                    return real_ready(install, wake)
+                except remote._NotRunning:
+                    self.now += remote.STALE_RETRY + 1
+                    remote._load(set())  # B, finishing first
+                    raise
+            raise requests.ConnectionError("no answer")  # a stop that isn't confirmed
+
+        with mock.patch("broker.remote._ready", side_effect=ready), \
+                self.assertLogs("broker.remote", level="DEBUG") as logs:
+            remote._load(set())
+            self.assertEqual(len(tries), 2)
+            self.now += remote.STALE_RETRY + 1  # B's normal retry, not A's minute
+            remote._load(set())
+        self.assertEqual(len(tries), 3)
+        told = [r for r in self.records(logs) if r.levelno == logging.INFO and "stopped;" in r.getMessage()]
+        self.assertEqual(told, [])
+
+    def test_an_unconfirmed_stop_goes_back_to_the_normal_retry(self):
+        real_ready, tries = remote._ready, []
+
+        def ready(install, wake):
+            tries.append(self.now)
+            if len(tries) == 1:
+                return real_ready(install, wake)  # a confirmed stop
+            raise requests.ConnectionError("no answer")  # can't tell any more
+
+        with mock.patch("broker.remote._ready", side_effect=ready), \
+                self.assertLogs("broker.remote", level="WARNING") as logs:
+            remote._load(set())
+            self.now += remote.STOPPED_RETRY + 1
+            remote._load(set())  # unconfirmed: warns
+            self.now += remote.STALE_RETRY + 1
+            remote._load(set())  # retried at the normal interval, warns again
+        self.assertEqual(len(tries), 3)
+        self.assertEqual(len(self.records(logs)), 2)
+
+    def test_a_load_thrown_away_meanwhile_gates_outside_the_lock(self):
+        """Gating may ask the supervisor: never while holding the lock an
+        event-loop callback (``app_running``) also takes."""
+        real_gate, held = remote._gate, []
+
+        def gate(specs, installs):
+            held.append(remote._lock.locked())
+            return real_gate(specs, installs)
+
+        def get_app(app_id):
+            remote.installs_changed()
+            return self.view()
+
+        with mock.patch("broker.remote._gate", side_effect=gate), \
+                mock.patch("broker.supervisor.get_app", side_effect=get_app):
+            remote.remote_specs()
+        self.assertEqual(held, [False])
 
 
 class OriginTests(TestCase):
