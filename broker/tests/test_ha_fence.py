@@ -713,7 +713,8 @@ class RequestPathDeadlineTests(BoundBase):
             self.assertEqual(self.reason(resp), "not_ready")
         self.assertEqual(ha_policy.current_grants(self.record()), [KITCHEN])  # nothing dropped on a guess
         self.sup.before = None
-        self.assert_no_writes(token, "light.kitchen")  # idle: reconciled
+        time.sleep(supervisor.OUTAGE_BACKOFF + 0.05)  # the hung busy check started the backoff
+        self.assert_no_writes(token, "light.kitchen")  # idle, asked again: reconciled
         self.assertEqual(ha_policy.current_grants(self.record()), [])
 
     def wholly_hung(self):
@@ -756,3 +757,148 @@ class RequestPathDeadlineTests(BoundBase):
             with self.assertRaises(supervisor.NotSent):
                 supervisor.request("POST", "/apps/hello/start")
         self.assertFalse(any(r.method != "GET" for r in self.sup.requests if r.url.path == "/apps/hello/start"))
+
+
+# --- 12. ``seen`` is never evidence on an inspecting supervisor ---------------------------
+
+class SeenIsNotEvidenceTests(BoundBase):
+    """``seen`` says a container once presented the new token, not that one
+    runs it now. On a supervisor that inspects containers only the running
+    container's fingerprint binds a generation; without it the swap stays
+    pending (the old credential keeps the old access, the new one none)."""
+
+    def swap_seen(self):
+        self.publish(v("1.0.0", KITCHEN))
+        services.install("hello")
+        self.old = token_for(self.record())
+        self.publish(v("2.0.0", HALL), v("1.0.0", KITCHEN))
+        services.update_to("hello", approve=True)
+        self.new = token_for(self.record())
+        self.assertIsNotNone(tokens.authenticate(self.new))  # presented once: seen
+        self.assertTrue(self.record().pending_access["seen"])
+
+    def assert_still_pending(self):
+        services.settle_ha_access(self.record(), supervisor.get_app("hello"))
+        services.settle_pending_access()
+        record = self.record()
+        self.assertIsNotNone(record.pending_access)  # neither promoted nor put back on ``seen``
+        self.assertEqual(record.ha_generation, record.pending_access["old_generation"])
+        self.assertIsNotNone(tokens.authenticate(self.old))  # the old credential is kept
+        self.assertNotEqual(self.light(self.new, "light.hall").status_code, 200)
+
+    def test_a_failed_swap_running_with_no_fingerprint_stays_pending(self):
+        self.swap_seen()
+        self.sup.status, self.sup.container_token = "failed", ""
+        self.assertIs(supervisor.get_app("hello")["running"], True)
+        self.assert_still_pending()
+
+    def test_another_version_running_with_no_fingerprint_stays_pending(self):
+        self.swap_seen()
+        self.sup.apps["hello"]["version"] = "1.0.0"  # the old version runs, inspected, no token
+        self.sup.container_token = ""
+        self.assert_still_pending()
+
+    def test_a_failed_swap_with_no_container_after_the_token_was_sent_stays_pending(self):
+        self.swap_seen()
+        self.sup.status, self.sup.running = "failed", False
+        self.assertTrue(self.record().settings_pending)
+        self.assert_still_pending()
+
+    def test_the_fingerprint_settles_it(self):
+        self.swap_seen()
+        self.sup.status, self.sup.container_token = "failed", ""
+        self.assert_still_pending()
+        self.sup.container_token = None  # the container presents the token the supervisor holds
+        services.settle_pending_access()
+        record = self.record()
+        self.assertIsNone(record.pending_access)  # put back, bound to the generation that runs
+        self.assertEqual(record.ha_generation, record.generation)
+
+    def test_an_old_supervisor_still_settles_on_its_record(self):
+        self.sup.evidence = False
+        supervisor.forget_capabilities()
+        self.swap_seen()
+        self.sup.status = "failed"
+        services.settle_pending_access()
+        self.assertIsNone(self.record().pending_access)
+
+
+# --- 13. every bounded ask on the request path honours the outage backoff ----------------
+
+class BackoffAskCountTests(RequestPathDeadlineTests):
+    """Against a hung supervisor, consecutive HA RPCs ask it at most once or
+    twice in a second, whatever path they take (the running view, a
+    settlement, a stale lease's busy check, a cold capability probe)."""
+
+    RPCS = 10
+
+    def gets_now(self):
+        return sum(1 for r in self.sup.requests if r.method == "GET")
+
+    def burst(self, call):
+        before, t0 = self.gets_now(), time.monotonic()
+        for _ in range(self.RPCS):
+            resp, took = self.rpc(call)
+            self.assertLessEqual(took, 0.5, took)
+        self.assertLess(time.monotonic() - t0, supervisor.OUTAGE_BACKOFF + 0.5)
+        self.assertEqual(self.unbounded, [])
+        return self.gets_now() - before
+
+    def test_scoped_writes(self):
+        self.publish(v("1.0.0", KITCHEN))
+        services.install("hello")
+        token = token_for(self.record())
+        self.light(token)
+        self.hang()
+        self.assertLessEqual(self.burst(lambda: self.light(token)), 2)
+
+    def test_legacy_writes_in_log_mode(self):
+        self.publish(v("1.0.0", LEGACY))
+        services.install("hello")
+        token = token_for(self.record())
+        self.hang()
+        self.assertLessEqual(self.burst(lambda: self.light(token, "light.hall")), 2)
+
+    def test_a_pending_swap_settling_on_use(self):
+        new = self.swap()
+        self.hang()
+        self.assertLessEqual(self.burst(lambda: self.light(new, "light.hall")), 2)
+        self.assertIsNotNone(self.record().pending_access)
+
+    def test_a_scoped_stale_lease_timeout_starts_the_backoff(self):
+        self.publish(v("1.0.0", KITCHEN))
+        services.install("hello")
+        token = token_for(self.record())
+        self.sup.container_image_for = lambda app_id, ver: OLD_BUILD  # MISMATCH: the lease path
+        self.stale_lease()
+        self.hang("/apps/hello", answer_first=1)  # the view answers; the busy check hangs
+        self.assertLessEqual(self.burst(lambda: self.light(token)), 2)
+        self.assertEqual(ha_policy.current_grants(self.record()), [KITCHEN])
+
+    def test_a_cold_capability_probe(self):
+        self.sup.evidence = False
+        supervisor.forget_capabilities()
+        new = self.swap()
+        supervisor.forget_capabilities()
+        self.hang()
+        self.assertLessEqual(self.burst(lambda: self.light(new, "light.hall")), 2)
+
+    def test_targets(self):
+        self.publish(v("1.0.0", KITCHEN))
+        services.install("hello")
+        token = token_for(self.record())
+        self.hang()
+        self.assertLessEqual(self.burst(lambda: self.post_targets(token)), 2)
+
+    def test_nothing_calls_the_bounded_transport_but_the_one_helper(self):
+        import ast
+        import inspect
+        for module in (services, supervisor, ha_policy, tokens, leases):
+            tree = ast.parse(inspect.getsource(module))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.FunctionDef) or node.name == "_ask":
+                    continue
+                for call in ast.walk(node):
+                    if isinstance(call, ast.Call):
+                        name = getattr(call.func, "attr", None) or getattr(call.func, "id", None)
+                        self.assertNotEqual(name, "_bounded", f"{module.__name__}.{node.name} skips _ask")

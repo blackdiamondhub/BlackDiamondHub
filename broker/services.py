@@ -1764,13 +1764,14 @@ def _running_generation(record, view, pending):
     only when no container exists or the supervisor is too old to inspect),
     or None when it doesn't say; "unknown" when it names neither side of
     the swap."""
-    if "container_image" in view and view.get("running") is True:
-        # A running container the supervisor inspected: only the token it
-        # actually presents counts. A missing or null fingerprint says
-        # nothing (never the record's token_id: that's only what was sent).
-        tid = view.get("container_token_id")
+    if "container_image" in view:
+        # The supervisor inspects containers: only the token a running
+        # container actually presents counts. No container, or a missing or
+        # null fingerprint, says nothing (never the record's token_id, which
+        # is only what the hub sent, nor ``seen``).
+        tid = view.get("container_token_id") if view.get("running") is True else None
     else:
-        tid = view.get("container_token_id") or view.get("token_id")
+        tid = view.get("token_id")  # a supervisor too old to inspect
     if not isinstance(tid, str) or not tid:
         return None
     for gen in (pending.get("generation"), pending.get("old_generation")):
@@ -1828,9 +1829,15 @@ def settle_ha_access(record, view):
         elif installed or view.get("status") == "failed":
             if isinstance(running, int):
                 bind = running
+            elif "container_image" in view and view.get("running") is True:
+                # Inspected and running, but presenting no token the hub can
+                # name: stay pending (the old token keeps the old access, the
+                # new one none) until it does. ``seen`` says a container once
+                # presented the new token, not that this one runs it.
+                return
             elif running is None and not row.settings_pending:
-                bind = row.generation
-            elif running is None and pending.get("seen"):
+                bind = row.generation  # no token change was sent: one generation exists
+            elif running is None and "container_image" not in view and pending.get("seen"):
                 bind = pending.get("generation")
             else:
                 return  # can't tell which token runs: stay fenced

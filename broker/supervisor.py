@@ -198,9 +198,7 @@ def request(method, path, *, json=None, params=None, timeout=TIMEOUT, text=False
     if deadline is not None:
         if method != "GET":
             raise NotSent(f"{method} {path} isn't asked on the broker's request path")
-        if _in_outage():
-            raise SupervisorNoReply("the supervisor is down; not asked on the broker's request path")
-        resp = _bounded(path, deadline, params=params)
+        resp = _ask(path, deadline, params=params)
         result = _result(resp, text)
         return (resp.status_code, result) if with_status else result
     try:
@@ -260,15 +258,10 @@ def _probe(fresh):
         return hit[1], hit[2]
     if not enabled():
         return UNKNOWN, {}
-    bounded = scope_deadline() is not None
-    if bounded and _in_outage():
-        return UNKNOWN, {}  # the request path doesn't ask a supervisor that's down
     try:
-        body = healthz()
+        body = healthz()  # on the request path: bounded, and never during the backoff
     except SupervisorError as exc:
         log.info("supervisor capabilities unknown: %s", exc)
-        if bounded and _outage(exc):
-            _start_outage()
         return UNKNOWN, {}
     if not isinstance(body, dict):
         return UNKNOWN, {}
@@ -355,7 +348,39 @@ def get_app_bounded(app_id, deadline=None):
     _check()
     if deadline is None:
         deadline = scope_deadline() or time.monotonic() + FENCE_DEADLINE
-    return _result(_bounded(f"/apps/{app_id}", deadline))
+    return _result(_ask(f"/apps/{app_id}", deadline))
+
+
+def _ask(path, deadline, params=None):
+    """The one way a bounded ask reaches the supervisor (get_app_bounded,
+    running_view and every request() inside ``within``): nothing is asked
+    during the OUTAGE_BACKOFF a failed ask started, after it one caller
+    probes while the others are told no; a failed ask (no reply in time,
+    unreachable, a 5xx) starts the backoff and any answer ends it. Returns
+    the raw reply."""
+    global _probing
+    with _fence_lock:
+        probe = False
+        if _outage_until:
+            if time.monotonic() < _outage_until or _probing:
+                raise SupervisorNoReply("the supervisor is down; not asked again yet")
+            _probing = probe = True
+    try:
+        try:
+            resp = _bounded(path, deadline, params=params)
+        except SupervisorError as exc:
+            if _outage(exc):
+                _start_outage()
+            raise
+        if resp.status_code >= 500:
+            _start_outage()
+        else:
+            _answered()
+        return resp
+    finally:
+        if probe:
+            with _fence_lock:
+                _probing = False
 
 
 def _bounded(path, deadline, params=None):
@@ -390,49 +415,26 @@ def running_view(app_id, fresh=True, deadline=None):
     an outage the last good one up to VIEW_STALE old; None when neither can
     be had (no supervisor, unknown app, down past VIEW_STALE). Every view is
     asked fresh (``fresh`` is kept for callers)."""
-    global _outage_until, _probing
     with _fence_lock:
         hit = _views.get(app_id)
-        probe = False
-        if not _outage_until:
-            ask = True
-        elif time.monotonic() < _outage_until or _probing:
-            ask = False
-        else:
-            ask = probe = _probing = True
-    if ask:
-        try:
-            view = get_app_bounded(app_id, deadline)
-        except NotFound:
-            _answered()
-            forget_view(app_id)
+    try:
+        view = get_app_bounded(app_id, deadline)  # the backoff is _ask's
+    except NotFound:
+        forget_view(app_id)
+        return None
+    except SupervisorError as exc:
+        log.info("%s: supervisor view unavailable: %s", app_id, exc)
+        if not _outage(exc):
+            return None  # a definite refusal is no outage: nothing stands in
+    else:
+        if not isinstance(view, dict):
             return None
-        except SupervisorError as exc:
-            log.info("%s: supervisor view unavailable: %s", app_id, exc)
-            if not _outage(exc):
-                _answered()
-                return None  # a definite refusal is no outage: nothing stands in
-            with _fence_lock:
-                _outage_until = time.monotonic() + OUTAGE_BACKOFF
-        else:
-            _answered()
-            if not isinstance(view, dict):
-                return None
-            with _fence_lock:
-                _views[app_id] = (time.monotonic(), view)
-            return view
-        finally:
-            if probe:
-                with _fence_lock:
-                    _probing = False
+        with _fence_lock:
+            _views[app_id] = (time.monotonic(), view)
+        return view
     if hit is not None and time.monotonic() - hit[0] < VIEW_STALE:
         return hit[1]
     return None
-
-
-def _in_outage():
-    with _fence_lock:
-        return bool(_outage_until) and time.monotonic() < _outage_until
 
 
 def _start_outage():
