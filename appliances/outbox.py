@@ -9,13 +9,13 @@ morning, never critical. Maintenance never pushes (the weekly summary lists it).
 import logging
 import uuid
 from datetime import timedelta
-from datetime import timezone as dt_timezone
 
 from bdh_sdk import appliances as ap
 from django.db import transaction
 from django.db.models import Max
 from django.urls import reverse
 from django.utils import timezone
+from hub import quiet_hours
 
 from .models import (ACKNOWLEDGED, CANCELLED, DELIVERED, FAILED, LIVE_STATES, OPEN, PENDING, SENDING, Appliance,
                      Delivery, Incident)
@@ -32,49 +32,23 @@ MAX_ATTEMPTS = 8
 BATCH = 20
 # An offline incident waits this long so others that went down with it can be grouped.
 GROUP_DELAY = timedelta(minutes=2)
-DEFAULT_NIGHT = (22 * 60, 7 * 60)
+DEFAULT_NIGHT = quiet_hours.DEFAULT_NIGHT
 SUMMARY_DAY, SUMMARY_HOUR = 6, 18  # Sunday 18:00 site time
 CLAIM_TTL = timedelta(minutes=2)  # a send claimed longer ago than this was interrupted
 
 
 def site_tz():
-    from bdh_sdk.location import tzinfo
-
-    try:
-        return tzinfo()
-    except Exception:  # noqa: BLE001 - no location: UTC
-        return dt_timezone.utc
+    return quiet_hours.site_tz()
 
 
 def night_window():
-    """``(from, until)`` minutes after local midnight: the display's night if it has one on, else 22:00-07:00."""
-    try:
-        from display import schedule
-
-        window = schedule.window()
-    except Exception:  # noqa: BLE001 - no display app here
-        window = None
-    if window:
-        return window["from"], window["until"]
-    return DEFAULT_NIGHT
+    """``(from, until)`` minutes after local midnight (``hub.quiet_hours``)."""
+    return quiet_hours.night_window()
 
 
 def held_until(now, severity):
-    """When a ``severity`` push due ``now`` may go out, or None for now."""
-    if severity not in (ap.CHECK, ap.PROBLEM):
-        return None
-    start, end = night_window()
-    local = now.astimezone(site_tz())
-    minute = local.hour * 60 + local.minute
-    if start == end:
-        return None
-    night = start <= minute < end if start < end else (minute >= start or minute < end)
-    if not night:
-        return None
-    morning = local.replace(hour=end // 60, minute=end % 60, second=0, microsecond=0)
-    if morning <= local:
-        morning += timedelta(days=1)
-    return morning.astimezone(dt_timezone.utc)
+    """When a ``severity`` push due ``now`` may go out, or None for now (``hub.quiet_hours``)."""
+    return quiet_hours.held_until(now, severity, window=night_window(), tz=site_tz())
 
 
 def _click():

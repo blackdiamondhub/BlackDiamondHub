@@ -93,6 +93,22 @@ def _settings_url(spec):
     return _custom_url(spec.id) or reverse("hub_settings_app", args=[spec.id])
 
 
+def _connections_marked():
+    """Whether any app has something to check in Talks to (the Apps nav's amber icon). Cached 30 s."""
+    from django.core.cache import cache
+
+    marked = cache.get("egress:marked")
+    if marked is None:
+        try:
+            from egress import notices
+
+            marked = bool(notices.marked_apps())
+        except Exception:  # noqa: BLE001 - never break the Settings nav
+            marked = False
+        cache.set("egress:marked", marked, 30)
+    return marked
+
+
 def _lodge_sections():
     custom = [
         {"id": app_id, "label": label, "icon": icon, "url": _custom_url(app_id)}
@@ -115,7 +131,7 @@ def _lodge_sections():
     ] if assistant_switch.installed() else []) + [
         {"id": "prefs", "label": "Preferences", "icon": "fa-heart", "url": reverse("hub_settings_prefs")},
         {"id": "apps", "label": "Apps", "icon": "fa-puzzle-piece", "url": reverse("hub_settings_apps"),
-         "count": len(plugins())},
+         "count": len(plugins()), "warn": _connections_marked()},
         {"id": "guests", "label": "What guests see", "icon": "fa-eye", "url": reverse("hub_settings_guests")},
         {"id": "connectors", "label": "Connectors", "icon": "fa-plug", "url": reverse("appliances_connectors")},
         {"id": "occupancy", "label": "Away & home", "icon": "fa-suitcase-rolling",

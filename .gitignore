@@ -4,6 +4,9 @@ env/
 __pycache__/
 .cache
 *.json
+# The connection report's vendored data and test fixtures are source.
+!egress/data/*.json
+!egress/tests/data/*.json
 .venv/
 venv/
 media/items/test_image_*.png

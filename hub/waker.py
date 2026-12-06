@@ -47,6 +47,12 @@ def reconcile_walls():
     return core.reconcile()
 
 
+def connections():
+    from egress import jobs
+
+    return jobs.tick()
+
+
 def _run(jobs):
     from django.db import close_old_connections
 
@@ -64,7 +70,7 @@ def _loop(every, check=CHECK):
     time.sleep(30)
     while True:
         _run(((reconcile_walls, "reconciling wall screens"), (tick, "waking tile-less apps"),
-              (warm_tools, "warming assistant tools")))
+              (warm_tools, "warming assistant tools"), (connections, "connection report")))
         due = time.monotonic() + every
         while time.monotonic() < due:
             time.sleep(min(check, max(0, due - time.monotonic())))

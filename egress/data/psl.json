@@ -1,0 +1,13 @@
+{
+  "source": "https://publicsuffix.org/list/public_suffix_list.dat",
+  "version": "2026-12-05_15-43-10_UTC",
+  "commit": "e371ced15b1b762f8665f8c7e966cf57f8eb9819",
+  "fetched": "2026-12-05",
+  "sha256": "d38736a108382f765527f122c546dbdae1a684a79ba6db7e0dfcc80c245a3da2",
+  "tests": "https://raw.githubusercontent.com/publicsuffix/list/e371ced15b1b762f8665f8c7e966cf57f8eb9819/tests/test_psl.txt",
+  "license": "MPL-2.0",
+  "sections": [
+    "ICANN",
+    "PRIVATE"
+  ]
+}
