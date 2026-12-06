@@ -24,7 +24,7 @@
     .hc-row .lbl { flex: 1; min-width: 0; }
     .hc-row .lbl b { display: block; font-size: 16px; font-weight: 500; overflow-wrap: break-word; }
     .hc-row .lbl small { display: block; color: var(--mut); font-size: 13.5px; margin-top: 2px; overflow-wrap: break-word; }
-    .hc-row.mark { box-shadow: inset 3px 0 0 #ffc94d; background: rgba(255,201,77,.08); }
+    .hc-row.hc-mark { box-shadow: inset 3px 0 0 #ffc94d; background: rgba(255,201,77,.08); }
     .hc-row .warn { color: #fcd34d; }
     .hc-empty { padding: 18px 22px; color: var(--mut); }
     .hc-foot { padding: 14px 22px; color: var(--dim); font-size: 13px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
@@ -66,7 +66,7 @@
     <div class="hc-group" data-room="{{ g.room }}">
         {% if g.room %}<div class="hc-room"><span>{{ g.room }}</span><span class="n"><span data-on>0</span> of {{ g.rows|length }}</span></div>{% endif %}
         {% for r in g.rows %}
-        <label class="hc-row{% if r.id == mark %} mark{% endif %}" data-s="{{ r.search }}" data-name="{{ r.name }}" data-heat="{{ r.heat|yesno:'1,' }}" data-out="{{ r.outdoor|yesno:'1,' }}" title="{{ r.id }}">
+        <label class="hc-row{% if r.id == mark %} hc-mark{% endif %}" data-s="{{ r.search }}" data-name="{{ r.name }}" data-heat="{{ r.heat|yesno:'1,' }}" data-out="{{ r.outdoor|yesno:'1,' }}" title="{{ r.id }}">
             <input type="checkbox" name="pick" value="{{ r.id }}"{% if r.on %} checked{% endif %}>
             <div class="lbl"><b>{{ r.label }}</b>
                 {% if not r.found %}<small><i class="fas fa-circle-info" aria-hidden="true"></i> Home Assistant doesn't have this any more.</small>
@@ -166,7 +166,7 @@
     // The search box is not a choice: Enter in it doesn't save.
     if (q) q.addEventListener('keydown', function (e) { if (e.key === 'Enter') e.preventDefault(); });
     counts(); filter(); summary();
-    var mark = list.querySelector('.hc-row.mark');
+    var mark = list.querySelector('.hc-row.hc-mark');
     if (mark) mark.scrollIntoView({ block: 'center' });
 })();
 </script>

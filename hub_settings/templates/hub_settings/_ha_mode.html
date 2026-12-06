@@ -13,9 +13,9 @@
     #ha-mode .hm-app img { width: 32px; height: 32px; border-radius: 8px; flex: none; }
     #ha-mode .hm-app .lbl { flex: 1; min-width: 0; }
     #ha-mode .hm-app .lbl small { display: block; color: var(--mut); overflow-wrap: anywhere; }
-    #ha-mode .hm-app .mark { flex: none; display: inline-flex; align-items: center; gap: 6px; font-size: 14px; }
-    #ha-mode .hm-app .mark.ok { color: var(--ok); }
-    #ha-mode .hm-app .mark.warn { color: #fcd34d; }
+    #ha-mode .hm-app .hm-mark { flex: none; display: inline-flex; align-items: center; gap: 6px; font-size: 14px; }
+    #ha-mode .hm-app .hm-mark.ok { color: var(--ok); }
+    #ha-mode .hm-app .hm-mark.warn { color: #fcd34d; }
     #ha-mode .hm-app form { margin: 0; flex: none; }
     #ha-mode .hm-app .hst-btn { height: 48px; min-width: 48px; padding: 0 14px; font-size: 14px; }
     #ha-mode .hm-app a.go { min-width: 48px; min-height: 48px; display: inline-flex; align-items: center; justify-content: center; color: var(--mut); }
@@ -52,8 +52,8 @@
     <div class="hm-app" data-app="{{ r.app_id }}">
         {% if r.icon %}<img src="{{ r.icon }}" alt="">{% endif %}
         <div class="lbl"><b>{{ r.name }}</b><small>{% if r.legacy %}Can still control anything. {% endif %}{{ r.text }}</small></div>
-        {% if r.ok %}<span class="mark ok"><i class="fas fa-check" aria-hidden="true"></i> Ready</span>
-        {% elif r.refused or r.legacy %}<span class="mark warn"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Not ready</span>{% endif %}
+        {% if r.ok %}<span class="hm-mark ok"><i class="fas fa-check" aria-hidden="true"></i> Ready</span>
+        {% elif r.refused or r.legacy %}<span class="hm-mark warn"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Not ready</span>{% endif %}
         {% if r.waive %}<form method="post" action="{% url 'hub_settings_ha_mode' %}">{% csrf_token %}<input type="hidden" name="action" value="waive"><input type="hidden" name="app" value="{{ r.app_id }}"><button class="hst-btn ghost" type="submit">Block anyway</button></form>
         {% elif r.unwaive %}<form method="post" action="{% url 'hub_settings_ha_mode' %}">{% csrf_token %}<input type="hidden" name="action" value="unwaive"><input type="hidden" name="app" value="{{ r.app_id }}"><button class="hst-btn ghost" type="submit">Undo</button></form>{% endif %}
         {% if r.refused %}<a class="go" href="{{ r.url }}" aria-label="What {{ r.name }} would have been blocked from"><i class="fas fa-chevron-right" aria-hidden="true"></i></a>{% endif %}

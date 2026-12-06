@@ -2,8 +2,8 @@
 {% for ln in desc.lines %}{% include 'hub_settings/_ha_line_ro.html' %}{% endfor %}
 {% for block in desc.scenes %}
 <div class="hst-row ap-perm ha-line"><i class="fa-solid {{ block.icon }}" aria-hidden="true"></i>
-    <div class="lbl"><b>{{ block.phrase }}{% if block.where %} · {{ block.where }}{% endif %}</b>
-        <div class="ha-scenes">
+    <div class="lbl"><b>{% if block.rows %}{{ block.phrase }}{% else %}Can run the scenes you choose{% endif %}{% if block.where %} · {{ block.where }}{% endif %}{% if mode == 'review' and not block.rows %} <span class="ha-new">NEW</span>{% endif %}</b>
+        <div class="ha-scenes"{% if not block.rows %} hidden{% endif %}>
         {% for r in block.rows %}
             <label class="ha-scene">
                 <div class="lbl"><b>{{ r.name }}{% if mode == 'review' %} <span class="ha-new">NEW</span>{% endif %}</b>
@@ -13,6 +13,7 @@
             </label>
         {% endfor %}
         </div>
+        {% if not block.rows %}<small>You choose them after {% if mode == 'review' %}updating{% else %}installing{% endif %}.</small>{% endif %}
         <small class="ha-info">A scene can change any device it includes.</small>
     </div>
 </div>

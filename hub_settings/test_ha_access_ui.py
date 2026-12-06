@@ -204,6 +204,34 @@ class InstallAndReviewTests(HaScreens):
         self.assertIn("Hall", page)
         self.assertIn("NEW", page)
 
+    def test_a_scene_line_with_nothing_chosen_says_you_choose_them(self):
+        # The review showed a bare "Can run the scene" with nothing under it.
+        self.publish(v("1.0.0", KITCHEN))
+        services.install("hello")
+        self.publish(v("2.0.0", KITCHEN, SCENE), v("1.0.0", KITCHEN))
+        page = self.manage()
+        self.assertIn("Can run the scenes you choose", page)
+        self.assertIn("You choose them after updating.", page)
+        self.assertNotRegex(page, r"Can run the scene(\s*·[^<]*)?</b>")
+
+
+class TemplateClassTests(HaScreens):
+    def test_no_template_uses_a_bootstrap_utility_class_by_accident(self):
+        # .mark is Bootstrap's yellow highlight; the mode row's "Not ready" and the
+        # Choose deep-link row both picked it up. Any bare Bootstrap utility name
+        # in these templates must be prefixed instead.
+        import pathlib
+
+        utility = {"mark", "small", "lead", "active", "show", "fade", "disabled", "badge", "alert",
+                   "row", "col", "card", "table", "btn", "nav", "border", "shadow", "rounded"}
+        root = pathlib.Path(__file__).parent / "templates" / "hub_settings"
+        bad = []
+        for f in sorted(root.glob("*ha*.html")):
+            text = f.read_text(encoding="utf-8")
+            for m in re.finditer(r'class="([^"]*)"', text):
+                plain = re.sub(r"\{%.*?%\}|\{\{.*?\}\}", " ", m.group(1))
+                bad += [f"{f.name}: {c}" for c in plain.split() if c in utility]
+        self.assertEqual(bad, [])
 
 class AppsListTests(HaScreens):
     def apps(self):
