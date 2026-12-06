@@ -263,6 +263,41 @@ class LockOrderTests(_Fixture, TransactionTestCase):
         bad = rec.violations()
         self.assertEqual(bad, [], f"global order: fence, rules._lock, then {ORDER}:\n" + "\n".join(map(str, bad)))
 
+    def test_a_remove_uninstall_of_several_appliances_with_live_incidents_and_queued_pushes(self):
+        """Uninstall with "Remove them": every target's binding is locked (pk order) before any
+        mapping, incident or delivery work for the first one."""
+        from broker import services
+        from broker.models import AppInstall
+
+        targets = [self.heater]
+        for key in ("boiler", "attic", "cellar"):
+            a = appliance(self.install, key=key, name=key.title())
+            approved_mapping(a)
+            targets.append(a)
+        AppInstall.objects.filter(pk=self.install.pk).update(runtime=AppInstall.CONTAINER)
+        for a in targets:
+            for family in (ap.VENDOR_ALARM, ap.STALE):
+                inc = Incident.objects.create(appliance=a, family=family, severity=ap.CRITICAL,
+                                              headline="Fault.", opened_at=timezone.now())
+                outbox.on_open(inc, timezone.now())
+        from appliances.models import Delivery
+
+        self.assertGreaterEqual(Delivery.objects.filter(status="pending").count(), len(targets))
+        token = bindings.uninstall_token(AppInstall.objects.get(pk=self.install.pk))
+        from broker import supervisor
+
+        with mock.patch.object(supervisor, "delete_app", return_value={"deleted": True}), \
+                mock.patch.object(supervisor, "enabled", return_value=True), \
+                mock.patch.object(remove.store, "ping"):
+            with recording(self) as rec:
+                rec.op = "uninstall REMOVE"
+                result = services.uninstall("econet", appliances=services.REMOVE, expect=token)
+        self.assertEqual(sorted(result["appliances"]["removed"] + result["appliances"]["still_removing"]),
+                         sorted(a.key for a in targets))
+        self.assertTrue(rec.by_txn, "nothing was recorded")
+        bad = rec.violations()
+        self.assertEqual(bad, [], f"global order: fence, rules._lock, then {ORDER}:\n" + "\n".join(map(str, bad)))
+
     def test_the_recorder_sees_a_write_and_a_foreign_key_inversion(self):
         boiler = appliance(self.install, key="boiler", name="Boiler")
         T = timezone.now()
@@ -715,6 +750,50 @@ class HistoryBoundaryTests(ThreadTests):
                      mapping_version=held.version, appliance_pk=self.heater.pk, ticket=held)
         store.flush(force=True)
         self.assertEqual(self.obs(), before)
+
+    def save_mapping(self):
+        """Approve the mapping again as the page would (a new mapping version), through _save_mapping."""
+        from appliances import views
+
+        heater = Appliance.objects.get(pk=self.heater.pk)
+        spec = ap.MappingSpec.from_dict(SPEC)
+        pin = bindings.current_pin(heater)
+        stamp = views._mapping_stamp(heater, spec.to_dict(), pin)
+        return views._save_mapping(mock.Mock(user=None), heater, stamp, {}, "k", False, "", 6053, "", "",
+                                   [], spec, pin)
+
+    def test_a_flush_paused_after_its_check_finishes_before_a_mapping_save(self):
+        self._paused(self.save_mapping)
+
+    def test_a_heartbeat_takes_its_ticket_with_its_liveness_in_one_snapshot(self):
+        """The connector changes (same mapping version) between the heartbeat's liveness read and the
+        rest of its work: the row carries the old connection's ticket and is never written."""
+        from appliances.models import CurrentValue
+
+        apply.apply(self.heater, self.decoded(), "esphome", evaluate=False)
+        store.flush(force=True)
+        written = self.obs()
+        store._state.last.clear()
+        before = bindings.ticket(self.heater)
+        real_filter = CurrentValue.objects.filter
+        changed = []
+
+        def after_the_snapshot(*a, **kw):
+            if not changed:
+                changed.append(True)
+                self.rebind()
+            return real_filter(*a, **kw)
+
+        with mock.patch.object(CurrentValue.objects, "filter", side_effect=after_the_snapshot):
+            store.heartbeats(now=timezone.now().timestamp())
+        self.assertEqual(changed, [True])
+        after = bindings.ticket(self.heater)
+        self.assertNotEqual(before, after)
+        self.assertEqual(after.version, before.version, "the rebind kept the mapping version")
+        tickets = {row[7] for row in store._state.obs}
+        self.assertEqual(tickets, {before}, "the ticket came from the liveness snapshot, not after it")
+        store.flush(force=True)
+        self.assertEqual(self.obs(), written, "a heartbeat from the old connection is never written")
 
     def test_a_backfill_paused_after_its_check_finishes_before_a_keep(self):
         self._backfill(self.keep)

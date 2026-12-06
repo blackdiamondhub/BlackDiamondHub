@@ -943,12 +943,16 @@ def _save_mapping(request, appliance, stamp, data, secret, key_set, host, port, 
     """Approve the mapping, only while the connector (and its image), the spec and the mapping version
     the form was opened against are still the ones in place (checked under the install, appliance and
     binding locks, in that order). The connection's recorded spec and sources follow the approved
-    mapping. Returns whether a key is set."""
+    mapping. Returns whether a key is set.
+
+    Under the key's exclusive history fence (taken before the hub transaction, left after it commits):
+    a heartbeat or report accepted under the old mapping version either committed before the save or
+    sees the new version and writes nothing (``appliance_history.store.exclusive``)."""
     from hub_settings import vault
 
     from . import bindings
 
-    with rules._lock, transaction.atomic():
+    with bindings.history_fence([appliance.key]), rules._lock, transaction.atomic():
         install_id = (bindings.Binding.objects.filter(appliance_id=appliance.pk, until__isnull=True)
                       .values_list("install_id", flat=True).first())
         if install_id is not None:
@@ -958,7 +962,7 @@ def _save_mapping(request, appliance, stamp, data, secret, key_set, host, port, 
         # The connection the spec was fetched from (the pin) must be the one in place now, under the locks.
         if (locked.remove_requested_at is not None or binding is None or binding.install_id != install_id
                 or pin is None or bindings.current_pin(locked) != pin
-                or _mapping_stamp(locked, spec, pin) != stamp or not bindings.admitted(binding.install)):
+                or _mapping_stamp(locked, spec, pin) != stamp or not bindings.live(binding.install, pin.image)):
             raise bindings.Stale()
         mapping = Mapping.objects.select_for_update().filter(appliance=locked).first() or Mapping(appliance=locked)
         if data.get("clear_key"):

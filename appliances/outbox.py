@@ -187,14 +187,14 @@ def summary_appliances():
 
 
 def summary_text(appliances):
-    """``(title, message)``, or None when there is nothing to say. Appliances with no connector appear
-    only as "<name> has no connector."; they count as neither good nor anything else."""
-    lines, unbound, n = [], [], 0
+    """``(title, message)``, or None when there is nothing to say. Appliances with no connector (and
+    those being removed) are left out entirely: not named, not counted. A summary with only those left
+    has nothing to say."""
+    lines, n = [], 0
     for a in appliances:
         if getattr(a, "remove_requested_at", None) is not None:
             continue
         if not getattr(a, "connected", True):
-            unbound.append(f"{a.name} has no connector.")
             continue
         n += 1
         if a.verdict != ap.GOOD:
@@ -205,7 +205,7 @@ def summary_text(appliances):
         return None  # nothing but appliances with no connector (or none at all): no summary
     if not lines and n:
         lines.append(f"All {n} appliance{'s' if n != 1 else ''} good.")
-    return "Weekly appliance summary", "\n".join(dict.fromkeys(lines + unbound))
+    return "Weekly appliance summary", "\n".join(dict.fromkeys(lines))
 
 
 def _backoff(attempts):
@@ -272,15 +272,22 @@ def _check(d, inc, now):
     return True
 
 
-def _claim(pk, now):
+def _clock(now):
+    """``now`` as a clock: a callable is one already, a time is a fixed clock (tests)."""
+    return now if callable(now) else (lambda: now)
+
+
+def _claim(pk, clock):
     """Reserve pending delivery ``pk`` for one send (``sending`` with an expiry, not yet handed over).
     Checked again under the locks: an incident that went away, or an appliance with no connector,
-    cancels it. Returns the reserved row, or None."""
+    cancels it. The time is read once the locks are held (waiting for them must not age it). Returns the
+    reserved row, or None."""
     from . import rules
 
     with rules._lock, transaction.atomic():
-        d, inc = _locked(pk, status=PENDING, due_at__lte=now)
-        if d is None or not _check(d, inc, now):
+        d, inc = _locked(pk, status=PENDING)
+        now = _clock(clock)()
+        if d is None or d.due_at > now or not _check(d, inc, now):
             return None
         d.status, d.claim_id, d.claim_until, d.handed_at = SENDING, uuid.uuid4(), now + CLAIM_TTL, None
         d.save(update_fields=["status", "claim_id", "claim_until", "handed_at", "title", "message"])
@@ -295,8 +302,8 @@ def _hand_off(d, clock):
     from . import rules
 
     with rules._lock, transaction.atomic():
-        now = clock()
         row, inc = _locked(d.pk, status=SENDING, claim_id=d.claim_id, handed_at__isnull=True)
+        now = _clock(clock)()  # after the locks: a wait for them can outlast the claim
         if row is None or row.claim_until is None or row.claim_until <= now:
             return None  # expired (recovery took it back) or no longer ours
         if not _check(row, inc, now):
@@ -324,8 +331,8 @@ def _record(d, ok, detail, clock):
     from . import rules
 
     with rules._lock, transaction.atomic():
-        now = clock()
         row, inc = _locked(d.pk, status=SENDING, claim_id=d.claim_id, handed_at__isnull=False)
+        now = _clock(clock)()  # after the locks: the time the result is written at
         if row is None:
             return False
         row.attempts += 1
@@ -360,7 +367,7 @@ def run_due(now=None, sender=None, clock=None):
     sent = 0
     due = Delivery.objects.filter(status=PENDING, due_at__lte=start).order_by("due_at").values_list("pk", flat=True)
     for pk in list(due[:BATCH]):
-        d = _claim(pk, clock())
+        d = _claim(pk, clock)
         if d is None:
             continue
         d = _hand_off(d, clock)

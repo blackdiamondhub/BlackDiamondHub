@@ -24,7 +24,9 @@ def _call(install, method, path, payload=None, image=ANY):
     # Read fresh: the caller's copy may predate an update. Only an admitted, verified image is asked
     # (appliances.bindings.admitted_now, the supervisor asked now): never a replacement whose
     # provenance hasn't been checked. ``image`` pins the call to the image the work was started for
-    # (its ticket): checked before every send (a wake, a retry) and once the answer is in.
+    # (its ticket): checked before every send (a wake, a retry) and once the answer is in, and every send
+    # is pinned to it at the app's end too (the supervisor forwards it only while that build runs, no swap
+    # in between: ``broker.remote.signed_request``'s ``image``).
     fresh = AppInstall.objects.filter(pk=install.pk).first()
     if fresh is None:
         raise ConnectorError(f"{install.app_id} isn't installed")
@@ -40,7 +42,8 @@ def _call(install, method, path, payload=None, image=ANY):
         return bindings.admitted_now(install) == pinned
 
     try:
-        response = remote.signed_request(install, method, path, payload, timeout=TIMEOUT, guard=guard)
+        response = remote.signed_request(install, method, path, payload, timeout=TIMEOUT, guard=guard,
+                                         image=pinned or None)
     except (remote.RemoteError, requests.RequestException) as exc:
         raise ConnectorError(f"{install.app_id}: {type(exc).__name__}") from None
     if response.status_code != 200:

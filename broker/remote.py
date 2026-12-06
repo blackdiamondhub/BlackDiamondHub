@@ -12,6 +12,7 @@ shown in an iframe by the shell page at ``/apps/<app>/<path>``. Paths an app
 returns (images, card links, alert popups) are rewritten onto the hub:
 ``/apps/<app>/_raw/...`` for media, ``/apps/<app>/...`` for pages.
 """
+import io
 import json
 import logging
 import threading
@@ -252,15 +253,24 @@ def send_signed(install, send):
 
 
 def signed_request(install, method, path, payload=None, timeout=HOOK_TIMEOUT, identity=None, wake=True,
-                   guard=None):
+                   guard=None, image=None):
     """A signed call from the hub to the app's runtime; returns the Response.
 
     ``guard()`` (optional) is asked right before every send (after a wake, and on the token retry
     too) and again once the answer is in: when it says False nothing more is sent, the answer is
     dropped and :class:`Held` is raised. Appliance calls pass one that checks the image the work was
-    admitted for still runs (``appliances.connector``)."""
+    admitted for still runs (``appliances.connector``).
+
+    ``image`` (a build, by digest) pins every send to it at the app's end too: the supervisor
+    forwards it only while that build runs, holding the lock every container swap takes until the
+    answer is in (:func:`supervisor.dispatch`), so a swap can't slip in between the hub's check and
+    the send. A supervisor that can't do that gets nothing (:class:`Held`). With no supervisor
+    configured (dev hubs, tests) there is no build to pin and the call goes straight to the app."""
+    from . import supervisor
+
     body = b"" if payload is None else json.dumps(payload, separators=(",", ":")).encode()
     url = _upstream(install) + path
+    pinned = bool(image) and supervisor.enabled()
 
     def check():
         if guard is not None and not guard():
@@ -271,6 +281,8 @@ def signed_request(install, method, path, payload=None, timeout=HOOK_TIMEOUT, id
         headers = signed_headers(token, method, path, identity=identity, body=body)
         if payload is not None:
             headers["Content-Type"] = "application/json"
+        if pinned:
+            return _dispatch(install, image, method, path, headers, body, timeout)
         return requests.request(method, url, data=body or None, headers=headers, timeout=timeout)
 
     def accept(resp):
@@ -289,6 +301,44 @@ def signed_request(install, method, path, payload=None, timeout=HOOK_TIMEOUT, id
         if not wake or not _wake(install):
             raise
     return accept(send_signed(install, send))
+
+
+def _dispatch(install, image, method, path, headers, body, timeout):
+    """One send through :func:`supervisor.dispatch`, as a ``requests.Response``. A stopped app is a
+    ConnectionError (the caller wakes it and tries once more, pinned again); another build is
+    :class:`Held`; a supervisor that can't pin, or can't be asked, is a RemoteError (nothing sent)."""
+    from broker.services import _same_build
+
+    from . import supervisor
+
+    if isinstance(timeout, tuple):
+        timeout = max(t for t in timeout if t is not None)
+    timeout = max(1.0, min(float(timeout or HOOK_TIMEOUT), 30.0))
+    try:
+        status, content_type, data, served = supervisor.dispatch(
+            install.app_id, image, method, path, headers, body, timeout)
+    except supervisor.Conflict as exc:
+        if exc.kind == "not_running":
+            raise requests.ConnectionError(f"{install.app_id} isn't running") from None
+        raise Held(f"{install.app_id}: the supervisor runs another build than the one admitted") from None
+    except supervisor.Unsupported as exc:
+        log.warning("%s: not sent: %s", install.app_id, exc)
+        raise Held(f"{install.app_id}: {exc}") from None
+    except supervisor.SupervisorError as exc:
+        if exc.status == 502:
+            raise requests.ConnectionError(f"{install.app_id} didn't answer") from None
+        raise RemoteError(f"{install.app_id}: the supervisor: {exc}") from None
+    if not _same_build(served, image):
+        raise Held(f"{install.app_id}: answered by another build than the one admitted")
+    resp = requests.Response()
+    resp.status_code = status
+    resp._content = data
+    resp.raw = io.BytesIO(data)  # so close() works on every path, as on a real response
+    resp.encoding = "utf-8"
+    resp.url = path
+    if content_type:
+        resp.headers["Content-Type"] = content_type
+    return resp
 
 
 def post_form(app_id, path, data, identity=None, timeout=HOOK_TIMEOUT):

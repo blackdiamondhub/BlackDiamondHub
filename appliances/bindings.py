@@ -107,9 +107,9 @@ def _ticket_image(runtime, enabled, manifest_image, admitted_image):
     return None
 
 
-def _tickets():
+def _tickets(*extra):
     """Active bindings of appliances not being removed, each with its mapping version and the install's
-    image fields, as one query."""
+    image fields, as one query; ``extra`` fields follow the ticket's eight (read in the same snapshot)."""
     from django.db.models import IntegerField, Subquery, Value
     from django.db.models.functions import Coalesce
 
@@ -117,11 +117,11 @@ def _tickets():
     return (Binding.objects.filter(until__isnull=True, appliance__remove_requested_at__isnull=True)
             .annotate(v=Coalesce(Subquery(version, output_field=IntegerField()), Value(0)))
             .values_list("appliance_id", "pk", "install_id", "v", "install__runtime", "install__enabled",
-                         "install__manifest_image", "install__admitted_image"))
+                         "install__manifest_image", "install__admitted_image", *extra))
 
 
 def _to_ticket(row):
-    a, b, i, v, runtime, enabled, manifest_image, admitted_image = row
+    a, b, i, v, runtime, enabled, manifest_image, admitted_image = row[:8]
     return Ticket(a, b, i, v, _ticket_image(runtime, enabled, manifest_image, admitted_image) if i else None)
 
 
@@ -596,7 +596,7 @@ def bind(appliance_key, app_id, *, by, token, approval=Binding.ADMIN, fetch=None
                 raise BindError("removing")
             if not serves(install, appliance.type):
                 raise BindError("not_a_connector")
-            if (install.manifest_image or "") != image:
+            if (install.manifest_image or "") != image or not live(install, image):
                 raise BindError("stale")
             if not token or token != preview_token(appliance, install, spec):
                 raise BindError("stale")
@@ -654,6 +654,8 @@ def reconnect_after_install(install, fetch=None):
         with history_fence(waiting), rules._lock, transaction.atomic():
             install = AppInstall.objects.select_for_update().filter(pk=install.pk).first()
             if install is None or not install.enabled or (install.manifest_image or "") != image:
+                return []
+            if not live(install, image):
                 return []
             publisher = trusted_publisher(install)
             if not publisher or not verified(install):
@@ -768,6 +770,23 @@ def admitted_now(install):
 def admitted(install):
     """Whether the hub may talk to ``install`` for appliances now (:func:`admitted_now`)."""
     return admitted_now(install) is not None
+
+
+def live(install, image):
+    """Whether ``image`` (a ticket's or a pin's) is the admitted build ``install`` runs right now, the
+    supervisor asked now, not the hub's rows or its cached view: what every commit of a connector's
+    answer (a decoded reading, a status, a mapping spec) checks under its locks, after the answer came
+    back. "" (not a container) holds while the install is still one the hub runs itself."""
+    if image is None or install is None:
+        return False
+    now = admitted_now(install)
+    if now is None:
+        return False
+    if not image or not now:
+        return image == now
+    from broker.services import _same_build
+
+    return _same_build(now, image)
 
 
 def stage_image(record, entry):
@@ -974,5 +993,5 @@ def check():
 __all__ = ["ACTIVE", "BindError", "KeyTaken", "Stale", "Ticket", "active", "active_for", "admit_due", "admit_running",
            "admitted", "bind", "bound_to", "candidates", "capture", "check", "check_key", "connector_of",
            "create_appliance", "current_pin", "end", "mapping_stamp", "Pin", "pinned_mapping_spec", "pinned_spec", "reconcile", "reconnect_after_install",
-           "reconnect_due", "stage_image", "still", "ticket", "trusted_publisher", "unbind_all", "uninstall_snapshot",
+           "live", "reconnect_due", "stage_image", "still", "ticket", "trusted_publisher", "unbind_all", "uninstall_snapshot",
            "uninstall_token", "PENDING", "CANCELLED"]

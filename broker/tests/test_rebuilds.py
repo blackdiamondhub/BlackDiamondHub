@@ -2,6 +2,7 @@
 in its own 03:00 window to apps with auto-update on; the hub tells it each
 app's setting (a settings-only PUT that never touches the version, the pin or
 the install attempt), offers them to the admin and applies one on request."""
+import base64
 import json
 from unittest.mock import patch
 
@@ -49,6 +50,15 @@ class NewSupervisor(FakeSupervisor):
         self.staged = None          # (app_id, target, GETs left)
         self.during_put = None      # called as a rebuild PUT is taken (another writer's turn)
         self.lost_put = None        # a rebuild PUT times out unapplied; called first (what happens meanwhile)
+        # POST /apps/{id}/dispatch (hub M2): forwarded only to the build named, as one step under the
+        # app's lock (so no swap between the check and the answer). ``app`` answers it:
+        # ``app(app_id, body) -> (status, json)``; ``after_answer`` runs once the answer is taken
+        # (a swap after it). ``dispatch_flag`` 0 is a supervisor without the route.
+        self.dispatch_flag = 1
+        self.app = None
+        self.after_answer = None
+        self.stopped = set()
+        self.dispatched = []
 
     def seed(self, app_id="hello", version="1.0.0", image=IMG_A, slot=1, network="none", **fields):
         self.apps[app_id] = {"version": version, "slot": slot, "network": network, "token": "x"}
@@ -64,6 +74,26 @@ class NewSupervisor(FakeSupervisor):
 
     def puts(self):
         return [json.loads(r.content) for r in self.requests if r.method == "PUT"]
+
+    def _dispatch(self, request, app_id):
+        self.requests.append(request)
+        if not self.dispatch_flag:
+            return httpx.Response(404, json={"detail": "Not Found"})
+        body = json.loads(request.content)
+        st = self.state.get(app_id)
+        if st is None:
+            return httpx.Response(404, json={"detail": f"unknown app {app_id}"})
+        if body["image"].rsplit("@", 1)[-1] != (st["image"] or "").rsplit("@", 1)[-1]:
+            return httpx.Response(409, json={"detail": "another build", "kind": "image_mismatch"})
+        if app_id in self.stopped:
+            return httpx.Response(409, json={"detail": "not running", "kind": "not_running"})
+        self.dispatched.append(body)
+        status, out = self.app(app_id, body) if self.app else (200, {})
+        reply = {"status": status, "content_type": "application/json", "image": st["image"],
+                 "body": base64.b64encode(json.dumps(out).encode()).decode()}
+        if self.after_answer:
+            self.after_answer()
+        return httpx.Response(200, json=reply)
 
     def rebuild_puts(self):
         return [b for b in self.puts() if b.get("mode") == "rebuild"]
@@ -100,10 +130,14 @@ class NewSupervisor(FakeSupervisor):
             body = {"ok": True, "prepared": True, "hub_api": 2, "apps": len(self.apps)}
             if self.flag:
                 body["rebuild_window"] = self.flag
+            if self.dispatch_flag:
+                body["dispatch"] = self.dispatch_flag
             return httpx.Response(200, json=body)
         if self.down_after_put and any(r.method == "PUT" for r in self.requests):
             raise httpx.ConnectError("down")
         parts = path.strip("/").split("/")
+        if method == "POST" and len(parts) == 3 and parts[2] == "dispatch":
+            return self._dispatch(request, parts[1])
         if method != "PUT" or len(parts) != 2 or parts[0] != "apps":
             return super().__call__(request)
         self.requests.append(request)

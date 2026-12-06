@@ -8,6 +8,7 @@ what the admin approved; the supervisor owns everything Docker.
 Unset either setting and :func:`enabled` is False: the hub then runs without
 container apps (and :class:`SupervisorDisabled` is raised if one is asked for).
 """
+import base64
 import logging
 import threading
 import time
@@ -298,6 +299,34 @@ def put_app(app_id, *, version, token, slot, network, allow_lan=False, time_zone
 
 def get_app(app_id):
     return request("GET", f"/apps/{app_id}")
+
+
+def can_dispatch():
+    """Whether the supervisor forwards a hub → app call only to a named build (``dispatch``)."""
+    flag = health_info().get("dispatch")
+    return isinstance(flag, int) and not isinstance(flag, bool) and flag >= 1
+
+
+def dispatch(app_id, image, method, path, headers, body, timeout):
+    """One signed hub → app call, forwarded by the supervisor only while the app runs ``image`` (by
+    digest), under the lock every container change of the app takes, so no swap can happen between
+    its check and the answer. Returns ``(status, content type, body bytes, image that answered)``.
+
+    Raises :class:`Conflict` (``kind`` ``image_mismatch``: another build runs, nothing was sent;
+    ``not_running``), :class:`SupervisorError` with status 502 (the app didn't answer) and
+    :class:`Unsupported` from a supervisor without the route (nothing sent: the caller fails closed).
+    """
+    if not can_dispatch():
+        raise Unsupported("the supervisor can't pin a call to a build (bdh-supervisor needs updating)")
+    out = request("POST", f"/apps/{app_id}/dispatch",
+                  json={"image": image, "method": method, "path": path, "headers": dict(headers),
+                        "body": base64.b64encode(body or b"").decode("ascii"), "timeout": float(timeout)},
+                  timeout=httpx.Timeout(float(timeout) + 5.0, connect=2.0))
+    try:
+        data = base64.b64decode(out.get("body") or "", validate=True)
+        return int(out["status"]), str(out.get("content_type") or ""), data, str(out.get("image") or "")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise SupervisorError(f"bad dispatch reply: {exc}") from exc
 
 
 def refresh_catalog():

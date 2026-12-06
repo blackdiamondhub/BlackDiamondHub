@@ -1083,6 +1083,17 @@ class HistoryDown(ServiceError):
     """Remove was chosen and the history database didn't answer; nothing changed."""
 
 
+class UninstallFailed(ServiceError):
+    """The app wasn't uninstalled (or it isn't known whether it was) after its appliances were settled:
+    ``appliances`` (keys) are left with no connector. ``waiting``: some removals wait for the worker to
+    learn whether the app is gone."""
+
+    def __init__(self, message, *, appliances, waiting=False):
+        super().__init__(message)
+        self.appliances = appliances
+        self.waiting = waiting
+
+
 KEEP, REMOVE = "keep", "remove"
 EXPECT_ANY = object()  # the CLI: computed under the lease, so whatever is there now
 
@@ -1104,6 +1115,7 @@ def uninstall(app_id, purge=False, *, appliances=KEEP, expect=EXPECT_ANY, eligib
     The result has ``appliances``: ``{"kept": [...], "removed": [...], "still_removing": [...]}`` (keys).
     """
     from appliances import remove
+    from appliances.models import Appliance
 
     if appliances not in (KEEP, REMOVE):
         raise ServiceError("appliances must be keep or remove")
@@ -1132,9 +1144,18 @@ def uninstall(app_id, purge=False, *, appliances=KEEP, expect=EXPECT_ANY, eligib
                     result = _uninstall(app_id, record, purge, appliances, settled=settled)
                 break
             except supervisor.SupervisorError as exc:
-                if not prepared or attempt or not _settle_prepared(app_id, prepared, exc):
-                    raise
-                # The supervisor no longer knows the app: deleting it again finishes the uninstall.
+                outcome = _settle_prepared(app_id, prepared, exc) if prepared and not attempt else None
+                if outcome == GONE:
+                    continue  # the supervisor no longer knows the app: deleting it again finishes it
+                # Not uninstalled (or not known to be): its appliances were settled before the delete,
+                # so they are left with no connector: kept, or (prepared, outcome unknown) waiting for
+                # the worker to learn whether the app is gone. The page says so (UninstallFailed).
+                left = list((settled or {}).get("kept", [])) + list((settled or {}).get("removed", []))
+                left += list(Appliance.objects.filter(pk__in=prepared).values_list("key", flat=True))
+                if left:
+                    raise UninstallFailed(str(exc), appliances=sorted(set(left)),
+                                          waiting=bool(prepared) and outcome != KEPT) from exc
+                raise
         marked = result["appliances"].pop("marked", [])
         if marked:
             remove.confirm(marked)  # the app is gone: its removals may delete history now
@@ -1143,26 +1164,29 @@ def uninstall(app_id, purge=False, *, appliances=KEEP, expect=EXPECT_ANY, eligib
     return result
 
 
+GONE, KEPT, WAITING = "gone", "kept", "waiting"
+
+
 def _settle_prepared(app_id, pks, exc):
     """Deleting the app failed with ``exc`` after its appliances' removal was prepared. Definitely not
-    applied: cancel them (they stay, with no connector). Otherwise ask the supervisor once: it doesn't
-    know the app (the delete happened) returns True (carry on); it still has it cancels them; no
-    answer leaves them prepared (the worker decides later: ``appliances.remove.resolve_prepared``).
-    Returns whether to carry on."""
+    applied (or no app manager to ask): cancel them, they stay with no connector (KEPT). Otherwise ask
+    the supervisor once: it doesn't know the app (the delete happened): GONE (carry on); it still has
+    it: KEPT; no answer leaves them prepared, WAITING (the worker decides later:
+    ``appliances.remove.resolve_prepared``)."""
     from appliances import remove
 
-    if isinstance(exc, supervisor.NotSent) or _definite_refusal(exc):
+    if isinstance(exc, (supervisor.NotSent, supervisor.SupervisorDisabled)) or _definite_refusal(exc):
         remove.cancel_prepared(pks)
-        return False
+        return KEPT
     try:
         supervisor.get_app(app_id)
     except supervisor.NotFound:
-        return True
+        return GONE
     except supervisor.SupervisorError as again:
         log.warning("%s: uninstall outcome unknown (%s); its appliance removals wait", app_id, again)
-        return False
+        return WAITING
     remove.cancel_prepared(pks)
-    return False
+    return KEPT
 
 
 def _settle_appliances(app_id, record, appliances, expect):
@@ -1181,6 +1205,10 @@ def _settle_appliances(app_id, record, appliances, expect):
         ids = list(bindings.Binding.objects.filter(install_id=record.pk, until__isnull=True)
                    .order_by("appliance_id").values_list("appliance_id", flat=True))
         list(Appliance.objects.select_for_update().filter(pk__in=ids).order_by("pk").values_list("pk", flat=True))
+        # Every target's binding before any mapping, incident or delivery work (one appliance's
+        # unbind touches those; the next one's binding lock must not come after them).
+        list(bindings.Binding.objects.select_for_update().filter(appliance_id__in=ids, until__isnull=True)
+             .order_by("pk").values_list("pk", flat=True))
         rows, token = bindings.uninstall_snapshot(record)
         if expect is not EXPECT_ANY and (not expect or expect != token):
             raise UninstallStale(f"{app_id}: its appliances changed since the page was shown")
@@ -1213,8 +1241,6 @@ def _prepare_uninstall(app_id, record, appliances, expect):
 
 
 def _uninstall(app_id, record, purge, appliances=KEEP, expect=EXPECT_ANY, settled=None):
-    from appliances import bindings
-
     result = {"deleted": False, "purged_data": False}
     if record is not None and settled is None:
         settled = _prepare_uninstall(app_id, record, appliances, expect)
@@ -1223,22 +1249,36 @@ def _uninstall(app_id, record, purge, appliances=KEEP, expect=EXPECT_ANY, settle
         # With no record it may still be a container the supervisor knows of.
         try:
             result = supervisor.delete_app(app_id, purge_data=purge)
-        except (supervisor.NotFound, supervisor.SupervisorDisabled):
+        except supervisor.NotFound:
+            # Only the configured supervisor saying it doesn't know the app means it is gone.
             if record is None:
                 raise ServiceError(f"{app_id} isn't installed") from None
+        except supervisor.SupervisorDisabled:
+            if record is None:
+                raise ServiceError(f"{app_id} isn't installed") from None
+            raise  # no app manager to ask: the container may still run, so nothing local is deleted
     if record is not None:
-        from hub import guest_access
-
-        with transaction.atomic():
-            # Anything connected meanwhile can't be (adding and connecting take this app's lease); a
-            # Keep for whatever is left is the safe default.
-            bindings.unbind_all(record, bindings.Binding.UNINSTALL)
-            guest_access.on_uninstall(app_id)
-            bindings.release(record)
-            record.delete()  # its credential generations stay issued: a reinstall draws a new one
+        finish_local_uninstall(record)
     result = dict(result or {})
     result["appliances"] = summary
     return result
+
+def finish_local_uninstall(record):
+    """The hub's half of an uninstall, once the app manager confirmed the app is gone (or it never had a
+    container): the install's connections end (a Keep for whatever is left), its guest access and
+    credential reservations go, and its row. One transaction. The caller holds the app's lease, the
+    history fence of its bound appliances and ``leases.fence()``."""
+    from appliances import bindings
+    from hub import guest_access
+
+    with transaction.atomic():
+        # Anything connected meanwhile can't be (adding and connecting take this app's lease); a
+        # Keep for whatever is left is the safe default.
+        bindings.unbind_all(record, bindings.Binding.UNINSTALL)
+        guest_access.on_uninstall(record.app_id)
+        bindings.release(record)
+        record.delete()  # its credential generations stay issued: a reinstall draws a new one
+
 
 TOKEN_RESENDS = 3
 # While a change is pending the hub accepts the previous token as well as the

@@ -9,14 +9,16 @@ PROTECT and bindings outlive their install). The order, every time:
    (``appliances.bindings``). The permission to delete history (``remove_confirmed_at``) is given at
    once for "Delete appliance", and for an uninstall's "Remove them" only after the supervisor
    confirmed the app is gone (:func:`confirm`; a refused uninstall cancels it: :func:`cancel_prepared`);
-2. then, in one hub transaction holding the appliance row (identified by its pk, never by a key that
-   could be reused): delete its history under the key's exclusive history fence (every process's
-   writers wait for it and then see the removal: ``appliance_history.store``), its ESPHome key in
-   the vault, and the row (mapping, values, incidents, deliveries cascade).
+2. then its history, in a history transaction of its own committed before anything else
+   (``appliance_history.store.forget``, under the key's exclusive fence: every process's writers
+   either committed before it or see the committed intent and write nothing);
+3. then, in one hub transaction holding the appliance row (identified by its pk, never by a key that
+   could be reused): its ESPHome key in the vault and the row (mapping, values, incidents, deliveries
+   cascade).
 
-The key stays taken until the row is gone, so no new appliance can reuse it while its old history is
-deleted. Each step is idempotent: :func:`finish_pending` (worker housekeeping) retries what failed
-partway, and concurrent finishers (two processes, a retry and the worker) remove it once.
+The key stays taken until the row is gone, which is only after its history purge has committed, so no
+new appliance can reuse it while old history under it may exist. Each step is idempotent:
+:func:`finish_pending` (worker housekeeping) retries what failed partway, and concurrent finishers (two processes, a retry and the worker) remove it once.
 """
 import logging
 import threading
@@ -133,14 +135,17 @@ def prepared(pks=None):
 def resolve_prepared(pks=None):
     """Worker housekeeping (and "Retry now"): decide prepared removals whose uninstall was interrupted.
 
-    Per appliance, the connector install its last binding named: its row gone (the uninstall
-    finished) confirms it. Otherwise, under that app's lease (busy: an uninstall is still running, so
-    it is skipped), the supervisor is asked: it doesn't know the app (the container is gone) confirms;
-    it still runs it, or the install isn't a container, cancels (the uninstall didn't happen); no
+    Per appliance, the app its last binding named, under that app's lease (busy: an uninstall is still
+    running, so it is skipped). Only the configured app manager saying it doesn't know the app confirms
+    (history may go); when the hub's install row is still there, the hub's half of the uninstall
+    (``services.finish_local_uninstall``) is finished first. Nothing else confirms: no app manager to ask
+    (``SupervisorDisabled``), an install that isn't a container, or a missing row alone. The app
+    manager still has it, or there is no app manager or app to ask: cancelled (kept, no connector). No
     answer leaves it prepared. Never raises. Returns ``(confirmed pks, cancelled keys)``."""
-    from broker import leases, supervisor
+    from broker import leases, services, supervisor
     from broker.models import AppInstall
 
+    from . import bindings
     from .models import Binding
 
     confirmed, cancelled = [], []
@@ -148,21 +153,27 @@ def resolve_prepared(pks=None):
         last = Binding.objects.filter(appliance=a).order_by("-since", "-pk").values_list("install_id", "app_id").first()
         install_id, app_id = last if last else (None, "")
         try:
-            if install_id is None or not AppInstall.objects.filter(pk=install_id).exists():
-                confirmed += confirm([a.pk])
+            if not app_id:
+                cancelled += cancel_prepared([a.pk])  # nothing to ask: keep it
                 continue
             with leases.held(app_id, "resolve"):
-                row = AppInstall.objects.filter(pk=install_id).first()
-                if row is None:
-                    confirmed += confirm([a.pk])
-                    continue
-                if not row.is_container or not supervisor.enabled():
+                row = AppInstall.objects.filter(pk=install_id).first() if install_id is not None else None
+                if row is not None and not row.is_container:
                     cancelled += cancel_prepared([a.pk])
                     continue
                 try:
                     supervisor.get_app(app_id)
                 except supervisor.NotFound:
+                    if row is not None:
+                        keys = list(bindings.bound_to(row).values_list("key", flat=True))
+                        with bindings.history_fence(keys), leases.fence():
+                            row = AppInstall.objects.filter(pk=install_id).first()
+                            if row is not None:
+                                services.finish_local_uninstall(row)
                     confirmed += confirm([a.pk])
+                    continue
+                except supervisor.SupervisorDisabled:
+                    cancelled += cancel_prepared([a.pk])  # no app manager: not a confirmation; keep it
                     continue
                 except supervisor.SupervisorError as exc:
                     log.info("appliances: %s: removal still prepared (%s)", a.key, exc)
@@ -180,7 +191,6 @@ def _finish(pk):
     finisher removed it). Raises :class:`NotRemoved`."""
     from hub_settings import vault
 
-    from . import bindings
     from .models import Mapping
 
     key = Appliance.objects.filter(pk=pk).values_list("key", flat=True).first()
@@ -188,20 +198,28 @@ def _finish(pk):
         with _tries_lock:
             _tries.pop(pk, None)
         return False
-    # The key's exclusive history fence before the row lock (the order every connector change uses).
-    with bindings.history_fence([key]), transaction.atomic():
+    if not Appliance.objects.filter(pk=pk, remove_requested_at__isnull=False,
+                                    remove_confirmed_at__isnull=False).exists():
+        with _tries_lock:
+            _tries.pop(pk, None)
+        return False
+    # 1. Its history, committed on its own (store.forget: under the key's exclusive fence, and never
+    #    inside another transaction). Writers in every process see the committed intent and write
+    #    nothing more for it. Until this has committed the row stays, and with it the key: a new
+    #    appliance can't take the key while old history under it may still exist.
+    try:
+        store.forget(key)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("appliances: removing %s: history didn't answer: %s", key, exc)
+        raise NotRemoved(HISTORY_FAILED, key) from exc
+    # 2. The row (mapping, values, incidents, deliveries cascade) and its ESPHome key: the key is free.
+    with transaction.atomic():
         locked = (Appliance.objects.select_for_update()
                   .filter(pk=pk, remove_requested_at__isnull=False, remove_confirmed_at__isnull=False).first())
         if locked is None:
             with _tries_lock:
                 _tries.pop(pk, None)
             return False
-        key = locked.key
-        try:
-            store.forget(key)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("appliances: removing %s: history didn't answer: %s", key, exc)
-            raise NotRemoved(HISTORY_FAILED, key) from exc
         try:
             secret = Mapping.objects.filter(appliance_id=pk).values_list("esphome_key_secret", flat=True).first()
             if secret:

@@ -44,6 +44,10 @@ def _lock(appliance_id, ticket):
         raise Stale(f"{locked.key}: its connector's running image isn't admitted")
     if ticket is not None and tuple(ticket) != tuple(now):
         raise Stale(f"{locked.key}: its connector or mapping changed")
+    # The rows match; the build that produced this must also still be the one running, the supervisor
+    # asked now (it may have swapped it after answering, before this commit).
+    if not bindings.live(now[2], now[4]):
+        raise Stale(f"{locked.key}: its connector's running image changed")
     return locked, now
 
 

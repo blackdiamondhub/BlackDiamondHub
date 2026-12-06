@@ -8,7 +8,7 @@ from unittest import mock
 from bdh_sdk import appliances as ap
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.db import connection
+from django.db import connection, transaction
 from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 
@@ -294,12 +294,12 @@ class SummaryTests(_Fixture, TestCase):
     def message(self):
         return outbox.summary_text(outbox.summary_appliances())
 
-    def test_no_connector_is_one_line_and_not_counted(self):
+    def test_no_connector_is_left_out_and_not_counted(self):
         pump = appliance(self.install, key="hp1", name="Heat pump")
         Appliance.objects.filter(pk=pump.pk).update(verdict="offline", headline="Offline")
         bindings.end(pump, Binding.UNINSTALL)
         _, text = self.message()
-        self.assertEqual(text.splitlines(), ["All 1 appliance good.", "Heat pump has no connector."])
+        self.assertEqual(text.splitlines(), ["All 1 appliance good."])
 
     def test_a_mixed_summary_leaves_out_everything_about_an_appliance_with_no_connector(self):
         pump = appliance(self.install, key="hp1", name="Heat pump")
@@ -311,7 +311,21 @@ class SummaryTests(_Fixture, TestCase):
         self.assertNotIn("Offline", text)
         self.assertNotIn("Filter due.", text)
         self.assertNotIn("2 appliances", text)
-        self.assertEqual([ln for ln in text.splitlines() if "Heat pump" in ln], ["Heat pump has no connector."])
+        self.assertNotIn("Heat pump", text, "a mixed summary doesn't name an appliance with no connector")
+        self.assertNotIn("no connector", text)
+
+    def test_a_mixed_summary_as_sent(self):
+        """The rendered push of a mixed week: a connected appliance with news, one with no connector."""
+        pump = appliance(self.install, key="hp1", name="Heat pump")
+        Appliance.objects.filter(pk=pump.pk).update(verdict="offline", headline="Offline")
+        Appliance.objects.filter(pk=self.heater.pk).update(verdict="check", headline="Tank is cool")
+        bindings.end(pump, Binding.UNINSTALL)
+        outbox.weekly_summary(self.sunday)
+        sender = mock.Mock(return_value=OK)
+        self.assertEqual(outbox.run_due(self.sunday, sender), 1)
+        title, message = sender.call_args[0][:2]
+        print(f"\n--- mixed weekly summary as sent ---\n{title}\n{message}\n---")
+        self.assertEqual((title, message), ("Weekly appliance summary", "Water heater: Tank is cool"))
 
     def test_appliances_being_removed_are_left_out(self):
         pump = appliance(self.install, key="hp1", name="Heat pump")
@@ -327,7 +341,7 @@ class SummaryTests(_Fixture, TestCase):
         bindings.end(pump, Binding.UNINSTALL)
         sender = mock.Mock(return_value=OK)
         outbox.run_due(self.sunday, sender)
-        self.assertEqual(sender.call_args[0][1], "All 1 appliance good.\nHeat pump has no connector.")
+        self.assertEqual(sender.call_args[0][1], "All 1 appliance good.")
 
     def test_only_appliances_with_no_connector_left_cancels_the_summary(self):
         d = outbox.weekly_summary(self.sunday)
@@ -392,6 +406,75 @@ class InFlightTests(_Fixture, TransactionTestCase):
         outbox.run_due(self.now + timedelta(days=2), sender)
         outbox.reminders(self.now + timedelta(days=2))
         self.assertEqual(len(calls), 1)
+
+    def hold_the_appliance(self, held_for, locked):
+        """Another connection holds the appliance row (an apply, an unbind) for ``held_for`` seconds."""
+        import time
+
+        def run():
+            try:
+                with transaction.atomic():
+                    Appliance.objects.select_for_update().filter(pk=self.heater.pk).exists()
+                    locked.set()
+                    time.sleep(held_for)
+            finally:
+                connection.close()
+
+        t = threading.Thread(target=run)
+        t.start()
+        self.addCleanup(t.join, 10)
+        return t
+
+    def test_a_hand_off_that_waited_past_its_claim_is_not_sent(self):
+        """The clock is read once the locks are held: a reservation that expired while the hand-off
+        waited for the appliance row isn't sent, and costs no attempt."""
+        d = self.queued()
+        real = outbox._claim
+        locked = threading.Event()
+
+        def claim_then_contended(pk, clock):
+            row = real(pk, clock)
+            self.hold_the_appliance(1.5, locked)
+            self.assertTrue(locked.wait(10))
+            return row
+
+        sender = mock.Mock(return_value=OK)
+        with mock.patch.object(outbox, "CLAIM_TTL", timedelta(seconds=1)), \
+                mock.patch.object(outbox, "_claim", claim_then_contended):
+            self.assertEqual(outbox.run_due(sender=sender, clock=timezone.now), 0)
+        sender.assert_not_called()
+        d.refresh_from_db()
+        self.assertEqual((d.status, d.attempts, d.handed_at), (SENDING, 0, None))
+        outbox.recover(timezone.now())
+        d.refresh_from_db()
+        self.assertEqual((d.status, d.attempts), (PENDING, 0))
+
+    def test_a_result_that_waited_for_the_locks_takes_the_time_it_was_written(self):
+        d = self.queued()
+        locked, released = threading.Event(), []
+
+        def sender(*args):
+            t = self.hold_the_appliance(1.0, locked)
+            self.assertTrue(locked.wait(10))
+            self.addCleanup(lambda: released.append(t))
+            return OK
+
+        before = timezone.now()
+        self.assertEqual(outbox.run_due(sender=sender, clock=timezone.now), 1)
+        d.refresh_from_db()
+        self.assertEqual(d.status, DELIVERED)
+        self.assertGreaterEqual((d.delivered_at - before).total_seconds(), 1.0,
+                                "the result's time was read after the wait for the appliance row")
+
+    def test_a_claim_that_waited_for_the_locks_expires_from_when_it_got_them(self):
+        d = self.queued()
+        locked = threading.Event()
+        self.hold_the_appliance(1.0, locked)
+        self.assertTrue(locked.wait(10))
+        before = timezone.now()
+        claim = outbox._claim(d.pk, timezone.now)
+        self.assertIsNotNone(claim)
+        self.assertGreaterEqual((claim.claim_until - before - outbox.CLAIM_TTL).total_seconds(), 0.9)
 
     def test_two_runs_at_once_send_each_push_once(self):
         self.queued()

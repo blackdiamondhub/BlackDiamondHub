@@ -412,14 +412,27 @@ def _follow_owners(live):
             _state.key_pk[key] = pk
 
 
+def _in_transaction():
+    """Whether a history transaction is open here (not counting a test case's own)."""
+    conn = connections[ALIAS]
+    return any(not getattr(a, "_from_testcase", False) for a in conn.atomic_blocks)
+
+
 def forget(appliance_key):
     """Delete all of ``appliance_key``'s history, stored and buffered. Raises if the database is unreachable.
 
     The database goes first, under the key's exclusive fence (:func:`_fence`): a writer in any process
     either committed before (its rows go too) or runs after and sees the removal. When the database
-    can't be reached nothing is purged. The caller has persisted the removal (``appliances.remove``)."""
+    can't be reached nothing is purged. The caller has persisted the removal (``appliances.remove``).
+
+    Its own history transaction, committed before it returns (a failure to commit raises): never inside
+    another one, whose commit could fail after the caller went on (:func:`exclusive` only logs that),
+    so it refuses to run in one. Locks: the flush lock, then the key's fence, the order :func:`flush`
+    takes them in."""
     from .models import Event, Series
 
+    if configured() and _in_transaction():
+        raise RuntimeError("history: forget() must commit on its own, not inside another transaction")
     with _state.flush_lock:
         if configured():
             with transaction.atomic(using=ALIAS):
@@ -546,25 +559,30 @@ def retention(now=None):
 def heartbeats(now=None):
     """Re-record unchanged current values of appliances whose source is alive, every :data:`HEARTBEAT`.
 
-    Only appliances with a connector. Each row carries the appliance's ticket (binding, install, image
-    and mapping version, one snapshot) and isn't checked here: :func:`flush` writes it only if that
-    ticket still holds under the fence a connector or mapping change takes (:func:`exclusive`)."""
+    Only appliances with a connector. Liveness, source, mapping version and the appliance's ticket
+    (binding, install, image and mapping version) come from ONE query, so a heartbeat never pairs one
+    connector's liveness with another's ticket. The ticket isn't checked here: :func:`flush` writes the
+    row only if it still holds under the fence a connector or mapping change takes (:func:`exclusive`)."""
     from appliances import bindings
-    from appliances.models import CurrentValue, Mapping
+    from appliances.models import CurrentValue
 
     now = now or time.time()
-    alive = {m.appliance_id: m for m in Mapping.objects.filter(bindings.active_for("appliance_id"),
-                                                               approved_at__isnull=False, version__gt=0,
-                                                               alive_at__gte=now - ALIVE_WITHIN,
-                                                               appliance__remove_requested_at__isnull=True)
-             .exclude(source="")
-             .select_related("appliance")}
+    rows = (bindings._tickets("appliance__key", "appliance__type", "appliance__mapping__source")
+            .filter(appliance__mapping__approved_at__isnull=False, appliance__mapping__version__gt=0,
+                    appliance__mapping__alive_at__gte=now - ALIVE_WITHIN)
+            .exclude(appliance__mapping__source=""))
+    alive = {}
+    for row in rows:
+        held = bindings._to_ticket(row)
+        key, type_id, source = row[8:11]
+        if held.binding is None or held.image is None:
+            continue
+        alive[held.appliance] = (key, type_id, source, held)
     by_appliance = {}
     for cv in CurrentValue.objects.filter(appliance_id__in=list(alive)):
         by_appliance.setdefault(cv.appliance_id, {})[cv.sensor] = cv.value
     for pk, values in by_appliance.items():
-        m = alive[pk]
-        key = m.appliance.key
+        key, type_id, source, held = alive[pk]
         due = {}
         for s, v in values.items():
             last = _state.last.get((key, s))
@@ -573,10 +591,7 @@ def heartbeats(now=None):
                 due[s] = v
         if not due:
             continue
-        held = bindings.ticket(pk)
-        if held.binding is None or held.image is None or held.version != m.version:
-            continue
-        ingest(key, due, now, m.source, units=units_for(m.appliance.type), mapping_version=m.version,
+        ingest(key, due, now, source, units=units_for(type_id), mapping_version=held.version,
                appliance_pk=pk, ticket=held)
 
 
