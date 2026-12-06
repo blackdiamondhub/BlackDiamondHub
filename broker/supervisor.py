@@ -79,6 +79,12 @@ class SupervisorNoReply(SupervisorUnavailable):
     (a read timeout, a dropped connection): whether it acted isn't known."""
 
 
+class OpReplayed(SupervisorNoReply):
+    """409 ``op_replayed``: the supervisor received this operation before. Never a refusal: what became of
+    it is the ORIGINAL request's outcome, looked up with :func:`settle_op` (so, like a lost reply, it may
+    have been taken)."""
+
+
 class NotFound(SupervisorError):
     def app_gone(self, app_id):
         """Whether this 404 is the supervisor saying it doesn't know ``app_id``: only the explicit body
@@ -167,7 +173,10 @@ def _result(resp, text=False):
         raise SupervisorError(f"supervisor refused the token (HTTP {resp.status_code})", resp.status_code,
                               _body(resp))
     cls = {404: NotFound, 409: Conflict, 422: Invalid}.get(resp.status_code, SupervisorError)
-    raise cls(_detail(resp), resp.status_code, _body(resp))
+    body = _body(resp)
+    if resp.status_code == 409 and isinstance(body, dict) and body.get("kind") == "op_replayed":
+        cls = OpReplayed
+    raise cls(_detail(resp), resp.status_code, body)
 
 
 def _sync_client(timeout):
@@ -336,8 +345,7 @@ def put_app(app_id, *, version, token, slot, network, allow_lan=False, time_zone
         body = {"version": version, "token": token, "slot": slot, "network": network,
                 "allow_lan": bool(allow_lan), "time_zone": time_zone, "hub_brand": hub_brand or {},
                 "mode": mode, "expect_image": expect_image, "generation": int(generation), "hub_builds": True}
-        if op:
-            body["op"] = op
+        _with_op(body, op, mode != SETTINGS, app_id)
         if auto_update is not None:
             body["auto_update"] = bool(auto_update)
         try:
@@ -359,6 +367,7 @@ def put_app(app_id, *, version, token, slot, network, allow_lan=False, time_zone
         # to either supervisor (mode install, auto_update kept as stored).
         if mode == REBUILD:
             raise Unsupported("the supervisor is too old for this")
+        _unsent(op)
         return request("PUT", f"/apps/{app_id}", json=legacy)
     body = {**legacy, "time_zone": time_zone, "mode": mode}
     if auto_update is not None:
@@ -370,11 +379,10 @@ def put_app(app_id, *, version, token, slot, network, allow_lan=False, time_zone
             body["generation"] = int(generation)
         if hub_builds is not None:
             body["hub_builds"] = bool(hub_builds)
-        if op and can_pair(PAIRED_CONNECTORS):
-            body["op"] = op
     else:
         if mode == REBUILD and expect_image:
             body["expect_image"] = expect_image
+    _with_op(body, op, mode != SETTINGS, app_id)
     try:
         return request("PUT", f"/apps/{app_id}", json=body,
                        timeout=START_TIMEOUT if mode == REBUILD else TIMEOUT)
@@ -385,6 +393,7 @@ def put_app(app_id, *, version, token, slot, network, allow_lan=False, time_zone
         if mode == REBUILD or capabilities(fresh=True) != OLD:
             raise
         log.info("%s: the supervisor is older than the hub thought; sending a plain PUT", app_id)
+        _unsent(op)  # refused (422) before anything ran; the plain PUT carries none
         return request("PUT", f"/apps/{app_id}", json=legacy)
 
 
@@ -405,6 +414,34 @@ OP_POLL = 2.0
 
 def new_op():
     return uuid.uuid4().hex
+
+
+def _unsent(op):
+    """``op`` goes with no request (an older supervisor gets a body without one): off the journal."""
+    from . import oplog
+
+    oplog.finish(op)
+
+
+def _with_op(body, op, image_changing, app_id):
+    """Put operation ``op`` in a request ``body`` for a supervisor that keeps outcomes. THE enforcement
+    point of the journal (``broker.oplog``): an image-changing request is sent with an operation the hub
+    has on record (committed before the send, so a restarted hub can settle it), or not at all
+    (:class:`NotSent`). An operation a supervisor that keeps no outcomes is never sent has nothing to
+    settle: it comes off the journal."""
+    from . import oplog
+
+    if not image_changing:
+        if op and can_pair(PAIRED_CONNECTORS):
+            body["op"] = op
+        return
+    if not can_pair(PAIRED_CONNECTORS):
+        oplog.finish(op)
+        return
+    if not oplog.journaled(op):
+        raise NotSent(f"{app_id}: an image-changing request goes only with an operation on the hub's "
+                      f"journal; nothing was sent")
+    body["op"] = op
 
 
 def _op_outcome(reply, op):
@@ -477,8 +514,7 @@ def rollback(app_id, *, expect_image, token, generation, op=None):
     if not generation:
         raise Unpaired(f"{app_id}: no generation for the build it goes back to; nothing was sent")
     body = {"expect_image": expect_image, "token": token, "generation": int(generation)}
-    if op and can_pair(PAIRED_CONNECTORS):
-        body["op"] = op
+    _with_op(body, op, True, app_id)
     return request("POST", f"/apps/{app_id}/rollback", json=body, timeout=START_TIMEOUT)
 
 

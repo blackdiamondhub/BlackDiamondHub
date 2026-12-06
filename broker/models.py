@@ -289,6 +289,24 @@ class AdmittedBuild(models.Model):
         return None
 
 
+class PendingOp(models.Model):
+    """The hub's journal of image-changing supervisor requests whose outcome isn't final yet (hub M2).
+
+    Written and committed BEFORE the request is sent (``broker.oplog.begin``, never inside a transaction),
+    so it survives a hub restart; deleted once the outcome is final: the reply came, or the supervisor's
+    record of the operation says ``applied``, ``refused`` or ``dead``. Anything that re-pairs an app's token
+    or rolls it back first settles every row of that app (``broker.oplog.settle``) and holds while one
+    can't be settled: a request still on its way could otherwise land after the hub re-paired. No foreign
+    key: the previous hub image, which doesn't know this table, runs unchanged on this schema."""
+
+    app_id = models.CharField(max_length=64, db_index=True)
+    op = models.CharField(max_length=64, unique=True)
+    kind = models.CharField(max_length=16)
+    image = models.CharField(max_length=300, blank=True, default="")
+    generation = models.PositiveIntegerField(null=True, blank=True)
+    created = models.DateTimeField(auto_now_add=True)
+
+
 class AppSubscription(models.Model):
     """What an app last asked the hub to deliver to it, so a hub restart doesn't
     lose it. ``kind`` is ``events`` (``payload`` = the pattern list) for now;

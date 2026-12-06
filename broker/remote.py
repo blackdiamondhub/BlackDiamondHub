@@ -499,6 +499,29 @@ def running_image(install, any_version=False):
     return guest_access.running_image(view, None if any_version else install.version)
 
 
+def running_build(install):
+    """``(image, version)`` the supervisor runs for ``install`` right now, whatever version the hub's row
+    says, both read from one view (a re-pair puts the token and the row's version on what runs, hub M2);
+    ``(None, None)`` when that can't be told (as :func:`running_image`), ``("", "")`` for an app the
+    supervisor doesn't run."""
+    from hub import guest_access
+
+    from . import supervisor
+
+    if not getattr(install, "is_container", False):
+        return "", ""
+    if not supervisor.enabled():
+        return None, None
+    try:
+        view = supervisor.get_app(install.app_id)
+    except supervisor.SupervisorError as exc:
+        log.info("%s: build not verified: %s", install.app_id, exc)
+        return None, None
+    image = guest_access.running_image(view, None)
+    version = view.get("installed_version") if image else None
+    return (image, version) if image and version else (None, None)
+
+
 def fetch_manifest(install, timeout=MANIFEST_TIMEOUT, wake=True, attempt=None):
     """Fetch and save ``install``'s manifest; returns it (raises RemoteError).
 

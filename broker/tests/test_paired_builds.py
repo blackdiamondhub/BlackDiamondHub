@@ -14,9 +14,10 @@ from unittest.mock import patch
 import httpx
 from appliances import bindings
 from django.core.management import call_command
+from django.db import transaction
 
-from broker import catalog, leases, services, supervisor, tokens
-from broker.models import AdmittedBuild, AppInstall, AppLease, AuditEntry, IssuedGeneration
+from broker import catalog, leases, oplog, remote, services, supervisor, tokens
+from broker.models import AdmittedBuild, AppInstall, AppLease, AuditEntry, IssuedGeneration, PendingOp
 
 from .base import G, make_install, manifest
 from .test_rebuilds import IMG_A, IMG_B, IMG_C, NewSupervisor, RebuildTestCase
@@ -43,7 +44,8 @@ class PairedSupervisor(NewSupervisor):
         self.rollback_reply = None
         self.ops = {}                # op id -> outcome (bdh-supervisor keeps them >= 24 h)
         self.ops_route = True        # False: GET /ops/... is a generic 404 (cannot be asked)
-        self.held_request = None     # the "late" rollback, delivered by late()
+        self.held_request = None     # the "late" rollback or PUT, delivered by late()
+        self.hold_put = False        # the next install/rebuild PUT's reply is lost and the request is late
         self.stage = None            # a pending stage's version: a version PUT for another -> 409 stage_pending
 
     def _seen(self, route, app_id, body):
@@ -77,13 +79,17 @@ class PairedSupervisor(NewSupervisor):
                 raise httpx.ReadTimeout("reply lost; the request is still on its way", request=request)
             return self._op(request, self._rollback)
         if method == "PUT" and len(parts) == 2 and parts[0] == "apps":
+            if (self.hold_put and self.held_request is None
+                    and json.loads(request.content).get("mode", "install") in ("install", "rebuild")):
+                self.hold_put, self.held_request = False, request
+                raise httpx.ReadTimeout("reply lost; the request is still on its way", request=request)
             return self._op(request, self._put)
         return super().__call__(request)
 
     def late(self):
-        """The held rollback arrives now (after the hub gave up on it)."""
+        """The held rollback or PUT arrives now (after the hub gave up on it)."""
         request, self.held_request = self.held_request, None
-        return self._op(request, self._rollback)
+        return self._op(request, self._put if request.method == "PUT" else self._rollback)
 
     def _op(self, request, handle):
         """bdh-supervisor's operation record: a dead or seen op is refused; the outcome is kept."""
@@ -1008,7 +1014,8 @@ class CrashBetweenSaveAndPutTests(PairedTestCase):
 
     def crashed(self):
         self.connector(image=IMG_A)
-        AppInstall.objects.filter(app_id="hello").update(version="1.1.0")
+        # verified against A (its manifest), then the crash: the row took 1.1.0 and B's mint, no PUT
+        AppInstall.objects.filter(app_id="hello").update(version="1.1.0", manifest_image=IMG_A)
         with leases.fence():
             row = services._lock_identity(self.row().pk)
             tokens.switch_generation(row, tokens.next_generation("hello", row.generation, image=IMG_B))
@@ -1022,15 +1029,164 @@ class CrashBetweenSaveAndPutTests(PairedTestCase):
         self.assertEqual(self.state(), (G(1), None, False))
         self.assertEqual(self.sup.apps["hello"]["token"], tokens.token_for(self.row()))
 
+    def test_the_row_takes_the_running_version_with_the_token(self):
+        """The re-pair puts the row's version on what runs too (one transaction with the token), so the
+        build is admitted again: ``admitted_now`` names A, as an appliance dispatch needs."""
+        self.crashed()
+        self.assertIsNone(bindings.admitted_now(self.row()))  # crashed: 1.1.0 on record, A runs: held
+        services.backfill_auto_update()
+        row = self.row()
+        self.assertEqual(row.version, "1.0.0")
+        self.assertEqual(bindings.admitted_now(row), IMG_A)
+        self.assertTrue(AuditEntry.objects.filter(app_id="hello", op="apps.version",
+                                                  detail__contains="1.1.0 → 1.0.0").exists())
+
+    def test_a_row_ahead_whose_token_already_matches_is_reconciled_too(self):
+        self.connector(image=IMG_A)
+        AppInstall.objects.filter(app_id="hello").update(version="1.1.0")
+        self.assertFalse(services._rebase_token(self.row()))  # nothing re-paired ...
+        self.assertEqual(self.row().version, "1.0.0")         # ... but the row is on what runs
+
     def test_negative_control_the_version_filter_holds_it_forever(self):
         self.crashed()
-        from broker import remote
+        real = remote.running_build
 
-        real = remote.running_image
-        with patch.object(remote, "running_image", lambda install, any_version=False: real(install)):
+        def filtered(install):  # what runs only if it is the row's version (1.1.0: never)
+            image, ver = real(install)
+            return (image, ver) if ver == install.version else (None, None)
+
+        with patch.object(remote, "running_build", filtered):
             services.backfill_auto_update()
         self.assertEqual(self.state(), (G(2), G(1), True))  # the bug: B's token stays pending, A held
+        self.assertEqual(self.row().version, "1.1.0")
         self.assertTrue(AuditEntry.objects.filter(app_id="hello", op="apps.pairing").exists())
+
+    def test_negative_control_without_the_version_reconcile_dispatch_stays_held(self):
+        self.crashed()
+        # Re-pair the token only (the round-25 behaviour): the row stays ahead and the build unadmitted.
+        with leases.fence():
+            row = services._lock_identity(self.row().pk)
+            tokens.switch_generation(row, row.previous_generation, pending=False)
+        self.assertEqual(self.row().version, "1.1.0")
+        self.assertIsNone(bindings.admitted_now(self.row()))  # the bug: A runs and is never dispatched to
+
+
+class Crash(BaseException):
+    """The hub process dies here (nothing after it runs: no except, no settle)."""
+
+
+class OpJournalTests(PairedTestCase):
+    """The op fence survives a hub restart: every image-changing request is on the hub's journal
+    (``PendingOp``, committed) before it is sent, and anything that re-pairs the app's token settles
+    every outstanding operation first (asked; marked dead if never seen), holding while one can't be.
+    So a request still on its way when the hub died is refused when it arrives, and the token stays
+    paired with the build that runs."""
+
+    publish_from = RollbackProofTests.publish_from
+
+    def rebuild_lost_then_crash(self):
+        """A rebuild to B is sent; its reply is lost while the request itself is still on its way; the
+        hub dies before it settles anything (no tombstone). Then the hub restarts (its lease is gone)."""
+        self.publish(version("1.0.0", image=IMG_B))
+        self.connector(image=IMG_A)
+        self.sup.offer(image=IMG_B)
+        self.sup.hold_put = True
+        with patch.object(services, "_not_taken", side_effect=Crash), self.assertRaises(Crash):
+            services.update_build("hello")
+        AppLease.objects.all().delete()  # restart
+        self.assertEqual(list(PendingOp.objects.values_list("app_id", "kind", "image")), [("hello", "rebuild", IMG_B)])
+        self.assertEqual(self.state(), (G(2), G(1), True))  # B's mint pending; A runs
+        self.assertEqual(self.sup.ops, {})  # the supervisor never saw it (yet)
+
+    def test_a_restart_before_the_tombstone_and_a_sync_that_overtakes_the_late_put(self):
+        self.rebuild_lost_then_crash()
+        op = PendingOp.objects.get().op
+        self.assertEqual(services.backfill_auto_update(), ["hello"])  # B's token refused, re-paired to A
+        self.assertEqual(self.sup.ops[op], "dead")  # settled first: never seen, marked dead
+        self.assertFalse(PendingOp.objects.exists())
+        late = self.sup.late()
+        self.assertEqual((late.status_code, late.json()["kind"]), (409, "op_dead"))
+        self.assertEqual(self.sup.state["hello"]["image"], IMG_A)
+        row = self.row()
+        self.assertEqual(self.state(), (G(1), None, False))
+        self.assertEqual(tokens.image_of("hello", row.generation), IMG_A)
+        self.assertEqual(self.sup.apps["hello"]["token"], tokens.token_for(row))
+
+    def test_negative_control_a_rebase_that_doesnt_settle_lets_the_late_put_land(self):
+        self.rebuild_lost_then_crash()
+        with patch.object(oplog, "settle", lambda app_id: True):
+            services.backfill_auto_update()
+        self.assertEqual(self.state(), (G(1), None, False))  # re-paired to A ...
+        self.assertEqual(self.sup.late().status_code, 202)   # ... and then B lands anyway
+        self.assertEqual(self.sup.state["hello"]["image"], IMG_B)
+        self.assertNotEqual(tokens.image_of("hello", self.row().generation), IMG_B)  # the bug: B with A's token
+
+    def test_a_supervisor_that_cant_be_asked_holds(self):
+        self.rebuild_lost_then_crash()
+        self.sup.ops_route = False  # GET /ops: a generic 404 (can't be asked)
+        with patch.object(supervisor, "OP_POLL", 0):
+            self.assertEqual(services.backfill_auto_update(), [])
+        self.assertEqual(self.state(), (G(2), G(1), True))  # nothing re-paired
+        self.assertTrue(PendingOp.objects.exists())
+        self.assertTrue(AuditEntry.objects.filter(app_id="hello", op="apps.pairing").exists())
+        self.sup.ops_route = True
+        self.assertEqual(services.backfill_auto_update(), ["hello"])
+        self.assertFalse(PendingOp.objects.exists())
+        self.assertEqual(self.state(), (G(1), None, False))
+
+    def test_a_rollback_settles_first_and_holds_while_it_cant(self):
+        self.rebuild_lost_then_crash()
+        self.sup.state["hello"].update(previous_image=IMG_C, rollback_available=True)
+        self.sup.ops_route = False
+        with patch.object(supervisor, "OP_POLL", 0), self.assertRaises(services.OutcomeUnknown):
+            services.rollback("hello")
+        self.assertFalse([r for r in self.sup.requests if r.url.path.endswith("/rollback")])  # never sent
+        self.assertTrue(PendingOp.objects.filter(kind="rebuild").exists())
+
+    def test_an_applied_operation_is_settled_and_comes_off(self):
+        self.publish(version("1.0.0", image=IMG_B))
+        self.connector(image=IMG_A)
+        op = oplog.begin("hello", "rebuild", IMG_B, G(2))
+        self.sup.ops[op] = "applied"
+        self.assertTrue(oplog.settle("hello"))
+        self.assertFalse(PendingOp.objects.exists())
+
+    def test_every_finished_request_comes_off_the_journal(self):
+        RollbackProofTests.updated(self)
+        services.rollback("hello")
+        self.assertFalse(PendingOp.objects.exists())
+
+    def test_op_replayed_is_never_a_refusal(self):
+        """409 ``op_replayed``: the original request's outcome counts (here: applied)."""
+        self.connector(image=IMG_A)
+        op = oplog.begin("hello", "rebuild", IMG_B, G(1))
+        self.sup.ops[op] = "applied"
+        with self.assertRaises(supervisor.OpReplayed) as ctx:
+            services._send(self.row(), supervisor.INSTALL, expect_image=IMG_A, op=op)
+        exc = ctx.exception
+        self.assertIsInstance(exc, supervisor.SupervisorNoReply)
+        self.assertFalse(services._definitely_not_taken(exc))
+        self.assertIs(services._not_taken(exc, op, "hello"), False)  # applied: nothing undone
+        self.assertFalse(PendingOp.objects.exists())  # final: off the journal
+
+    def test_an_unjournaled_image_changing_request_is_never_sent(self):
+        self.connector(image=IMG_A)
+        before = len(self.sup.puts())
+        with self.assertRaises(supervisor.NotSent):
+            services._send(self.row(), supervisor.INSTALL, expect_image=IMG_A, op=supervisor.new_op())
+        with self.assertRaises(supervisor.NotSent):
+            services._send(self.row(), supervisor.INSTALL, expect_image=IMG_A)
+        self.assertEqual(len(self.sup.puts()), before)
+
+    def test_a_settings_write_needs_no_journal(self):
+        self.connector(image=IMG_A)
+        services._send(self.row(), supervisor.SETTINGS)
+        self.assertEqual(self.sup.puts()[-1]["mode"], "settings")
+
+    def test_begin_refuses_inside_a_transaction(self):
+        with transaction.atomic(), self.assertRaises(oplog.NotOutside):
+            oplog.begin("hello", "rebuild")
+        self.assertFalse(PendingOp.objects.exists())
 
 
 class UnpairedViewTests(PairedTestCase):
