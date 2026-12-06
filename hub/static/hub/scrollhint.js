@@ -117,7 +117,9 @@
     // or the whole gutter when that is narrower, down to MIN_GUTTER (the 24 px
     // chevron with 8 px either side).
     var GUTTER = 64, MIN_GUTTER = 40, INSET = 38, MIN_BAND = 32, PAD = 6;
-    var sides = new Map();  // scroller -> its latched gutter (gutter())
+    // Scroller -> its latched gutter (gutter()). Kept apart from the hint
+    // element: turning the hint off and on again keeps the side.
+    var sides = new WeakMap();
     // Phones: a row cut off by the screen edge is cue enough, and there is no room beside it.
     var PHONE = window.matchMedia ? window.matchMedia('(max-width: 600px)') : { matches: false };
 
@@ -274,8 +276,9 @@
     // {x: centre, w: width} or null. Latched: picked once per scroller, then
     // kept until its width (or the chevron's height) changes or the page
     // finishes loading, so scrolling and rescans (sticky content moving in and
-    // out of the band) can hide the chevron or fall back to the fade but never
-    // move it to the other side (#105). An empty scroller doesn't latch.
+    // out of the band) and turning the hint off and on can hide the chevron or
+    // fall back to the fade but never move it to the other side (#105). An
+    // empty scroller doesn't latch.
     function gutter(el, left, right, h) {
         var k = sides.get(el);
         if (k && Math.abs(k.left - left) < 1 && Math.abs(k.right - right) < 1 && k.h === h) return k.side;
@@ -394,7 +397,7 @@
         var want = innerScrollers(), page = pageScroller();
         if (page) want.push(page);
         hints.forEach(function (hint, el) {
-            if (want.indexOf(el) < 0 || !hint.isConnected) { hint.remove(); hints.delete(el); sides.delete(el); }
+            if (want.indexOf(el) < 0 || !hint.isConnected) { hint.remove(); hints.delete(el); }
         });
         want.forEach(function (el) { if (!hints.has(el)) hints.set(el, make(el)); });
         update();
@@ -404,7 +407,7 @@
     document.addEventListener('transitionend', schedule, true);
     window.addEventListener('resize', scan);
     // Late images and fonts move content: pick the sides again once loaded.
-    window.addEventListener('load', function () { sides.clear(); scan(); });
+    window.addEventListener('load', function () { sides = new WeakMap(); scan(); });
     document.addEventListener('visibilitychange', scan);
     if (document.readyState !== 'loading') scan();
     else document.addEventListener('DOMContentLoaded', scan);

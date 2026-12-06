@@ -628,7 +628,8 @@ box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;
     def test_scrolling_and_rescans_never_move_the_chevron_to_the_other_side(self):
         # #105 review: the side is picked once per page and width. The sticky
         # button takes the right gutter at the top, so the chevron starts on
-        # the left; once the button has scrolled away, a rescan keeps it there.
+        # the left; once the button has scrolled away, a rescan (or turning
+        # the hint off and on) keeps it there.
         b = self.browser
         b.execute_script(self.STICKY)
         self.frames(3)
@@ -658,6 +659,15 @@ box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;
         self.assertLess(b.execute_script(
             "return document.querySelector('.sh-block').getBoundingClientRect().bottom"),
             b.execute_script("return innerHeight") - 200, "the button has scrolled up out of the band")
+        # #105 review: turning the hint off and on again (a rescan each way)
+        # keeps the side; the latch outlives the hint element.
+        b.execute_script("document.body.setAttribute('data-scroll-hint', 'off'); window.hubScrollHint.refresh()")
+        self.frames(3)
+        self.assertEqual(b.execute_script("return document.querySelectorAll('.hub-scroll-hint').length"), 0)
+        b.execute_script("document.body.removeAttribute('data-scroll-hint'); window.hubScrollHint.refresh()")
+        self.frames(3)
+        again = side("off and on again at 1200")
+        self.assertTrue(again["on"] and again["gutter"], again)
         b.execute_script("window.scrollTo({top: 0, behavior: 'instant'})")
         self.frames()
         self.assertEqual(b.execute_script("return Math.round(scrollY)"), 0)
