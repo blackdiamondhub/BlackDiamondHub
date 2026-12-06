@@ -10,6 +10,7 @@ import json
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 from django.db import connection
@@ -912,3 +913,82 @@ class BackoffAskCountTests(RequestPathDeadlineTests):
                     if isinstance(call, ast.Call):
                         name = getattr(call.func, "attr", None) or getattr(call.func, "id", None)
                         self.assertNotEqual(name, "_bounded", f"{module.__name__}.{node.name} skips _ask")
+
+
+# --- 14. a local condition is never a supervisor outage -----------------------------------
+
+class LocalDeadlineTests(BoundBase):
+    """The caller's own deadline running out (before the ask, or while it
+    waits for a free worker) says nothing about the supervisor: that RPC
+    fails closed, with no backoff and no stand-in view, and the next lookup
+    (any app) still asks the supervisor fresh."""
+
+    def gets_now(self):
+        return sum(1 for r in self.sup.requests if r.method == "GET")
+
+    def installed(self, *perms):
+        self.publish(v("1.0.0", *(perms or (KITCHEN,))))
+        services.install("hello")
+        return token_for(self.record())
+
+    def test_an_expired_deadline_with_a_healthy_supervisor_starts_no_backoff(self):
+        self.installed()
+        self.assertIsNotNone(supervisor.running_view("hello"))  # a last good view exists
+        before = self.gets_now()
+        self.assertIsNone(supervisor.running_view("hello", deadline=time.monotonic() - 1))  # no stand-in
+        with self.assertRaises(supervisor.SupervisorError):
+            supervisor.get_app_bounded("hello", time.monotonic() - 1)
+        self.assertEqual(self.gets_now(), before)  # nothing was sent
+        self.assertEqual(supervisor._outage_until, 0.0)  # no backoff
+        # The next app's lookup asks the (healthy) supervisor fresh.
+        with self.assertRaises(supervisor.NotFound):
+            supervisor.get_app_bounded("other")
+        self.assertEqual(self.gets_now(), before + 1)
+        self.assertIsNotNone(supervisor.running_view("hello"))
+        self.assertEqual(self.gets_now(), before + 2)
+
+    def test_an_rpc_whose_deadline_is_spent_fails_closed_for_itself_only(self):
+        token = self.installed()
+        self.assertEqual(self.light(token).status_code, 200)
+        install = self.record()
+        install.fence_deadline = time.monotonic() - 1  # spent on local work (a lock wait, the DB)
+        out = services.ha_access_now(install, install.generation)
+        self.assertTrue(getattr(out, "running_unconfirmed", False))  # this RPC: refused
+        self.assertEqual(supervisor._outage_until, 0.0)
+        before = self.gets_now()
+        self.assertEqual(self.light(token).status_code, 200)  # the next one asks and writes
+        self.assertGreater(self.gets_now(), before)
+
+    def test_an_ask_that_never_left_the_queue_is_not_an_outage(self):
+        self.installed()
+        client, _ = supervisor._fence_parts()
+        busy = ThreadPoolExecutor(1)
+        hold = threading.Event()
+        self.addCleanup(busy.shutdown, wait=False)
+        self.addCleanup(hold.set)
+        busy.submit(hold.wait, 5)  # the only worker is taken (by local work)
+        before = self.gets_now()
+        with mock.patch.object(supervisor, "_fence_parts", return_value=(client, busy)):
+            with self.assertRaises(supervisor.SupervisorError):
+                supervisor.get_app_bounded("hello", time.monotonic() + 0.1)
+        self.assertEqual(self.gets_now(), before)
+        self.assertEqual(supervisor._outage_until, 0.0)
+        self.assertIsNotNone(supervisor.running_view("hello"))  # the next ask goes out
+
+    def test_a_real_timeout_still_starts_the_backoff(self):
+        self.installed()
+        self.addCleanup(self.sup.release.set)
+        self.sup.hang = True
+        with self.assertRaises(supervisor.SupervisorError):
+            supervisor.get_app_bounded("hello")
+        self.assertGreater(supervisor._outage_until, 0.0)
+
+    def test_what_counts_as_an_outage(self):
+        local = (supervisor.DeadlineSpent("spent"), supervisor.SupervisorDisabled("off"),
+                 supervisor.SupervisorError("supervisor reply too big"), supervisor.SupervisorError("no", 401))
+        real = (supervisor.SupervisorNoReply("late"), supervisor.NotSent("refused"),
+                supervisor.SupervisorUnavailable("gone"), supervisor.SupervisorError("bad gateway", 502))
+        for exc in local:
+            self.assertFalse(supervisor._outage(exc), exc)
+        for exc in real:
+            self.assertTrue(supervisor._outage(exc), exc)

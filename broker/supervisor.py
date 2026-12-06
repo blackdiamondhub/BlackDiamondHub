@@ -80,6 +80,13 @@ class SupervisorNoReply(SupervisorUnavailable):
     (a read timeout, a dropped connection): whether it acted isn't known."""
 
 
+class DeadlineSpent(SupervisorError):
+    """A bounded ask wasn't sent: the caller's own deadline ran out first
+    (before the ask, or while it waited for a free worker). Nothing reached
+    the supervisor, so this says nothing about it: never an outage (no
+    backoff, no stand-in view); the caller fails closed for this RPC only."""
+
+
 class NotFound(SupervisorError):
     pass
 
@@ -368,6 +375,8 @@ def _ask(path, deadline, params=None):
     try:
         try:
             resp = _bounded(path, deadline, params=params)
+        except DeadlineSpent:
+            raise  # a local condition: it says nothing about the supervisor
         except SupervisorError as exc:
             if _outage(exc):
                 _start_outage()
@@ -388,13 +397,15 @@ def _bounded(path, deadline, params=None):
     :class:`SupervisorError` (the caller never waits past it)."""
     left = deadline - time.monotonic()
     if left <= 0:
-        raise SupervisorNoReply("no time left to ask the supervisor")
+        raise DeadlineSpent("the request's deadline ran out before the supervisor was asked")
     client, pool = _fence_parts()
     future = pool.submit(_fetch, client, path, deadline, params)
     try:
         return future.result(timeout=left)
     except FutureTimeout as exc:
-        future.cancel()
+        if future.cancel():
+            # It never left the queue (every worker busy): not sent.
+            raise DeadlineSpent("the request's deadline ran out waiting for a worker") from exc
         raise SupervisorNoReply("no reply from the supervisor in time") from exc
     except (httpx.ConnectError, httpx.ConnectTimeout, FileNotFoundError, ConnectionRefusedError) as exc:
         raise NotSent(f"supervisor unreachable: {exc}") from exc
@@ -405,9 +416,13 @@ def _bounded(path, deadline, params=None):
 
 
 def _outage(exc):
-    """Whether ``exc`` means the supervisor can't answer (not a definite reply)."""
+    """Whether ``exc`` means the supervisor can't answer: a transport
+    failure or timeout against it, or a 5xx. Never a local condition (the
+    caller's deadline, configuration) nor a definite reply."""
+    if isinstance(exc, (DeadlineSpent, SupervisorDisabled)):
+        return False
     status = getattr(exc, "status", None)
-    return isinstance(exc, SupervisorUnavailable) or not status or status >= 500
+    return isinstance(exc, SupervisorUnavailable) or bool(status and status >= 500)
 
 
 def running_view(app_id, fresh=True, deadline=None):
