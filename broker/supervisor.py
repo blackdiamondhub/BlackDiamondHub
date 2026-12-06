@@ -241,6 +241,42 @@ def forget_capabilities():
     global _caps
     with _caps_lock:
         _caps = None
+        _views.clear()
+
+
+# What runs, for the broker's HA checks: a view is reused for VIEW_TTL
+# seconds; while the supervisor can't be asked, the last one for at most
+# VIEW_STALE seconds, then None (the caller refuses).
+VIEW_TTL = 10.0
+VIEW_STALE = 120.0
+_views = {}  # app_id -> (monotonic, view)
+
+
+def running_view(app_id, fresh=False):
+    """The supervisor's view of ``app_id`` (cached briefly), or None when it
+    can't be had (no supervisor, unreachable past VIEW_STALE, unknown app)."""
+    now = time.monotonic()
+    with _caps_lock:
+        hit = _views.get(app_id)
+    if hit is not None and not fresh and now - hit[0] < VIEW_TTL:
+        return hit[1]
+    try:
+        view = get_app(app_id)
+    except SupervisorError as exc:
+        log.info("%s: supervisor view unavailable: %s", app_id, exc)
+        if hit is not None and now - hit[0] < VIEW_STALE and not isinstance(exc, NotFound):
+            return hit[1]
+        return None
+    if not isinstance(view, dict):
+        return None
+    with _caps_lock:
+        _views[app_id] = (now, view)
+    return view
+
+
+def forget_view(app_id):
+    with _caps_lock:
+        _views.pop(app_id, None)
 
 
 def list_apps():
@@ -281,12 +317,9 @@ def put_app(app_id, *, version, token, slot, network, allow_lan=False, time_zone
     body = {**legacy, "time_zone": time_zone, "mode": mode}
     if auto_update is not None:
         body["auto_update"] = bool(auto_update)
-    if health_info().get("min_hub") is True:
-        # A supervisor that checks catalog entries' min_hub against the hub's
-        # level (one without it rejects unknown fields, so it isn't sent).
-        from .catalog import HUB_LEVEL
-
-        body["hub_level"] = HUB_LEVEL
+    # The hub's level isn't sent: the supervisor reads it live from the
+    # broker (GET /_broker/level) before every start, so an older hub image
+    # (which sends nothing) still stops what it can't police.
     if mode == REBUILD and expect_image:
         body["expect_image"] = expect_image
     try:

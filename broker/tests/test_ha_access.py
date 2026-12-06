@@ -133,9 +133,13 @@ class AccessTests(AccessBase):
         record = self.record()
         self.assertEqual((record.version, record.ha_held), ("1.0.0", []))
         self.assertNotIn(LEGACY, record.granted_permissions)
+        # 1.0.0's container presents its new token: that promotes, to nothing.
+        self.assertEqual(self.light(token_for(record)).status_code, 403)
+        self.assertIsNone(self.record().pending_access)
         self.assertEqual(self.access(), [])
         # rolling forward again: the scoped string is back but waits for Save
         services.update_to("hello", "2.0.0", approve=True)
+        self.assertEqual(self.light(token_for(self.record())).status_code, 200)
         self.assertEqual(self.access(), [KITCHEN])
 
     def test_a_rollback_before_save_keeps_the_held_access(self):

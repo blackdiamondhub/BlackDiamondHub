@@ -532,7 +532,7 @@ def _scope_error(exc, instance=None, install=None):
     if (install is not None and instance is not None and isinstance(entity, str)
             and ha_scope._ENTITY_RE.fullmatch(entity)):  # never a malformed id
         try:
-            if ha_policy.controls(install, entity, instance):
+            if ha_policy.controls(install, entity, instance, getattr(install, "auth_generation", None)):
                 name = _friendly(entity, instance)
         except Exception:
             name = None
@@ -581,29 +581,46 @@ def ha_call_service(install, grants, payload):
     grant names runs exactly as before while the hub's mode is ``log``/``off``
     (``log`` records what the policy would say), and is refused in
     ``enforce`` or once legacy grants are no longer accepted."""
+    from . import ha_policy
+
+    domain, service = _str(payload, "domain"), _str(payload, "service")
+    instance = _resolved_instance(payload)
+    # Durable before anything is attempted, cleared once its count is stored:
+    # a write whose count is lost (a crash in between) is a gap for the gate.
+    marker = ha_policy.begin(install)
+    try:
+        return _call_service(install, payload, domain, service, instance, marker)
+    finally:
+        ha_policy.finish(marker)  # no count was due (refused as invalid, or HA failed)
+
+
+def _call_service(install, payload, domain, service, instance, marker):
     from bdh_sdk import ha
     from bdh_sdk.ha_scope import ScopeError
 
     from . import ha_policy
 
-    domain, service = _str(payload, "domain"), _str(payload, "service")
     extra = payload.get("extra_data")
     entity_id = payload.get("entity_id")
     path = payload.get("path") if isinstance(payload.get("path"), str) else None
-    instance = _resolved_instance(payload)
     generation = getattr(install, "auth_generation", None)
     mode = ha_policy.mode()
     try:
+        # What really runs first: a swap settles on the new container's own
+        # token, and a version the supervisor rolled back to loses its writes.
+        from . import services
+
+        install = services.ha_access_now(install, generation)
         how, checked = ha_policy.decide(install, domain, service, entity_id, extra, instance,
                                         generation=generation)
     except ScopeError as exc:
-        _note_scoped(install, instance, domain, service, exc, path)
+        _note_scoped(install, instance, domain, service, exc, path, marker)
         raise _scope_error(exc, instance, install) from None
     if how == "legacy":
         if mode == "enforce" or not ha_policy.legacy_accept():
             exc = ScopeError("legacy_grant", f"{install.app_id}'s permission to call {domain}.{service} "
                              "isn't limited to chosen devices, and this hub now requires that")
-            _note_scoped(install, instance, domain, service, exc, path)
+            _note_scoped(install, instance, domain, service, exc, path, marker)
             raise _scope_error(exc) from None
         # Today's path, unchanged: the same checks, payload and dispatch.
         if extra is not None and not isinstance(extra, dict):
@@ -613,24 +630,24 @@ def ha_call_service(install, grants, payload):
         inst = None if payload.get("instance") is None else instance
         ok, err = _ha_call(ha.call_service, domain, service, entity_id, extra, instance=inst)
         if mode == "log":
-            _shadow(install, instance, domain, service, entity_id, extra, path)
+            _shadow(install, instance, domain, service, entity_id, extra, path, ok=bool(ok), marker=marker)
         return [bool(ok), err]
     ok, err = _ha_call(ha.post_service, domain, service, checked.body, instance=instance)
     ha_policy.record(install, kind="scoped", instance=instance, domain=domain,
                      service=service, targets=(*checked.targets, *checked.extra_targets),
-                     path=path)
+                     path=path, ok=bool(ok), marker=marker)
     return [bool(ok), err]
 
 
-def _note_scoped(install, instance, domain, service, exc, path):
+def _note_scoped(install, instance, domain, service, exc, path, marker=None):
     from . import ha_policy
 
     ha_policy.record(install, kind="scoped", instance=instance, domain=str(domain),
                      service=str(service), targets=(exc.entity,) if exc.entity else (),
-                     would_refuse=True, reason=exc.reason, path=path)
+                     would_refuse=True, reason=exc.reason, path=path, ok=False, marker=marker)
 
 
-def _shadow(install, instance, domain, service, entity_id, extra, path):
+def _shadow(install, instance, domain, service, entity_id, extra, path, ok=None, marker=None):
     """Record what the policy would have said about a call run under a
     legacy grant. Never raises; never touches the call."""
     from . import ha_policy
@@ -641,14 +658,15 @@ def _shadow(install, instance, domain, service, entity_id, extra, path):
         ha_policy.log.exception("HA shadow check for %s failed", install.app_id)
         ha_policy.record(install, kind="legacy", instance=instance, domain=domain,
                          service=service, would_refuse=True, reason="legacy_grant",
-                         eval_error=True, path=path)
+                         eval_error=True, path=path, ok=ok, marker=marker)
         return
     # Until the admin saves, every legacy call is a would-be refusal
     # (legacy_grant); whether the pending scoped list would fit it is the
     # separate migration decision.
     ha_policy.record(install, kind="legacy", instance=instance, domain=domain,
                      service=service, targets=targets, would_refuse=True,
-                     reason=reason or "legacy_grant", path=path, migration=refuse)
+                     reason=reason or "legacy_grant", path=path, migration=refuse, ok=ok,
+                     marker=marker)
 
 
 def ha_targets(install, grants, payload):

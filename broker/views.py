@@ -95,9 +95,14 @@ def rpc(request, op):
         result = fn(install, install.grants, payload)
     except ops.OpError as exc:
         if exc.code == "forbidden" or op in ops.AUDITED:
-            detail = f"{exc.code}: {exc}"
-            if op in ops.SECRET_OPS or op.startswith("ha."):
-                detail += " " + _summary(op, payload, reason=exc.reason)
+            if op.startswith("ha."):
+                # Validated metadata only: never the exception's text (it can
+                # echo a rejected path, folder, filename or value).
+                detail = f"{exc.code} " + _summary(op, payload, reason=exc.reason)
+            else:
+                detail = f"{exc.code}: {exc}"
+                if op in ops.SECRET_OPS:
+                    detail += " " + _summary(op, payload, reason=exc.reason)
             _audit(install.app_id, op, exc.code != "forbidden", detail)
         return _error(exc.code, str(exc), exc.status, exc.reason, exc.entity_name)
     except Exception as exc:
@@ -136,8 +141,9 @@ def _ids(value):
 
 
 def _ha_summary(op, payload, reason):
-    """An HA op's audit detail: where the call was aimed, never raw payload
-    text (messages, data, signed URL queries)."""
+    """An HA op's audit detail: where the call was aimed, as validated ids
+    only. Never raw payload text (messages, data), paths, folders or
+    filenames (a rejected one could carry anything), nor URL queries."""
     from bdh_sdk.ha_scope import POLICY_VERSION
 
     out = {}
@@ -145,13 +151,8 @@ def _ha_summary(op, payload, reason):
         v = payload.get(k)
         if v is not None:
             out[k] = v if isinstance(v, str) and _ID_RE.fullmatch(v) else "<invalid>"
-    for k in ("folder", "filename"):
-        v = payload.get(k)
-        if isinstance(v, str):
-            out[k] = v[:128]
-    path = payload.get("path")
-    if isinstance(path, str):
-        out["path"] = path.split("?", 1)[0][:200]  # a signed URL's token stays out
+    if isinstance(payload.get("data"), str):
+        out["data_len"] = len(payload["data"])
     if "entity_id" in payload:
         out["entity_id"] = _ids(payload["entity_id"]) if payload["entity_id"] is not None else None
     if isinstance(payload.get("message"), str):
@@ -172,7 +173,7 @@ def _ha_summary(op, payload, reason):
             out["targets"] = targets
         out["data_keys"] = sorted(k for k in extra if isinstance(k, str) and _ID_RE.fullmatch(k))[:20]
     if reason:
-        out["reason"] = reason
+        out["reason"] = reason if isinstance(reason, str) and _ID_RE.fullmatch(reason) else "<invalid>"
     out["policy_version"] = POLICY_VERSION
     return json.dumps(out, default=str)[:500]
 

@@ -48,7 +48,7 @@ def signing_tokens(install):
     return [new]
 
 
-def confirm_token(install, generation):
+def confirm_token(install, generation, *, presented=False):
     """The app was seen using ``generation``'s token (it accepted a call signed
     with it, or signed one of its own): the pending change is in place, and
     the token it replaced is retired. Only if that is still the pending one.
@@ -56,11 +56,14 @@ def confirm_token(install, generation):
     have restarted the app yet.
 
     While an update swaps the app's Home Assistant access (``pending_access``
-    for this generation), nothing is retired: the use is only noted
-    (``seen``), and the swap's settle (broker.services.settle_ha_access)
-    retires the old token when it promotes the new access. Otherwise HA
-    access, if bound to a generation, follows the token that is now the
-    only one."""
+    for this generation), nothing is retired. Only the container itself
+    presenting the new token on its own call to the broker (``presented``)
+    is noted (``seen``): that is the activation evidence the swap's settle
+    (broker.services.settle_ha_access) needs before it promotes the new
+    access and retires the old token. A hub-to-app call it accepted is not
+    (that is the hub's own signature, not the container's credential).
+    Otherwise HA access, if bound to a generation, follows the token that
+    is now the only one."""
     from django.db import transaction
 
     with transaction.atomic():
@@ -69,7 +72,7 @@ def confirm_token(install, generation):
             return False
         pending = row.pending_access
         if pending and pending.get("generation") == generation:
-            if not pending.get("seen"):
+            if presented and not pending.get("seen"):
                 row.pending_access = {**pending, "seen": True}
                 row.save(update_fields=["pending_access"])
             return False
@@ -114,5 +117,5 @@ def authenticate(token):
     if found is not None and current and found.settings_pending:
         # The app signs with its new token: it runs it, so the change is
         # confirmed and the one it replaced retired (#505).
-        confirm_token(found, found.generation)
+        confirm_token(found, found.generation, presented=True)
     return found

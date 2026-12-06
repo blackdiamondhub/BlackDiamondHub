@@ -42,6 +42,12 @@ class Command(BaseCommand):
                 services.settle_pending_access()
             except Exception as exc:  # noqa: BLE001 - never stops the version pass
                 self.stderr.write(f"settling Home Assistant access failed: {exc}")
+            # And the version each app really runs: a supervisor's own
+            # rollback after an update was promoted takes its HA writes away.
+            try:
+                services.reconcile_all()
+            except Exception as exc:  # noqa: BLE001 - never stops the version pass
+                self.stderr.write(f"reconciling Home Assistant access failed: {exc}")
             # Every pass, at any hour: tell a supervisor that applies new builds
             # in its own 03:00 window each app's auto-update setting and the
             # hub's time zone (a settings sync; versions and pins stay). Does

@@ -21,7 +21,7 @@ from packaging.version import InvalidVersion, Version
 from . import catalog, contracts, ha_policy, leases, names, remote, supervisor, tokens
 from .errors import ServiceError
 from .leases import Busy
-from .models import AppInstall, is_reserved
+from .models import AppInstall, is_reserved, next_generation
 from .tokens import token_for
 
 log = logging.getLogger(__name__)
@@ -361,7 +361,7 @@ def _install_new(app_id, version, network, allow_lan, permissions, show_to_guest
         apply_access(record, holdings=record.granted_permissions if ha_policy.legacy_accept() else ())
         record.full_clean(exclude=["port"])
         record.save()
-        _note_ha_declines(record, explicit=permissions is not None)
+        _note_ha_declines(record, permissions)
     # The delete runs outside the failed block: inside it, the raise would roll it back.
     try:
         with leases.fence():
@@ -491,7 +491,7 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
                 if stored is not None:
                     record.auto_update = stored
             record.save(update_fields=fields)
-            _note_ha_declines(record, explicit=permissions is not None)
+            _note_ha_declines(record, permissions)
             _put(record)
             if fence:
                 _bind_attempt(record)
@@ -555,7 +555,7 @@ def set_permissions(app_id, permissions):
         record.granted_permissions = _grantable(_narrow(record.requested_permissions or [], permissions))
         apply_access(record, holdings)
         record.save(update_fields=["granted_permissions", "ha_held", "updated"])
-        _note_ha_declines(record, explicit=True)
+        _note_ha_declines(record, permissions)
     remote.installs_changed()
     transaction.on_commit(lambda: _reads_changed(shares, app_id, before))
     return record
@@ -1420,7 +1420,7 @@ def rotate_token(app_id):
     with leases.held(app_id, "token"):
         record = AppInstall.objects.get(app_id=app_id)
         if not record.is_container:
-            record.generation += 1
+            record.generation = next_generation(app_id, record.generation)
             record.save(update_fields=["generation", "updated"])
             return record
         if record.settings_pending:
@@ -1432,7 +1432,9 @@ def rotate_token(app_id):
         if caps != supervisor.NEW:
             raise supervisor.SupervisorUnavailable("the supervisor can't be asked; the token wasn't changed")
         old = record.generation
-        record.generation, record.settings_pending, record.previous_generation = old + 1, True, old
+        # Never a generation issued before (an abandoned swap's stays dead).
+        new = next_generation(app_id, old)
+        record.generation, record.settings_pending, record.previous_generation = new, True, old
         with leases.fence():
             record.save(update_fields=["generation", "settings_pending", "previous_generation", "updated"])
         try:
@@ -1565,19 +1567,22 @@ def _ha_declined(record):
     return set(HaDeclinedGrant.objects.filter(install=record).values_list("permission", flat=True))
 
 
-def _note_ha_declines(record, *, explicit):
-    """Remember which limited ha.call strings the admin left off. Only an
-    explicit choice (the install screen's or Manage's list, ``explicit``)
-    adds one; any grant of it removes it."""
+def _note_ha_declines(record, chosen=None):
+    """Remember which limited ha.call strings the admin left off, from the
+    admin's own selection ``chosen`` (the install screen's or Manage's list;
+    None: no explicit choice), taken as given: before any of it is held back
+    to wait for Save (a waiting string the admin ticked isn't declined, one
+    the admin unticked is). Ticking or granting a string removes its row."""
     from .models import HaDeclinedGrant
 
-    granted = set(record.granted_permissions or ())
-    HaDeclinedGrant.objects.filter(install=record, permission__in=granted).delete()
-    if not explicit:
+    if not record.pk:
         return
-    waiting = _ha_waiting(record)
+    keep = set(record.granted_permissions or ()) | (set(_strings(chosen)) if chosen is not None else set())
+    HaDeclinedGrant.objects.filter(install=record, permission__in=keep).delete()
+    if chosen is None:
+        return
     for p in record.requested_permissions or ():
-        if _is_call(p) and not _is_legacy_call(p) and p not in granted and p not in waiting:
+        if _is_call(p) and not _is_legacy_call(p) and p not in keep:
             HaDeclinedGrant.objects.get_or_create(install=record, permission=p)
 
 
@@ -1643,7 +1648,8 @@ def _fence_ha(record, old_access, before, entry=None):
     if record.settings_pending:
         raise TokenChangePending(_token_pending_note(record.app_id))
     old = record.generation
-    record.generation, record.settings_pending, record.previous_generation = old + 1, True, old
+    new = next_generation(record.app_id, old)
+    record.generation, record.settings_pending, record.previous_generation = new, True, old
     record.pending_access = {
         "generation": record.generation, "old_generation": old, "version": record.version,
         "image": (entry or {}).get("image") or "", "old": list(old_access),
@@ -1693,11 +1699,13 @@ def settle_ha_access(record, view):
     """Settle an update's pending Home Assistant access from the supervisor's
     ``view``.
 
-    Promoted (the new access starts, the old token is retired) only when the
-    supervisor shows *this* attempt installed: the pending version, the
-    catalog image the hub checked, and the new token (``token_id``; with a
-    supervisor that doesn't report it, the app must also have been seen
-    using the new token). Put back (the old access, bound to the one
+    Promoted (the new access starts, the old token is retired) only on
+    activation evidence from the running container: the supervisor shows
+    *this* attempt installed (the pending version, running the catalog
+    image the hub checked, and the new token's ``token_id`` when it reports
+    one), and the container itself presented the new token on a call of its
+    own to the broker (``seen``, tokens.confirm_token). The token the hub
+    PUT is not evidence on its own: it only says what was sent. Put back (the old access, bound to the one
     container that runs) when it shows the update didn't take. Anything
     else waits: the old token keeps the old access, the new one has none."""
     if not record.pending_access:
@@ -1716,7 +1724,7 @@ def settle_ha_access(record, view):
         if installed and live == pending.get("version"):
             image_ok = not pending.get("image") or _same_build(view.get("image"), pending["image"]) \
                 or view.get("image") == pending["image"]
-            gen_ok = running == pending.get("generation") or (running is None and pending.get("seen"))
+            gen_ok = bool(pending.get("seen")) and running in (None, pending.get("generation"))
             if not (pending.get("attempt") and image_ok and gen_ok):
                 return
             _promote(row, pending)
@@ -1787,6 +1795,139 @@ def _discard_pending(record, pending, bind, *, rolled_back=False):
     log.info("%s: update didn't take; Home Assistant access is as before (token %s)", record.app_id, bind)
 
 
+def settle_on_use(install):
+    """The new container presented its token on a Home Assistant call while
+    its access is pending: settle now against a fresh supervisor view, unless
+    an update (or an admin change) holds the app. Returns the row as it is
+    afterwards, or None when it couldn't be settled now."""
+    try:
+        with leases.held(install.app_id, "update"):
+            fresh = AppInstall.objects.get(pk=install.pk)
+            if fresh.pending_access:
+                settle_ha_access(fresh, supervisor.get_app(install.app_id))
+            return AppInstall.objects.get(pk=install.pk)
+    except (Busy, AppInstall.DoesNotExist, supervisor.SupervisorError):
+        return None
+
+
+def _ha_strings(perms):
+    return sorted(p for p in perms or () if _is_call(p))
+
+
+def reconcile_running(record, view):
+    """Make ``record`` follow the version the supervisor really runs, when it
+    isn't the one the hub's HA access was approved for (the supervisor's own
+    rollback after an update was promoted, or any other change the hub
+    didn't make). The running version gets no Home Assistant writes: every
+    ha.call grant and held string is dropped (whatever the version asks
+    for, the admin approves it again on Manage). Audited. Returns True when
+    it changed anything."""
+    from .models import AuditEntry
+
+    if not isinstance(view, dict) or record.pending_access:
+        return False
+    live = view.get("installed_version") or ""
+    if not live or view.get("status") != "installed":
+        return False
+    with transaction.atomic():
+        row = AppInstall.objects.select_for_update().filter(pk=record.pk).first()
+        if row is None or row.pending_access or row.version == live:
+            return False
+        had = _ha_strings(row.granted_permissions) + _ha_strings(row.ha_held)
+        manifest = view.get("manifest") if isinstance(view.get("manifest"), dict) else None
+        if manifest is not None and isinstance(manifest.get("permissions"), list):
+            row.requested_permissions = [p for p in manifest["permissions"] if isinstance(p, str)]
+        asked = set(row.requested_permissions or ())
+        row.granted_permissions = [p for p in row.granted_permissions or () if not _is_call(p) and p in asked]
+        old_version, row.version, row.ha_held = row.version, live, []
+        with leases.fence():
+            row.save(update_fields=["version", "requested_permissions", "granted_permissions", "ha_held",
+                                    "updated"])
+        AuditEntry.record(row.app_id, "ha.reconciled", True, json.dumps(
+            {"from": old_version, "to": live, "dropped": had})[:500])
+    log.warning("%s: the supervisor runs %s, not %s; its Home Assistant writes are off until the admin "
+                "approves them again", row.app_id, live, old_version)
+    for name in ("version", "requested_permissions", "granted_permissions", "ha_held"):
+        setattr(record, name, getattr(row, name))
+    return True
+
+
+def ha_access_now(install, generation):
+    """Before a Home Assistant write by ``install`` (authenticated with
+    ``generation``'s token): the row as it stands once the running container
+    is checked. A pending swap is settled when the new container presents
+    its token; otherwise the version the supervisor runs must be the one the
+    access was approved for (reconcile_running). Raises ScopeError
+    (``not_ready``) when the supervisor can't say what runs."""
+    from bdh_sdk.ha_scope import ScopeError
+
+    if not install.is_container or not supervisor.enabled():
+        return install
+    pending = install.pending_access
+    if pending:
+        if generation is not None and generation == pending.get("generation"):
+            fresh = settle_on_use(install)
+            if fresh is not None:
+                fresh.auth_generation = generation
+                return fresh
+        return install
+    if not ha_policy.current_grants(install):
+        return install  # nothing to reconcile: it has no HA writes
+    view = supervisor.running_view(install.app_id)
+    if view is None:
+        raise ScopeError("not_ready", f"{install.app_id}: the hub can't confirm which version runs; "
+                         "Home Assistant writes wait until it can")
+    if (view.get("installed_version") or "") == install.version:
+        return install
+    try:
+        # Not while the hub itself changes the app (its update writes the
+        # new version before the supervisor runs it), and only on a view
+        # read now, under the lease: a cached one may predate an update
+        # that has finished since.
+        with leases.held(install.app_id, "update"):
+            supervisor.forget_view(install.app_id)
+            reconcile_running(install, _view_now(install.app_id))
+    except Busy:
+        pass
+    return install
+
+
+def _view_now(app_id):
+    """The supervisor's view of ``app_id`` read now (never a cached or stale
+    one), or None."""
+    try:
+        view = supervisor.get_app(app_id)
+    except supervisor.SupervisorError:
+        return None
+    return view if isinstance(view, dict) else None
+
+
+def reconcile_all():
+    """Every container app with HA access against what the supervisor runs
+    (each ``app_autoupdate`` pass). Returns the app ids changed."""
+    done = []
+    try:
+        views = {v.get("app_id"): v for v in supervisor.list_apps() if isinstance(v, dict)}
+    except supervisor.SupervisorError as exc:
+        log.info("HA access not reconciled: %s", exc)
+        return done
+    for record in AppInstall.objects.filter(runtime=AppInstall.CONTAINER, pending_access__isnull=True):
+        if record.app_id not in views or not ha_policy.current_grants(record):
+            continue
+        try:
+            with leases.held(record.app_id, "update"):
+                fresh = AppInstall.objects.get(pk=record.pk)
+                if (views[record.app_id].get("installed_version") or "") == fresh.version:
+                    continue
+                # The list may predate an update that finished since: read it again.
+                if reconcile_running(fresh, _view_now(record.app_id)):
+                    supervisor.forget_view(record.app_id)
+                    done.append(record.app_id)
+        except (Busy, AppInstall.DoesNotExist):
+            continue
+    return done
+
+
 def _settle_quietly(record):
     try:
         fresh = AppInstall.objects.get(pk=record.pk)
@@ -1836,37 +1977,37 @@ def save_ha_access(app_id, *, picks=None, permissions=None, reapprove=(), by="",
         limited = [p for p in record.requested_permissions or ()
                    if _is_call(p) and not _is_legacy_call(p) and _ha_call_ok(p)]
         if permissions is not None:
+            # The admin's selection, declines included, is stored first, as
+            # given; only then is the grant worked out from it.
+            _note_ha_declines(record, permissions)
             chosen = set(_strings(permissions))
             limited = [p for p in limited if p in chosen]
         else:
             limited = [p for p in limited if p not in _ha_declined(record)]
+        given = {ha_policy.pick_key(k): v for k, v in (picks or {}).items()}
         dropped = list(record.ha_held or ())
         granted = [p for p in record.granted_permissions or () if not _is_call(p)]
         record.granted_permissions = granted + limited
         record.ha_held = []
         record.save(update_fields=["granted_permissions", "ha_held", "updated"])
-        _note_ha_declines(record, explicit=permissions is not None)
+        _note_ha_declines(record)
         current = ha_policy.picks(record)
-        for cap, grants in ha_policy.caps(limited).items():
-            if cap in (picks or {}):
-                targets = picks[cap]
-            elif ha_policy.proposal(record, cap) or not _pick_confirmed(record, cap):
-                targets = ha_policy.proposal(record, cap)  # "Chosen for you", saved as shown
+        # Each (instance, list) on its own: the same list on two instances is
+        # saved, proposed and confirmed independently.
+        for (inst, cap) in ha_policy.caps(limited):
+            if (inst, cap) in given:
+                targets = given[(inst, cap)]
+            elif ha_policy.proposal(record, cap, inst) or not ha_policy.picks_confirmed(record, cap, inst):
+                targets = ha_policy.proposal(record, cap, inst)  # "Chosen for you", saved as shown
             else:
-                inst = ha_policy._instance_of(grants, cap)
                 targets = current.get((inst, cap), ())
-            ha_policy.save_picks(record, cap, targets, by=by, reader_for=reader_for, reapprove=reapprove)
+            ha_policy.save_picks(record, cap, targets, instance=inst, by=by, reader_for=reader_for,
+                                 reapprove=reapprove)
         ha_policy.store_exact_scenes(record, limited, by=by, reader_for=reader_for, reapprove=reapprove)
         AuditEntry.record(app_id, "ha.access_saved", True, json.dumps(
             {"granted": limited, "dropped": dropped, "by": by})[:500])
     remote.installs_changed()
     return record
-
-
-def _pick_confirmed(record, cap):
-    from .models import HaPickState
-
-    return HaPickState.objects.filter(install=record, cap=cap, confirmed_at__isnull=False).exists()
 
 
 def seed_ha_picks(record):

@@ -169,7 +169,15 @@ class AppInstall(models.Model):
             # save of a loaded copy would write back a manifest (or a token
             # generation, or a setting) another process has replaced since.
             raise TypeError("AppInstall.save() of an existing row needs update_fields")
-        super().save(*args, **kwargs)
+        fields = given.get("update_fields")
+        with transaction.atomic():
+            if self._state.adding:
+                # A new install (a reinstall too) starts above every
+                # generation this app id ever had: an old token stays dead.
+                self.generation = max(self.generation or 1, mark_generation(self.app_id, 0, bump=False) + 1)
+            super().save(*args, **kwargs)
+            if fields is None or "generation" in fields:
+                mark_generation(self.app_id, self.generation)
 
     MANIFEST_FIELDS = ("manifest", "manifest_image", "manifest_fetched_at")
 
@@ -341,10 +349,12 @@ class HaTargetPick(models.Model):
 
 
 class HaPickState(models.Model):
-    """Per install and cap: whether picks were seeded (once, ever) and when
-    the admin confirmed them."""
+    """Per install, HA instance and cap: whether picks were seeded (once,
+    ever) and when the admin confirmed them. The same cap on two instances
+    is two lists, saved independently."""
 
     install = models.ForeignKey(AppInstall, on_delete=models.CASCADE, related_name="ha_pick_states")
+    instance = models.CharField(max_length=40, default="")
     cap = models.CharField(max_length=120)
     seeded_from = models.CharField(max_length=64, blank=True)
     # The reviewed seeds HA has, waiting for the admin's Save: never used to
@@ -355,7 +365,41 @@ class HaPickState(models.Model):
     confirmed_by = models.CharField(max_length=150, blank=True)
 
     class Meta:
-        constraints = [models.UniqueConstraint(fields=["install", "cap"], name="broker_hapickstate_unique")]
+        constraints = [models.UniqueConstraint(fields=["install", "instance", "cap"],
+                                               name="broker_hapickstate_inst_unique")]
+
+
+class AppGenerationMark(models.Model):
+    """The highest token generation ever issued for an app id (kept across
+    uninstalls, never lowered): a generation is never issued twice, so the
+    token of an abandoned swap or an earlier install stays invalid."""
+
+    app_id = models.CharField(max_length=64, unique=True)
+    high = models.PositiveIntegerField(default=0)
+
+
+def mark_generation(app_id, generation, *, bump=True):
+    """The app id's generation high-water mark, raised to ``generation``
+    first when ``bump`` (never lowered). Returns it."""
+    if not bump:
+        return AppGenerationMark.objects.filter(app_id=app_id).values_list("high", flat=True).first() or 0
+    with transaction.atomic():
+        mark, _ = AppGenerationMark.objects.select_for_update().get_or_create(app_id=app_id)
+        if generation > mark.high:
+            mark.high = generation
+            mark.save(update_fields=["high"])
+        return mark.high
+
+
+def next_generation(app_id, current):
+    """A generation never issued for ``app_id`` before, above ``current``
+    (recorded as issued at once, even if the change that wanted it is put
+    back)."""
+    with transaction.atomic():
+        mark, _ = AppGenerationMark.objects.select_for_update().get_or_create(app_id=app_id)
+        mark.high = max(mark.high, current) + 1
+        mark.save(update_fields=["high"])
+        return mark.high
 
 
 class HaSceneApproval(models.Model):

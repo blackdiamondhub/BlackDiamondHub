@@ -1,7 +1,6 @@
 """Class tests for the scoped Home Assistant review's blockers: who may
 install what in which mode, proposals vs. picks, the swap fence, what a
 target reaches, media and audit, and the gate to Block."""
-import base64
 import datetime
 import io
 import json
@@ -20,7 +19,7 @@ from broker.ratelimit import limiter
 from broker.tokens import previous_token, token_for
 
 from .base import make_install, save_all
-from .test_ha_access import HALL, KITCHEN, LEGACY, PICK, AccessBase, v
+from .test_ha_access import HALL, KITCHEN, LEGACY, AccessBase, v
 from .test_ha_scope import HATestCase
 
 SCENE = "ha.call:scene.turn_on@approve:scene"
@@ -180,7 +179,17 @@ class SwapFenceTests(CallMixin, AccessBase):
         return self.ha_call(token, "light", "turn_on", entity)
 
     def assert_old_side(self):
-        """Mid-swap: the old token has the old access, the new one none."""
+        """Mid-swap: the old token has the old access, the new one none.
+        The supervisor is still busy with it, so the new token's call can't
+        promote it (its call is activation evidence only once the supervisor
+        shows the update installed)."""
+        status, self.sup.status = self.sup.status, "installing"
+        try:
+            self._assert_old_side()
+        finally:
+            self.sup.status = status
+
+    def _assert_old_side(self):
         self.assertEqual(self.light(self.old).status_code, 200)
         self.assertEqual(self.reason(self.light(self.old, "light.hall")), "out_of_scope")
         self.assertEqual(self.reason(self.light(self.new, "light.hall")), "not_ready")
@@ -438,7 +447,7 @@ class GateReviewTests(TestCase):
     def write(self, n, **kw):
         with mock.patch.object(ha_policy, "today", return_value=self.day(n)):
             ha_policy.record(self.app, kind="scoped", instance="ha", domain="switch", service="turn_on",
-                             targets=("switch.a",), **kw)
+                             targets=("switch.a",), **{"ok": True, **kw})
 
     def clean_week(self):
         for n in range(9, 0, -1):
