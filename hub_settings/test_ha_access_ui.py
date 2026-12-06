@@ -104,6 +104,19 @@ class ManageCardTests(HaScreens):
         self.client.post(reverse("hub_settings_app_ha_access", args=["hello"]), {"line": [line["id"]]})
         self.assertEqual(self.access(), [KITCHEN])
 
+    def test_the_time_zone_note_shows_only_when_the_card_shows_a_time(self):
+        from broker.models import HaTargetUse
+
+        self.publish(v("1.0.0", LEGACY))
+        services.install("hello")
+        self.assertNotIn("Times are", self.manage())
+        HaTargetUse.objects.create(app_id="hello", instance="ha", domain="switch", service="turn_on",
+                                   target="switch.loose_1", policy_version=1, would_refuse=True,
+                                   reason="legacy_grant")
+        page = self.manage()
+        self.assertIn("Last used", page)
+        self.assertIn("Times are", page)
+
     def test_lines_use_home_assistant_names_not_ids(self):
         self.publish(v("1.0.0", "ha.call:switch.turn_on@switch.patio_heater"))
         services.install("hello")
@@ -160,7 +173,29 @@ class ChooseTests(HaScreens):
     def test_a_failed_save_says_what_it_still_has(self):
         with mock.patch("broker.services.save_ha_picks", side_effect=services.ServiceError("x")):
             self.client.post(self.url, {"pick": ["switch.loose_1"]})
-        self.assertIn("Not saved. Hello still has the 0 it had.", self.get())
+        self.assertIn("Not saved. Hello still can&#x27;t use any switches.", self.get())
+        self.client.post(self.url, {"pick": ["switch.loose_1", "switch.loose_2"]})
+        with mock.patch("broker.services.save_ha_picks", side_effect=services.ServiceError("x")):
+            self.client.post(self.url, {"pick": ["switch.loose_1"]})
+        self.assertIn("Not saved. Hello still has the 2 switches it had.", self.get())
+
+    def test_no_message_ever_counts_a_bare_number(self):
+        # "still has the 0 it had": a count always comes with its noun.
+        for exc in (services.ServiceError("x"), services.AccessChangePending("x")):
+            with mock.patch("broker.services.save_ha_picks", side_effect=exc):
+                self.client.post(self.url, {"pick": ["switch.loose_1"]})
+            text = re.sub(r"<[^>]+>", " ", self.get())
+            self.assertIsNone(re.search(r"\b(the|has|use) \d+ (it|it had)\b", text), exc)
+
+    def test_the_time_zone_note_shows_only_when_a_time_does(self):
+        self.assertNotIn("Times are", self.get())
+        from broker.models import HaTargetUse
+        HaTargetUse.objects.create(app_id="hello", instance="ha", domain="switch", service="turn_on",
+                                   target="switch.loose_1", policy_version=1)
+        ha_access.forget_names()
+        page = self.get()
+        self.assertIn("Last used", page)
+        self.assertIn("Times are", page)
 
     def test_an_unknown_kind_is_404(self):
         r = self.client.get(reverse("hub_settings_app_choose", args=["hello", "nope"]))
@@ -212,6 +247,21 @@ class InstallAndReviewTests(HaScreens):
         page = self.manage()
         self.assertIn("Can run the scenes you choose", page)
         self.assertIn("You choose them after updating.", page)
+        self.assertNotRegex(page, r"Can run the scene(\s*·[^<]*)?</b>")
+
+    def test_the_scene_heading_agrees_with_the_number_of_scenes(self):
+        one = "ha.call:scene.turn_on@scene.movie"
+        self.publish(v("1.0.0", one))
+        services.install("hello")
+        page = self.manage()
+        self.assertRegex(page, r"Can run the scene(\s*·[^<]*)?</b>")
+        self.assertNotIn("Can run these scenes", page)
+
+    def test_two_scenes_read_as_these_scenes(self):
+        self.publish(v("1.0.0", "ha.call:scene.turn_on@scene.movie", "ha.call:scene.turn_on@scene.dinner"))
+        services.install("hello")
+        page = self.manage()
+        self.assertIn("Can run these scenes", page)
         self.assertNotRegex(page, r"Can run the scene(\s*·[^<]*)?</b>")
 
 
@@ -303,6 +353,16 @@ class ModeTests(HaScreens):
         self.assertIn("Not yet:", page)
         self.assertIn("Turn off all limits (only to undo a problem)", page)
         self.assertIn("Before rolling the hub back to an older version", page)
+
+    def test_the_gate_answer_never_repeats_its_label(self):
+        real = ha_policy.gate
+
+        def ready(day=None):
+            return {**real(day), "ok": True, "problems": []}
+        with mock.patch("broker.ha_policy.gate", ready):
+            page = self.page()
+        self.assertEqual(page.count("Ready to block"), 1, re.findall(r"Ready to block[^<]*", page))
+        self.assertIn("Yes: every app has been used", page)
 
     def test_block_is_refused_until_the_gate_opens(self):
         self.assertIn('value="enforce" disabled', self.page())

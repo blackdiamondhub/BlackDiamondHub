@@ -87,7 +87,7 @@
     <details class="hst-row" style="display:block"><summary><div class="lbl"><b style="font-size:14.5px;color:var(--mut)">Details for support</b></div><i class="fas fa-chevron-down" style="color:var(--dim)" aria-hidden="true"></i></summary>
         <p class="ha-support">{% for p in c.support %}{{ p }}<br>{% endfor %}</p>
     </details>
-    <div class="hst-row"><div class="lbl"><small>{{ c.tz_note }}</small></div></div>
+    {% if c.tz_note %}<div class="hst-row"><div class="lbl"><small>{{ c.tz_note }}</small></div></div>{% endif %}
     {% endif %}
 </section>
 {% endwith %}

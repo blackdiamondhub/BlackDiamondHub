@@ -490,7 +490,8 @@ def describe_lines(perms, record=None, *, on=None, names_of=names_for, uses=(), 
                           perm_for=lambda sid: s["exact"].get(sid, ""),
                           on_for=lambda sid: on(s["exact"][sid]) if sid in s["exact"] else True)
         out_scenes.append({"kind": "scenes", "instance": inst, "where": _instance_label(inst),
-                           "icon": _ICON["scene"], "phrase": "Can run the scene", "rows": rows,
+                           "icon": _ICON["scene"],
+                           "phrase": "Can run the scene" if len(rows) == 1 else "Can run these scenes", "rows": rows,
                            "approve_perms": sorted(s["approve"]),
                            "changed": sum(1 for r in rows if r["changed"] is not None),
                            "used": used_text(_last_seen(uses, {r["id"] for r in rows})), "rank": _RANK["scene"]})
@@ -541,9 +542,10 @@ def card(record, *, limiting_update=False, names_of=names_for, reach=None, now=N
     pick_states = {(s.instance, s.cap): s for s in HaPickState.objects.filter(install=record)}
     pick_map = ha_policy.picks(record)
     uses = _uses(record.app_id, since=now - timedelta(days=USED_DAYS))
+    found = findings(record, now=now, names_of=names_of)
     out = {"name": name, "app_id": record.app_id, "log_mode": log_mode, "mode": ha_policy.mode(),
-           "support": sorted(calls), "tz_note": tz_note(), "findings": findings(record, now=now,
-                                                                                    names_of=names_of),
+           # The time zone note only where the card shows a time: a use or a finding.
+           "support": sorted(calls), "tz_note": tz_note() if uses or found else "", "findings": found,
            "status": services.ha_access_status(record) if record.pending_access else None}
     if not scoped_req:
         saved_before = bool(pick_map) or HaSceneApproval.objects.filter(install=record).exists() \
@@ -880,7 +882,7 @@ def mode_view(now=None):
     rows.sort(key=lambda r: fold(r["name"]))
     kinds = {p["kind"] for p in g["problems"]}
     if g["ok"]:
-        gate_text = f"Ready to block: every app has been used for {GATE_WORD} with nothing that would have been blocked."
+        gate_text = f"Yes: every app has been used for {GATE_WORD} with nothing that would have been blocked."
     elif "not_logging" in kinds:
         gate_text = ""
     else:

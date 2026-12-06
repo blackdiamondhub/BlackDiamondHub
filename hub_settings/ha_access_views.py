@@ -104,14 +104,16 @@ def choose(request, app_id, kind):
         items = ha_access.choose_items(record, inst, cap)
         chosen = [t for t in request.POST.getlist("pick") if t in items["valid"]]
         before = sum(1 for g in items["groups"] for r in g["rows"] if r["on"])
+        had = (f"{name} still has the {before} {plural if before != 1 else ha_access.noun(domain, things, one=True)}"
+               " it had." if before else f"{name} still can't use any {plural}.")
         try:
             after = services.save_ha_picks(app_id, inst, cap, chosen, by=request.user.get_username())
         except (services.AccessChangePending, services.Busy):
-            messages.info(request, f"Not saved: {name} is being updated. {name} still has the {before} it had. "
-                                   "Try again in a minute.", extra_tags="neutral")
+            messages.info(request, f"Not saved: {name} is being updated. {had} Try again in a minute.",
+                          extra_tags="neutral")
             return redirect(request.path)
         except (services.ServiceError, ValueError):
-            messages.error(request, f"Not saved. {name} still has the {before} it had.")
+            messages.error(request, f"Not saved. {had}")
             return redirect(request.path)
         except Exception:
             log.exception("saving %s's %s list", app_id, cap)
@@ -128,7 +130,10 @@ def choose(request, app_id, kind):
                    title=f"Choose {plural}", plural=plural,
                    sub=f"{name} can {phrase[4:]} the {plural} you choose." if phrase.startswith("Can ")
                    else f"{name} can use the {plural} you choose.",
-                   items=items, q=request.GET.get("q") or "", mark=mark, tz_note=ha_access.tz_note(),
+                   items=items, q=request.GET.get("q") or "", mark=mark,
+                   # Only when the page shows a time ("Last used ..."); otherwise it's noise.
+                   tz_note=ha_access.tz_note() if any(r.get("last") for g in items["groups"]
+                                                      for r in g["rows"]) else "",
                    where=ha_access._instance_label(inst), heat_word=_heat_word(domain),
                    start_all=not items["chosen"],
                    manage_url=reverse("hub_settings_app_manage", args=[app_id]))
