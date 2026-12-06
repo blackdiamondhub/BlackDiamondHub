@@ -992,3 +992,62 @@ class LocalDeadlineTests(BoundBase):
             self.assertFalse(supervisor._outage(exc), exc)
         for exc in real:
             self.assertTrue(supervisor._outage(exc), exc)
+
+
+# --- 15. the deadline is checked first, and again where the GET would leave -----------------
+
+class _LatePool:
+    """A worker pool whose workers pick a job up only after ``delay``: a
+    worker that claims the job and starts after the caller's deadline."""
+
+    def __init__(self, pool, delay):
+        self.pool, self.delay = pool, delay
+
+    def submit(self, fn, *args):
+        def late():
+            time.sleep(self.delay)
+            return fn(*args)
+        return self.pool.submit(late)
+
+
+class DeadlineOrderTests(BoundBase):
+    """An expired RPC fails closed even while a backoff would hand out a
+    cached view; a worker that starts after the deadline sends nothing."""
+
+    gets_now = LocalDeadlineTests.gets_now
+    installed = LocalDeadlineTests.installed
+
+    def test_an_expired_rpc_during_a_backoff_gets_no_cached_view(self):
+        self.installed()
+        self.assertIsNotNone(supervisor.running_view("hello"))  # a cached view exists
+        supervisor._start_outage()  # a real backoff is on
+        self.assertGreater(supervisor._outage_until, time.monotonic())
+        before = self.gets_now()
+        self.assertIsNone(supervisor.running_view("hello", deadline=time.monotonic() - 1))
+        with self.assertRaises(supervisor.DeadlineSpent):
+            supervisor.get_app_bounded("hello", time.monotonic() - 1)
+        self.assertEqual(self.gets_now(), before)
+        # The backoff (a real outage's) still hands out the cached view to a live RPC.
+        self.assertIsNotNone(supervisor.running_view("hello"))
+
+    def test_a_worker_that_starts_after_the_deadline_sends_nothing(self):
+        self.installed()
+        self.assertIsNotNone(supervisor.running_view("hello"))
+        client, pool = supervisor._fence_parts()
+        before = self.gets_now()
+        with mock.patch.object(supervisor, "_fence_parts", return_value=(client, _LatePool(pool, 0.3))):
+            with self.assertRaises(supervisor.DeadlineSpent):
+                supervisor.get_app_bounded("hello", time.monotonic() + 0.1)
+            time.sleep(0.5)  # the late worker has run by now
+        self.assertEqual(self.gets_now(), before)  # no GET left after the deadline
+        self.assertEqual(supervisor._outage_until, 0.0)  # and no backoff
+        self.assertIsNotNone(supervisor.running_view("hello"))
+        self.assertEqual(self.gets_now(), before + 1)
+
+    def test_a_worker_that_starts_in_time_and_gets_no_reply_is_a_timeout(self):
+        self.installed()
+        self.addCleanup(self.sup.release.set)
+        self.sup.hang = True
+        with self.assertRaises(supervisor.SupervisorNoReply):
+            supervisor.get_app_bounded("hello", time.monotonic() + 0.1)
+        self.assertGreater(supervisor._outage_until, 0.0)

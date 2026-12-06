@@ -335,7 +335,38 @@ def _fence_parts():
         return _fence[1], _fence[2]
 
 
-def _fetch(client, path, deadline, params=None):
+class _Send:
+    """One bounded ask's hand-off between the caller and its worker: the
+    worker sends only if the deadline hasn't passed and the caller hasn't
+    given up; the caller, on giving up, knows whether it was sent."""
+
+    __slots__ = ("lock", "sent", "abandoned")
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.sent = self.abandoned = False
+
+    def claim(self, deadline):
+        """Worker entry, before the GET: raises DeadlineSpent (nothing sent)
+        when the deadline passed or the caller gave up while it was queued."""
+        with self.lock:
+            if self.abandoned or time.monotonic() >= deadline:
+                self.abandoned = True
+                raise DeadlineSpent("the request's deadline ran out before the supervisor was asked")
+            self.sent = True
+
+    def give_up(self):
+        """Caller's timeout: True when the GET was sent (a real timeout),
+        False when it never will be."""
+        with self.lock:
+            if not self.sent:
+                self.abandoned = True
+            return self.sent
+
+
+def _fetch(client, path, deadline, params=None, send=None):
+    if send is not None:
+        send.claim(deadline)
     with client.stream("GET", path, params=params) as resp:
         body = bytearray()
         for chunk in resp.iter_bytes():
@@ -366,6 +397,10 @@ def _ask(path, deadline, params=None):
     unreachable, a 5xx) starts the backoff and any answer ends it. Returns
     the raw reply."""
     global _probing
+    if deadline - time.monotonic() <= 0:
+        # The caller's own deadline first: an expired RPC fails closed for
+        # itself, never standing in a backoff refusal (and its stale view).
+        raise DeadlineSpent("the request's deadline ran out before the supervisor was asked")
     with _fence_lock:
         probe = False
         if _outage_until:
@@ -399,12 +434,14 @@ def _bounded(path, deadline, params=None):
     if left <= 0:
         raise DeadlineSpent("the request's deadline ran out before the supervisor was asked")
     client, pool = _fence_parts()
-    future = pool.submit(_fetch, client, path, deadline, params)
+    send = _Send()
+    future = pool.submit(_fetch, client, path, deadline, params, send)
     try:
         return future.result(timeout=left)
     except FutureTimeout as exc:
-        if future.cancel():
-            # It never left the queue (every worker busy): not sent.
+        future.cancel()
+        if not send.give_up():
+            # Never sent (queued, or its worker started too late): local.
             raise DeadlineSpent("the request's deadline ran out waiting for a worker") from exc
         raise SupervisorNoReply("no reply from the supervisor in time") from exc
     except (httpx.ConnectError, httpx.ConnectTimeout, FileNotFoundError, ConnectionRefusedError) as exc:
