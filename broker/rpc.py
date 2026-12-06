@@ -758,7 +758,7 @@ def displays_status(install, grants, payload):
         if row is None:
             return None
         return {"observed_at": row.observed_at.isoformat(), "received_at": row.received_at.isoformat(),
-                "data": {k: row.data.get(k) for k in render.SCHEMA}}
+                "eligible": row.eligible, "data": {k: row.data.get(k) for k in render.SCHEMA}}
 
     return {
         "ready_since": ready.isoformat(),

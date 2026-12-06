@@ -243,23 +243,47 @@ def names(app_id):
     return set(_model().objects.filter(app_id=app_id).values_list("name", flat=True))
 
 
+ENCRYPTED_FIELDS = ("key_id", "nonce", "ciphertext")
+
+
+def encrypted_models():
+    """Every model that keeps vault ciphertext (a ``key_id``/``nonce``/``ciphertext`` row).
+
+    Each must say what its rows are bound to with ``vault_aad(self) -> (app_id, name)``:
+    :func:`rotate` re-encrypts them all, so removing an old key never strands one.
+    """
+    from django.apps import apps
+
+    found = []
+    for model in apps.get_models():
+        names = {f.name for f in model._meta.get_fields()}
+        if {"key_id", "ciphertext"} & names:
+            if not callable(getattr(model, "vault_aad", None)):
+                raise SecretStoreError(f"{model._meta.label} keeps ciphertext but has no vault_aad()")
+            found.append(model)
+    return sorted(found, key=lambda m: m._meta.label)
+
+
 @sensitive_variables()
 def rotate():
-    """Re-encrypt every row under the current key: ``(rotated, already current)``."""
+    """Re-encrypt every vault row of every model under the current key: ``(rotated, already current)``."""
     from django.db import transaction
 
     kid, key = provider().current()
     keys = provider().keys()
     rotated = current = 0
     with transaction.atomic():
-        for row in _model().objects.select_for_update().order_by("pk"):
-            if row.key_id == kid:
-                current += 1
-                continue
-            value = decrypt(row.app_id, row.name, row.key_id, row.nonce, row.ciphertext, keys)
-            row.key_id, row.nonce, row.ciphertext = encrypt(row.app_id, row.name, value, (kid, key))
-            row.save(update_fields=["key_id", "nonce", "ciphertext", "updated"])
-            rotated += 1
+        for model in encrypted_models():
+            stamp = ["updated"] if any(f.name == "updated" for f in model._meta.get_fields()) else []
+            for row in model.objects.select_for_update().order_by("pk"):
+                if row.key_id == kid:
+                    current += 1
+                    continue
+                app_id, name = row.vault_aad()
+                value = decrypt(app_id, name, row.key_id, row.nonce, row.ciphertext, keys)
+                row.key_id, row.nonce, row.ciphertext = encrypt(app_id, name, value, (kid, key))
+                row.save(update_fields=list(ENCRYPTED_FIELDS) + stamp)
+                rotated += 1
     return rotated, current
 
 

@@ -71,6 +71,10 @@ class AppSecret(models.Model):
         ]
         ordering = ["app_id", "name"]
 
+    def vault_aad(self):
+        """What the ciphertext is bound to; :func:`hub_settings.vault.rotate` re-encrypts by it."""
+        return self.app_id, self.name
+
     def __str__(self):
         return f"{self.app_id}.{self.name} (secret)"
 

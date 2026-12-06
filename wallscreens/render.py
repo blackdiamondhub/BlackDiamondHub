@@ -5,17 +5,23 @@ The page's own heartbeat can't tell: page JS kept heartbeating while a graphics
 fault froze the Mercer Island screen for over an hour (2026-12-06). So the
 kiosk app reports natively, from its own thread, and signs every sample.
 
-- **Key.** The kiosk makes a 32-byte key and sends it once, with its screen
-  credential (``device/render-key/``). The hub keeps it encrypted with the
-  vault and takes the first key only. After that the key never crosses the wire.
+- **Key.** Agreed once by ECDH P-256 (``device/render-key/``, with the screen
+  credential): the kiosk sends its public key, the hub replies with an
+  ephemeral one, and each side derives the key with HKDF-SHA256 bound to the
+  screen id and both public keys (:func:`derive`). The key itself never
+  crosses the wire. The hub keeps it encrypted with the vault, first one only.
+  An active man-in-the-middle during that first exchange is out of scope.
 - **Request.** ``Authorization: BDH-Render <public_id>:<hex>``, an HMAC-SHA256
   over the method, path, body hash, boot id, sequence and timestamp
   (:func:`request_mac`). No bearer token; a missing or bad signature is refused.
 - **Replay.** Samples are accepted under a row lock on the screen's
   :class:`RenderState`: the sequence must rise within a boot, a new boot retires
-  the old one for good, and (screen, boot, seq) is unique.
-- **Freshness.** ``observed_at`` is the hub's receipt time less the kiosk's own
-  monotonic ``age_ms`` (time from measuring to sending).
+  the old one for good, and (screen, boot, seq) is unique. The newest sample is
+  the one the state points to.
+- **Freshness.** The device clock must be within 30 s of the hub's.
+  ``observed_at`` is the earlier of hub receipt and the device's send time,
+  less the kiosk's own monotonic ``age_ms``. A sample more than 10 s in transit
+  is kept but not ``eligible`` to count toward an action.
 
 Nothing in the page heartbeat path reads or writes these rows.
 """
@@ -26,10 +32,11 @@ import hmac
 import json
 import logging
 import re
-from datetime import timedelta
+from datetime import datetime, timedelta
+from datetime import timezone as dt_timezone
 
 from django.db import IntegrityError, transaction
-from django.db.models import F
+from django.db.models import F, Q
 from django.utils import timezone
 from django.views.decorators.debug import sensitive_variables
 
@@ -41,7 +48,11 @@ SCHEME = "BDH-Render"
 VERSION = 1
 MAX_BODY = 1024
 KEY_BYTES = 32
-TS_SKEW_S = 120
+POINT_BYTES = 65  # uncompressed P-256 public key
+HKDF_SALT = b"BDH-Render-1"
+HKDF_INFO = b"BDH-Render-1 key\n"
+TS_SKEW_S = 30  # device clock vs hub, either way
+MAX_TRANSIT_S = 10  # hub receipt minus device send time; more and the sample can't count toward an action
 MAX_AGE_MS = 60_000
 MAX_FAULT_LINES = 1000
 KEEP = 40
@@ -49,9 +60,10 @@ RETIRED_KEEP = 20
 KINDS = ("egl_swap", "sf_died", "gsl_proto", "gpu_thread_crash")
 
 _VAULT_APP = "wallscreens"
-_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-_SIG = re.compile(r"^[0-9a-f]{64}$")
-_ID = re.compile(r"^[0-9a-f]{1,32}$")
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_SIG = re.compile(r"[0-9a-f]{64}")
+_ID = re.compile(r"[0-9a-f]{1,32}")
+_B64URL = re.compile(r"[A-Za-z0-9_-]+")
 
 
 class Refused(Exception):
@@ -83,11 +95,13 @@ def _bool_or_null(v):
 
 
 def _boot(v):
-    return type(v) is str and bool(_UUID.match(v))
+    return type(v) is str and _UUID.fullmatch(v) is not None
 
 
 def _kinds(v):
-    return type(v) is list and len(set(v)) == len(v) and all(type(k) is str and k in KINDS for k in v)
+    # Types first: an unhashable element must fail the check, not raise.
+    return (type(v) is list and all(type(k) is str and k in KINDS for k in v)
+            and len(set(v)) == len(v))
 
 
 SCHEMA = {
@@ -140,21 +154,73 @@ def _vault_name(screen):
     return f"render:{screen.public_id}"
 
 
-@sensitive_variables("raw", "key", "value")
-def set_key(screen, value):
-    """Store the kiosk's key, first one only. ``value``: unpadded base64url of 32 bytes."""
-    from hub_settings import vault
+def _point(value):
+    """An uncompressed P-256 point (65 bytes) from unpadded base64url, checked to be on the curve."""
+    from cryptography.hazmat.primitives.asymmetric import ec
 
-    if type(value) is not str or len(value) > 64:
-        raise Refused(400, "bad_key", screen)
+    if type(value) is not str or len(value) > 100 or not _B64URL.fullmatch(value):
+        return None
     try:
         raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
     except (binascii.Error, ValueError):
-        raise Refused(400, "bad_key", screen) from None
-    if len(raw) != KEY_BYTES:
-        raise Refused(400, "bad_key", screen)
+        return None
+    if len(raw) != POINT_BYTES or raw[0] != 4:
+        return None
     try:
-        kid, nonce, ciphertext = vault.encrypt(_VAULT_APP, _vault_name(screen), raw.hex())
+        return raw, ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), raw)
+    except ValueError:
+        return None
+
+
+def _b64(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def public_bytes(private):
+    from cryptography.hazmat.primitives import serialization
+
+    return private.public_key().public_bytes(serialization.Encoding.X962,
+                                             serialization.PublicFormat.UncompressedPoint)
+
+
+@sensitive_variables("private", "shared")
+def derive(private, peer, screen_id, kiosk_pub, hub_pub):
+    """The render key: HKDF-SHA256 over the ECDH secret, bound to the screen and both public keys.
+
+    Either side calls it with its own private key and the other's public key; bdh-display's
+    RenderKeyAgreement does the same and checks the same vectors.
+    """
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+    shared = private.exchange(ec.ECDH(), peer)
+    info = HKDF_INFO + screen_id.encode() + b"\n" + kiosk_pub + hub_pub
+    return HKDF(algorithm=hashes.SHA256(), length=KEY_BYTES, salt=HKDF_SALT, info=info).derive(shared)
+
+
+@sensitive_variables("private", "key")
+def agree_key(screen, value, private=None):
+    """Agree the screen's key with the kiosk (first time only) and store it; returns the hub's
+    public key (unpadded base64url) for the reply. ``value``: the kiosk's public key.
+
+    Only public keys cross the wire. An active man-in-the-middle on the LAN during this first
+    exchange is out of scope (trust on first use; plan section 1).
+    """
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    from hub_settings import vault
+
+    kiosk = _point(value)
+    if kiosk is None:
+        raise Refused(400, "bad_key", screen)
+    if RenderKey.objects.filter(screen=screen).exists():
+        raise Refused(409, "key_set", screen)
+    private = private or ec.generate_private_key(ec.SECP256R1())
+    hub_pub = public_bytes(private)
+    key = derive(private, kiosk[1], screen.public_id, kiosk[0], hub_pub)
+    try:
+        kid, nonce, ciphertext = vault.encrypt(_VAULT_APP, _vault_name(screen), key.hex())
     except vault.SecretStoreError:
         raise Refused(503, "no_vault", screen) from None
     try:
@@ -163,6 +229,7 @@ def set_key(screen, value):
             RenderState.objects.get_or_create(screen=screen)
     except IntegrityError:
         raise Refused(409, "key_set", screen) from None
+    return _b64(hub_pub)
 
 
 @sensitive_variables("row")
@@ -182,8 +249,8 @@ def _key(screen):
 
 def _auth(header):
     scheme, _, value = (header or "").partition(" ")
-    public_id, _, sig = value.strip().partition(":")
-    if scheme != SCHEME or not _ID.match(public_id) or not _SIG.match(sig):
+    public_id, _, sig = value.partition(":")
+    if scheme != SCHEME or not _ID.fullmatch(public_id) or not _SIG.fullmatch(sig):
         return None, None
     return public_id, sig
 
@@ -215,8 +282,7 @@ def accept(request, now=None):
         raise Refused(401, "bad_sig", screen)
     if not valid(data):
         raise Refused(400, "schema", screen)
-    now = now or timezone.now()
-    if abs(now.timestamp() - data["ts"]) > TS_SKEW_S:
+    if abs((now or timezone.now()).timestamp() - data["ts"]) > TS_SKEW_S:
         raise Refused(409, "clock", screen)
     try:
         with transaction.atomic():
@@ -234,10 +300,14 @@ def accept(request, now=None):
                 state.boot_id = boot
             state.last_seq = seq
             state.save()
+            # Receipt time is taken under the lock, so it never runs backwards against the state.
+            received = now or timezone.now()
+            sent = datetime.fromtimestamp(data["ts"], dt_timezone.utc)
             sample = RenderSample.objects.create(
-                screen=screen, boot_id=boot, seq=seq, received_at=now,
-                observed_at=now - timedelta(milliseconds=data["age_ms"]), data=data)
-            old = list(RenderSample.objects.filter(screen=screen).order_by("-received_at", "-pk")
+                screen=screen, boot_id=boot, seq=seq, received_at=received,
+                observed_at=min(received, sent) - timedelta(milliseconds=data["age_ms"]),
+                eligible=(received - sent).total_seconds() <= MAX_TRANSIT_S, data=data)
+            old = list(RenderSample.objects.filter(screen=screen).order_by("-pk")
                        .values_list("pk", flat=True)[KEEP:])
             if old:
                 RenderSample.objects.filter(pk__in=old).delete()
@@ -257,11 +327,15 @@ def note_refused(refused, now=None):
 
 
 def latest(screen_ids=None):
-    """``{screen pk: newest RenderSample}`` for every screen that has one."""
-    rows = RenderSample.objects.order_by("screen_id", "-received_at", "-pk")
+    """``{screen pk: newest RenderSample}``: the sample each screen's :class:`RenderState` points to
+    (its current boot and last accepted seq), never ranked by time."""
+    states = RenderState.objects.exclude(boot_id="")
     if screen_ids is not None:
-        rows = rows.filter(screen_id__in=screen_ids)
-    out = {}
-    for row in rows:  # at most KEEP rows per screen
-        out.setdefault(row.screen_id, row)
-    return out
+        states = states.filter(screen_id__in=screen_ids)
+    want = {(sid, boot, seq) for sid, boot, seq in states.values_list("screen_id", "boot_id", "last_seq")}
+    if not want:
+        return {}
+    match = Q()
+    for sid, boot, seq in want:
+        match |= Q(screen_id=sid, boot_id=boot, seq=seq)
+    return {row.screen_id: row for row in RenderSample.objects.filter(match)}

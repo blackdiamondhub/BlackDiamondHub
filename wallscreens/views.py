@@ -93,21 +93,20 @@ def device_enrol(request):
 @csrf_exempt
 @require_POST
 @never_cache
-@sensitive_post_parameters()
-@sensitive_variables("data")
 def device_render_key(request):
-    """The kiosk app's one-time post of its render telemetry key, with the
-    screen credential. The first key stays; another gets 409 until the screen
-    is removed and set up again (see :mod:`wallscreens.render`)."""
+    """The kiosk app's one-time key agreement for render telemetry, with the
+    screen credential: its P-256 public key in, the hub's ephemeral public key
+    out. Only public keys cross the wire. The first key stays; another gets
+    409 until the screen is removed and set up again (see :mod:`wallscreens.render`)."""
     screen = core.device_from_request(request)
     if screen is None:
         return _no_store(JsonResponse({"ok": False, "error": "unknown screen"}, status=401))
     data = _json_body(request)
     try:
-        render.set_key(screen, data.get("key") if data else None)
+        hub_pub = render.agree_key(screen, data.get("pub") if data else None)
     except render.Refused as no:
         return _no_store(JsonResponse({"ok": False, "error": no.reason}, status=no.status))
-    return _no_store(JsonResponse({"ok": True}))
+    return _no_store(JsonResponse({"ok": True, "pub": hub_pub}))
 
 
 @csrf_exempt

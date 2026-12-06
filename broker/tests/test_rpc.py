@@ -437,7 +437,7 @@ class DisplaysStatusTests(RpcTestCase):
         from django.utils import timezone
 
         from wallscreens import render
-        from wallscreens.models import RenderSample, WallScreen
+        from wallscreens.models import RenderSample, RenderState, WallScreen
         from wallscreens.tests.test_render import sample
 
         quiet = WallScreen.objects.create(name="Hall", secret_hash="0" * 64, last_ip="192.168.1.98")
@@ -445,8 +445,9 @@ class DisplaysStatusTests(RpcTestCase):
         now = timezone.now()
         for seq in (1, 2):
             RenderSample.objects.create(screen=wall, boot_id=sample()["boot_id"], seq=seq, received_at=now,
-                                        observed_at=now - timedelta(seconds=seq),
+                                        observed_at=now - timedelta(seconds=seq), eligible=seq == 2,
                                         data=sample(seq=seq, fault_lines=seq))
+        RenderState.objects.create(screen=wall, boot_id=sample()["boot_id"], last_seq=2)
         self.app.granted_permissions = self.app.requested_permissions = [g.DISPLAYS_READ]
         save_all(self.app)
         result = self.ok("displays.status")
@@ -457,7 +458,8 @@ class DisplaysStatusTests(RpcTestCase):
         kitchen = by_name["Kitchen"]
         self.assertEqual(kitchen["id"], wall.public_id)
         self.assertEqual(set(kitchen), {"id", "name", "render"})  # no IP: apps bind by screen id
-        self.assertEqual(set(kitchen["render"]), {"observed_at", "received_at", "data"})
+        self.assertEqual(set(kitchen["render"]), {"observed_at", "received_at", "eligible", "data"})
+        self.assertIs(kitchen["render"]["eligible"], True)
         self.assertEqual(set(kitchen["render"]["data"]), set(render.SCHEMA))
         self.assertEqual(kitchen["render"]["data"]["seq"], 2)
         self.assertNotIn("192.168.1.99", json.dumps(result["screens"]))

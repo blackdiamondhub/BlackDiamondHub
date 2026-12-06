@@ -25,8 +25,9 @@ class WallScreen(models.Model):
     last_seen = models.DateTimeField(null=True, blank=True)
     app_version = models.CharField(max_length=32, blank=True)
     # Render telemetry posts the hub refused (see wallscreens.render); never the request itself.
-    render_rejects = models.PositiveIntegerField(default=0)
-    render_reject_reason = models.CharField(max_length=20, blank=True)
+    # Database defaults too, so the previous hub image can still insert screens after a rollback.
+    render_rejects = models.PositiveIntegerField(default=0, db_default=0)
+    render_reject_reason = models.CharField(max_length=20, blank=True, default="", db_default="")
     render_reject_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
@@ -37,7 +38,7 @@ class WallScreen(models.Model):
 
 
 class RenderKey(models.Model):
-    """The screen's render telemetry key, sent by the kiosk once and never again.
+    """The screen's render telemetry key, agreed once by ECDH and never sent.
 
     Encrypted with the hub vault (bound to ``wallscreens|render:<public_id>``):
     the hub needs the key itself to check the HMAC on each sample.
@@ -48,6 +49,9 @@ class RenderKey(models.Model):
     nonce = models.BinaryField()
     ciphertext = models.BinaryField()
     created = models.DateTimeField(auto_now_add=True)
+
+    def vault_aad(self):
+        return "wallscreens", f"render:{self.screen.public_id}"
 
 
 class RenderState(models.Model):
@@ -60,19 +64,24 @@ class RenderState(models.Model):
 
 
 class RenderSample(models.Model):
-    """One signed, accepted render sample (the newest few per screen are kept)."""
+    """One signed, accepted render sample (the newest few per screen are kept).
+
+    ``eligible`` is False when the sample spent too long in transit (hub receipt
+    minus the device's send time): it is kept for the record but can't count
+    toward an action. The newest sample is the one :class:`RenderState` points to.
+    """
 
     screen = models.ForeignKey(WallScreen, on_delete=models.CASCADE, related_name="render_samples")
     boot_id = models.CharField(max_length=36)
     seq = models.BigIntegerField()
     received_at = models.DateTimeField()
     observed_at = models.DateTimeField()
+    eligible = models.BooleanField(default=False)
     data = models.JSONField()
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["screen", "boot_id", "seq"],
                                                name="wallscreens_render_sample_once")]
-        indexes = [models.Index(fields=["screen", "-received_at"])]
 
 
 class ScreenLease(models.Model):
