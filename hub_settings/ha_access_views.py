@@ -27,32 +27,60 @@ def _manage(app_id, anchor="ha"):
     return reverse("hub_settings_app_manage", args=[app_id]) + f"#{anchor}"
 
 
-def selection(card, posted_lines, posted_scenes):
+SCENE_CHANGED = "This scene changed. Check its list again."
+HA_SILENT = "Home Assistant didn't answer. Nothing changed."
+
+
+def selection(card, posted_lines, posted_scenes, posted_keep=()):
     """``(permissions, picks, reapprove)`` for save_ha_access from the card
-    as shown and what the form posted: the fixed lines and exact scenes
-    ticked, every chosen line (the list is the control), and the approved
-    scenes still on. A changed scene left on is approved again."""
+    as shown and what the form posted: the fixed lines ticked, every chosen
+    line (the list is the control), and the scenes left on. A grouped line
+    the admin didn't touch (``keep``: posted only while it still shows as
+    it was) keeps exactly the strings it holds, so a line showing some of
+    its strings (mixed) never saves more than it showed; ticking one grants
+    all of it, unticking revokes all. A scene Home Assistant can't describe
+    now keeps its state as it was. A changed scene left on is approved again."""
     desc = card["desc"]
-    lines, scenes = set(posted_lines), set(posted_scenes)
+    lines, scenes, keep = set(posted_lines), set(posted_scenes), set(posted_keep)
     perms, picks, reapprove = [], {}, []
     for ln in desc["lines"] + desc["after"]:
-        if ln["kind"] == "chosen" or ln["id"] in lines:
+        if ln["kind"] == "chosen":
+            perms += ln["perms"]
+        elif ln["id"] in keep:
+            perms += ln["granted"]
+        elif ln["id"] in lines:
             perms += ln["perms"]
     for block in desc["scenes"]:
         on_approve = []
         for r in block["rows"]:
-            on = r["key"] in scenes and not r["unknown"]
+            if r["unknown"]:
+                on = r["on"] and (r["approved"] or bool(r["perm"]))  # as it was: nothing to check it against
+            else:
+                on = r["key"] in scenes
             if r["perm"]:
                 if on:
                     perms.append(r["perm"])
             elif on:
                 on_approve.append(r["id"])
-            if on and r["changed"] is not None:
+            if on and not r["unknown"] and r["changed"] is not None:
                 reapprove.append(r["key"])
         if block["approve_perms"]:
             perms += block["approve_perms"]
             picks[(block["instance"], "approve:scene")] = on_approve
     return sorted(set(perms)), picks, reapprove
+
+
+def stale_scenes(card, posted_scenes, seen):
+    """The scenes left on whose reach now isn't what the form showed (or
+    that the form didn't show): Save refuses them all (SCENE_CHANGED)."""
+    on = set(posted_scenes)
+    out = []
+    for block in card["desc"]["scenes"]:
+        for r in block["rows"]:
+            if r["key"] in on and not r["unknown"]:
+                if seen.get(tuple(r["key"].split("|", 1))) != r["hash"]:
+                    out.append(r["key"])
+    return out
 
 
 @staff_page
@@ -63,10 +91,20 @@ def save_access(request, app_id):
     card = ha_access.card(record)
     if card is None or card["state"] not in ("limited", "waiting"):
         return redirect(_manage(app_id))
-    perms, picks, reapprove = selection(card, request.POST.getlist("line"), request.POST.getlist("scene"))
+    posted_scenes = request.POST.getlist("scene")
+    seen = ha_policy.scene_seen(request.POST.getlist("scene_hash"))
+    if stale_scenes(card, posted_scenes, seen):
+        # Manage shows the scene's members as they are now; nothing was saved.
+        messages.warning(request, SCENE_CHANGED)
+        return redirect(_manage(app_id))
+    perms, picks, reapprove = selection(card, request.POST.getlist("line"), posted_scenes,
+                                        request.POST.getlist("keep"))
     try:
         services.save_ha_access(app_id, permissions=perms, picks=picks, reapprove=reapprove,
-                                by=request.user.get_username())
+                                by=request.user.get_username(), seen=seen)
+    except ha_policy.SceneChanged:
+        messages.warning(request, SCENE_CHANGED)
+        return redirect(_manage(app_id))
     except (services.AccessChangePending, services.Busy):
         messages.info(request, f"Not saved: {name} is being updated. What it can control is unchanged. "
                                "Try again in a minute.", extra_tags="neutral")
@@ -101,7 +139,13 @@ def choose(request, app_id, kind):
     services_ = {ha_access._grant(p).service for p in grants}
     phrase = ha_access.phrase(domain, services_)
     if request.method == "POST":
-        items = ha_access.choose_items(record, inst, cap)
+        # Checked against Home Assistant now, not a cached list from before an outage.
+        items = ha_access.choose_items(record, inst, cap,
+                                       names_of=lambda i: ha_access.names_for(i, fresh=True))
+        if not items["names_ok"]:
+            # The list can't be checked against Home Assistant: every pick stays as it was.
+            messages.info(request, HA_SILENT, extra_tags="neutral")
+            return redirect(request.path)
         chosen = [t for t in request.POST.getlist("pick") if t in items["valid"]]
         before = sum(1 for g in items["groups"] for r in g["rows"] if r["on"])
         had = (f"{name} still has the {before} {plural if before != 1 else ha_access.noun(domain, things, one=True)}"

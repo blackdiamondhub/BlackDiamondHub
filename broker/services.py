@@ -297,7 +297,7 @@ def _by_default(asked, have=()):
 
 
 def install(app_id, version=None, *, network=None, allow_lan=None, approve=False, permissions=None,
-            wait=True, timeout=INSTALL_TIMEOUT, show_to_guests=False):
+            wait=True, timeout=INSTALL_TIMEOUT, show_to_guests=False, scene_seen=None, by=""):
     """Install ``app_id`` from the catalog, or update it when it is installed.
 
     A fresh install approves what the version asks for, narrowed by
@@ -308,6 +308,11 @@ def install(app_id, version=None, *, network=None, allow_lan=None, approve=False
     ``show_to_guests`` (a fresh install only) puts the app on Settings -> What
     guests see once this install's manifest is verified and says it has
     something for guests (``hub.guest_access.on_manifest``).
+
+    ``scene_seen`` (the install screen: ``{(instance, scene): hash}``): the
+    scenes the admin allowed there are approved with the reach they were
+    shown; one that changed since, or wasn't shown, stays awaiting approval
+    on Manage (it can't run until Save there).
     """
     if network is not None and network not in NETWORKS:
         raise ServiceError(f"network must be one of {', '.join(NETWORKS)}")
@@ -329,7 +334,8 @@ def install(app_id, version=None, *, network=None, allow_lan=None, approve=False
         if AppInstall.objects.filter(app_id=app_id).exists():  # installed while we waited
             return update_to(app_id, version, approve=approve, network=network, allow_lan=allow_lan,
                              permissions=permissions, wait=wait, timeout=timeout)
-        record = _install_new(app_id, version, network, allow_lan, permissions, show_to_guests)
+        record = _install_new(app_id, version, network, allow_lan, permissions, show_to_guests,
+                              scene_seen=scene_seen, by=by)
         if wait:
             _finish(record, timeout)
         else:
@@ -338,7 +344,8 @@ def install(app_id, version=None, *, network=None, allow_lan=None, approve=False
         return record
 
 
-def _install_new(app_id, version, network, allow_lan, permissions, show_to_guests=False):
+def _install_new(app_id, version, network, allow_lan, permissions, show_to_guests=False, *, scene_seen=None,
+                 by=""):
     entry = _entry(app_id, version)
     want = requested(entry)
     approved = want["network"] if network is None else network
@@ -363,6 +370,8 @@ def _install_new(app_id, version, network, allow_lan, permissions, show_to_guest
         record.full_clean(exclude=["port"])
         record.save()
         _note_ha_declines(record, permissions)
+    if scene_seen is not None:
+        _approve_install_scenes(record, scene_seen, by)
     # The delete runs outside the failed block: inside it, the raise would roll it back.
     try:
         with leases.fence():
@@ -372,6 +381,16 @@ def _install_new(app_id, version, network, allow_lan, permissions, show_to_guest
             record.delete()
         raise
     return record
+
+
+def _approve_install_scenes(record, seen, by):
+    """The install screen's scenes: approved with the reach shown, if it is
+    still that; otherwise left for Manage (never a reason to fail the install)."""
+    try:
+        ha_policy.store_exact_scenes(record, record.granted_permissions or (), by=by, seen=seen,
+                                     skip_changed=True)
+    except Exception:
+        log.exception("%s: couldn't store the scenes approved on the install screen", record.app_id)
 
 
 VERIFIED, PENDING, SUPERSEDED = "verified", "pending", "superseded"
@@ -2321,7 +2340,7 @@ def settle_pending_access():
     return done
 
 
-def save_ha_access(app_id, *, picks=None, permissions=None, reapprove=(), by="", reader_for=None):
+def save_ha_access(app_id, *, picks=None, permissions=None, reapprove=(), by="", reader_for=None, seen=None):
     """The admin's Save on Manage's Home Assistant card: the listed (limited)
     access becomes the app's, the unlimited access it held is dropped, and
     ``picks`` (``{cap: [entity, ...]}``) replace the chosen lists given. A
@@ -2332,7 +2351,9 @@ def save_ha_access(app_id, *, picks=None, permissions=None, reapprove=(), by="",
     the admin ticked; the rest are declined (and stay declined). Only
     strings the app asks for are granted, never an unlimited one, never one
     the admin declined. Scenes approved before keep their stored hash unless
-    named in ``reapprove``. Refused while an update swaps the app's access;
+    named in ``reapprove``. ``seen`` (the card's form: ``{(instance, scene):
+    hash}``): a scene is approved only with the reach the admin was shown,
+    else ha_policy.SceneChanged and nothing is saved. Refused while an update swaps the app's access;
     when that waits only on an on_demand app starting, Save wakes it first
     (wake_for_access) and goes ahead once its first call has settled it."""
     with leases.held(app_id, "access"):
@@ -2341,10 +2362,10 @@ def save_ha_access(app_id, *, picks=None, permissions=None, reapprove=(), by="",
         if waiting is not None:
             wake_for_access(waiting)  # an on_demand app waiting to start: start it now
         return _save_ha_access(app_id, picks=picks, permissions=permissions, reapprove=reapprove, by=by,
-                               reader_for=reader_for)
+                               reader_for=reader_for, seen=seen)
 
 
-def _save_ha_access(app_id, *, picks, permissions, reapprove, by, reader_for):
+def _save_ha_access(app_id, *, picks, permissions, reapprove, by, reader_for, seen):
     from .models import AuditEntry
 
     with leases.held(app_id, "access"), transaction.atomic():
@@ -2378,8 +2399,9 @@ def _save_ha_access(app_id, *, picks, permissions, reapprove, by, reader_for):
             else:
                 targets = current.get((inst, cap), ())
             ha_policy.save_picks(record, cap, targets, instance=inst, by=by, reader_for=reader_for,
-                                 reapprove=reapprove)
-        ha_policy.store_exact_scenes(record, limited, by=by, reader_for=reader_for, reapprove=reapprove)
+                                 reapprove=reapprove, seen=seen)
+        ha_policy.store_exact_scenes(record, limited, by=by, reader_for=reader_for, reapprove=reapprove,
+                                     seen=seen)
         AuditEntry.record(app_id, "ha.access_saved", True, json.dumps(
             {"granted": limited, "dropped": dropped, "by": by})[:500])
     remote.installs_changed()
@@ -2396,7 +2418,8 @@ def save_ha_picks(app_id, instance, cap, targets, *, by=""):
         _refuse_mid_swap(record)
         if (instance, cap) not in ha_policy.caps(ha_policy.scoped(record.requested_permissions)):
             raise ServiceError("this version doesn't ask for that list")
-        ha_policy.save_picks(record, cap, targets, instance=instance, by=by)  # audited there
+        # Choose lists are pick: lists only; nothing here approves a scene.
+        ha_policy.save_picks(record, cap, targets, instance=instance, by=by, seen={})  # audited there
         after = ha_policy.picks(record).get((instance, cap), set())
     remote.installs_changed()
     return after

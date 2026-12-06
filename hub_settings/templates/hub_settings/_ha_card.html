@@ -51,11 +51,12 @@
                         <small>Until you save, {{ c.name }} can't run {{ r.name }}.</small>
                         {% else %}
                         <b>{{ r.name }}</b>
+                        {% if r.awaiting %}<small class="ha-info"><i class="fas fa-circle-info" aria-hidden="true"></i> Until you save, {{ c.name }} can't run {{ r.name }}.</small>{% endif %}
                         {% if r.unknown %}<small class="ha-info"><i class="fas fa-circle-info" aria-hidden="true"></i> Home Assistant doesn't say what this scene changes, so it can't be allowed.</small>
                         {% elif r.members %}<small>Also changes: {{ r.members|join:", " }}</small>{% endif %}
                         {% endif %}
                     </div>
-                    {% if not r.unknown %}<span class="hst-tog"><input type="checkbox" name="scene" value="{{ r.key }}"{% if r.on %} checked{% endif %} aria-label="Allow {{ r.name }}"><span></span></span>{% endif %}
+                    {% if not r.unknown %}<input type="hidden" name="scene_hash" value="{{ r.key }}={{ r.hash }}"><span class="hst-tog"><input type="checkbox" name="scene" value="{{ r.key }}"{% if r.on %} checked{% endif %} aria-label="Allow {{ r.name }}"><span></span></span>{% endif %}
                 </div>
             {% endfor %}
             </div>
@@ -81,6 +82,19 @@
         <button class="hst-btn" type="submit" data-save>{% if c.state == 'waiting' %}Save and limit {{ c.name }}{% else %}Save{% endif %}</button>
     </div>
     </form>
+    <script>
+    // A line showing some of its strings is mixed: neither on nor off. Its
+    // "keep" goes with Save until the toggle is changed; then the toggle says
+    // all (on) or none (off).
+    document.querySelectorAll('#ha input[data-mixed]').forEach(function (box) {
+        box.indeterminate = true;
+        box.addEventListener('change', function () {
+            box.removeAttribute('aria-checked');
+            var keep = document.querySelector('#ha input[data-keep="' + box.value + '"]');
+            if (keep) keep.disabled = true;
+        });
+    });
+    </script>
     {% endif %}
 
     {% if c.state == 'unlimited' or c.state == 'rollback' %}

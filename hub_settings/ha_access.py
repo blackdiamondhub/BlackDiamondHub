@@ -413,10 +413,17 @@ def scene_rows(record, inst, scene_ids, *, perm_for=None, on_for=None, names, re
                        "gone": [names.get(m)["name"] for m in sorted(old - set(members))]}
         elif appr is not None and unknown:
             changed = {"new": [], "gone": []}
+        on = on_for(sid) if on_for else True
         rows.append({"id": sid, "key": f"{inst}|{sid}", "name": t["name"],
                      "members": [names.get(m)["name"] for m in members], "unknown": unknown,
                      "changed": changed, "perm": perm_for(sid) if perm_for else "",
-                     "on": on_for(sid) if on_for else True, "approved": appr is not None})
+                     "on": on, "approved": appr is not None,
+                     # What the admin is shown, posted back with the form: Save
+                     # approves this exact reach or nothing (scene_seen).
+                     "hash": digest or "",
+                     # Allowed but never approved (e.g. installed before its reach
+                     # was stored): it can't run until Save stores what it changes.
+                     "awaiting": appr is None and not unknown and on})
     rows.sort(key=lambda r: fold(r["name"]))
     return rows
 
@@ -478,13 +485,18 @@ def describe_lines(perms, record=None, *, on=None, names_of=names_for, uses=(), 
         things = sorted(line["things"], key=lambda t: _order_key(t, heat_devs))
         dupes = _dupes(things)
         ids = {t["id"] for t in things}
+        # A line groups several strings; it shows what is granted of them:
+        # all (on), none (off) or some (mixed). Save keeps a mixed line's
+        # exact subset unless the admin changes the toggle (selection).
+        granted_here = sorted(p for p in line["perms"] if on(p))
         lines.append({
             "kind": "fixed", "id": line_id(line["perms"]), "instance": inst, "where": _instance_label(inst),
+            "granted": granted_here, "mixed": 0 < len(granted_here) < len(line["perms"]),
             "domain": line["domain"], "icon": _ICON.get(line["domain"], "fa-house"),
             "phrase": heading(phrase(line["domain"], line["services"])),
             "things": [{**t, "label": label(t, dupes)} for t in things],
             "missing": [label(t, dupes) for t in things if not t.get("found", True)],
-            "perms": sorted(line["perms"]), "on": any(on(p) for p in line["perms"]),
+            "perms": sorted(line["perms"]), "on": len(granted_here) == len(line["perms"]),
             "last_used": _last_seen(uses, ids), "used": used_text(_last_seen(uses, ids)),
             **_extras(line["domain"], things, heat_devs),
             "rank": _RANK.get(line["domain"], 3),
@@ -631,7 +643,7 @@ def card(record, *, limiting_update=False, names_of=names_for, reach=None, now=N
     out.update(state="waiting" if waiting else "limited", desc=desc, unused=unused,
                count=_thing_count(desc), changed=sum(s["changed"] for s in desc["scenes"]),
                needs_save=waiting or any(ln["seeded"] for ln in unconfirmed)
-               or any(r["changed"] is not None for s in desc["scenes"] for r in s["rows"]))
+               or any(r["changed"] is not None or r["awaiting"] for s in desc["scenes"] for r in s["rows"]))
     return out
 
 
@@ -823,9 +835,11 @@ def choose_items(record, inst, cap, *, names_of=names_for, now=None):
     chosen = set(st.proposed or ()) if seeded else current
     available = names.matching(cap[5:])
     ids = {t["id"] for t in available}
-    gone = [names.get(t) for t in sorted(chosen - ids)] if names.ok else []
+    # While Home Assistant is silent the saved picks still show (by id), so the
+    # page never reads as if nothing were chosen; it offers no Save then.
+    gone = [dict(names.get(t)) for t in sorted(chosen - ids)]
     for t in gone:
-        t["found"] = False
+        t["found"] = not names.ok
     uses = _uses(record.app_id)
     last = {}
     for u in uses:
@@ -873,6 +887,24 @@ def _join_names(names):
 
 def _day_text(day):
     return f"{day:%a}, {day:%b} {day.day}"
+
+
+def days_left(g, now):
+    """Whole days the recording still needs, rounded up (UX): it ends
+    GATE_DAYS after it started, or, after a day that restarted the clock,
+    GATE_DAYS after the start of the next day (hub time). At least 1 while
+    the gate says it's too new."""
+    import datetime
+    import math
+
+    since, clean = g.get("log_since"), g.get("clean_since")
+    zone = _hub_time(now).tzinfo
+    if since is not None and clean == _hub_time(since).date() + timedelta(days=1):
+        start = since
+    else:
+        start = datetime.datetime.combine(clean, datetime.time(), tzinfo=zone)
+    left = (start + timedelta(days=ha_policy.GATE_DAYS) - now).total_seconds() / 86400
+    return max(1, math.ceil(left))
 
 
 def mode_view(now=None):
@@ -942,8 +974,7 @@ def mode_view(now=None):
         if kinds & {"telemetry_gap", "in_flight"}:
             parts.append("some calls haven't been counted yet")
         if "too_new" in kinds and g.get("clean_since"):
-            done = g["clean_since"] + timedelta(days=ha_policy.GATE_DAYS)
-            left = max((done - ha_policy.today()).days, 1)
+            left = days_left(g, now)
             parts.append(f"recording for {left} more day{'' if left == 1 else 's'}")
         gate_text = "Not yet: " + (", ".join(parts) if parts else "still recording") + "."
     return {"mode": mode, "gate": g, "ready": g["ok"], "gate_text": gate_text, "rows": rows,

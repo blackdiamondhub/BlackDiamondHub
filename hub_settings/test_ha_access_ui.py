@@ -536,9 +536,10 @@ class UxReturnTests(HaScreens):
     def assert_refused_at_the_top(self, page, warn):
         self.assertNotIn('type="checkbox"', page)
         self.assertNotIn("fa-download", page)
-        note = re.search(r'<div class="hst-note( warn)?"[^>]*id="ap-refusal"', page)
+        note = re.search(r'<div class="hst-note (warn|info)"[^>]*id="ap-refusal"', page)
         self.assertIsNotNone(note)
-        self.assertEqual(bool(note.group(1)), warn)
+        # Amber for "can't, ever"; the neutral slate note (UX) for "not yet".
+        self.assertEqual(note.group(1), "warn" if warn else "info")
         self.assertLess(page.index('id="ap-refusal"'), page.index("<h3>Permissions</h3>"))
 
     def test_an_unlimited_refusal_is_a_warning_at_the_top_with_no_toggles(self):

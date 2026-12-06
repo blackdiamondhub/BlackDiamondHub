@@ -19,7 +19,7 @@ from django.utils import timezone
 from django.utils.html import format_html
 from django.views.decorators.http import require_POST
 
-from broker import catalog, contracts, grants, jobs, leases, names, services, shares, supervisor
+from broker import catalog, contracts, grants, ha_policy, jobs, leases, names, services, shares, supervisor
 from broker.models import AppInstall, AuditEntry, ShareBlob, ShareGrant
 from hub.modes import plugins
 
@@ -494,7 +494,10 @@ def store_app(request, app_id):
             # The sheet shows local network as required, so installing is the admin's LAN grant.
             record = services.install(app_id, entry["version"], permissions=chosen,
                                       allow_lan=want["network"] == "lan", wait=False,
-                                      show_to_guests=request.POST.get("guests") == "on")
+                                      show_to_guests=request.POST.get("guests") == "on",
+                                      # The scenes' reach as the screen showed it (UX §2.10).
+                                      scene_seen=ha_policy.scene_seen(request.POST.getlist("scene_hash")),
+                                      by=request.user.get_username())
         except (catalog.CatalogError, services.ServiceError, supervisor.SupervisorError) as exc:
             messages.error(request, f"Couldn't install: {exc}")
             return redirect("hub_settings_store_app", app_id)

@@ -1164,18 +1164,59 @@ def reapprove_keys(values):
     return out
 
 
-def _approve_scenes(install, inst, scenes, *, by, reader_for, reapprove):
+class SceneChanged(Exception):
+    """A scene to approve reaches something other than what the admin was
+    shown (``scenes``: ``[(instance, scene)]``). Nothing was saved."""
+
+    def __init__(self, scenes):
+        self.scenes = sorted(scenes)
+        super().__init__("changed since it was shown: " + ", ".join(f"{i}|{s}" for i, s in self.scenes))
+
+
+def scene_seen(values):
+    """``{(instance, scene): hash}`` from the form's ``scene_hash`` values
+    (``"instance|scene=hash"``): what each scene reached when the admin
+    was shown it. Anything else is ignored."""
+    out = {}
+    for v in values or ():
+        if isinstance(v, (tuple, list)) and len(v) == 2:
+            key, digest = v
+        elif isinstance(v, str) and "=" in v:
+            key, digest = v.rsplit("=", 1)
+        else:
+            continue
+        for k in reapprove_keys([key]):
+            out[k] = digest
+    return out
+
+
+def _check_seen(inst, scene, digest, seen):
+    """``seen`` None: no admin form (CLI, tests); otherwise the approval
+    stores ``digest`` only if it is the reach the admin was shown. A scene
+    the form didn't show (none in ``seen``) isn't approved at all."""
+    return seen is None or seen.get((inst, scene)) == digest
+
+
+def _approve_scenes(install, inst, scenes, *, by, reader_for, reapprove, seen=None):
     """Hash the scenes to approve. A scene already approved keeps its stored
     hash, unless ``(inst, scene)`` is in ``reapprove`` (then it gets the
-    current one). A scene whose reach can't be checked is refused (ScopeError)."""
+    current one). A scene whose reach can't be checked is refused (ScopeError).
+    With ``seen`` (an admin's form), a hash is stored only when it is the one
+    shown; otherwise SceneChanged, and nothing is stored."""
     from .models import HaSceneApproval
 
     have = {a.scene: a for a in HaSceneApproval.objects.filter(install=install, instance=inst)}
-    out = {}
+    out, changed = {}, []
     for s in scenes:
         if s in have and (inst, s) not in reapprove:
             continue
+        if seen is not None and (inst, s) not in seen:
+            continue  # not shown with what it changes: stays awaiting approval
         out[s] = scene_reach(inst, s) if reader_for is None else reader_for(inst, s)
+        if not _check_seen(inst, s, out[s][1], seen):
+            changed.append((inst, s))
+    if changed:
+        raise SceneChanged(changed)
     return out
 
 
@@ -1186,7 +1227,7 @@ def picks_confirmed(install, cap, instance=None):
                                       confirmed_at__isnull=False).exists()
 
 
-def save_picks(install, cap, targets, *, instance=None, by="", reader_for=None, reapprove=()):
+def save_picks(install, cap, targets, *, instance=None, by="", reader_for=None, reapprove=(), seen=None):
     """The admin's picks for ``cap`` (replacing the old ones), confirmed. A
     new scene is stored with the hash of what it reaches now; one approved
     before keeps its hash unless listed in ``reapprove``. Every target must
@@ -1205,7 +1246,7 @@ def save_picks(install, cap, targets, *, instance=None, by="", reader_for=None, 
     hashes = {}
     if cap == "approve:scene":
         hashes = _approve_scenes(install, inst, targets, by=by, reader_for=reader_for,
-                                 reapprove=reapprove_keys(reapprove))
+                                 reapprove=reapprove_keys(reapprove), seen=seen)
     with transaction.atomic():
         before = set(HaTargetPick.objects.filter(install=install, instance=inst, cap=cap)
                      .values_list("target", flat=True))
@@ -1227,12 +1268,17 @@ def save_picks(install, cap, targets, *, instance=None, by="", reader_for=None, 
          "by": by})[:500])
 
 
-def store_exact_scenes(install, perms, *, by="", reader_for=None, reapprove=()):
+def store_exact_scenes(install, perms, *, by="", reader_for=None, reapprove=(), seen=None, skip_changed=False):
     """Hash the scenes named by exact ``scene.turn_on@scene.x`` grants in
-    ``perms`` that have no approval yet (or are listed in ``reapprove``)."""
+    ``perms`` that have no approval yet (or are listed in ``reapprove``).
+    With ``seen`` (an admin's form), only the reach the admin was shown is
+    stored: any other raises SceneChanged before anything is written, or,
+    with ``skip_changed`` (the install screen), that scene stays unapproved
+    (it can't run until Manage's Save). Returns the scenes stored."""
     from .models import HaSceneApproval
 
     reapprove = reapprove_keys(reapprove)
+    todo, changed = [], []
     for p in scoped(perms):
         g = ha_scope.parse_call_grant(p)
         if g and g.kind == "exact" and g.domain == "scene":
@@ -1240,10 +1286,25 @@ def store_exact_scenes(install, perms, *, by="", reader_for=None, reapprove=()):
             exists = HaSceneApproval.objects.filter(install=install, instance=inst, scene=g.target).exists()
             if exists and (inst, g.target) not in reapprove:
                 continue
-            members, digest = scene_reach(inst, g.target) if reader_for is None else reader_for(inst, g.target)
-            HaSceneApproval.objects.update_or_create(
-                install=install, instance=inst, scene=g.target,
-                defaults={"members_hash": digest, "members": members, "approved_by": by})
+            if seen is not None and (inst, g.target) not in seen:
+                continue  # not shown with what it changes: stays awaiting approval
+            try:
+                members, digest = scene_reach(inst, g.target) if reader_for is None else reader_for(inst, g.target)
+            except Exception:
+                if skip_changed:
+                    continue
+                raise
+            if not _check_seen(inst, g.target, digest, seen):
+                changed.append((inst, g.target))
+                continue
+            todo.append((inst, g.target, members, digest))
+    if changed and not skip_changed:
+        raise SceneChanged(changed)
+    for inst, scene, members, digest in todo:
+        HaSceneApproval.objects.update_or_create(
+            install=install, instance=inst, scene=scene,
+            defaults={"members_hash": digest, "members": members, "approved_by": by})
+    return [(inst, scene) for inst, scene, _m, _d in todo]
 
 
 def changed_scenes(install, reader_for=None):

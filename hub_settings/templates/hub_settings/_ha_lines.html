@@ -9,7 +9,7 @@
                 <div class="lbl"><b>{{ r.name }}{% if mode == 'review' %} <span class="ha-new">NEW</span>{% endif %}</b>
                 {% if r.unknown %}<small class="ha-info"><i class="fas fa-circle-info" aria-hidden="true"></i> Home Assistant doesn't say what this scene changes, so it can't be allowed.</small>
                 {% elif r.members %}<small>Also changes: {{ r.members|join:", " }}</small>{% endif %}</div>
-                {% if mode == 'install' and r.perm and not r.unknown %}<span class="hst-tog"><input type="checkbox" name="haline" value="{{ r.perm }}" checked aria-label="Allow {{ r.name }}"><span></span></span>{% endif %}
+                {% if mode == 'install' and r.perm and not r.unknown %}<input type="hidden" name="scene_hash" value="{{ r.key }}={{ r.hash }}"><span class="hst-tog"><input type="checkbox" name="haline" value="{{ r.perm }}" checked aria-label="Allow {{ r.name }}"><span></span></span>{% endif %}
             </label>
         {% endfor %}
         </div>

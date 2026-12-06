@@ -30,6 +30,8 @@
     .hc-foot { padding: 14px 22px; color: var(--dim); font-size: 13px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
     .hc-foot .sp { flex: 1; }
     [hidden] { display: none !important; }
+    /* One Save at a time: the bar's while it shows. */
+    body:has(.hst-dirty.on) .hst-choose-save { display: none; }
     @media (max-width: 760px) {
         .hc-foot .hst-btn { width: 100%; }
     }
@@ -43,10 +45,10 @@
     </div>
 </div>
 {% include 'hub_settings/_apps_messages.html' %}
-{% if items.seeded %}<div class="hst-note" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> Chosen for you from what {{ name }} used before. Check them, then tap Save.</div>{% endif %}
-{% if items.missing_seeds %}<div class="hst-note" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ name }} used to list these, but Home Assistant doesn't have them: {{ items.missing_seeds|join:", " }}.</div>{% endif %}
-{% if not items.names_ok %}<div class="hst-note warn" role="status"><i class="fas fa-circle-exclamation" aria-hidden="true"></i> Home Assistant isn't answering, so this list may be incomplete. What's saved is unchanged.</div>{% endif %}
-<form method="post" id="hc-form" class="hst-card"{% if items.seeded %} data-save-ready{% endif %}>{% csrf_token %}
+{% if items.seeded %}<div class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> Chosen for you from what {{ name }} used before. Check them, then tap Save.</div>{% endif %}
+{% if items.missing_seeds %}<div class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ name }} used to list these, but Home Assistant doesn't have them: {{ items.missing_seeds|join:", " }}.</div>{% endif %}
+{% if not items.names_ok %}<div class="hst-note warn" role="status"><i class="fas fa-circle-exclamation" aria-hidden="true"></i> Home Assistant isn't answering, so this list can't be changed now. What's saved is unchanged.</div>{% endif %}
+<form method="post" id="hc-form" class="hst-card"{% if items.seeded and items.names_ok %} data-save-ready{% endif %}>{% csrf_token %}
     {% if not items.flat %}
     <div class="hc-tools" id="hc-tools">
         <div class="hc-search">
@@ -66,7 +68,7 @@
         {% if g.room %}<div class="hc-room"><span>{{ g.room }}</span><span class="n"><span data-on>0</span> of {{ g.rows|length }}</span></div>{% endif %}
         {% for r in g.rows %}
         <label class="hc-row{% if r.id == mark %} hc-mark{% endif %}" data-s="{{ r.search }}" data-name="{{ r.name }}" data-heat="{{ r.heat|yesno:'1,' }}" data-out="{{ r.outdoor|yesno:'1,' }}" data-outheat="{{ r.outdoor_heat|yesno:'1,' }}" title="{{ r.id }}">
-            <input type="checkbox" name="pick" value="{{ r.id }}"{% if r.on %} checked{% endif %}>
+            <input type="checkbox" name="pick" value="{{ r.id }}"{% if r.on %} checked{% endif %}{% if not items.names_ok %} disabled{% endif %}>
             <div class="lbl"><b>{{ r.label }}</b>
                 {% if not r.found %}<small><i class="fas fa-circle-info" aria-hidden="true"></i> Home Assistant doesn't have this any more.</small>
                 {% else %}<small>{{ r.second }}{% if r.last %} · Last used {{ r.last }}{% endif %}</small>{% endif %}
@@ -76,11 +78,12 @@
         {% endfor %}
     </div>
     {% empty %}
-    <p class="hc-empty">Home Assistant has no {{ plural }}.</p>
+    <p class="hc-empty">{% if items.names_ok %}Home Assistant has no {{ plural }}.{% else %}None chosen yet.{% endif %}</p>
     {% endfor %}
     </div>
     <div class="hc-empty" id="hc-none" hidden><span></span> <button type="button" class="hst-btn ghost" id="hc-none-clear">Clear search</button></div>
-    <div class="hc-foot"><span class="sp">{{ tz_note }}</span><button class="hst-btn" type="submit" data-save>Save</button></div>
+    {# Nothing can be checked against Home Assistant while it's silent: no Save (the POST refuses too). #}
+    <div class="hc-foot"><span class="sp">{{ tz_note }}</span>{% if items.names_ok %}<button class="hst-btn hst-choose-save" type="submit" data-save>Save</button>{% endif %}</div>
 </form>
 <script>
 (function () {
