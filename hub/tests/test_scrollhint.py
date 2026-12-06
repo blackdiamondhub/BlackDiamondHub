@@ -131,6 +131,17 @@ box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;
             "const done = arguments[arguments.length - 1]; let n = arguments[0];"
             "const f = () => (--n > 0 ? requestAnimationFrame(f) : done()); requestAnimationFrame(f)", n)
 
+    def scroll_page(self, y):
+        """Put the page at scrollTop `y` now. The hub's Bootstrap sets
+        `scroll-behavior: smooth` on <html>, so a plain window.scrollTo only
+        starts an animation; on a slow runner the next sample then reads the
+        chevron mid-scroll (#527). Jump instantly and check it landed."""
+        b = self.browser
+        b.execute_script("window.scrollTo({top: arguments[0], behavior: 'instant'})", y)
+        self.assertEqual(b.execute_script("return Math.round(document.scrollingElement.scrollTop)"), round(y),
+                         "the page is where the test put it")
+        self.frames()
+
     def assert_never_paints_over(self, upto=900):
         """Step through the list, then sweep it with smooth scrolls, checking
         every frame the hint is painted in (a capture listener's frame runs
@@ -275,7 +286,7 @@ box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;
         self.assertGreaterEqual(hint["box"][0], width // 2 + 300, hint)
         self.assertLess(hint["box"][0], width // 2 + 410, hint)
         # It still goes at the end of the page.
-        b.execute_script("window.scrollTo(0, document.documentElement.scrollHeight)")
+        self.scroll_page(b.execute_script("const e = document.scrollingElement; return e.scrollHeight - e.clientHeight"))
         WebDriverWait(b, 5).until(lambda d: not self.page_hint()["on"])
 
     def assert_page_chevron_avoids(self, show=True):
@@ -551,8 +562,7 @@ box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;
         out, y = [], 0
         while True:
             last = y >= b.execute_script(end)
-            b.execute_script("window.scrollTo(0, arguments[0])", y)
-            self.frames()
+            self.scroll_page(y)
             hint = b.execute_script(self.SNOW_HINT)
             if hint["on"]:
                 self.assertEqual(hint["over"], [], (y, hint))
@@ -647,10 +657,7 @@ box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;
         top = side("top")
         self.assertTrue(top["gutter"], top)
         for y in (300, 700, 1000, 1200):
-            # Bootstrap makes window scrolling smooth; jump straight there.
-            b.execute_script("window.scrollTo({top: arguments[0], behavior: 'instant'})", y)
-            self.frames()
-            self.assertEqual(b.execute_script("return Math.round(scrollY)"), y)
+            self.scroll_page(y)
             b.execute_script("window.hubScrollHint.refresh()")
             self.frames(3)
             side(f"rescan at {y}")
@@ -668,9 +675,7 @@ box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;
         self.frames(3)
         again = side("off and on again at 1200")
         self.assertTrue(again["on"] and again["gutter"], again)
-        b.execute_script("window.scrollTo({top: 0, behavior: 'instant'})")
-        self.frames()
-        self.assertEqual(b.execute_script("return Math.round(scrollY)"), 0)
+        self.scroll_page(0)
         b.execute_script("window.hubScrollHint.refresh()")
         self.frames(3)
         side("back at the top")
