@@ -25,6 +25,7 @@
                  color: var(--fg); font-weight: 600; font-size: 14px; text-decoration: none; }
     .ap-top .since { font-size: 13px; color: var(--mut); margin-top: 4px; }
     .ap-top .since a { color: var(--acc); text-decoration: none; display: inline-flex; align-items: center; min-height: 48px; }
+    .ap-top .since .cn-go { white-space: nowrap; }
     .ap-pct small svg { width: 12px; height: 12px; vertical-align: -1px; margin-right: 3px; }
     .ap-hub .ap-row { border-top: 0; }
     .ap-top { display: flex; gap: 18px; align-items: center; padding: 18px 22px; }
@@ -40,6 +41,8 @@
         .ap-top .who { flex: 1 0 100%; }
         .ap-top .ap-pct { text-align: left; min-width: 0; display: flex; align-items: baseline; gap: 8px; }
         .ap-top .ap-pct b { display: inline; font-size: 24px; }
+        /* Keep the 48 px tap area without making the line taller. */
+        .ap-top .since a { display: inline-block; min-height: 0; padding: 12px 0; margin: -12px 0; }
     }
     .ap-pill { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; font-weight: 700; padding: 5px 12px 5px 8px; border-radius: 999px; background: rgba(154,167,184,.15); color: var(--unknown); white-space: nowrap; }
     .ap-pill svg { width: 18px; height: 18px; flex: none; }
@@ -130,7 +133,7 @@
                 <div class="idl">{% if c.identity %}{{ c.identity|join:" · " }} &middot; {% endif %}<a href="{% url 'appliances_details' c.appliance.key %}">Details ›</a></div>
                 {% if c.verdict_label == "No connector" or c.verdict_label == "Being removed" %}
                 <div class="head">{{ c.loose_head }}</div>
-                {% if c.no_connector %}<div class="since">{% if c.no_connector_since %}No connector since {{ c.no_connector_since }}{% endif %}{% if c.connect_url %}{% if c.no_connector_since %} &middot; {% endif %}<a class="ap-msg-link" href="{{ c.connect_url }}">Connect it ›</a>{% endif %}</div>{% endif %}
+                {% if c.no_connector %}<div class="since">{% if c.no_connector_since %}No connector since {{ c.no_connector_since }}{% endif %}{% if c.connect_url %} <span class="cn-go">{% if c.no_connector_since %}&middot; {% endif %}<a class="ap-msg-link" href="{{ c.connect_url }}">Connect it ›</a></span>{% endif %}</div>{% endif %}
                 {% else %}
                 <div class="head">{{ c.appliance.headline|default:"Waiting for its first reading." }}</div>
                 <div class="meta">{% if c.checked %}checked {{ c.checked }}{% endif %}{% if c.source %} &middot; via {% if c.source == 'esphome' %}ESPHome{% elif c.source == 'ha' %}Home Assistant{% else %}{{ c.source }}{% endif %}{% endif %}</div>
