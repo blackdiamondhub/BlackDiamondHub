@@ -35,7 +35,26 @@ def _local(dt):
     return timezone.localtime(dt).strftime("%I:%M %p").lstrip("0") if dt else ""
 
 
-def to_dict(cmd, appliance=None, device="heater"):
+def checking(cmd, now=None):
+    """An ``accepted`` command the hub can't place (§7.1 "Checking"): its write may have left (an
+    ``uncertain`` attempt) or its send deadline passed with nothing confirmed. It stays locked and ends
+    as "Set" or "Not confirmed", never "Sent"."""
+    from django.utils import timezone
+
+    from ..models import CommandAttempt
+    from .common import UNCERTAIN
+
+    if cmd.state != "accepted":
+        return False
+    now = now or timezone.now()
+    if getattr(cmd, "send_by", None) is not None and now > cmd.send_by:
+        return True
+    if not getattr(cmd, "pk", None):
+        return False
+    return CommandAttempt.objects.filter(command_id=cmd.pk, outcome=UNCERTAIN).exists()
+
+
+def to_dict(cmd, appliance=None, device="water heater", now=None):
     """A command (or the ``_Reused`` stand-in) for the JSON the admin page and apps read."""
     state, reason = cmd.state, (cmd.reason or None)
     observed = ""
@@ -44,7 +63,10 @@ def to_dict(cmd, appliance=None, device="heater"):
     elif state == "failed" and reason == "not_applied" and appliance is not None and cmd.value_observed is not None:
         observed = f"The {device} is on {value_words(appliance, cmd.control, cmd.value_observed)}"
     waiting = f"Waiting for the {device}" if state == "dispatched" else ""
-    words = ap.result_text(state, reason, waiting=waiting, observed=observed, device=device)
+    if checking(cmd, now):
+        words = ap.ResultText("spinner", "Checking", "pending", f"Waiting to hear from the {device}")
+    else:
+        words = ap.result_text(state, reason, waiting=waiting, observed=observed, device=device)
     out = {
         "command_id": str(cmd.command_id) if cmd.command_id else None,
         "state": state,

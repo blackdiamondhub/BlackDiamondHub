@@ -71,7 +71,7 @@ class LockFirstDeleteTests(TestCase):
                          ["appliances_appliance", "appliances_binding", "appliances_mapping",
                           "appliances_incident", "appliances_delivery",
                           # the control rows (none here): only the cascade's empty deletes
-                          "appliances_controlapproval", "appliances_authepoch", "appliances_intent",
+                          "appliances_controlapproval", "auth_epoch", "appliances_intent",
                           "appliances_controloverride"])
         self.assertFalse(Delivery.objects.exists())
 

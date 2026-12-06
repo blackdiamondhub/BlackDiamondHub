@@ -91,21 +91,29 @@ class FakeBoardControlTests(TransactionTestCase):
         self.readings = []
         real = observe.on_readings
 
-        def seen(ticket, decoded, fence, now_ts=None):
-            real(ticket, decoded, fence, now_ts)
+        def seen(ticket, decoded, fence, now_ts=None, **kw):
+            real(ticket, decoded, fence, now_ts, **kw)
             self.readings.append(dict(decoded.values))
 
         self.enterContext(mock.patch.object(observe, "on_readings", side_effect=seen))
 
+        self.runner = None
+        self.addCleanup(self._stop_runner)
+        self._start_runner()
+        self.transport = InHubEsphome(lambda pk: self.runner if pk == self.heater.pk else None)
+
+    def _start_runner(self):
+        """A source worker for the heater, connected and past the board's first dump."""
+        n = len(self.readings)
         mapping = next(iter(worker.Manager().wanted().values()))
         self.runner = worker.Runner(mapping, decode_apply=self._decode, write_status=lambda status, evaluate: None)
         self.runner.start()
-        self.addCleanup(self._stop_runner)
-        self.transport = InHubEsphome(lambda pk: self.runner if pk == self.heater.pk else None)
         until("the board's first dump", lambda: self.runner.loop is not None and self.runner.call(
-            lambda: self.runner.command_info("water_heater")[0] is not None and len(self.readings) > 0))
+            lambda: self.runner.command_info("water_heater")[0] is not None) and len(self.readings) > n)
 
     def _stop_runner(self):
+        if self.runner is None:
+            return
         self.runner.stop()
         if self.runner.thread is not None:
             self.runner.thread.join(10)
@@ -213,8 +221,39 @@ class FakeBoardControlTests(TransactionTestCase):
         self.assertEqual(self.state(cmd).state, TIMED_OUT)
         self.assertFalse(ControlOverride.objects.exists())
 
-    # -- external changes -----------------------------------------------------------------------------
+    # -- a restarted link (findings 2 and 3) ----------------------------------------------------------
 
+    def test_a_command_checked_on_one_link_is_never_written_on_its_replacement(self):
+        """The Runner is replaced under the same ticket between the translate stage and the send. The
+        replacement may even share the session number; the write must go over the checked link or none."""
+        real = self.transport.prepare
+
+        def prepare(*args, **kwargs):
+            translated = real(*args, **kwargs)
+            self._stop_runner()
+            self._start_runner()  # same mapping, same ticket
+            return translated
+
+        with mock.patch.object(self.transport, "prepare", side_effect=prepare):
+            attempt, cmd = self.command("mode", "eco")
+        self.assertEqual((attempt.outcome, attempt.reason), ("not_sent", "source_unavailable"))
+        self.assertEqual((self.state(cmd).state, self.state(cmd).reason), (REFUSED, "source_unavailable"))
+        self.assertEqual(self.writes(), [])
+
+    def test_a_dispatched_command_is_read_back_by_the_replacement_link(self):
+        """Sent on one link, applied while the hub was reconnecting: the new link's first dump shows it."""
+        attempt, cmd = self.command("mode", "eco")
+        self.assertEqual(attempt.outcome, SENT)
+        until("the board to log it", self.writes)
+        self._stop_runner()
+        self.assertEqual(self.server.call(self.device.release_pending), 1)  # applied with no hub connected
+        self._start_runner()
+        cmd = until("observed", lambda: (c := self.state(cmd)).state == OBSERVED and c)
+        self.assertEqual(cmd.value_observed, "eco")
+        self.assertEqual([c["outcome"] for c in self.writes()], ["applied"])
+        self.assertFalse(ControlOverride.objects.exists())
+
+    # -- external changes -----------------------------------------------------------------------------
     def test_a_change_at_the_panel_against_the_intent_raises_the_override(self):
         _, cmd = self.command("mode", "eco")
         self.release()

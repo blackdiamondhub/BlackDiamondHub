@@ -244,9 +244,10 @@ class Delivery(LockFirstDelete):
 
 # -- control (docs/apps-and-connectors-design.md §5, §14.3; M3) ---------------------------------------------
 #
-# Rollback rule: these are new tables only, and none of their references to an existing table is a
-# database constraint (``db_constraint=False``, or a plain id column), so the previous image still
-# deletes appliances and uninstalls connectors on this schema. What it leaves behind is swept by
+# Rollback rule: these are new tables only, no column is added to an existing table, and none of their
+# references to an existing table is a database constraint (``db_constraint=False``, or a plain id
+# column), so the previous image still deletes appliances and uninstalls connectors on this schema
+# (tests/test_control_rollback_schema.py). What it leaves behind is swept by
 # ``appliances.control.pipeline.sweep_orphans`` on the worker tick. The cascades below are Django's,
 # taken in ``Appliance.lock_children`` order.
 
@@ -281,11 +282,16 @@ class AuthEpoch(LockFirstDelete):
     first use."""
 
     # PLACEHOLDER, shaped exactly as M5's (its hub PR owns this table and creates a row per appliance):
-    # deleted on rebase onto it. A missing row reads as authority_changed.
+    # deleted on rebase onto it. A missing row reads as authority_changed. No database FK (rollback
+    # rule, M5 plan §5): the previous image deletes appliances without knowing this table.
     objects = LockFirstQuerySet.as_manager()
-    appliance = models.OneToOneField(Appliance, on_delete=models.CASCADE, primary_key=True, related_name="+")
+    appliance = models.OneToOneField(Appliance, on_delete=models.CASCADE, primary_key=True, related_name="+",
+                                     db_constraint=False)
     auth_epoch = models.BigIntegerField(default=0)
     updated = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "auth_epoch"
 
 
 class Command(LockFirstDelete):
@@ -365,7 +371,10 @@ class CommandAttempt(LockFirstDelete):
     host = models.CharField(max_length=80, blank=True)
 
     class Meta:
-        constraints = [models.UniqueConstraint(fields=["command", "n"], name="attempt_n_once")]
+        constraints = [models.UniqueConstraint(fields=["command", "n"], name="attempt_n_once"),
+                       # The in-hub transport claims a command once, ever (pipeline.dispatch).
+                       models.UniqueConstraint(fields=["command"], condition=Q(transport="inhub_esphome"),
+                                               name="attempt_inhub_once")]
         indexes = [models.Index(fields=["outcome", "sent_at"], name="attempt_outcome_sent")]
 
 

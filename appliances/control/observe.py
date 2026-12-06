@@ -18,13 +18,15 @@ from django.db import transaction
 from django.utils import timezone
 
 from ..models import Appliance, Command, CommandAttempt, ControlOverride, Intent
-from .common import (DISPATCHED, FAILED, OBSERVE_GRACE, OBSERVED, OPEN, SENT, SETTLE, TIMED_OUT, UNCERTAIN,
-                     contract_of)
+from .common import (DISPATCHED, FAILED, OBSERVE_GRACE, OBSERVED, OPEN, OUTSTANDING, SENT, SETTLE, TIMED_OUT,
+                     UNCERTAIN, contract_of)
 
 log = logging.getLogger(__name__)
 
 #: Results on one control that count towards control_failed (link refusals, not policy ones).
 FAILING_IN_A_ROW = 3
+#: The S10 event for a change made at the appliance, not by the hub.
+EXTERNAL_CHANGE = "external_change"
 
 
 def _dt(ts):
@@ -60,21 +62,33 @@ def _current_attempt(cmd_id):
             .order_by("-n").first())
 
 
+def frame_at(fence, role, default):
+    """When ``role``'s newest frame in ``fence`` arrived (an aware datetime), else ``default``."""
+    got = (fence or {}).get(role)
+    return _dt(got[2]) if got and len(got) > 2 and got[2] is not None else default
+
+
 def fenced(attempt, fence, at):
-    """Whether a reading taken with ``fence`` (role -> (session, seq)) at ``at`` may count for ``attempt``."""
+    """Whether ``attempt.role``'s frame in ``fence`` (role -> (session, seq, at)), which arrived at ``at``,
+    may count for ``attempt``. Session numbers grow across Runners and restarts (worker.next_session)."""
     got = (fence or {}).get(attempt.role)
     if not got:
         return False
-    session, seq = got
+    session, seq = got[0], got[1]
     if attempt.link_session is None:
         # Possibly sent by a process that died (no record of where): a later frame of the role only.
         return at > attempt.claimed_at and attempt.outcome == UNCERTAIN
     return session > attempt.link_session or (session == attempt.link_session and seq > (attempt.seq_at_send or 0))
 
 
-def on_readings(ticket, decoded, fence, now_ts=None):
+def on_readings(ticket, decoded, fence, now_ts=None, baseline=None):
     """Readings the source worker just applied, with the frames they came from: settle the commands they
-    show, record mismatches, raise overrides. Under the appliance's lock, fenced by the ticket."""
+    show, record mismatches, then external changes. Under the appliance's lock, fenced by the ticket.
+
+    A reading counts for a command by its written role's own frame (session, seq and arrival time),
+    never by the snapshot's time: a fresh frame of another role doesn't make a cached one new.
+    ``baseline`` (the Runner's, reset each link session) is the last value seen of each control's
+    sensor: only a change from it is a change (the first reading of a session is a baseline)."""
     from .. import bindings
     from . import pipeline
 
@@ -87,7 +101,7 @@ def on_readings(ticket, decoded, fence, now_ts=None):
         contract = contract_of(appliance)
         if contract is None:
             return
-        busy = set()
+        busy, ours = set(), set()
         for cmd in Command.objects.filter(appliance_id=appliance.pk, state__in=OPEN).order_by("issued_at"):
             ctl = contract.controls.get(cmd.control)
             busy.add(cmd.control)
@@ -97,30 +111,55 @@ def on_readings(ticket, decoded, fence, now_ts=None):
             attempt = _current_attempt(cmd.pk)
             if attempt is None or attempt.binding_id != ticket.binding or attempt.mapping_version != ticket.version:
                 continue
-            if at > cmd.observe_by + OBSERVE_GRACE or not fenced(attempt, fence, at):
+            seen = frame_at(fence, attempt.role, at)
+            # The grace (OBSERVE_GRACE) is for a reading delivered late, never one taken late.
+            if seen > cmd.observe_by or not fenced(attempt, fence, seen):
                 continue
             reading = values[sensor]
             if matches(ctl, cmd.value, reading):
-                pipeline.settle(cmd.pk, OBSERVED, "", timezone.now(), value_observed=reading, observed_at=at)
+                pipeline.settle(cmd.pk, OBSERVED, "", timezone.now(), value_observed=reading, observed_at=seen)
                 busy.discard(cmd.control)
-            elif attempt.outcome == SENT and attempt.sent_at and at >= attempt.sent_at + SETTLE:
+                ours.add(cmd.control)
+            elif attempt.outcome == SENT and attempt.sent_at and seen >= attempt.sent_at + SETTLE:
                 Command.objects.filter(pk=cmd.pk, settled_at__isnull=True).update(value_observed=reading,
-                                                                                    observed_at=at)
-        _classify(appliance, contract, values, at, busy)
+                                                                                    observed_at=seen)
+        changes = _changes(contract, values, baseline, busy | ours)
+        if changes:
+            _classify(appliance, contract, changes, at)
+            _record_changes(appliance, changes, at)
 
 
-def _classify(appliance, contract, values, at, busy):
-    """An unexplained change on a control with an active intent (and no open command): an override."""
+def _changes(contract, values, baseline, ours):
+    """``{control: (before, now)}``: controls whose sensor changed from the baseline, not by a hub
+    command (open, or observed in this batch). Updates ``baseline``."""
+    if baseline is None:
+        return {}
+    out = {}
+    for name, ctl in sorted(contract.controls.items()):
+        sensor = (ctl.observe or {}).get("sensor")
+        if not sensor or sensor not in values or not (ctl.observe or {}).get("equals", True):
+            continue
+        now = values[sensor]
+        if now is None:
+            continue
+        had = sensor in baseline
+        before = baseline.get(sensor)
+        baseline[sensor] = now
+        if not had or name in ours or matches(ctl, before, now):
+            continue
+        out[name] = (before, now)
+    return out
+
+
+def _classify(appliance, contract, changes, at):
+    """An external change against an active intent: a ControlOverride (the banner) if the control has
+    ``alert_external``, else the intent ends quietly (S10)."""
     now = timezone.now()
-    for intent in Intent.objects.filter(appliance_id=appliance.pk, ended_at__isnull=True, until__gt=now):
+    for intent in Intent.objects.filter(appliance_id=appliance.pk, ended_at__isnull=True, until__gt=now,
+                                        control__in=list(changes)):
         ctl = contract.controls.get(intent.control)
-        sensor = (ctl.observe or {}).get("sensor") if ctl is not None else None
-        if not sensor or sensor not in values or intent.control in busy or not (ctl.observe or {}).get("equals"):
-            continue
-        if at <= intent.start:
-            continue
-        reading = values[sensor]
-        if reading is None or matches(ctl, intent.value, reading):
+        reading = changes[intent.control][1]
+        if ctl is None or at <= intent.start or matches(ctl, intent.value, reading):
             continue
         live = ControlOverride.objects.filter(appliance_id=appliance.pk, control=intent.control,
                                               cleared_at__isnull=True).first()
@@ -132,6 +171,28 @@ def _classify(appliance, contract, values, at, busy):
         elif live.value_reported != reading:
             ControlOverride.objects.filter(pk=live.pk).update(value_reported=reading)
 
+
+def _record_changes(appliance, changes, at):
+    """The S10 ``external_change`` event, whether or not the control alerts: one per batch, in the
+    appliance's recent events now and in history once committed (like apply's events)."""
+    from bdh_sdk import appliances as ap
+
+    from .. import history
+    from ..apply import RECENT_EVENTS
+
+    data = {"changes": [{"control": c, "from": b, "to": n} for c, (b, n) in sorted(changes.items())]}
+    event = ap.Event(EXTERNAL_CHANGE, at.timestamp(), data)
+    recent = {"kind": EXTERNAL_CHANGE, "at": event.observed_at, "data": data, "source": ap.ESPHOME}
+    appliance.recent_events = ([recent] + list(appliance.recent_events or []))[:RECENT_EVENTS]
+    appliance.save(update_fields=["recent_events"])
+
+    def write():
+        try:
+            history.ingest_event(appliance, event, ap.ESPHOME)
+        except Exception:  # noqa: BLE001 - history must never fail the live path
+            log.exception("appliances: history of an external change failed for %s", appliance.key)
+
+    transaction.on_commit(write)
 
 def expire(now=None):
     """Open commands past ``observe_by`` (+ the S16.5 grace) end: ``not_applied`` when a fenced reading
@@ -149,8 +210,14 @@ def expire(now=None):
                 continue
             attempt = _current_attempt(pk)
             if attempt is None:
-                if CommandAttempt.objects.filter(command_id=pk, outcome__in=("claimed", "sending")).exists():
-                    continue  # in flight in this process: its final check decides
+                outstanding = CommandAttempt.objects.filter(command_id=pk, outcome__in=OUTSTANDING)
+                if outstanding.exists():
+                    # Past send_by nothing can be sent for it any more (txn B and the handoff both check
+                    # the deadline), and with the lock held no txn B is running: a claim still open here
+                    # lost its record (a failed repair). It may have left: uncertain, then timed out.
+                    outstanding.update(outcome=UNCERTAIN, reason="unrecorded")
+                    pipeline.settle(pk, TIMED_OUT, "", now)
+                    continue
                 pipeline._refuse(pk, "deadline", now)
             elif cmd.state == DISPATCHED and attempt.outcome == SENT and cmd.value_observed is not None:
                 pipeline.settle(pk, FAILED, "not_applied", now)

@@ -12,11 +12,15 @@ writes) plugs in at the same two points.
 import asyncio
 import math
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .common import HANDOFF_WAIT, INHUB
 
 GRID_EPS = 1e-3
+#: The finest target step a board may describe; anything finer (or not finite) is invalid metadata.
+MIN_STEP = 0.01
+#: The widest target range a board may describe (°C).
+MAX_SPAN = 200.0
 
 
 class NotSent(Exception):
@@ -34,6 +38,8 @@ class Translated:
     role: str
     command: object  # bdh_sdk.appliances.ClimateCmd | SelectCmd
     session: int  # the link session it was validated against
+    # The exact link object (the Runner) that validated it: the write goes over that one or none.
+    link: object = field(default=None, compare=False, repr=False)
 
 
 @dataclass
@@ -75,21 +81,31 @@ class Transport:
 
 
 def climate_grid(info):
-    """The board's target grid: its min, then each multiple of its step in (min, max]."""
-    lo = float(getattr(info, "visual_min_temperature", 0) or 0)
-    hi = float(getattr(info, "visual_max_temperature", 0) or 0)
-    step = float(getattr(info, "visual_target_temperature_step", 0) or 0)
-    if not (math.isfinite(lo) and math.isfinite(hi) and step > 0 and hi >= lo):
-        return []
-    grid = [lo]
-    k = math.floor(lo / step + GRID_EPS) + 1
-    while k * step <= hi + GRID_EPS:
-        v = round(k * step, 6)
-        if v > lo + GRID_EPS:
-            grid.append(v)
-        k += 1
-    return grid
+    """The board's target grid as ``(min, max, step)``: its min, then each multiple of its step in
+    (min, max]. Raises :class:`NotSent` for metadata no real board sends (not finite, a step under
+    :data:`MIN_STEP`, an empty or too wide range)."""
+    try:
+        lo = float(getattr(info, "visual_min_temperature", 0) or 0)
+        hi = float(getattr(info, "visual_max_temperature", 0) or 0)
+        step = float(getattr(info, "visual_target_temperature_step", 0) or 0)
+    except (TypeError, ValueError):
+        raise NotSent("invalid_translation", "the board's temperature range isn't numbers") from None
+    if not all(math.isfinite(v) for v in (lo, hi, step)) or step < MIN_STEP or not lo <= hi <= lo + MAX_SPAN:
+        raise NotSent("invalid_translation", "the board describes an invalid temperature grid")
+    return lo, hi, step
 
+
+def on_grid(value, grid):
+    """Whether ``value`` is on ``grid`` (:func:`climate_grid`), in constant time and space."""
+    lo, hi, step = grid
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+        return False
+    if value < lo - GRID_EPS or value > hi + GRID_EPS:
+        return False
+    if abs(value - lo) <= GRID_EPS:
+        return True
+    k = round(value / step)
+    return abs(k * step - value) <= GRID_EPS and k * step > lo + GRID_EPS and k * step <= hi + GRID_EPS
 
 def _names(items):
     return {getattr(m, "name", str(m)).lower() for m in (items or ())}
@@ -105,8 +121,7 @@ def check_on_board(cmd, info):
         if cmd.preset is not None and cmd.preset not in (getattr(info, "supported_custom_presets", ()) or ()):
             raise NotSent("invalid_translation", f"preset {cmd.preset!r} isn't one the board takes")
         if cmd.target_c is not None:
-            grid = climate_grid(info)
-            if not any(abs(cmd.target_c - g) <= GRID_EPS for g in grid):
+            if not on_grid(cmd.target_c, climate_grid(info)):
                 raise NotSent("invalid_translation", f"{cmd.target_c} °C isn't on the board's grid")
     elif cmd.kind == "select":
         if cmd.option not in (getattr(info, "options", ()) or ()):
@@ -143,10 +158,14 @@ class InHubEsphome(Transport):
         if active != "esphome" or session is None:
             raise NotSent("source_unavailable", "the hub has no direct link to the device")
         check_on_board(cmd, info)
-        return Translated(cmd.role, cmd, session)
+        return Translated(cmd.role, cmd, session, runner)
 
     def send(self, appliance_pk, ticket, translated, send_by_ts, wait=HANDOFF_WAIT):
         runner = self._runner(appliance_pk, ticket)
+        if translated.link is None or runner is not translated.link:
+            # Another Runner under the same ticket (a restart): its session may share the number and
+            # describe other entities; the command was validated against the old one only.
+            raise NotSent("source_unavailable", "the link the command was checked against was replaced")
         h = Handoff(ticket, translated, send_by_ts)
         loop = runner.loop
         if loop is None or loop.is_closed():

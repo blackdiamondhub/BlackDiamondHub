@@ -261,13 +261,17 @@ class Runner:
         self.device_info = None
         self.keys = {}
         self.units = {}
-        # Control (appliances.control): each ESPHome session is numbered, and every state frame in it;
-        # role_seq[role] is (session, seq) of the role's newest frame. The entity infos are the board's
-        # own description of each bound role (the command grid), from the live session only.
+        # Control (appliances.control): each ESPHome session is numbered (next_session: larger for every
+        # later session, also of a replacement Runner or after a restart), and every state frame in it;
+        # role_seq[role] is (session, seq, arrival time) of the role's newest frame. The entity infos are
+        # the board's own description of each bound role (the command grid), from the live session only.
+        # reported: the last value of each control's sensor this session (external changes).
         self.session_no = 0
+        self.reported = {}
         self.frame_seq = 0
         self.role_seq = {}
         self.infos = {}
+        self._observe_lock = threading.Lock()
         self.client = None
         self.loop = None
         self.thread = None
@@ -380,8 +384,9 @@ class Runner:
                 self.keys[info.key] = role
                 self.units[role] = getattr(info, "unit_of_measurement", "") or ""
                 self.infos[role] = info
-            self.session_no += 1
+            self.session_no = next_session()
             self.frame_seq = 0
+            self.reported = {}
             self.client = client
             unbound = sorted(set(self.by_object.values()) - set(self.keys.values()))
             if unbound:
@@ -462,7 +467,7 @@ class Runner:
         if role is None:
             return
         self.frame_seq += 1
-        self.role_seq[role] = (self.session_no, self.frame_seq)
+        self.role_seq[role] = (self.session_no, self.frame_seq, self.clock())
         try:
             rs = esphome_role_state(state, self.units.get(role, ""), self.clock())
         except ValueError:
@@ -587,7 +592,8 @@ class Runner:
         from .control import observe
 
         try:
-            observe.on_readings(self.ticket, decoded, fence, self.clock())
+            with self._observe_lock:  # flushes may overlap: one matching (and baseline update) at a time
+                observe.on_readings(self.ticket, decoded, fence, self.clock(), baseline=self.reported)
         except Exception:  # noqa: BLE001 - never kill the loop
             log.exception("appliance %s: matching readings to commands failed", self.appliance_key)
         finally:
@@ -781,6 +787,20 @@ class Runner:
 
 
 # -- the manager ------------------------------------------------------------------------------------------
+
+_session_lock = threading.Lock()
+_last_session = 0
+
+
+def next_session():
+    """A new link session number, larger than every earlier one: of this Runner, of one it replaced
+    and of an earlier process (wall-clock nanoseconds, kept strictly increasing). A command's readback
+    fence and its handoff compare these, so they must never repeat (appliances.control.observe)."""
+    global _last_session
+    with _session_lock:
+        _last_session = max(time.time_ns(), _last_session + 1)
+        return _last_session
+
 
 def _peer(client):
     """``(host, port)`` the live ESPHome session is actually connected to, or None (then nothing is

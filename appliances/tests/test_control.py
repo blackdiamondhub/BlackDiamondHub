@@ -1,6 +1,8 @@
 """M3 control (plan §5, §6, §8.1–8.2): the pipeline with a stub transport (no device), the handoff,
 the write gate, rate limits, readback and words. The fake-device pass is ``test_control_fake``."""
 import asyncio
+import dataclasses
+import math
 import re
 import threading
 import uuid
@@ -19,7 +21,7 @@ from appliances.control import common, gate, observe, pipeline, policy, rate, re
 from appliances.control.common import (ACCEPTED, DISPATCHED, FAILED, NOT_SENT, OBSERVED, REFUSED, SENT,
                                        TIMED_OUT, UNCERTAIN)
 from appliances.control.transport import (Handoff, InHubEsphome, NotSent, Sent, Transport, Translated,
-                                          check_on_board, climate_grid)
+                                          check_on_board, climate_grid, on_grid)
 from appliances.models import (AuthEpoch, Binding, Command, CommandAttempt, ControlApproval, ControlOverride,
                                Intent, Mapping)
 from broker import tokens
@@ -125,6 +127,7 @@ class ControlBase(TestCase):
         self.admin = get_user_model().objects.create_user("stefan", is_staff=True, first_name="Stefan")
         self.approval = approve(self.heater, self.admin)
         self.transport = StubTransport()
+        self.baseline = {}  # the link session's last reported values (worker.Runner.reported)
         patcher = mock.patch.object(connector, "translate", side_effect=self._translate)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -147,7 +150,7 @@ class ControlBase(TestCase):
     def reading(self, values, fence=None, at=None):
         t = bindings.ticket(self.heater)
         observe.on_readings(t, ap.Decoded(values=values, observed_at=at), fence or {"water_heater": (1, 11)},
-                            at)
+                            at, baseline=self.baseline)
 
 
 class PipelineTests(ControlBase):
@@ -452,6 +455,137 @@ class ObserveTests(ControlBase):
         self.assertIn("couldn't set", cond.headline)
 
 
+    def test_an_uncertain_send_shows_checking_and_ends_set_never_sent(self):
+        cmd = self.submit()
+        self.transport.raise_on_send = RuntimeError("socket reset mid-write")
+        self.assertEqual(self.send(cmd).outcome, common.UNCERTAIN)
+        got = results.to_dict(self.fresh(cmd))
+        self.assertEqual((got["words"], got["tone"], got["final"]), ("Checking", "pending", False))
+        self.reading({"mode_setting": "high_demand"}, fence={"water_heater": (2, 1)})
+        got = results.to_dict(self.fresh(cmd), self.heater)
+        self.assertEqual((got["state"], got["words"], got["tone"]), (OBSERVED, "Set", "good"))
+
+    # -- which frame a reading came from (finding 3) ------------------------------------------------
+
+    def test_a_frame_taken_before_observe_by_and_delivered_in_the_grace_counts(self):
+        cmd = self.submit()
+        self.send(cmd)
+        by = self.fresh(cmd).observe_by
+        taken, delivered = (by - timedelta(seconds=1)).timestamp(), (by + timedelta(seconds=3)).timestamp()
+        self.reading({"mode_setting": "high_demand"}, fence={"water_heater": (1, 11, taken)}, at=delivered)
+        cmd = self.fresh(cmd)
+        self.assertEqual(cmd.state, OBSERVED)
+        self.assertEqual(cmd.observed_at.timestamp(), taken)
+
+    def test_a_frame_taken_after_observe_by_never_counts_even_inside_the_grace(self):
+        cmd = self.submit()
+        self.send(cmd)
+        by = self.fresh(cmd).observe_by
+        taken = (by + timedelta(seconds=2)).timestamp()
+        self.reading({"mode_setting": "high_demand"}, fence={"water_heater": (1, 11, taken)}, at=taken + 1)
+        self.assertEqual(self.fresh(cmd).state, DISPATCHED)
+        observe.expire(by + common.OBSERVE_GRACE + timedelta(seconds=1))
+        self.assertEqual(self.fresh(cmd).state, TIMED_OUT)
+
+    def test_a_cached_frame_is_not_made_new_by_a_fresh_frame_of_another_role(self):
+        """The heater's frame (the old value) arrived 0.1 s after the send, before the board settled; a
+        tank-temperature frame 15 s later makes the snapshot new, not the heater's value: no mismatch."""
+        cmd = self.submit("mode", "electric")
+        self.send(cmd)
+        sent = CommandAttempt.objects.get().sent_at.timestamp()
+        self.reading({"mode_setting": "eco", "upper_temp": 52.0},
+                     fence={"water_heater": (1, 11, sent + 0.1), "upper_temp": (1, 12, sent + 15)}, at=sent + 15)
+        self.assertIsNone(self.fresh(cmd).value_observed)
+        observe.expire(self.fresh(cmd).observe_by + common.OBSERVE_GRACE + timedelta(seconds=1))
+        done = self.fresh(cmd)
+        self.assertEqual((done.state, done.reason), (TIMED_OUT, ""))
+
+    def test_a_settled_heater_frame_with_another_value_is_not_applied(self):
+        cmd = self.submit("mode", "electric")
+        self.send(cmd)
+        sent = CommandAttempt.objects.get().sent_at.timestamp()
+        self.reading({"mode_setting": "eco"}, fence={"water_heater": (1, 11, sent + 11)}, at=sent + 11)
+        observe.expire(self.fresh(cmd).observe_by + common.OBSERVE_GRACE + timedelta(seconds=1))
+        self.assertEqual((self.fresh(cmd).state, self.fresh(cmd).reason), (FAILED, "not_applied"))
+
+
+class ExternalChangeTests(ControlBase):
+    """S10: a change at the heater (not by a hub command) is recorded as an ``external_change`` event,
+    whether or not the control alerts; against an active intent it raises the override (alerting) or
+    ends the intent quietly. A session's first reading is its baseline, never a change (finding 6)."""
+
+    def setUp(self):
+        super().setUp()
+        cmd = self.submit("mode", "high_demand")
+        self.send(cmd)
+        self.reading({"mode_setting": "high_demand"})
+        self.assertEqual(self.fresh(cmd).state, OBSERVED)
+        self.intent = Intent.objects.get(command=cmd)
+
+    def events(self):
+        self.heater.refresh_from_db()
+        return [e for e in self.heater.recent_events or [] if e["kind"] == observe.EXTERNAL_CHANGE]
+
+    def later(self, values, seconds=5):
+        self.reading(values, at=timezone.now().timestamp() + seconds)
+
+    def quiet(self, name):
+        """The contract with ``name`` not alerting (every water_heater/1 control alerts)."""
+        real = observe.contract_of
+
+        def contract_of(appliance):
+            c = real(appliance)
+            ctl = dataclasses.replace(c.controls[name], alert_external=False)
+            return dataclasses.replace(c, controls={**c.controls, name: ctl})
+
+        return mock.patch.object(observe, "contract_of", side_effect=contract_of)
+
+    def test_a_reconnect_baseline_is_not_a_change(self):
+        self.baseline.clear()  # a new link session
+        self.later({"mode_setting": "electric"})
+        self.assertFalse(ControlOverride.objects.exists())
+        self.assertEqual(self.events(), [])
+        self.assertIsNone(Intent.objects.get(pk=self.intent.pk).ended_at)
+
+    def test_an_unrelated_update_carrying_a_cached_mismatch_is_not_a_change(self):
+        self.baseline.clear()
+        self.later({"mode_setting": "electric"})  # the baseline
+        self.later({"mode_setting": "electric", "upper_temp": 52.5}, seconds=20)  # only the tank moved
+        self.assertFalse(ControlOverride.objects.exists())
+        self.assertEqual(self.events(), [])
+
+    def test_a_change_on_an_alerting_control_raises_the_override_and_records_the_event(self):
+        with self.captureOnCommitCallbacks(execute=True):
+            self.later({"mode_setting": "electric"})
+        o = ControlOverride.objects.get(cleared_at__isnull=True)
+        self.assertEqual((o.control, o.value_reported, o.value_intended), ("mode", "electric", "high_demand"))
+        self.assertEqual([e["data"] for e in self.events()],
+                         [{"changes": [{"control": "mode", "from": "high_demand", "to": "electric"}]}])
+
+    def test_a_change_on_a_quiet_control_ends_the_intent_and_still_records_the_event(self):
+        with self.quiet("mode"), self.captureOnCommitCallbacks(execute=True) as hooks:
+            self.later({"mode_setting": "electric"})
+        self.assertFalse(ControlOverride.objects.exists())
+        self.assertEqual(Intent.objects.get(pk=self.intent.pk).ended_how, "external")
+        self.assertEqual(len(self.events()), 1)
+        self.assertEqual(len(hooks), 1)  # the history write
+
+    def test_a_change_with_no_intent_is_still_recorded(self):
+        Intent.objects.update(ended_at=timezone.now(), ended_how="expired")
+        self.later({"setpoint": 50.0})  # the baseline for the setpoint
+        self.later({"setpoint": 55.0}, seconds=10)
+        self.assertFalse(ControlOverride.objects.exists())
+        self.assertEqual([e["data"]["changes"] for e in self.events()],
+                         [[{"control": "setpoint", "from": 50.0, "to": 55.0}]])
+
+    def test_the_hubs_own_change_is_not_external(self):
+        cmd = self.submit("mode", "eco")
+        self.send(cmd)
+        self.later({"mode_setting": "eco"})
+        self.assertEqual(self.fresh(cmd).state, OBSERVED)
+        self.assertEqual(self.events(), [])
+
+
 class HandoffTests(SimpleTestCase):
     """InHubEsphome's handoff with a real event loop and a runner double (no database)."""
 
@@ -474,8 +608,8 @@ class HandoffTests(SimpleTestCase):
         self.thread.start()
         self.addCleanup(self._stop)
         self.runner = self.Runner(self.loop)
-        self.transport = InHubEsphome(lambda pk: self.runner)
-        self.translated = Translated("water_heater", heater_cmd("mode", "eco"), 1)
+        self.transport = InHubEsphome(lambda pk: self.runner)  # looked up at each call
+        self.translated = Translated("water_heater", heater_cmd("mode", "eco"), 1, self.runner)
 
     def _stop(self):
         self.loop.call_soon_threadsafe(self.loop.stop)
@@ -497,6 +631,16 @@ class HandoffTests(SimpleTestCase):
         asyncio.run_coroutine_threadsafe(asyncio.sleep(0), self.loop).result(5)
         asyncio.run_coroutine_threadsafe(asyncio.sleep(0.05), self.loop).result(5)
         self.assertEqual(self.runner.writes, [])
+
+    def test_a_replaced_runner_writes_nothing(self):
+        """The command was checked against one Runner; another one now serves the same ticket (a
+        restart), possibly at the same session number: nothing is handed to it (finding 2)."""
+        old = self.runner
+        self.runner = self.Runner(self.loop)
+        with self.assertRaises(NotSent) as got:
+            self.transport.send(1, self.runner.ticket, self.translated, 9e9)
+        self.assertEqual(got.exception.reason, "source_unavailable")
+        self.assertEqual((old.writes, self.runner.writes), ([], []))
 
     def test_another_binding_has_no_link(self):
         with self.assertRaises(NotSent) as got:
@@ -530,17 +674,34 @@ class GateTests(SimpleTestCase):
         self.assertEqual(gate.describe(), "off")
 
 
+def board_targets(info):
+    """The board's grid spelled out (test-side only; the hub checks membership in constant space)."""
+    lo, hi, step = climate_grid(info)
+    k = math.floor(lo / step + 1e-3) + 1
+    out = [lo]
+    while k * step <= hi + 1e-3:
+        if k * step > lo + 1e-3:
+            out.append(round(k * step, 6))
+        k += 1
+    return out
+
+
 class GridTests(SimpleTestCase):
     def test_the_board_grid(self):
-        grid = climate_grid(CLIMATE)
+        grid = board_targets(CLIMATE)
         self.assertEqual(len(grid), 18)
         self.assertAlmostEqual(grid[0], 43.33333)
         self.assertEqual(grid[1:3], [44.0, 45.0])
         self.assertEqual(grid[-1], 60.0)
+        g = climate_grid(CLIMATE)
+        for target in grid:
+            self.assertTrue(on_grid(target, g), target)
+        for target in (43.0, 43.5, 44.5, 59.99, 60.5, 61.0):
+            self.assertFalse(on_grid(target, g), target)
 
     def test_every_grid_value_reads_back_within_tolerance_rounded_or_truncated(self):
         ctl = common.contract_of(TYPE).controls["setpoint"]
-        for target in climate_grid(CLIMATE):
+        for target in board_targets(CLIMATE):
             f = target * 9 / 5 + 32
             for stored in (round(f), int(f)):
                 stored = min(max(stored, 110), 140)
@@ -558,6 +719,39 @@ class GridTests(SimpleTestCase):
             check_on_board(ap.SelectCmd("vacation", "Off"), None)
         self.assertEqual(got.exception.reason, "not_ready")
 
+    def test_board_metadata_is_checked_in_constant_space(self):
+        """A tiny step over a wide range used to spell out every grid point (memory in proportion to
+        the board's metadata); now it is invalid metadata, and a valid grid costs the same at any size."""
+        import tracemalloc
+
+        cmd = ap.ClimateCmd("water_heater", target_c=50.0)
+        tiny = Info(**dict(CLIMATE.__dict__, visual_min_temperature=0.0, visual_max_temperature=100.0,
+                           visual_target_temperature_step=1e-4))
+        tracemalloc.start()
+        try:
+            with self.assertRaises(NotSent) as got:
+                check_on_board(cmd, tiny)
+            _now, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(got.exception.reason, "invalid_translation")
+        self.assertLess(peak, 64 * 1024)
+
+    def test_non_finite_or_impossible_metadata_and_targets_are_refused(self):
+        base = {"visual_min_temperature": 43.33333, "visual_max_temperature": 60.0,
+                "visual_target_temperature_step": 1.0}
+        bad = [("visual_min_temperature", math.nan), ("visual_max_temperature", math.inf),
+               ("visual_target_temperature_step", math.nan), ("visual_target_temperature_step", math.inf),
+               ("visual_target_temperature_step", -1.0), ("visual_target_temperature_step", 0.001),
+               ("visual_max_temperature", 10.0), ("visual_max_temperature", 1e9), ("visual_min_temperature", "x")]
+        for name, value in bad:
+            info = Info(**dict(CLIMATE.__dict__, **{**base, name: value}))
+            with self.subTest(**{name: value}), self.assertRaises(NotSent) as got:
+                check_on_board(ap.ClimateCmd("water_heater", target_c=50.0), info)
+            self.assertEqual(got.exception.reason, "invalid_translation")
+        g = climate_grid(CLIMATE)
+        for target in (math.nan, math.inf, -math.inf):
+            self.assertFalse(on_grid(target, g), target)
 
 class WordsTests(SimpleTestCase):
     HERE = Path(__file__).resolve().parent.parent / "control"
@@ -582,6 +776,29 @@ class WordsTests(SimpleTestCase):
         for i, a in enumerate(policy.ORDER):
             for b in policy.ORDER[i + 1:]:
                 self.assertEqual(policy.first([b, a]), a)
+
+    def test_the_result_words_each_state_shows(self):
+        """§7.1, row by row: (state, reason, past send_by) -> (words, tone, detail)."""
+        now = timezone.now()
+        rows = [
+            ("accepted", None, False, ("Sending", "pending", "")),
+            ("accepted", None, True, ("Checking", "pending", "Waiting to hear from the water heater")),
+            ("dispatched", None, False, ("Sent", "good", "Waiting for the water heater")),
+            ("timed_out", None, False, ("Not confirmed", "warn",
+                                        "It may still change. This shows the water heater's next reading.")),
+            ("refused", "writes_disabled", False, None),
+        ]
+        for state, reason, late, want in rows:
+            cmd = mock.Mock(spec=["state", "reason", "send_by", "pk", "command_id", "control"], state=state,
+                            reason=reason, send_by=now - timedelta(seconds=1) if late else now + timedelta(seconds=9),
+                            pk=None, command_id=None, control="")
+            got = results.to_dict(cmd, now=now)
+            with self.subTest(state=state, late=late):
+                if want is None:
+                    self.assertNotIn(got["words"], ("Checking", "Sent", "Set"))
+                    continue
+                self.assertEqual((got["words"], got["tone"], got["detail"]), want)
+                self.assertNotEqual(got["tone"] if got["words"] == "Checking" else "", "good")
 
     def test_value_words(self):
         heater = mock.Mock(type=TYPE)

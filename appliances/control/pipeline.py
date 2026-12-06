@@ -61,8 +61,9 @@ def settle(cmd_id, state, reason="", now=None, value_observed=None, observed_at=
 
 
 def _can_refuse(cmd_id):
-    """Refused promises nothing was sent: never once an attempt was sent or may have been (§5.5)."""
-    return not CommandAttempt.objects.filter(command_id=cmd_id, outcome__in=(SENT, UNCERTAIN)).exists()
+    """Refused promises nothing was sent: only while every attempt ended ``not_sent`` (§5.5). A claim
+    still open (``claimed``/``sending``, also one whose txn B rolled back after a write) blocks it."""
+    return not CommandAttempt.objects.filter(command_id=cmd_id).exclude(outcome=NOT_SENT).exists()
 
 
 def _refuse(cmd_id, reason, now=None):
@@ -256,20 +257,21 @@ def dispatch(command_id, transport=None):
             _refuse(cmd.pk, _authority(cmd, reason))
         return None
 
-    # 3. The claim (txn A): the reservation.
+    # 3. The claim (txn A): the reservation. One in-hub claim per command, ever: checked here under the
+    # appliance's lock (and by the attempt_inhub_once constraint), so no second dispatcher can claim,
+    # whatever happened to the first one's txn B.
     with transaction.atomic():
         _lock_appliance(cmd.appliance_id)
         cmd = _fresh(command_id)
-        if cmd is None or cmd.state != ACCEPTED:
+        if cmd is None or cmd.state != ACCEPTED or cmd.attempts.exists():
             return None
         now = timezone.now()
         reasons = _checks(cmd, ctl, contract, t, served, translated.role, transport, now)
         if reasons:
             _refuse(cmd.pk, policy.first(reasons), now)
             return None
-        n = (cmd.attempts.order_by("-n").values_list("n", flat=True).first() or 0) + 1
         attempt = CommandAttempt.objects.create(
-            attempt_id=uuid.uuid4(), command=cmd, n=n, binding_id=t.binding, mapping_version=t.version,
+            attempt_id=uuid.uuid4(), command=cmd, n=1, binding_id=t.binding, mapping_version=t.version,
             image=t.image or "", served=[list(s) if s else None for s in served], transport=transport.name,
             role=translated.role, outcome=CLAIMED, claimed_at=now, send_by=cmd.send_by)
 
@@ -278,13 +280,20 @@ def dispatch(command_id, transport=None):
 
 def final_check(attempt_id, cmd, ctl, contract, t, served, translated, transport):
     """Step 4 (txn B): re-check everything, take the write permit, hand the write over. Returns the
-    attempt as it ended."""
-    sent = None
+    attempt as it ended (None if ``attempt_id`` isn't the command's current claim).
+
+    Once the transport was asked to write (``left``), nothing may undo that: if txn B doesn't commit,
+    a repair transaction records the attempt ``uncertain`` with the permit. If the repair fails too,
+    the claim stays open: it is never re-claimed or re-sent, it blocks ``refused``, and the next
+    start's sweep makes it uncertain."""
+    left = False
     try:
         with transaction.atomic():
             _lock_appliance(cmd.appliance_id)
             cmd = _fresh(cmd.pk)
-            attempt = CommandAttempt.objects.get(pk=attempt_id)
+            attempt = _current_claim(cmd, attempt_id)
+            if attempt is None:
+                return None
             now = timezone.now()
             if cmd.state != ACCEPTED:
                 _attempt(attempt, NOT_SENT, "superseded" if cmd.reason == "superseded" else "stale_attempt")
@@ -300,9 +309,11 @@ def final_check(attempt_id, cmd, ctl, contract, t, served, translated, transport
                     permit_attempt=attempt.pk, permitted_at=now):
                 _attempt(attempt, NOT_SENT, "already_permitted")
                 return attempt
+            left = True
             try:
                 sent = transport.send(cmd.appliance_id, t, translated, cmd.send_by.timestamp())
             except NotSent as exc:
+                left = False
                 _attempt(attempt, NOT_SENT, exc.reason)
                 _refuse(cmd.pk, exc.reason, now)
                 return attempt
@@ -316,16 +327,29 @@ def final_check(attempt_id, cmd, ctl, contract, t, served, translated, transport
             supersede(cmd, now)
             return attempt
     except DatabaseError:
-        if sent is None:
+        if not left:
             raise
-        # The write happened but txn B didn't commit: record it as possibly sent (never sent again).
+        # The write was handed over but txn B didn't commit: record it as possibly sent (never sent again).
         log.exception("appliance command %s: sent, but recording it failed", cmd.pk)
         with transaction.atomic():
             _lock_appliance(cmd.appliance_id)
-            CommandAttempt.objects.filter(pk=attempt_id).update(outcome=UNCERTAIN, preflight_at=timezone.now())
+            CommandAttempt.objects.filter(pk=attempt_id, outcome__in=OUTSTANDING).update(
+                outcome=UNCERTAIN, preflight_at=timezone.now())
             Command.objects.filter(pk=cmd.pk, permit_attempt__isnull=True).update(
                 permit_attempt=attempt_id, permitted_at=timezone.now())
         return CommandAttempt.objects.get(pk=attempt_id)
+
+
+def _current_claim(cmd, attempt_id):
+    """``attempt_id`` if it is ``cmd``'s newest attempt and still ``claimed``, else None. Read under the
+    appliance's lock, which every write of a command's attempts holds (no row lock: the attempt comes
+    after the binding in the lock order, and _checks locks the binding next)."""
+    if cmd is None:
+        return None
+    newest = CommandAttempt.objects.filter(command_id=cmd.pk).order_by("-n").first()
+    if newest is None or newest.pk != attempt_id or newest.outcome != CLAIMED:
+        return None
+    return newest
 
 
 def _attempt(attempt, outcome, reason="", **fields):
@@ -357,8 +381,17 @@ def startup_sweep():
         return CommandAttempt.objects.filter(outcome__in=OUTSTANDING).update(outcome=UNCERTAIN)
 
 
+def _try_lock_appliance(pk):
+    """The appliance's row lock, or None when another transaction holds it (or it's gone)."""
+    return Appliance.objects.select_for_update(of=("self",), skip_locked=True).filter(pk=pk).first()
+
+
 def sweep(now=None):
-    """Each tick: accepted commands nothing picked up by their deadline, readback expiry, pruning."""
+    """Each tick: accepted commands nothing picked up by their deadline, readback expiry, pruning.
+
+    Every write to an appliance's control rows takes that appliance's lock first, like accept and
+    dispatch (lock order: appliance, then its control rows). Pruning works one appliance per
+    transaction and skips an appliance whose lock is held (a send in progress); the next tick gets it."""
     from . import observe
 
     now = now or timezone.now()
@@ -370,12 +403,29 @@ def sweep(now=None):
             if not CommandAttempt.objects.filter(command_id=pk).exists():
                 _refuse(pk, "deadline", now)
     observe.expire(now)
-    CommandRequest.objects.filter(expires__lt=now).delete()
-    Intent.objects.filter(ended_at__isnull=True, until__lt=now).update(ended_at=now, ended_how="expired")
-    old = Command.objects.filter(issued_at__lt=now - KEEP_COMMANDS).exclude(state__in=OPEN)
-    if old.exists():
-        old.delete()
+    CommandRequest.objects.filter(expires__lt=now).delete()  # keyed by request, no appliance rows
+    prune(now)
     sweep_orphans()
+
+
+def prune(now=None):
+    """End expired intents and delete settled commands past ``KEEP_COMMANDS``, under each appliance's
+    lock in pk order, skipping a locked one. Returns the appliance pks it skipped."""
+    now = now or timezone.now()
+    ended = Intent.objects.filter(ended_at__isnull=True, until__lt=now)
+    old = Command.objects.filter(issued_at__lt=now - KEEP_COMMANDS).exclude(state__in=OPEN)
+    pks = set(ended.values_list("appliance_id", flat=True)) | set(old.values_list("appliance_id", flat=True))
+    skipped = []
+    for appliance_pk in sorted(pks):
+        with transaction.atomic():
+            if _try_lock_appliance(appliance_pk) is None:
+                skipped.append(appliance_pk)  # held, or deleted (then sweep_orphans)
+                continue
+            ended.filter(appliance_id=appliance_pk).update(ended_at=now, ended_how="expired")
+            mine = old.filter(appliance_id=appliance_pk)
+            if mine.exists():
+                mine.delete()
+    return skipped
 
 
 def sweep_orphans():

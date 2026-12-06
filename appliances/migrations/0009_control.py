@@ -22,10 +22,13 @@ class Migration(migrations.Migration):
         migrations.CreateModel(
             name='AuthEpoch',
             fields=[
-                ('appliance', models.OneToOneField(on_delete=django.db.models.deletion.CASCADE, primary_key=True, related_name='+', serialize=False, to='appliances.appliance')),
+                ('appliance', models.OneToOneField(db_constraint=False, on_delete=django.db.models.deletion.CASCADE, primary_key=True, related_name='+', serialize=False, to='appliances.appliance')),
                 ('auth_epoch', models.BigIntegerField(default=0)),
                 ('updated', models.DateTimeField(auto_now=True)),
             ],
+            options={
+                'db_table': 'auth_epoch',
+            },
         ),
         migrations.CreateModel(
             name='Command',
@@ -159,6 +162,10 @@ class Migration(migrations.Migration):
         migrations.AddConstraint(
             model_name='commandattempt',
             constraint=models.UniqueConstraint(fields=('command', 'n'), name='attempt_n_once'),
+        ),
+        migrations.AddConstraint(
+            model_name='commandattempt',
+            constraint=models.UniqueConstraint(condition=models.Q(('transport', 'inhub_esphome')), fields=('command',), name='attempt_inhub_once'),
         ),
         migrations.AddConstraint(
             model_name='commandrequest',
