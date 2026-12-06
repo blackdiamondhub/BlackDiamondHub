@@ -9,16 +9,25 @@
     <div><h2>Install {{ app.name }}</h2><p>v{{ version }}{% if beta %}<span class="ap-pill beta">Beta</span>{% endif %} · Runs in its own sandbox. It can only do what you allow below.</p></div>
 </div>
 {% include 'hub_settings/_apps_messages.html' %}
+{# A version that can't be installed says so first, and offers nothing to switch (UX item 9). #}
+{% if refusal %}<div class="hst-note{% if refusal_kind == 'unlimited' %} warn{% endif %}" role="status" id="ap-refusal"><i class="fas {% if refusal_kind == 'unlimited' %}fa-triangle-exclamation{% else %}fa-circle-info{% endif %}" aria-hidden="true"></i> {{ refusal }}</div>{% endif %}
 {% if app.description %}<p class="ap-sub" style="margin:-4px 0 18px">{{ app.description }}</p>{% endif %}
 <form method="post">{% csrf_token %}
 <section class="hst-card">
     <h3>Permissions</h3>
     {% for p in perms %}
+    {% if refusal %}
+    <div class="hst-row ap-perm">
+        <i class="fa-solid {{ p.icon }}" aria-hidden="true"></i>
+        <div class="lbl"><b>{{ p.title }}</b>{% if p.detail %}<small>{{ p.detail }}</small>{% endif %}</div>
+    </div>
+    {% else %}
     <label class="hst-row ap-perm">
         <i class="fa-solid {{ p.icon }}" aria-hidden="true"></i>
         <div class="lbl"><b>{{ p.title }}</b>{% if p.detail %}<small>{{ p.detail }}</small>{% endif %}{% include 'hub_settings/_perm_read.html' %}</div>
         <span class="hst-tog"><input type="checkbox" name="perm" value="{{ p.value }}"{% if p.on %} checked{% endif %}{% if p.grantable == False %} disabled{% endif %} aria-label="{{ p.title }}"><span></span></span>
     </label>
+    {% endif %}
     {% empty %}
     <div class="hst-row"><div class="lbl"><small>This app doesn't ask for any permissions.</small></div></div>
     {% endfor %}
@@ -57,7 +66,7 @@
 {% include 'hub_settings/_ha_style.html' %}
 <section class="hst-card ha-card" id="ap-ha">
     <h3>What it can control in Home Assistant</h3>
-    {% include 'hub_settings/_ha_lines.html' with desc=ha.desc mode='install' %}
+    {% if refusal %}{% include 'hub_settings/_ha_lines.html' with desc=ha.desc mode='view' %}{% else %}{% include 'hub_settings/_ha_lines.html' with desc=ha.desc mode='install' %}{% endif %}
 </section>
 {% endif %}
 {% if readers %}
@@ -69,6 +78,7 @@
     {% endfor %}
 </section>
 {% endif %}
+{% if not refusal %}
 <section class="hst-card" id="ap-guests">
     <h3>Guests</h3>
     {% if connector %}
@@ -85,10 +95,9 @@
     </label>
     {% endif %}
 </section>
+{% endif %}
 {% if changelog %}<section class="hst-card"><h3>What's new</h3><div class="hst-row"><div class="lbl"><small>{{ changelog|linebreaksbr }}</small></div></div></section>{% endif %}
-{% if refusal %}
-<div class="hst-note" role="status" id="ap-refusal"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ refusal }}</div>
-{% else %}
+{% if not refusal %}
 <div style="display:flex;align-items:center;gap:16px">
     <button class="hst-btn" type="submit"{% if not enabled or not fits or no_ha %} disabled{% endif %}><i class="fas fa-download" aria-hidden="true"></i> Install</button>
     <span class="ap-sub">Turning a permission off may limit features.</span>

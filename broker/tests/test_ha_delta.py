@@ -277,7 +277,8 @@ class WakeTests(CallMixin, AccessBase):
     def test_manage_says_it_waits_for_the_app_to_start(self):
         self.waiting_swap()
         status = services.ha_access_status(self.record())
-        self.assertEqual(status, {"state": "waiting", "text": "Waiting for Hello to start"})
+        self.assertEqual(status, {"state": "waiting", "text": "Saved. Hello starts using this list when it restarts, "
+                                            "usually within a few seconds."})
         self.sup.status = "installing"
         supervisor.forget_view("hello")
         self.assertEqual(services.ha_access_status(self.record())["state"], "updating")

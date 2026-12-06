@@ -228,19 +228,55 @@ def phrase(domain, services_):
     return "Can control"
 
 
+_DANGLING = (" of", " to", " on")
+
+
+def bare(text):
+    """The phrase without a trailing preposition: "Can set the temperature"."""
+    for end in _DANGLING:
+        if text.endswith(end):
+            return text[:-len(end)]
+    return text
+
+
+def heading(text):
+    """A fixed line's heading, whose names follow on their own line: "Can set
+    the temperature:" rather than "Can set the temperature of" (UX S1)."""
+    b = bare(text)
+    return b + ":" if b != text else text
+
+
 def last_used(dt, now=None):
     """"Today, 6:15 PM", "Yesterday, 9:42 PM", "Fri 2:00 PM", "Dec 7, 2:00 PM" (rule 16)."""
-    from wallscreens.views import when
+    from wallscreens.views import _tz, when
 
     if dt is None:
         return "Not used yet"
     now = now or timezone.now()
-    text = when(dt, now=now)
+    tz = _tz()
+    text = when(dt, now=now, tz=tz)
     if text == "just now":
-        return "Just now"
-    if (timezone.localtime(now).date() - timezone.localtime(dt).date()).days == 0:
+        return text
+    if (now.astimezone(tz).date() - dt.astimezone(tz).date()).days == 0:
         return "Today, " + text
     return text
+
+
+def stamp(dt, now=None):
+    """When something was done, as a clock time ("Today, 2:14 PM"), never
+    "just now": a record of who did what reads the same a minute later."""
+    from wallscreens.views import _clock, _tz
+
+    now = now or timezone.now()
+    text = last_used(dt, now)
+    return "Today, " + _clock(dt, _tz()) if text == "just now" else text
+
+
+def _hub_time(dt):
+    """``dt`` in the hub's own zone, the one :func:`tz_note` names."""
+    from wallscreens.views import _tz
+
+    return dt.astimezone(_tz())
 
 
 def tz_note():
@@ -445,7 +481,7 @@ def describe_lines(perms, record=None, *, on=None, names_of=names_for, uses=(), 
         lines.append({
             "kind": "fixed", "id": line_id(line["perms"]), "instance": inst, "where": _instance_label(inst),
             "domain": line["domain"], "icon": _ICON.get(line["domain"], "fa-house"),
-            "phrase": phrase(line["domain"], line["services"]),
+            "phrase": heading(phrase(line["domain"], line["services"])),
             "things": [{**t, "label": label(t, dupes)} for t in things],
             "missing": [label(t, dupes) for t in things if not t.get("found", True)],
             "perms": sorted(line["perms"]), "on": any(on(p) for p in line["perms"]),
@@ -492,6 +528,10 @@ def describe_lines(perms, record=None, *, on=None, names_of=names_for, uses=(), 
         out_scenes.append({"kind": "scenes", "instance": inst, "where": _instance_label(inst),
                            "icon": _ICON["scene"],
                            "phrase": "Can run the scene" if len(rows) == 1 else "Can run these scenes", "rows": rows,
+                           # An empty list says why (UX item 6): Home Assistant has none, or none is allowed yet.
+                           "none_text": "" if rows else (
+                               "None allowed yet." if names.ok and names.matching("scene.*")
+                               else "No scenes in Home Assistant yet."),
                            "approve_perms": sorted(s["approve"]),
                            "changed": sum(1 for r in rows if r["changed"] is not None),
                            "used": used_text(_last_seen(uses, {r["id"] for r in rows})), "rank": _RANK["scene"]})
@@ -590,7 +630,6 @@ def card(record, *, limiting_update=False, names_of=names_for, reach=None, now=N
                    and not ha_policy.picks_confirmed(record, ln["cap"], ln["instance"])]
     out.update(state="waiting" if waiting else "limited", desc=desc, unused=unused,
                count=_thing_count(desc), changed=sum(s["changed"] for s in desc["scenes"]),
-               choose_first=[ln for ln in unconfirmed if not ln["seeded"] and not ln["count"]],
                needs_save=waiting or any(ln["seeded"] for ln in unconfirmed)
                or any(r["changed"] is not None for s in desc["scenes"] for r in s["rows"]))
     return out
@@ -661,7 +700,7 @@ def used_lines(uses, *, names_of=names_for):
     for g in groups.values():
         things = sorted(g["things"], key=lambda t: _order_key(t, set()))
         dupes = _dupes(things)
-        out.append({"phrase": phrase(g["domain"], g["services"]), "names": [label(t, dupes) for t in things],
+        out.append({"phrase": bare(phrase(g["domain"], g["services"])), "names": [label(t, dupes) for t in things],
                     "used": used_text(g["last"]), "rank": _RANK.get(g["domain"], 3)})
     out.sort(key=lambda x: (x["rank"], x["phrase"]))
     return out
@@ -801,7 +840,9 @@ def choose_items(record, inst, cap, *, names_of=names_for, now=None):
                      "last": last_used(lu, now) if lu else "", "on": t["id"] in chosen,
                      "search": fold(" ".join((t["name"], t.get("room") or "", humanise(t["id"])))),
                      "heat": t["id"] in ha_policy.HEAT_RISK or t["domain"] in ("climate", "water_heater"),
-                     "outdoor": is_outdoor(t.get("room"))})
+                     "outdoor": is_outdoor(t.get("room")),
+                     # A heater outside (the patio heaters): the save bar says "(outdoor heating)" (UX §4.3).
+                     "outdoor_heat": is_outdoor(t.get("room")) and "heat" in fold(t["name"] + " " + t["id"])})
     flat = len(rows) < FLAT_BELOW
     groups = []
     if flat:
@@ -867,7 +908,7 @@ def mode_view(now=None):
             text, ok = f"No calls in the last {GATE_WORD}.", None
         elif not calls:
             text, ok = (f"No calls in the last {GATE_WORD}. Counted as ready by {a['waived_by'] or 'an admin'}, "
-                        f"{last_used(a['waived_at'], now)}."), True
+                        f"{stamp(a['waived_at'], now)}."), True
         elif refused:
             text, ok = f"{calls_text} · {refused} would have been blocked", False
         elif a["missing_paths"] and not a["waived"]:
@@ -876,7 +917,9 @@ def mode_view(now=None):
             text, ok = f"{calls_text} in the last {GATE_WORD} · none would have been blocked", True
         rows.append({"app_id": a["app_id"], "name": name, "icon": app_names.install_icon(install),
                      "text": text, "ok": ok and not a["legacy"], "legacy": a["legacy"],
-                     "waive": not a["waived"] and (not calls or bool(a["missing_paths"])),
+                     # An unlimited app keeps the gate shut whatever its calls, so a
+                     # waiver can't make it ready: don't offer one.
+                     "waive": not a["legacy"] and not a["waived"] and (not calls or bool(a["missing_paths"])),
                      "unwaive": a["waived"], "refused": refused,
                      "url": reverse("hub_settings_app_manage", args=[a["app_id"]]) + "#ha"})
     rows.sort(key=lambda r: fold(r["name"]))
@@ -904,8 +947,8 @@ def mode_view(now=None):
             parts.append(f"recording for {left} more day{'' if left == 1 else 's'}")
         gate_text = "Not yet: " + (", ".join(parts) if parts else "still recording") + "."
     return {"mode": mode, "gate": g, "ready": g["ok"], "gate_text": gate_text, "rows": rows,
-            "since": (f"Recording since {_day_text(timezone.localtime(since))}, "
-                      f"{timezone.localtime(since):%-I:%M %p}." if since else ""),
+            "since": (f"Recording since {_day_text(_hub_time(since))}, "
+                      f"{_hub_time(since):%-I:%M %p}." if since else ""),
             "unlimited_note": (f"{_join_names(unlimited)} can't control anything in Home Assistant until "
                                f"{'it updates' if len(unlimited) == 1 else 'they update'}.") if unlimited else "",
             "would_note": " ".join(would), "tz_note": tz_note()}

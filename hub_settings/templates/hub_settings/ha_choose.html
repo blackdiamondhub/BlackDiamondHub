@@ -32,7 +32,6 @@
     [hidden] { display: none !important; }
     @media (max-width: 760px) {
         .hc-foot .hst-btn { width: 100%; }
-        .hst-main { padding-bottom: 96px; }
     }
 </style>
 <div class="hst-head ap-mhead">
@@ -47,7 +46,7 @@
 {% if items.seeded %}<div class="hst-note" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> Chosen for you from what {{ name }} used before. Check them, then tap Save.</div>{% endif %}
 {% if items.missing_seeds %}<div class="hst-note" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ name }} used to list these, but Home Assistant doesn't have them: {{ items.missing_seeds|join:", " }}.</div>{% endif %}
 {% if not items.names_ok %}<div class="hst-note warn" role="status"><i class="fas fa-circle-exclamation" aria-hidden="true"></i> Home Assistant isn't answering, so this list may be incomplete. What's saved is unchanged.</div>{% endif %}
-<form method="post" id="hc-form" class="hst-card"{% if items.seeded %} data-dirty{% endif %}>{% csrf_token %}
+<form method="post" id="hc-form" class="hst-card"{% if items.seeded %} data-save-ready{% endif %}>{% csrf_token %}
     {% if not items.flat %}
     <div class="hc-tools" id="hc-tools">
         <div class="hc-search">
@@ -66,7 +65,7 @@
     <div class="hc-group" data-room="{{ g.room }}">
         {% if g.room %}<div class="hc-room"><span>{{ g.room }}</span><span class="n"><span data-on>0</span> of {{ g.rows|length }}</span></div>{% endif %}
         {% for r in g.rows %}
-        <label class="hc-row{% if r.id == mark %} hc-mark{% endif %}" data-s="{{ r.search }}" data-name="{{ r.name }}" data-heat="{{ r.heat|yesno:'1,' }}" data-out="{{ r.outdoor|yesno:'1,' }}" title="{{ r.id }}">
+        <label class="hc-row{% if r.id == mark %} hc-mark{% endif %}" data-s="{{ r.search }}" data-name="{{ r.name }}" data-heat="{{ r.heat|yesno:'1,' }}" data-out="{{ r.outdoor|yesno:'1,' }}" data-outheat="{{ r.outdoor_heat|yesno:'1,' }}" title="{{ r.id }}">
             <input type="checkbox" name="pick" value="{{ r.id }}"{% if r.on %} checked{% endif %}>
             <div class="lbl"><b>{{ r.label }}</b>
                 {% if not r.found %}<small><i class="fas fa-circle-info" aria-hidden="true"></i> Home Assistant doesn't have this any more.</small>
@@ -133,7 +132,8 @@
             var b = r.querySelector('input');
             if (b.checked && !start[b.value]) {
                 add++;
-                if (r.dataset.heat) risky.push(r.dataset.name + ' (heating)');
+                if (r.dataset.outheat) risky.push(r.dataset.name + ' (outdoor heating)');
+                else if (r.dataset.heat) risky.push(r.dataset.name + ' (heating)');
                 else if (r.dataset.out) risky.push(r.dataset.name + ' (outdoor)');
             }
             if (!b.checked && start[b.value]) rem++;

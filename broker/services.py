@@ -1677,7 +1677,12 @@ def ha_access_status(record, view=None):
         return None
     name = names.install_name(record)
     if ha_waiting(record, view):
-        return {"state": "waiting", "text": f"Waiting for {name} to start"}
+        # The admin's approval is in; the new container takes it up when it starts (UX item 5).
+        # An app still waiting for the card's Save (ha_held) keeps its old access after the
+        # restart, so it can't be told it "starts using this list".
+        what = "the new version" if record.ha_held else "this list"
+        return {"state": "waiting",
+                "text": f"Saved. {name} starts using {what} when it restarts, usually within a few seconds."}
     return {"state": "updating", "text": f"{name} is being updated"}
 
 

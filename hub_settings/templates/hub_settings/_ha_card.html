@@ -32,17 +32,15 @@
     {% include 'hub_settings/_ha_used.html' with used=c.used %}
 
     {% else %}
-    <form method="post" action="{% url 'hub_settings_app_ha_access' app.id %}"{% if c.needs_save %} data-dirty{% endif %} data-saved-text="Saved">{% csrf_token %}
-    {% if c.state == 'waiting' %}
+    <form method="post" action="{% url 'hub_settings_app_ha_access' app.id %}"{% if c.needs_save and not c.status %} data-save-ready{% endif %} data-saved-text="Saved">{% csrf_token %}
+    {% if c.state == 'waiting' and not c.status %}
     <div class="hst-note ha-top" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> Waiting for you. Until you tap Save, {{ c.name }} can still control anything in Home Assistant. Saving limits it to what's listed here.</div>
     {% endif %}
-    {% for ln in c.choose_first %}
-    <div class="hst-note ha-top" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> <a href="{{ ln.url }}" style="color:var(--acc2)">Choose which {{ ln.noun }} {{ c.name }} can use.</a></div>
-    {% endfor %}
     {% for ln in c.desc.lines %}{% include 'hub_settings/_ha_line.html' %}{% endfor %}
     {% for block in c.desc.scenes %}
     <div class="hst-row ha-line"><i class="fas {{ block.icon }}" aria-hidden="true"></i>
         <div class="lbl"><b>{{ block.phrase }}{% if block.where %} · {{ block.where }}{% endif %}</b>
+            {% if block.rows %}
             <div class="ha-scenes">
             {% for r in block.rows %}
                 <div class="ha-scene">
@@ -57,11 +55,14 @@
                         {% elif r.members %}<small>Also changes: {{ r.members|join:", " }}</small>{% endif %}
                         {% endif %}
                     </div>
-                    <span class="hst-tog"><input type="checkbox" name="scene" value="{{ r.key }}"{% if r.on and not r.unknown %} checked{% endif %}{% if r.unknown %} disabled{% endif %} aria-label="Allow {{ r.name }}"><span></span></span>
+                    {% if not r.unknown %}<span class="hst-tog"><input type="checkbox" name="scene" value="{{ r.key }}"{% if r.on %} checked{% endif %} aria-label="Allow {{ r.name }}"><span></span></span>{% endif %}
                 </div>
             {% endfor %}
             </div>
             <small class="ha-info">A scene can change any device it includes.</small>
+            {% else %}
+            <small class="ha-none">{{ block.none_text }}</small>
+            {% endif %}
             <small class="ha-when">{{ block.used }}</small>
         </div>
     </div>
@@ -73,8 +74,8 @@
     </details>
     {% endif %}
     {% include 'hub_settings/_ha_findings.html' %}
-    <details class="hst-row" style="display:block"><summary><div class="lbl"><b style="font-size:14.5px;color:var(--mut)">Details for support</b></div><i class="fas fa-chevron-down" style="color:var(--dim)" aria-hidden="true"></i></summary>
-        <p class="ha-support">{% for p in c.support %}{{ p }}<br>{% endfor %}</p>
+    <details class="ha-fold"><summary><span class="lbl">Details for support</span><i class="fas fa-chevron-down ha-chev" aria-hidden="true"></i></summary>
+        <div class="in"><p class="ha-support">{% for p in c.support %}{{ p }}<br>{% endfor %}</p></div>
     </details>
     <div class="hst-row ha-foot"><div class="lbl"><small>{{ c.tz_note }}</small></div>
         <button class="hst-btn" type="submit" data-save>{% if c.state == 'waiting' %}Save and limit {{ c.name }}{% else %}Save{% endif %}</button>
@@ -84,8 +85,8 @@
 
     {% if c.state == 'unlimited' or c.state == 'rollback' %}
     {% include 'hub_settings/_ha_findings.html' %}
-    <details class="hst-row" style="display:block"><summary><div class="lbl"><b style="font-size:14.5px;color:var(--mut)">Details for support</b></div><i class="fas fa-chevron-down" style="color:var(--dim)" aria-hidden="true"></i></summary>
-        <p class="ha-support">{% for p in c.support %}{{ p }}<br>{% endfor %}</p>
+    <details class="ha-fold"><summary><span class="lbl">Details for support</span><i class="fas fa-chevron-down ha-chev" aria-hidden="true"></i></summary>
+        <div class="in"><p class="ha-support">{% for p in c.support %}{{ p }}<br>{% endfor %}</p></div>
     </details>
     {% if c.tz_note %}<div class="hst-row"><div class="lbl"><small>{{ c.tz_note }}</small></div></div>{% endif %}
     {% endif %}

@@ -9,26 +9,32 @@
     #ha-mode .hm-save { display: flex; align-items: center; gap: 12px; padding: 8px 22px 16px; flex-wrap: wrap; }
     #ha-mode .hm-gate { padding: 12px 22px 4px; font-size: 15px; }
     #ha-mode .hm-gate b { margin-right: 6px; }
-    #ha-mode .hm-app { display: flex; align-items: center; gap: 12px; min-height: 56px; padding: 6px 22px; border-top: 1px solid var(--line, rgba(255,255,255,.06)); }
+    /* Each app is one 56 px link to its Manage card: name, counts, then the mark; the chevron
+       on the right. Block anyway / Undo sit under it, outside the link. */
+    #ha-mode .hm-app { border-top: 1px solid var(--line, rgba(255,255,255,.06)); }
+    #ha-mode .hm-link { display: flex; align-items: center; gap: 12px; min-height: 56px; padding: 8px 22px; color: var(--fg); text-decoration: none; }
+    #ha-mode .hm-link:hover { background: rgba(91,164,230,.06); }
     #ha-mode .hm-app img { width: 32px; height: 32px; border-radius: 8px; flex: none; }
     #ha-mode .hm-app .lbl { flex: 1; min-width: 0; }
+    #ha-mode .hm-app .lbl b { display: block; font-weight: 500; }
     #ha-mode .hm-app .lbl small { display: block; color: var(--mut); overflow-wrap: anywhere; }
-    #ha-mode .hm-app .hm-mark { flex: none; display: inline-flex; align-items: center; gap: 6px; font-size: 14px; }
-    #ha-mode .hm-app .hm-mark.ok { color: var(--ok); }
-    #ha-mode .hm-app .hm-mark.warn { color: #fcd34d; }
-    #ha-mode .hm-app form { margin: 0; flex: none; }
-    #ha-mode .hm-app .hst-btn { height: 48px; min-width: 48px; padding: 0 14px; font-size: 14px; }
-    #ha-mode .hm-app a.go { min-width: 48px; min-height: 48px; display: inline-flex; align-items: center; justify-content: center; color: var(--mut); }
+    #ha-mode .hm-app .lbl .hm-mark { display: flex; align-items: center; gap: 6px; font-size: 14px; margin-top: 2px; }
+    #ha-mode .hm-app .lbl .hm-mark.ok { color: var(--ok); }
+    #ha-mode .hm-app .lbl .hm-mark.warn { color: #fcd34d; }
+    #ha-mode .hm-chev { flex: none; width: 24px; text-align: right; color: var(--mut); }
+    #ha-mode .hm-act { padding: 0 22px 12px; }
+    #ha-mode .hm-app:has(.hm-link > img) .hm-act { padding-left: 66px; }
+    #ha-mode .hm-act form { margin: 0; }
+    #ha-mode .hm-act .hst-btn { height: 48px; min-width: 48px; padding: 0 14px; font-size: 14px; }
     #ha-mode .hm-foot { color: var(--mut); font-size: 13px; padding: 8px 22px 16px; }
     #ha-mode details { border-top: 1px solid var(--line, rgba(255,255,255,.06)); }
-    #ha-mode summary { min-height: 48px; display: flex; align-items: center; padding: 0 22px; cursor: pointer; color: var(--mut); }
-    #ha-mode details .in { padding: 4px 22px 16px; }
+    #ha-mode details.ha-fold { border-bottom: 0; }
     #ha-mode details ol { margin: 0; padding-left: 20px; color: var(--mut); }
     #ha-mode details li { margin: 4px 0; }
     #ha-mode .bdh-hold { width: auto; max-width: 100%; }
     @media (max-width: 600px) {
-        #ha-mode .hm-app { flex-wrap: wrap; }
-        #ha-mode .hm-app .lbl { flex-basis: calc(100% - 44px); }
+        #ha-mode .hm-app .hm-act { padding-left: 22px; }
+        #ha-mode .hm-act .hst-btn { width: 100%; }
     }
 </style>
 <section class="hst-card" id="ha-mode">
@@ -50,13 +56,15 @@
     <div class="hm-gate" id="hm-gate" role="status"><b>Ready to block?</b>{{ hm.gate_text }}</div>
     {% for r in hm.rows %}
     <div class="hm-app" data-app="{{ r.app_id }}">
-        {% if r.icon %}<img src="{{ r.icon }}" alt="">{% endif %}
-        <div class="lbl"><b>{{ r.name }}</b><small>{% if r.legacy %}Can still control anything. {% endif %}{{ r.text }}</small></div>
-        {% if r.ok %}<span class="hm-mark ok"><i class="fas fa-check" aria-hidden="true"></i> Ready</span>
-        {% elif r.refused or r.legacy %}<span class="hm-mark warn"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Not ready</span>{% endif %}
-        {% if r.waive %}<form method="post" action="{% url 'hub_settings_ha_mode' %}">{% csrf_token %}<input type="hidden" name="action" value="waive"><input type="hidden" name="app" value="{{ r.app_id }}"><button class="hst-btn ghost" type="submit">Block anyway</button></form>
-        {% elif r.unwaive %}<form method="post" action="{% url 'hub_settings_ha_mode' %}">{% csrf_token %}<input type="hidden" name="action" value="unwaive"><input type="hidden" name="app" value="{{ r.app_id }}"><button class="hst-btn ghost" type="submit">Undo</button></form>{% endif %}
-        {% if r.refused %}<a class="go" href="{{ r.url }}" aria-label="What {{ r.name }} would have been blocked from"><i class="fas fa-chevron-right" aria-hidden="true"></i></a>{% endif %}
+        <a class="hm-link" href="{{ r.url }}">
+            {% if r.icon %}<img src="{{ r.icon }}" alt="">{% endif %}
+            <span class="lbl"><b>{{ r.name }}</b><small>{% if r.legacy %}Can still control anything. {% endif %}{{ r.text }}</small>
+                {% if r.ok %}<span class="hm-mark ok"><i class="fas fa-check" aria-hidden="true"></i> Ready</span>
+                {% elif r.refused or r.legacy %}<span class="hm-mark warn"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Not ready</span>{% endif %}</span>
+            <i class="fas fa-chevron-right hm-chev" aria-hidden="true"></i>
+        </a>
+        {% if r.waive %}<div class="hm-act"><form method="post" action="{% url 'hub_settings_ha_mode' %}">{% csrf_token %}<input type="hidden" name="action" value="waive"><input type="hidden" name="app" value="{{ r.app_id }}"><button class="hst-btn ghost" type="submit">Block anyway</button></form></div>
+        {% elif r.unwaive %}<div class="hm-act"><form method="post" action="{% url 'hub_settings_ha_mode' %}">{% csrf_token %}<input type="hidden" name="action" value="unwaive"><input type="hidden" name="app" value="{{ r.app_id }}"><button class="hst-btn ghost" type="submit">Undo</button></form></div>{% endif %}
     </div>
     {% empty %}
     <div class="hm-sub">No app controls Home Assistant.</div>
@@ -64,8 +72,8 @@
     {% if hm.since %}<div class="hm-foot">{{ hm.since }} {{ hm.tz_note }}</div>{% endif %}
     {% endif %}
     {% if hm.mode != 'off' %}
-    <details id="hm-off">
-        <summary>Turn off all limits (only to undo a problem)</summary>
+    <details id="hm-off" class="ha-fold">
+        <summary><span class="lbl">Turn off all limits (only to undo a problem)</span><i class="fas fa-chevron-down ha-chev" aria-hidden="true"></i></summary>
         <div class="in">
             <form method="post" action="{% url 'hub_settings_ha_mode' %}" id="hm-off-form">{% csrf_token %}
                 <input type="hidden" name="action" value="mode"><input type="hidden" name="mode" value="off">
@@ -75,8 +83,8 @@
         </div>
     </details>
     {% endif %}
-    <details id="hm-rollback">
-        <summary>Before rolling the hub back to an older version</summary>
+    <details id="hm-rollback" class="ha-fold">
+        <summary><span class="lbl">Before rolling the hub back to an older version</span><i class="fas fa-chevron-down ha-chev" aria-hidden="true"></i></summary>
         <div class="in"><ol>
             <li>Set this to Allow, and record first.</li>
             <li>An older hub doesn't understand these limits: apps that list what they control can't control Home Assistant there, and their access shows as unknown.</li>

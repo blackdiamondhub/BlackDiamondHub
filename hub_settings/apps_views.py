@@ -458,7 +458,7 @@ def store_app(request, app_id):
         raise Http404("no such app")
     if AppInstall.objects.filter(app_id=app_id).exists():
         return redirect("hub_settings_app_manage", app_id)
-    refusal = ""
+    refusal, refusal_kind = "", ""
     try:
         entry = services._entry(app_id, None)
     except (catalog.CatalogError, services.ServiceError) as exc:
@@ -467,11 +467,11 @@ def store_app(request, app_id):
             messages.error(request, str(exc))
             return redirect("hub_settings_store")
         name = names.app_name(app_id)
-        refusal = (f"This version of {name} needs a newer hub. The hub updates itself; "
-                   f"{name} can be updated after that.")
+        refusal, refusal_kind = (f"This version of {name} needs a newer hub. The hub updates itself; "
+                                 f"{name} can be updated after that."), "newer"
     if not refusal and services._unlimited_refused(entry):
-        refusal = (f"Not installed: this version of {names.app_name(app_id)} can control anything in "
-                   f"Home Assistant, which this hub no longer allows, so it can't be installed.")
+        refusal, refusal_kind = (f"This version of {names.app_name(app_id)} can control anything in "
+                                 f"Home Assistant, which this hub no longer allows, so it can't be installed."), "unlimited"
     want = services.requested(entry)
     no_ha = _missing_ha(want["permissions"])
     if request.method == "POST" and refusal:
@@ -507,7 +507,7 @@ def store_app(request, app_id):
     ha_lines = _ha_install_lines(want["permissions"])
     return _render(request, "hub_settings/store_app.html", "apps", app=meta, app_id=app_id,
                    version=entry["version"], beta=catalog.is_beta(entry),
-                   changelog=entry.get("changelog") or "", refusal=refusal, ha=ha_lines,
+                   changelog=entry.get("changelog") or "", refusal=refusal, refusal_kind=refusal_kind, ha=ha_lines,
                    perms=_perm_rows([p for p in want["permissions"] if not _scoped_call(p)],
                                     _reads_of(entry=entry)),
                    readers=_readers_of_provider(app_id),

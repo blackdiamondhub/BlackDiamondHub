@@ -283,6 +283,44 @@ class TemplateClassTests(HaScreens):
                 bad += [f"{f.name}: {c}" for c in plain.split() if c in utility]
         self.assertEqual(bad, [])
 
+    def test_no_template_has_a_comment_django_would_print(self):
+        # {# ... #} is single-line only: a wrapped one renders as text (it showed on
+        # the install screen, the update review and a refused install). Use
+        # {% comment %} for anything longer than a line, in every template.
+        import pathlib
+
+        repo = pathlib.Path(__file__).resolve().parent.parent
+        bad = []
+        for f in sorted(repo.rglob("templates/**/*.html")):
+            if any(p in f.parts for p in ("node_modules", ".venv", "site-packages")):
+                continue
+            for i, line in enumerate(f.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                if "{#" in line and "#}" not in line.split("{#", 1)[1]:
+                    bad.append(f"{f.relative_to(repo)}:{i}")
+        self.assertEqual(bad, [])
+
+    def test_no_ha_screen_prints_template_comment_text(self):
+        # A refused install, the install screen, and the update review on Manage.
+        def store():
+            r = self.client.get(reverse("hub_settings_store_app", args=["hello"]))
+            self.assertEqual(r.status_code, 200)
+            return r.content.decode()
+
+        ha_policy.set_legacy_accept(False)
+        self.publish(v("1.0.0", LEGACY))
+        pages = [store()]
+        self.assertIn('id="ap-refusal"', pages[-1])
+        ha_policy.set_legacy_accept(True)
+        self.publish(v("1.0.0", KITCHEN, SCENE))
+        pages.append(store())
+        services.install("hello")
+        self.publish(v("2.0.0", KITCHEN, SCENE, SWITCH_PICK), v("1.0.0", KITCHEN, SCENE))
+        pages.append(self.manage())
+        self.assertIn('id="review"', pages[-1])
+        for page in pages:
+            self.assertNotIn("{#", page)
+            self.assertNotIn("#}", page)
+
     def test_a_padded_block_class_on_an_inline_tag_is_made_a_block(self):
         # The Apps page's "Limits ... are off" note is an <a class="hst-note">: inline,
         # so its padding overlapped the next card and its margin did nothing. Any
@@ -418,3 +456,216 @@ class DescribeTests(HaScreens):
         self.assertEqual(_short([KITCHEN], ha_count=1), "Controls 1 thing in Home Assistant")
         self.assertEqual(_short([KITCHEN], ha_count=3), "Controls 3 things in Home Assistant")
         self.assertEqual(_short([KITCHEN]), "Controls things in Home Assistant")
+
+
+class UxReturnTests(HaScreens):
+    """Class rules from UX's review of the screenshots: nothing asks for a save
+    the admin didn't start, refusals offer nothing to tick, warnings are amber,
+    and every time says which zone it is in."""
+
+    def save_bar_markers(self, page):
+        forms = re.findall(r"<form\b[^>]*>", page)
+        return ([f for f in forms if re.search(r"\sdata-dirty\b", f)],
+                [f for f in forms if re.search(r"\sdata-save-ready\b", f)])
+
+    def assert_ready_not_dirty(self, page, what):
+        dirty, ready = self.save_bar_markers(page)
+        self.assertEqual(dirty, [], f"{what}: a form is dirty on load, so the save bar shows")
+        self.assertEqual(len(ready), 1, f"{what}: the card's Save must be enabled without the bar")
+
+    def seed(self, ids):
+        from broker.models import HaPickState
+
+        HaPickState.objects.update_or_create(install=self.record(), instance=ha_policy.default_instance(),
+                                             cap="pick:switch.*", defaults={"proposed": ids})
+
+    # Item 1: no save bar on load, in every state that needs a Save.
+    def test_waiting_seeded_and_changed_states_never_load_dirty(self):
+        self.publish(v("1.0.0", LEGACY))
+        services.install("hello")
+        self.publish(v("2.0.0", KITCHEN), v("1.0.0", LEGACY))
+        services.update_to("hello")
+        self.assert_ready_not_dirty(self.manage(), "waiting")
+
+    def test_a_seeded_list_never_loads_dirty_on_the_card_or_choose(self):
+        self.publish(v("1.0.0", SWITCH_PICK))
+        services.install("hello")
+        self.seed(["switch.loose_1"])
+        self.assertTrue(self.card()["needs_save"])
+        self.assert_ready_not_dirty(self.manage(), "seeded card")
+        line = next(ln for ln in self.card()["desc"]["lines"] if ln["kind"] == "chosen")
+        self.assert_ready_not_dirty(self.client.get(line["url"]).content.decode(), "seeded Choose")
+
+    def test_no_template_marks_a_form_dirty_in_markup(self):
+        # Only the page script may add data-dirty, after a real change; markup
+        # may add it only for a failed save ({% if has_errors %} / {% if error %}).
+        import pathlib
+
+        root = pathlib.Path(__file__).parent / "templates" / "hub_settings"
+        bad = []
+        for f in root.glob("*.html"):
+            for form in re.findall(r"<form\b[^>]*>", f.read_text(encoding="utf-8")):
+                plain = re.sub(r"\{%\s*if\s+(has_errors|form\.errors|errors?)\b.*?%\}.*?\{%\s*endif\s*%\}", "", form)
+                if re.search(r"\sdata-dirty\b", plain):
+                    bad.append(f"{f.name}: {form[:90]}")
+        self.assertEqual(bad, [])
+
+    # Item 5: after Save, the status replaces the waiting note and the bar.
+    def test_after_save_only_the_status_shows(self):
+        self.publish(v("1.0.0", KITCHEN))
+        services.install("hello")
+        self.publish(v("2.0.0", "ha.call:light.turn_on@light.hall"), v("1.0.0", KITCHEN))
+        services.update_to("hello", approve=True)
+        page = self.manage()
+        self.assertIn("Saved. Hello starts using this list when it restarts, usually within a few seconds.", page)
+        self.assertNotIn("Waiting for you", page)
+        self.assertEqual(self.save_bar_markers(page), ([], []))
+
+    # Item 3: no "Choose which ..." note.
+    def test_nothing_chosen_has_no_extra_note(self):
+        self.publish(v("1.0.0", SWITCH_PICK))
+        services.install("hello")
+        page = self.manage()
+        self.assertIn("Choose switches", page)
+        self.assertNotIn("Choose which", page)
+
+    # Items 4 and 9: refusals and unknown scenes offer nothing to tick.
+    def store(self):
+        return self.client.get(reverse("hub_settings_store_app", args=["hello"])).content.decode()
+
+    def assert_refused_at_the_top(self, page, warn):
+        self.assertNotIn('type="checkbox"', page)
+        self.assertNotIn("fa-download", page)
+        note = re.search(r'<div class="hst-note( warn)?"[^>]*id="ap-refusal"', page)
+        self.assertIsNotNone(note)
+        self.assertEqual(bool(note.group(1)), warn)
+        self.assertLess(page.index('id="ap-refusal"'), page.index("<h3>Permissions</h3>"))
+
+    def test_an_unlimited_refusal_is_a_warning_at_the_top_with_no_toggles(self):
+        ha_policy.set_legacy_accept(False)
+        self.publish(v("1.0.0", LEGACY))
+        page = self.store()
+        self.assert_refused_at_the_top(page, warn=True)
+        self.assertIn("This version of Hello can control anything in Home Assistant, which this hub no "
+                      "longer allows, so it can&#x27;t be installed.", page)
+        self.assertNotIn("Not installed:", page)
+
+    def test_a_newer_hub_refusal_is_neutral_at_the_top_with_no_toggles(self):
+        from broker.tests.test_supervisor import version
+
+        self.publish(version("1.0.0", min_hub=99, permissions=["alerts", KITCHEN]))
+        page = self.store()
+        self.assert_refused_at_the_top(page, warn=False)
+        self.assertIn("needs a newer hub", page)
+
+    def test_a_scene_that_cant_be_allowed_has_no_toggle(self):
+        self.publish(v("1.0.0", SCENE))
+        services.install("hello")
+        line_rows = []
+        for block in self.card()["desc"]["scenes"]:
+            line_rows += [r for r in block["rows"] if r["unknown"]]
+        page = self.manage()
+        for r in line_rows:
+            self.assertNotRegex(page, rf'name="scene" value="{re.escape(r["key"])}"')
+
+    # Item 6: an empty scene list is words, not an empty box.
+    def test_an_empty_scene_list_has_no_box(self):
+        self.names = ha_access.Names(True, {k: t for k, t in self.names.things.items()
+                                            if not k.startswith("scene.")}, self.names.phones)
+        self.publish(v("1.0.0", SCENE))
+        services.install("hello")
+        page = self.manage()
+        self.assertIn("No scenes in Home Assistant yet.", page)
+
+    def test_scenes_in_home_assistant_but_none_allowed_say_so(self):
+        self.publish(v("1.0.0", SCENE))
+        services.install("hello")
+        page = self.manage()
+        self.assertNotIn("No scenes in Home Assistant yet.", page)
+
+    # Item 13, S1 and #14: the words.
+    def test_words(self):
+        from django.utils import timezone
+
+        now = timezone.now()
+        self.assertEqual(ha_access.last_used(now, now), "just now")
+        self.assertRegex(ha_access.stamp(now, now), r"^Today, \d{1,2}:\d\d [AP]M$")
+        self.assertEqual(ha_access.heading("Can set the temperature of"), "Can set the temperature:")
+        self.assertEqual(ha_access.heading("Can turn on and off"), "Can turn on and off")
+
+    def test_an_outdoor_heater_is_named_outdoor_heating_not_heating(self):
+        self.publish(v("1.0.0", SWITCH_PICK))
+        services.install("hello")
+        line = next(ln for ln in self.card()["desc"]["lines"] if ln["kind"] == "chosen")
+        page = self.client.get(line["url"]).content.decode()
+        row = re.search(r'<label class="hc-row[^"]*"[^>]*data-name="Patio Deck Heaters - Main Switch"[^>]*>', page)
+        self.assertIsNotNone(row)
+        self.assertIn('data-outheat="1"', row.group(0))
+        loose = re.search(r'<label class="hc-row[^"]*"[^>]*data-name="Loose Plug 1"[^>]*>', page)
+        self.assertIn('data-outheat=""', loose.group(0))
+        # The script checks outdoor heating before plain heating.
+        self.assertLess(page.index("(outdoor heating)"), page.index("' (heating)'"))
+
+    # #12: the time-zone note follows the hub's configured zone.
+    def test_the_time_zone_note_follows_the_configured_zone(self):
+        from broker.models import HaTargetUse
+        from .models import AppSetting
+
+        self.publish(v("1.0.0", SWITCH_PICK))
+        services.install("hello")
+        HaTargetUse.objects.create(app_id="hello", instance="ha", domain="switch", service="turn_on",
+                                   target="switch.loose_1", policy_version=1)
+        line = next(ln for ln in self.card()["desc"]["lines"] if ln["kind"] == "chosen")
+        for zone, want in (("America/Phoenix", "Times are MST (UTC-7)."),
+                           ("Asia/Kolkata", "Times are IST (UTC+5:30)."),
+                           ("America/Sao_Paulo", "Times are UTC-3.")):
+            AppSetting.objects.update_or_create(app_id="hub", key="location", defaults={"value": {
+                "latitude": 50.88, "longitude": -119.9, "timezone": zone, "tz_auto": False}})
+            ha_access.forget_names()
+            self.assertIn(want, self.manage(), zone)
+            self.assertIn(want, self.client.get(line["url"]).content.decode(), zone)
+        HAInstance.objects.create(id="ha", name="Home", url="http://ha.test:8123")
+        page = self.client.get(reverse("hub_settings_ha")).content.decode()
+        self.assertIn("Recording since", page)
+        self.assertIn("Times are UTC-3.", page)
+
+    # #12: the Block anyway answer for an app with no calls (shot 81).
+    def test_block_anyway_for_an_app_with_no_calls(self):
+        HAInstance.objects.create(id="ha", name="Home", url="http://ha.test:8123")
+        self.publish(v("1.0.0", KITCHEN))
+        services.install("hello")
+        url = reverse("hub_settings_ha")
+        self.assertIn("Block anyway", self.client.get(url).content.decode())
+        self.client.post(reverse("hub_settings_ha_mode"), {"action": "waive", "app": "hello"})
+        page = self.client.get(url).content.decode()
+        self.assertRegex(page, r"No calls in the last 7 days\. Counted as ready by stefan, Today, \d{1,2}:\d\d [AP]M\.")
+        self.assertIn(">Undo<", page)
+
+    def test_an_unlimited_app_is_never_offered_block_anyway(self):
+        # The gate stays shut while any app is unlimited, so "Counted as ready" next
+        # to "Not ready" would be a contradiction: an unlimited app gets no waiver.
+        HAInstance.objects.create(id="ha", name="Home", url="http://ha.test:8123")
+        self.publish(v("1.0.0", LEGACY))
+        services.install("hello")
+        page = self.client.get(reverse("hub_settings_ha")).content.decode()
+        self.assertIn("Not ready", page)
+        self.assertNotIn('value="waive"', page)
+        self.assertNotIn(">Block anyway<", page)
+        self.assertNotIn("Counted as ready", page)
+
+    # Items 10 and 11: folded rows and mode rows share the 56 px row.
+    def test_folds_and_mode_rows_use_the_shared_row(self):
+        HAInstance.objects.create(id="ha", name="Home", url="http://ha.test:8123")
+        self.publish(v("1.0.0", KITCHEN))
+        services.install("hello")
+        page = self.client.get(reverse("hub_settings_ha")).content.decode()
+        for fold in ("hm-off", "hm-rollback"):
+            self.assertRegex(page, rf'<details id="{fold}" class="ha-fold">\s*<summary>.*?ha-chev', fold)
+        link = re.search(r'<a class="hm-link" href="([^"]+)">(.*?)</a>', page, re.S)
+        self.assertIsNotNone(link)
+        self.assertTrue(link.group(1).endswith("#ha"), link.group(1))
+        body = link.group(2)
+        self.assertIn("hm-chev", body)
+        if "hm-mark" in body:
+            self.assertLess(body.index("hm-mark"), body.index("hm-chev"))
+        self.assertNotIn("<form", body)
