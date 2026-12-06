@@ -538,6 +538,37 @@ class LayoutCheckerTest(SeleniumTestCase):
             " document.querySelector('#wraps .sub').getBoundingClientRect().top -"
             " document.querySelector('#wraps .lbl').getBoundingClientRect().bottom"), -1, "#wraps should wrap")
 
+    def test_a_turning_icon_is_not_cut_hold_text(self):
+        # #528: a hold's pending spinner (an inline 1 em icon that turns) caught between 0 and 90
+        # degrees sticks out of its label as a turned box, which read as a cut label. The icon
+        # moves no text, so it is measured as laid out; text that really is cut, or that is
+        # itself moved out of the button, still counts, turned icon or not.
+        hold = ('<button id="{id}" class="bdh-hold" data-bdh-hold style="position:absolute;top:{top}px;left:600px;'
+                'width:{w}px;min-height:48px;padding:6px 16px;overflow:hidden;display:flex;align-items:center;'
+                'font-size:17px;line-height:1.2"><span class="lbl" style="display:block;{lbl}">'
+                '<svg class="ico" viewBox="0 0 24 24" style="display:inline-block;width:1em;height:1em;'
+                'vertical-align:-.14em;margin-right:.35em;transform:rotate(45deg)"><circle cx="12" cy="12" r="9"/></svg>'
+                '{text}</span></button>')
+        ell = "overflow:hidden;white-space:nowrap;text-overflow:ellipsis;max-width:100%"
+        self.add(hold.format(id="spins", top=200, w=220, lbl="", text="Signing in…"))
+        self.add(hold.format(id="spins-dots", top=300, w=120, lbl=ell, text="Signing in as a very long name"))
+        self.add(hold.format(id="spins-moved", top=400, w=220, lbl="",
+                             text='<span style="display:inline-block;transform:translateX(200px)">Removing…</span>'))
+        before = self.browser.execute_script("return document.querySelector('#spins .ico').style.cssText")
+        cut = " ".join(check_layout(self.browser)["cut"])
+        self.assertNotIn("button#spins ", cut)
+        self.assertIn("button#spins-dots", cut)
+        self.assertIn("button#spins-moved", cut)
+        # The icon's own transform is put back as it was.
+        self.assertEqual(self.browser.execute_script("return document.querySelector('#spins .ico').style.cssText"), before)
+        # And the hold check in the holds suite agrees.
+        from .test_holds_ui import HOLD_TEXT_CUT
+
+        for bid, want in (("spins", []), ("spins-dots", ["lbl overflows"]), ("spins-moved", ["lbl overflows"])):
+            with self.subTest(button=bid):
+                self.assertEqual(self.browser.execute_script(
+                    HOLD_TEXT_CUT, self.browser.find_element(By.ID, bid)), want)
+
     def test_an_inner_scroller_inside_a_clipping_panel(self):
         # A list that scrolls inside a card with overflow:hidden (a Settings card): what is
         # below the list's fold is still on the page, since scrolling the list brings it

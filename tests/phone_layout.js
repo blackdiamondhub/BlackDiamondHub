@@ -340,6 +340,28 @@
 
     // 3. Hold text is never cut: a hold's label and second line wrap, they never
     //    end in "..." or run out of the button.
+    //    A transform on a descendant with no text (the pending spinner turning in the
+    //    label) moves no text, but its turned box counts in scrollWidth/scrollHeight and
+    //    in the label's range rects: a spinner caught between 0 and 90 degrees read as a
+    //    cut label (#528). Such descendants are measured as laid out, their transforms
+    //    held off (inline !important beats a running animation) and put back at once.
+    //    Text that is transformed is still measured where it paints.
+    var TF = ['transform', 'rotate', 'scale', 'translate'];
+    function unturn(root) {
+        var held = [];
+        Array.prototype.forEach.call(root.querySelectorAll('*'), function (e) {
+            if (/\S/.test(e.textContent)) return;
+            var s = getComputedStyle(e);
+            if (TF.every(function (p) { return !s[p] || s[p] === 'none'; })) return;
+            held.push([e, TF.map(function (p) { return [p, e.style.getPropertyValue(p), e.style.getPropertyPriority(p)]; })]);
+            TF.forEach(function (p) { e.style.setProperty(p, 'none', 'important'); });
+        });
+        return function () {
+            held.forEach(function (h) {
+                h[1].forEach(function (v) { if (v[1]) h[0].style.setProperty(v[0], v[1], v[2]); else h[0].style.removeProperty(v[0]); });
+            });
+        };
+    }
     var holdCut = [];
     Array.prototype.forEach.call(document.querySelectorAll('[data-bdh-hold], .bdh-hold'), function (b) {
         if (!reachable(b)) return;
@@ -349,7 +371,7 @@
             var bb = b.getBoundingClientRect();
             Array.prototype.forEach.call(b.querySelectorAll('.lbl, .sub'), function (s) {
                 if (!/\S/.test(s.textContent) || !now(s)) return;
-                var why = null;
+                var why = null, putBack = unturn(s);
                 if (s.scrollWidth > s.clientWidth + 1 || s.scrollHeight > s.clientHeight + 1) why = 'overflows its box';
                 else {
                     range.selectNodeContents(s);
@@ -360,6 +382,7 @@
                         return false;
                     });
                 }
+                putBack();
                 if (why) holdCut.push(name(b) + ' ' + (s.classList.contains('sub') ? 'second line' : 'label') + ' ' + why);
             });
         }, true);

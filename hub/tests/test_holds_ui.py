@@ -132,19 +132,41 @@ new MutationObserver(function () {
 """
 
 # A hold button's label or second line that is cut: overflowing its own box ("…") or running
-# out of the button. The page-wide version is phone_layout.js's `cut`.
+# out of the button. The page-wide version is phone_layout.js's `cut`; like it, a descendant
+# with no text (a turning icon) is measured as laid out, its transforms held off (#528).
 HOLD_TEXT_CUT = """
 const b = arguments[0], bb = b.getBoundingClientRect(), out = [], range = document.createRange();
+const TF = ['transform', 'rotate', 'scale', 'translate'];
 b.querySelectorAll('.lbl, .sub').forEach(function (s) {
     if (!/\\S/.test(s.textContent)) return;
-    if (s.scrollWidth > s.clientWidth + 1 || s.scrollHeight > s.clientHeight + 1) { out.push(s.className + ' overflows'); return; }
-    range.selectNodeContents(s);
-    [...range.getClientRects()].forEach(function (r) {
-        if (r.width >= 1 && (r.left < bb.left - 1 || r.right > bb.right + 1 || r.top < bb.top - 1 || r.bottom > bb.bottom + 1))
-            out.push(s.className + ' runs out of the button');
-    });
+    const held = [...s.querySelectorAll('*')].filter(e => !/\\S/.test(e.textContent)
+        && TF.some(p => getComputedStyle(e)[p] && getComputedStyle(e)[p] !== 'none'))
+        .map(e => [e, TF.map(p => [p, e.style.getPropertyValue(p), e.style.getPropertyPriority(p)])]);
+    held.forEach(h => TF.forEach(p => h[0].style.setProperty(p, 'none', 'important')));
+    try {
+        if (s.scrollWidth > s.clientWidth + 1 || s.scrollHeight > s.clientHeight + 1) { out.push(s.className + ' overflows'); return; }
+        range.selectNodeContents(s);
+        [...range.getClientRects()].forEach(function (r) {
+            if (r.width >= 1 && (r.left < bb.left - 1 || r.right > bb.right + 1 || r.top < bb.top - 1 || r.bottom > bb.bottom + 1))
+                out.push(s.className + ' runs out of the button');
+        });
+    } finally {
+        held.forEach(h => h[1].forEach(v => v[1] ? h[0].style.setProperty(v[0], v[1], v[2]) : h[0].style.removeProperty(v[0])));
+    }
 });
 return out;
+"""
+
+# Holds every CSS animation in the button (the pending spinner's 0.9 s turn) an eighth of the
+# way through, 45 degrees for the spinner: the angle whose turned box sticks out the most, so
+# a check that mistakes the turning icon for cut text fails every run, not only when a slow
+# CPU happens to measure mid-turn (#528).
+TURN_ANIMATIONS = """
+arguments[0].getAnimations({subtree: true}).forEach(function (a) {
+    if (!(a instanceof CSSAnimation)) return;
+    a.pause();
+    a.currentTime = a.effect.getComputedTiming().duration / 8;
+});
 """
 
 # Pages whose hold can be shown under the home screen's night theme.
@@ -808,6 +830,7 @@ class HoldCancelTests(SeleniumTestCase):
             self.touch("touchCancel")
             self.wait_state(btn, "idle", timeout=3)
             self.js("bdh.hold.state(arguments[0], 'pending')", btn)
+            self.js(TURN_ANIMATIONS, btn)  # the spinner mid-turn, every run (#528)
             yield "pending"
             for state, spec in results:
                 self.js("bdh.hold.state(arguments[0], arguments[1], arguments[2])", btn, state, spec)
