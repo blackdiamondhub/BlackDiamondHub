@@ -276,17 +276,30 @@ FENCE_WAIT = 5.0
 
 
 def _fence(keys, shared=True, wait=None):
-    """Take the advisory lock of each of ``keys`` (sorted) for the current history transaction. ``wait``
-    (seconds) bounds the wait for each (``lock_timeout``, for this transaction only)."""
+    """Take the advisory lock of each of ``keys`` for the current history transaction, in sorted key order
+    (the order every fence takes them in), as ONE statement: a bound on that statement
+    (``statement_timeout``) bounds the wait for all of them together, not one key at a time. ``wait``
+    (seconds) is that bound when the caller has none of its own (a strict exclusive fence); the caller's
+    own statement bound is put back afterwards."""
     conn = connections[ALIAS]
     if conn.vendor != "postgresql" or not keys:
         return
     fn = "pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"
+    # unnest() yields the array in order and the function scan calls the lock function row by row in
+    # that order (no sort node above it), so the locks are taken in sorted key order.
+    sql = f"SELECT count({fn}(%s, hashtext(k))) FROM unnest(%s::text[]) AS k"
+    ordered = sorted(set(keys))
     with conn.cursor() as cursor:
-        if wait is not None:
-            cursor.execute("SELECT set_config('lock_timeout', %s, true)", [f"{max(1, int(wait * 1000))}ms"])
-        for key in sorted(set(keys)):
-            cursor.execute(f"SELECT {fn}(%s, hashtext(%s))", [FENCE_CLASS, key])
+        if wait is None:
+            cursor.execute(sql, [FENCE_CLASS, ordered])
+            return
+        ms = f"{max(1, int(wait * 1000))}ms"
+        cursor.execute("SELECT current_setting('statement_timeout')")
+        before = cursor.fetchone()[0]
+        cursor.execute("SELECT set_config('lock_timeout', %s, true), set_config('statement_timeout', %s, true)",
+                       [ms, ms])
+        cursor.execute(sql, [FENCE_CLASS, ordered])
+        cursor.execute("SELECT set_config('statement_timeout', %s, true)", [before])
 
 
 def owners(keys):
@@ -376,54 +389,71 @@ def _tickets_hold(tickets):
         return {}
     from appliances import bindings
 
-    return {t: bindings.still(t) for t in tickets}
+    return bindings.still_many(tickets)  # one query, however many tickets
 
 
 def _hub_reads(deadline, keys, held):
     """``(owners(keys), _tickets_hold(held))`` read from the HUB database in one transaction of their
-    own, every statement bounded by what is left of the flush's ``deadline`` (``lock_timeout`` and
-    ``statement_timeout``, for that transaction only), so a hub table locked by something else can't hold
-    a flush (and its rows) past the deadline: it raises, and the flush puts its rows back. Nothing is
-    read once the deadline has passed (:class:`WriteTimeout`)."""
+    own (one query each), every statement bounded by what is left of the flush's ``deadline``
+    (:func:`_limit_hub`), so a hub table locked by something else can't hold a flush (and its rows) past
+    the deadline: it raises, and the flush puts its rows back."""
     if not keys and not held:
         return {}, {}
-    conn = connections["default"]
-    with transaction.atomic(using="default"):
-        restore = _limit_hub(conn, deadline)
-        try:
-            live = owners(keys)
-            if held:
-                _limit_hub(conn, deadline)
-            tickets = _tickets_hold(held)
-        finally:
-            if restore is not None:
-                _unlimit_hub(conn, restore)
+    with transaction.atomic(using="default"), _limit_hub(connections["default"], deadline):
+        live = owners(keys)
+        tickets = _tickets_hold(held)
     return live, tickets
 
 
+@contextmanager
 def _limit_hub(conn, deadline):
-    """Bound the hub connection's next statements by the time left; returns the settings to put back when
-    a caller's transaction outlives this one (tests), or None off Postgres."""
-    left = deadline - time.monotonic()
-    if left <= 0:
-        raise WriteTimeout(f"the write took more than {WRITE_TIMEOUT:.0f} s")
+    """The hub connection's statements in this block, each bounded by what is left of ``deadline``."""
+    with _within(conn, deadline):
+        yield
+
+
+@contextmanager
+def _within(conn, deadline):
+    """EVERY statement ``conn`` runs in this block (the ORM's included: savepoints, get_or_create's
+    select and insert) is first bounded by what is left of ``deadline``: ``lock_timeout`` and
+    ``statement_timeout`` re-issued from the time remaining just before it (for the transaction only),
+    and none starts once it has passed (:class:`WriteTimeout`). So the statements together, lock waits
+    included, end by the deadline, however many there are. The settings in force before the block are
+    put back after it (a caller's transaction may outlive the block)."""
     if conn.vendor != "postgresql":
-        return None
-    ms = f"{max(1, int(left * 1000))}ms"
-    with conn.cursor() as cursor:
-        cursor.execute("SELECT current_setting('lock_timeout'), current_setting('statement_timeout')")
-        before = cursor.fetchone()
-        cursor.execute("SELECT set_config('lock_timeout', %s, true), set_config('statement_timeout', %s, true)",
-                       [ms, ms])
-    return before
+        if deadline - time.monotonic() <= 0:
+            raise WriteTimeout(f"the write took more than {WRITE_TIMEOUT:.0f} s")
+        yield
+        return
+    state = {}
+
+    def bound(execute, sql, params, many, context):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise WriteTimeout(f"the write took more than {WRITE_TIMEOUT:.0f} s")
+        ms = f"{max(1, int(left * 1000))}ms"
+        raw = context["cursor"].cursor  # the driver's cursor: not through this wrapper again
+        if "before" not in state:
+            raw.execute("SELECT current_setting('lock_timeout'), current_setting('statement_timeout')")
+            state["before"] = raw.fetchone()
+        raw.execute("SELECT set_config('lock_timeout', %s, true), set_config('statement_timeout', %s, true)",
+                    [ms, ms])
+        return execute(sql, params, many, context)
+
+    try:
+        with conn.execute_wrapper(bound):
+            yield
+    finally:
+        if "before" in state:
+            _unlimit(conn, state["before"])
 
 
-def _unlimit_hub(conn, before):
+def _unlimit(conn, before):
     try:
         with conn.cursor() as cursor:
             cursor.execute("SELECT set_config('lock_timeout', %s, true), set_config('statement_timeout', %s, true)",
                            list(before))
-    except Exception:  # noqa: BLE001 - the transaction failed: its settings end with it
+    except Exception:  # noqa: BLE001 - the transaction failed (or ended): its settings end with it
         pass
 
 
@@ -480,9 +510,9 @@ def flush(force=False):
             dirty = {}
             # ONE deadline for the whole write: the fence, the hub reads and every history statement.
             deadline = time.monotonic() + WRITE_TIMEOUT
-            with transaction.atomic(using=ALIAS):
+            # Every statement of it, on both databases, re-bounded from the time left just before it.
+            with transaction.atomic(using=ALIAS), _within(connections[ALIAS], deadline):
                 keys = {r[0][0] for r in obs} | {e[0] for e in events}
-                _bound(deadline)
                 _fence(keys)
                 checked = {r[0][0] for r in obs if r[6] is not None} | {e[0] for e in events if e[6] is not None}
                 # The hub reads (who owns each key, whether each ticket holds) run under the shared fence
@@ -502,22 +532,19 @@ def flush(force=False):
                         continue
                     if not _owned(identity[0], pk, live) or not tickets.get(held, True):
                         continue  # removed, the key belongs to another appliance now, or its connector changed
-                    if identity not in _state.series_ids:
-                        _bound(deadline)
                     sid = _series_id(identity)
                     dirty[sid] = min(dirty.get(sid, epoch), epoch)
                     rows.append(Obs(series_id=sid, observed_at=_dt(epoch), value=value, num=num, source=source,
                                     provenance=provenance))
-                _bound(deadline)
                 Obs.objects.bulk_create(rows, ignore_conflicts=True, batch_size=1000)
-                _bound(deadline)
                 Event.objects.bulk_create(
                     [Event(appliance_key=k, kind=kind, observed_at=_dt(epoch), data=data, source=source,
                            provenance=provenance)
                      for k, kind, epoch, data, source, provenance, pk, held, queued in events
                      if queued >= expired and _owned(k, pk, live) and tickets.get(held, True)],
                     ignore_conflicts=True, batch_size=1000)
-                _bound(deadline)
+                if deadline - time.monotonic() <= 0:
+                    raise WriteTimeout(f"the write took more than {WRITE_TIMEOUT:.0f} s")
         except Exception as exc:  # noqa: BLE001 - keep the rows and try again later
             with _state.lock:
                 _state.obs.extendleft(reversed(obs))
@@ -549,19 +576,6 @@ def flush(force=False):
 
 class WriteTimeout(Exception):
     """A flush's write ran past :data:`WRITE_TIMEOUT`: abandoned (rolled back), its rows put back."""
-
-
-def _bound(deadline):
-    """Before each statement of a flush's write: what is left of its :data:`WRITE_TIMEOUT` bounds that
-    statement (``statement_timeout``, which also bounds a lock wait, for this transaction only), so the
-    whole write ends by ``deadline``. Raises :class:`WriteTimeout` once it has passed."""
-    left = deadline - time.monotonic()
-    if left <= 0:
-        raise WriteTimeout(f"the write took more than {WRITE_TIMEOUT:.0f} s")
-    conn = connections[ALIAS]
-    if conn.vendor == "postgresql":
-        with conn.cursor() as cursor:
-            cursor.execute("SELECT set_config('statement_timeout', %s, true)", [f"{max(1, int(left * 1000))}ms"])
 
 
 def _drop_key_cache(key):

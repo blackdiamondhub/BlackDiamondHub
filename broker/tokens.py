@@ -76,26 +76,6 @@ def build_of(install):
     return install.admitted_image or install.pending_image or ""
 
 
-def generation_for(install, image):
-    """The newest generation THIS install row was given for build ``image`` (a rollback goes back to the
-    token minted for the build it restores: nothing minted or overwritten), or None. Only this row's:
-    from its first generation on (drawn just before the row was created, :meth:`AppInstall.save`), never
-    one an earlier install of the app id had (a generation is never given to the app id again)."""
-    from .services import _same_build
-
-    if not image:
-        return None
-    issued = IssuedGeneration.objects.filter(app_id=install.app_id)
-    first = (issued.filter(issued_at__lte=install.created).order_by("-pk").values_list("pk", flat=True).first()
-             if install.created else None)
-    if first is not None:
-        issued = issued.filter(pk__gte=first)
-    for gen, built in issued.exclude(image="").order_by("-pk").values_list("generation", "image"):
-        if _same_build(built, image):
-            return gen
-    return None
-
-
 def record(app_id, *generations):
     """Record ``generations`` of ``app_id`` as issued (idempotent): for ones an older image made."""
     for g in generations:
@@ -231,9 +211,15 @@ def confirm_token(install, generation):
     with transaction.atomic():
         if not AppInstall.objects.filter(pk=install.pk, generation=generation, settings_pending=True).exists():
             return False
-        lock_identity(install.pk)
+        row = lock_identity(install.pk)
         done = AppInstall.objects.filter(pk=install.pk, generation=generation, settings_pending=True).update(
             settings_pending=False, previous_generation=None)  # the previous one was recorded when drawn
+        if done and row is not None and row.admitted_image and minted_for(row, generation, row.admitted_image):
+            # The admitted build now runs a new token of its own (a rotation, or its admission's): a
+            # rollback to it restores this generation, never one rotated away.
+            from .models import AdmittedBuild
+
+            AdmittedBuild.note(row, row.admitted_image, row.publisher, generation)
     if done and install.generation == generation:
         install.settings_pending, install.previous_generation = False, None
     return bool(done)

@@ -154,6 +154,18 @@ def still(ticket_):
             and ticket(ticket_[0]) == tuple(ticket_))
 
 
+def still_many(tickets_):
+    """``{ticket: still(ticket)}`` for all of ``tickets_``, read in ONE query (one snapshot), so a caller
+    bounded by a deadline pays one statement however many tickets it holds."""
+    tickets_ = list(tickets_)
+    shaped = [t for t in tickets_ if t is not None and len(t) == 5 and t[1] is not None and t[4] is not None]
+    now = {}
+    if shaped:
+        for row in _tickets().filter(appliance_id__in=sorted({t[0] for t in shaped})):
+            now[row[0]] = _to_ticket(row)
+    return {t: (t in shaped and now.get(t[0]) == tuple(t)) for t in tickets_}
+
+
 # -- who answered: the approved identity, fenced through commit ------------------------------------------
 #
 # A container connector's answer comes back through the supervisor with the identity of the container that
@@ -937,7 +949,9 @@ def _needs_token(row, image):
     identifies one build: ``broker.tokens.minted_for``), so admitting ``image`` mints it a new one."""
     from broker import tokens
 
-    return (row.manifest or {}).get("kind") == "connector" and not tokens.minted_for(row, row.generation, image)
+    from broker.services import hub_builds
+
+    return hub_builds(row) and not tokens.minted_for(row, row.generation, image)
 
 
 def _send_token(row):
@@ -990,7 +1004,7 @@ def admit_running(install):
     only the token was minted), "unchanged" or :data:`HELD`. Raises ``leases.Busy`` when another
     operation holds the app (it admits itself)."""
     from broker import catalog, leases, tokens
-    from broker.models import AppInstall, AuditEntry
+    from broker.models import AdmittedBuild, AppInstall, AuditEntry
     from broker.services import _same_build
 
     from . import rules
@@ -1056,6 +1070,9 @@ def admit_running(install):
                         locked, tokens.next_generation(locked.app_id, locked.generation, image=image))
             if not fields and not retoken:
                 return "unchanged"
+            # Proof of admission (append-only): what a rollback to this build restores, and nothing else.
+            AdmittedBuild.note(locked, image, locked.publisher,
+                               locked.generation if tokens.minted_for(locked, locked.generation, image) else None)
             if admitting:
                 AuditEntry.record(row.app_id, "apps.admit", True,
                                   f"{image[-19:]} from {new or 'an unknown publisher'}"

@@ -423,7 +423,7 @@ class WriteBoundTests(SimpleTestCase):
         patches = {
             "_now": self.clock, "configured": mock.Mock(return_value=True), "_drop_connection": mock.Mock(),
             "_fence": fence, "owners": mock.Mock(return_value={}), "_tickets_hold": mock.Mock(return_value={}),
-            "_series_id": mock.Mock(return_value=1), "_bound": mock.Mock(),
+            "_series_id": mock.Mock(return_value=1), "_within": lambda conn, deadline: contextlib.nullcontext(),
             "transaction": mock.Mock(**{"atomic.side_effect": lambda **kw: contextlib.nullcontext()}),
         }
         for name, value in patches.items():
@@ -676,9 +676,177 @@ class HubReadBoundTests(TransactionTestCase):
         timer releases it after 2 s): that is what the bound prevents."""
         self._buffer()
         with mock.patch.object(store, "WRITE_TIMEOUT", 0.5), \
-                mock.patch.object(store, "_limit_hub", lambda conn, deadline: None), \
+                mock.patch.object(store, "_limit_hub", lambda conn, deadline: contextlib.nullcontext()), \
                 self.locked(release_after=2.0):
             began = time.monotonic()
             store.flush(force=True)
             took = time.monotonic() - began
         self.assertGreaterEqual(took, 1.8)
+
+
+class CumulativeDeadlineTests(TransactionTestCase):
+    """ONE deadline across every statement of a flush, at production timing (WRITE_TIMEOUT 5 s, inside
+    the 15 s COMMIT_WITHIN contract): the fence takes all its keys in one statement, the ticket check
+    is one query however many tickets, and every statement on either database is re-bounded from the
+    time left just before it. Contention spread over several keys and tickets (each wait shorter than
+    the budget, their sum longer) still ends the flush by its deadline with its rows put back."""
+
+    databases = {"default", "history"}
+    KEYS = [f"k{i}" for i in range(6)]
+
+    def setUp(self):
+        started()
+        self.install = connector_install()
+        self.appliances = [appliance(self.install, key=k, name=f"Heater {k}") for k in self.KEYS]
+
+    def tearDown(self):
+        store.reset()
+
+    def _buffer(self):
+        from appliances import bindings
+
+        for i, a in enumerate(self.appliances):
+            store.ingest(a.key, {"temp": float(i)}, T0 + i, "esphome", appliance_pk=a.pk,
+                         ticket=bindings.ticket(a))
+
+    @contextlib.contextmanager
+    def held_keys(self, every):
+        """Another history connection holds every key's fence (session locks); a thread releases them one
+        at a time, in the fence's order, every ``every`` seconds."""
+        from django.db import connections
+
+        other = connections.create_connection(store.ALIAS)
+        other.connect()
+        raw = other.connection
+        raw.autocommit = True
+        with raw.cursor() as cursor:
+            for key in self.KEYS:
+                cursor.execute("SELECT pg_advisory_lock(%s, hashtext(%s))", [store.FENCE_CLASS, key])
+        stop = threading.Event()
+
+        def release():
+            for key in sorted(self.KEYS):
+                if stop.wait(every):
+                    break
+                with raw.cursor() as c:
+                    c.execute("SELECT pg_advisory_unlock(%s, hashtext(%s))", [store.FENCE_CLASS, key])
+
+        t = threading.Thread(target=release, daemon=True)
+        t.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            t.join(10)
+            other.close()
+
+    def _timed_flush(self):
+        began = time.monotonic()
+        written = store.flush(force=True)
+        return written, time.monotonic() - began
+
+    def test_the_fence_and_the_ticket_check_are_one_statement_each(self):
+        from django.db import connections
+        from django.test.utils import CaptureQueriesContext
+
+        self._buffer()
+        with CaptureQueriesContext(connections[store.ALIAS]) as hist, \
+                CaptureQueriesContext(connections["default"]) as hub:
+            self.assertEqual(store.flush(force=True), len(self.KEYS))
+        fences = [q["sql"] for q in hist.captured_queries if "advisory" in q["sql"]]
+        self.assertEqual(len(fences), 1, fences)
+        reads = [q["sql"] for q in hub.captured_queries if "set_config" not in q["sql"]
+                 and "current_setting" not in q["sql"] and "SAVEPOINT" not in q["sql"]
+                 and q["sql"] not in ("BEGIN", "COMMIT")]
+        self.assertEqual(len(reads), 2, reads)  # owners() and the tickets: one query each
+
+    def test_contention_across_several_keys_ends_by_the_deadline(self):
+        """Six keys, each held 1.5 s longer than the one before: 9 s in all, each wait under the 5 s
+        budget. The flush gives up by WRITE_TIMEOUT and keeps its rows."""
+        self._buffer()
+        with self.held_keys(1.5), self.assertLogs("appliance_history.store", "WARNING"):
+            written, took = self._timed_flush()
+        self.assertEqual(written, 0)
+        self.assertLess(took, store.WRITE_TIMEOUT + 1.0)
+        self.assertLessEqual(store.WRITE_TIMEOUT + store.FLUSH_WITHIN, store.COMMIT_WITHIN)
+        self.assertEqual(sorted(r[2] for r in store._state.obs), [float(i) for i in range(len(self.KEYS))])
+        self.assertFalse(Obs.objects.exists())
+        store._state.last_attempt = -1e9
+        self.assertEqual(store.flush(force=True), len(self.KEYS))  # released: written once
+
+    def test_negative_control_one_lock_per_statement_runs_past_the_deadline(self):
+        """The old fence (one statement per key, the budget set once before it) waits the full 9 s."""
+        from django.db import connections
+
+        def per_key(keys, shared=True, wait=None):
+            with connections[store.ALIAS].cursor() as cursor:
+                raw = cursor.cursor
+                for key in sorted(set(keys)):
+                    raw.execute("SELECT pg_advisory_xact_lock_shared(%s, hashtext(%s))", [store.FENCE_CLASS, key])
+
+        self._buffer()
+        with self.held_keys(1.5), mock.patch.object(store, "_fence", per_key):
+            _written, took = self._timed_flush()
+        self.assertGreater(took, store.WRITE_TIMEOUT + 1.0)
+
+    def _slow_hub(self, per_statement):
+        """Each hub statement of the flush's reads takes ``per_statement`` seconds of server time (run
+        after the bound is set, so it counts against it)."""
+        real = store._limit_hub
+
+        @contextlib.contextmanager
+        def slowed(conn, deadline):
+            def slow(execute, sql, params, many, context):
+                if "set_config" not in sql and "current_setting" not in sql and "SAVEPOINT" not in sql:
+                    context["cursor"].cursor.execute("SELECT pg_sleep(%s)", [per_statement])
+                return execute(sql, params, many, context)
+
+            with real(conn, deadline), conn.execute_wrapper(slow):
+                yield
+
+        return mock.patch.object(store, "_limit_hub", slowed)
+
+    def test_many_tickets_cost_one_statement_within_the_deadline(self):
+        """1.2 s per hub statement: the reads (two statements) fit in the 5 s budget whatever the
+        number of tickets."""
+        self._buffer()
+        with self._slow_hub(1.2):
+            written, took = self._timed_flush()
+        self.assertEqual(written, len(self.KEYS))
+        self.assertLess(took, store.WRITE_TIMEOUT)
+
+    def test_slow_hub_statements_end_by_the_deadline(self):
+        """3 s per hub statement: the second is cut at what is left of the budget, the flush gives up by
+        WRITE_TIMEOUT and keeps its rows."""
+        self._buffer()
+        with self._slow_hub(3.0), self.assertLogs("appliance_history.store", "WARNING"):
+            written, took = self._timed_flush()
+        self.assertEqual(written, 0)
+        self.assertLess(took, store.WRITE_TIMEOUT + 1.0)
+        self.assertEqual(len(store._state.obs), len(self.KEYS))
+
+    def test_negative_control_a_query_per_ticket_runs_past_the_deadline(self):
+        """The old ticket check (one query per ticket, the budget set once): 7 slow statements, ~8.4 s."""
+        from appliances import bindings
+
+        real = store._limit_hub
+
+        @contextlib.contextmanager
+        def set_once(conn, deadline):
+            ms = f"{max(1, int((deadline - time.monotonic()) * 1000))}ms"
+            with conn.cursor() as cursor:
+                cursor.execute("SELECT set_config('statement_timeout', %s, true)", [ms])
+
+            def slow(execute, sql, params, many, context):
+                context["cursor"].cursor.execute("SELECT pg_sleep(1.2)")
+                return execute(sql, params, many, context)
+
+            with conn.execute_wrapper(slow):
+                yield
+
+        self._buffer()
+        with mock.patch.object(store, "_limit_hub", set_once), \
+                mock.patch.object(store, "_tickets_hold", lambda ts: {t: bindings.still(t) for t in ts}):
+            _written, took = self._timed_flush()
+        self.assertIsNotNone(real)
+        self.assertGreater(took, store.WRITE_TIMEOUT + 1.0)

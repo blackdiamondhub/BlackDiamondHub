@@ -15,12 +15,12 @@ import httpx
 from appliances import bindings
 from django.core.management import call_command
 
-from broker import catalog, services, supervisor, tokens
-from broker.models import AppInstall, AppLease, AuditEntry, IssuedGeneration
+from broker import catalog, leases, services, supervisor, tokens
+from broker.models import AdmittedBuild, AppInstall, AppLease, AuditEntry, IssuedGeneration
 
 from .base import G, make_install, manifest
 from .test_rebuilds import IMG_A, IMG_B, IMG_C, NewSupervisor, RebuildTestCase
-from .test_supervisor import version
+from .test_supervisor import catalog_data, version
 
 
 class PairedSupervisor(NewSupervisor):
@@ -31,9 +31,15 @@ class PairedSupervisor(NewSupervisor):
 
     def __init__(self):
         super().__init__()
-        self.paired = 1
+        self.paired = 2
         self.catalog = {}
         self.at_request = []  # (route, generation sent, the build the hub had recorded for it then)
+        self.state_unknown = False  # GET /apps/{id}: 503 app_state_unknown (inspections saturated)
+        self.drop_settings = 0      # settings PUTs applied whose reply is lost
+        self.check_token_pin = True  # negative controls: a supervisor that doesn't check a token's build
+        self.rollback_reply = None   # "500 taken" / "500 not taken": a rollback answered ambiguously
+        self.settles = True          # GET /apps/{id}?settled=true is marked settled (False: an older supervisor)
+        self.settle_unknown = False  # ... answers 503 app_state_unknown (the app stayed busy)
 
     def _seen(self, route, app_id, body):
         gen = body.get("generation")
@@ -48,6 +54,20 @@ class PairedSupervisor(NewSupervisor):
             if self.paired:
                 body["paired_builds"] = self.paired
             return httpx.Response(200, json=body)
+        if (method == "GET" and len(parts) == 2 and parts[0] == "apps" and request.url.params.get("settled")
+                and not self.state_unknown):
+            if self.settle_unknown:
+                self.requests.append(request)
+                return httpx.Response(503, json={"error": "app_state_unknown", "app": parts[1],
+                                                 "detail": "an operation on the app is still running"})
+            resp = super().__call__(request)
+            if resp.status_code != 200 or not self.settles:
+                return resp
+            return httpx.Response(200, json={**resp.json(), "settled": True})
+        if method == "GET" and len(parts) == 2 and parts[0] == "apps" and self.state_unknown:
+            self.requests.append(request)
+            return httpx.Response(503, json={"error": "app_state_unknown", "app": parts[1],
+                                             "detail": "the app's state can't be read now"})
         if method == "POST" and len(parts) == 3 and parts[2] == "rollback":
             self.requests.append(request)
             app_id, body = parts[1], json.loads(request.content or b"{}")
@@ -57,14 +77,31 @@ class PairedSupervisor(NewSupervisor):
                 return httpx.Response(409, json={"detail": "no previous", "kind": "conflict"})
             if body.get("expect_image", "").rsplit("@", 1)[-1] != prev.rsplit("@", 1)[-1]:
                 return httpx.Response(409, json={"detail": "another build", "kind": "image_mismatch"})
+            if self.rollback_reply == "500 not taken":
+                return httpx.Response(500, text="Internal Server Error")
             self._seen("rollback", app_id, body)
             self.apps[app_id]["token"] = body["token"]
             st.update(image=prev, previous_image=st["image"], rollback_available=False, pinned=True,
                       generation=body["generation"])
+            if self.rollback_reply == "500 taken":
+                return httpx.Response(500, text="Internal Server Error")
             return httpx.Response(200, json=self.view(app_id))
         if method == "PUT" and len(parts) == 2 and parts[0] == "apps":
             app_id, body = parts[1], json.loads(request.content)
             mode = body.get("mode", "install")
+            st = self.state.get(app_id) or {}
+            driven = body.get("hub_builds") or st.get("hub_builds")
+            if self.paired >= 2 and driven and not (body.get("expect_image") and body.get("generation")):
+                # bdh-supervisor: a connector's image or token write must name its build and generation.
+                self.requests.append(request)
+                return httpx.Response(400, json={"detail": "name the build", "kind": "expect_image_required"})
+            if self.paired >= 2 and driven and mode == "settings" and self.check_token_pin:
+                # A token write names the build it is for: the installed (here: running) one.
+                running = (st.get("image") or "").rsplit("@", 1)[-1]
+                if body["expect_image"].rsplit("@", 1)[-1] != running:
+                    self.requests.append(request)
+                    return httpx.Response(409, json={"detail": f"runs {st.get('image')}", "kind": "image_mismatch"})
+                self._seen("settings", app_id, body)
             if self.paired and mode in ("install", "rebuild"):
                 st = self.state.get(app_id) or {}
                 want = (st.get("catalog_image") if mode == "rebuild"
@@ -77,6 +114,9 @@ class PairedSupervisor(NewSupervisor):
             if self.paired and "hub_builds" in body:
                 self.state.setdefault(app_id, {})["hub_builds"] = body["hub_builds"]
             resp = super().__call__(request)
+            if mode == "settings" and resp.status_code < 300 and self.drop_settings:
+                self.drop_settings -= 1
+                raise httpx.ReadTimeout("reply lost", request=request)
             if mode == "install" and resp.status_code < 300 and body.get("expect_image"):
                 self.state[app_id]["image"] = body["expect_image"]
                 resp = httpx.Response(resp.status_code, json=self.view(app_id))
@@ -105,6 +145,9 @@ class PairedTestCase(RebuildTestCase):
                               manifest=manifest(id="hello", version=version_, kind="connector"),
                               requested=["alerts"], grants=["alerts"], **kw)
         self.sup.seed("hello", version=version_, slot=record.slot, image=image)
+        # As its admission would have (or the migration's backfill): proof that it runs ``image``.
+        AdmittedBuild.note(record, image, record.publisher,
+                           record.generation if tokens.minted_for(record, record.generation, image) else None)
         return record
 
     def row(self):
@@ -132,12 +175,12 @@ class BodyTests(PairedTestCase):
         self.assertEqual([s for s in self.sup.at_request if s[0] != "settings"],
                          [("rebuild", G(2), IMG_B), ("install", G(3), IMG_C)])
 
-    def test_a_settings_sync_never_names_a_build(self):
+    def test_a_connectors_settings_sync_names_the_build_its_token_is_for(self):
         record = self.connector()
         services.put_settings(record)
         body = self.sup.puts()[-1]
         self.assertEqual(body["mode"], "settings")
-        self.assertNotIn("expect_image", body)
+        self.assertEqual((body["expect_image"], body["generation"]), (IMG_A, record.generation))
         self.assertIs(body["hub_builds"], True)
 
     def test_an_ordinary_app_is_not_hub_driven(self):
@@ -153,7 +196,7 @@ class BodyTests(PairedTestCase):
         self.connector()
         self.sup.offer(image=IMG_B)
         before = self.state()
-        with self.assertRaises(supervisor.Unsupported):
+        with self.assertRaises(supervisor.Unpaired):
             services.update_build("hello")
         self.assertEqual(self.sup.rebuild_puts(), [])
         self.assertEqual(self.state(), before)  # the attempt's mint was put back
@@ -272,10 +315,10 @@ class RollbackTests(PairedTestCase):
         self.assertEqual(self.issued(), [(G(1), IMG_A), (G(2), IMG_B)])  # admission minted nothing
 
     def test_negative_control_a_build_this_install_never_ran_is_still_held(self):
-        """The stage is only for a build the hub paired before: one it never minted for and the catalog
-        doesn't list stays held, as any unknown image does."""
+        """The stage is only for a build the hub admitted before (an admission record): one with no
+        record that the catalog doesn't list stays held, as any unknown image does."""
         self.updated()
-        IssuedGeneration.objects.filter(app_id="hello", generation=G(1)).update(image="")
+        AdmittedBuild.objects.filter(image=IMG_A).delete()
         services.rollback("hello")
         self.assertEqual(self.row().pending_image, "")
         self.assertEqual(self.restored(), bindings.HELD)
@@ -353,6 +396,7 @@ class StaleManifestTests(PairedTestCase):
     def test_negative_control_without_the_check_the_old_token_goes_to_the_new_build(self):
         self.updated()
         sent = len(self.sent_tokens())
+        self.sup.check_token_pin = False  # and a supervisor that doesn't check the token's build
         with patch.object(bindings, "_still_running", return_value=True):
             self.admit_due()
         self.assertEqual(self.sup.state["hello"]["image"], IMG_B)
@@ -445,3 +489,350 @@ class NightlyTests(PairedTestCase):
         self.assertIs(self.sup.puts()[-1]["hub_builds"], True)
         self.assertIs(self.sup.state["hello"]["hub_builds"], True)
         self.assertEqual(services.backfill_auto_update(), [])  # in step now
+
+# -- no unpinned write for a connector, ever (fail closed) -----------------------------------------
+
+class FailClosedTests(PairedTestCase):
+    """A connector's image or token write goes only to a supervisor a probe confirms pairs connectors
+    (``paired_builds`` >= 2), always naming the build and its generation. Old, unknown, stale-capability
+    and pairing-only-installs supervisors get an admin-visible refusal and nothing is sent: never a
+    legacy body, never an unpinned retry."""
+
+    def assert_refused(self, call):
+        sent = len(self.sup.puts())
+        with self.assertRaises(supervisor.Unpaired) as err:
+            call()
+        self.assertEqual(err.exception.kind, "pairing_unavailable")
+        self.assertEqual(len(self.sup.puts()), sent)  # nothing sent
+        self.assertTrue(AuditEntry.objects.filter(app_id="hello", op="apps.pairing", allowed=False).exists())
+
+    def every_write(self, record):
+        return {"install": lambda: services._send(record, supervisor.INSTALL),
+                "settings": lambda: services._send(record, supervisor.SETTINGS),
+                "resync": lambda: services.resync(record)}
+
+    def test_an_old_supervisor(self):
+        record = self.connector()
+        self.sup.flag = 0
+        supervisor.forget_capabilities()
+        for name, call in self.every_write(record).items():
+            with self.subTest(name):
+                self.assert_refused(call)
+
+    def test_an_unknown_supervisor(self):
+        """Today an install whose probe failed is sent as a legacy body: never for a connector."""
+        record = self.connector()
+        self.sup.healthz_down = True
+        supervisor.forget_capabilities()
+        for name, call in self.every_write(record).items():
+            with self.subTest(name):
+                self.assert_refused(call)
+
+    def test_a_supervisor_that_pairs_only_installs(self):
+        record = self.connector()
+        self.sup.paired = 1
+        supervisor.forget_capabilities()
+        for name, call in self.every_write(record).items():
+            with self.subTest(name):
+                self.assert_refused(call)
+
+    def test_a_stale_capability_is_never_a_legacy_retry(self):
+        record = self.connector()
+        self.assertTrue(supervisor.can_pair(supervisor.PAIRED_CONNECTORS))  # cached: pairs connectors
+        self.sup.paired, self.sup.flag = 0, 0  # the supervisor was rolled back to an older one
+        with self.assertRaises(supervisor.Invalid):
+            services._send(record, supervisor.SETTINGS)
+        self.assertEqual(len(self.sup.puts()), 1)  # the paired body only; no legacy retry
+        self.assertIn("expect_image", self.sup.puts()[-1])
+        self.assert_refused(lambda: services._send(record, supervisor.SETTINGS))  # re-probed: refused
+
+    def test_a_stale_cache_that_undersells_is_probed_again(self):
+        record = self.connector()
+        self.sup.paired = 1
+        supervisor.forget_capabilities()
+        supervisor.capabilities()  # cached: pairs installs only
+        self.sup.paired = 2  # updated since
+        services._send(record, supervisor.SETTINGS)
+        self.assertEqual(self.sup.puts()[-1]["expect_image"], IMG_A)
+
+    def test_a_token_with_no_recorded_build_is_never_sent(self):
+        record = self.connector()
+        IssuedGeneration.objects.filter(app_id="hello", generation=record.generation).update(image="")
+        self.assert_refused(lambda: services._send(record, supervisor.SETTINGS))
+
+    def test_a_not_yet_synced_supervisor_learns_on_the_first_write(self):
+        """The hub's first call says the app is hub-driven, whatever the supervisor stored."""
+        record = self.connector()
+        self.sup.state["hello"].pop("hub_builds", None)
+        services._send(record, supervisor.SETTINGS)
+        body = self.sup.puts()[-1]
+        self.assertEqual((body["hub_builds"], body["expect_image"], body["generation"]),
+                         (True, IMG_A, record.generation))
+        self.assertIs(self.sup.state["hello"]["hub_builds"], True)
+
+    def test_an_ordinary_app_keeps_todays_fallbacks(self):
+        plain = make_install("plain", runtime=AppInstall.CONTAINER, approved_network="none",
+                             manifest=manifest(id="plain"))
+        self.sup.seed("plain", slot=plain.slot)
+        self.sup.flag = 0
+        supervisor.forget_capabilities()
+        services._send(plain, supervisor.SETTINGS)
+        self.assertNotIn("expect_image", self.sup.puts()[-1])
+
+
+# -- a token write names its build; a refused one is re-paired with what runs ---------------------
+
+class RebaseTests(PairedTestCase):
+    """A crash or a lost reply can leave build A running while the hub holds a generation minted for B
+    (an update or a rollback that never went live). Every token write names its build, so the supervisor
+    refuses B's token for A (``image_mismatch``); the hub then discards B's generation and pairs the
+    token with what runs (``remote.running_image``), and sends that."""
+
+    def pending_for(self, image):
+        with leases.fence():
+            row = services._lock_identity(self.row().pk)
+            tokens.switch_generation(row, tokens.next_generation("hello", row.generation, image=image))
+        return row.generation
+
+    def settings_puts(self):
+        return [b for b in self.sup.puts() if b.get("mode") == "settings"]
+
+    def test_an_interrupted_update(self):
+        record = self.connector(image=IMG_A)
+        a_gen = record.generation
+        b_gen = self.pending_for(IMG_B)  # the update's mint; B never went live
+        self.assertEqual(self.state(), (b_gen, a_gen, True))
+        self.assertEqual(services.backfill_auto_update(), ["hello"])
+        refused, sent = self.settings_puts()[-2:]
+        self.assertEqual((refused["expect_image"], refused["generation"]), (IMG_B, b_gen))
+        self.assertEqual((sent["expect_image"], sent["generation"]), (IMG_A, a_gen))
+        self.assertEqual(self.state(), (a_gen, None, False))  # B's generation discarded; nothing minted
+        self.assertEqual(self.sup.apps["hello"]["token"], tokens.token_for(self.row()))
+        self.assertTrue(AuditEntry.objects.filter(app_id="hello", op="apps.token", detail__contains="re-paired").exists())
+
+    def test_an_interrupted_rollback(self):
+        """B runs; the rollback to A switched to A's generation, but its reply was lost and A never
+        went live."""
+        self.publish(version("1.0.0", image=IMG_B))
+        record = self.connector(image=IMG_B)
+        b_gen = record.generation
+        a_gen = self.pending_for(IMG_A)
+        services.backfill_auto_update()
+        self.assertEqual(self.state(), (b_gen, None, False))
+        self.assertEqual(self.settings_puts()[-1]["expect_image"], IMG_B)
+        self.assertEqual(self.sup.at_request[-1], ("settings", b_gen, IMG_B))
+        self.assertNotEqual(a_gen, b_gen)
+
+    def test_a_build_whose_token_was_never_minted_gets_one_minted_for_it(self):
+        """Neither the pending generation nor the one it replaces is for what runs (B swapped in under
+        the hub): one is minted for B now, through settings_pending."""
+        record = self.connector(image=IMG_A)
+        self.pending_for(IMG_C)
+        self.sup.state["hello"]["image"] = IMG_B
+        services.backfill_auto_update()
+        gen, prev, pending = self.state()
+        self.assertEqual(tokens.image_of("hello", gen), IMG_B)
+        self.assertTrue(pending)
+        self.assertEqual(self.settings_puts()[-1]["expect_image"], IMG_B)
+        self.assertNotEqual(gen, record.generation)
+
+    def test_a_retried_settings_after_a_lost_reply(self):
+        """A rotation's reply is lost (applied): the resend names the same build and generation."""
+        record = self.connector(image=IMG_A)
+        self.sup.drop_settings = 1
+        services.rotate_token("hello")
+        first, again = self.settings_puts()[-2:]
+        self.assertEqual(first, again)
+        self.assertEqual((again["expect_image"], again["generation"]), (IMG_A, self.row().generation))
+        self.assertNotEqual(self.row().generation, record.generation)
+
+    def test_what_runs_unknown_holds(self):
+        """The supervisor can't say what runs (503 app_state_unknown): nothing is re-paired or minted;
+        the write stays refused and the admin sees why."""
+        record = self.connector(image=IMG_A)
+        b_gen = self.pending_for(IMG_B)
+        self.sup.state_unknown = True
+        self.assertEqual(services.backfill_auto_update(), [])
+        self.assertEqual(self.state(), (b_gen, record.generation, True))
+        self.assertTrue(AuditEntry.objects.filter(app_id="hello", op="apps.pairing").exists())
+
+    def test_negative_control_without_the_pin_a_runs_with_bs_token(self):
+        """What the supervisor's check prevents: without it, A is handed B's token."""
+        self.connector(image=IMG_A)
+        b_gen = self.pending_for(IMG_B)
+        self.sup.check_token_pin = False
+        services.backfill_auto_update()
+        self.assertEqual(self.sup.apps["hello"]["token"], tokens.token_for(self.row()))
+        self.assertEqual(tokens.image_of("hello", b_gen), IMG_B)  # B's token, now in A
+
+
+# -- an unknown state holds admission ---------------------------------------------------------------
+
+class StateUnknownTests(PairedTestCase):
+    def test_a_503_app_state_unknown_holds(self):
+        record = self.connector(image=IMG_A)
+        self.sup.state_unknown = True
+        from broker import remote
+
+        self.assertIsNone(remote.running_image(record))
+        self.assertFalse(bindings._still_running(self.row(), IMG_A))
+        AppInstall.objects.filter(pk=record.pk).update(manifest_image=IMG_B)
+        self.sup.state["hello"]["image"] = IMG_B
+        self.assertEqual(bindings.admit_running(self.row()), bindings.HELD)
+        self.sup.state_unknown = False
+        self.assertTrue(bindings._still_running(self.row(), IMG_B))  # control: known, not held
+
+
+# -- a rollback restores what was admitted, never what was merely issued ---------------------------
+
+class RollbackProofTests(PairedTestCase):
+    """A rollback restores a build's generation and publisher only from proof that this install admitted
+    it (AdmittedBuild), never from a generation minted for an attempt the supervisor refused, nor from the
+    publisher the install has now. With no proof it substitutes nothing: the restored build is admitted
+    only if the catalog lists it, held otherwise. An ambiguous reply undoes nothing until the supervisor's
+    settled view says what runs."""
+
+    def publish_from(self, org, *versions):
+        self.served = catalog_data(*versions)
+        self.served["apps"]["hello"]["repo"] = f"{org}/bdh-app-hello"
+        catalog.refresh(force=True)
+
+    def updated(self, publisher_a="acme", publisher_b="acme"):
+        """IMG_A (G(1), from ``publisher_a``) admitted, then IMG_B (G(2), from ``publisher_b``)."""
+        self.publish_from(publisher_b, version("1.0.0", image=IMG_B))
+        self.connector(publisher=publisher_a)
+        self.sup.offer(image=IMG_B)
+        services.update_build("hello")
+        AppLease.objects.all().delete()
+        bindings.admit_running(self.row())
+        tokens.authenticate(tokens.token_for(self.row()))
+        self.assertEqual((self.row().admitted_image, self.row().publisher, self.state()),
+                         (IMG_B, publisher_b, (G(2), None, False)))
+        self.sup.state["hello"].update(previous_image=IMG_A, rollback_available=True)
+
+    def restored(self):
+        AppInstall.objects.filter(app_id="hello").update(manifest_image=IMG_A)
+        AppLease.objects.all().delete()
+        return bindings.admit_running(self.row())
+
+    def test_admission_and_a_confirmed_rotation_are_recorded_a_refused_attempt_is_not(self):
+        self.updated()
+        rows = list(AdmittedBuild.objects.order_by("id").values_list("image", "generation"))
+        self.assertEqual(rows, [(IMG_A, G(1)), (IMG_B, G(2))])
+        # An attempt the supervisor refused: minted (issued), never admitted.
+        self.publish_from("acme", version("1.0.0", image=IMG_C))
+        self.sup.offer(image=IMG_C)
+
+        def moved():
+            self.sup.state["hello"]["catalog_image"] = IMG_A  # the supervisor's catalog moved meanwhile
+
+
+        AppLease.objects.all().delete()
+        real_mint = services._mint_for_build
+
+        def mint_then_move(*a, **k):
+            out = real_mint(*a, **k)
+            moved()
+            return out
+
+        with patch.object(services, "_mint_for_build", mint_then_move), \
+                self.assertRaises(services.RebuildRefused) as ctx:
+            services.update_build("hello")
+        self.assertEqual(ctx.exception.kind, "image_mismatch")
+        self.assertIn(IMG_C, [i for _, i in self.issued()])
+        self.assertFalse(AdmittedBuild.objects.filter(image=IMG_C).exists())
+        # A rotation of the admitted build, once seen in use, is its newest proof.
+        AppLease.objects.all().delete()
+        services.rotate_token("hello")
+        tokens.authenticate(tokens.token_for(self.row()))
+        newest = AdmittedBuild.latest(self.row(), IMG_B)
+        self.assertEqual(newest.generation, self.row().generation)
+        self.assertNotEqual(newest.generation, G(2))
+
+    def test_a_rollback_after_a_refused_attempt_uses_the_admitted_generation(self):
+        """A refused attempt for IMG_A minted a newer generation for it; issue isn't admission."""
+        self.updated()
+        with leases.fence():
+            refused = tokens.next_generation("hello", image=IMG_A)  # what the attempt minted, then refused
+        newest_issued = max((g for g, i in self.issued() if i == IMG_A),
+                            key=lambda g: IssuedGeneration.objects.get(app_id="hello", generation=g).pk)
+        self.assertEqual(newest_issued, refused)  # negative control: proof of issue would pick this one
+        services.rollback("hello")
+        self.assertEqual(self.sup.at_request[-1], ("rollback", G(1), IMG_A))
+        self.assertEqual(self.state(), (G(1), G(2), True))
+
+    def test_a_delisted_build_with_a_record_keeps_its_own_publisher(self):
+        """A from Acme, then B from Other (bindings ended). Rolled back to delisted A: admitted as Acme's,
+        never as Other's (the install's publisher now)."""
+        self.updated(publisher_b="other")
+        self.assertIsNone(catalog.by_image("hello", IMG_A))
+        services.rollback("hello")  # its own manifest fetch admits the restored build
+        self.assertIn(self.restored(), ("admitted", "unchanged"))
+        self.assertEqual((self.row().admitted_image, self.row().publisher), (IMG_A, "acme"))
+
+    def test_a_delisted_build_with_no_record_is_held(self):
+        self.updated(publisher_b="other")
+        AdmittedBuild.objects.filter(image=IMG_A).delete()
+        before = self.issued()
+        services.rollback("hello")
+        self.assertEqual(self.row().pending_image, "")  # nothing staged, no publisher substituted
+        gen = self.row().generation
+        self.assertNotIn(gen, [g for g, _ in before])  # a fresh generation, minted for IMG_A
+        self.assertEqual(tokens.image_of("hello", gen), IMG_A)
+        self.assertEqual(self.restored(), bindings.HELD)
+        self.assertEqual((self.row().admitted_image, self.row().publisher), (IMG_B, "other"))
+        self.assertTrue(AuditEntry.objects.filter(app_id="hello", op="apps.rollback",
+                                                  detail__contains="can't confirm the earlier build").exists())
+
+    def test_a_listed_build_with_no_record_is_admitted_from_the_catalog(self):
+        self.updated(publisher_b="other")
+        self.publish_from("acme", version("1.0.0", image=IMG_A))
+        AdmittedBuild.objects.filter(image=IMG_A).delete()
+        services.rollback("hello")
+        self.assertIn(self.restored(), ("admitted", "unchanged"))
+        self.assertEqual((self.row().admitted_image, self.row().publisher), (IMG_A, "acme"))
+
+    def test_an_ambiguous_reply_that_was_taken_finishes(self):
+        self.updated()
+        self.sup.rollback_reply = "500 taken"
+        services.rollback("hello")
+        self.assertEqual(self.state(), (G(1), G(2), True))
+        self.assertEqual(self.sup.state["hello"]["image"], IMG_A)
+        self.assertTrue(AuditEntry.objects.filter(app_id="hello", op="apps.rollback", allowed=True).exists())
+
+    def test_an_ambiguous_reply_that_wasnt_taken_puts_everything_back(self):
+        self.updated(publisher_b="other")
+        self.sup.rollback_reply = "500 not taken"
+        with self.assertRaises(supervisor.SupervisorError):
+            services.rollback("hello")
+        row = self.row()
+        self.assertEqual(self.state(), (G(2), None, False))
+        self.assertEqual((row.pending_image, row.admitted_image), ("", IMG_B))
+
+    def test_an_ambiguous_reply_an_older_supervisor_cant_settle_keeps_the_pairing(self):
+        """No settled answer: nothing is undone (the restored build may be starting with G(1))."""
+        self.updated()
+        for case in ("older supervisor", "state unknown"):
+            with self.subTest(case):
+                self.sup.state["hello"].update(image=IMG_B, previous_image=IMG_A, rollback_available=True)
+                with leases.fence():
+                    row = services._lock_identity(self.row().pk)
+                    tokens.switch_generation(row, G(2), pending=False)
+                self.sup.rollback_reply = "500 not taken"
+                self.sup.settles = case != "older supervisor"
+                self.sup.settle_unknown = case == "state unknown"
+                with self.assertRaises(services.OutcomeUnknown):
+                    services.rollback("hello")
+                self.assertEqual(self.state(), (G(1), G(2), True))
+                self.assertEqual(self.row().pending_image, IMG_A)  # still staged with its admitted publisher
+
+    def test_negative_control_the_old_rule_undid_a_taken_rollback(self):
+        """What the settled check prevents: undoing on a 5xx (the old "any answer is a refusal") leaves
+        the hub on B's generation while A runs with G(1)."""
+        self.updated()
+        self.sup.rollback_reply = "500 taken"
+        with patch.object(services, "_definitely_not_taken", lambda exc: True), \
+                self.assertRaises(supervisor.SupervisorError):
+            services.rollback("hello")
+        self.assertEqual(self.sup.state["hello"]["image"], IMG_A)
+        self.assertEqual(self.state(), (G(2), None, False))  # the bug: A runs G(1), the hub expects G(2)

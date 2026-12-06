@@ -23,6 +23,7 @@ from broker import remote, services, tokens
 from broker.models import AppInstall
 
 from .base import make_install, manifest
+from .test_paired_builds import PairedSupervisor
 from .test_rebuilds import IMG_A, IMG_B, RebuildMixin, RebuildTestCase
 from .test_supervisor import SUPERVISOR, CatalogTestCase
 
@@ -32,6 +33,10 @@ REAL_FETCH_MANIFEST = remote.fetch_manifest  # RebuildMixin patches it; the reco
 
 
 class _Connector:
+    # A supervisor that pairs a connector's build with its token: the hub sends a connector nothing
+    # (a rotation included) without that (broker.supervisor.require_pairing).
+    supervisor_class = PairedSupervisor
+
     def make_connector(self):
         m = manifest(id="hello", version="1.0.0", kind="connector", appliance_types=[TYPE], tiles=[], hooks=[],
                      settings=[], settings_pages=[], permissions=["appliances.report"])

@@ -241,6 +241,54 @@ class IssuedGeneration(models.Model):
         constraints = [models.UniqueConstraint(fields=["app_id", "generation"], name="issued_generation_once")]
 
 
+class AdmittedBuild(models.Model):
+    """Proof of admission (append-only): ``install`` admitted build ``image`` from ``publisher`` and ran it
+    with the token of ``generation`` (minted for that build; None when the hub never recorded one). Written
+    only where admission succeeds (``appliances.bindings.admit_running``) and where the admitted build is
+    seen using a new token of its own (``broker.tokens.confirm_token``: a rotation), never for an attempt
+    the supervisor refused. A rollback restores a build's generation and publisher from here
+    (``broker.services.rollback``); with no record it substitutes nothing and the restored build is
+    admitted only through the catalog.
+
+    ``install`` has no database constraint, so the previous hub image, which doesn't know this table, can
+    still delete an install after an image rollback (its rows then point at an id never used again)."""
+
+    install = models.ForeignKey("AppInstall", on_delete=models.CASCADE, db_constraint=False,
+                                related_name="admitted_builds")
+    app_id = models.CharField(max_length=64)
+    image = models.CharField(max_length=300)
+    publisher = models.CharField(max_length=100, blank=True, default="")
+    generation = models.PositiveIntegerField(null=True, blank=True)
+    admitted_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["install", "-id"], name="admitted_build_newest")]
+
+    def save(self, *args, **kwargs):
+        if self.pk is not None:
+            raise ValueError("an admission record is never changed")
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def note(cls, install, image, publisher, generation):
+        """Append a record unless the newest one for this build says the same already."""
+        newest = cls.latest(install, image)
+        if newest is not None and (newest.publisher, newest.generation) == (publisher or "", generation):
+            return newest
+        return cls.objects.create(install_id=install.pk, app_id=install.app_id, image=image,
+                                  publisher=publisher or "", generation=generation)
+
+    @classmethod
+    def latest(cls, install, image):
+        """The newest record of ``install`` admitting ``image`` (by digest), or None."""
+        from .services import _same_build
+
+        for row in cls.objects.filter(install_id=install.pk).order_by("-id"):
+            if _same_build(row.image, image):
+                return row
+        return None
+
+
 class AppSubscription(models.Model):
     """What an app last asked the hub to deliver to it, so a hub restart doesn't
     lose it. ``kind`` is ``events`` (``payload`` = the pattern list) for now;

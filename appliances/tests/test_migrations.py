@@ -10,7 +10,7 @@ from django.test import TransactionTestCase
 from django.utils import timezone
 
 BEFORE = [("appliances", "0003_install_protect"), ("broker", "0009_settings_pending")]
-AFTER = [("appliances", "0006_remove_confirmed"), ("broker", "0010_provenance_generations")]
+AFTER = [("appliances", "0006_remove_confirmed"), ("broker", "0011_admittedbuild")]
 
 
 def _migrate(targets):
@@ -88,6 +88,25 @@ class MigrationTests(TransactionTestCase):
 
         row = Live.objects.get(pk=econet.pk)
         self.assertTrue(tokens.minted_for(row, 7) and tokens.minted_for(row, 6))
+        # Proof of admission for the build it runs (what a rollback to it restores); none for arctic,
+        # which runs nothing the hub admitted.
+        Admitted = new.get_model("broker", "AdmittedBuild")
+        self.assertEqual(list(Admitted.objects.values_list("install_id", "image", "publisher", "generation")),
+                         [(econet.pk, image, "", 7)])
+
+    def test_an_admission_record_never_blocks_the_previous_image_from_uninstalling(self):
+        """The previous image doesn't know broker_admittedbuild: its DELETE of an install must not trip a
+        foreign key (the column has no database constraint)."""
+        AppInstall = self.old.get_model("broker", "AppInstall")
+        image = "ghcr.io/blackdiamondhub/hello@sha256:" + "b" * 64
+        hello = AppInstall.objects.create(app_id="hello", port=9303, upstream="", runtime="container",
+                                          manifest_image=image, generation=4)
+        new = _migrate(AFTER)
+        self.assertEqual(new.get_model("broker", "AdmittedBuild").objects.filter(install_id=hello.pk).count(), 1)
+        with connection.cursor() as c:
+            c.execute("DELETE FROM broker_appinstall WHERE id = %s", [hello.pk])
+            c.execute("SELECT count(*) FROM broker_appinstall WHERE id = %s", [hello.pk])
+            self.assertEqual(c.fetchone(), (0,))
 
     def test_reverse_refuses_while_an_appliance_has_no_connector_and_then_works(self):
         self._seed()

@@ -167,13 +167,72 @@ def _catalog_moved(app_id, exc):
         log.info("%s: catalog not refreshed after %s: %s", app_id, exc.kind, err)
 
 
-def _send(install, mode, caps=None, expect_image=None):
-    return supervisor.put_app(
-        install.app_id, version=install.version, token=token_for(install), slot=install.slot,
-        network=install.approved_network or "none", allow_lan=install.allow_lan,
-        time_zone=time_zone(strict=True), legacy_time_zone=time_zone(), hub_brand=hub_brand(),
-        mode=mode, auto_update=install.auto_update, caps=caps, expect_image=expect_image or None,
-        generation=install.generation, hub_builds=hub_builds(install))
+def _send(install, mode, caps=None, expect_image=None, rebase=True):
+    """``install``'s settings (``mode``) to the supervisor. A connector's write always names the build its
+    token was minted for (hub M2: ``tokens.image_of`` of its generation, unless the caller names it), so
+    the supervisor applies a token only with the build it is for. A connector's token write the supervisor
+    refuses (``image_mismatch``: that build isn't the installed or staged one, as after an interrupted
+    update or rollback) re-bases the token on the build that runs (:func:`_rebase_token`) and is sent
+    once more; a refused or unconfirmed pairing is recorded for the admin (``apps.pairing``)."""
+    driven = hub_builds(install)
+    if driven and not expect_image:
+        expect_image = tokens.image_of(install.app_id, install.generation)
+    try:
+        return supervisor.put_app(
+            install.app_id, version=install.version, token=token_for(install), slot=install.slot,
+            network=install.approved_network or "none", allow_lan=install.allow_lan,
+            time_zone=time_zone(strict=True), legacy_time_zone=time_zone(), hub_brand=hub_brand(),
+            mode=mode, auto_update=install.auto_update, caps=caps, expect_image=expect_image or None,
+            generation=install.generation, hub_builds=driven)
+    except supervisor.Unpaired as exc:
+        _note_pairing(install, str(exc))
+        raise
+    except supervisor.Conflict as exc:
+        if not (driven and rebase and mode == supervisor.SETTINGS and exc.kind == "image_mismatch"):
+            raise
+        if not _rebase_token(install):
+            _note_pairing(install, f"its token is for a build that isn't running; held: {exc}")
+            raise
+        return _send(install, mode, caps, rebase=False)
+
+
+def _note_pairing(install, detail):
+    """Admin-visible (Settings → Apps, the audit log): a connector write the hub didn't send or the
+    supervisor refused because the build and its token couldn't be paired. Once per distinct reason."""
+    from .models import AuditEntry
+
+    detail = str(detail)[:300]
+    last = (AuditEntry.objects.filter(app_id=install.app_id, op="apps.pairing").order_by("-pk")
+            .values_list("detail", flat=True).first())
+    if last != detail:
+        AuditEntry.record(install.app_id, "apps.pairing", False, detail)
+    log.warning("%s: %s", install.app_id, detail)
+
+
+def _rebase_token(install):
+    """A connector's token names a build the supervisor won't run (its write was refused
+    ``image_mismatch``: a crash or a lost reply left A running with B's generation pending, B never went
+    live). Discard that generation and pair the token with what runs (``remote.running_image``): back to
+    the generation minted for it when that is the one the pending change replaces (nothing minted), else
+    one minted for it now, through ``settings_pending``. False (nothing changed: held) when what runs
+    can't be told, or the token is already for it."""
+    live = remote.running_image(install)
+    if not live:
+        return False
+    with leases.fence():
+        row = _lock_identity(install.pk)
+        if _same_build(tokens.image_of(row.app_id, row.generation), live):
+            return False
+        held = row.previous_generation if row.settings_pending else None
+        if held and _same_build(tokens.image_of(row.app_id, held), live):
+            tokens.switch_generation(row, held, pending=False)  # the token it runs: nothing to confirm
+        else:
+            tokens.switch_generation(row, tokens.next_generation(row.app_id, row.generation, image=live))
+    tokens.copy_generation(install, row)
+    from .models import AuditEntry
+
+    AuditEntry.record(install.app_id, "apps.token", True, f"token re-paired with the running build {live[-19:]}")
+    return True
 
 
 def put_settings(install):
@@ -552,9 +611,11 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
 
 
 def _definitely_not_taken(exc):
-    """Whether a supervisor request that raised ``exc`` certainly changed nothing: never sent, or answered
-    with a refusal. A lost reply (it may have been taken) isn't."""
-    return isinstance(exc, supervisor.NotSent) or not isinstance(exc, supervisor.SupervisorUnavailable)
+    """Whether a supervisor request that raised ``exc`` certainly changed nothing: never sent, or a
+    definite refusal (:func:`_definite_refusal`). A lost reply, a generic 5xx, a 401/403 or a malformed
+    answer may have been taken: never "not taken" (the pairing it minted stays pending until what runs is
+    known; a token write for a build that doesn't run is refused and re-paired, :func:`_rebase_token`)."""
+    return isinstance(exc, supervisor.NotSent) or _definite_refusal(exc)
 
 
 # What upgrade() changes on the record, put back when the new version fails.
@@ -1016,16 +1077,20 @@ def _refused_build(app_id, exc, live, view, want, audit):
 
 def rollback(app_id, *, by=""):
     """Back to ``app_id``'s previous build (and the data snapshot the supervisor took before the update),
-    with the token generation minted for THAT build: a rollback goes back to an existing generation
-    (nothing minted or overwritten; a new one is drawn only when the hub never recorded one for the
-    build, e.g. it was installed by an older hub image). The generation is written through
+    with the token generation and publisher this install was admitted with for THAT build
+    (:class:`broker.models.AdmittedBuild`, proof of admission): an existing generation, nothing minted or
+    overwritten. With no admission record (a build admitted before the record existed) nothing is
+    substituted: a fresh generation is drawn and the build is admitted only if the catalog lists it, held
+    otherwise ("can't confirm the earlier build"). The generation is written through
     ``settings_pending`` before the request (so generation → build is on record before the restored
     container's first broker call), and the supervisor switches the token in the same write as the image,
     or refuses (``image_mismatch``) when its previous build isn't the one the hub paired. A definite
-    refusal puts the generation back. Raises :class:`supervisor.Unsupported` from a supervisor that can't
-    pair, :class:`RebuildRefused` (``kind``: ``no_previous`` or the supervisor's) or
-    :class:`OutcomeUnknown` (the reply was lost)."""
-    from .models import AuditEntry
+    refusal puts the generation back; an ambiguous answer puts nothing back until the supervisor's
+    settled view (:func:`supervisor.settled_app`) shows the build it ran still running with the rollback
+    on offer, or finishes the rollback when it shows the restored build. Raises
+    :class:`supervisor.Unsupported` from a supervisor that can't pair, :class:`RebuildRefused` (``kind``:
+    ``no_previous`` or the supervisor's) or :class:`OutcomeUnknown` (still not known)."""
+    from .models import AdmittedBuild, AuditEntry
 
     who = f" by {by}" if by else ""
     if not supervisor.can_pair():
@@ -1038,12 +1103,16 @@ def rollback(app_id, *, by=""):
         prev = view.get("previous_image") or ""
         if not prev or not view.get("rollback_available"):
             raise RebuildRefused(f"{app_id} has no previous build to go back to", "no_previous")
-        gen = tokens.generation_for(record, prev)
-        # A build this install ran before (the hub minted for it) is staged for admission with the
-        # rollback, as a fresh install's build is: the catalog may list only the newer build by now, and
-        # the restored build must not be held as unknown. A build the hub never paired is admitted only
-        # if the catalog lists it (bindings.admit_running).
-        publisher = _ran_before_publisher(record, prev) if gen is not None else None
+        # Proof of admission, never of issue: the generation and publisher this install ran the build with
+        # when it was admitted (broker.models.AdmittedBuild). A generation minted for an attempt the
+        # supervisor refused, or the publisher the install has now, is never substituted. With no record
+        # the restored build gets a fresh generation and is admitted only through the catalog
+        # (bindings.admit_running holds it otherwise: "can't confirm the earlier build").
+        proof = AdmittedBuild.latest(record, prev)
+        gen = proof.generation if proof is not None and proof.generation else None
+        if gen is not None and not tokens.minted_for(record, gen, prev):
+            gen = None
+        publisher = proof.publisher if proof is not None else None
         with leases.fence():
             row = _lock_identity(record.pk)
             before = (row.generation, row.settings_pending, row.previous_generation)
@@ -1058,6 +1127,7 @@ def rollback(app_id, *, by=""):
                 tokens.switch_generation(row, gen, previous=row.generation)
             else:
                 before = None
+        from_image = view.get("image") or ""
         tokens.copy_generation(record, row)
         record.pending_image, record.pending_publisher = row.pending_image, row.pending_publisher
         try:
@@ -1072,25 +1142,28 @@ def rollback(app_id, *, by=""):
                 if isinstance(exc, supervisor.Conflict):
                     raise RebuildRefused(str(exc), kind) from exc
                 raise
-            AuditEntry.record(app_id, "apps.rollback", False, f"{prev}: outcome unknown{who}")
-            raise OutcomeUnknown(str(exc)) from exc
-        AuditEntry.record(app_id, "apps.rollback", True, f"to {prev} (generation {gen}){who}")
+            # An ambiguous answer (a lost reply, a 5xx, a malformed body): nothing is undone until the
+            # supervisor says, once the app is settled, what runs and what is staged.
+            done = supervisor.settled_app(app_id)
+            if done is not None and _same_build(done.get("image"), prev):
+                pass  # it was taken: finished below
+            elif (done is not None and from_image and _same_build(done.get("image"), from_image)
+                  and _same_build(done.get("previous_image"), prev) and done.get("rollback_available")):
+                _undo_mint(record, before)  # settled on the build it ran, with the rollback still on offer
+                _unstage(record, prev, staged)
+                AuditEntry.record(app_id, "apps.rollback", False, f"{prev}: {kind}, not taken{who}")
+                raise
+            else:
+                AuditEntry.record(app_id, "apps.rollback", False, f"{prev}: outcome unknown{who}")
+                raise OutcomeUnknown(str(exc)) from exc
+        unconfirmed = "" if proof is not None else (
+            "; can't confirm the earlier build: held until the catalog lists it")
+        AuditEntry.record(app_id, "apps.rollback", True, f"to {prev} (generation {gen}){who}{unconfirmed}"[:300])
         _follow_live(record, done)
         attempt = record.install_attempt
         if _apply_view(record, done, attempt):
             _load_manifest(record, attempt=attempt)
         return record
-
-
-def _ran_before_publisher(record, image):
-    """The publisher to admit ``image`` with when a rollback restores it: the catalog's listing when it
-    still has one, else the publisher the install has now (the same app id; a different publisher would
-    have ended its bindings when the newer build was admitted, and does so again on the way back)."""
-    try:
-        listed = catalog.by_image(record.app_id, image)
-    except catalog.CatalogError:
-        listed = None
-    return (listed.publisher if listed is not None else record.publisher) or ""
 
 
 def _unstage(record, image, staged):

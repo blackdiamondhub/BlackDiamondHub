@@ -104,6 +104,16 @@ class Unsupported(SupervisorError):
     """The supervisor is too old for this request (it has no capability flag); nothing was sent."""
 
 
+class Unpaired(Unsupported, NotSent):
+    """A connector's image or token write the hub refuses to send (hub M2, fail closed): the supervisor
+    can't be shown to pair a build with its token (older, unknown, or a stale capability that a fresh
+    probe doesn't confirm), or the hub can't name the build the token is for. Nothing was sent: no
+    legacy body is ever sent instead. ``kind`` ``pairing_unavailable``; shown to the admin."""
+
+    def __init__(self, detail):
+        super().__init__(detail, None, {"kind": "pairing_unavailable", "detail": detail})
+
+
 def socket_path():
     return getattr(settings, "BDH_SUPERVISOR_SOCKET", "") or ""
 
@@ -261,12 +271,33 @@ def list_apps():
 INSTALL, SETTINGS, REBUILD = "install", "settings", "rebuild"
 
 
-def can_pair():
-    """Whether the supervisor pairs a build with its token (``paired_builds``): it takes ``expect_image``
-    and ``generation`` on an install, a rebuild and a rollback, and refuses a build other than the one
-    named before it creates or starts anything; it takes ``hub_builds`` (no nightly swap of its own)."""
-    flag = health_info().get("paired_builds")
-    return isinstance(flag, int) and not isinstance(flag, bool) and flag >= 1
+# ``paired_builds`` a connector's writes need: 2 = token writes (settings) name their build too, and the
+# supervisor refuses any unpinned image or token write for a connector.
+PAIRED_CONNECTORS = 2
+
+
+def can_pair(level=1, fresh=False):
+    """Whether the supervisor pairs a build with its token (``paired_builds`` >= ``level``): it takes
+    ``expect_image`` and ``generation`` on an install, a rebuild and a rollback, and refuses a build other
+    than the one named before it creates or starts anything; it takes ``hub_builds`` (no nightly swap of
+    its own). Level :data:`PAIRED_CONNECTORS` also checks settings (token) writes."""
+    flag = health_info(fresh).get("paired_builds")
+    return isinstance(flag, int) and not isinstance(flag, bool) and flag >= level
+
+
+def require_pairing(caps=None):
+    """For a connector's write: the supervisor is confirmed (by a fresh probe when the cached answer
+    isn't) to pair builds at :data:`PAIRED_CONNECTORS`. Raises :class:`Unpaired` otherwise: never a
+    legacy fallback, whatever the probe says (OLD, UNKNOWN, a stale flag)."""
+    if (caps or capabilities()) == NEW and can_pair(PAIRED_CONNECTORS):
+        return
+    forget_capabilities()
+    caps = capabilities(fresh=True)
+    if caps == NEW and can_pair(PAIRED_CONNECTORS):
+        return
+    raise Unpaired("the supervisor can't be shown to pair a connector's build with its token "
+                   f"({'it is too old' if caps == OLD else 'it can not be asked' if caps == UNKNOWN else 'bdh-supervisor needs updating'}); "
+                   "nothing was sent")
 
 
 def put_app(app_id, *, version, token, slot, network, allow_lan=False, time_zone="UTC", hub_brand=None,
@@ -286,9 +317,29 @@ def put_app(app_id, *, version, token, slot, network, allow_lan=False, time_zone
     (``generation``) for: the supervisor refuses ``409 image_mismatch`` (``digest_changed`` from one
     before hub M2) if it would install or run another, before it changes anything. ``hub_builds``: the
     hub drives the app's builds (a connector); the supervisor's nightly pass then only reports a new
-    build. Both, and ``generation``, go only to a supervisor that pairs builds (:func:`can_pair`); a
-    build change of a hub-driven app on one that doesn't raises :class:`Unsupported` (nothing sent).
+    build. Both, and ``generation``, go only to a supervisor that pairs builds (:func:`can_pair`).
+    A connector (``hub_builds``) is different (hub M2, fail closed): EVERY write, settings included,
+    names ``expect_image`` and ``generation``, only to a supervisor a fresh probe confirms pairs
+    connectors (:func:`require_pairing`), with no legacy body and no retry; otherwise :class:`Unpaired`.
     """
+    if hub_builds:
+        # A connector (hub M2): every write names the build and the generation minted for it, to a
+        # supervisor that checks both. No legacy body, no unpinned retry, ever.
+        require_pairing(caps)
+        if not expect_image or not generation:
+            raise Unpaired(f"{app_id}: no build is recorded for its token generation; nothing was sent")
+        body = {"version": version, "token": token, "slot": slot, "network": network,
+                "allow_lan": bool(allow_lan), "time_zone": time_zone, "hub_brand": hub_brand or {},
+                "mode": mode, "expect_image": expect_image, "generation": int(generation), "hub_builds": True}
+        if auto_update is not None:
+            body["auto_update"] = bool(auto_update)
+        try:
+            return request("PUT", f"/apps/{app_id}", json=body,
+                           timeout=START_TIMEOUT if mode == REBUILD else TIMEOUT)
+        except Invalid as exc:
+            if getattr(exc, "kind", "") == "extra_forbidden":
+                forget_capabilities()  # its flag was stale; the next write re-probes (and is refused)
+            raise
     caps = caps or capabilities()
     if caps == UNKNOWN and mode != INSTALL:
         caps = capabilities(fresh=True)
@@ -313,10 +364,6 @@ def put_app(app_id, *, version, token, slot, network, allow_lan=False, time_zone
         if hub_builds is not None:
             body["hub_builds"] = bool(hub_builds)
     else:
-        if hub_builds and mode in (INSTALL, REBUILD):
-            # It would install the build without checking it is the one the token was minted for, and
-            # might swap it on its own at night: never for a connector (bdh-supervisor needs updating).
-            raise Unsupported("the supervisor can't pair a connector's build with its token")
         if mode == REBUILD and expect_image:
             body["expect_image"] = expect_image
     try:
@@ -334,6 +381,20 @@ def put_app(app_id, *, version, token, slot, network, allow_lan=False, time_zone
 
 def get_app(app_id):
     return request("GET", f"/apps/{app_id}")
+
+
+SETTLED_TIMEOUT = 30.0  # the supervisor waits up to 20 s for a running operation (bdh_supervisor SETTLE_TIMEOUT)
+
+
+def settled_app(app_id):
+    """What ``app_id`` runs and has staged once no operation holds it (a rollback or update whose reply
+    was lost has finished, or never started): the view, or None when that can't be known (an older
+    supervisor, which doesn't mark a settled answer, or the app stayed busy). Never raises."""
+    try:
+        view = request("GET", f"/apps/{app_id}", params={"settled": "true"}, timeout=SETTLED_TIMEOUT)
+    except SupervisorError:
+        return None
+    return view if isinstance(view, dict) and view.get("settled") is True else None
 
 
 def can_dispatch():
@@ -374,6 +435,8 @@ def rollback(app_id, *, expect_image, token, generation):
     token in the same write as the image. Raises :class:`Unsupported` from one that can't pair."""
     if not can_pair():
         raise Unsupported("the supervisor can't pair a rollback's build with its token")
+    if not generation:
+        raise Unpaired(f"{app_id}: no generation for the build it goes back to; nothing was sent")
     return request("POST", f"/apps/{app_id}/rollback",
                    json={"expect_image": expect_image, "token": token, "generation": int(generation)},
                    timeout=START_TIMEOUT)
