@@ -34,9 +34,14 @@ def utc(case):
     case.addCleanup(p.stop)
 
 
+def app_not_found(app_id, *args, **kwargs):
+    """The app manager's explicit answer that it has no ``app_id`` (``supervisor.app_gone``)."""
+    raise supervisor.NotFound("no such app", 404, {"error": "app_not_found", "app": app_id})
+
+
 def gone():
     """The app manager says it has no such app (the uninstall's evidence)."""
-    return mock.patch("broker.supervisor.get_app", side_effect=supervisor.NotFound("no such app", 404))
+    return mock.patch("broker.supervisor.get_app", side_effect=app_not_found)
 
 
 def removed():
@@ -60,7 +65,7 @@ class PurgeIntentTests(TransactionTestCase):
         return mock.patch("hub.guest_access.on_uninstall", side_effect=RuntimeError("cleanup"))
 
     def test_a_cleanup_failure_after_removal_keeps_the_request(self):
-        with removed(), gone(), mock.patch("appliances.remove.remove_all"), self.fail_cleanup():
+        with removed(), gone(), self.fail_cleanup():
             with self.assertRaises(RuntimeError):
                 services.uninstall("weather", purge=True)
         self.assertTrue(AppInstall.objects.filter(app_id="weather").exists())  # rolled back with the failure
@@ -73,7 +78,7 @@ class PurgeIntentTests(TransactionTestCase):
         self.assertFalse(EgressHost.objects.exists())
         self.assertTrue(EgressPurge.objects.get(app_id="weather").done)
         # The admin runs the uninstall again to finish the hub's side: nothing more is owed.
-        with removed(), gone(), mock.patch("appliances.remove.remove_all"):
+        with removed(), gone():
             result = services.uninstall("weather", purge=True)
         self.assertFalse(result["report_pending"])
         self.assertFalse(AppInstall.objects.filter(app_id="weather").exists())
@@ -92,8 +97,7 @@ class PurgeIntentTests(TransactionTestCase):
 
     def test_a_failure_before_removal_withdraws_it(self):
         # A definite refusal (409): the app manager didn't act. (An ambiguous one keeps it: test_review_r9.)
-        with mock.patch("broker.supervisor.delete_app", side_effect=supervisor.Conflict("busy", 409)), \
-                mock.patch("appliances.remove.remove_all"):
+        with mock.patch("broker.supervisor.delete_app", side_effect=supervisor.Conflict("busy", 409)):
             with self.assertRaises(supervisor.Conflict):
                 services.uninstall("weather", purge=True)
         self.assertFalse(EgressPurge.objects.exists())

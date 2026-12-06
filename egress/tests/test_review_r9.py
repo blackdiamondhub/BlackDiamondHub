@@ -25,7 +25,7 @@ from egress.models import (
 )
 
 from .base import envelope, row
-from .test_review_r8 import NEW_LIST, OLD_LIST, gone, utc
+from .test_review_r8 import NEW_LIST, OLD_LIST, app_not_found, gone, utc
 
 # --- 1. an ambiguous delete keeps the request ---------------------------------------------
 
@@ -60,7 +60,7 @@ class AmbiguousDeleteTests(TransactionTestCase):
         ingest.ingest(envelope([row()]))
 
     def uninstall_failing(self, exc):
-        with mock.patch("broker.supervisor.delete_app", side_effect=exc), mock.patch("appliances.remove.remove_all"):
+        with mock.patch("broker.supervisor.delete_app", side_effect=exc):
             with self.assertRaises(type(exc)):
                 services.uninstall("weather", purge=True)
 
@@ -93,11 +93,12 @@ class AmbiguousDeleteTests(TransactionTestCase):
                 if isinstance(answer, Exception):
                     raise answer
                 return answer
-            return httpx.Response(404, json={"detail": "no such app"})
+            # GET: the app manager still has the app, idle (so the lease is released;
+            # an unreadable or bare 404 here would keep it for the supervisor).
+            return httpx.Response(200, json={"id": "weather", "status": "stopped"})
 
         with override_settings(BDH_SUPERVISOR_SOCKET="/run/none.sock", BDH_SUPERVISOR_TOKEN="t"), \
-                mock.patch.object(supervisor, "transport", httpx.MockTransport(handler)), \
-                mock.patch("appliances.remove.remove_all"):
+                mock.patch.object(supervisor, "transport", httpx.MockTransport(handler)):
             with self.assertRaises(supervisor.SupervisorError):
                 services.uninstall("weather", purge=True)
 
@@ -137,6 +138,22 @@ class AmbiguousDeleteTests(TransactionTestCase):
         self.assertTrue(EgressPurge.objects.get(app_id="weather").done)
         self.assertFalse(jobs.pending("weather"))
 
+    def test_a_404_that_doesnt_name_the_app_purges_nothing(self):
+        """An older app manager or a missing route answers 404 too: only the
+        explicit ``app_not_found`` naming the app confirms it is gone."""
+        self.uninstall_failing(supervisor.SupervisorNoReply("timed out"))
+        AppInstall.objects.filter(app_id="weather").delete()  # the hub's record is gone either way
+        for bare in (supervisor.NotFound("Not Found", 404),
+                     supervisor.NotFound("no such app", 404, {"error": "app_not_found", "app": "other"})):
+            with self.subTest(bare=bare.body), mock.patch("broker.supervisor.get_app", side_effect=bare):
+                for _ in range(3):
+                    self.assertEqual(jobs.retry_purges(), 0)
+                self.assertTrue(self.kept())
+                self.assertTrue(EgressHost.objects.exists())
+        with gone():  # control: the explicit answer purges
+            self.assertEqual(jobs.retry_purges(), 1)
+        self.assertFalse(EgressHost.objects.exists())
+
     def test_negative_control_withdrawing_on_the_get_loses_the_purge(self):
         real = jobs._gone
 
@@ -163,8 +180,8 @@ class AmbiguousDeleteTests(TransactionTestCase):
         self.assertTrue(self.kept())
         self.assertTrue(EgressHost.objects.exists())
         # The admin runs the uninstall again; the manager has no such app now.
-        with mock.patch("broker.supervisor.delete_app", side_effect=supervisor.NotFound("no such app", 404)), \
-                gone(), mock.patch("appliances.remove.remove_all"):
+        with mock.patch("broker.supervisor.delete_app", side_effect=app_not_found), \
+                gone():
             result = services.uninstall("weather", purge=True)
         self.assertFalse(result["report_pending"])
         self.assertFalse(EgressHost.objects.exists())

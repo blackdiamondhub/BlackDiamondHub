@@ -36,16 +36,30 @@ OK, NO_TOKEN, FORBIDDEN, UNAVAILABLE = "ok", "no_token", "forbidden", "unavailab
 SUPPORTED, UNSUPPORTED = "supported", "unsupported"
 
 
+class _NoGateway(Exception):
+    """The app manager has no ``/gateway`` (too old) or no app manager is configured."""
+
+
 def _fetch():
     info = supervisor.request("GET", "/gateway", timeout=supervisor.QUICK_TIMEOUT)
     return info if isinstance(info, dict) else None
 
 
+def _ask():
+    """_fetch(), with "no gateway here" as its own error."""
+    try:
+        return _fetch()
+    except supervisor.NotFound as exc:
+        raise _NoGateway from exc  # the route's 404: about the app manager, not any app
+    except supervisor.SupervisorDisabled as exc:
+        raise _NoGateway from exc
+
+
 def _refresh(now):
     """Fetch now: the answer (None if none), recording a positive 404."""
     try:
-        fresh = _fetch()
-    except (supervisor.NotFound, supervisor.SupervisorDisabled):
+        fresh = _ask()
+    except _NoGateway:
         with _lock:
             _cache["missing_at"] = now
         return None

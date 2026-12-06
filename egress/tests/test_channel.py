@@ -217,7 +217,7 @@ class RequestTests(ChannelTestCase):
         self.assertFalse(EgressHost.objects.exists())
 
     def test_ingest_failure_is_500_without_detail(self):
-        with gateway(), mock.patch("broker.gateway_ops.ingest", side_effect=RuntimeError("api.example.net")):
+        with gateway(), mock.patch("egress.ingest.ingest", side_effect=RuntimeError("api.example.net")):
             resp = self.post(envelope([row()]))
         self.assertEqual(resp.status_code, 500)
         self.assertNotIn("example", resp.content.decode())

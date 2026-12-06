@@ -482,7 +482,10 @@ class JobTests(TestCase):
         """The app manager says it has no such app (the uninstall's evidence)."""
         from broker import supervisor
 
-        return patch("broker.supervisor.get_app", side_effect=supervisor.NotFound("no such app", 404))
+        def app_not_found(app_id, *args, **kwargs):
+            raise supervisor.NotFound("no such app", 404, {"error": "app_not_found", "app": app_id})
+
+        return patch("broker.supervisor.get_app", side_effect=app_not_found)
 
     def test_uninstall_with_delete_data_purges(self):
         reset_broker()
@@ -575,7 +578,7 @@ class JobTests(TestCase):
             raise supervisor.Conflict("busy", 409)
 
         with patch("broker.supervisor.delete_app", side_effect=delete_app), \
-                patch("appliances.remove.remove_all"), self.gone():
+                self.gone():
             with self.assertRaises(supervisor.Conflict):
                 services.uninstall("weather", True)
             self.assertEqual(ticks, [0])

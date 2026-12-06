@@ -43,7 +43,7 @@ class SettleRotationTests(TestCase):
     def manager(self):
         def get_app(app_id):
             if app_id == self.GONE_APP:
-                raise supervisor.NotFound("no such app", 404)
+                raise supervisor.NotFound("no such app", 404, {"error": "app_not_found", "app": app_id})
             return {"id": app_id, "running": True}
 
         return mock.patch("broker.supervisor.get_app", side_effect=get_app)

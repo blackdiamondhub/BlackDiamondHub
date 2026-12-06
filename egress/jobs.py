@@ -171,8 +171,10 @@ def _manager(app_id):
 
     try:
         supervisor.get_app(app_id)
-    except supervisor.NotFound:
-        return "none"
+    except supervisor.NotFound as exc:
+        # Only the explicit "no such app" naming it; any other 404 (an older
+        # supervisor, a missing route) says nothing about the app.
+        return "none" if exc.app_gone(app_id) else None
     except Exception:  # noqa: BLE001 - can't say
         return None
     return "has"

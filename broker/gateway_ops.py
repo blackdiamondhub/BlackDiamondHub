@@ -16,7 +16,8 @@ import time
 from django.http import JsonResponse
 
 from egress import auth, schema
-from egress.ingest import Duplicate, ingest
+from egress import ingest as egress_ingest
+from egress.ingest import Duplicate
 
 log = logging.getLogger(__name__)
 
@@ -113,7 +114,7 @@ def dispatch(request, op, token, audit):
         return _error("invalid", str(exc), 422)
     counts = {}
     try:
-        result = ingest(env, counts=counts)
+        result = egress_ingest.ingest(env, counts=counts)
     except Duplicate:
         return _error("duplicate", "already stored", 409)
     except Exception as exc:
