@@ -46,15 +46,16 @@
     {% endfor %}
 </section>
 {% endif %}
+{% if dns_leak %}<div class="hst-note warn" role="status" id="ap-dns-note"><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> Apps that should have no internet access may be able to send small amounts of data out, through internet name lookups. This usually follows a system update on the hub computer. It goes away by itself once fixed.</div>{% endif %}
 {% if rows %}
 <section class="hst-card">
     <h3>Store apps</h3>
     {% for a in rows %}
     <div class="hst-row hst-link ap-item">
         {% include 'hub_settings/_app_icon.html' with src=a.img %}
-        <a class="lbl ap-go" href="{{ a.manage_url }}{% if a.updated and not a.update %}#whats-new{% endif %}">
+        <a class="lbl ap-go" href="{{ a.manage_url }}{% if a.check %}?show=talks-to#talks-to{% elif a.updated and not a.update %}#whats-new{% endif %}">
             <b>{{ a.label }}{% if a.updated and not a.update %}<span class="ap-pill new">Updated</span>{% endif %}</b>
-            <small>v{{ a.version }}{% if a.beta %}<span class="ap-pill beta">Beta</span>{% endif %}{% if a.lifecycle %} · {{ a.lifecycle }}{% endif %}{% if a.lan %} · <span style="color:#ffd36b">local network</span>{% endif %}{% if a.update_failed and not a.update %}<span class="ap-upsep"> · </span><span class="ap-upfail">Update failed</span>{% endif %}</small>
+            <small>v{{ a.version }}{% if a.beta %}<span class="ap-pill beta">Beta</span>{% endif %}{% if a.lifecycle %} · {{ a.lifecycle }}{% endif %}{% if a.lan %} · <span style="color:#ffd36b">local network</span>{% endif %}{% if a.update_failed and not a.update %}<span class="ap-upsep"> · </span><span class="ap-upfail">Update failed</span>{% endif %}{% if a.check %}<span class="ap-cksep"> · </span><span class="ap-check"><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> Check what it talks to</span>{% endif %}</small>
         </a>
         {# While an update runs the row shows its status only, no button (#505 UX 4). #}
         {% if a.busy %}
@@ -86,7 +87,36 @@
     {% endfor %}
 </section>
 {% endif %}
-{% comment %}Leftover data: what a delete said, then the card. The anchor is both, so arriving after a
+{% if show_reports and egress_reporting is not None %}
+<section class="hst-card" id="connection-reports" aria-labelledby="ap-reports-h">
+    <h3 id="ap-reports-h">Connection reports</h3>
+    {% for m in messages %}{% if 'reports' in m.tags %}<div class="hst-note ok ap-reports-msg" role="status">{{ m }}</div>{% endif %}{% endfor %}
+    <form method="post" action="{% url 'hub_settings_egress_reporting' %}" id="ap-reports-form">{% csrf_token %}
+        <input type="hidden" name="on" value="{% if egress_reporting %}0{% else %}1{% endif %}">
+        <label class="hst-row" for="ap-reports">
+            <span class="lbl">
+                <b>List what apps talk to</b>
+                <small id="ap-reports-sub" data-on="Each app's page shows the internet names it talks to, under Talks to." data-off="Off. Nothing new is listed and there's no phone notice. What's already listed stays for 90 days.">{% if egress_reporting %}Each app's page shows the internet names it talks to, under Talks to.{% else %}Off. Nothing new is listed and there's no phone notice. What's already listed stays for 90 days.{% endif %}</small>
+            </span>
+            <span class="ctl"><span class="hst-tog"><input type="checkbox" role="switch" id="ap-reports"{% if egress_reporting %} checked{% endif %}><span></span></span></span>
+        </label>
+        <noscript><div class="hst-row" style="justify-content:flex-end"><button type="submit" class="hst-btn">{% if egress_reporting %}Turn off{% else %}Turn on{% endif %}</button></div></noscript>
+    </form>
+    <script>
+        (function () {
+            var form = document.getElementById('ap-reports-form'), box = document.getElementById('ap-reports');
+            var sub = document.getElementById('ap-reports-sub');
+            box.addEventListener('change', function () {
+                // The sub-line always says what is happening now (a plain tap, no confirm).
+                sub.textContent = box.checked ? sub.dataset.on : sub.dataset.off;
+                form.elements.on.value = box.checked ? '1' : '0';
+                box.disabled = true;
+                form.submit();
+            });
+        })();
+    </script>
+</section>
+{% endif %}{% comment %}Leftover data: what a delete said, then the card. The anchor is both, so arriving after a
 delete shows the outcome with the card under it, even when no rows are left.{% endcomment %}
 <div id="leftover-data" class="ap-left-wrap">
     <div id="ap-leftover-msg">{% for m in messages %}{% if 'leftover' in m.tags %}<div class="hst-note {% if m.level_tag == 'error' %}bad{% elif m.level_tag == 'warning' %}warn{% else %}ok{% endif %}" role="status">{{ m }}</div>{% endif %}{% endfor %}</div>

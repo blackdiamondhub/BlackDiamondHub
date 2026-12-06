@@ -326,12 +326,37 @@ def _leftover_card(data):
     return {"status": listing.status, "rows": rows}
 
 
+def _connection_marks():
+    """(app ids with something to check in Talks to, whether the name-lookup note shows)."""
+    try:
+        from egress import notices
+        from egress.models import EgressState
+
+        return notices.marked_apps(), EgressState.get().dns_state == "leak"
+    except Exception:  # noqa: BLE001 - the Apps list still works
+        log.exception("connection report marks unavailable")
+        return set(), False
+
+
+def _reporting_on():
+    try:
+        from egress.models import EgressState
+
+        return EgressState.get().reporting
+    except Exception:  # noqa: BLE001 - the Apps list still works
+        log.exception("connection report switch unavailable")
+        return None
+
+
 @staff_page
 def installed(request):
     data = _catalog()
     records = _container_records()
     views = services.views_by_id() if data is not None and records else None
     rows = [_row(r, data, (views or {}).get(r.app_id)) for r in records]
+    marked, dns_leak = _connection_marks()
+    for r in rows:
+        r["check"] = r["id"] in marked
     builtin = _builtin_rows({r.app_id for r in records})
     approval = [r for r in rows if r["update"] and r["approval"]]
     return _render(request, "hub_settings/apps.html", "apps",
@@ -343,7 +368,8 @@ def installed(request):
                                and ((r["update"] and not r["approval"]) or (r["build"] and not r["update"]))),
                    busy=any(r["busy"] for r in rows) or jobs.running("*"),
                    enabled=supervisor.enabled(), catalog_ok=data is not None,
-                   data_unconfirmed=request.GET.get("data_unconfirmed", "")[:80])
+                   data_unconfirmed=request.GET.get("data_unconfirmed", "")[:80], dns_leak=dns_leak,
+                   egress_reporting=_reporting_on(), show_reports=bool(records))
 
 
 @staff_page
@@ -543,7 +569,24 @@ def manage(request, app_id):
                    network=NETWORK_INFO.get(record.approved_network),
                    changelog=_changelog(record, data),
                    sharing=_sharing(record), receives=_receives(record),
-                   review=_review(record, data, row["version"]), done=_done(record, job, settings_url))
+                   review=_review(record, data, row["version"]), done=_done(record, job, settings_url),
+                   talks=_talks_to(request, record))
+
+
+def _talks_to(request, record):
+    """The Talks to card (connection report), or its load-error state."""
+    from egress import report
+
+    try:
+        days = int(request.GET.get("range", report.DEFAULT_RANGE))
+    except ValueError:
+        days = report.DEFAULT_RANGE
+    try:
+        return report.card(record.app_id, _app_name(record), report.effective_network(record), days=days,
+                           show_all=request.GET.get("all") == "1")
+    except Exception:  # noqa: BLE001 - the rest of the page still works
+        log.exception("Talks to card failed for %s", record.app_id)
+        return {"state": "error", "app": _app_name(record)}
 
 
 def _settle_build(info, view):
@@ -959,9 +1002,13 @@ def manage_uninstall(request, app_id):
         messages.error(request, text)
         return _back(app_id)
     purged = isinstance(result, dict) and bool(result.get("purged_data"))
+    report_pending = isinstance(result, dict) and bool(result.get("report_pending"))
     # Data that stayed is pointed at Leftover data only when that card lists it now.
     leftover = not purged and services.leftover_row(app_id) is not None
-    if purge and not purged:
+    if purge and purged and report_pending:
+        # Its data went, but its connection list is still being cleared: don't say it's all done.
+        messages.success(request, REPORT_PENDING)
+    elif purge and not purged:
         # Uninstalled, but the data asked to go with it is still on the hub: say so.
         text = f"{_app_name(record)} was uninstalled, but its data couldn\u2019t be deleted, so it\u2019s still on the hub."
         messages.warning(request, format_html("{} You can delete it under {}.", text, _leftover_link())
@@ -971,8 +1018,12 @@ def manage_uninstall(request, app_id):
     else:
         messages.success(request, "Uninstalled.")
     if as_json:
-        return JsonResponse({"ok": True, "purged_data": purged, "next": reverse("hub_settings_apps")})
+        return JsonResponse({"ok": True, "purged_data": purged, "report_pending": report_pending,
+                             "next": reverse("hub_settings_apps")})
     return redirect("hub_settings_apps")
+
+
+REPORT_PENDING = "Uninstalled. Its connection list is still being cleared; the hub finishes this by itself."
 
 
 BULK_UNREACHABLE = "Not updated: the hub can't reach its app manager right now. Your apps are unchanged."

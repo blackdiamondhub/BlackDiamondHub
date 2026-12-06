@@ -440,7 +440,8 @@ class ServiceTests(SupervisorMixin, CatalogTestCase, TestCase):
 
     def test_uninstall(self):
         self.install()
-        self.assertEqual(services.uninstall("hello", purge=True), {"deleted": "hello", "purged_data": True})
+        self.assertEqual(services.uninstall("hello", purge=True), {"deleted": "hello", "purged_data": True,
+                                                                             "report_pending": False})
         self.assertFalse(AppInstall.objects.exists())
         self.assertEqual(self.sup.apps, {})
         with self.assertRaisesMessage(services.ServiceError, "isn't installed"):

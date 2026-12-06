@@ -1041,18 +1041,85 @@ def uninstall(app_id, purge=False, *, eligible=None):
     updated (raises :class:`Busy`), and nothing can update it meanwhile.
     ``eligible(record)`` is called under the lease, with the record as it is
     then (or None), before anything is touched; it raises to refuse.
+
+    With ``purge`` the connection report's delete is owed from before the
+    uninstall's own transaction (its own commit), so a failure after the app
+    manager has removed the app can't roll the request back. It is withdrawn
+    only on a definite failure (nothing was sent, or the manager refused with a
+    4xx): after an ambiguous delete (no reply, a timeout, a 5xx) the manager may
+    have removed the app, so the request stays and the waker settles it
+    against the manager (``egress.jobs.settle_requests``). It is confirmed
+    (after that transaction has committed) only once the app is certainly gone.
     """
-    with leases.held(app_id, "uninstall"), leases.fence():
-        record = AppInstall.objects.filter(app_id=app_id).first()  # read under the lease
-        if eligible is not None:
-            eligible(record)
-        return _uninstall(app_id, record, purge)
+    with leases.held(app_id, "uninstall"):
+        if purge:
+            _owe_report_purge(app_id)
+        progress = {"removed": False, "maybe": False}
+        try:
+            with leases.fence():
+                record = AppInstall.objects.filter(app_id=app_id).first()  # read under the lease
+                if eligible is not None:
+                    eligible(record)
+                result = _uninstall_app(app_id, record, purge, {"deleted": False, "purged_data": False}, progress)
+        except BaseException:
+            if purge and not progress["removed"] and not progress["maybe"]:
+                _withdraw_report_purge(app_id)
+            raise
+        if purge:
+            result["report_pending"] = not _clear_report(app_id)
+        return result
 
 
-def _uninstall(app_id, record, purge):
+def _owe_report_purge(app_id):
+    from egress import jobs as egress_jobs
+
+    # The request first: once it's written, the report's delete is owed. It
+    # deletes nothing until the uninstall is confirmed, and then only what
+    # came before the confirmation.
+    try:
+        egress_jobs.mark_purge(app_id)
+    except Exception as exc:  # noqa: BLE001 - the database being unreachable
+        raise ServiceError(f"couldn't clear its connection report ({type(exc).__name__}); "
+                           "nothing was uninstalled") from exc
+
+
+def _withdraw_report_purge(app_id):
+    from egress import jobs as egress_jobs
+
+    try:  # not uninstalled: its report stays as it was
+        egress_jobs.unmark_purge(app_id)
+    except Exception:  # noqa: BLE001 - the waker settles it from the app's state
+        log.warning("couldn't withdraw a connection report clear; the hub settles it later")
+
+
+def _clear_report(app_id):
+    """True once the uninstalled app's report is cleared; False while it is owed."""
+    from egress import jobs as egress_jobs
+
+    try:
+        return egress_jobs.confirm_if_gone(app_id) and egress_jobs.run_purge(app_id)
+    except Exception:  # noqa: BLE001 - the waker confirms and retries it
+        log.warning("couldn't clear an uninstalled app's connection report yet; the hub retries")
+        return False
+
+
+def delete_ambiguous(exc):
+    """True when a failed delete may still have removed the app: no reply (a
+    read timeout, a dropped connection), a transport failure after sending, a
+    5xx, an unreadable success, or anything unexpected. False only when it
+    certainly didn't act: never sent, or refused with a 4xx."""
+    if isinstance(exc, supervisor.NotSent):
+        return False
+    if isinstance(exc, supervisor.SupervisorUnavailable):  # SupervisorNoReply and other transport failures
+        return True
+    if isinstance(exc, supervisor.SupervisorError):
+        return exc.status is None or not 400 <= exc.status < 500
+    return True
+
+
+def _uninstall_app(app_id, record, purge, result, progress=None):
     from appliances import remove
 
-    result = {"deleted": False, "purged_data": False}
     if record is not None:
         try:  # first: if history can't be cleared, nothing else is touched
             remove.remove_all(record)
@@ -1062,9 +1129,15 @@ def _uninstall(app_id, record, purge):
         # With no record it may still be a container the supervisor knows of.
         try:
             result = supervisor.delete_app(app_id, purge_data=purge)
+            if progress is not None:
+                progress["removed"] = True  # from here the app is gone, whatever fails next
         except (supervisor.NotFound, supervisor.SupervisorDisabled):
             if record is None:
                 raise ServiceError(f"{app_id} isn't installed") from None
+        except BaseException as exc:
+            if progress is not None and delete_ambiguous(exc):
+                progress["maybe"] = True  # it may have acted: the purge request stays
+            raise
     if record is not None:
         from hub import guest_access
 
