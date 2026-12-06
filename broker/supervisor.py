@@ -121,6 +121,15 @@ class Unpaired(Unsupported, NotSent):
         super().__init__(detail, None, {"kind": "pairing_unavailable", "detail": detail})
 
 
+class OpHeld(Unpaired):
+    """An image-changing request of a hub-paired app (a connector: its install, update, rebuild or
+    rollback) that the hub refuses to send because the supervisor keeps no operation outcomes
+    (``paired_builds`` below :data:`PAIRED_CONNECTORS`): with no operation id, a lost reply could never be
+    settled. Nothing was sent, but its operation STAYS on the hub's journal (``broker.oplog``) until a
+    supervisor that keeps outcomes settles it (marked dead) or the hub discards it: the caller never
+    finishes it (``broker.services._off_journal``)."""
+
+
 def socket_path():
     return getattr(settings, "BDH_SUPERVISOR_SOCKET", "") or ""
 
@@ -338,14 +347,17 @@ def put_app(app_id, *, version, token, slot, network, allow_lan=False, time_zone
     """
     if hub_builds:
         # A connector (hub M2): every write names the build and the generation minted for it, to a
-        # supervisor that checks both. No legacy body, no unpinned retry, ever.
+        # supervisor that checks both. No legacy body, no unpinned retry, ever. An image-changing one goes
+        # only with an operation id the supervisor keeps (:func:`_with_op` decides, first).
+        sent_op = {}
+        _with_op(sent_op, op, mode != SETTINGS, app_id, paired=True, caps=caps)
         require_pairing(caps)
         if not expect_image or not generation:
             raise Unpaired(f"{app_id}: no build is recorded for its token generation; nothing was sent")
         body = {"version": version, "token": token, "slot": slot, "network": network,
                 "allow_lan": bool(allow_lan), "time_zone": time_zone, "hub_brand": hub_brand or {},
-                "mode": mode, "expect_image": expect_image, "generation": int(generation), "hub_builds": True}
-        _with_op(body, op, mode != SETTINGS, app_id)
+                "mode": mode, "expect_image": expect_image, "generation": int(generation), "hub_builds": True,
+                **sent_op}
         if auto_update is not None:
             body["auto_update"] = bool(auto_update)
         try:
@@ -423,18 +435,27 @@ def _unsent(op):
     oplog.finish(op)
 
 
-def _with_op(body, op, image_changing, app_id):
+def _with_op(body, op, image_changing, app_id, paired=False, caps=None):
     """Put operation ``op`` in a request ``body`` for a supervisor that keeps outcomes. THE enforcement
     point of the journal (``broker.oplog``): an image-changing request is sent with an operation the hub
     has on record (committed before the send, so a restarted hub can settle it), or not at all
-    (:class:`NotSent`). An operation a supervisor that keeps no outcomes is never sent has nothing to
-    settle: it comes off the journal."""
+    (:class:`NotSent`). ``paired`` (a hub-paired app: a connector): an image-changing request goes only to
+    a supervisor that keeps outcomes (``paired_builds`` >= :data:`PAIRED_CONNECTORS`, a fresh probe when
+    the cached answer says less), else :class:`OpHeld` and its operation stays on the journal. For any
+    other app, an operation a supervisor that keeps no outcomes is never sent has nothing to settle: it
+    comes off the journal."""
     from . import oplog
 
     if not image_changing:
         if op and can_pair(PAIRED_CONNECTORS):
             body["op"] = op
         return
+    if paired:
+        try:
+            require_pairing(caps)
+        except Unpaired as exc:
+            raise OpHeld(f"{app_id}: the supervisor keeps no operation outcomes, so a lost reply to an "
+                         f"image-changing request could never be settled; nothing was sent ({exc})") from exc
     if not can_pair(PAIRED_CONNECTORS):
         oplog.finish(op)
         return
@@ -505,16 +526,17 @@ def dispatch(app_id, image, method, path, headers, body, timeout):
         raise SupervisorError(f"bad dispatch reply: {exc}") from exc
 
 
-def rollback(app_id, *, expect_image, token, generation, op=None):
+def rollback(app_id, *, expect_image, token, generation, op=None, hub_builds=False):
     """Back to the previous build, with ``token`` (``generation``, minted for it): the supervisor
     refuses ``409 image_mismatch`` unless ``expect_image`` is the previous build, and switches the
-    token in the same write as the image. Raises :class:`Unsupported` from one that can't pair."""
+    token in the same write as the image. Raises :class:`Unsupported` from one that can't pair, and
+    :class:`OpHeld` for a hub-paired app (``hub_builds``) from one that keeps no operation outcomes."""
     if not can_pair():
         raise Unsupported("the supervisor can't pair a rollback's build with its token")
     if not generation:
         raise Unpaired(f"{app_id}: no generation for the build it goes back to; nothing was sent")
     body = {"expect_image": expect_image, "token": token, "generation": int(generation)}
-    _with_op(body, op, True, app_id)
+    _with_op(body, op, True, app_id, paired=hub_builds)
     return request("POST", f"/apps/{app_id}/rollback", json=body, timeout=START_TIMEOUT)
 
 

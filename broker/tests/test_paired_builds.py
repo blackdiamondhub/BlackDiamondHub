@@ -1189,6 +1189,266 @@ class OpJournalTests(PairedTestCase):
         self.assertFalse(PendingOp.objects.exists())
 
 
+class AdmissionSettlesFirstTests(PairedTestCase):
+    """Admission re-pairs a token too (``bindings.admit_running``): it settles every journaled operation
+    of the app first (``oplog.settle``, the same settle-before-re-pair point as ``_rebase_token`` and a
+    rollback) and holds while one can't be. So a request still on its way when the hub died is refused
+    when it arrives, even when admission is the first thing to run after the restart."""
+
+    publish_from = RollbackProofTests.publish_from
+
+    def restarted_with_b_in_flight(self):
+        OpJournalTests.rebuild_lost_then_crash(self)
+        # After the restart the first verified fetch sees A running: admission would re-pair to it.
+        AppInstall.objects.filter(app_id="hello").update(manifest_image=IMG_A)
+        return PendingOp.objects.get().op
+
+    def test_admission_first_settles_and_the_late_put_is_refused(self):
+        op = self.restarted_with_b_in_flight()
+        self.assertEqual(bindings.admit_running(self.row()), bindings.RETOKENED)
+        self.assertEqual(self.sup.ops[op], "dead")  # settled before the re-pair
+        self.assertFalse(PendingOp.objects.exists())
+        late = self.sup.late()
+        self.assertEqual((late.status_code, late.json()["kind"]), (409, "op_dead"))
+        self.assertEqual(self.sup.state["hello"]["image"], IMG_A)
+        row = self.row()
+        self.assertEqual(self.state(), (G(1), G(2), True))  # back on A's generation (B's until A is seen)
+        self.assertEqual(tokens.image_of("hello", row.generation), IMG_A)
+        self.assertEqual(self.sup.apps["hello"]["token"], tokens.token_for(row))
+
+    def test_admission_holds_while_the_operation_cant_be_settled(self):
+        self.restarted_with_b_in_flight()
+        self.sup.ops_route = False  # GET /ops: can't be asked
+        with patch.object(supervisor, "OP_POLL", 0):
+            self.assertEqual(bindings.admit_running(self.row()), bindings.HELD)
+        self.assertEqual(self.state(), (G(2), G(1), True))  # nothing re-paired
+        self.assertTrue(PendingOp.objects.exists())
+
+    def test_negative_control_admission_that_doesnt_settle_lets_the_late_put_land(self):
+        self.restarted_with_b_in_flight()
+        with patch.object(oplog, "settle", lambda app_id: True):
+            self.assertEqual(bindings.admit_running(self.row()), bindings.RETOKENED)
+        self.assertEqual(self.state()[0], G(1))  # re-paired to A ...
+        self.assertEqual(self.sup.late().status_code, 202)   # ... and then B lands anyway
+        self.assertEqual(self.sup.state["hello"]["image"], IMG_B)
+        self.assertNotEqual(tokens.image_of("hello", self.row().generation), IMG_B)  # the bug: B with A's token
+
+
+class AppliedRollbackFollowedTests(PairedTestCase):
+    """The supervisor applied a cross-version rollback (1.1.0 on B back to 1.0.0 on A) and the hub
+    stopped before it followed it (``_follow_live``): its row still says 1.1.0, so no manifest of A can
+    be verified (the fetch reads the row's version) and no appliance call goes to it. Whatever finds out
+    first puts the row on what runs: settling the applied operation from the journal (``oplog.settle``),
+    or the startup backfill even when the token already matches."""
+
+    def on_b_with_a_before(self):
+        self.publish(version("1.0.0", image=IMG_A), version("1.1.0", image=IMG_B))
+        self.connector(version_="1.0.0", image=IMG_A)
+        self.sup.catalog = {"1.1.0": IMG_B}
+        services.update_to("hello", "1.1.0")
+        AppLease.objects.all().delete()
+        AppInstall.objects.filter(app_id="hello").update(manifest_image=IMG_B)
+        bindings.admit_running(self.row())
+        tokens.authenticate(tokens.token_for(self.row()))
+        row = self.row()
+        self.assertEqual((row.version, row.admitted_image, self.state()), ("1.1.0", IMG_B, (G(2), None, False)))
+        self.sup.state["hello"].update(previous_image=IMG_A, rollback_available=True)
+        real = self.sup._rollback
+
+        def cross_version(request):  # bdh-supervisor's rollback restores the previous VERSION too
+            resp = real(request)
+            if resp.status_code < 300:
+                self.sup.state["hello"]["installed_version"] = "1.0.0"
+                self.sup.apps["hello"]["version"] = "1.0.0"
+                resp = httpx.Response(200, json=self.sup.view("hello"))
+            return resp
+
+        self.sup._rollback = cross_version
+
+    def verified_fetch(self):
+        """What remote.fetch_manifest verifies: what runs for the ROW's version (else Unverified)."""
+        row = self.row()
+        live = remote.running_image(row)
+        if not live:
+            raise remote.Unverified("hello manifest: not verified against the running image")
+        AppInstall.objects.filter(pk=row.pk).update(manifest_image=live)
+
+    def dispatched(self):
+        """After recovery: verified, admitted, and an appliance call goes to A."""
+        self.verified_fetch()
+        AppLease.objects.all().delete()
+        bindings.admit_running(self.row())
+        self.assertEqual(bindings.admitted_now(self.row()), IMG_A)
+        status, _, _, image, _ = supervisor.dispatch("hello", IMG_A, "GET", "/_bdh/manifest", {}, b"", 5)
+        self.assertEqual((status, image), (200, IMG_A))
+
+    def applied_then_crash(self):
+        """The rollback's reply is lost and the hub dies before it settles; the request lands after."""
+        self.on_b_with_a_before()
+        self.sup.rollback_reply = "late"
+        with patch.object(services, "_settled", side_effect=Crash), self.assertRaises(Crash):
+            services.rollback("hello")
+        self.assertEqual(self.sup.late().status_code, 200)  # applied: A on 1.0.0
+        AppLease.objects.all().delete()  # restart
+        self.assertEqual((self.sup.state["hello"]["installed_version"], self.sup.state["hello"]["image"]),
+                         ("1.0.0", IMG_A))
+        self.assertEqual(self.row().version, "1.1.0")
+        self.assertEqual(PendingOp.objects.get().kind, "rollback")
+
+    def test_settling_an_applied_operation_puts_the_row_on_what_runs(self):
+        self.applied_then_crash()
+        self.assertTrue(oplog.settle("hello"))
+        self.assertFalse(PendingOp.objects.exists())
+        self.assertEqual(self.row().version, "1.0.0")
+        self.assertTrue(AuditEntry.objects.filter(app_id="hello", op="apps.version",
+                                                  detail__contains="1.1.0 → 1.0.0").exists())
+        self.dispatched()
+
+    def test_an_applied_operation_stays_while_what_runs_cant_be_told(self):
+        self.applied_then_crash()
+        self.sup.state_unknown = True
+        self.assertFalse(oplog.settle("hello"))
+        self.assertTrue(PendingOp.objects.exists())  # not off the journal unfollowed
+        self.assertEqual(self.row().version, "1.1.0")
+        self.sup.state_unknown = False
+        self.assertTrue(oplog.settle("hello"))
+        self.assertEqual(self.row().version, "1.0.0")
+
+    def test_the_startup_backfill_follows_it_too(self):
+        self.applied_then_crash()
+        services.backfill_auto_update()
+        self.assertFalse(PendingOp.objects.exists())
+        self.assertEqual(self.row().version, "1.0.0")
+        self.dispatched()
+
+    def test_negative_control_an_applied_operation_settled_without_following(self):
+        self.applied_then_crash()
+        with patch.object(services, "_version_follows", lambda row, live_version: False):
+            self.assertTrue(oplog.settle("hello"))
+        self.assertFalse(PendingOp.objects.exists())
+        self.assertEqual(self.row().version, "1.1.0")  # the bug: off the journal, row never follows
+        with self.assertRaises(remote.Unverified):
+            self.verified_fetch()  # A runs and is never verified, admitted or dispatched to
+        self.assertIsNone(bindings.admitted_now(self.row()))
+
+    def test_a_backfill_reconciles_a_row_whose_token_already_matches(self):
+        """The reply came (the journal is empty), the hub died before _follow_live: the startup backfill
+        follows the live version though nothing else needs sending."""
+        self.on_b_with_a_before()
+        with patch.object(services, "_follow_live", side_effect=Crash), self.assertRaises(Crash):
+            services.rollback("hello")
+        AppLease.objects.all().delete()  # restart
+        self.assertFalse(PendingOp.objects.exists())
+        self.assertEqual(self.row().version, "1.1.0")
+        services.backfill_auto_update()  # sends the pending token (A's generation) ...
+        AppLease.objects.all().delete()
+        tokens.authenticate(tokens.token_for(self.row()))
+        self.assertEqual(self.state(), (G(1), None, False))
+        # ... and with nothing left to send, a row still behind is reconciled all the same.
+        AppInstall.objects.filter(app_id="hello").update(version="1.1.0")
+        self.assertEqual(services.backfill_auto_update(), [])
+        self.assertEqual(self.row().version, "1.0.0")
+        self.dispatched()
+
+    def test_negative_control_a_backfill_that_skips_a_matching_token_leaves_it_held(self):
+        self.on_b_with_a_before()
+        with patch.object(services, "_follow_live", side_effect=Crash), self.assertRaises(Crash):
+            services.rollback("hello")
+        AppLease.objects.all().delete()
+        services.backfill_auto_update()
+        AppLease.objects.all().delete()
+        tokens.authenticate(tokens.token_for(self.row()))
+        AppInstall.objects.filter(app_id="hello").update(version="1.1.0")
+        with patch.object(services, "_version_follows", lambda row, live_version: False):
+            services.backfill_auto_update()
+        self.assertEqual(self.row().version, "1.1.0")
+        self.assertIsNone(bindings.admitted_now(self.row()))  # the bug: A runs, held for good
+
+
+class OpHeldTests(PairedTestCase):
+    """A hub-paired app's image change (a connector's rollback, update or rebuild) goes only to a
+    supervisor that keeps operation outcomes (``paired_builds`` >= 3): with no operation id a lost reply
+    could never be settled. At levels 1 and 2 nothing is sent (``supervisor.OpHeld``) and the operation
+    stays on the journal until a supervisor that keeps outcomes settles it."""
+
+    publish_from = RollbackProofTests.publish_from
+
+    def at(self, level):
+        self.sup.paired = level
+        supervisor.forget_capabilities()
+
+    def rollbacks(self):
+        return [r for r in self.sup.requests if r.method == "POST" and r.url.path.endswith("/rollback")]
+
+    def test_a_connectors_rollback_is_never_sent_at_level_1(self):
+        self.rollback_held(1)
+
+    def test_a_connectors_rollback_is_never_sent_at_level_2(self):
+        self.rollback_held(2)
+
+    def rollback_held(self, level):
+        RollbackProofTests.updated(self)
+        AppLease.objects.all().delete()
+        self.at(level)
+        with self.assertRaises(supervisor.OpHeld):
+            services.rollback("hello")
+        self.assertEqual(self.rollbacks(), [])
+        self.assertEqual(list(PendingOp.objects.values_list("kind", flat=True)), ["rollback"])
+        self.assertEqual(self.state(), (G(2), None, False))  # the attempt's generation put back
+        self.assertEqual(self.sup.state["hello"]["image"], IMG_B)
+        # Settled once a supervisor that keeps outcomes can be asked: never seen, marked dead.
+        self.at(supervisor.PAIRED_CONNECTORS)
+        op = PendingOp.objects.get().op
+        self.assertTrue(oplog.settle("hello"))
+        self.assertEqual(self.sup.ops[op], "dead")
+        self.assertFalse(PendingOp.objects.exists())
+
+    def test_a_connectors_rebuild_and_update_are_never_sent_at_level_1(self):
+        self.rebuild_held(1)
+
+    def test_a_connectors_rebuild_and_update_are_never_sent_at_level_2(self):
+        self.rebuild_held(2)
+
+    def rebuild_held(self, level):
+        self.publish(version("1.1.0", image=IMG_C), version("1.0.0", image=IMG_B))
+        self.sup.catalog = {"1.1.0": IMG_C}
+        self.connector(image=IMG_A)
+        self.sup.offer(image=IMG_B)
+        before = len(self.sup.puts())
+        self.at(level)
+        with self.assertRaises(supervisor.OpHeld):
+            services.update_build("hello")
+        AppLease.objects.all().delete()
+        with self.assertRaises(supervisor.OpHeld):
+            services.update_to("hello", "1.1.0")
+        self.assertEqual([b for b in self.sup.puts()[before:] if b.get("mode") != "settings"], [])
+        self.assertEqual(sorted(PendingOp.objects.values_list("kind", flat=True)), ["rebuild", "update"])
+        self.assertEqual(self.state(), (G(1), None, False))
+        self.assertEqual(self.sup.state["hello"]["image"], IMG_A)
+
+    def test_an_ordinary_apps_rollback_at_level_1_is_unchanged(self):
+        RollbackProofTests.updated(self)
+        AppInstall.objects.filter(app_id="hello").update(manifest={"id": "hello", "version": "1.0.0"})
+        AppLease.objects.all().delete()
+        self.assertFalse(services.hub_builds(self.row()))
+        self.at(1)
+        services.rollback("hello")
+        self.assertEqual(len(self.rollbacks()), 1)
+        self.assertNotIn("op", json.loads(self.rollbacks()[0].content))
+        self.assertFalse(PendingOp.objects.exists())
+
+    def test_negative_control_without_the_gate_a_connectors_rollback_goes_out_with_no_op(self):
+        RollbackProofTests.updated(self)
+        AppLease.objects.all().delete()
+        self.at(2)
+        real = supervisor._with_op
+        with patch.object(supervisor, "_with_op",
+                          lambda body, op, changing, app_id, paired=False, caps=None: real(body, op, changing, app_id)):
+            services.rollback("hello")
+        self.assertEqual(len(self.rollbacks()), 1)
+        self.assertNotIn("op", json.loads(self.rollbacks()[0].content))  # the bug: a reply lost is never settled
+
+
 class UnpairedViewTests(PairedTestCase):
     """The supervisor's start gate refused a connector (``paired`` False in its view): the next sync
     re-pairs it with a settings write naming the build and its generation."""

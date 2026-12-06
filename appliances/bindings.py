@@ -1003,7 +1003,7 @@ def admit_running(install):
     is sent to the supervisor after the commit. Returns "admitted", :data:`RETOKENED` (admitted already;
     only the token was minted), "unchanged" or :data:`HELD`. Raises ``leases.Busy`` when another
     operation holds the app (it admits itself)."""
-    from broker import catalog, leases, tokens
+    from broker import catalog, leases, oplog, tokens
     from broker.models import AdmittedBuild, AppInstall, AuditEntry
     from broker.services import _same_build
 
@@ -1017,6 +1017,14 @@ def admit_running(install):
         new = row.publisher
         already = _same_build(image, row.admitted_image)
         if already and not _needs_token(row, image):
+            return "unchanged"
+        # Settle before re-pair (broker.oplog.settle, as every re-pair does): an image-changing request
+        # still on its way (a restarted hub's, its reply lost) could land after this admission and run
+        # another build under the token admitted here. Each one is refused, applied or marked dead first.
+        if not oplog.settle(row.app_id):
+            return HELD
+        row = AppInstall.objects.filter(pk=install.pk).first()  # an applied one put its version on what runs
+        if row is None:
             return "unchanged"
         if not _still_running(row, image):
             return HELD

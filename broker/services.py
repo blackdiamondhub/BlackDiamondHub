@@ -220,7 +220,7 @@ def _rebase_token(install):
     told, when an image-changing operation of the app can't be settled yet (``oplog.settle``: a request
     still on its way could land after the re-pair), or when the token is already for what runs."""
     from . import oplog
-    from .models import AppInstall, AuditEntry
+    from .models import AuditEntry
 
     # Every operation that could still change the build is settled first: refused, applied, or marked
     # dead so it is refused if it arrives. Then what runs is what will keep running.
@@ -233,12 +233,7 @@ def _rebase_token(install):
         return False
     with leases.fence():
         row = _lock_identity(install.pk)
-        was = row.version
-        if was != live_version:
-            AppInstall.objects.filter(pk=row.pk).update(version=live_version, updated=timezone.now())
-            row.version = live_version
-            AuditEntry.record(install.app_id, "apps.version", True,
-                              f"version {was} → {live_version}: the version that runs")
+        _version_follows(row, live_version)
         repaired = not _same_build(tokens.image_of(row.app_id, row.generation), live)
         if repaired:
             held = row.previous_generation if row.settings_pending else None
@@ -252,6 +247,41 @@ def _rebase_token(install):
     tokens.copy_generation(install, row)
     AuditEntry.record(install.app_id, "apps.token", True, f"token re-paired with the running build {live[-19:]}")
     return True
+
+
+def _version_follows(row, live_version):
+    """THE live-version reconcile (hub M2), on ``row`` locked by the caller (``_lock_identity``, in its
+    transaction): the row's version becomes the one the supervisor runs (``remote.running_build``), so the
+    build is verified and admitted again (``remote.fetch_manifest``, ``bindings.admitted_now`` read the
+    row's version). Audited. True when it changed."""
+    from .models import AppInstall, AuditEntry
+
+    was = row.version
+    if not live_version or was == live_version:
+        return False
+    AppInstall.objects.filter(pk=row.pk).update(version=live_version, updated=timezone.now())
+    row.version = live_version
+    AuditEntry.record(row.app_id, "apps.version", True, f"version {was} → {live_version}: the version that runs")
+    log.info("%s: the hub's record follows the live version %s (was %s)", row.app_id, live_version, was)
+    return True
+
+
+def reconcile_version(install):
+    """Put ``install``'s row on the version the supervisor runs (:func:`_version_follows`, both read
+    from one view, ``remote.running_build``): after an image change that took effect while the hub
+    wasn't following it (an ``applied`` operation settled from the journal, a restart before
+    ``_follow_live``). Returns the running image ("" for an app the supervisor doesn't run), or None
+    when what runs can't be told (the caller holds)."""
+    live, live_version = remote.running_build(install)
+    if live is None:
+        return None
+    if not live:
+        return ""
+    with leases.fence():
+        row = _lock_identity(install.pk)
+        _version_follows(row, live_version)
+    install.version = row.version
+    return live
 
 
 def put_settings(install):
@@ -471,7 +501,7 @@ def _install_new(app_id, version, network, allow_lan, permissions, show_to_guest
             _put(record, opt_in=show_to_guests, expect_image=record.pending_image, op=op)
     except supervisor.SupervisorError as exc:
         if _definitely_not_taken(exc):
-            oplog.finish(op)
+            _off_journal(op, exc)
         _catalog_moved(app_id, exc)
         with leases.fence():
             record.delete()
@@ -641,9 +671,18 @@ def _not_taken(exc, op, app_id):
     operation says ``refused``, or ``dead`` (never seen, and marked so it never takes effect if it arrives
     late). ``applied``, ``unknown`` or no record (an older supervisor) is never "not taken"."""
     if _definitely_not_taken(exc):
-        oplog.finish(op)
+        _off_journal(op, exc)
         return True
     return _settled(op, app_id) in ("refused", "dead")
+
+
+def _off_journal(op, exc):
+    """Request ``op`` was certainly not sent (``exc``): off the hub's journal, unless the hub held it back
+    because the supervisor keeps no operation outcomes (:class:`supervisor.OpHeld`, a hub-paired app's
+    image change): that one stays on the journal, holding every re-pair of the app, until a supervisor that
+    keeps outcomes settles it (``oplog.settle``: marked dead) or the hub discards it."""
+    if not isinstance(exc, supervisor.OpHeld):
+        oplog.finish(op)
 
 
 def _settled(op, app_id):
@@ -684,7 +723,7 @@ def _restore(record, before, *, reput):
                 op = oplog.finish(op)
             except supervisor.SupervisorError as exc:
                 if _definitely_not_taken(exc):
-                    op = oplog.finish(op)
+                    op = _off_journal(op, exc)
                 log.warning("%s: couldn't point the supervisor back at %s: %s",
                             record.app_id, record.version, exc)
     remote.installs_changed()
@@ -1197,11 +1236,11 @@ def rollback(app_id, *, by=""):
         try:
             with leases.fence():
                 done = supervisor.rollback(app_id, expect_image=prev, token=token_for(record), generation=gen,
-                                           op=op)
+                                           op=op, hub_builds=hub_builds(record))
         except supervisor.SupervisorError as exc:
             kind = getattr(exc, "kind", "") or type(exc).__name__
             if _definitely_not_taken(exc):
-                oplog.finish(op)
+                _off_journal(op, exc)
                 _undo_mint(record, before)
                 _unstage(record, prev, staged)
                 AuditEntry.record(app_id, "apps.rollback", False, f"{prev}: {kind}{who}")
@@ -1355,12 +1394,24 @@ def backfill_auto_update(views=None):
         # A connector the supervisor holds unpaired (its start gate refused it) is re-paired by this sync.
         if pairs and hub_builds(record) and view.get("paired") is False:
             flag_ok = False
+        # A connector whose row isn't on the version that runs (an image change applied while the hub
+        # wasn't following it: a restart before _follow_live) is reconciled even when its token matches:
+        # until then its build can't be verified or admitted, and no appliance call goes to it.
+        drifted = hub_builds(record) and view["installed_version"] != record.version
         if view.get("auto_update") is record.auto_update and (view.get("time_zone") or "") == zone \
-                and not record.settings_pending and flag_ok:
+                and not record.settings_pending and flag_ok and not drifted:
             continue
         try:
             with leases.held(record.app_id, "update"):
                 fresh = AppInstall.objects.get(pk=record.pk)
+                if drifted:
+                    # Settled first (oplog.settle): an operation still on its way could change what runs.
+                    # Then the version (and, when it names another build, the token) follows what runs.
+                    _rebase_token(fresh)
+                    fresh = AppInstall.objects.get(pk=record.pk)
+                    if view.get("auto_update") is fresh.auto_update and (view.get("time_zone") or "") == zone \
+                            and not fresh.settings_pending and flag_ok:
+                        continue
                 if put_settings(fresh) is not None:
                     synced.append(record.app_id)
         except (Busy, AppInstall.DoesNotExist):

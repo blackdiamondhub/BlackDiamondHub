@@ -70,7 +70,12 @@ def settle(app_id):
     """Settle every journaled operation of ``app_id`` with the supervisor (``supervisor.settle_op``: one
     never seen is marked dead first, so it is refused if it arrives late). True when none is left; False
     (hold: nothing may be re-paired) while one's outcome can't be told (the supervisor can't be reached,
-    the operation is still running, or its outcome is ``unknown``)."""
+    the operation is still running, or its outcome is ``unknown``).
+
+    An ``applied`` operation changed the build while the hub may not have followed it (it stopped, or lost
+    the reply, before ``services._follow_live``): the row's version is put on what runs
+    (``services.reconcile_version``, the same reconcile a re-pair does) BEFORE the operation comes off
+    the journal; while what runs can't be told it stays (False: held)."""
     from . import supervisor
 
     for row in outstanding(app_id):
@@ -79,6 +84,20 @@ def settle(app_id):
             log.warning("%s: operation %s (%s) is %s; held until it is settled", app_id, row.op, row.kind,
                         outcome)
             return False
+        if outcome == "applied" and not _followed(app_id):
+            log.warning("%s: operation %s (%s) applied, but what runs can't be told; held", app_id, row.op,
+                        row.kind)
+            return False
         log.info("%s: operation %s (%s) settled: %s", app_id, row.op, row.kind, outcome)
         finish(row.op)
     return True
+
+
+def _followed(app_id):
+    """After an ``applied`` operation: the app's row is on the version that runs (True), or nothing can
+    say what runs (False). An app no longer installed has nothing to follow."""
+    from . import services
+    from .models import AppInstall
+
+    install = AppInstall.objects.filter(app_id=app_id).first()
+    return install is None or services.reconcile_version(install) is not None
