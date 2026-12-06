@@ -70,7 +70,7 @@ class InteropTests(TransactionTestCase):
         self.assertIn(out["protocol_version"], protocol.SUPPORTED)
         self.assertEqual(out["server"], protocol.SERVER_NAME)
         self.assertEqual(out["tools"], sorted(["hub_status", "apps_list", "app_get", "catalog_versions",
-                                               "audit_list", "app_logs"]))
+                                               "audit_list", "app_logs", "connection_report"]))
         self.assertFalse(out["is_error"])
         self.assertIn("hub", out["status"])
         self.assertNotIn(token, run.stdout + run.stderr)

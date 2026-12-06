@@ -442,7 +442,7 @@ class ServiceTests(SupervisorMixin, CatalogTestCase, TestCase):
     def test_uninstall(self):
         self.install()
         self.assertEqual(services.uninstall("hello", purge=True),
-                         {"deleted": "hello", "purged_data": True,
+                         {"deleted": "hello", "purged_data": True, "report_pending": False,
                           "appliances": {"kept": [], "removed": [], "still_removing": []}})
         self.assertFalse(AppInstall.objects.exists())
         self.assertEqual(self.sup.apps, {})
