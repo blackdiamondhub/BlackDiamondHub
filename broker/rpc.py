@@ -524,7 +524,9 @@ def _scope_error(exc, instance=None):
     the friendly name of the entity it's about when HA has one."""
     name = None
     entity = getattr(exc, "entity", None)
-    if isinstance(entity, str) and "." in entity:
+    from bdh_sdk import ha_scope
+
+    if isinstance(entity, str) and ha_scope._ENTITY_RE.fullmatch(entity):  # never a malformed id
         name = _friendly(entity, instance)
     return OpError("forbidden", str(exc), reason=exc.reason, entity_name=name)
 

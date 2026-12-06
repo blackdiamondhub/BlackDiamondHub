@@ -1,0 +1,42 @@
+homeassistant:
+  name: hat-fixture
+  unit_system: metric
+  time_zone: UTC
+  latitude: 47.57
+  longitude: -122.22
+  elevation: 0
+  media_dirs:
+    local: /media
+http:
+api:
+websocket_api:
+config:
+onboarding:
+person:
+media_source:
+demo:
+input_boolean:
+  away_mode:
+    name: Away mode
+light:
+  - platform: group
+    name: Upstairs
+    unique_id: hat_upstairs
+    entities: [light.bed_light, light.ceiling_lights]
+group:
+  loop_a:
+    entities: [light.kitchen_lights, group.loop_b]
+  loop_b:
+    entities: [group.loop_a]
+scene:
+  - id: hat_movie
+    name: Movie
+    entities:
+      light.kitchen_lights: "on"
+      switch.decorative_lights: "off"
+template:
+  - switch:
+      - name: Opaque
+        unique_id: hat_opaque
+        turn_on: [{delay: 0}]
+        turn_off: [{delay: 0}]

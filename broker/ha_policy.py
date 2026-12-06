@@ -327,7 +327,7 @@ def members_hash(members):
     return hashlib.sha256(json.dumps(sorted(members)).encode()).hexdigest()
 
 
-def check_reach(install, grants, checked, instance, pick_map, reader=None):
+def check_reach(install, grants, checked, instance, pick_map, reader=None, scene_hash=True):
     """Refuse ``checked`` when a target reaches something the grants don't
     cover (groups, speaker groups) or a scene changed since it was allowed."""
     from .models import HaSceneApproval
@@ -340,6 +340,8 @@ def check_reach(install, grants, checked, instance, pick_map, reader=None):
     for eid in (*checked.targets, *checked.extra_targets):
         members = reach(reader, eid)
         if checked.domain == "scene":
+            if not scene_hash:  # the shadow, before Save stores the approval
+                continue
             row = HaSceneApproval.objects.filter(install=install, instance=instance, scene=eid).first()
             if row is None or row.members_hash != members_hash(members):
                 raise ScopeError("changed", f"{eid} has changed since it was allowed", eid)
@@ -389,7 +391,11 @@ def shadow(install, domain, service, entity_id, extra, instance):
         targets = (*checked.targets, *checked.extra_targets)
         if not pending:
             return True, "legacy_grant", targets
-        ha_scope.authorize(pending, checked, instance=inst, default=default, picks=picks(install))
+        pick_map = picks(install)
+        ha_scope.authorize(pending, checked, instance=inst, default=default, picks=pick_map)
+        # What the target really reaches too (groups, unregistered entities):
+        # otherwise the gate passes and the app breaks on Save.
+        check_reach(install, pending, checked, instance, pick_map, scene_hash=False)
         return False, "", targets
     except ScopeError as exc:
         return True, exc.reason, (exc.entity,) if exc.entity else ()

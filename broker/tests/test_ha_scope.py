@@ -397,6 +397,7 @@ class ModeTests(HATestCase):
         self.app.granted_permissions = ["alerts"]
         self.app.ha_held = ["ha.call:switch.turn_on"]
         save_all(self.app)
+        self.ha.add("switch.granted")
         self.assert_ok(self.call("switch", "turn_on", "switch.granted"))
         self.assert_ok(self.call("switch", "turn_on", "switch.outside"))
         legacy = HaShadowCount.objects.get(kind="legacy")
@@ -404,6 +405,27 @@ class ModeTests(HATestCase):
         self.assertEqual((legacy.calls, legacy.would_refuse), (2, 2))
         self.assertEqual((migration.calls, migration.would_refuse), (2, 1))
         self.assertTrue(HaTargetUse.objects.filter(target="switch.outside", would_refuse=True).exists())
+
+
+    def test_the_shadow_sees_what_a_target_really_reaches(self):
+        """A group with a member outside the pending list, or an entity HA
+        has no registry entry for, is a would-be refusal in log mode, so the
+        gate doesn't pass for an app that Save would break."""
+        self.app.requested_permissions = ["alerts", "ha.call:switch.turn_on@switch.group",
+                                          "ha.call:switch.turn_on@switch.yaml"]
+        self.app.granted_permissions = ["alerts"]
+        self.app.ha_held = ["ha.call:switch.turn_on"]
+        save_all(self.app)
+        self.ha.add("switch.group", platform="group", entity_id=["switch.heater"])
+        self.ha.add("switch.heater")
+        self.ha.states["switch.yaml"] = {}  # in HA, not in its registry
+        self.assert_ok(self.call("switch", "turn_on", "switch.group"))
+        self.assert_ok(self.call("switch", "turn_on", "switch.yaml"))
+        self.assertEqual(len(self.ha.legacy), 2)  # the calls themselves ran as before
+        migration = HaShadowCount.objects.get(kind="migration")
+        self.assertEqual((migration.calls, migration.would_refuse), (2, 2))
+        reasons = set(HaTargetUse.objects.filter(would_refuse=True).values_list("reason", flat=True))
+        self.assertIn("indirect_target", reasons)
 
 
 class GrantGrammarParityTests(TestCase):

@@ -1,0 +1,247 @@
+"""Scoped HA writes against a real Home Assistant (plan §9, the builder.mi
+fixture): the checked payloads are ones HA accepts, a refusal changes
+nothing in HA, and groups, template entities, scenes and speaker groups
+look the way the policy expects. Runs only when HA_FIXTURE_URL and
+HA_FIXTURE_TOKEN point at the isolated fixture (see the plan's runbook);
+never at a real hub's HA."""
+import base64
+import json
+import os
+import time
+import unittest
+from unittest import mock
+
+import requests
+from bdh_sdk import ha, ha_scope
+from django.test import TestCase, tag
+
+from broker import ha_policy
+from broker.models import HaSceneApproval
+from broker.ratelimit import limiter
+from broker.tokens import token_for
+
+from .base import make_install, reset_broker, save_all
+
+URL, TOKEN = os.environ.get("HA_FIXTURE_URL", ""), os.environ.get("HA_FIXTURE_TOKEN", "")
+
+# For every reviewed service: a demo entity and service data the real HA accepts.
+CALLS = {
+    ("climate", "set_hvac_mode"): ("climate.hvac", {"hvac_mode": "heat"}),
+    ("climate", "set_preset_mode"): ("climate.ecobee", {"preset_mode": "eco"}),
+    ("climate", "set_temperature"): ("climate.heatpump", {"temperature": 21}),
+    ("cover", "close_cover"): ("cover.hall_window", None),
+    ("cover", "open_cover"): ("cover.hall_window", None),
+    ("cover", "set_cover_position"): ("cover.hall_window", {"position": 40}),
+    ("cover", "stop_cover"): ("cover.hall_window", None),
+    ("input_boolean", "turn_on"): ("input_boolean.away_mode", None),
+    ("input_boolean", "turn_off"): ("input_boolean.away_mode", None),
+    ("light", "toggle"): ("light.bed_light", None),
+    ("light", "turn_off"): ("light.bed_light", None),
+    ("light", "turn_on"): ("light.bed_light", {"brightness": 128}),
+    ("media_player", "join"): ("media_player.walkman", {"group_members": ["media_player.kitchen"]}),
+    ("media_player", "unjoin"): ("media_player.walkman", None),
+    ("media_player", "media_next_track"): ("media_player.walkman", None),
+    ("media_player", "media_pause"): ("media_player.walkman", None),
+    ("media_player", "media_play"): ("media_player.walkman", None),
+    ("media_player", "media_previous_track"): ("media_player.walkman", None),
+    ("media_player", "volume_mute"): ("media_player.walkman", {"is_volume_muted": True}),
+    ("media_player", "volume_set"): ("media_player.walkman", {"volume_level": 0.3}),
+    ("number", "set_value"): ("number.volume", {"value": 40}),
+    ("scene", "turn_on"): ("scene.movie", None),
+    ("switch", "toggle"): ("switch.decorative_lights", None),
+    ("switch", "turn_off"): ("switch.decorative_lights", None),
+    ("switch", "turn_on"): ("switch.decorative_lights", None),
+}
+
+
+class Fixture:
+    def instances(self):
+        return [{"id": "ha", "name": "Fixture", "site": "", "default": True}]
+
+    def connection(self, instance=None):
+        if instance not in (None, "ha"):
+            raise ha.HAError(f"unknown Home Assistant instance {instance!r}")
+        return URL, TOKEN
+
+
+def direct(method, path, **kw):
+    """Straight to the fixture with its owner token (test setup only)."""
+    resp = requests.request(method, URL + path, headers={"Authorization": "Bearer " + TOKEN}, timeout=15, **kw)
+    resp.raise_for_status()
+    return resp.json() if resp.content else None
+
+
+def state(eid):
+    return direct("GET", f"/api/states/{eid}")
+
+
+# The demo's speakers have no entity-registry entry (no unique_id), which the
+# policy refuses (test_an_unregistered_entity_is_refused). Tests about
+# payloads and speaker groups treat them as registered demo entities.
+SPEAKERS = ("media_player.walkman", "media_player.kitchen", "media_player.living_room")
+
+
+def speakers_registered():
+    real = ha_policy.Reader.platform
+
+    def platform(self, eid):
+        return "demo" if eid in SPEAKERS else real(self, eid)
+
+    return mock.patch.object(ha_policy.Reader, "platform", platform)
+
+
+@tag("ha_fixture")
+@unittest.skipUnless(URL and TOKEN, "needs the isolated HA fixture (HA_FIXTURE_URL, HA_FIXTURE_TOKEN)")
+class RealHATests(TestCase):
+    def setUp(self):
+        reset_broker()
+        self.addCleanup(reset_broker)
+        old = ha._provider
+        ha.set_provider(Fixture())
+        self.addCleanup(ha.set_provider, old)
+        for name, fn in (("default_id", lambda: "ha"), ("exists", lambda i: i == "ha")):
+            p = mock.patch(f"hub_settings.ha.{name}", fn)
+            p.start()
+            self.addCleanup(p.stop)
+        ha_policy.set_mode("enforce")
+        self.app = make_install(app_id="hello", requested=["alerts"], grants=["alerts"])
+
+    def grant(self, *perms):
+        self.app.requested_permissions = self.app.granted_permissions = ["alerts", *perms]
+        save_all(self.app)
+
+    def rpc(self, op, payload):
+        limiter.reset()
+        return self.client.post(f"/_broker/rpc/{op}", json.dumps(payload), content_type="application/json",
+                                SERVER_PORT="8099", HTTP_AUTHORIZATION=f"Bearer {token_for(self.app)}")
+
+    def call(self, domain, service, entity_id, extra=None):
+        payload = {"domain": domain, "service": service, "entity_id": entity_id}
+        if extra is not None:
+            payload["extra_data"] = extra
+        return self.rpc("ha.call_service", payload)
+
+    def assert_refused(self, resp, reason=None):
+        self.assertEqual(resp.status_code, 403, resp.content)
+        if reason:
+            self.assertEqual(resp.json()["error"].get("reason"), reason, resp.content)
+
+    def test_every_reviewed_service_is_accepted_by_real_ha(self):
+        self.assertEqual(set(CALLS), set(ha_scope.SERVICES))
+        grants = {f"ha.call:{d}.{s}@{e}" for (d, s), (e, _) in CALLS.items() if d != "scene"}
+        grants |= {"ha.call:media_player.join@media_player.kitchen", "ha.call:media_player.unjoin@media_player.kitchen",
+                   "ha.call:scene.turn_on@scene.movie", "ha.call:light.turn_on@light.kitchen_lights",
+                   "ha.call:switch.turn_off@switch.decorative_lights"}
+        self.grant(*sorted(grants))
+        ha_policy.store_exact_scenes(self.app, sorted(grants))
+        self.enterContext(speakers_registered())
+        for (d, s), (eid, extra) in CALLS.items():
+            if (d, s) == ("media_player", "unjoin"):
+                continue  # after join below
+            with self.subTest(f"{d}.{s}"):
+                resp = self.call(d, s, eid, extra)
+                self.assertEqual(resp.status_code, 200, resp.content)
+            if (d, s) == ("media_player", "join"):
+                with self.subTest("media_player.unjoin"):
+                    time.sleep(0.5)
+                    self.assertEqual(self.call("media_player", "unjoin", eid).status_code, 200)
+
+    def test_real_ha_state_follows_and_refusals_change_nothing(self):
+        self.grant("ha.call:light.turn_on@light.bed_light", "ha.call:light.turn_off@light.bed_light")
+        self.assertEqual(self.call("light", "turn_off", "light.bed_light").status_code, 200)
+        self.assertEqual(state("light.bed_light")["state"], "off")
+        self.assertEqual(self.call("light", "turn_on", "light.bed_light").status_code, 200)
+        self.assertEqual(state("light.bed_light")["state"], "on")
+        direct("POST", "/api/services/light/turn_on", json={"entity_id": "light.kitchen_lights"})
+        for target in ("light.kitchen_lights", ["light.bed_light", "light.kitchen_lights"], "all",
+                       "light.bed_light,light.kitchen_lights"):
+            with self.subTest(target):
+                self.assert_refused(self.call("light", "turn_off", target))
+        for extra in ({"area_id": "kitchen"}, {"entity_id": "light.kitchen_lights"},
+                      {"device_id": "x"}, {"label_id": "x"}, {"floor_id": "x"}):
+            with self.subTest(extra):
+                self.assert_refused(self.call("light", "turn_off", "light.bed_light", extra) if "entity_id" not in extra
+                                    else self.rpc("ha.call_service", {"domain": "light", "service": "turn_off",
+                                                                      "extra_data": extra}))
+        self.assertEqual(state("light.kitchen_lights")["state"], "on")
+        self.assertEqual(state("light.bed_light")["state"], "on")
+
+    def test_registry_platforms_as_the_policy_reads_them(self):
+        reader = ha_policy.Reader("ha")
+        self.assertEqual((reader.platform("light.upstairs"), reader.platform("switch.opaque"),
+                          reader.platform("light.bed_light")), ("group", "template", "demo"))
+
+    def test_a_light_group_needs_every_member(self):
+        self.grant("ha.call:light.turn_off@light.upstairs")
+        self.assert_refused(self.call("light", "turn_off", "light.upstairs"), "indirect_target")
+        self.grant("ha.call:light.turn_off@light.upstairs", "ha.call:light.turn_off@light.bed_light",
+                   "ha.call:light.turn_off@light.ceiling_lights")
+        self.assertEqual(self.call("light", "turn_off", "light.upstairs").status_code, 200)
+
+    def test_a_template_entity_is_refused_even_when_named(self):
+        self.grant("ha.call:switch.turn_on@switch.opaque")
+        self.assert_refused(self.call("switch", "turn_on", "switch.opaque"), "indirect_target")
+
+    def test_an_old_style_group_with_a_loop_is_refused(self):
+        reader = ha_policy.Reader("ha")
+        with self.assertRaises(ha_scope.ScopeError) as ctx:
+            ha_policy.reach(reader, "group.loop_a")
+        self.assertEqual(ctx.exception.reason, "indirect_target")
+
+    def test_a_scene_that_changed_since_approval_is_refused(self):
+        direct("POST", "/api/services/scene/create",
+               json={"scene_id": "hat_dyn", "entities": {"light.kitchen_lights": "on"}})
+        grant = "ha.call:scene.turn_on@scene.hat_dyn"
+        self.grant(grant, "ha.call:light.turn_on@light.kitchen_lights")
+        ha_policy.store_exact_scenes(self.app, [grant])
+        row = HaSceneApproval.objects.get(scene="scene.hat_dyn")
+        self.assertEqual(row.members, ["light.kitchen_lights"])
+        self.assertEqual(self.call("scene", "turn_on", "scene.hat_dyn").status_code, 200)
+        direct("POST", "/api/services/scene/create",
+               json={"scene_id": "hat_dyn", "entities": {"light.kitchen_lights": "on", "switch.ac": "on"}})
+        self.assert_refused(self.call("scene", "turn_on", "scene.hat_dyn"), "changed")
+        self.assertEqual(state("switch.ac")["state"], "off")
+
+    def test_an_unregistered_entity_is_refused(self):
+        self.grant("ha.call:media_player.media_pause@media_player.walkman")
+        err = self.call("media_player", "media_pause", "media_player.walkman")
+        self.assert_refused(err, "indirect_target")
+        self.assertIn("registry", err.json()["error"]["message"])
+
+    def test_a_speaker_group_needs_every_member(self):
+        self.enterContext(speakers_registered())
+        self.grant("ha.call:media_player.media_pause@media_player.walkman")
+        direct("POST", "/api/services/media_player/join",
+               json={"entity_id": "media_player.walkman", "group_members": ["media_player.kitchen"]})
+        self.addCleanup(direct, "POST", "/api/services/media_player/unjoin",
+                        json={"entity_id": "media_player.walkman"})
+        time.sleep(0.5)
+        self.assertIn("media_player.kitchen", state("media_player.walkman")["attributes"]["group_members"])
+        self.assert_refused(self.call("media_player", "media_pause", "media_player.walkman"), "indirect_target")
+        self.grant("ha.call:media_player.join@media_player.walkman")
+        self.assert_refused(self.call("media_player", "join", "media_player.walkman",
+                                      {"group_members": ["media_player.living_room"]}))
+
+    def test_uploads_land_in_the_apps_own_folder(self):
+        self.grant("media")
+        resp = self.rpc("ha.upload_media", {"folder": "snaps", "filename": "a.jpg", "content_type": "image/jpeg",
+                                            "data": base64.b64encode(b"jpeg").decode()})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(resp.json()["result"], "media-source://media_source/local/bdh/apps/hello/snaps/a.jpg")
+        resp = self.rpc("ha.upload_media", {"folder": "../../x", "filename": "a.jpg", "content_type": "image/jpeg",
+                                            "data": base64.b64encode(b"jpeg").decode()})
+        self.assertEqual(resp.status_code, 400, resp.content)
+
+    def test_get_static_is_an_unauthenticated_get_on_the_real_transport(self):
+        # SDK get_static sends no token: HA's own-media URLs need auth, so
+        # the hub's allowlist entry for them fetches nothing (recorded in the
+        # plan); a speaker's art URL carries its own token and works.
+        self.grant("media", "ha.read:media_player.*")
+        resp = self.rpc("ha.get_static", {"path": "/media/local/bdh/apps/hello/snaps/a.jpg"})
+        self.assertNotEqual(resp.status_code, 200)
+        pic = state("media_player.walkman")["attributes"].get("entity_picture")
+        self.assertTrue(pic and pic.startswith("/api/media_player_proxy/media_player.walkman?"), pic)
+        resp = self.rpc("ha.get_static", {"path": pic})
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertTrue(base64.b64decode(resp.json()["result"]))
+        self.assert_refused(self.rpc("ha.get_static", {"path": "/api/states"}))
