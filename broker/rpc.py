@@ -613,6 +613,11 @@ def _call_service(install, payload, domain, service, instance, marker):
         install = services.ha_access_now(install, generation)
         how, checked = ha_policy.decide(install, domain, service, entity_id, extra, instance,
                                         generation=generation)
+        if how != "legacy" and getattr(install, "running_unconfirmed", False):
+            # Scoped access is bound to the version the supervisor confirms
+            # runs; a legacy grant (refused under enforce below) is not.
+            raise ScopeError("not_ready", f"{install.app_id}: the hub can't confirm which version runs; "
+                             "Home Assistant writes wait until it can")
     except ScopeError as exc:
         _note_scoped(install, instance, domain, service, exc, path, marker)
         raise _scope_error(exc, instance, install) from None

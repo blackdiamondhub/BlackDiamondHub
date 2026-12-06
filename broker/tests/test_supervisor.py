@@ -52,6 +52,11 @@ class FakeSupervisor:
         # the image it runs per version (None: a digest made from the version).
         self.token_ids = False
         self.image_for = None
+        # Lifecycle every view reports, the holds set (app_id, key) -> body,
+        # and a hook run on POST /apps/{id}/start (a container starting).
+        self.lifecycle = "on_demand"
+        self.holds = {}
+        self.on_start = None
 
     def view(self, app_id):
         rec = self.apps[app_id]
@@ -64,7 +69,7 @@ class FakeSupervisor:
                  else f"ghcr.io/blackdiamondhub/bdh-app-{app_id}@sha256:{rec['version']}")
         return {**extra, "app_id": app_id, "status": self.status, "desired": "running", "installed_version": rec["version"],
                 "error": "boom" if self.status == "failed" else "", "network": rec["network"],
-                "lifecycle": "on_demand", "memory_mb": 128, "upstream": f"http://10.213.{rec['slot']}.2:8000",
+                "lifecycle": self.lifecycle, "memory_mb": 128, "upstream": f"http://10.213.{rec['slot']}.2:8000",
                 "image": image}
 
     def __call__(self, request):
@@ -80,17 +85,25 @@ class FakeSupervisor:
         if parts[0] == "data":
             return self.data(request, parts)
         app_id = parts[1]
-        if method == "PUT":
+        if method == "PUT" and len(parts) == 2:
             body = json.loads(request.content)
             self.apps[app_id] = body
             return httpx.Response(202, json=self.view(app_id))
         if app_id not in self.apps:
             return httpx.Response(404, json={"detail": f"unknown app {app_id}"})
+        if len(parts) == 4 and parts[2] == "holds":
+            if method == "PUT":
+                self.holds[(app_id, parts[3])] = json.loads(request.content)
+            else:
+                self.holds.pop((app_id, parts[3]), None)
+            return httpx.Response(200, json={"ok": True})
         if method == "DELETE":
             del self.apps[app_id]
             return httpx.Response(200, json={"deleted": app_id,
                                              "purged_data": request.url.params["purge_data"] == "true"})
         if len(parts) == 3 and parts[2] == "start":
+            if self.on_start:
+                self.on_start(app_id)
             return httpx.Response(200, json={**self.view(app_id), "healthy": True})
         if len(parts) == 3 and parts[2] == "logs":
             return httpx.Response(200, text="line1\nline2\n")

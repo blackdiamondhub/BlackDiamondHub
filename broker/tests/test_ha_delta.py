@@ -193,13 +193,52 @@ class ActivationTests(CallMixin, AccessBase):
         self.mark_sent()
         self.assert_no_writes(token)
 
-    def test_writes_wait_while_the_hub_cant_tell_what_runs(self):
+    def supervisor_down_for(self, app_id, seconds):
+        """The supervisor stops answering (a Watchtower restart, a crash) and
+        the hub's last view of ``app_id`` is ``seconds`` old."""
+        supervisor.running_view(app_id, fresh=True)
+        with supervisor._caps_lock:
+            when, view = supervisor._views[app_id]
+            supervisor._views[app_id] = (when - seconds, view)
+        return mock.patch.object(supervisor, "get_app", side_effect=supervisor.SupervisorUnavailable("down"))
+
+    def test_a_legacy_grant_in_log_mode_writes_while_the_supervisor_is_down(self):
+        self.publish(v("1.0.0", LEGACY))
+        services.install("hello")
+        token = token_for(self.record())
+        self.assertEqual(ha_policy.mode(), "log")
+        self.mark_sent()
+        with self.supervisor_down_for("hello", 300):
+            self.assertIsNone(supervisor.running_view("hello"))
+            for _ in range(2):
+                resp = self.ha_call(token, "light", "turn_on", "light.hall")
+                self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(len(self.ha.legacy), len(self.legacy_before) + 2)  # today's dispatch
+        self.assertEqual(self.ha.posted, self.posted_before)
+        self.assertTrue(any(p.startswith("ha.call") for p in self.record().granted_permissions))
+
+    def test_a_scoped_grant_waits_while_the_supervisor_is_down(self):
         self.publish(v("1.0.0", KITCHEN))
         services.install("hello")
         token = token_for(self.record())
-        with mock.patch.object(supervisor, "running_view", return_value=None):
+        with self.supervisor_down_for("hello", 60):  # within VIEW_STALE: the last view holds
+            self.assertEqual(self.ha_call(token, "light", "turn_on", "light.kitchen").status_code, 200)
+        self.mark_sent()
+        with self.supervisor_down_for("hello", 300):
             self.assertEqual(self.reason(self.ha_call(token, "light", "turn_on", "light.kitchen")), "not_ready")
+        self.assertEqual(self.ha.posted, self.posted_before)
+        self.assertEqual(AuditEntry.objects.filter(op="ha.reconciled").count(), 0)  # nothing dropped
         self.assertEqual(self.ha_call(token, "light", "turn_on", "light.kitchen").status_code, 200)
+
+    def test_enforce_still_refuses_a_legacy_grant_while_the_supervisor_is_down(self):
+        self.publish(v("1.0.0", LEGACY))
+        services.install("hello")
+        token = token_for(self.record())
+        ha_policy._store_mode("enforce")
+        self.mark_sent()
+        with self.supervisor_down_for("hello", 300):
+            self.assertEqual(self.reason(self.ha_call(token, "light", "turn_on", "light.hall")), "legacy_grant")
+        self.assertEqual(self.ha.legacy, self.legacy_before)
 
     def test_an_update_in_flight_is_not_mistaken_for_a_rollback(self):
         self.publish(v("1.0.0", KITCHEN))
@@ -218,6 +257,74 @@ class ActivationTests(CallMixin, AccessBase):
         self.assertEqual(self.ha_call(token, "light", "turn_on", "light.kitchen").status_code, 200)
         self.assertEqual(self.record().granted_permissions[-1], KITCHEN)
         self.assertFalse(AuditEntry.objects.filter(op="ha.reconciled").exists())
+
+
+# --- an update waiting for an on_demand app to start: Save wakes it ---------------
+
+class WakeTests(CallMixin, AccessBase):
+    def waiting_swap(self):
+        self.publish(v("1.0.0", KITCHEN))
+        services.install("hello")
+        self.publish(v("2.0.0", HALL), v("1.0.0", KITCHEN))
+        services.update_to("hello", approve=True)
+        self.new = token_for(self.record())
+        self.assertIsNotNone(self.record().pending_access)
+        self.assertFalse(self.record().pending_access.get("seen"))
+
+    def starts(self):
+        return [r for r in self.sup.requests if r.url.path == "/apps/hello/start"]
+
+    def test_manage_says_it_waits_for_the_app_to_start(self):
+        self.waiting_swap()
+        status = services.ha_access_status(self.record())
+        self.assertEqual(status, {"state": "waiting", "text": "Waiting for Hello to start"})
+        self.sup.status = "installing"
+        supervisor.forget_view("hello")
+        self.assertEqual(services.ha_access_status(self.record())["state"], "updating")
+        self.sup.status = "installed"
+        supervisor.forget_view("hello")
+
+    def test_save_wakes_an_on_demand_app_and_goes_ahead_on_its_first_call(self):
+        self.waiting_swap()
+        before = len(self.starts())
+        # The container's startup call (bdh_sdk rpc.announce) presents its token.
+        self.sup.on_start = lambda app_id: tokens.authenticate(self.new)
+        services.save_ha_access("hello", by="stefan")
+        self.assertEqual(len(self.starts()), before + 1)
+        record = self.record()
+        self.assertIsNone(record.pending_access)
+        self.assertEqual(self.access(), [HALL])
+        self.assertEqual(self.sup.holds, {})  # the wake's hold is released
+        self.assertIsNone(services.ha_access_status(record))
+        self.assertEqual(self.ha_call(self.new, "light", "turn_on", "light.hall").status_code, 200)
+
+    def test_an_app_that_never_calls_stays_waiting_and_save_says_so(self):
+        self.waiting_swap()
+        with mock.patch.object(services, "ANNOUNCE_WAIT", 0.3):
+            with self.assertRaisesMessage(services.AccessChangePending, "Waiting for Hello to start"):
+                services.save_ha_access("hello", by="stefan")
+        self.assertTrue(self.starts())
+        self.assertIsNotNone(self.record().pending_access)
+        self.assertEqual(self.sup.holds, {})
+
+    def test_an_always_app_is_not_restarted_for_it(self):
+        self.waiting_swap()
+        self.sup.lifecycle = "always"
+        supervisor.forget_view("hello")
+        before = len(self.starts())
+        with self.assertRaises(services.AccessChangePending):
+            services.save_ha_access("hello", by="stefan")
+        self.assertEqual(len(self.starts()), before)
+
+    def test_nothing_is_woken_mid_install(self):
+        self.waiting_swap()
+        self.sup.status = "installing"
+        supervisor.forget_view("hello")
+        before = len(self.starts())
+        with self.assertRaisesMessage(services.AccessChangePending, "is being updated"):
+            services.save_ha_access("hello", by="stefan")
+        self.assertEqual(len(self.starts()), before)
+        self.assertEqual(self.sup.holds, {})
 
 
 # --- 3. the hub's level for the supervisor's live check ----------------------------

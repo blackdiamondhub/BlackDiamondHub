@@ -1635,8 +1635,77 @@ class AccessChangePending(ServiceError):
     """An update is swapping the app's Home Assistant access: an admin change waits."""
 
 
+WAKE_HOLD = 300.0     # how long Save keeps a woken on_demand app up for its first call
+ANNOUNCE_WAIT = 15.0  # how long Save waits for that call once the app has started
+
+
+def ha_waiting(record, view=None):
+    """True when an update's Home Assistant access waits only on the new
+    container presenting its token: the supervisor runs this attempt's
+    version, but the container hasn't called the broker yet. ``view`` is
+    the supervisor's (read when not given; None when it can't be had)."""
+    pending = record.pending_access
+    if not pending or pending.get("seen"):
+        return False
+    if view is None:
+        view = supervisor.running_view(record.app_id)
+    return (isinstance(view, dict) and view.get("status") == "installed"
+            and (view.get("installed_version") or "") == pending.get("version"))
+
+
+def ha_access_status(record, view=None):
+    """What Manage says about an app's Home Assistant access while an update
+    swaps it: ``{"state": "waiting"|"updating", "text": ...}``, or None
+    when nothing is pending."""
+    if not record.pending_access:
+        return None
+    name = names.install_name(record)
+    if ha_waiting(record, view):
+        return {"state": "waiting", "text": f"Waiting for {name} to start"}
+    return {"state": "updating", "text": f"{name} is being updated"}
+
+
+def wake_for_access(record):
+    """Save on an app whose update waits for it to start: an ``on_demand``
+    app is woken (a short hold, then a start) so its startup call to the
+    broker settles the swap now rather than at its next natural wake.
+    Returns True when the swap was settled. Never raises."""
+    app_id = record.app_id
+    view = _view_now(app_id)
+    if not ha_waiting(record, view) or view.get("lifecycle") != "on_demand":
+        return False
+    key = "ha-access"
+    try:
+        supervisor.hold(app_id, key, time.time() + WAKE_HOLD, "Home Assistant access waits for it to start")
+        supervisor.start(app_id, wait=True)
+    except supervisor.SupervisorError as exc:
+        log.info("%s: couldn't wake it for its Home Assistant access: %s", app_id, exc)
+        return False
+    settled = False
+    deadline = time.monotonic() + ANNOUNCE_WAIT
+    while time.monotonic() < deadline:
+        fresh = AppInstall.objects.filter(pk=record.pk).first()
+        if fresh is None or not fresh.pending_access:
+            settled = fresh is not None
+            break
+        if fresh.pending_access.get("seen"):
+            fresh = settle_on_use(fresh)
+            settled = fresh is not None and not fresh.pending_access
+            if settled:
+                break
+        time.sleep(0.25)
+    try:
+        supervisor.release(app_id, key)
+    except supervisor.SupervisorError:
+        pass  # it lapses by itself
+    return settled
+
+
 def _refuse_mid_swap(record):
     if record.pending_access:
+        if ha_waiting(record):
+            raise AccessChangePending(f"Waiting for {names.install_name(record)} to start. Change its "
+                                      "Home Assistant access once it has.")
         raise AccessChangePending(f"{names.install_name(record)} is being updated; change its Home "
                                   "Assistant access once the update has finished")
 
@@ -1857,10 +1926,9 @@ def ha_access_now(install, generation):
     ``generation``'s token): the row as it stands once the running container
     is checked. A pending swap is settled when the new container presents
     its token; otherwise the version the supervisor runs must be the one the
-    access was approved for (reconcile_running). Raises ScopeError
-    (``not_ready``) when the supervisor can't say what runs."""
-    from bdh_sdk.ha_scope import ScopeError
-
+    access was approved for (reconcile_running). When the supervisor can't
+    say what runs, the row comes back marked ``running_unconfirmed``: the
+    caller refuses scoped calls (``not_ready``), never legacy ones."""
     if not install.is_container or not supervisor.enabled():
         return install
     pending = install.pending_access
@@ -1875,8 +1943,11 @@ def ha_access_now(install, generation):
         return install  # nothing to reconcile: it has no HA writes
     view = supervisor.running_view(install.app_id)
     if view is None:
-        raise ScopeError("not_ready", f"{install.app_id}: the hub can't confirm which version runs; "
-                         "Home Assistant writes wait until it can")
+        # The supervisor can't say what runs (down, restarting under
+        # Watchtower). The caller refuses a scoped call (not_ready); a call
+        # only a legacy grant covers runs as today while the hub records.
+        install.running_unconfirmed = True
+        return install
     if (view.get("installed_version") or "") == install.version:
         return install
     try:
@@ -1968,7 +2039,19 @@ def save_ha_access(app_id, *, picks=None, permissions=None, reapprove=(), by="",
     the admin ticked; the rest are declined (and stay declined). Only
     strings the app asks for are granted, never an unlimited one, never one
     the admin declined. Scenes approved before keep their stored hash unless
-    named in ``reapprove``. Refused while an update swaps the app's access."""
+    named in ``reapprove``. Refused while an update swaps the app's access;
+    when that waits only on an on_demand app starting, Save wakes it first
+    (wake_for_access) and goes ahead once its first call has settled it."""
+    with leases.held(app_id, "access"):
+        # Under the lease, so nothing is woken while an update holds the app.
+        waiting = AppInstall.objects.filter(app_id=app_id, pending_access__isnull=False).first()
+        if waiting is not None:
+            wake_for_access(waiting)  # an on_demand app waiting to start: start it now
+        return _save_ha_access(app_id, picks=picks, permissions=permissions, reapprove=reapprove, by=by,
+                               reader_for=reader_for)
+
+
+def _save_ha_access(app_id, *, picks, permissions, reapprove, by, reader_for):
     from .models import AuditEntry
 
     with leases.held(app_id, "access"), transaction.atomic():
