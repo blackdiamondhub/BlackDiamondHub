@@ -121,7 +121,8 @@
     // element: turning the hint off and on again keeps the side.
     var sides = new WeakMap();
     // Phones: a row cut off by the screen edge is cue enough, and there is no room beside it.
-    var PHONE = window.matchMedia ? window.matchMedia('(max-width: 600px)') : { matches: false };
+    // A phone is at most 600 px wide or at most 500 px tall, so one turned sideways counts (UI rule 23).
+    var PHONE = window.matchMedia ? window.matchMedia('(max-width: 600px), (max-height: 500px)') : { matches: false };
 
     function inBand(r, box) {
         return r.width > 0 && r.height > 0 && r.right > box.left && r.left < box.right

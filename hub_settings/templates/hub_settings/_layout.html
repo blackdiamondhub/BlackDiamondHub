@@ -43,30 +43,54 @@
     .hst-nav img { height: 20px; object-fit: contain; }
     .hst-nav .n { margin-left: auto; font-size: 13px; color: var(--dim); }
     .hst-foot { padding: 14px 22px 0; font-size: 13px; color: var(--dim); line-height: 1.4; }
+    /* Two widths only (UI rule 45): 900 for forms, and .hst-wide (the hst_main_class
+       block) for table-heavy pages, up to the shell's full 1864 at 1920. Both stay
+       left-aligned. Pages never set their own max-width here (hub/tests/test_settings_width.py). */
     .hst-main { min-width: 0; max-width: 900px; }
+    .hst-main.hst-wide { max-width: 1864px; }
+    .hst-wide .hst-head p, .hst-wide .hst-note, .hst-wide .hst-prose { max-width: 900px; }
     .hst-head { display: flex; align-items: flex-start; gap: 16px; margin: 6px 0 18px; }
     .hst-head h2 { font-size: 34px; font-weight: 300; margin: 0; }
     .hst-head p { margin: 4px 0 0; color: var(--mut); font-size: 15px; }
-    .hst-head .act { margin-left: auto; display: flex; gap: 10px; align-items: center; }
+    .hst-head .act { margin-left: auto; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    /* A header that starts with its title block: the block takes the row first (28rem basis), and the
+       actions sit top-right beside it, or drop to their own row below it, left-aligned, when they
+       don't fit. Fixed button labels never wrap (.hst-btn is nowrap); a .wrap label built from data does. */
+    .hst-head:has(> div:first-child:not(.act)) { flex-wrap: wrap; }
+    .hst-head > div:first-child:not(.act) { flex: 1 1 28rem; min-width: 0; }
+    .hst-head > div:first-child:not(.act) ~ .act { margin-left: 0; }
     .hst-btn {
+        display: inline-flex; align-items: center; justify-content: center; gap: 8px; box-sizing: border-box;
         height: 48px; padding: 0 22px; border-radius: 12px; border: 0; font-size: 15px; font-weight: 600;
-        background: var(--acc); color: #0c1622; cursor: pointer;
+        background: var(--acc); color: #0c1622; cursor: pointer; text-decoration: none; vertical-align: middle;
+        white-space: nowrap; max-width: 100%;
     }
-    .hst-btn.ghost { background: rgba(255,255,255,.05); color: var(--mut); }
-    .hst-btn.ghost:hover { color: var(--acc2); background: rgba(91,164,230,.14); }
-    .hst-btn:disabled { opacity: .4; cursor: default; }
+    /* A label built from data (an appliance or connector name) can be any length: .wrap lets it wrap
+       inside its column, any character a break point, and the button grows from 48 px to fit. Short
+       fixed labels stay on one line. */
+    .hst-btn.wrap {
+        white-space: normal; overflow-wrap: anywhere; text-align: center; line-height: 1.3;
+        height: auto; min-height: 48px; padding-top: 10px; padding-bottom: 10px;
+    }
+    .hst-btn.ghost { background: rgba(255,255,255,.05); color: var(--fg); }
+    .hst-btn.ghost:not(:disabled):not([aria-disabled="true"]):hover { color: var(--acc2); background: rgba(91,164,230,.14); }
+    /* Disabled: no fill, grey text and a grey outline, so it can't pass for a ghost button. */
+    .hst-btn:disabled, .hst-btn[aria-disabled="true"] {
+        background: transparent; color: var(--dim); box-shadow: inset 0 0 0 1px var(--dim); cursor: default;
+    }
+    .hst-btn[aria-disabled="true"] { pointer-events: none; }
     .hst-card { background: var(--card); border: 1px solid var(--line); border-radius: 22px; margin-bottom: 18px; overflow: hidden; }
     .hst-card h3 {
         margin: 0; padding: 16px 22px 12px; font-size: 12.5px; letter-spacing: .14em; color: var(--dim);
         font-weight: 600; text-transform: uppercase; border-bottom: 1px solid var(--line);
     }
-    .hst-row { display: flex; align-items: center; gap: 18px; padding: 16px 22px; border-bottom: 1px solid rgba(255,255,255,.05); }
+    .hst-row { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; padding: 16px 22px; border-bottom: 1px solid rgba(255,255,255,.05); } /* wraps rather than overflow its card (.hst-card clips) */
     .hst-row:last-child { border-bottom: 0; }
     .hst-row .lbl { flex: 1; min-width: 0; }
     .hst-row .lbl b { display: block; font-size: 16px; font-weight: 500; }
     .hst-row .lbl small { display: block; color: var(--mut); font-size: 13.5px; margin-top: 3px; line-height: 1.35; }
     .hst-row .lbl .err { color: var(--red); }
-    .hst-row .ctl { display: flex; align-items: center; gap: 10px; }
+    .hst-row .ctl { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-width: 0; max-width: 100%; }
     .hst-in {
         height: 48px; border-radius: 12px; border: 1px solid var(--line); background: var(--card2); color: var(--fg);
         padding: 0 14px; font-size: 15px; min-width: 0;
@@ -157,7 +181,6 @@
         .hst-nav-tog[aria-expanded="true"] .chev { transform: rotate(180deg); }
         .hst-nav-list { padding: 0 0 16px; border-top: 1px solid var(--line); }
         .hst-nav.folds:not(.open) .hst-nav-list { display: none; }
-        .hst-row { flex-wrap: wrap; }
         .hst-in.txt { width: 100%; }
     }
 </style>
@@ -204,7 +227,8 @@
             sync();
         })();
     </script>
-    <main class="hst-main">
+    {# A table-heavy page opts in to the wide layout by filling hst_main_class with " hst-wide". #}
+    <main class="hst-main{% block hst_main_class %}{% endblock %}">
         {% block section %}{% endblock %}
     </main>
 </div>

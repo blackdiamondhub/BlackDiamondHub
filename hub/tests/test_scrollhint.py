@@ -1,4 +1,7 @@
-from django.test import tag
+from pathlib import Path
+
+from django.conf import settings
+from django.test import SimpleTestCase, tag
 from selenium.webdriver.support.ui import WebDriverWait
 
 from tests.selenium_helpers import SeleniumTestCase, wait_for_paint
@@ -37,6 +40,21 @@ const hitControls = (hint) => {
     return out.map(c => c.id || c.getAttribute('aria-label') || c.textContent.trim() || c.tagName);
 };
 """
+
+
+# Phones turned sideways: iPhone 14, iPhone SE/8, iPhone 14 Pro Max.
+LANDSCAPE_PHONES = ((844, 390), (667, 375), (932, 430))
+
+
+class ScrollHintSourceTest(SimpleTestCase):
+    def test_a_phone_is_narrow_or_short(self):
+        # UI rule 23: at most 600 px wide or at most 500 px tall, so a phone
+        # turned sideways counts. bdh-sdk's bdh/scrollhint.js is a byte-for-byte
+        # copy of this file; its tests check the same line.
+        js = (Path(settings.BASE_DIR) / "hub" / "static" / "hub" / "scrollhint.js").read_text(encoding="utf-8")
+        self.assertIn("var PHONE = window.matchMedia ? window.matchMedia('(max-width: 600px), (max-height: 500px)')"
+                      " : { matches: false };", js)
+        self.assertEqual(js.count("matchMedia("), 1, "one phone test")
 
 
 @tag("selenium")
@@ -216,6 +234,32 @@ box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;
         self.assertFalse(self.hint_on())
         b.execute_cdp_cmd("Emulation.clearDeviceMetricsOverride", {})
         WebDriverWait(b, 5).until(lambda d: self.hint_on() is True)
+
+    def test_no_chevron_on_a_phone_turned_sideways(self):
+        # A phone is at most 600 px wide or at most 500 px tall (UI rule 23,
+        # bdh-sdk#111). The box leaves a gutter either side, so without the
+        # height check the chevron would show in it. The login form is hidden:
+        # at these widths it fills the gutter, and the chevron would stay off
+        # for that reason alone.
+        b = self.browser
+        self.addCleanup(b.execute_cdp_cmd, "Emulation.clearDeviceMetricsOverride", {})
+        b.execute_script("for (const e of document.body.children) e.style.display = 'none';")
+        b.execute_script(LIST.replace("top:100px", "top:40px"), None)
+        for width, height in LANDSCAPE_PHONES:
+            with self.subTest(size=f"{width}x{height}"):
+                b.execute_cdp_cmd("Emulation.setDeviceMetricsOverride",
+                                  {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": True})
+                b.execute_script("document.getElementById('sh-box').scrollTop = 0; window.hubScrollHint.refresh()")
+                self.frames(3)
+                self.assertFalse(self.hint_on())
+                b.execute_script("document.getElementById('sh-box').scrollTop = 100")
+                self.frames(3)
+                self.assertFalse(self.hint_on(), "after scrolling")
+                # One pixel taller than a phone: the same box gets its chevron.
+                b.execute_cdp_cmd("Emulation.setDeviceMetricsOverride",
+                                  {"width": width, "height": 501, "deviceScaleFactor": 1, "mobile": True})
+                b.execute_script("document.getElementById('sh-box').scrollTop = 0; window.hubScrollHint.refresh()")
+                WebDriverWait(b, 5).until(lambda d: self.hint_on() is True)
 
     # #512: decorative art is not content. A page whose art is pinned along
     # the bottom (e.g. snow report's mountain silhouette: fixed, full width,
