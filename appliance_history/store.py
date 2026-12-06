@@ -213,13 +213,20 @@ def ingest_event(appliance_key, kind, observed_at, data, source, provenance="liv
 FENCE_CLASS = 0x0B0D  # the advisory lock class of appliance history keys
 
 
-def _fence(keys, shared=True):
-    """Take the advisory lock of each of ``keys`` (sorted) for the current history transaction."""
+# How long a strict exclusive fence (a mapping save) waits for writers holding the shared one.
+FENCE_WAIT = 5.0
+
+
+def _fence(keys, shared=True, wait=None):
+    """Take the advisory lock of each of ``keys`` (sorted) for the current history transaction. ``wait``
+    (seconds) bounds the wait for each (``lock_timeout``, for this transaction only)."""
     conn = connections[ALIAS]
     if conn.vendor != "postgresql" or not keys:
         return
     fn = "pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"
     with conn.cursor() as cursor:
+        if wait is not None:
+            cursor.execute("SELECT set_config('lock_timeout', %s, true)", [f"{max(1, int(wait * 1000))}ms"])
         for key in sorted(set(keys)):
             cursor.execute(f"SELECT {fn}(%s, hashtext(%s))", [FENCE_CLASS, key])
 
@@ -246,15 +253,26 @@ def fenced(key, still, write):
         return True
 
 
+class FenceUnavailable(Exception):
+    """The history fence couldn't be taken (history configured but its database didn't answer, or the
+    lock wasn't granted): a change that needs it is refused, nothing changed."""
+
+
 @contextmanager
-def exclusive(keys):
+def exclusive(keys, strict=False):
     """Hold the EXCLUSIVE fence of ``keys`` around a change of their appliances' connector or mapping
     (an unbind, a Keep, a rebind, a mapping save): open it before the hub transaction and leave the
     block only after that transaction committed. A history writer holding a ticket (a heartbeat in
     the buffer, a backfill) checks it under the shared fence, so it either committed before the change
     (accepted before the boundary) or sees the change and writes nothing. Best effort: with history
     off, or its database unreachable, the change goes ahead without it (nothing could be written
-    there either)."""
+    there either).
+
+    ``strict``: with history configured, a fence that can't be taken raises :class:`FenceUnavailable`
+    before the block runs (nothing changed). For a change a writer must not race and that can wait: a
+    mapping save. The others (an unbind, Keep, rebind, uninstall, admission) end or narrow what may be
+    written and must not be blocked by a history outage; each writer re-checks its ticket under the
+    shared fence and the hub rows, so a change made without the fence still stops it."""
     keys = sorted({k for k in keys if k})
     if not keys or not configured():
         yield
@@ -265,15 +283,19 @@ def exclusive(keys):
     except Exception as exc:  # noqa: BLE001 - history down: nothing writes there meanwhile
         log.info("history: fence not taken (%s)", exc)
         _drop_connection()
+        if strict:
+            raise FenceUnavailable(str(exc)) from exc
         atomic = None
     if atomic is None:
         yield
         return
     try:
         try:
-            _fence(keys, shared=False)
+            _fence(keys, shared=False, wait=FENCE_WAIT if strict else None)
         except Exception as exc:  # noqa: BLE001
             log.info("history: fence not taken (%s)", exc)
+            if strict:
+                raise FenceUnavailable(str(exc)) from exc
         yield
     except BaseException:
         atomic.__exit__(*sys.exc_info())
@@ -418,12 +440,19 @@ def _in_transaction():
     return any(not getattr(a, "_from_testcase", False) for a in conn.atomic_blocks)
 
 
-def forget(appliance_key):
+def forget(appliance_key, still=None, appliance_pk=None):
     """Delete all of ``appliance_key``'s history, stored and buffered. Raises if the database is unreachable.
 
     The database goes first, under the key's exclusive fence (:func:`_fence`): a writer in any process
     either committed before (its rows go too) or runs after and sees the removal. When the database
     can't be reached nothing is purged. The caller has persisted the removal (``appliances.remove``).
+
+    ``still()`` is checked INSIDE the exclusive fence, before anything is deleted: the key-scoped purge
+    runs only while the removal it was started for still holds (the same appliance row, still marked).
+    A finisher that read the key before another finisher removed the row, and a replacement took the
+    key and wrote history, sees ``still()`` False here and deletes nothing (the replacement's writers
+    take the shared fence, so none of its history can be in flight past this check). Returns whether
+    it purged. ``appliance_pk`` scopes the in-memory buffer drop to that appliance's rows.
 
     Its own history transaction, committed before it returns (a failure to commit raises): never inside
     another one, whose commit could fail after the caller went on (:func:`exclusive` only logs that),
@@ -437,15 +466,25 @@ def forget(appliance_key):
         if configured():
             with transaction.atomic(using=ALIAS):
                 _fence([appliance_key], shared=False)
+                if still is not None and not still():
+                    return False
                 Series.objects.filter(appliance_key=appliance_key).delete()
                 Event.objects.filter(appliance_key=appliance_key).delete()
+        elif still is not None and not still():
+            return False
+
+        def mine(key, pk):
+            return key == appliance_key and (appliance_pk is None or pk is None or pk == appliance_pk)
+
         with _state.lock:
-            _state.obs = deque(row for row in _state.obs if row[0][0] != appliance_key)
-            _state.events = deque(row for row in _state.events if row[0] != appliance_key)
-            for key in [k for k in _state.last if k[0] == appliance_key]:
+            _state.obs = deque(row for row in _state.obs if not mine(row[0][0], row[6]))
+            _state.events = deque(row for row in _state.events if not mine(row[0], row[6]))
+            for key in [k for k, v in _state.last.items() if mine(k[0], v[3])]:
                 del _state.last[key]
-            _drop_key_cache(appliance_key)
-            _state.key_pk.pop(appliance_key, None)
+            if appliance_pk is None or _state.key_pk.get(appliance_key) in (None, appliance_pk):
+                _drop_key_cache(appliance_key)
+                _state.key_pk.pop(appliance_key, None)
+        return True
 
 
 def down_since(now=None):

@@ -17,6 +17,36 @@ from django.conf import settings
 from django.db import migrations, models
 
 
+class DropInstallNotNull(migrations.RunSQL):
+    """``ALTER COLUMN install_id DROP NOT NULL`` on PostgreSQL (the hubs; exactly this statement, so the
+    previous image runs on the schema). SQLite (``hub_smoke`` and the smoke tests only) can't alter a
+    column; there Django rebuilds the table with the column nullable, same name."""
+
+    @staticmethod
+    def _alter(app_label, schema_editor, state, null_from, null_to):
+        def with_null(null):
+            name, path, args, kwargs = state.models[app_label, "appliance"].fields["install"].deconstruct()
+            kwargs["null"] = null
+            op = migrations.AlterField("appliance", "install", models.ForeignKey(*args, **kwargs))
+            changed = state.clone()
+            op.state_forwards(app_label, changed)
+            return op, changed
+
+        _, before = with_null(null_from)
+        op, after = with_null(null_to)
+        op.database_forwards(app_label, schema_editor, before, after)
+
+    def database_forwards(self, app_label, schema_editor, from_state, to_state):
+        if schema_editor.connection.vendor == "postgresql":
+            return super().database_forwards(app_label, schema_editor, from_state, to_state)
+        self._alter(app_label, schema_editor, from_state, False, True)
+
+    def database_backwards(self, app_label, schema_editor, from_state, to_state):
+        if schema_editor.connection.vendor == "postgresql":
+            return super().database_backwards(app_label, schema_editor, from_state, to_state)
+        self._alter(app_label, schema_editor, to_state, True, False)
+
+
 class Migration(migrations.Migration):
     dependencies = [
         ("appliances", "0003_install_protect"),
@@ -102,7 +132,7 @@ class Migration(migrations.Migration):
                 ),
             ],
             database_operations=[
-                migrations.RunSQL(
+                DropInstallNotNull(
                     sql='ALTER TABLE "appliances_appliance" ALTER COLUMN "install_id" DROP NOT NULL',
                     reverse_sql='ALTER TABLE "appliances_appliance" ALTER COLUMN "install_id" SET NOT NULL',
                 ),

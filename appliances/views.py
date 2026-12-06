@@ -14,6 +14,7 @@ from django.utils import timezone
 from django.views.decorators.debug import sensitive_post_parameters
 from django.views.decorators.http import require_POST
 
+from appliance_history.store import FenceUnavailable
 from bdh_sdk import appliances as ap
 from broker.models import AppInstall
 from hub_settings.views import _render, staff_page
@@ -611,8 +612,13 @@ def connect_page(request, key):
     status = 200
     if target is None:
         if wanted:
+            # Named from the hub's own records only (the install, else the catalog), never from the URL.
+            from broker import names
+
             gone = AppInstall.objects.filter(app_id=wanted).first()
-            ctx["error"] = (f"{_app_label(gone, wanted)} isn't installed any more. Nothing has changed."
+            label = (_install_name(gone) if gone is not None
+                     else names._clean(names._catalog_app(wanted, None).get("name")) or "That connector")
+            ctx["error"] = (f"{label} isn't installed any more. Nothing has changed."
                             + _nothing_suffix(appliance, current))
             status = 409
         elif not cands:
@@ -633,6 +639,9 @@ def connect_page(request, key):
         except leases.Busy:
             ctx["error"] = f"{ctx['target_name']} is updating. Nothing has changed. Try again in a minute."
             status = 409
+        except FenceUnavailable:
+            ctx["error"] = "Couldn't connect right now. Nothing has changed. Try again in a moment."
+            status = 503
         except connector.ConnectorError:
             return fetch_failed()
         except bindings.BindError as exc:
@@ -839,12 +848,12 @@ def mapping_page(request, key):
     errors = {}
     current = bindings.connector_of(appliance)
     removing = appliance.remove_requested_at is not None
-    spec, spec_error, pin = None, "", None
+    spec, spec_error, pin, served = None, "", None, []
     if current is not None and not removing:
         try:
             # The spec and exactly the connection it came from (binding, attempt, image): the stamp is
-            # built from that pin, never from a later read.
-            spec, pin = bindings.pinned_mapping_spec(appliance)
+            # built from that pin, never from a later read. ``served``: who answered (checked at the save).
+            spec, pin = bindings.pinned_mapping_spec(appliance, served=served)
         except connector.ConnectorError as exc:
             spec_error = str(exc)
     stamp = _mapping_stamp(appliance, spec, pin) if pin is not None else _mapping_stamp(appliance, None)
@@ -888,6 +897,7 @@ def mapping_page(request, key):
     secret = worker.secret_name(appliance.key)
     key_set = secret in vault.names(worker.VAULT_OWNER)
 
+    save_busy = False
     if request.method == "POST" and (stale or current is None or removing):
         pass  # refused before anything changed: the page says why and keeps what was typed
     elif request.method == "POST":
@@ -912,9 +922,11 @@ def mapping_page(request, key):
         if not errors:
             try:
                 key_set = _save_mapping(request, appliance, stamp, data, secret, key_set, host, port, instance,
-                                        device_id, roles, spec, pin)
+                                        device_id, roles, spec, pin, served)
             except bindings.Stale:
                 stale = True
+            except FenceUnavailable:
+                save_busy = True  # nothing changed: the page says to try again
             else:
                 transaction.on_commit(worker.nudge)
                 return redirect(reverse("appliances_mapping", args=[appliance.key]) + "?approved=1")
@@ -930,7 +942,9 @@ def mapping_page(request, key):
                    devices=[{"id": d.get("id"), "label": _device_label(d), "matches": n} for d, _e, n in devices],
                    device_id=device_id, roles=roles, host=host, port=port, key_set=key_set,
                    vault_ok=vault.available(), errors=errors, approved=request.GET.get("approved") == "1",
-                   type_title=_type_title(appliance.type), status=409 if stale else (400 if errors else 200),
+                   type_title=_type_title(appliance.type),
+                   status=409 if stale else (400 if errors else (503 if save_busy else 200)),
+                   save_busy=SAVE_BUSY if save_busy else "",
                    now=time.time(), read_by=_install_name(current) if current is not None else "",
                    no_connector=current is None, removing=removing, connect_url=connect_url, stale=stale,
                    stamp=stamp,
@@ -938,8 +952,11 @@ def mapping_page(request, key):
                               else ""))
 
 
+SAVE_BUSY = "Couldn't save right now. Try again in a moment."
+
+
 def _save_mapping(request, appliance, stamp, data, secret, key_set, host, port, instance, device_id, roles, spec,
-                  pin):
+                  pin, served=None):
     """Approve the mapping, only while the connector (and its image), the spec and the mapping version
     the form was opened against are still the ones in place (checked under the install, appliance and
     binding locks, in that order). The connection's recorded spec and sources follow the approved
@@ -947,22 +964,27 @@ def _save_mapping(request, appliance, stamp, data, secret, key_set, host, port, 
 
     Under the key's exclusive history fence (taken before the hub transaction, left after it commits):
     a heartbeat or report accepted under the old mapping version either committed before the save or
-    sees the new version and writes nothing (``appliance_history.store.exclusive``)."""
+    sees the new version and writes nothing (``appliance_history.store.exclusive``). Strict: when history
+    is configured and the fence can't be taken, nothing is saved (``FenceUnavailable``: the page says to
+    try again). Who answered the spec (``served``) must be the identity approved for the connector, under
+    its install row lock (``bindings.identity_ok``)."""
     from hub_settings import vault
 
     from . import bindings
 
-    with bindings.history_fence([appliance.key]), rules._lock, transaction.atomic():
+    with bindings.history_fence([appliance.key], strict=True), rules._lock, transaction.atomic():
         install_id = (bindings.Binding.objects.filter(appliance_id=appliance.pk, until__isnull=True)
                       .values_list("install_id", flat=True).first())
+        locked_install = None
         if install_id is not None:
-            AppInstall.objects.select_for_update().filter(pk=install_id).first()
+            locked_install = AppInstall.objects.select_for_update().filter(pk=install_id).first()
         locked = Appliance.objects.select_for_update().get(pk=appliance.pk)
         binding = bindings.Binding.objects.select_for_update().filter(appliance=locked, until__isnull=True).first()
         # The connection the spec was fetched from (the pin) must be the one in place now, under the locks.
         if (locked.remove_requested_at is not None or binding is None or binding.install_id != install_id
                 or pin is None or bindings.current_pin(locked) != pin
-                or _mapping_stamp(locked, spec, pin) != stamp or not bindings.live(binding.install, pin.image)):
+                or _mapping_stamp(locked, spec, pin) != stamp or not bindings.live(binding.install, pin.image)
+                or locked_install is None or not bindings.identity_ok(locked_install, served or [], need=True)):
             raise bindings.Stale()
         mapping = Mapping.objects.select_for_update().filter(appliance=locked).first() or Mapping(appliance=locked)
         if data.get("clear_key"):

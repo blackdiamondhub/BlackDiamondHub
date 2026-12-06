@@ -1,4 +1,5 @@
 """App tokens: derived from SECRET_KEY, so the hub stores only a generation."""
+import hashlib
 import hmac
 import secrets
 
@@ -83,6 +84,21 @@ def rotate(install):
 
 def token_for(install):
     return app_token(settings.SECRET_KEY, install.app_id, install.generation)
+
+
+def fingerprint(token):
+    """A one-way fingerprint of an app token, as the supervisor computes it for the container that
+    answered a dispatch (``bdh_supervisor.driver.token_fingerprint``): the hub compares the two without
+    the token leaving either side. "" for no token."""
+    if not token:
+        return ""
+    return hashlib.sha256(b"bdh-token-fp:" + token.encode()).hexdigest()[:32]
+
+
+def accepted_fingerprints(install):
+    """The fingerprints of the tokens ``install`` may run now (:func:`signing_tokens`: the current one,
+    and the one a pending change replaces), read from the row."""
+    return {fingerprint(token) for token, _generation in signing_tokens(install)}
 
 
 def previous_token(install):

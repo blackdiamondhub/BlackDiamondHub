@@ -438,7 +438,7 @@ class RefusalTests(LeftoverTestCase):
                 yield lease
 
         with patch("broker.leases.fence", fence), \
-                patch.object(supervisor, "get_app", side_effect=supervisor.NotFound("gone", 404)):
+                patch.object(supervisor, "get_app", side_effect=supervisor.NotFound("gone", 404, {"error": "app_not_found", "app": "hello"})):
             self.refused("busy", "Hello is being installed or updated, so its data wasn\u2019t deleted. "
                                  "Try again when it\u2019s finished.")
 

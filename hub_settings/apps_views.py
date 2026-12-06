@@ -973,19 +973,22 @@ def _appliances_note(app, chosen, outcome, names):
     return text, True
 
 
-def _uninstall_failed_note(app, exc):
-    """The Manage note when an uninstall failed after its appliances lost their connector: (text, link
-    text). Plain words; the reason from the app manager goes to the log, not the page."""
-    n = len(exc.appliances)
-    them = "it" if n == 1 else "them"
-    subject = "Your appliance was" if n == 1 else "Your appliances were"
+def _uninstall_failed_note(app, exc, names=None):
+    """The Manage note when an uninstall failed after its appliances lost their connector (UX spec I):
+    (text, link text), amber. ``names`` maps the keys in ``exc.appliances`` to the names the page
+    showed. Plain words; the reason from the app manager goes to the log, not the page."""
+    names = names or {}
+    keys = list(exc.appliances or ())
+    n = len(keys)
+    who = _names_and([names.get(k) or k for k in keys]) if keys else "Its appliances"
+    one = n == 1
+    them = "it" if one else "them"
     if exc.waiting:
-        return (f"Couldn't confirm that {app} was uninstalled. {subject} kept but "
-                f"{'isn' if n == 1 else 'aren'}’t being monitored. The hub finishes the removal you "
-                f"chose once it knows {app} is gone, or keeps {them} if it isn’t.",
-                "See Connectors ›")
-    return (f"Couldn’t uninstall {app}. {subject} kept but {'isn' if n == 1 else 'aren'}’t being "
-            "monitored.", f"Connect {them} again ›")
+        return (f"Couldn’t confirm that {app} was uninstalled. {who} {'has' if one else 'have'} no connector "
+                f"now. The hub finishes the removal you chose once it knows {app} is gone, or keeps {them} "
+                "if it isn’t.", "See Connectors ›")
+    return (f"Couldn’t uninstall {app}. {who} {'was' if one else 'were'} kept but {'has' if one else 'have'} "
+            "no connector now.", f"Connect {them} ›")
 
 
 @staff_page
@@ -1024,12 +1027,13 @@ def manage_uninstall(request, app_id):
         return _back(app_id)
     except services.UninstallFailed as exc:
         # Its appliances were settled before the delete: say plainly they aren't monitored now.
-        text, link_text = _uninstall_failed_note(app, exc)
+        text, link_text = _uninstall_failed_note(app, exc, names)
         link = reverse("appliances_connectors") + "#no-connector"
         log.warning("couldn't uninstall %s: %s", app_id, exc)
         if as_json:
-            return JsonResponse({"ok": False, "error": text, "link": link, "link_text": link_text}, status=502)
-        messages.error(request, format_html('{} <a class="ap-msg-link" href="{}">{}</a>', text, link, link_text))
+            return JsonResponse({"ok": False, "error": text, "tone": "warn", "link": link, "link_text": link_text},
+                                status=502)
+        messages.warning(request, format_html('{} <a class="ap-msg-link" href="{}">{}</a>', text, link, link_text))
         return _back(app_id)
     except (services.ServiceError, supervisor.SupervisorError) as exc:
         text = f"Couldn't uninstall: {exc}"

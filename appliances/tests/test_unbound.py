@@ -16,7 +16,7 @@ from broker import services
 from broker.models import AppInstall
 from hub_settings.test_apps import uninstall_form
 
-from .base import SPEC, appliance, approved_mapping, connector_install, mapping_stamp
+from .base import SPEC, appliance, approved_mapping, connector_install, mapping_stamp, supervisor_runs_admitted
 
 IMAGE = "ghcr.io/blackdiamondhub/econet@sha256:" + "a" * 64
 IMAGE_B = "ghcr.io/blackdiamondhub/econet@sha256:" + "b" * 64
@@ -33,6 +33,8 @@ def visible_text(html):
 
 
 class _Admin:
+    databases = {"default", "history"}  # connect and a mapping save take the history fence strictly
+
     def setup(self):
         from hub_settings import vault
 
@@ -40,7 +42,7 @@ class _Admin:
 
         vault.set_provider(vault.StaticKeyProvider(("k1", KEY)))
         self.addCleanup(vault.set_provider, None)
-        for target, value in (("appliances.connector.mapping", ap.MappingSpec.from_dict(SPEC)),
+        for target, value in (
                               ("bdh_sdk.ha.get_registry", REGISTRY),
                               ("hub_settings.ha.instances", [{"id": "ha", "name": "Home Assistant"}]),
                               ("hub_settings.ha.default_id", "ha"),
@@ -54,6 +56,9 @@ class _Admin:
         self.install = connector_install()
         AppInstall.objects.filter(pk=self.install.pk).update(runtime=AppInstall.CONTAINER, manifest_image=IMAGE, admitted_image=IMAGE)
         self.install.refresh_from_db()
+        # The supervisor runs the admitted build and answers the spec through dispatch (who answered
+        # is recorded: a container answer with no record is never committed).
+        self.asked = supervisor_runs_admitted(self)
         self.heater = appliance(self.install)
         self.mapping = approved_mapping(self.heater)
 
@@ -167,8 +172,8 @@ class StaleRefusalTests(_Admin, TestCase):
                 stamp = mapping_stamp("heater")
                 version = Mapping.objects.get().version
 
-                def racing(appliance, fetch=None, change=change):
-                    out = real(appliance, fetch)
+                def racing(appliance, fetch=None, served=None, change=change):
+                    out = real(appliance, fetch, served=served)
                     if change == "rebuild":  # a same-attempt race: the install was redone meanwhile
                         AppInstall.objects.filter(pk=self.install.pk).update(install_attempt=uuid.uuid4())
                     elif change == "image":
@@ -254,6 +259,41 @@ class ConnectFlowTests(_Admin, TestCase):
         self.assertContains(response, "Not connected: something changed since you opened this page.", status_code=409)
         self.assertIsNone(bindings.active(self.heater))
 
+    def test_refusals_where_nothing_changed_use_the_neutral_note(self):
+        """UX spec I: "is updating" and "isn't installed any more" are ⓘ notes; only "didn't answer"
+        (which offers Try again) is red."""
+        from appliances import connector
+        from broker import leases
+
+        info = '<div class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> '
+        page = self.client.get(reverse("appliances_connect", args=["heater"]))
+        token = page.context["token"]
+        lease = leases.acquire("econet", "update")
+        try:
+            r = self.client.post(reverse("appliances_connect", args=["heater"]), {"to": "econet", "token": token})
+        finally:
+            lease.release()
+        self.assertContains(r, info + "EcoNet is updating. Nothing has changed.", status_code=409)
+        self.assertNotContains(r, "hst-note bad", status_code=409)
+        r = self.client.get(reverse("appliances_connect", args=["heater"]) + "?to=gone_app")
+        self.assertContains(r, info + "That connector isn&#x27;t installed any more.", status_code=409)
+        self.assertNotContains(r, "hst-note bad", status_code=409)
+        with mock.patch("appliances.connector.mapping", side_effect=connector.ConnectorError("down")):
+            r = self.client.get(reverse("appliances_connect", args=["heater"]) + "?to=econet")
+        self.assertContains(r, '<div class="hst-note bad" role="alert">', status_code=502)
+        self.assertContains(r, "Try again", status_code=502)
+
+    def test_a_connect_that_cant_take_the_history_fence_changes_nothing(self):
+        from appliance_history.store import FenceUnavailable
+
+        page = self.client.get(reverse("appliances_connect", args=["heater"]))
+        token = page.context["token"]
+        with mock.patch.object(bindings, "history_fence", side_effect=FenceUnavailable("busy")):
+            r = self.client.post(reverse("appliances_connect", args=["heater"]), {"to": "econet", "token": token})
+        self.assertContains(r, '<div class="hst-note info" role="status"><i class="fas fa-circle-info" '
+                               'aria-hidden="true"></i> Couldn&#x27;t connect right now. Nothing has changed. '
+                               'Try again in a moment.', status_code=503)
+        self.assertIsNone(bindings.active(self.heater))
 
 class ApprovalStampTests(_Admin, TestCase):
     """The mapping form is bound to the connector's image and spec it was opened against."""
@@ -285,6 +325,18 @@ class ApprovalStampTests(_Admin, TestCase):
         AppInstall.objects.filter(pk=self.install.pk).update(manifest_image=IMAGE_B)  # not admitted yet
         self.assertEqual(self.save(stamp).status_code, 409)
 
+    def test_a_save_that_cant_take_the_history_fence_is_refused_with_a_neutral_note(self):
+        from appliance_history.store import FenceUnavailable
+        from appliances import views
+
+        stamp = mapping_stamp("heater")
+        with mock.patch.object(bindings, "history_fence", side_effect=FenceUnavailable("busy")):
+            r = self.save(stamp)
+        self.assertEqual(r.status_code, 503)
+        self.assertContains(r, '<div class="hst-note info" role="status"><i class="fas fa-circle-info" '
+                               'aria-hidden="true"></i> ' + views.SAVE_BUSY.replace("'", "&#x27;"), status_code=503)
+        self.assertEqual(views.SAVE_BUSY, "Couldn't save right now. Try again in a moment.")
+        self.assertEqual(Mapping.objects.get().version, 1)
     def test_a_save_records_the_spec_and_sources_on_the_connector(self):
         Binding.objects.update(spec_digest="old", sources={})
         r = self.save(mapping_stamp("heater"))

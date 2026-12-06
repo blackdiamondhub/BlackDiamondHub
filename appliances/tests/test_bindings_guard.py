@@ -339,6 +339,127 @@ def _computed(value):
                for n in ast.walk(value) if not isinstance(n, ast.Name))
 
 
+KEY_LOOKUPS = {"key", "appliance_key", "key__in", "appliance_key__in"}
+
+
+def _chain_kwargs(call):
+    """Keyword names anywhere in a call chain like ``M.objects.filter(key=k).exclude(...).delete()``."""
+    names, node = set(), call.func.value if isinstance(call.func, ast.Attribute) else None
+    while isinstance(node, (ast.Call, ast.Attribute)):
+        if isinstance(node, ast.Call):
+            names |= {kw.arg for kw in node.keywords if kw.arg}
+            node = node.func
+        else:
+            node = node.value
+    return names
+
+
+def scan_key_purges(source, path="<snippet>"):
+    """Deletes scoped by an appliance KEY (reusable: a replacement may hold it) outside
+    ``appliance_history.store.forget``, and ``store.forget`` calls that don't pass ``still=`` (the check,
+    inside the purge fence, that the removal it was started for still holds)."""
+    tree = ast.parse(source)
+    inside_forget = set()
+    for fn in ast.walk(tree):
+        if isinstance(fn, ast.FunctionDef) and fn.name == "forget":
+            inside_forget |= {id(n) for n in ast.walk(fn)}
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr == "delete" and _chain_kwargs(node) & KEY_LOOKUPS and id(node) not in inside_forget:
+            found.append(f"{path}:{node.lineno}: a delete by appliance key")
+        owner = node.func.value
+        if node.func.attr == "forget" and isinstance(owner, ast.Name) and owner.id == "store" and \
+                not any(kw.arg == "still" for kw in node.keywords):
+            found.append(f"{path}:{node.lineno}: store.forget() without still=")
+    return found
+
+
+class KeyPurgeGuardTests(SimpleTestCase):
+    """The class of bug: a purge that names the appliance by its reusable key acts on whoever holds the
+    key when it runs, which may be a replacement. Only ``store.forget`` deletes by key, and only under its
+    exclusive fence after ``still()`` confirmed the same removal (same pk, same confirmed generation)."""
+
+    def test_no_code_deletes_by_appliance_key_outside_the_fenced_purge(self):
+        found = []
+        for base in ("appliances", "appliance_history"):
+            for p in (ROOT / base).rglob("*.py"):
+                rel = p.relative_to(ROOT).as_posix()
+                if "/tests/" in f"/{rel}" or "/migrations/" in f"/{rel}" or p.name.startswith("test_"):
+                    continue
+                found += scan_key_purges(p.read_text(encoding="utf-8"), rel)
+        self.assertEqual(found, [], "\n".join(found))
+
+    def test_the_key_purge_guard_catches_each_form(self):
+        for snippet in ("Series.objects.filter(appliance_key=k).delete()",
+                        "Appliance.objects.filter(key=k).delete()",
+                        "Event.objects.filter(appliance_key__in=ks).exclude(kind='x').delete()",
+                        "store.forget(key)",
+                        "store.forget(key, appliance_pk=pk)"):
+            with self.subTest(snippet):
+                self.assertTrue(scan_key_purges(snippet), snippet)
+
+    def test_the_key_purge_guard_allows_the_fenced_forms(self):
+        for snippet in ("def forget(k):\n    Series.objects.filter(appliance_key=k).delete()",
+                        "Appliance.objects.filter(pk=pk).delete()",
+                        "store.forget(key, still=still, appliance_pk=pk)",
+                        "locked.delete()"):
+            with self.subTest(snippet):
+                self.assertEqual(scan_key_purges(snippet), [], snippet)
+
+
+def _names_notfound(node):
+    """Whether an ``except`` clause's type names the supervisor's ``NotFound`` (alone or in a tuple)."""
+    types = node.elts if isinstance(node, ast.Tuple) else [node]
+    return any((isinstance(t, ast.Attribute) and t.attr == "NotFound")
+               or (isinstance(t, ast.Name) and t.id == "NotFound") for t in types)
+
+
+def scan_absence(source, path="<snippet>"):
+    """``except ...NotFound`` handlers that may treat any 404 as "the app is gone": they must ask
+    ``app_gone`` (the explicit body naming the app) or only re-raise."""
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.ExceptHandler) or node.type is None or not _names_notfound(node.type):
+            continue
+        if isinstance(node.type, ast.Tuple):
+            found.append(f"{path}:{node.lineno}: NotFound caught together with other errors")
+            continue
+        asks = any(isinstance(n, ast.Attribute) and n.attr == "app_gone" or
+                   isinstance(n, ast.Name) and n.id == "app_gone" for n in ast.walk(node))
+        only_raises = len(node.body) == 1 and isinstance(node.body[0], ast.Raise)
+        if not (asks or only_raises):
+            found.append(f"{path}:{node.lineno}: NotFound handled without app_gone()")
+    return found
+
+
+class AbsenceGuardTests(SimpleTestCase):
+    """The class of bug: a 404 from a missing route or an older supervisor read as "the app is gone".
+    Only the configured supervisor's explicit ``{"error": "app_not_found", "app": <id>}`` confirms it."""
+
+    def test_every_notfound_handler_asks_app_gone(self):
+        found = []
+        for rel, p in _python_files():
+            if "/tests/" in f"/{rel}" or p.name.startswith("test"):
+                continue
+            found += scan_absence(p.read_text(encoding="utf-8"), rel)
+        self.assertEqual(found, [], "\n".join(found))
+
+    def test_the_absence_guard_catches_each_form(self):
+        for snippet in ("try:\n    f()\nexcept supervisor.NotFound:\n    return GONE",
+                        "try:\n    f()\nexcept (supervisor.NotFound, supervisor.SupervisorDisabled):\n    return False",
+                        "try:\n    f()\nexcept NotFound as e:\n    log(e)\n    confirm()"):
+            with self.subTest(snippet):
+                self.assertTrue(scan_absence(snippet), snippet)
+
+    def test_the_absence_guard_allows_the_checked_forms(self):
+        for snippet in ("try:\n    f()\nexcept supervisor.NotFound as e:\n    if e.app_gone(a):\n        x()",
+                        "try:\n    f()\nexcept supervisor.NotFound:\n    raise OpError('not_found', 'x')"):
+            with self.subTest(snippet):
+                self.assertEqual(scan_absence(snippet), [], snippet)
+
+
 class ShapeTests(TestCase):
     def test_the_old_relation_is_gone_from_the_models(self):
         from appliances.models import Appliance

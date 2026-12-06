@@ -163,7 +163,12 @@ def resolve_prepared(pks=None):
                     continue
                 try:
                     supervisor.get_app(app_id)
-                except supervisor.NotFound:
+                except supervisor.NotFound as exc:
+                    if not exc.app_gone(app_id):
+                        # A 404 that doesn't name the app: unconfirmed, so kept (no connector).
+                        log.info("appliances: %s: kept, the app manager's 404 didn't name %s", a.key, app_id)
+                        cancelled += cancel_prepared([a.pk])
+                        continue
                     if row is not None:
                         keys = list(bindings.bound_to(row).values_list("key", flat=True))
                         with bindings.history_fence(keys), leases.fence():
@@ -193,25 +198,34 @@ def _finish(pk):
 
     from .models import Mapping
 
-    key = Appliance.objects.filter(pk=pk).values_list("key", flat=True).first()
-    if key is None:
+    row = (Appliance.objects.filter(pk=pk, remove_requested_at__isnull=False, remove_confirmed_at__isnull=False)
+           .values_list("key", "remove_confirmed_at").first())
+    if row is None:
         with _tries_lock:
             _tries.pop(pk, None)
         return False
-    if not Appliance.objects.filter(pk=pk, remove_requested_at__isnull=False,
-                                    remove_confirmed_at__isnull=False).exists():
-        with _tries_lock:
-            _tries.pop(pk, None)
-        return False
+    key, generation = row
+
+    def still():
+        # Inside the key's exclusive history fence: the same row (pk), the same key, the same confirmed
+        # removal (its confirmation time is the generation). Another finisher that removed it first, or
+        # a replacement that took the key since, makes this False and nothing is purged.
+        return Appliance.objects.filter(pk=pk, key=key, remove_requested_at__isnull=False,
+                                        remove_confirmed_at=generation).exists()
+
     # 1. Its history, committed on its own (store.forget: under the key's exclusive fence, and never
     #    inside another transaction). Writers in every process see the committed intent and write
     #    nothing more for it. Until this has committed the row stays, and with it the key: a new
     #    appliance can't take the key while old history under it may still exist.
     try:
-        store.forget(key)
+        purged = store.forget(key, still=still, appliance_pk=pk)
     except Exception as exc:  # noqa: BLE001
         log.warning("appliances: removing %s: history didn't answer: %s", key, exc)
         raise NotRemoved(HISTORY_FAILED, key) from exc
+    if not purged:  # another finisher got there first: nothing of a replacement is touched
+        with _tries_lock:
+            _tries.pop(pk, None)
+        return False
     # 2. The row (mapping, values, incidents, deliveries cascade) and its ESPHome key: the key is free.
     with transaction.atomic():
         locked = (Appliance.objects.select_for_update()
@@ -220,6 +234,16 @@ def _finish(pk):
             with _tries_lock:
                 _tries.pop(pk, None)
             return False
+        # The cascade deletes deliveries before bindings (dependency order); take every row it will
+        # delete first, in the global lock order (binding, mapping, incident, delivery), so it can't
+        # deadlock with an unbind or a send that locks them in that order.
+        from .models import Binding, Delivery, Incident
+
+        list(Binding.objects.select_for_update().filter(appliance_id=pk).order_by("pk").values_list("pk", flat=True))
+        list(Mapping.objects.select_for_update().filter(appliance_id=pk).values_list("pk", flat=True))
+        list(Incident.objects.select_for_update().filter(appliance_id=pk).order_by("pk").values_list("pk", flat=True))
+        list(Delivery.objects.select_for_update().filter(incident__appliance_id=pk).order_by("pk")
+             .values_list("pk", flat=True))
         try:
             secret = Mapping.objects.filter(appliance_id=pk).values_list("esphome_key_secret", flat=True).first()
             if secret:

@@ -26,6 +26,8 @@ REGISTRY = {
 
 
 class PagesTests(TestCase):
+    databases = {"default", "history"}  # a mapping save takes the history fence; no fence, no save
+
     def setUp(self):
         vault.set_provider(vault.StaticKeyProvider(("k1", KEY)))
         self.addCleanup(vault.set_provider, None)
@@ -106,6 +108,9 @@ class PagesTests(TestCase):
         finally:
             lease.release()
         self.assertContains(r, "EcoNet is updating. Nothing has changed. Try again in a minute.", status_code=409)
+        # Nothing changed: the neutral note, not a warning (UX spec I).
+        self.assertContains(r, '<div class="hst-note info" role="status"><i class="fas fa-circle-info" '
+                               'aria-hidden="true"></i> EcoNet is updating.', status_code=409)
         self.assertFalse(Appliance.objects.exists())
 
     def test_add_after_the_connector_was_uninstalled_meanwhile_changes_nothing(self):
@@ -142,6 +147,8 @@ class PagesTests(TestCase):
             r = self.client.post(reverse("appliances_new", args=["econet"]),
                                  {"name": "Water heater", "type": "water_heater/1"})
         self.assertContains(r, "Nothing has changed.", status_code=409)
+        self.assertContains(r, '<div class="hst-note info" role="status"><i class="fas fa-circle-info" '
+                               'aria-hidden="true"></i> EcoNet can', status_code=409)
         self.assertFalse(Appliance.objects.exists())
 
     def test_a_stale_add_page_after_an_uninstall_or_an_update_says_why(self):

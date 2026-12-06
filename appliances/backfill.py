@@ -66,22 +66,48 @@ def _decode(appliance, snapshot, tag):
     # Pinned to the connector (and the image) the run started with (run() sets them), never whatever
     # reads it later.
     held = getattr(appliance, "_backfill_ticket", None)
-    return connector.decode(appliance, snapshot, key=_replay_key(appliance, tag),
-                            install=getattr(appliance, "_backfill_install", None),
-                            image=held.image if held is not None else connector.ANY)
+    with connector.answered_by() as served:
+        try:
+            return connector.decode(appliance, snapshot, key=_replay_key(appliance, tag),
+                                    install=getattr(appliance, "_backfill_install", None),
+                                    image=held.image if held is not None else connector.ANY)
+        finally:
+            _answers(appliance).update(served)
+
+
+def _answers(appliance):
+    """Who answered every decode of this run (``connector.answered_by``): a write is committed only while
+    all of them are the identity approved for the connector, since anything written may derive from any
+    earlier answer (a held value's heartbeats)."""
+    out = getattr(appliance, "_backfill_served", None)
+    if out is None:
+        out = appliance._backfill_served = set()
+    return out
 
 
 def _fenced(appliance, write):
     """Run ``write`` (direct history writes) only while the run's ticket still holds (its connector,
-    install and mapping version), checked under the history fence that removals delete under
-    (``appliance_history.store.fenced``), so it works across processes."""
+    install and mapping version) and every answer it used came from the identity approved for that
+    connector, checked under the history fence that removals delete under
+    (``appliance_history.store.fenced``), so it works across processes, and under the binding's row lock
+    (``bindings.served_ok``), held in a hub transaction around the history one until that committed.
+    Lock order: history fence, then hub rows (as every unbind, Keep, rebind and admission takes them), so
+    a change of the binding, the mapping or the connector's identity either committed before the check
+    (nothing is written) or waits for this write's commit."""
     from . import bindings
 
     held = getattr(appliance, "_backfill_ticket", None)
     if held is None:
         raise BackfillError(f"{appliance.key}: no ticket")  # run() always sets one
-    if not store.fenced(appliance.key, lambda: bindings.still(held), write):
-        raise BackfillError(f"{appliance.key}: stopped: its connector or mapping changed")
+    served = _answers(appliance)
+
+    def still():
+        return bindings.served_ok(held.binding, list(served)) and bindings.still(held)
+
+    with transaction.atomic():
+        ok = store.fenced(appliance.key, still, write)
+    if not ok:
+        raise BackfillError(f"{appliance.key}: stopped: its connector, its mapping or who answers for it changed")
 
 
 def _ws(instance, message, retries=1):
@@ -349,6 +375,7 @@ def run(appliance, days=DEFAULT_DAYS, stats=True, now=None, log_line=None):
     if held.image is None:
         raise BackfillError(f"{appliance.key}: its connector's running image isn't admitted yet; try again later")
     appliance._backfill_install, appliance._backfill_ticket = install, held
+    appliance._backfill_served = set()
     mapping = Mapping.objects.filter(appliance_id=appliance.pk).first()
     if mapping is None or mapping.approved_at is None or not mapping.version:
         raise BackfillError(f"{appliance.key} has no approved mapping")

@@ -236,12 +236,27 @@ class HoldCancelTests(SeleniumTestCase):
 
     def case_connectors(self):
         from appliances.models import Appliance
-        from appliances.tests.base import appliance, connector_install
+        from appliances.tests.base import appliance, connector_install, supervisor_runs_admitted
 
+        supervisor_runs_admitted(self)
         appliance(connector_install(app_id="hold_connector"), key="hold-heater", name="Hold heater")
         self.patch("appliances.remove.remove", side_effect=lambda a: a.delete())
-        return (reverse("appliances_connectors"), ".ap-del [data-bdh-hold]",
+        return (reverse("appliances_connectors"), "#connector-hold_connector .ap-del [data-bdh-hold]",
                 lambda: not Appliance.objects.filter(key="hold-heater").exists())
+
+    def case_connectors_no_connector(self):
+        # The "No connector" card's Remove: an appliance whose connector was uninstalled (Keep).
+        from appliances import bindings
+        from appliances.models import Appliance, Binding
+        from appliances.tests.base import appliance, connector_install, supervisor_runs_admitted
+
+        supervisor_runs_admitted(self)
+        install = connector_install(app_id="hold_gone")
+        appliance(install, key="hold-loose", name="Loose heater")
+        bindings.unbind_all(install, Binding.UNINSTALL)
+        self.patch("appliances.remove.remove", side_effect=lambda a: a.delete())
+        return (reverse("appliances_connectors"), "#no-connector .ap-del [data-bdh-hold]",
+                lambda: not Appliance.objects.filter(key="hold-loose").exists())
 
     def case_home_assistant(self):
         from hub_settings.models import HAInstance

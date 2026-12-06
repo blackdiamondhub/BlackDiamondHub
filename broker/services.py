@@ -1180,8 +1180,13 @@ def _settle_prepared(app_id, pks, exc):
         return KEPT
     try:
         supervisor.get_app(app_id)
-    except supervisor.NotFound:
-        return GONE
+    except supervisor.NotFound as again:
+        if again.app_gone(app_id):
+            return GONE
+        # A 404 that doesn't name the app (an older supervisor, a missing route): unconfirmed. Kept.
+        log.warning("%s: uninstall outcome unconfirmed (%s); its appliances are kept", app_id, again)
+        remove.cancel_prepared(pks)
+        return KEPT
     except supervisor.SupervisorError as again:
         log.warning("%s: uninstall outcome unknown (%s); its appliance removals wait", app_id, again)
         return WAITING
@@ -1249,8 +1254,11 @@ def _uninstall(app_id, record, purge, appliances=KEEP, expect=EXPECT_ANY, settle
         # With no record it may still be a container the supervisor knows of.
         try:
             result = supervisor.delete_app(app_id, purge_data=purge)
-        except supervisor.NotFound:
-            # Only the configured supervisor saying it doesn't know the app means it is gone.
+        except supervisor.NotFound as exc:
+            # Only the configured supervisor saying it doesn't know THIS app means it is gone; any other
+            # 404 (an older supervisor, a missing route) confirms nothing, so nothing local is deleted.
+            if not exc.app_gone(app_id):
+                raise
             if record is None:
                 raise ServiceError(f"{app_id} isn't installed") from None
         except supervisor.SupervisorDisabled:
@@ -1567,8 +1575,9 @@ def rotate_token(app_id):
         record = AppInstall.objects.get(app_id=app_id)
         if not record.is_container:
             with leases.fence():
-                # The row lock serialises this writer of the row; the draw is recorded as issued.
-                record = AppInstall.objects.select_for_update().get(pk=record.pk)
+                # The row lock serialises this writer of the row; the draw is recorded as issued. The app's
+                # bindings are locked too: the token is part of its approved identity (lock_identity).
+                record = _lock_identity(record.pk)
                 old, record.generation = tokens.rotate(record)
                 record.save(update_fields=["generation", "updated"])
             return record
@@ -1581,7 +1590,7 @@ def rotate_token(app_id):
         if caps != supervisor.NEW:
             raise supervisor.SupervisorUnavailable("the supervisor can't be asked; the token wasn't changed")
         with leases.fence():
-            record = AppInstall.objects.select_for_update().get(pk=record.pk)
+            record = _lock_identity(record.pk)
             old, new = tokens.rotate(record)
             record.generation, record.settings_pending, record.previous_generation = new, True, old
             record.save(update_fields=["generation", "settings_pending", "previous_generation", "updated"])
@@ -1616,7 +1625,19 @@ def _put_back_generation(record, old):
     drawn, so it is never given out again."""
     record.generation, record.settings_pending, record.previous_generation = old, False, None
     with leases.fence():
+        _lock_identity(record.pk)
         record.save(update_fields=["generation", "settings_pending", "previous_generation", "updated"])
+
+
+def _lock_identity(pk):
+    """Lock install ``pk``, then its active appliance bindings, before its token changes: the token is part
+    of the identity a connector's answers are committed against (``appliances.bindings.lock_identity``)."""
+    from appliances.bindings import lock_identity
+
+    row = lock_identity(pk)
+    if row is None:
+        raise AppInstall.DoesNotExist(f"install {pk} is gone")
+    return row
 
 
 def set_auto_update(app_id, on, *, by=""):

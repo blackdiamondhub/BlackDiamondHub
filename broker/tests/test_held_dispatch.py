@@ -32,6 +32,7 @@ SPEC = {"integration": "econet", "device_model": "x",
 
 @override_settings(**SUPERVISOR)
 class HeldImageTests(RebuildTestCase):
+    databases = {"default", "history"}  # a connect takes the history fence strictly
     def setUp(self):
         super().setUp()
         m = manifest(id="hello", version="1.0.0", kind="connector", appliance_types=[TYPE], tiles=[], hooks=[],
@@ -245,9 +246,9 @@ class HeldImageTests(RebuildTestCase):
 
         real_fence = bindings.history_fence
 
-        def swap_then_fence(keys):
+        def swap_then_fence(keys, **k):
             self.swap()  # after the spec came back and was rechecked, before the connection is stored
-            return real_fence(keys)
+            return real_fence(keys, **k)
 
         with patch.object(bindings, "history_fence", side_effect=swap_then_fence), \
                 self.assertRaises(bindings.BindError) as caught:

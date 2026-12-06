@@ -205,9 +205,9 @@ document.addEventListener('DOMContentLoaded', function () {
         err.hidden = !text;
         err.className = 'hst-note ' + (tone || 'bad');
         err.setAttribute('role', tone === 'warn' || tone === 'info' ? 'status' : 'alert');
-        if (tone === 'info' && text) {
+        if ((tone === 'info' || tone === 'warn') && text) {
             var i = document.createElement('i');
-            i.className = 'fas fa-circle-info'; i.setAttribute('aria-hidden', 'true');
+            i.className = 'fas ' + (tone === 'info' ? 'fa-circle-info' : 'fa-circle-exclamation'); i.setAttribute('aria-hidden', 'true');
             err.insertBefore(document.createTextNode(' '), err.firstChild);
             err.insertBefore(i, err.firstChild);
         }
@@ -266,7 +266,7 @@ document.addEventListener('DOMContentLoaded', function () {
                     return 'idle';
                 }
                 if (d && d.ok === false) {  // the hub said no: the box is back with the button
-                    note(d.error || '');
+                    note(d.error || '', d.tone === 'warn' ? 'warn' : 'bad');
                     if (d.link && d.error) {  // its appliances have no connector now: where to connect them
                         var a = document.createElement('a');
                         a.className = 'ap-msg-link'; a.href = d.link; a.textContent = d.link_text || 'Connectors';

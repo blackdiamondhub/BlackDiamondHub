@@ -14,7 +14,7 @@ from broker import catalog, services
 from broker.models import AppInstall, AuditEntry
 from broker.tests.base import make_install, manifest
 
-from .base import SPEC, TYPE, appliance, approved_mapping, connector_install
+from .base import SPEC, TYPE, appliance, approved_mapping, connector_install, supervisor_runs_admitted
 
 DIGEST_A = "ghcr.io/blackdiamondhub/econet@sha256:" + "a" * 64
 DIGEST_B = "ghcr.io/blackdiamondhub/econet@sha256:" + "b" * 64
@@ -139,13 +139,13 @@ class UnbindTests(TestCase):
 class ReconnectTests(TestCase):
     """Only a reinstall of the same catalog app from the same verified publisher reconnects by itself."""
 
+    databases = {"default", "history"}
+
     def setUp(self):
         patcher = mock.patch("appliances.worker.nudge")
         patcher.start()
         self.addCleanup(patcher.stop)
-        patcher = mock.patch("appliances.connector.mapping", return_value=SPEC)  # what the new image answers
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        supervisor_runs_admitted(self)  # the new image answers SPEC
         self.first = container_connector()
         self.heater = appliance(self.first)
         self.assertEqual(bindings.active(self.heater).publisher, "blackdiamondhub")
@@ -198,6 +198,8 @@ class ReconnectTests(TestCase):
 
 class StageAndAdmitTests(TestCase):
     """Every image-replacing path: a publisher change ends the bindings before the new image is asked
+
+    databases = {"default", "history"}
     for (``stage_image``), and the hub talks to a replaced image only once it admitted the image that
     actually runs (``admit_running``), with the publisher the catalog lists for that very build."""
 
@@ -205,6 +207,7 @@ class StageAndAdmitTests(TestCase):
         patcher = mock.patch("appliances.worker.nudge")
         patcher.start()
         self.addCleanup(patcher.stop)
+        supervisor_runs_admitted(self, answer_mapping=False)
         self.install = container_connector()
         self.heater = appliance(self.install)
 
@@ -316,13 +319,17 @@ class StageAndAdmitTests(TestCase):
         self.assertEqual([i.app_id for i in bindings.candidates(self.heater)], ["econet"])
         self.assertNotIn(plain.app_id, [i.app_id for i in bindings.candidates(self.heater)])
 
+
 class BindTests(TestCase):
     """An admin connects an appliance with no connector, or moves it to another connector."""
+
+    databases = {"default", "history"}
 
     def setUp(self):
         patcher = mock.patch("appliances.worker.nudge")
         patcher.start()
         self.addCleanup(patcher.stop)
+        supervisor_runs_admitted(self)
         self.admin = get_user_model().objects.create_user("admin", is_staff=True)
         self.old = connector_install()
         self.heater = appliance(self.old)

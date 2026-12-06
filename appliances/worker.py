@@ -571,8 +571,9 @@ class Runner:
             install = AppInstall.objects.filter(pk=self.install_id).first() if self.install_id else None
             if install is None:
                 raise apply.Stale(f"{self.appliance_key}: its connector is gone")
-            decoded = connector.decode(appliance, snapshot, install=install, image=self.ticket.image)
-            apply.apply(appliance, decoded, source, ticket=self.ticket)
+            with connector.answered_by() as served:
+                decoded = connector.decode(appliance, snapshot, install=install, image=self.ticket.image)
+            apply.apply(appliance, decoded, source, ticket=self.ticket, served=served)
             if self.error.startswith("connector"):
                 self.error = ""
         except apply.Stale as exc:

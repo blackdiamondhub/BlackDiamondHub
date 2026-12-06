@@ -74,7 +74,7 @@ class FakeSupervisor:
             self.apps[app_id] = body
             return httpx.Response(202, json=self.view(app_id))
         if app_id not in self.apps:
-            return httpx.Response(404, json={"detail": f"unknown app {app_id}"})
+            return httpx.Response(404, json={"error": "app_not_found", "app": app_id, "detail": f"unknown app {app_id}"})
         if method == "DELETE":
             del self.apps[app_id]
             return httpx.Response(200, json={"deleted": app_id,

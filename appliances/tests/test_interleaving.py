@@ -196,6 +196,9 @@ def recording(test):
 
 
 class _Fixture:
+    # Connect, reconnect and a mapping save take the history fence strictly (refused if it can't be taken).
+    databases = {"default", "history"}
+
     def setup(self):
         patcher = mock.patch("appliances.worker.nudge")
         patcher.start()
@@ -515,8 +518,8 @@ class ThreadTests(_Fixture, TransactionTestCase):
         paused, go = threading.Event(), threading.Event()
         real = apply._lock
 
-        def slow_lock(pk, ticket):
-            out = real(pk, ticket)
+        def slow_lock(*a, **k):
+            out = real(*a, **k)
             paused.set()
             go.wait(WAIT)
             return out
@@ -765,6 +768,43 @@ class HistoryBoundaryTests(ThreadTests):
     def test_a_flush_paused_after_its_check_finishes_before_a_mapping_save(self):
         self._paused(self.save_mapping)
 
+    def test_a_mapping_save_that_cant_take_the_fence_is_refused_and_changes_nothing(self):
+        """A writer holds the shared fence on another connection; the save can't take the exclusive one in
+        time: refused (``FenceUnavailable``, the page says to try again), nothing saved. Once the writer is
+        done the same save goes through."""
+        from appliances.models import Mapping
+
+        version = Mapping.objects.get(appliance=self.heater).version
+        holding, done = threading.Event(), threading.Event()
+
+        def writer():
+            from django.db import connections
+
+            with transaction.atomic(using="history"), connections["history"].cursor() as c:
+                c.execute("SELECT pg_advisory_xact_lock_shared(%s, hashtext(%s))", [store.FENCE_CLASS, "heater"])
+                holding.set()
+                done.wait(WAIT)
+            connections["history"].close()
+
+        threads, errors, _ = self.run_threads(writer)
+        self.assertTrue(holding.wait(WAIT))
+        try:
+            with mock.patch.object(store, "FENCE_WAIT", 0.3), self.assertRaises(store.FenceUnavailable):
+                self.save_mapping()
+            self.assertEqual(Mapping.objects.get(appliance=self.heater).version, version)
+        finally:
+            done.set()
+            for t in threads:
+                t.join(WAIT)
+        self.assertEqual(errors, [])
+        self.save_mapping()
+        self.assertEqual(Mapping.objects.get(appliance=self.heater).version, version + 1)
+
+    def test_a_change_that_narrows_goes_ahead_without_the_fence(self):
+        """Not strict: an unbind (Keep) isn't blocked by a history outage."""
+        with mock.patch.object(store, "_fence", side_effect=RuntimeError("history down")):
+            self.keep()
+        self.assertIsNone(bindings.active(self.heater))
     def test_a_heartbeat_takes_its_ticket_with_its_liveness_in_one_snapshot(self):
         """The connector changes (same mapping version) between the heartbeat's liveness read and the
         rest of its work: the row carries the old connection's ticket and is never written."""

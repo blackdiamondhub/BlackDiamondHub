@@ -61,3 +61,38 @@ def signal(code, family, severity, active=True, text=None, explains=(), howto=No
     return {"code": code, "family": family, "severity": severity, "active": active,
             "text": text if text is not None else f"{code} reported", "guest_text": "", "howto": howto,
             "facts": {}, "explains": list(explains)}
+
+
+def supervisor_runs_admitted(test, spec=SPEC, answer_mapping=True):
+    """For a container connector in a test with no supervisor: the supervisor (``remote.live_image``)
+    runs whatever build the hub admitted, and ``connector.mapping`` answers ``spec`` as a dispatch through
+    it would, recording who answered (that build and the install's current token), so the commits that
+    check it (connect, reconnect, a mapping save) see a real answer. Returns the mapping mock (None with
+    `answer_mapping=False`, for tests of `connector.mapping` itself)."""
+    from unittest import mock
+
+    from bdh_sdk import appliances as ap
+
+    from appliances import connector
+    from broker import remote, tokens
+    from broker.models import AppInstall
+
+    def live(install, fresh=False):
+        row = AppInstall.objects.filter(pk=getattr(install, "pk", install)).first()
+        return (row.admitted_image or None) if row is not None else None
+
+    def answer(install, image=connector.ANY):
+        row = AppInstall.objects.get(pk=install.pk)
+        if row.runtime == AppInstall.CONTAINER:
+            connector._record((row.admitted_image, tokens.fingerprint(tokens.token_for(row))))
+        return ap.MappingSpec.from_dict(spec)
+
+    patcher = mock.patch.object(remote, "live_image", side_effect=live)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    if not answer_mapping:
+        return None
+    patcher = mock.patch("appliances.connector.mapping", side_effect=answer)
+    asked = patcher.start()
+    test.addCleanup(patcher.stop)
+    return asked

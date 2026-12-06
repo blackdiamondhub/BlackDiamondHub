@@ -42,7 +42,7 @@
     {% if stale %}
     <div class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ stale }} Check the comparison below, then connect.</div>
     {% endif %}
-    {% if error %}<div class="hst-note bad" role="alert"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> {{ error }}{% if retry %} <a class="ap-msg-link" href="?to={{ target.app_id|urlencode }}">Try again</a>{% endif %}</div>{% endif %}
+    {% if error %}{% if retry %}<div class="hst-note bad" role="alert"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> {{ error }} <a class="ap-msg-link" href="?to={{ target.app_id|urlencode }}">Try again</a></div>{% else %}<div class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ error }}</div>{% endif %}{% endif %}
 
     {% if candidates|length > 1 %}
     <section class="hst-card">

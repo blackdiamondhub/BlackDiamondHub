@@ -1,4 +1,7 @@
 """Calls from the hub to a connector app's runtime, signed like every hub → app call."""
+import threading
+from contextlib import contextmanager
+
 from bdh_sdk import appliances as ap
 
 DECODE_PATH = "/_bdh/appliances/decode"
@@ -11,6 +14,31 @@ class ConnectorError(Exception):
 
 
 ANY = object()  # no particular image: whichever admitted image runs now
+
+# Who answered: every call made through the supervisor appends ``(image, token fingerprint)`` of the
+# container that answered (as the supervisor checked it) to each open :func:`answered_by` list of the
+# thread. Work that commits a connector's answer checks them under the binding's row lock
+# (``appliances.bindings.identity_ok``).
+_answers = threading.local()
+
+
+@contextmanager
+def answered_by():
+    """Collect who answered the connector calls made in this block (this thread)."""
+    stack = getattr(_answers, "stack", None)
+    if stack is None:
+        stack = _answers.stack = []
+    out = []
+    stack.append(out)
+    try:
+        yield out
+    finally:
+        stack.remove(out)
+
+
+def _record(identity):
+    for out in getattr(_answers, "stack", None) or ():
+        out.append(identity)
 
 
 def _call(install, method, path, payload=None, image=ANY):
@@ -46,6 +74,9 @@ def _call(install, method, path, payload=None, image=ANY):
                                          image=pinned or None)
     except (remote.RemoteError, requests.RequestException) as exc:
         raise ConnectorError(f"{install.app_id}: {type(exc).__name__}") from None
+    if pinned:
+        # A container's answer: who gave it, per the supervisor (None if it didn't say: never approved).
+        _record(getattr(response, "bdh_served", None))
     if response.status_code != 200:
         raise ConnectorError(f"{install.app_id} {path}: HTTP {response.status_code}")
     try:

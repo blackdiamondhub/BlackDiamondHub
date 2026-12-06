@@ -108,7 +108,7 @@
         {% endfor %}
         <form method="post" action="{% url 'appliances_new' row.install.app_id %}" class="ap-new">
             {% csrf_token %}
-            {% if form.app_id == row.install.app_id and errors_for.form %}<div class="hst-note warn" role="alert"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> {{ errors_for.form }}</div>{% endif %}
+            {% if form.app_id == row.install.app_id and errors_for.form %}<div class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ errors_for.form }}</div>{% endif %}
             {% if row.types %}
             <div class="fld">
                 <input type="text" class="hst-in txt" name="name" maxlength="80" placeholder="Name, like Water heater" aria-label="Name"

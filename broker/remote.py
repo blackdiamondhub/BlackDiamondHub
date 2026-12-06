@@ -264,13 +264,16 @@ def signed_request(install, method, path, payload=None, timeout=HOOK_TIMEOUT, id
     ``image`` (a build, by digest) pins every send to it at the app's end too: the supervisor
     forwards it only while that build runs, holding the lock every container swap takes until the
     answer is in (:func:`supervisor.dispatch`), so a swap can't slip in between the hub's check and
-    the send. A supervisor that can't do that gets nothing (:class:`Held`). With no supervisor
-    configured (dev hubs, tests) there is no build to pin and the call goes straight to the app."""
+    the send. A supervisor that can't do that gets nothing (:class:`Held`), and so does a pinned call
+    with no supervisor configured: a container app is never sent app-bound data directly, past the
+    only component that can say which build runs."""
     from . import supervisor
 
     body = b"" if payload is None else json.dumps(payload, separators=(",", ":")).encode()
     url = _upstream(install) + path
-    pinned = bool(image) and supervisor.enabled()
+    pinned = bool(image)
+    if pinned and not supervisor.enabled():
+        raise Held(f"{install.app_id}: no supervisor to pin the call to its admitted build")
 
     def check():
         if guard is not None and not guard():
@@ -315,7 +318,7 @@ def _dispatch(install, image, method, path, headers, body, timeout):
         timeout = max(t for t in timeout if t is not None)
     timeout = max(1.0, min(float(timeout or HOOK_TIMEOUT), 30.0))
     try:
-        status, content_type, data, served = supervisor.dispatch(
+        status, content_type, data, served, token_fp = supervisor.dispatch(
             install.app_id, image, method, path, headers, body, timeout)
     except supervisor.Conflict as exc:
         if exc.kind == "not_running":
@@ -336,6 +339,10 @@ def _dispatch(install, image, method, path, headers, body, timeout):
     resp.raw = io.BytesIO(data)  # so close() works on every path, as on a real response
     resp.encoding = "utf-8"
     resp.url = path
+    # Who answered, as the supervisor checked it under the app's lock: the build and the fingerprint of
+    # the token its container runs. Appliance results are committed only if both are the approved ones
+    # (``appliances.bindings.identity_ok``).
+    resp.bdh_served = (served, token_fp)
     if content_type:
         resp.headers["Content-Type"] = content_type
     return resp
@@ -550,6 +557,12 @@ def fetch_manifest(install, timeout=MANIFEST_TIMEOUT, wake=True, attempt=None):
         fields["memory_mb"] = manifest["memory_mb"]
     # update() skips post_save, so the spec cache isn't thrown away mid-build.
     with transaction.atomic():
+        # A new manifest_image changes the build approved for the app's appliance bindings: lock the
+        # install, then its bindings, first (appliances.bindings.lock_identity), so no commit of an
+        # answer checked against the old one is in flight.
+        from appliances.bindings import lock_identity
+
+        lock_identity(install.pk)
         written = (AppInstall.objects
                    .filter(pk=install.pk, install_attempt=attempt, version=install.version)
                    .filter(Q(manifest_fetched_at__isnull=True) | Q(manifest_fetched_at__lt=started))

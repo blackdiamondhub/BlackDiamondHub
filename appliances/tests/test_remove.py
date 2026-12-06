@@ -19,6 +19,11 @@ from hub_settings import vault
 from .base import appliance, approved_mapping, connector_install
 
 T0 = 1_764_000_000
+# The supervisor's explicit "I don't know this app" (hub M2): the only 404 that confirms it is gone.
+GONE_BODY = {"error": "app_not_found", "app": "econet", "detail": "unknown app econet"}
+# 404s that confirm nothing: a route an older supervisor doesn't have, another app, no body at all.
+UNRELATED_404 = ({"detail": "Not Found"}, {"error": "app_not_found", "app": "other"}, None,
+                 {"detail": "unknown app econet"})
 
 
 class RemoveTests(TestCase):
@@ -352,6 +357,66 @@ class ConcurrentRemoveTests(TransactionTestCase):
         self.assertFalse(Series.objects.exists())
         self.assertFalse(Obs.objects.exists(), "the flushed row went with the rest of its history")
 
+    def _late_finisher(self, in_fence_check=True):
+        """Finisher 2 read the key and paused before the purge; meanwhile finisher 1 removed the
+        appliance and a replacement took the key and wrote history (one row flushed, one buffered).
+        Then finisher 2 goes on. Returns (finisher 2's result, the replacement)."""
+        remove.mark(self.heater)
+        real_forget = store.forget
+        state = {}
+
+        def paused(key, still=None, appliance_pk=None):
+            if not state:
+                state["paused"] = True
+                self.assertTrue(remove.finish(self.heater.pk, "heater"))  # finisher 1
+                new = appliance(self.install)
+                store.ingest("heater", {"temp": 40.0}, T0 + 60, "esphome", appliance_pk=new.pk)
+                store.flush(force=True)
+                store.ingest("heater", {"temp": 41.0}, T0 + 120, "esphome", appliance_pk=new.pk)
+                state["new"] = new
+            if not in_fence_check:  # the negative control: the purge as it was, by key alone
+                return real_forget(key)
+            return real_forget(key, still=still, appliance_pk=appliance_pk)
+
+        with mock.patch.object(store, "forget", paused):
+            result = remove.finish(self.heater.pk, "heater")  # finisher 2
+        store.flush(force=True)
+        return result, state["new"]
+
+    def test_a_late_finisher_never_purges_a_replacements_history(self):
+        result, new = self._late_finisher()
+        self.assertFalse(result)
+        self.assertTrue(Appliance.objects.filter(pk=new.pk, remove_requested_at__isnull=True).exists())
+        self.assertEqual(sorted(Obs.objects.values_list("num", flat=True)), [40.0, 41.0],
+                         "the replacement's flushed and buffered history both survive")
+
+    def test_negative_control_without_the_in_fence_check_the_replacement_loses_history(self):
+        """What the check prevents: the same interleaving, purging by key alone, deletes the
+        replacement's history. If this ever passes without the bug, the test above proves nothing."""
+        _result, new = self._late_finisher(in_fence_check=False)
+        self.assertTrue(Appliance.objects.filter(pk=new.pk).exists())
+        self.assertEqual(list(Obs.objects.values_list("num", flat=True)), [],
+                         "purging by key alone took the replacement's history")
+
+    def test_the_purge_skips_a_removal_whose_generation_changed(self):
+        """The check names the removal (pk and confirmation time), not just the row: the same row
+        confirmed again is another generation, and an old finisher's purge is skipped."""
+        from django.utils import timezone
+
+        remove.mark(self.heater)
+        a = Appliance.objects.get(pk=self.heater.pk)
+        real_forget = store.forget
+
+        def regenerated(key, still=None, appliance_pk=None):
+            Appliance.objects.filter(pk=a.pk).update(remove_confirmed_at=timezone.now())
+            return real_forget(key, still=still, appliance_pk=appliance_pk)
+
+        with mock.patch.object(store, "forget", regenerated):
+            self.assertFalse(remove.finish(self.heater.pk, "heater"))
+        self.assertTrue(Obs.objects.exists())
+        self.assertTrue(remove.finish(self.heater.pk, "heater"))  # its own finisher, current generation
+        self.assertFalse(Obs.objects.exists())
+
     def test_forget_refuses_to_run_inside_another_history_transaction(self):
         from django.db import transaction
 
@@ -438,6 +503,11 @@ class UninstallOutcomeTests(TransactionTestCase):
             raise effect
         return effect
 
+    def reconnect(self):
+        from django.utils import timezone
+
+        bindings._new_binding(Appliance.objects.get(pk=self.heater.pk), AppInstall.objects.get(),
+                              bindings.Binding.ADMIN, None, timezone.now())
     def kept_with_no_connector(self):
         a = Appliance.objects.get(pk=self.heater.pk)
         self.assertIsNone(a.remove_requested_at)
@@ -481,8 +551,8 @@ class UninstallOutcomeTests(TransactionTestCase):
         self.kept_with_no_connector()
 
     def test_a_lost_answer_with_the_app_gone_finishes_the_uninstall(self):
-        self.delete_effects = [self.sup.SupervisorNoReply("timeout"), self.sup.NotFound("gone", status=404)]
-        self.get_effects = [self.sup.NotFound("gone", status=404)]
+        self.delete_effects = [self.sup.SupervisorNoReply("timeout"), self.sup.NotFound("gone", 404, GONE_BODY)]
+        self.get_effects = [self.sup.NotFound("gone", 404, GONE_BODY)]
         result = self.uninstall()
         self.assertEqual(result["appliances"]["removed"], ["heater"])
         self.gone()
@@ -513,7 +583,7 @@ class UninstallOutcomeTests(TransactionTestCase):
         self.housekeeping()  # the supervisor still doesn't answer: nothing is decided, nothing deleted
         self.assertTrue(Obs.objects.exists())
         self.assertIsNone(Appliance.objects.get(pk=self.heater.pk).remove_confirmed_at)
-        self.get_effects = [self.sup.NotFound("gone", status=404)]
+        self.get_effects = [self.sup.NotFound("gone", 404, GONE_BODY)]
         self.housekeeping()  # now it says the app is gone
         self.assertFalse(Appliance.objects.exists())
         self.assertFalse(Series.objects.exists())
@@ -591,13 +661,49 @@ class UninstallOutcomeTests(TransactionTestCase):
     def test_a_missing_install_row_with_the_app_gone_finishes_the_removal(self):
         self.prepared_and_left()
         services.finish_local_uninstall(AppInstall.objects.get())
-        self.get_effects = [self.sup.NotFound("gone", status=404)]
+        self.get_effects = [self.sup.NotFound("gone", 404, GONE_BODY)]
         self.housekeeping()
         self.gone()
 
+    # -- a 404 that doesn't name the app confirms nothing ---------------------------------------------
+
+    def test_an_unrelated_404_on_delete_keeps_them(self):
+        for body in UNRELATED_404:
+            with self.subTest(body=body):
+                self.delete_effects = [self.sup.NotFound("Not Found", 404, body)]
+                with self.assertRaises(services.UninstallFailed) as caught:
+                    self.uninstall()
+                self.assertFalse(caught.exception.waiting)
+                self.kept_with_no_connector()
+                self.assertTrue(AppInstall.objects.exists(), "nothing local was deleted")
+                self.housekeeping()
+                self.kept_with_no_connector()
+                self.reconnect()  # connected again for the next case
+
+    def test_an_unrelated_404_on_the_recovery_get_keeps_them(self):
+        for body in UNRELATED_404:
+            with self.subTest(body=body):
+                self.delete_effects = [self.sup.SupervisorNoReply("timeout")]
+                self.get_effects = [self.sup.NotFound("Not Found", 404, body)]
+                with self.assertRaises(services.UninstallFailed) as caught:
+                    self.uninstall()
+                self.assertFalse(caught.exception.waiting)
+                self.kept_with_no_connector()
+                self.assertTrue(AppInstall.objects.exists())
+                self.reconnect()
+
+    def test_an_unrelated_404_in_housekeeping_keeps_them(self):
+        for body in UNRELATED_404:
+            with self.subTest(body=body):
+                self.prepared_and_left()
+                self.get_effects = [self.sup.NotFound("Not Found", 404, body)]
+                self.housekeeping()
+                self.kept_with_no_connector()
+                self.reconnect()
+
     def test_confirmed_absence_finishes_the_local_uninstall_before_history_may_go(self):
         self.prepared_and_left()
-        self.get_effects = [self.sup.NotFound("gone", status=404)]
+        self.get_effects = [self.sup.NotFound("gone", 404, GONE_BODY)]
         seen = []
         real_confirm = remove.confirm
 
@@ -624,10 +730,12 @@ class UninstallOutcomeTests(TransactionTestCase):
         d = reply.json()
         self.assertFalse(d["ok"])
         self.assertIn("Couldn\u2019t uninstall", d["error"])
-        self.assertIn("Your appliance was kept but isn\u2019t being monitored.", d["error"])
+        self.assertEqual(d["error"], "Couldn\u2019t uninstall EcoNet. Water heater was kept but has no "
+                                     "connector now.")
+        self.assertEqual(d["tone"], "warn")
         self.assertNotIn("secret-detail", d["error"])
         self.assertEqual(d["link"], reverse("appliances_connectors") + "#no-connector")
-        self.assertEqual(d["link_text"], "Connect it again \u203a")
+        self.assertEqual(d["link_text"], "Connect it \u203a")
         self.kept_with_no_connector()
 
     def test_without_javascript_a_refused_keep_says_the_same_with_a_link(self):
@@ -640,6 +748,8 @@ class UninstallOutcomeTests(TransactionTestCase):
         url = reverse("hub_settings_app_uninstall", args=["econet"])
         page = self.client.post(url, {"appliances": "keep", "appliances_token": token}, follow=True)
         self.kept_with_no_connector()
-        self.assertContains(page, "kept but isn\u2019t being monitored")
+        self.assertContains(page, "Water heater was kept but has no connector now.")
         self.assertContains(page, 'class="ap-msg-link"')
-        self.assertContains(page, "Connect it again")
+        self.assertContains(page, "Connect it \u203a")
+        warn = [m for m in page.context["messages"]]
+        self.assertEqual([m.level_tag for m in warn], ["warning"])

@@ -12,7 +12,7 @@ from django.core.cache import cache
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
-from broker import catalog, services, supervisor
+from broker import catalog, services, supervisor, tokens
 from broker.admin import AppInstallAdmin
 from broker.models import AppInstall, AuditEntry
 
@@ -59,6 +59,7 @@ class NewSupervisor(FakeSupervisor):
         self.after_answer = None
         self.stopped = set()
         self.dispatched = []
+        self.answer_token = None
 
     def seed(self, app_id="hello", version="1.0.0", image=IMG_A, slot=1, network="none", **fields):
         self.apps[app_id] = {"version": version, "slot": slot, "network": network, "token": "x"}
@@ -82,14 +83,18 @@ class NewSupervisor(FakeSupervisor):
         body = json.loads(request.content)
         st = self.state.get(app_id)
         if st is None:
-            return httpx.Response(404, json={"detail": f"unknown app {app_id}"})
+            return httpx.Response(404, json={"error": "app_not_found", "app": app_id, "detail": f"unknown app {app_id}"})
         if body["image"].rsplit("@", 1)[-1] != (st["image"] or "").rsplit("@", 1)[-1]:
             return httpx.Response(409, json={"detail": "another build", "kind": "image_mismatch"})
         if app_id in self.stopped:
             return httpx.Response(409, json={"detail": "not running", "kind": "not_running"})
         self.dispatched.append(body)
         status, out = self.app(app_id, body) if self.app else (200, {})
+        # Who answered: the fingerprint of the token the app's container runs (the one the hub last
+        # sent it), or ``answer_token`` (a container recreated with another one).
+        token = self.answer_token if self.answer_token is not None else (self.apps.get(app_id) or {}).get("token")
         reply = {"status": status, "content_type": "application/json", "image": st["image"],
+                 "token_fp": tokens.fingerprint(token or ""),
                  "body": base64.b64encode(json.dumps(out).encode()).decode()}
         if self.after_answer:
             self.after_answer()

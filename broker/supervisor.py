@@ -79,7 +79,17 @@ class SupervisorNoReply(SupervisorUnavailable):
 
 
 class NotFound(SupervisorError):
-    pass
+    def app_gone(self, app_id):
+        """Whether this 404 is the supervisor saying it doesn't know ``app_id``: only the explicit body
+        ``{"error": "app_not_found", "app": app_id}`` says that. Any other 404 (a route an older
+        supervisor doesn't have, a proxy, another app named) confirms nothing."""
+        body = self.body if isinstance(self.body, dict) else {}
+        return self.status == 404 and body.get("error") == "app_not_found" and body.get("app") == app_id
+
+
+def app_gone(exc, app_id):
+    """``exc`` (any exception) is the supervisor's explicit "I don't know ``app_id``"."""
+    return isinstance(exc, NotFound) and exc.app_gone(app_id)
 
 
 class Conflict(SupervisorError):
@@ -310,7 +320,8 @@ def can_dispatch():
 def dispatch(app_id, image, method, path, headers, body, timeout):
     """One signed hub → app call, forwarded by the supervisor only while the app runs ``image`` (by
     digest), under the lock every container change of the app takes, so no swap can happen between
-    its check and the answer. Returns ``(status, content type, body bytes, image that answered)``.
+    its check and the answer. Returns ``(status, content type, body bytes, image that answered, token
+    fingerprint of the container that answered)``.
 
     Raises :class:`Conflict` (``kind`` ``image_mismatch``: another build runs, nothing was sent;
     ``not_running``), :class:`SupervisorError` with status 502 (the app didn't answer) and
@@ -324,7 +335,10 @@ def dispatch(app_id, image, method, path, headers, body, timeout):
                   timeout=httpx.Timeout(float(timeout) + 5.0, connect=2.0))
     try:
         data = base64.b64decode(out.get("body") or "", validate=True)
-        return int(out["status"]), str(out.get("content_type") or ""), data, str(out.get("image") or "")
+        # ``token_fp``: the fingerprint of the token the container that answered runs (a supervisor
+        # from before it sends none: "", which no approval matches, so its answers are never committed).
+        return (int(out["status"]), str(out.get("content_type") or ""), data, str(out.get("image") or ""),
+                str(out.get("token_fp") or ""))
     except (KeyError, TypeError, ValueError) as exc:
         raise SupervisorError(f"bad dispatch reply: {exc}") from exc
 
