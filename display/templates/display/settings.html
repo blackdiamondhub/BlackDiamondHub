@@ -216,7 +216,7 @@
             <section class="hst-card dsp-saver">
                 <h3>Screen saver <span>Currently showing: {{ showing }}</span></h3>
                 <div class="dsp-body">
-                    <p class="dsp-intro">Shown when the hub is idle. Tap to wake.</p>
+                    <p class="dsp-intro hst-prose">Shown when the hub is idle. Tap to wake.</p>
                     <label class="dsp-start{% if errors.idle_minutes %} bad{% endif %}" for="dsp-idle">
                         <b>Start after</b>
                         <input type="number" inputmode="numeric" class="hst-in num{% if errors.idle_minutes %} bad{% endif %}" id="dsp-idle"
@@ -256,7 +256,7 @@
                         <div class="dsp-ctl">
                             {% for c in choices %}
                             <div class="dsp-for" data-for-src="{{ c.id }}"{% if c.id != chosen.id %} hidden{% endif %}>
-                                <p>{{ c.intro }}</p>
+                                <p class="hst-prose">{{ c.intro }}</p>
                                 {% if c.picker or c.pick_missing %}
                                 <label class="dsp-line">
                                     <span>Camera</span>
@@ -282,7 +282,7 @@
                                 <span class="hst-tog"><input type="checkbox" role="switch" id="dsp-caption" name="photo_caption"{% if v.photo_caption %} checked{% endif %}><span></span></span>
                                 <small>Date or caption, top right</small>
                             </label>
-                            <div class="dsp-shared">Camera, timing and caption are shared by every season.</div>
+                            <div class="dsp-shared hst-prose">Camera, timing and caption are shared by every season.</div>
                         </div>
                     </div>
                     <div class="dsp-glbl">Info strip along the bottom <i>— <span id="dsp-strip-season">{% for s in seasons %}{% if s.id == selected %}{{ s.label }}{% endif %}{% endfor %}</span></i></div>
@@ -317,8 +317,8 @@
                     </button>
                 </div>
                 <div class="dsp-lib dsp-stock" id="dsp-stock-grid" data-pane="stock" hidden></div>
-                <div class="dsp-foot" data-pane="mine">Tap a season tag to change when a photo shows. Untagged photos show in every season.</div>
-                <div class="dsp-foot" data-pane="stock" hidden>The paintings that come with the hub. Tap one to see it full size.</div>
+                <div class="dsp-foot hst-prose" data-pane="mine">Tap a season tag to change when a photo shows. Untagged photos show in every season.</div>
+                <div class="dsp-foot hst-prose" data-pane="stock" hidden>The paintings that come with the hub. Tap one to see it full size.</div>
                 <input type="file" id="dsp-pick" accept="image/*" multiple hidden>
             </section>
         </div>
@@ -356,7 +356,7 @@
                                 <output for="dsp-dim" id="dsp-dim-out">{{ v.home_dim }}%</output>
                             </label>
                             {% if errors.home_dim %}<small style="color:var(--red)">{{ errors.home_dim }}</small>{% endif %}
-                            <p class="dsp-note">Photos come from this season's library; paintings fill in when it has none.</p>
+                            <p class="dsp-note hst-prose">Photos come from this season's library; paintings fill in when it has none.</p>
                         </div>
                     </div>
                     <div class="dsp-group">
@@ -368,7 +368,7 @@
                             </label>
                             {% endfor %}
                         </div>
-                        <p class="dsp-note" id="dsp-tiles-note">On the wall display, tiles are tinted instead of blurred so scrolling stays smooth.</p>
+                        <p class="dsp-note hst-prose" id="dsp-tiles-note">On the wall display, tiles are tinted instead of blurred so scrolling stays smooth.</p>
                     </div>
                 </div>
             </section>
@@ -416,7 +416,7 @@
                     <button type="button" class="hst-btn ghost" id="dsp-vol-test" aria-label="Play a test chime">▶ Test</button>
                 </div>
                 {% if errors.chime_volume %}<small style="color:var(--red)">{{ errors.chime_volume }}</small>{% endif %}
-                <p class="dsp-note">Apps pick the chime. Pop-ups stay quiet during the dark overnight hours.</p>
+                <p class="dsp-note hst-prose">Apps pick the chime. Pop-ups stay quiet during the dark overnight hours.</p>
                 </div>
             </section>
 
@@ -437,7 +437,7 @@
                     </label>
                     {% endfor %}
                 </div>
-                <div class="dsp-foot">
+                <div class="dsp-foot hst-prose">
                     {% for s in seasons %}{% if s.start_error %}<div class="err">{{ s.label }}: {{ s.start_error }}</div>{% endif %}{% endfor %}
                     Starts are month-day, e.g. 11-21.{% if season_apps %} * Up to 30 days earlier if an app says winter has started.{% endif %}
                 </div>

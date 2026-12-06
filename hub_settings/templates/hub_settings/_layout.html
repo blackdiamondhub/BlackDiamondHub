@@ -52,11 +52,18 @@
     .hst-head { display: flex; align-items: flex-start; gap: 16px; margin: 6px 0 18px; }
     .hst-head h2 { font-size: 34px; font-weight: 300; margin: 0; }
     .hst-head p { margin: 4px 0 0; color: var(--mut); font-size: 15px; }
-    .hst-head .act { margin-left: auto; display: flex; gap: 10px; align-items: center; }
+    .hst-head .act { margin-left: auto; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    /* A header that starts with its title block: the block takes the row first (28rem basis), and the
+       actions sit top-right beside it, or drop to their own row below it, left-aligned, when they
+       don't fit. Button labels never wrap (.hst-btn is nowrap). */
+    .hst-head:has(> div:first-child:not(.act)) { flex-wrap: wrap; }
+    .hst-head > div:first-child:not(.act) { flex: 1 1 28rem; min-width: 0; }
+    .hst-head > div:first-child:not(.act) ~ .act { margin-left: 0; }
     .hst-btn {
         display: inline-flex; align-items: center; justify-content: center; gap: 8px; box-sizing: border-box;
         height: 48px; padding: 0 22px; border-radius: 12px; border: 0; font-size: 15px; font-weight: 600;
         background: var(--acc); color: #0c1622; cursor: pointer; text-decoration: none; vertical-align: middle;
+        white-space: nowrap;
     }
     .hst-btn.ghost { background: rgba(255,255,255,.05); color: var(--fg); }
     .hst-btn.ghost:not(:disabled):not([aria-disabled="true"]):hover { color: var(--acc2); background: rgba(91,164,230,.14); }
