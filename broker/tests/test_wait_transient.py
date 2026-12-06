@@ -25,21 +25,31 @@ def _unknown():
 
 
 class BusySupervisor(NewSupervisor):
-    """Answers ``busy`` GETs of the app with 503 app_state_unknown once the install or rebuild was taken
-    (so only while the hub waits for it), then answers as usual."""
+    """Once the install or rebuild was taken (so only while the hub waits for it), answers ``busy`` GETs
+    of the app with 503 app_state_unknown, then is ``down`` for that many more (restarting: ``ConnectError``
+    or, every other one, a lost reply), then answers as usual."""
 
     def __init__(self):
         super().__init__()
         self.busy = 0
+        self.down = 0
         self.answered_unknown = 0
+        self.unreachable = 0
 
     def __call__(self, request):
         taken = any(r.method == "PUT" for r in self.requests)
-        if (request.method == "GET" and request.url.path == "/apps/hello" and taken and self.busy > 0):
-            self.busy -= 1
-            self.answered_unknown += 1
-            self.requests.append(request)
-            return httpx.Response(503, json=UNKNOWN)
+        if request.method == "GET" and request.url.path == "/apps/hello" and taken:
+            if self.busy > 0:
+                self.busy -= 1
+                self.answered_unknown += 1
+                self.requests.append(request)
+                return httpx.Response(503, json=UNKNOWN)
+            if self.down > 0:
+                self.down -= 1
+                self.unreachable += 1
+                if self.unreachable % 2:
+                    raise httpx.ConnectError("connection refused", request=request)
+                raise httpx.ReadTimeout("no reply", request=request)
         return super().__call__(request)
 
 
@@ -63,6 +73,26 @@ class WaitInstalledTransientTests(RebuildTestCase):
         record.refresh_from_db()
         self.assertTrue(record.enabled)
         self.assertEqual(AppInstall.objects.get().version, "1.0.0")
+
+    def test_an_install_rides_out_a_supervisor_restart(self):
+        """Busy, then restarting (connection refused, lost replies), then back: the install finishes."""
+        self.publish(version())
+        self.sup.busy, self.sup.down = 2, 4
+        record = services.install("hello")
+        self.assertEqual((self.sup.answered_unknown, self.sup.unreachable), (2, 4))
+        record.refresh_from_db()
+        self.assertTrue(record.enabled)
+
+    def test_a_rebuild_rides_out_a_supervisor_restart_and_is_not_outcome_unknown(self):
+        self.publish(version("1.0.0", image=IMG_B))
+        self.make()
+        self.sup.offer()
+        self.sup.finish_after = 2
+        self.sup.down = 3
+        services.update_build("hello")
+        self.assertEqual(self.sup.unreachable, 3)
+        self.assertEqual(self.sup.state["hello"]["image"], IMG_B)
+        self.assertIn(f"updated to {IMG_B}", self.ops()[-1][2])
 
     def test_a_rebuild_rides_out_a_busy_supervisor_and_is_not_outcome_unknown(self):
         self.publish(version("1.0.0", image=IMG_B))
@@ -94,8 +124,10 @@ class WaitInstalledTransientTests(RebuildTestCase):
         self.addCleanup(patcher.stop)
         return calls
 
-    def test_backs_off_while_unknown_and_starts_over_after_an_answer(self):
-        self.answers(*[_unknown() for _ in range(6)], {"status": "installing"}, _unknown(),
+    def test_backs_off_while_unknown_or_unreachable_and_starts_over_after_an_answer(self):
+        self.answers(_unknown(), supervisor.NotSent("supervisor unreachable: refused"),
+                     supervisor.SupervisorNoReply("no reply"), supervisor.SupervisorUnavailable("timed out"),
+                     _unknown(), _unknown(), {"status": "installing"}, supervisor.NotSent("refused"),
                      {"status": "installed", "image": "x"})
         self.assertEqual(services.wait_installed("hello")["status"], "installed")
         low, high = services.UNKNOWN_BACKOFF
@@ -107,7 +139,8 @@ class WaitInstalledTransientTests(RebuildTestCase):
             supervisor.SupervisorError("docker", 500, {"detail": "docker"}),
             supervisor.SupervisorError("bad gateway", 503, {"detail": "proxy"}),  # a 503 that isn't the state
             supervisor.SupervisorError("refused the token (HTTP 401)", 401, None),
-            supervisor.NotSent("supervisor unreachable"),
+            supervisor.SupervisorDisabled("the supervisor isn't configured"),
+            supervisor.Unpaired("the hub won't send it"),  # a NotSent the hub chose: never transient
         ]
         for exc in definitive:
             with self.subTest(exc=exc):
@@ -123,29 +156,39 @@ class WaitInstalledTransientTests(RebuildTestCase):
             services.wait_installed("hello")
 
     def test_unknown_until_the_deadline_gives_up_at_the_deadline_not_before(self):
-        now = [1000.0]
+        for name, exc in (("unknown", _unknown()),
+                          ("unreachable", supervisor.NotSent("supervisor unreachable: connection refused"))):
+            with self.subTest(name):
+                self.slept.clear()
+                now = [1000.0]
 
-        def sleep(s):
-            self.slept.append(s)
-            now[0] += s
+                def sleep(s, now=now):
+                    self.slept.append(s)
+                    now[0] += s
 
-        fake_time = types.SimpleNamespace(monotonic=lambda: now[0])
-        self.answers(*[_unknown() for _ in range(100)])
-        with patch.object(services, "time", fake_time), patch.object(services, "sleep", sleep):
-            with self.assertRaisesMessage(services.ServiceError, "couldn't say how the install went within 30s"):
-                services.wait_installed("hello", timeout=30)
-        self.assertEqual(now[0], 1030.0)  # waited the whole timeout, and never past it
-        self.assertLessEqual(max(self.slept), services.UNKNOWN_BACKOFF[1])
+                fake_time = types.SimpleNamespace(monotonic=lambda now=now: now[0])
+                self.answers(*[exc for _ in range(100)])
+                with patch.object(services, "time", fake_time), patch.object(services, "sleep", sleep):
+                    with self.assertRaises(services.ServiceError) as ctx:
+                        services.wait_installed("hello", timeout=30)
+                self.assertEqual(str(ctx.exception),
+                                 f"hello: the supervisor couldn't say how the install went within 30s: {exc}")
+                self.assertEqual(now[0], 1030.0)  # waited the whole timeout, and never past it
+                self.assertLessEqual(max(self.slept), services.UNKNOWN_BACKOFF[1])
 
     def test_negative_control_without_the_retry_a_busy_supervisor_fails_the_install(self):
         """The fault this replaces: a wait that raises the 503 (no retry) fails the same install."""
-        def strict(exc):
-            return False
-
         self.publish(version())
         self.sup.busy = 1
-        with patch.object(supervisor, "state_unknown", strict):
+        with patch.object(services, "_wait_transient", lambda exc: False):
             with self.assertRaisesMessage(supervisor.SupervisorError, "backed up"):
+                services.install("hello")
+
+    def test_negative_control_without_the_retry_a_restart_fails_the_install(self):
+        self.publish(version())
+        self.sup.down = 1
+        with patch.object(services, "_wait_transient", supervisor.state_unknown):
+            with self.assertRaises(supervisor.SupervisorUnavailable):
                 services.install("hello")
 
 

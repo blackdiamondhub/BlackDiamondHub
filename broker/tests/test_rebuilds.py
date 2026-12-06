@@ -16,7 +16,7 @@ from broker import catalog, services, supervisor, tokens
 from broker.admin import AppInstallAdmin
 from broker.models import AppInstall, AuditEntry
 
-from .base import G, make_install, manifest, reset_broker, sequential_generations
+from .base import G, make_install, manifest, reset_broker, sequential_generations, skip_sleep
 from .test_supervisor import SUPERVISOR, CatalogTestCase, FakeSupervisor, SupervisorMixin, catalog_data, version
 
 IMG_A = "ghcr.io/blackdiamondhub/bdh-app-hello@sha256:" + "a" * 64
@@ -276,9 +276,7 @@ class RebuildMixin(NewSupervisorMixin):
         keys = [services.ASKS_MORE_KEY.format(a) for a in ("hello", "other")]
         cache.delete_many(keys)
         self.addCleanup(cache.delete_many, keys)
-        patcher = patch.object(services, "sleep", lambda s: None)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        skip_sleep(self)
         self.fetched = []
         patcher = patch("broker.remote.fetch_manifest", side_effect=self.fetch)
         patcher.start()
@@ -518,14 +516,16 @@ class RebuildServiceTests(RebuildTestCase):
             services.update_build("hello")
 
     def test_losing_the_supervisor_after_its_202_is_unknown_not_not_updated(self):
-        # Ruling item 5: acknowledged, then every GET fails.
+        # Ruling item 5: acknowledged, then every GET fails. An unreachable supervisor may be
+        # restarting: the wait asks again until its deadline, then the outcome is unknown.
         self.publish(version("1.0.0", image=IMG_B))
         self.make()
         self.sup.offer()
         self.sup.down_after_put = True
         with self.assertRaises(services.OutcomeUnknown):
             services.update_build("hello")
-        self.assertIn("outcome unknown (no answer while installing", self.ops()[-1][2])
+        self.assertIn("outcome unknown (hello: the supervisor couldn't say how the install went within ",
+                      self.ops()[-1][2])
         self.assertIn(f"started {IMG_A} -> {IMG_B}", self.ops()[0][2])
 
     def test_a_build_that_never_left_is_not_updated(self):

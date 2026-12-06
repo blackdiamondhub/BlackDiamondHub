@@ -29,7 +29,7 @@ log = logging.getLogger(__name__)
 NETWORKS = ("none", "outbound", "lan")  # least to most privileged
 INSTALL_TIMEOUT = 900.0
 POLL = 2.0
-UNKNOWN_BACKOFF = (0.5, 8.0)  # first and longest wait after a 503 app_state_unknown (wait_installed)
+UNKNOWN_BACKOFF = (0.5, 8.0)  # first and longest wait after a transient answer (wait_installed)
 MANIFEST_TRIES = 30
 TZ_RE = re.compile(r"^[A-Za-z0-9_+\-/]{1,64}$")
 BRAND_KEYS = ("name", "subtitle")
@@ -364,6 +364,16 @@ def put_settings(install):
     return _send(install, supervisor.SETTINGS, caps)
 
 
+def _wait_transient(exc):
+    """Whether ``exc`` (from asking the supervisor about an install) says nothing about the install, so
+    the wait asks again: its 503 ``app_state_unknown``, or a supervisor that can't be reached right now
+    (restarting: not sent, connection refused, no reply). A request the hub itself refused to send
+    (:class:`supervisor.Unsupported`, e.g. ``Unpaired``) is never transient."""
+    if isinstance(exc, supervisor.Unsupported):
+        return False
+    return supervisor.state_unknown(exc) or isinstance(exc, supervisor.SupervisorUnavailable)
+
+
 def wait_installed(app_id, timeout=INSTALL_TIMEOUT, target=None):
     """Poll the supervisor until ``app_id`` is installed; returns its view.
 
@@ -372,15 +382,16 @@ def wait_installed(app_id, timeout=INSTALL_TIMEOUT, target=None):
     :class:`InstallFailed`.
 
     A supervisor that can't tell the app's state right now (503 ``app_state_unknown``, e.g. its Docker
-    inspections are backed up) is asked again with backoff until the deadline: only a definitive
-    answer (failed, another build) or the deadline ends the wait. Any other error is raised at once."""
+    inspections are backed up) or can't be reached (restarting: not sent, no reply) is asked again with
+    backoff until the deadline (:func:`_wait_transient`): only a definitive answer (failed, another
+    build) or the deadline ends the wait. Any other error is raised at once."""
     deadline = time.monotonic() + timeout
     backoff = UNKNOWN_BACKOFF[0]
     while True:
         try:
             view = supervisor.get_app(app_id)
         except supervisor.SupervisorError as exc:
-            if not supervisor.state_unknown(exc):
+            if not _wait_transient(exc):
                 raise
             left = deadline - time.monotonic()
             if left <= 0:
