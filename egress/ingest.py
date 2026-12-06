@@ -245,7 +245,8 @@ def ingest(env, now=None, counts=None):
         if not state.reporting:
             return {"ack": env["seq"], "pause": PAUSE}
         _gaps(env, previous.received if previous is not None and previous.boot != env["boot"] else None, epoch_now)
-        regroup.ensure(state)  # the stored domains match the Public Suffix List in use
+        # Mid-regroup (a new Public Suffix List), this chunk's own names first.
+        regroup.chunk(state, [(r["app"], r["host"]) for r in env["rows"]], now)
         base = baseline.current()
         # Only a confirmed purge drops rows: one still being asked for may not happen.
         purged = dict(EgressPurge.objects.filter(purged_at__isnull=False).values_list("app_id", "purged_at"))

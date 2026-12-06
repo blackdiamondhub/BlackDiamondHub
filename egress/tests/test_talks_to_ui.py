@@ -240,12 +240,12 @@ class TalksToBrowserTests(TalksToBrowserCase):
                 text = self.browser.find_element(By.CSS_SELECTOR, "#tt-snack-text")
                 self.assertLessEqual(text.size["height"], 2 * 24,
                                      "snackbar message wraps word by word")
-                self.shot("looks-fine-undo", size, at=".tt-badge.ok")
+                self.shot("looks-fine-undo", size, at=".tt-row .tt-badge.ok")
                 undo.click()
                 WebDriverWait(self.browser, 10).until(
                     EC.invisibility_of_element_located((By.CSS_SELECTOR, "#tt-snack")))
                 WebDriverWait(self.browser, 10).until(
-                    lambda b: not b.find_elements(By.CSS_SELECTOR, ".tt-badge.ok"))
+                    lambda b: not [e for e in b.find_elements(By.CSS_SELECTOR, ".tt-badge.ok") if e.is_displayed()])
 
     def test_top_note_counts_down_and_back(self):
         self.full()
@@ -343,23 +343,41 @@ class TalksToBrowserTests(TalksToBrowserCase):
                 self.check()
                 self.shot("flagged-didnt-connect", size, at=".tt-dc.flag")
         summary_flag = ".tt-didnt summary .tt-sum-flag"
-        for size in ((1920, 1080), (390, 844)):
+        for size in ((1920, 1080), (900, 800), (390, 844)):
             with self.subTest(size=size):
                 self.open(size)
                 before = self.browser.find_element(By.CSS_SELECTOR, "#tt-check-link").text
                 self.assertTrue(self.browser.find_element(By.CSS_SELECTOR, summary_flag).is_displayed())
+                btn = self.browser.find_element(By.CSS_SELECTOR, ".tt-dc.flag .tt-fine").rect
                 self.click(".tt-dc.flag .tt-fine")
                 WebDriverWait(self.browser, 10).until(EC.visibility_of_element_located((By.CSS_SELECTOR, "#tt-snack")))
                 self.assertIn("x.example.io marked as fine.",
                               self.browser.find_element(By.CSS_SELECTOR, "#tt-snack").text)
-                # The same green "OK" pill the rows use, not a bare check.
-                pill = self.browser.find_element(By.CSS_SELECTOR, ".tt-dc.flag [data-tt-stamp]")
-                self.assertEqual(pill.get_attribute("class").split(), ["tt-badge", "tt-stamp", "ok"])
-                self.assertEqual(pill.text.strip(), "OK")
+                # The same green "OK" pill the rows use, not a bare check: above 760 px in the
+                # action column where the button was, at phone width inline with the reason.
+                wide = size[0] > 760
+                okpill = self.browser.find_element(By.CSS_SELECTOR, ".tt-dc.flag .tt-okpill")
+                stamp = self.browser.find_element(By.CSS_SELECTOR, ".tt-dc.flag [data-tt-stamp]")
+                self.assertEqual((okpill.is_displayed(), stamp.is_displayed()), (wide, not wide))
+                self.assertEqual(stamp.get_attribute("class").split(), ["tt-badge", "tt-stamp", "ok"])
+                shown = okpill if wide else stamp
+                self.assertIn("ok", shown.get_attribute("class").split())
+                self.assertEqual(shown.text.strip(), "OK")
+                self.assertEqual(shown.get_attribute("aria-label"), "Marked fine")
+                if wide:
+                    centre = btn["x"] + btn["width"] / 2
+                    r = okpill.rect
+                    self.assertLess(abs(r["x"] + r["width"] / 2 - centre), btn["width"] / 2)  # the action column
+                    self.assertEqual(self.browser.execute_script(
+                        "return Array.from(document.querySelectorAll('.tt-dc.flag .why svg, .tt-dc.flag .why i'))"
+                        ".filter(e => e.getBoundingClientRect().width > 0).length;"), 0)  # the reason: no icon
+                    why = self.browser.find_element(By.CSS_SELECTOR, ".tt-dc.flag .why")
+                    self.assertLessEqual(why.rect["height"], 30)  # one line
                 # No flagged item is left, so the summary's warning goes in place (no reload).
                 self.assertFalse(self.browser.find_element(By.CSS_SELECTOR, summary_flag).is_displayed())
                 self.check()
-                self.shot("flagged-looks-fine", size, at=".tt-dc.flag")
+                if size != (900, 800):
+                    self.shot("flagged-looks-fine", size, at=".tt-dc.flag")
                 self.click("#tt-undo button")
                 WebDriverWait(self.browser, 10).until(
                     lambda b: not b.find_elements(By.CSS_SELECTOR, ".tt-dc.flag [data-tt-stamp].ok"))

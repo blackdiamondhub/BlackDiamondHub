@@ -99,6 +99,7 @@ class EgressHost(models.Model):
             name="egress_host_key")]
         indexes = [models.Index(fields=["app_id", "day"], name="egress_host_app_day"),
                    models.Index(fields=["app_id", "domain"], name="egress_host_app_domain"),
+                   models.Index(fields=["app_id", "host"], name="egress_host_app_host"),
                    models.Index(fields=["day"], name="egress_host_day")]
 
 
@@ -196,6 +197,10 @@ class EgressState(models.Model):
     baseline_fetched = models.DateTimeField(null=True, blank=True)
     # The sha256 of the Public Suffix List the stored domains were grouped with (see ``egress.regroup``).
     psl_sha = models.CharField(max_length=64, blank=True)
+    # A regroup under way: the list it is for, and the last (app, host) done.
+    regroup_sha = models.CharField(max_length=64, blank=True)
+    regroup_app = models.CharField(max_length=64, blank=True)
+    regroup_host = models.CharField(max_length=253, blank=True)
 
     @classmethod
     def get(cls):

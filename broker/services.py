@@ -1044,14 +1044,17 @@ def uninstall(app_id, purge=False, *, eligible=None):
 
     With ``purge`` the connection report's delete is owed from before the
     uninstall's own transaction (its own commit), so a failure after the app
-    manager has removed the app can't roll the request back; it is withdrawn
-    only while nothing was removed, and confirmed (after that transaction has
-    committed) only once the app is certainly gone. See ``egress.jobs``.
+    manager has removed the app can't roll the request back. It is withdrawn
+    only on a definite failure (nothing was sent, or the manager refused with a
+    4xx): after an ambiguous delete (no reply, a timeout, a 5xx) the manager may
+    have removed the app, so the request stays and the waker settles it
+    against the manager (``egress.jobs.settle_requests``). It is confirmed
+    (after that transaction has committed) only once the app is certainly gone.
     """
     with leases.held(app_id, "uninstall"):
         if purge:
             _owe_report_purge(app_id)
-        progress = {"removed": False}
+        progress = {"removed": False, "maybe": False}
         try:
             with leases.fence():
                 record = AppInstall.objects.filter(app_id=app_id).first()  # read under the lease
@@ -1059,7 +1062,7 @@ def uninstall(app_id, purge=False, *, eligible=None):
                     eligible(record)
                 result = _uninstall_app(app_id, record, purge, {"deleted": False, "purged_data": False}, progress)
         except BaseException:
-            if purge and not progress["removed"]:
+            if purge and not progress["removed"] and not progress["maybe"]:
                 _withdraw_report_purge(app_id)
             raise
         if purge:
@@ -1100,6 +1103,20 @@ def _clear_report(app_id):
         return False
 
 
+def delete_ambiguous(exc):
+    """True when a failed delete may still have removed the app: no reply (a
+    read timeout, a dropped connection), a transport failure after sending, a
+    5xx, an unreadable success, or anything unexpected. False only when it
+    certainly didn't act: never sent, or refused with a 4xx."""
+    if isinstance(exc, supervisor.NotSent):
+        return False
+    if isinstance(exc, supervisor.SupervisorUnavailable):  # SupervisorNoReply and other transport failures
+        return True
+    if isinstance(exc, supervisor.SupervisorError):
+        return exc.status is None or not 400 <= exc.status < 500
+    return True
+
+
 def _uninstall_app(app_id, record, purge, result, progress=None):
     from appliances import remove
 
@@ -1117,6 +1134,10 @@ def _uninstall_app(app_id, record, purge, result, progress=None):
         except (supervisor.NotFound, supervisor.SupervisorDisabled):
             if record is None:
                 raise ServiceError(f"{app_id} isn't installed") from None
+        except BaseException as exc:
+            if progress is not None and delete_ambiguous(exc):
+                progress["maybe"] = True  # it may have acted: the purge request stays
+            raise
     if record is not None:
         from hub import guest_access
 

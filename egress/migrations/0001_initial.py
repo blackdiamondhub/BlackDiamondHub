@@ -48,6 +48,9 @@ class Migration(migrations.Migration):
                 ('baseline', models.JSONField(default=dict)),
                 ('baseline_fetched', models.DateTimeField(blank=True, null=True)),
                 ('psl_sha', models.CharField(blank=True, max_length=64)),
+                ('regroup_sha', models.CharField(blank=True, max_length=64)),
+                ('regroup_app', models.CharField(blank=True, max_length=64)),
+                ('regroup_host', models.CharField(blank=True, max_length=253)),
             ],
         ),
         migrations.CreateModel(
@@ -117,7 +120,7 @@ class Migration(migrations.Migration):
                 ('ech', models.BooleanField(default=False)),
             ],
             options={
-                'indexes': [models.Index(fields=['app_id', 'day'], name='egress_host_app_day'), models.Index(fields=['app_id', 'domain'], name='egress_host_app_domain'), models.Index(fields=['day'], name='egress_host_day')],
+                'indexes': [models.Index(fields=['app_id', 'day'], name='egress_host_app_day'), models.Index(fields=['app_id', 'domain'], name='egress_host_app_domain'), models.Index(fields=['app_id', 'host'], name='egress_host_app_host'), models.Index(fields=['day'], name='egress_host_day')],
                 'constraints': [models.UniqueConstraint(fields=('app_id', 'install', 'version', 'digest', 'day', 'kind', 'host', 'sni', 'port', 'outcome'), name='egress_host_key')],
             },
         ),

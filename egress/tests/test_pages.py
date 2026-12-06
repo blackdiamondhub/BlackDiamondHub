@@ -11,7 +11,7 @@ from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from broker import catalog, jobs as broker_jobs, services
+from broker import catalog, jobs as broker_jobs, services, supervisor
 from broker.models import AppInstall
 from broker.tests.base import reset_broker
 from broker.tests.test_supervisor import SUPERVISOR, CatalogTestCase, SupervisorMixin, catalog_data, version
@@ -549,11 +549,12 @@ class JobTests(TestCase):
         self.assertFalse(EgressPurge.objects.exists())
 
     def test_an_uninstall_that_fails_owes_no_delete(self):
+        # A definite refusal; an ambiguous failure keeps the request (test_review_r9).
         reset_broker()
         self.addCleanup(reset_broker)
         ingest.ingest(envelope([row()]))
-        with patch("broker.supervisor.delete_app", side_effect=RuntimeError("boom")):
-            with self.assertRaises(RuntimeError):
+        with patch("broker.supervisor.delete_app", side_effect=supervisor.Conflict("busy", 409)):
+            with self.assertRaises(supervisor.Conflict):
                 services.uninstall("weather", True)
         self.assertFalse(EgressPurge.objects.exists())
         self.assertTrue(EgressHost.objects.exists())
@@ -571,11 +572,11 @@ class JobTests(TestCase):
         def delete_app(app_id, purge_data):
             with patch("broker.leases.busy", return_value=True):
                 ticks.append(jobs.retry_purges())
-            raise RuntimeError("boom")
+            raise supervisor.Conflict("busy", 409)
 
         with patch("broker.supervisor.delete_app", side_effect=delete_app), \
                 patch("appliances.remove.remove_all"), self.gone():
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(supervisor.Conflict):
                 services.uninstall("weather", True)
             self.assertEqual(ticks, [0])
             self.assertFalse(EgressPurge.objects.exists())  # withdrawn

@@ -104,6 +104,13 @@ def refresh(force=False, now=None):
     except ValueError:
         log.warning("baseline file is malformed; keeping the last copy")
         return _fetched(state, now, "failed")
+    from . import regroup
+
+    regroup.ensure()  # bounded; a big regroup carries on next tick
+    if not regroup.done():
+        # The stored rows are still being regrouped for a new list: settle
+        # against the new file once they are (the next tick fetches again).
+        return "deferred"
     parsed = {app: frozenset(psl.domain_of(h) for h in names) for app, names in hosts.items()}
     apply(parsed, etag=resp.headers.get("etag", ""), now=now, hosts=hosts)
     return "updated"
@@ -129,7 +136,7 @@ def apply(parsed, etag="", now=None, hosts=None):
 
     now = now or timezone.now()
     state = EgressState.objects.select_for_update().get(pk=EgressState.get().pk)
-    regroup.ensure(state)  # the stored domains first, so both sides use the same list
+    regroup.prepare(state)  # the baseline's own names on the list in use (refresh waits for the rows)
     hosts = parsed if hosts is None else hosts
     state.baseline = {"etag": etag, "apps": {a: sorted(d) for a, d in parsed.items()},
                       "hosts": {a: sorted(h) for a, h in hosts.items()}, "psl": regroup.list_sha()}

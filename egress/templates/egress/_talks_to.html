@@ -50,6 +50,9 @@
 .tt-dc .why .tt-badge.tt-stamp { color: var(--ok); }
 .tt-dc .ex { grid-column: 1 / 4; color: var(--mut); font-size: 13.5px; line-height: 1.45; }
 .tt-dc .tt-act { grid-column: 4; grid-row: 1 / span 2; align-self: center; justify-self: end; }
+/* After Looks fine the OK pill takes the action column and the reason loses its icon (<=760 keeps the inline pill). */
+.tt-dc .tt-okpill { grid-column: 4; grid-row: 1 / span 2; align-self: center; justify-self: end; }
+.tt-dc:not(.fine) .tt-okpill, .tt-dc.fine .tt-act, .tt-dc.fine .why .tt-stamp { display: none; }
 .tt-dc .tt-err { grid-column: 1 / -1; }
 .tt-didnt summary .flag-ic { color: #ffc94d; }
 .tt-empty { margin: 4px 22px 12px; }
@@ -68,7 +71,7 @@
     .tt-dc { grid-template-columns: minmax(0, 1fr) var(--dc-act, 0px); }
     .tt-dc > :not(.tt-act) { grid-column: 1; }
     .tt-dc .n { justify-self: start; }
-    .tt-dc .tt-act { grid-column: 2; grid-row: 1 / span 4; }
+    .tt-dc .tt-act, .tt-dc .tt-okpill { grid-column: 2; grid-row: 1 / span 4; }
 }
 @media (max-width: 760px) {
     .tt-fresh { margin-left: 0; flex-basis: 100%; }
@@ -76,6 +79,8 @@
     .tt-row .l1 { flex-direction: column; align-items: flex-start; }
     .tt-act { grid-column: 1; grid-row: auto; order: 99; margin-top: 8px; }
   .tt-act:has(.done) { display: none; }
+  .tt-dc.fine .tt-okpill { display: none; }
+  .tt-dc.fine .why .tt-stamp { display: inline-flex; }
     .tt-top .ap-tabs { flex-basis: 100%; max-width: none; }
     .tt-act .hst-btn { width: 100%; }
     .tt-facts .sep1 { display: block; height: 0; overflow: hidden; }
@@ -131,6 +136,7 @@
         <div class="tt-dc-list{% if talks.didnt_flagged %} has-action{% endif %}">
         {% for d in talks.didnt %}{% if d.flagged %}<div class="tt-dc flag" data-tt-item data-name="{{ d.name }}"><span class="tt-name">{{ d.name }}</span><span class="why"><span class="tt-stamp" data-tt-stamp><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i></span>{{ d.reason }}</span><span class="n">{{ d.times }} · Last {{ d.last }}</span>
             <form class="tt-act" method="post" action="{% url 'hub_settings_app_egress_fine' app.id %}">{% csrf_token %}<input type="hidden" name="host" value="{{ d.key }}"><input type="hidden" name="local" value="1"><button class="hst-btn ghost tt-fine" type="submit" aria-label="Looks fine: {{ d.name }}">Looks fine</button></form>
+            <span class="tt-badge ok tt-okpill" role="img" aria-label="Marked fine"><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5l3 3 7-7" fill="none" stroke="currentColor" stroke-width="2.2"/></svg> OK</span>
             <span class="ex">{{ d.explain }}</span><div class="tt-err" role="status" hidden></div></div>{% else %}<div class="tt-dc"><span class="tt-name">{{ d.name }}</span><span class="why">{{ d.reason }}</span><span class="n">{{ d.times }} · Last {{ d.last }}</span>{% if d.explain %}<span class="ex">{{ d.explain }}</span>{% endif %}</div>{% endif %}{% endfor %}
         </div>
     </details>
@@ -185,7 +191,7 @@
     function syncDidnt() {
         var flag = card.querySelector('.tt-didnt summary .tt-sum-flag');
         if (!flag) return;
-        var left = card.querySelectorAll('.tt-dc.flag [data-tt-stamp]:not(.ok)').length;
+        var left = card.querySelectorAll('.tt-dc.flag:not(.fine)').length;
         flag.style.display = left ? '' : 'none';
     }
     var snack = document.getElementById('tt-snack'), snackText = document.getElementById('tt-snack-text');
@@ -210,6 +216,7 @@
                     // (never a bare check, which would read as "pointing inside is fine").
                     var check = '<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5l3 3 7-7" fill="none" stroke="currentColor" stroke-width="2.2"/></svg>';
                     if (badge) { badge.className = 'tt-badge tt-stamp ok'; badge.innerHTML = check + ' OK'; }
+                    if (row.classList.contains('flag')) { row.classList.add('fine'); if (badge) { badge.setAttribute('role', 'img'); badge.setAttribute('aria-label', 'Marked fine'); } }
                     btn.classList.add('done');
                     setCheck(d);
                     syncDidnt();
@@ -239,7 +246,8 @@
         if (!it) return;
         post(undoForm).then(function (d) {
             if (d && d.ok) {
-                if (it.badge) { it.badge.className = it.wasClass; it.badge.innerHTML = it.was; }
+                if (it.badge) { it.badge.className = it.wasClass; it.badge.innerHTML = it.was; it.badge.removeAttribute('role'); it.badge.removeAttribute('aria-label'); }
+                it.row.classList.remove('fine');
                 it.btn.classList.remove('done'); it.btn.disabled = false;
                 setCheck(d);
                 syncDidnt();

@@ -7,6 +7,7 @@
 - retention, in short batches.
 """
 import logging
+from collections import Counter
 from datetime import timedelta
 
 from django.db import DatabaseError, transaction
@@ -57,6 +58,25 @@ def _delete(qs):
         total += qs.model.objects.filter(pk__in=ids).delete()[0]
 
 
+def _delete_domains(qs):
+    """Delete the domains in ``qs`` BATCH at a time, each batch in one
+    transaction with the release of their apps' ``domains:`` slots, under the
+    reporting lock (serial with ingest, which takes and fills slots under it).
+    A failure or crash leaves both or neither, so the counter always equals
+    the rows. Returns rows deleted."""
+    total = 0
+    while True:
+        with transaction.atomic():
+            EgressState.locked()
+            rows = list(qs.order_by("pk").values_list("pk", "app_id")[:BATCH])
+            if not rows:
+                return total
+            EgressDomain.objects.filter(pk__in=[pk for pk, _ in rows]).delete()
+            for app_id, n in Counter(app for _, app in rows).items():
+                EgressCount.objects.filter(scope=f"domains:{app_id}").update(keys=Greatest(F("keys") - n, 0))
+            total += len(rows)
+
+
 def prune(now=None):
     now = now or timezone.now()
     cut = now - KEEP
@@ -73,11 +93,8 @@ def prune(now=None):
     notices.expire(now)
     # New / not-yet-listed domains not seen for 90 days are forgotten; a hub
     # decision (Looks fine, a cleared pair) stays while the app is installed.
-    stale = EgressDomain.objects.filter(status__in=(NEW, UNSEEDED, CATALOG), last_seen__lt=cut)
-    for app_id in set(stale.values_list("app_id", flat=True)):
-        n = _delete(stale.filter(app_id=app_id))
-        EgressCount.objects.filter(scope=f"domains:{app_id}").update(keys=Greatest(F("keys") - n, 0))
-    done["domains"] = True
+    done["domains"] = _delete_domains(
+        EgressDomain.objects.filter(status__in=(NEW, UNSEEDED, CATALOG), last_seen__lt=cut))
     done["decisions"] = _forget_decisions(now)
     # After the decisions: a tombstone outlives anything it could still have
     # to drop (rows are at most 8 days old) and holds the decisions 90 days.
@@ -100,7 +117,7 @@ def _forget_decisions(now):
     keep = installed | held
     gone = EgressDomain.objects.filter(status=REVIEWED, last_seen__lt=cut).exclude(app_id__in=keep)
     clears = EgressMismatchClear.objects.filter(cleared_at__lt=cut).exclude(app_id__in=keep)
-    return _delete(gone) + _delete(clears)
+    return _delete_domains(gone) + _delete(clears)
 
 
 # --- "delete data" ----------------------------------------------------------------

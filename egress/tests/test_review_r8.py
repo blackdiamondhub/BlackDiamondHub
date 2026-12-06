@@ -90,9 +90,10 @@ class PurgeIntentTests(TransactionTestCase):
         self.assertTrue(EgressHost.objects.exists())
 
     def test_a_failure_before_removal_withdraws_it(self):
-        with mock.patch("broker.supervisor.delete_app", side_effect=RuntimeError("boom")), \
+        # A definite refusal (409): the app manager didn't act. (An ambiguous one keeps it: test_review_r9.)
+        with mock.patch("broker.supervisor.delete_app", side_effect=supervisor.Conflict("busy", 409)), \
                 mock.patch("appliances.remove.remove_all"):
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(supervisor.Conflict):
                 services.uninstall("weather", purge=True)
         self.assertFalse(EgressPurge.objects.exists())
         self.assertTrue(EgressHost.objects.exists())

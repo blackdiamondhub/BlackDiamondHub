@@ -205,7 +205,7 @@ class PslRegroupTests(TestCase):
 
     def test_negative_control_without_the_regroup_a_false_notice_appears(self):
         self.new_list()
-        with mock.patch.object(regroup, "ensure", return_value=False):
+        with mock.patch.object(regroup, "chunk"):
             ingest.ingest(envelope([row(host="b.shared.com", sni="b.shared.com")], seq=5))
         self.assertEqual(EgressDomain.objects.get(domain="b.shared.com").status, NEW)
         self.assertTrue(EgressNotice.objects.filter(kind=NEW_DOMAIN, domain="b.shared.com").exists())
