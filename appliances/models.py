@@ -290,9 +290,6 @@ class AuthEpoch(LockFirstDelete):
     auth_epoch = models.BigIntegerField(default=0)
     updated = models.DateTimeField(auto_now=True)
 
-    class Meta:
-        db_table = "auth_epoch"
-
 
 class Command(LockFirstDelete):
     """One command (S2). ``refused`` promises nothing was sent; ``failed`` means something was or may

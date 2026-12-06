@@ -19,7 +19,7 @@ from appliances import rules
 from broker import leases
 
 # The global order (plan §18.4). Python locks first, then rows in this table order.
-ORDER = ["broker_appinstall", "appliances_appliance", "auth_epoch", "appliances_binding",
+ORDER = ["broker_appinstall", "appliances_appliance", "appliances_authepoch", "appliances_binding",
          "appliances_mapping", "appliances_controlapproval", "appliances_command", "appliances_commandattempt",
          "appliances_intent", "appliances_controloverride", "appliances_incident", "appliances_delivery"]
 _FROM = re.compile(r'FROM "(\w+)"')
@@ -47,12 +47,12 @@ PARENTS = {  # child table: {foreign key column: parent table}
 }
 # Rows of these tables belong to one appliance and are only locked while that appliance's row is held,
 # so going back from one to another (the next appliance's mapping after this one's incident) is fine.
-CHILDREN = {"auth_epoch", "appliances_mapping", "appliances_controlapproval", "appliances_command",
+CHILDREN = {"appliances_authepoch", "appliances_mapping", "appliances_controlapproval", "appliances_command",
             "appliances_commandattempt", "appliances_intent", "appliances_controloverride",
             "appliances_incident", "appliances_delivery"}
 TOP = [t for t in ORDER if t not in CHILDREN]
 PK_COLUMN = {"appliances_command": "command_id", "appliances_commandattempt": "attempt_id",
-             "auth_epoch": "appliance_id"}
+             "appliances_authepoch": "appliance_id"}
 
 
 def _raw_cursor(context):

@@ -272,6 +272,7 @@ class Runner:
         self.role_seq = {}
         self.infos = {}
         self._observe_lock = threading.Lock()
+        self._observed_mark = (0, 0)  # fence_mark of the newest snapshot matched
         self.client = None
         self.loop = None
         self.thread = None
@@ -384,7 +385,7 @@ class Runner:
                 self.keys[info.key] = role
                 self.units[role] = getattr(info, "unit_of_measurement", "") or ""
                 self.infos[role] = info
-            self.session_no = next_session()
+            self.session_no = next_session(await asyncio.to_thread(persisted_session))
             self.frame_seq = 0
             self.reported = {}
             self.client = client
@@ -591,8 +592,17 @@ class Runner:
 
         from .control import observe
 
+        mark = fence_mark(fence)
         try:
-            with self._observe_lock:  # flushes may overlap: one matching (and baseline update) at a time
+            # Flushes overlap (each decodes in its own thread) and may finish out of order: one matching
+            # at a time, and never one older than the newest already matched. Every snapshot holds all
+            # the roles' latest states, so a skipped older one loses nothing; matching it would rewind
+            # the baseline and log a change that never happened.
+            with self._observe_lock:
+                if mark < self._observed_mark:
+                    log.debug("appliance %s: an older decode finished late; not matched", self.appliance_key)
+                    return
+                self._observed_mark = mark
                 observe.on_readings(self.ticket, decoded, fence, self.clock(), baseline=self.reported)
         except Exception:  # noqa: BLE001 - never kill the loop
             log.exception("appliance %s: matching readings to commands failed", self.appliance_key)
@@ -792,14 +802,37 @@ _session_lock = threading.Lock()
 _last_session = 0
 
 
-def next_session():
+def next_session(floor=0):
     """A new link session number, larger than every earlier one: of this Runner, of one it replaced
-    and of an earlier process (wall-clock nanoseconds, kept strictly increasing). A command's readback
-    fence and its handoff compare these, so they must never repeat (appliances.control.observe)."""
+    and of an earlier process. Wall-clock nanoseconds, but never at or below ``floor`` (the largest
+    one persisted, :func:`persisted_session`) or the last one this process gave: the wall clock may
+    step back across a restart. A command's readback fence and its handoff compare these, so they
+    must never repeat or go back (appliances.control.observe)."""
     global _last_session
     with _session_lock:
-        _last_session = max(time.time_ns(), _last_session + 1)
+        _last_session = max(time.time_ns(), _last_session + 1, int(floor or 0) + 1)
         return _last_session
+
+
+def persisted_session():
+    """The largest link session any kept command attempt was sent on (0 if none). Raises if the
+    database can't say: the session then fails and is retried, rather than starting with a number a
+    pending readback might not count."""
+    from django.db import close_old_connections
+    from django.db.models import Max
+
+    from .models import CommandAttempt
+
+    try:
+        return CommandAttempt.objects.aggregate(m=Max("link_session"))["m"] or 0
+    finally:
+        close_old_connections()
+
+
+def fence_mark(fence):
+    """``(session, seq)`` of the newest frame in a fence (role -> (session, seq[, at])): the order
+    snapshots were taken in, across sessions too (session numbers only grow)."""
+    return max(((g[0], g[1]) for g in (fence or {}).values() if g), default=(0, 0))
 
 
 def _peer(client):

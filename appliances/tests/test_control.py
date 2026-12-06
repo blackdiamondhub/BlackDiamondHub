@@ -16,7 +16,7 @@ from django.utils import timezone
 
 from bdh_sdk import appliances as ap
 
-from appliances import bindings, connector
+from appliances import bindings, connector, worker
 from appliances.control import common, gate, observe, pipeline, policy, rate, results
 from appliances.control.common import (ACCEPTED, DISPATCHED, FAILED, NOT_SENT, OBSERVED, REFUSED, SENT,
                                        TIMED_OUT, UNCERTAIN)
@@ -584,6 +584,41 @@ class ExternalChangeTests(ControlBase):
         self.later({"mode_setting": "eco"})
         self.assertEqual(self.fresh(cmd).state, OBSERVED)
         self.assertEqual(self.events(), [])
+
+    def test_an_older_decode_finishing_late_never_rewinds_the_baseline(self):
+        """Two flushes decode at once and the older finishes last: it is not matched, so the baseline
+        stays at the newer reading and no change is invented (back, then forward again)."""
+        Intent.objects.update(ended_at=timezone.now(), ended_how="expired")
+        runner = worker.Runner(next(iter(worker.Manager().wanted().values())),
+                               decode_apply=lambda decoded, source: decoded,
+                               write_status=lambda status, evaluate: None)
+        runner.reported = self.baseline  # high_demand, from setUp's readback
+        t, s = timezone.now().timestamp(), worker.next_session()
+
+        def flush(seq, mode, ago):
+            decoded = ap.Decoded(values={"mode_setting": mode}, observed_at=t - ago)
+            runner._decode_apply_observe(decoded, ap.ESPHOME, {"water_heater": (s, seq, t - ago)})
+
+        with mock.patch("django.db.close_old_connections"):  # the test's transaction stays open
+            flush(3, "electric", 1)   # newer: the panel changed it
+            flush(2, "high_demand", 2)  # older, finished late
+            flush(4, "electric", 0)   # nothing changed since 3
+        self.assertEqual(self.baseline["mode_setting"], "electric")
+        self.assertEqual([e["data"]["changes"] for e in self.events()],
+                         [[{"control": "mode", "from": "high_demand", "to": "electric"}]])
+
+
+class SessionTests(SimpleTestCase):
+    def test_a_session_is_later_than_the_last_persisted_one_when_the_clock_went_back(self):
+        with mock.patch.object(worker, "_last_session", 0), \
+                mock.patch.object(worker.time, "time_ns", return_value=1_000):
+            self.assertEqual(worker.next_session(5_000), 5_001)
+            self.assertEqual(worker.next_session(5_000), 5_002)
+            self.assertEqual(worker.next_session(), 5_003)
+
+    def test_a_fence_mark_is_its_newest_frame(self):
+        self.assertEqual(worker.fence_mark({"a": (7, 3, 1.0), "b": (7, 9), "c": (6, 50, 2.0)}), (7, 9))
+        self.assertEqual(worker.fence_mark({}), (0, 0))
 
 
 class HandoffTests(SimpleTestCase):

@@ -253,6 +253,23 @@ class FakeBoardControlTests(TransactionTestCase):
         self.assertEqual([c["outcome"] for c in self.writes()], ["applied"])
         self.assertFalse(ControlOverride.objects.exists())
 
+    def test_a_dispatched_command_is_read_back_after_the_wall_clock_stepped_back(self):
+        """Sent before a restart, and the wall clock is earlier after it (NTP stepped it back): the
+        new process's session must still be later than the one the command was sent on."""
+        attempt, cmd = self.command("mode", "eco")
+        self.assertEqual(attempt.outcome, SENT)
+        until("the board to log it", self.writes)
+        self._stop_runner()
+        self.assertEqual(self.server.call(self.device.release_pending), 1)
+        # The send happened "an hour later" than this process's clock now reads.
+        ahead = time.time_ns() + 3600 * 10**9
+        CommandAttempt.objects.filter(pk=attempt.pk).update(link_session=ahead)
+        with mock.patch.object(worker, "_last_session", 0):  # a new process
+            self._start_runner()
+            self.assertGreater(self.runner.session_no, ahead)
+            cmd = until("observed", lambda: (c := self.state(cmd)).state == OBSERVED and c)
+        self.assertEqual(cmd.value_observed, "eco")
+
     # -- external changes -----------------------------------------------------------------------------
     def test_a_change_at_the_panel_against_the_intent_raises_the_override(self):
         _, cmd = self.command("mode", "eco")

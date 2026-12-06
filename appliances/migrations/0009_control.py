@@ -26,9 +26,6 @@ class Migration(migrations.Migration):
                 ('auth_epoch', models.BigIntegerField(default=0)),
                 ('updated', models.DateTimeField(auto_now=True)),
             ],
-            options={
-                'db_table': 'auth_epoch',
-            },
         ),
         migrations.CreateModel(
             name='Command',
