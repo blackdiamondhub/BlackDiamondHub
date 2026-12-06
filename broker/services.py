@@ -2680,7 +2680,46 @@ def _minted_for_running(row, generation, view, image):
     generation with no recorded build, or none named, is minted for nothing."""
     if "container_image" not in view:
         return True
-    return bool(isinstance(generation, int) and image and tokens.minted_for(row, generation, image))
+    if not (isinstance(generation, int) and image):
+        return False
+    return tokens.minted_for(row, generation, image) or _grandfather(row, generation, view, image)
+
+
+def _grandfather(row, generation, view, image):
+    """Adopt, once, a token generation an older hub image made (the provenance migration recorded it
+    with no build: ``IssuedGeneration.image`` ""), so an app keeps the Home Assistant access it had
+    across the deploy without a re-pair. Only when the container itself presents that generation's
+    token, runs, and its build is the catalog's digest for the version it runs, which is a version of
+    ``row`` (the installed one, or the one a pending swap's rollback restores). Records the build on
+    the generation (one-time: it is no longer "" after) and audits it. Anything else: False (fenced).
+    The caller holds ``row``'s identity locks (leases.fence + _lock_identity)."""
+    from .models import AuditEntry, IssuedGeneration
+
+    issued = IssuedGeneration.objects.filter(app_id=row.app_id, generation=generation, image="")
+    if not issued.exists() or view.get("running") is not True:
+        return False
+    tid = view.get("container_token_id")
+    if not isinstance(tid, str) or tid != tokens.token_id(row.app_id, generation):
+        return False
+    live = view.get("installed_version") or ""
+    pending = row.pending_access or {}
+    if generation == pending.get("generation"):
+        return False  # a swap's new token: minted by this hub for its build, never one an older hub made
+    if not live or live not in {row.version, pending.get("old_version"), pending.get("version")} - {None, ""}:
+        return False
+    data = catalog.get(refresh_stale=False)  # the cached copy: no network under the identity locks
+    try:
+        entry = catalog.by_image(row.app_id, image, data) if data is not None else None
+    except catalog.CatalogError:
+        entry = None
+    if not entry or entry.get("version") != live or not _same_build(image, entry.get("image")):
+        return False
+    if not issued.update(image=image):
+        return False
+    AuditEntry.record(row.app_id, "ha.generation_adopted", True, json.dumps(
+        {"generation": generation, "version": live, "image": _digest(image)}))
+    log.info("%s: token generation from before the provenance record adopted for %s", row.app_id, live)
+    return True
 
 
 def _running_generation(record, view, pending):

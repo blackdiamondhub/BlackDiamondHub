@@ -27,9 +27,8 @@ def v(ver, *perms):
     return version(ver, permissions=["alerts", *perms])
 
 
-@override_settings(**SUPERVISOR)
-class AccessBase(SupervisorMixin, CatalogTestCase, TestCase):
-    """A hub with a fake supervisor, catalog and Home Assistant (no tests)."""
+class AccessSetup(SupervisorMixin, CatalogTestCase):
+    """A hub with a fake supervisor, catalog and Home Assistant (no tests; mixed with a test case)."""
 
     def setUp(self):
         super().setUp()
@@ -68,6 +67,11 @@ class AccessBase(SupervisorMixin, CatalogTestCase, TestCase):
                                 json.dumps({"domain": "light", "service": "turn_on", "entity_id": entity}),
                                 content_type="application/json", SERVER_PORT="8099",
                                 HTTP_AUTHORIZATION=f"Bearer {token}")
+
+
+@override_settings(**SUPERVISOR)
+class AccessBase(AccessSetup, TestCase):
+    """A hub with a fake supervisor, catalog and Home Assistant (no tests)."""
 
 
 class AccessTests(AccessBase):
@@ -229,6 +233,40 @@ class AccessTests(AccessBase):
         self.assertIsNotNone(self.record().pending_access)
         self.assertEqual(self.light(new).status_code, 403)
         self.assertEqual(self.light(new, "light.hall").status_code, 403)
+
+    def test_a_fenced_app_stays_fenced_through_a_restart_and_recovers_on_its_next_update(self):
+        # A restart (Settings -> Apps -> Restart, the supervisor's own restart, an on-demand start) runs
+        # the same container token and mints nothing, so the fence stands; the hub's next update of the
+        # app mints a generation for the build it runs (M2's _mint_for_build) and that one promotes.
+        self.publish(v("1.0.0", KITCHEN))
+        services.install("hello")
+        self.publish(v("2.0.0", HALL), v("1.0.0", KITCHEN))
+        record = services.update_to("hello", approve=True, wait=False)
+        new = token_for(self.record())
+        self.sup.apps["hello"]["version"] = "1.0.0"  # the supervisor's rollback, on the new token
+        services.finish("hello", record.install_attempt, timeout=1, lease_token=record.lease_token)
+        services.settle_ha_access(self.record(), supervisor.get_app("hello"))
+        fenced = self.record()
+        self.assertIsNotNone(fenced.pending_access)
+
+        supervisor.restart("hello")
+        services.settle_ha_access(self.record(), supervisor.get_app("hello"))
+        services.settle_pending_access()
+        after = self.record()
+        self.assertEqual((after.generation, after.pending_access), (fenced.generation, fenced.pending_access))
+        self.assertEqual(self.light(new).status_code, 403)
+        # A token change can't start while one is pending (rotate refuses): the update is the way back.
+        with self.assertRaises(services.TokenChangePending):
+            services.rotate_token("hello")
+
+        services.update_to("hello", "1.0.0", approve=True)  # the version that runs
+        record = self.record()
+        self.assertNotEqual(record.generation, fenced.generation)
+        self.assertTrue(tokens.minted_for(record, record.generation, version("1.0.0")["image"]))
+        self.assertEqual(self.light(token_for(record)).status_code, 200)
+        record = self.record()
+        self.assertIsNone(record.pending_access)
+        self.assertEqual(record.ha_generation, record.generation)
 
     def test_an_unrelated_update_needs_no_fence(self):
         self.publish(v("1.0.0", KITCHEN))

@@ -159,7 +159,8 @@ class MintOnceTests(CallMixin, AccessBase):
 
     def test_a_generation_with_no_recorded_build_is_never_adopted(self):
         # The discard path: the container runs (and presents) the new token, but on a build that token
-        # wasn't minted for (an older hub's generation has no recorded image): stays fenced.
+        # wasn't minted for (here with no recorded image): stays fenced. A swap's new token is never
+        # adopted as one an older hub made (services._grandfather), even on the catalog's build.
         self.publish(v("1.0.0", KITCHEN))
         services.install("hello")
         old, new, _image = self.update(v("2.0.0", HALL))
