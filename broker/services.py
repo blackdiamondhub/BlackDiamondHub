@@ -155,6 +155,29 @@ def hub_builds(install):
             or grants.APPLIANCES_REPORT in (install.requested_permissions or ()))
 
 
+def rollback_paired(install, view):
+    """Whether a rollback of ``install`` changes a hub-paired build at EITHER end (hub M2), so it goes only
+    with an operation id to a supervisor that keeps outcomes (``supervisor._with_op``): the build that
+    runs (:func:`hub_builds`), or the one it restores (``view``'s ``previous_image``), classified by its
+    own catalog listing (by digest, else its version's entry): one that asks ``appliances.report`` is a
+    connector. A build the catalog can't classify counts as hub-paired (fail closed). An update's or a
+    rebuild's both ends are in :func:`hub_builds` already (the row asks for the target's permissions
+    before its request; a rebuild keeps the version)."""
+    if hub_builds(install):
+        return True
+    prev = (view or {}).get("previous_image") or ""
+    prev_version = (view or {}).get("previous_version") or ""
+    try:
+        entry = catalog.by_image(install.app_id, prev) if prev else None
+        if entry is None and prev_version:
+            entry = catalog.find(install.app_id, prev_version)
+    except catalog.CatalogError:
+        entry = None
+    if entry is None:
+        return True
+    return grants.APPLIANCES_REPORT in requested(entry)["permissions"]
+
+
 def _catalog_moved(app_id, exc):
     """The supervisor refused a build because its catalog names another one than the hub checked
     (``image_mismatch``; ``digest_changed`` from one before hub M2): read the catalog again, so the next
@@ -251,37 +274,78 @@ def _rebase_token(install):
 
 def _version_follows(row, live_version):
     """THE live-version reconcile (hub M2), on ``row`` locked by the caller (``_lock_identity``, in its
-    transaction): the row's version becomes the one the supervisor runs (``remote.running_build``), so the
-    build is verified and admitted again (``remote.fetch_manifest``, ``bindings.admitted_now`` read the
-    row's version). Audited. True when it changed."""
+    transaction): the row's version becomes the one the supervisor runs, so the build is verified and
+    admitted again (``remote.fetch_manifest``, ``bindings.admitted_now`` read the row's version), and what
+    it asks for becomes that version's (granted permissions narrowed to it). Audited. True when it
+    changed."""
     from .models import AppInstall, AuditEntry
 
     was = row.version
     if not live_version or was == live_version:
         return False
-    AppInstall.objects.filter(pk=row.pk).update(version=live_version, updated=timezone.now())
-    row.version = live_version
+    try:
+        asked = requested(catalog.find(row.app_id, live_version))["permissions"]
+    except catalog.CatalogError:
+        asked = list(row.requested_permissions or ())
+    now = timezone.now()
+    granted = list(_grantable(p for p in row.granted_permissions or () if p in asked))
+    AppInstall.objects.filter(pk=row.pk).update(version=live_version, version_changed=now,
+                                                requested_permissions=asked, granted_permissions=granted,
+                                                updated=now)
+    row.version, row.version_changed = live_version, now
+    row.requested_permissions, row.granted_permissions = asked, granted
     AuditEntry.record(row.app_id, "apps.version", True, f"version {was} → {live_version}: the version that runs")
     log.info("%s: the hub's record follows the live version %s (was %s)", row.app_id, live_version, was)
     return True
 
 
-def reconcile_version(install):
-    """Put ``install``'s row on the version the supervisor runs (:func:`_version_follows`, both read
-    from one view, ``remote.running_build``): after an image change that took effect while the hub
-    wasn't following it (an ``applied`` operation settled from the journal, a restart before
-    ``_follow_live``). Returns the running image ("" for an app the supervisor doesn't run), or None
-    when what runs can't be told (the caller holds)."""
-    live, live_version = remote.running_build(install)
-    if live is None:
+def _installed_version(view):
+    """The version ``view`` (the supervisor's) says is installed, or None while that isn't settled (an
+    install or update still under way, nothing installed yet, no view)."""
+    if not isinstance(view, dict) or view.get("upgrade_stage"):
         return None
-    if not live:
-        return ""
-    with leases.fence():
-        row = _lock_identity(install.pk)
-        _version_follows(row, live_version)
-    install.version = row.version
-    return live
+    return view.get("installed_version") or None
+
+
+def close_applied(app_id, ops=(), view=None, record=None):
+    """THE close of applied image-changing operations (hub M2): ``ops`` (journal operations of ``app_id``
+    the supervisor applied) come off the hub's journal (``broker.oplog``) only in the transaction that
+    puts the app's row on the version installed (:func:`_version_follows`), read from ``view`` (the
+    supervisor's answer after the change) or asked now. So no applied operation is ever off the journal
+    while the row may still name the build it replaced: a restart before the follow finds it there.
+
+    Raises :class:`OutcomeUnknown` (``ops`` stay) when the supervisor can't be asked. Returns None (``ops``
+    stay; the follow after the install, or a later ``oplog.settle``, closes them) while the change is
+    still being installed; else the view. ``record`` (the caller's copy) takes the row's new version."""
+    from .models import PendingOp
+
+    ops = [o for o in ops or () if o]
+    if view is None:
+        try:
+            view = supervisor.get_app(app_id)
+        except supervisor.SupervisorError as exc:
+            raise OutcomeUnknown(f"{app_id}: an applied operation can't be followed yet; what is installed "
+                                 f"can't be told: {exc}") from exc
+    install = record if record is not None and record.pk else AppInstall.objects.filter(app_id=app_id).first()
+    live_version = _installed_version(view)
+    if install is None:  # uninstalled since: nothing to follow
+        PendingOp.objects.filter(app_id=app_id, op__in=ops).delete()
+        return view
+    if not live_version:
+        return None
+    try:
+        with leases.fence():
+            row = _lock_identity(install.pk)
+            _version_follows(row, live_version)
+            if ops:
+                PendingOp.objects.filter(app_id=app_id, op__in=ops).delete()
+    except AppInstall.DoesNotExist:
+        PendingOp.objects.filter(app_id=app_id, op__in=ops).delete()
+        return view
+    if record is not None:
+        for name in ("version", "version_changed", "requested_permissions", "granted_permissions"):
+            setattr(record, name, getattr(row, name))
+    return view
 
 
 def put_settings(install):
@@ -506,7 +570,7 @@ def _install_new(app_id, version, network, allow_lan, permissions, show_to_guest
         with leases.fence():
             record.delete()
         raise
-    oplog.finish(op)
+    # Applied, not followed yet: it stays on the journal until the install is followed (``_finish``).
     return record
 
 
@@ -524,6 +588,12 @@ def _finish(record, timeout, attempt=None):
     guest result (``hub.guest_access.on_manifest``) or None."""
     attempt = attempt or record.install_attempt
     view = wait_installed(record.app_id, timeout)
+    # The install's applied operation comes off the journal only with the row on what is installed
+    # (close_applied); one that can't be settled now stays for the next settle.
+    try:
+        oplog.settle(record.app_id, view=view)
+    except Exception:  # noqa: BLE001 - never fails the install: it stays on the journal
+        log.exception("%s: its operations weren't settled after the install", record.app_id)
     # The supervisor's own view (where the app is, its network and lifecycle):
     # not from the app, so it doesn't wait for the manifest's verification.
     if not _apply_view(record, view, attempt):
@@ -652,7 +722,7 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
         _catalog_moved(record.app_id, exc)
         _restore(record, before, reput=False)
         raise
-    oplog.finish(op)
+    # Applied, not followed yet: off the journal once the update is followed (``_finish``).
     if wait:
         try:
             _finish(record, timeout)
@@ -686,11 +756,18 @@ def _off_journal(op, exc):
 
 
 def _settled(op, app_id):
-    """The supervisor's record of operation ``op`` (:func:`supervisor.settle_op`); a final outcome takes it
-    off the hub's journal (``broker.oplog``), anything else leaves it there to be settled before the app's
-    token is re-paired."""
+    """The supervisor's record of operation ``op`` (:func:`supervisor.settle_op`). ``refused`` or ``dead``
+    takes it off the hub's journal (``broker.oplog``); ``applied`` only with the row on what is installed
+    (:func:`close_applied`), and when that can't be read it stays and counts as ``unknown``; anything else
+    leaves it there to be settled before the app's token is re-paired."""
     outcome = supervisor.settle_op(op, app_id)
-    if outcome in oplog.FINAL:
+    if outcome == "applied":
+        try:
+            close_applied(app_id, [op])
+        except OutcomeUnknown as exc:
+            log.warning("%s", exc)
+            return "unknown"
+    elif outcome in oplog.FINAL:
         oplog.finish(op)
     return outcome
 
@@ -713,19 +790,24 @@ def _restore(record, before, *, reput):
     for name, value in before.items():
         setattr(record, name, value)
     op = oplog.begin(record.app_id, "restore", "", record.generation) if reput else None
+    reply, applied = None, False
     with leases.fence():
         record.save(update_fields=[*before, "updated"])
         if reput:
             # Point the supervisor back at the version that is still installed,
             # which clears its failed state without pulling anything.
             try:
-                _put(record, op=op)
-                op = oplog.finish(op)
+                reply, applied = _put(record, op=op), True
             except supervisor.SupervisorError as exc:
                 if _definitely_not_taken(exc):
-                    op = _off_journal(op, exc)
+                    _off_journal(op, exc)
                 log.warning("%s: couldn't point the supervisor back at %s: %s",
                             record.app_id, record.version, exc)
+    if applied:
+        try:  # off the journal only with the row on what is installed (close_applied)
+            close_applied(record.app_id, [op], view=reply if isinstance(reply, dict) else None)
+        except OutcomeUnknown as exc:
+            log.warning("%s", exc)
     remote.installs_changed()
 
 
@@ -1120,8 +1202,9 @@ def update_build(app_id, *, timeout=INSTALL_TIMEOUT, by="", on_attempt=None):
                     audit(False, f"{live}: catalog_unavailable")
                     raise RebuildRefused(str(exc), "catalog_unavailable") from exc
                 raise
+            replied = []  # an outcome inferred from a view: it stays on the journal for oplog.settle
         else:
-            oplog.finish(op)
+            replied = [op]  # applied: off the journal with the follow below (close_applied)
         target = (staged.get("rebuild_target") or {}).get("image") or ""
         audit(True, f"{live}: started {from_image} -> {target or '(build not reported)'}")
         try:
@@ -1148,7 +1231,7 @@ def update_build(app_id, *, timeout=INSTALL_TIMEOUT, by="", on_attempt=None):
         except ServiceError as exc:  # still installing at the deadline
             audit(False, f"{live}: outcome unknown ({exc})")
             raise OutcomeUnknown(str(exc)) from exc
-        _follow_live(record, done)
+        _follow_live(record, done, replied)
         attempt = record.install_attempt
         if _apply_view(record, done, attempt):
             _load_manifest(record, attempt=attempt)
@@ -1210,6 +1293,9 @@ def rollback(app_id, *, by=""):
         # supervisor refused, or the publisher the install has now, is never substituted. With no record
         # the restored build gets a fresh generation and is admitted only through the catalog
         # (bindings.admit_running holds it otherwise: "can't confirm the earlier build").
+        # Both ends classified (rollback_paired): restoring a connector's build, or leaving one, needs a
+        # supervisor that keeps operation outcomes, whatever the build that runs now is.
+        paired = rollback_paired(record, view)
         proof = AdmittedBuild.latest(record, prev)
         gen = proof.generation if proof is not None and proof.generation else None
         if gen is not None and not tokens.minted_for(record, gen, prev):
@@ -1236,7 +1322,7 @@ def rollback(app_id, *, by=""):
         try:
             with leases.fence():
                 done = supervisor.rollback(app_id, expect_image=prev, token=token_for(record), generation=gen,
-                                           op=op, hub_builds=hub_builds(record))
+                                           op=op, hub_builds=paired)
         except supervisor.SupervisorError as exc:
             kind = getattr(exc, "kind", "") or type(exc).__name__
             if _definitely_not_taken(exc):
@@ -1258,7 +1344,7 @@ def rollback(app_id, *, by=""):
                 AuditEntry.record(app_id, "apps.rollback", False, f"{prev}: {kind}, {outcome}: not taken{who}")
                 raise
             done = None
-            if outcome == "applied":
+            if outcome == "applied":  # followed by _settled (close_applied), or still on the journal
                 try:
                     done = supervisor.get_app(app_id)
                 except supervisor.SupervisorError:
@@ -1266,12 +1352,11 @@ def rollback(app_id, *, by=""):
             if done is None:
                 AuditEntry.record(app_id, "apps.rollback", False, f"{prev}: outcome {outcome}{who}")
                 raise OutcomeUnknown(str(exc)) from exc
-        else:
-            oplog.finish(op)
+        # Applied: off the journal only with the row on what is installed (_follow_live → close_applied).
         unconfirmed = "" if proof is not None else (
             "; can't confirm the earlier build: held until the catalog lists it")
         AuditEntry.record(app_id, "apps.rollback", True, f"to {prev} (generation {gen}){who}{unconfirmed}"[:300])
-        _follow_live(record, done)
+        _follow_live(record, done, [op])
         attempt = record.install_attempt
         if _apply_view(record, done, attempt):
             _load_manifest(record, attempt=attempt)
@@ -1349,26 +1434,16 @@ def _staged_after_lost_reply(app_id, before, want):
     return None
 
 
-def _follow_live(record, view):
+def _follow_live(record, view, ops=()):
     """After a new build installed, make the hub's row say the version that
     runs (after a rollback it still says the one rolled back from), before
-    anything reads the manifest against it. Fenced by the app's lease."""
-    live = view.get("installed_version") or ""
-    if not live or live == record.version:
-        return
+    anything reads the manifest against it, and take the request's applied
+    operations ``ops`` off the journal in the same transaction
+    (:func:`close_applied`). Fenced by the app's lease."""
     try:
-        entry = catalog.find(record.app_id, live)
-        asked = requested(entry)["permissions"]
-    except catalog.CatalogError:
-        asked = list(record.requested_permissions or ())
-    record.version_changed = timezone.now()
-    record.version = live
-    record.requested_permissions = asked
-    record.granted_permissions = _grantable(p for p in record.granted_permissions or () if p in asked)
-    with leases.fence():
-        record.save(update_fields=["version", "version_changed", "requested_permissions",
-                                   "granted_permissions", "updated"])
-    log.info("%s: the hub's record follows the live version %s", record.app_id, live)
+        close_applied(record.app_id, ops, view=view, record=record)
+    except OutcomeUnknown as exc:  # only without a view; never here
+        log.warning("%s", exc)
 
 
 def backfill_auto_update(views=None):

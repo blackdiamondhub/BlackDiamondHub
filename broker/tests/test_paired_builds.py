@@ -1338,7 +1338,8 @@ class AppliedRollbackFollowedTests(PairedTestCase):
         with patch.object(services, "_follow_live", side_effect=Crash), self.assertRaises(Crash):
             services.rollback("hello")
         AppLease.objects.all().delete()  # restart
-        self.assertFalse(PendingOp.objects.exists())
+        # Applied, not followed: still on the journal (round 28: off it only with the follow).
+        self.assertEqual(list(PendingOp.objects.values_list("kind", flat=True)), ["rollback"])
         self.assertEqual(self.row().version, "1.1.0")
         services.backfill_auto_update()  # sends the pending token (A's generation) ...
         AppLease.objects.all().delete()
@@ -1363,6 +1364,91 @@ class AppliedRollbackFollowedTests(PairedTestCase):
             services.backfill_auto_update()
         self.assertEqual(self.row().version, "1.1.0")
         self.assertIsNone(bindings.admitted_now(self.row()))  # the bug: A runs, held for good
+
+
+class AppliedCloseTests(PairedTestCase):
+    """An applied operation comes off the journal only in the transaction that puts the row on the version
+    installed (``services.close_applied``), on every path: the inline settle of an ambiguous reply, a
+    successful reply, and ``oplog.settle``. When what is installed can't be read it stays (OutcomeUnknown)
+    and the next settle follows it and takes it off."""
+
+    on_b_with_a_before = AppliedRollbackFollowedTests.on_b_with_a_before
+    verified_fetch = AppliedRollbackFollowedTests.verified_fetch
+    dispatched = AppliedRollbackFollowedTests.dispatched
+
+    def recovered(self):
+        AppLease.objects.all().delete()  # restart
+        self.sup.state_unknown = False
+        self.assertTrue(oplog.settle("hello"))
+        self.assertFalse(PendingOp.objects.exists())
+        self.assertEqual(self.row().version, "1.0.0")
+        self.dispatched()
+
+    def test_an_inline_settle_keeps_an_applied_operation_when_the_live_read_fails(self):
+        """An ambiguous reply (500, applied), then a 503 on the read of what is installed: the operation
+        stays on the journal and the rollback says OutcomeUnknown; the next settle follows it."""
+        self.on_b_with_a_before()
+        self.sup.rollback_reply = "500 taken"
+        real = self.sup._rollback
+
+        def then_unreadable(request):
+            resp = real(request)
+            self.sup.state["hello"]["installed_version"] = "1.0.0"
+            self.sup.apps["hello"]["version"] = "1.0.0"
+            self.sup.state_unknown = True
+            return resp
+
+        self.sup._rollback = then_unreadable
+        with self.assertRaises(services.OutcomeUnknown):
+            services.rollback("hello")
+        self.assertEqual(list(PendingOp.objects.values_list("kind", flat=True)), ["rollback"])
+        self.assertEqual(self.row().version, "1.1.0")
+        self.assertFalse(oplog.settle("hello"))  # still unreadable: held, kept
+        self.assertTrue(PendingOp.objects.exists())
+        self.recovered()
+
+    def test_a_successful_reply_stays_on_the_journal_until_the_row_follows(self):
+        self.on_b_with_a_before()
+        with patch.object(services, "_version_follows", side_effect=Crash), self.assertRaises(Crash):
+            services.rollback("hello")
+        self.assertEqual(list(PendingOp.objects.values_list("kind", flat=True)), ["rollback"])
+        self.assertEqual(self.row().version, "1.1.0")
+        self.recovered()
+
+    def test_an_updates_operation_comes_off_with_its_follow(self):
+        self.publish(version("1.0.0", image=IMG_A), version("1.1.0", image=IMG_B))
+        self.connector(version_="1.0.0", image=IMG_A)
+        self.sup.catalog = {"1.1.0": IMG_B}
+        with patch.object(services, "_finish", side_effect=Crash), self.assertRaises(Crash):
+            services.update_to("hello", "1.1.0")
+        self.assertEqual(list(PendingOp.objects.values_list("kind", flat=True)), ["update"])
+        AppLease.objects.all().delete()
+        self.assertTrue(oplog.settle("hello"))
+        self.assertFalse(PendingOp.objects.exists())
+        self.assertEqual(self.row().version, "1.1.0")
+        self.sup.catalog["1.0.0"] = IMG_A
+        services.update_to("hello", "1.0.0")
+        self.assertFalse(PendingOp.objects.exists())  # followed by _finish: off the journal with it
+        self.assertEqual(self.row().version, "1.0.0")
+
+    def test_negative_control_off_the_journal_at_the_reply(self):
+        """The old order (off the journal when the reply comes, the follow after): a crash in between
+        leaves nothing to settle, the row on 1.1.0 and A never admitted."""
+        self.on_b_with_a_before()
+
+        def old_close(app_id, ops=(), view=None, record=None):
+            for o in ops:
+                oplog.finish(o)
+            raise Crash
+
+        with patch.object(services, "close_applied", old_close), self.assertRaises(Crash):
+            services.rollback("hello")
+        AppLease.objects.all().delete()
+        self.assertTrue(oplog.settle("hello"))
+        self.assertEqual(self.row().version, "1.1.0")
+        with self.assertRaises(remote.Unverified):
+            self.verified_fetch()
+        self.assertIsNone(bindings.admitted_now(self.row()))
 
 
 class OpHeldTests(PairedTestCase):
@@ -1426,16 +1512,66 @@ class OpHeldTests(PairedTestCase):
         self.assertEqual(self.state(), (G(1), None, False))
         self.assertEqual(self.sup.state["hello"]["image"], IMG_A)
 
-    def test_an_ordinary_apps_rollback_at_level_1_is_unchanged(self):
+    def ordinary_now(self, previous=None):
+        """``hello`` runs an ordinary build (B) and its previous build (A) is listed as ``previous``
+        (catalog permissions; None: the catalog doesn't list A at all)."""
         RollbackProofTests.updated(self)
         AppInstall.objects.filter(app_id="hello").update(manifest={"id": "hello", "version": "1.0.0"})
+        if previous is not None:
+            self.publish_from("acme", version("1.0.0", image=IMG_A, permissions=previous))
         AppLease.objects.all().delete()
         self.assertFalse(services.hub_builds(self.row()))
+
+    def held_with_nothing_sent(self, level):
+        self.at(level)
+        with self.assertRaises(supervisor.OpHeld):
+            services.rollback("hello")
+        self.assertEqual(self.rollbacks(), [])
+        self.assertEqual(list(PendingOp.objects.values_list("kind", flat=True)), ["rollback"])
+        self.assertEqual(self.state(), (G(2), None, False))
+        self.assertEqual(self.sup.state["hello"]["image"], IMG_B)
+
+    def test_an_ordinary_apps_rollback_to_an_ordinary_build_at_level_1_is_unchanged(self):
+        self.ordinary_now(previous=["alerts"])
         self.at(1)
         services.rollback("hello")
         self.assertEqual(len(self.rollbacks()), 1)
         self.assertNotIn("op", json.loads(self.rollbacks()[0].content))
         self.assertFalse(PendingOp.objects.exists())
+
+    def test_restoring_a_connectors_build_from_an_ordinary_one_is_never_sent_at_level_1(self):
+        self.ordinary_now(previous=["appliances.report"])
+        self.held_with_nothing_sent(1)
+
+    def test_restoring_a_connectors_build_from_an_ordinary_one_is_never_sent_at_level_2(self):
+        self.ordinary_now(previous=["appliances.report"])
+        self.held_with_nothing_sent(2)
+
+    def test_a_rollback_target_the_catalog_cant_classify_counts_as_a_connector(self):
+        self.ordinary_now(previous=None)  # A isn't listed: fail closed
+        self.held_with_nothing_sent(1)
+
+    def leaving_a_connector(self, level):
+        """The reverse direction: a connector runs now; the build it goes back to is listed as ordinary."""
+        RollbackProofTests.updated(self)
+        self.publish_from("acme", version("1.0.0", image=IMG_A, permissions=["alerts"]))
+        AppLease.objects.all().delete()
+        self.assertTrue(services.hub_builds(self.row()))
+        self.held_with_nothing_sent(level)
+
+    def test_leaving_a_connectors_build_for_an_ordinary_one_is_never_sent_at_level_1(self):
+        self.leaving_a_connector(1)
+
+    def test_leaving_a_connectors_build_for_an_ordinary_one_is_never_sent_at_level_2(self):
+        self.leaving_a_connector(2)
+
+    def test_negative_control_a_gate_on_the_current_build_alone_sends_the_connectors_restore(self):
+        self.ordinary_now(previous=["appliances.report"])
+        self.at(1)
+        with patch.object(services, "rollback_paired", lambda install, view: services.hub_builds(install)):
+            services.rollback("hello")
+        self.assertEqual(len(self.rollbacks()), 1)
+        self.assertNotIn("op", json.loads(self.rollbacks()[0].content))  # the bug: a connector restored unsettleable
 
     def test_negative_control_without_the_gate_a_connectors_rollback_goes_out_with_no_op(self):
         RollbackProofTests.updated(self)

@@ -66,17 +66,18 @@ def outstanding(app_id):
     return list(PendingOp.objects.filter(app_id=app_id).order_by("created", "pk"))
 
 
-def settle(app_id):
+def settle(app_id, view=None):
     """Settle every journaled operation of ``app_id`` with the supervisor (``supervisor.settle_op``: one
     never seen is marked dead first, so it is refused if it arrives late). True when none is left; False
     (hold: nothing may be re-paired) while one's outcome can't be told (the supervisor can't be reached,
     the operation is still running, or its outcome is ``unknown``).
 
     An ``applied`` operation changed the build while the hub may not have followed it (it stopped, or lost
-    the reply, before ``services._follow_live``): the row's version is put on what runs
-    (``services.reconcile_version``, the same reconcile a re-pair does) BEFORE the operation comes off
-    the journal; while what runs can't be told it stays (False: held)."""
-    from . import supervisor
+    the reply, before ``services._follow_live``): it comes off the journal only in the transaction that
+    puts the row on the version installed (``services.close_applied``, the one close of an applied
+    operation), read from ``view`` (the supervisor's, when the caller has one) or asked now; while that
+    can't be told it stays (False: held)."""
+    from . import services, supervisor
 
     for row in outstanding(app_id):
         outcome = supervisor.settle_op(row.op, app_id)
@@ -84,20 +85,18 @@ def settle(app_id):
             log.warning("%s: operation %s (%s) is %s; held until it is settled", app_id, row.op, row.kind,
                         outcome)
             return False
-        if outcome == "applied" and not _followed(app_id):
-            log.warning("%s: operation %s (%s) applied, but what runs can't be told; held", app_id, row.op,
-                        row.kind)
-            return False
+        if outcome == "applied":
+            try:
+                followed = services.close_applied(app_id, [row.op], view=view)
+            except services.OutcomeUnknown as exc:
+                followed = None
+                log.warning("%s", exc)
+            if followed is None:
+                log.warning("%s: operation %s (%s) applied, but what is installed can't be told yet; held",
+                            app_id, row.op, row.kind)
+                return False
+            log.info("%s: operation %s (%s) settled: applied, followed", app_id, row.op, row.kind)
+            continue
         log.info("%s: operation %s (%s) settled: %s", app_id, row.op, row.kind, outcome)
         finish(row.op)
     return True
-
-
-def _followed(app_id):
-    """After an ``applied`` operation: the app's row is on the version that runs (True), or nothing can
-    say what runs (False). An app no longer installed has nothing to follow."""
-    from . import services
-    from .models import AppInstall
-
-    install = AppInstall.objects.filter(app_id=app_id).first()
-    return install is None or services.reconcile_version(install) is not None
