@@ -41,7 +41,7 @@ class MigrationTests(TransactionTestCase):
         econet = AppInstall.objects.create(app_id="rheem_hpwh", port=9300, upstream="http://127.0.0.1:9300")
         arctic = AppInstall.objects.create(app_id="arctic", port=9301, upstream="http://127.0.0.1:9301")
         heater = Appliance.objects.create(key="heater", install_id=econet.pk, type="water_heater/1", name="Water heater")
-        Mapping.objects.create(appliance_id=heater.pk, version=1, esphome_host="192.168.10.28", ha_device="dev1",
+        Mapping.objects.create(appliance_id=heater.pk, version=1, esphome_host="192.0.2.28", ha_device="dev1",
                                approved_at=timezone.now())
         Appliance.objects.create(key="hp1", install_id=arctic.pk, type="heat_pump/1", name="Heat pump 1")
         draft = Appliance.objects.create(key="heater2", install_id=econet.pk, type="water_heater/1", name="Heater 2")

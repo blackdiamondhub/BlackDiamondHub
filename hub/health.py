@@ -27,7 +27,17 @@ class HealthCheckMiddleware:
         history = _history()
         if history is not None:
             body['history'] = history
+        body['device_writes'] = _device_writes()
         return JsonResponse(body)
+
+
+def _device_writes():
+    """The device write gate: ``"off"`` or ``"on (<n> hosts)"`` (never which hosts)."""
+    try:
+        from appliances.control import gate
+        return gate.describe()
+    except Exception:  # noqa: BLE001 - never fail a health probe on it
+        return 'off'
 
 
 def _history():

@@ -69,7 +69,10 @@ class LockFirstDeleteTests(TestCase):
         rec = self._assert_in_order(lambda: Appliance.objects.get(pk=heater.pk).delete())
         self.assertEqual(next(iter(rec.by_txn.values())),
                          ["appliances_appliance", "appliances_binding", "appliances_mapping",
-                          "appliances_incident", "appliances_delivery"])
+                          "appliances_incident", "appliances_delivery",
+                          # the control rows (none here): only the cascade's empty deletes
+                          "appliances_controlapproval", "appliances_authepoch", "appliances_intent",
+                          "appliances_controloverride"])
         self.assertFalse(Delivery.objects.exists())
 
     def test_a_queryset_delete_of_appliances_does_too(self):

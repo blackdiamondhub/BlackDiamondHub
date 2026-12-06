@@ -16,6 +16,9 @@ class Command(BaseCommand):
                           help="Make the shadow connector column agree with the connectors (never ends one).")
 
     def handle(self, *args, check, reconcile, **opts):
+        from appliances.control import gate
+
+        self.stdout.write(f"device_writes: {gate.describe()}")
         if reconcile:
             did = bindings.reconcile()
             for line in did:

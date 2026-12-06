@@ -88,7 +88,7 @@ class NoConnectorPagesTests(_Admin, TestCase):
         self.client.post(reverse("appliances_mapping", args=["heater"]),
                          {"stamp": mapping_stamp("heater"), "esphome_host": "10.0.0.9"})
         mapping = Mapping.objects.get()
-        self.assertEqual((mapping.version, mapping.esphome_host), (before, "192.168.10.28"))
+        self.assertEqual((mapping.version, mapping.esphome_host), (before, "192.0.2.28"))
 
     def test_details_page_shows_the_connector_history(self):
         page = self.client.get(reverse("appliances_details", args=["heater"]))
@@ -188,12 +188,12 @@ class StaleRefusalTests(_Admin, TestCase):
                                             {"stamp": stamp, "esphome_host": "10.0.0.9", "ha_device": "dev1"})
                 self.assertEqual(page.status_code, 409)
                 self.assertEqual(Mapping.objects.get().version, version)
-                self.assertEqual(Mapping.objects.get().esphome_host, "192.168.10.28")
+                self.assertEqual(Mapping.objects.get().esphome_host, "192.0.2.28")
 
     def test_a_mapping_post_without_its_stamp_is_refused(self):
         page = self.client.post(reverse("appliances_mapping", args=["heater"]), {"esphome_host": "10.0.0.9"})
         self.assertEqual(page.status_code, 409)
-        self.assertEqual(Mapping.objects.get().esphome_host, "192.168.10.28")
+        self.assertEqual(Mapping.objects.get().esphome_host, "192.0.2.28")
 
     def test_an_uninstall_without_the_appliances_token_is_refused(self):
         form = uninstall_form("econet")
@@ -229,7 +229,7 @@ class StaleRefusalTests(_Admin, TestCase):
                 self.assertIn("login", response.url)
         self.assertTrue(AppInstall.objects.exists())
         self.assertIsNotNone(bindings.active(self.heater))
-        self.assertEqual(Mapping.objects.get().esphome_host, "192.168.10.28")
+        self.assertEqual(Mapping.objects.get().esphome_host, "192.0.2.28")
 
 
 class ConnectFlowTests(_Admin, TestCase):
@@ -301,7 +301,7 @@ class ApprovalStampTests(_Admin, TestCase):
         self.setup()
 
     def save(self, stamp, **extra):
-        data = {"ha_instance": "ha", "ha_device": "dev1", "esphome_host": "192.168.10.28", "esphome_port": "6053",
+        data = {"ha_instance": "ha", "ha_device": "dev1", "esphome_host": "192.0.2.28", "esphome_port": "6053",
                 "stamp": stamp}
         data.update(extra)
         return self.client.post(reverse("appliances_mapping", args=["heater"]), data)

@@ -6,11 +6,16 @@ from bdh_sdk import appliances as ap
 
 DECODE_PATH = "/_bdh/appliances/decode"
 MAPPING_PATH = "/_bdh/appliances/mapping"
+TRANSLATE_PATH = "/_bdh/appliances/translate"
 TIMEOUT = 15
 
 
 class ConnectorError(Exception):
     pass
+
+
+class ConnectorMissing(ConnectorError):
+    """The connector doesn't serve the endpoint (an older runtime)."""
 
 
 ANY = object()  # no particular image: whichever admitted image runs now
@@ -77,6 +82,8 @@ def _call(install, method, path, payload=None, image=ANY):
     if pinned:
         # A container's answer: who gave it, per the supervisor (None if it didn't say: never approved).
         _record(getattr(response, "bdh_served", None))
+    if response.status_code == 404:
+        raise ConnectorMissing(f"{install.app_id} {path}: not served")
     if response.status_code != 200:
         raise ConnectorError(f"{install.app_id} {path}: HTTP {response.status_code}")
     try:
@@ -116,3 +123,20 @@ def decode(appliance, snapshot, key=None, install=None, image=ANY):
         return ap.Decoded.from_dict(body, type_id=appliance.type)
     except (TypeError, ValueError) as exc:
         raise ConnectorError(f"{install.app_id}: bad decode: {exc}") from None
+
+
+def translate(appliance, install, control, value, snapshot, mapping_spec, image):
+    """The device commands ``install``'s ``translate`` says set ``control`` to ``value`` (pinned to
+    ``image``), checked against the approved ``mapping_spec`` (a :class:`~bdh_sdk.appliances.MappingSpec`).
+
+    Raises :class:`ConnectorMissing` when the connector takes no commands, ``ap.CommandError`` with the
+    connector's refusal (``invalid_value`` | ``not_ready``), ``ValueError`` for a malformed or
+    off-mapping answer and :class:`ConnectorError` for anything else.
+    """
+    if image is None:
+        raise ConnectorError(f"{appliance.key}: its connector's image isn't admitted")
+    ref = ap.ApplianceRef(appliance.key, appliance.type, appliance.name)
+    body = _call(install, "POST", TRANSLATE_PATH,
+                 {"appliance": ref.to_dict(), "control": control, "value": value,
+                  "snapshot": snapshot.to_dict()}, image=image)
+    return ap.translation_from_dict(body, mapping_spec)

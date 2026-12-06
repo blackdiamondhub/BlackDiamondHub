@@ -1,5 +1,6 @@
-"""The one lock order (plan §18.4): fence, ``rules._lock``, then rows of install → appliance → binding →
-mapping → incident → delivery, several rows of one table in pk order.
+"""The one lock order (plan §18.4): fence, ``rules._lock``, then rows of install → appliance → auth epoch →
+binding → mapping → control approval → command → attempt → intent → override → incident → delivery, several
+rows of one table in pk order.
 
 :func:`recording` records one test's transactions in detail. :data:`SUITE` watches every transaction of
 every test the hub's test runner runs (``hub.test_runner``): a path that takes rows out of order fails
@@ -18,8 +19,9 @@ from appliances import rules
 from broker import leases
 
 # The global order (plan §18.4). Python locks first, then rows in this table order.
-ORDER = ["broker_appinstall", "appliances_appliance", "appliances_binding", "appliances_mapping",
-         "appliances_incident", "appliances_delivery"]
+ORDER = ["broker_appinstall", "appliances_appliance", "appliances_authepoch", "appliances_binding",
+         "appliances_mapping", "appliances_controlapproval", "appliances_command", "appliances_commandattempt",
+         "appliances_intent", "appliances_controloverride", "appliances_incident", "appliances_delivery"]
 _FROM = re.compile(r'FROM "(\w+)"')
 
 
@@ -36,12 +38,22 @@ PARENTS = {  # child table: {foreign key column: parent table}
     "appliances_currentvalue": {"appliance_id": "appliances_appliance"},
     "appliances_activesignal": {"appliance_id": "appliances_appliance"},
     "appliances_incident": {"appliance_id": "appliances_appliance"},
+    "appliances_authepoch": {"appliance_id": "appliances_appliance"},  # M5's table: a real FK
     "appliances_delivery": {"incident_id": "appliances_incident"},
+    # Control (M3): no database constraint on the appliance, so no KEY SHARE lock on it; within control,
+    # an attempt, request or intent row takes one on its command.
+    "appliances_commandattempt": {"command_id": "appliances_command"},
+    "appliances_commandrequest": {"command_id": "appliances_command"},
+    "appliances_intent": {"command_id": "appliances_command"},
 }
 # Rows of these tables belong to one appliance and are only locked while that appliance's row is held,
 # so going back from one to another (the next appliance's mapping after this one's incident) is fine.
-CHILDREN = {"appliances_mapping", "appliances_incident", "appliances_delivery"}
+CHILDREN = {"appliances_authepoch", "appliances_mapping", "appliances_controlapproval", "appliances_command",
+            "appliances_commandattempt", "appliances_intent", "appliances_controloverride",
+            "appliances_incident", "appliances_delivery"}
 TOP = [t for t in ORDER if t not in CHILDREN]
+PK_COLUMN = {"appliances_command": "command_id", "appliances_commandattempt": "attempt_id",
+             "appliances_authepoch": "appliance_id"}
 
 
 def _raw_cursor(context):
@@ -144,7 +156,7 @@ class LockRecorder:
                     self._take(txid, table, None, sql)
             return execute(sql, params, many, context)
         out = execute(sql, params, many, context)
-        if "FOR UPDATE" in sql:
+        if "FOR UPDATE" in sql or "FOR SHARE" in sql:  # a share lock waits on an update lock too
             m = _FROM.search(sql)
             if m and m.group(1) in ORDER:
                 # The database's own transaction id: a decorator's Atomic object is reused across calls.
@@ -153,7 +165,7 @@ class LockRecorder:
                     # The rows it locked (already ours, so this can't wait), in the order it locked them.
                     # Its pks, whatever it selects (.exists() selects a constant, values_list() a column).
                     head = re.match(r'^\s*SELECT .*? FROM ', sql, re.S).group(0)
-                    raw.execute(f'SELECT "{table}"."id" FROM ' + sql[len(head):],
+                    raw.execute(f'SELECT "{table}"."{PK_COLUMN.get(table, "id")}" FROM ' + sql[len(head):],
                                 list(params or [])[head.count('%s'):])  # (.exists() selects %s AS "a")
                     rows = [(table, r[0]) for r in raw.fetchall()]
                 self._take(txid, table, rows, sql)
