@@ -18,7 +18,7 @@ from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 
 from broker import ha_policy, leases, services, supervisor, tokens
-from broker.models import AppLease, AuditEntry, HaPolicyState, HaShadowCount
+from broker.models import AppInstall, AppLease, AuditEntry, HaPolicyState, HaShadowCount
 from broker.ratelimit import limiter
 from broker.tokens import token_for
 
@@ -777,13 +777,14 @@ class SeenIsNotEvidenceTests(BoundBase):
         self.assertIsNotNone(tokens.authenticate(self.new))  # presented once: seen
         self.assertTrue(self.record().pending_access["seen"])
 
-    def assert_still_pending(self):
+    def assert_still_pending(self, old_kept=True):
         services.settle_ha_access(self.record(), supervisor.get_app("hello"))
         services.settle_pending_access()
         record = self.record()
         self.assertIsNotNone(record.pending_access)  # neither promoted nor put back on ``seen``
         self.assertEqual(record.ha_generation, record.pending_access["old_generation"])
-        self.assertIsNotNone(tokens.authenticate(self.old))  # the old credential is kept
+        if old_kept:
+            self.assertIsNotNone(tokens.authenticate(self.old))  # the old credential is kept
         self.assertNotEqual(self.light(self.new, "light.hall").status_code, 200)
 
     def test_a_failed_swap_running_with_no_fingerprint_stays_pending(self):
@@ -791,6 +792,15 @@ class SeenIsNotEvidenceTests(BoundBase):
         self.sup.status, self.sup.container_token = "failed", ""
         self.assertIs(supervisor.get_app("hello")["running"], True)
         self.assert_still_pending()
+
+    def test_a_failed_swap_whose_record_says_no_token_was_sent_stays_pending_while_one_runs(self):
+        # A lost answer to the PUT put the row back (no token change on
+        # record), but an inspected container runs, presenting no token the
+        # hub can name: the record isn't evidence of what it runs.
+        self.swap_seen()
+        AppInstall.objects.filter(pk=self.record().pk).update(settings_pending=False)
+        self.sup.status, self.sup.container_token = "failed", ""
+        self.assert_still_pending(old_kept=False)
 
     def test_another_version_running_with_no_fingerprint_stays_pending(self):
         self.swap_seen()
