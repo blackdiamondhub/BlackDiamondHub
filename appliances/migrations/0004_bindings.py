@@ -77,6 +77,11 @@ class Migration(migrations.Migration):
             name="claim_until",
             field=models.DateTimeField(blank=True, null=True),
         ),
+        migrations.AddField(
+            model_name="delivery",
+            name="handed_at",
+            field=models.DateTimeField(blank=True, null=True),
+        ),
         migrations.AlterField(
             model_name="delivery",
             name="status",

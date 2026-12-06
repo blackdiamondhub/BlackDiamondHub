@@ -14,9 +14,20 @@ def _call(install, method, path, payload=None):
     import requests
 
     from broker import remote
+    from broker.models import AppInstall
 
+    from . import bindings
+
+    # Read fresh: the caller's copy may predate an update. Only an admitted, verified image is asked
+    # (appliances.bindings.admitted): never a replacement whose provenance hasn't been checked.
+    fresh = AppInstall.objects.filter(pk=install.pk).first()
+    if fresh is None:
+        raise ConnectorError(f"{install.app_id} isn't installed")
+    install = fresh
     if not install.enabled:
         raise ConnectorError(f"{install.app_id} is disabled")
+    if not bindings.admitted(install):
+        raise ConnectorError(f"{install.app_id}: its running image isn't admitted yet")
     try:
         response = remote.signed_request(install, method, path, payload, timeout=TIMEOUT)
     except (remote.RemoteError, requests.RequestException) as exc:

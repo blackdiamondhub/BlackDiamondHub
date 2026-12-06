@@ -34,11 +34,13 @@ def appliance(install, key="heater", name="Water heater"):
     return bindings.create_appliance(key, install, TYPE, name)
 
 
-def mapping_stamp(key):
-    """The mapping form's hidden `stamp` as the page would render it now (a POST without it is refused)."""
+def mapping_stamp(key, spec=SPEC):
+    """The mapping form's hidden `stamp` as the page would render it now, built from the connector's
+    ``spec`` (a POST without it, or against another spec, is refused)."""
     from appliances.views import _mapping_stamp
 
-    return _mapping_stamp(Appliance.objects.get(key=key))
+    a = Appliance.objects.get(key=key)
+    return _mapping_stamp(a, spec if bindings.active(a) is not None else None)
 
 
 def approved_mapping(appliance, host="192.168.10.28", ha_instance="ha", **kw):

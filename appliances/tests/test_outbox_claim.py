@@ -34,8 +34,8 @@ class _Fixture:
         self.heater = appliance(self.install)
         self.now = timezone.now()
 
-    def queued(self, severity=ap.CRITICAL):
-        inc = Incident.objects.create(appliance=self.heater, family=ap.VENDOR_ALARM, severity=severity,
+    def queued(self, severity=ap.CRITICAL, family=ap.VENDOR_ALARM):
+        inc = Incident.objects.create(appliance=self.heater, family=family, severity=severity,
                                       headline="Fault.", opened_at=self.now)
         return outbox.on_open(inc, self.now)
 
@@ -73,16 +73,89 @@ class ClaimTests(_Fixture, TestCase):
         d.refresh_from_db()
         self.assertEqual(d.status, CANCELLED)
 
-    def test_an_expired_claim_is_recovered_and_sent_again(self):
+    def test_an_expired_reservation_is_recovered_without_burning_an_attempt(self):
         d = self.queued()
-        claim = outbox._claim(d.pk, self.now)  # the hub claimed it, then died before recording
-        self.assertEqual(claim.status, SENDING)
+        claim = outbox._claim(d.pk, self.now)  # reserved, then the hub died before handing it over
+        self.assertEqual((claim.status, claim.handed_at), (SENDING, None))
         sender = mock.Mock(return_value=OK)
         self.assertEqual(outbox.run_due(self.now, sender), 0)  # still claimed: not sent twice in parallel
         later = self.now + outbox.CLAIM_TTL + timedelta(seconds=1)
         self.assertEqual(outbox.run_due(later, sender), 1)
         d.refresh_from_db()
+        self.assertEqual((d.status, d.attempts), (DELIVERED, 1))
+
+    def test_an_expired_hand_off_counts_and_is_sent_again(self):
+        """The sender may have taken it before the hub died: sent again (a duplicate is accepted), counted."""
+        d = self.queued()
+        claim = outbox._claim(d.pk, self.now)
+        self.assertIsNotNone(outbox._hand_off(claim, lambda: self.now))
+        later = self.now + outbox.CLAIM_TTL + timedelta(seconds=1)
+        sender = mock.Mock(return_value=OK)
+        self.assertEqual(outbox.run_due(later, sender), 1)
+        d.refresh_from_db()
         self.assertEqual((d.status, d.attempts), (DELIVERED, 2))
+
+    def test_no_connector_between_claim_and_hand_off_is_never_sent(self):
+        """A pause after the claim: the appliance loses its connector before the sender gets it."""
+        d = self.queued()
+        claim = outbox._claim(d.pk, self.now)
+        bindings.end(self.heater, Binding.UNINSTALL)
+        self.assertIsNone(outbox._hand_off(claim, lambda: self.now))
+        d.refresh_from_db()
+        self.assertEqual((d.status, d.attempts, d.claim_id), (CANCELLED, 0, None))
+
+    def test_no_connector_during_run_due_after_the_claim_is_never_sent(self):
+        d = self.queued()
+        real = outbox._claim
+
+        def claim_then_unbind(pk, now):
+            row = real(pk, now)
+            bindings.end(Appliance.objects.get(pk=self.heater.pk), Binding.UNINSTALL)
+            return row
+
+        sender = mock.Mock(return_value=OK)
+        with mock.patch.object(outbox, "_claim", claim_then_unbind):
+            self.assertEqual(outbox.run_due(self.now, sender), 0)
+        sender.assert_not_called()
+        d.refresh_from_db()
+        self.assertEqual(d.status, CANCELLED)
+
+    def test_a_claim_that_expires_mid_batch_is_not_handed_off(self):
+        """Fresh time at the hand-off: a reservation that outlived its claim (a slow batch) isn't sent,
+        and goes back to pending without an attempt counted."""
+        first, second = self.queued(), self.queued(ap.PROBLEM, family=ap.STALE)
+        ticks = iter([self.now, self.now, self.now, self.now, self.now,
+                      self.now + outbox.CLAIM_TTL + timedelta(seconds=5)] + [self.now + outbox.CLAIM_TTL * 3] * 20)
+        calls = []
+
+        def sender(*args):
+            calls.append(args)
+            return OK
+
+        real = outbox._claim
+        claimed = []
+
+        def claim(pk, now):
+            row = real(pk, now)
+            claimed.append(pk)
+            return row
+
+        with mock.patch.object(outbox, "_claim", claim):
+            outbox.run_due(sender=sender, clock=lambda: next(ticks))
+        self.assertEqual(len(claimed), 2)
+        self.assertEqual(len(calls), 1)  # the second claim had expired by its hand-off
+        late = Delivery.objects.get(pk=claimed[1])
+        self.assertEqual((late.status, late.attempts, late.handed_at), (SENDING, 0, None))
+        outbox.recover(self.now + outbox.CLAIM_TTL * 3)
+        late.refresh_from_db()
+        self.assertEqual((late.status, late.attempts), (PENDING, 0))
+        self.assertIn(first.pk, claimed)
+        self.assertIn(second.pk, claimed)
+
+    def test_a_record_needs_the_hand_off(self):
+        d = self.queued()
+        claim = outbox._claim(d.pk, self.now)
+        self.assertFalse(outbox._record(claim, True, "HTTP 200", self.now))
 
     def test_a_recovered_claim_after_the_unbind_is_cancelled(self):
         d = self.queued()
@@ -108,6 +181,7 @@ class ClaimTests(_Fixture, TestCase):
     def test_a_send_that_keeps_dying_ends_as_failed(self):
         d = self.queued()
         Delivery.objects.filter(pk=d.pk).update(attempts=outbox.MAX_ATTEMPTS - 1, status=SENDING,
+                                                handed_at=self.now - timedelta(minutes=5),
                                                 claim_until=self.now - timedelta(seconds=1))
         outbox.recover(self.now)
         d.refresh_from_db()
@@ -157,12 +231,28 @@ class SummaryTests(_Fixture, TestCase):
         self.assertNotIn("Heat pump", text)
 
     def test_a_queued_summary_is_rendered_again_when_sent(self):
+        pump = appliance(self.install, key="hp1", name="Heat pump")
+        Appliance.objects.filter(pk=pump.pk).update(verdict=ap.GOOD)
         d = outbox.weekly_summary(self.sunday)
-        self.assertIn("All 1 appliance good.", d.message)
-        bindings.end(self.heater, Binding.UNINSTALL)
+        self.assertIn("All 2 appliances good.", d.message)
+        bindings.end(pump, Binding.UNINSTALL)
         sender = mock.Mock(return_value=OK)
         outbox.run_due(self.sunday, sender)
-        self.assertEqual(sender.call_args[0][1], "Water heater has no connector.")
+        self.assertEqual(sender.call_args[0][1], "All 1 appliance good.\nHeat pump has no connector.")
+
+    def test_only_appliances_with_no_connector_left_cancels_the_summary(self):
+        d = outbox.weekly_summary(self.sunday)
+        bindings.end(self.heater, Binding.UNINSTALL)
+        self.assertIsNone(self.message())
+        sender = mock.Mock(return_value=OK)
+        self.assertEqual(outbox.run_due(self.sunday, sender), 0)
+        sender.assert_not_called()
+        d.refresh_from_db()
+        self.assertEqual(d.status, CANCELLED)
+
+    def test_none_queued_when_every_appliance_has_no_connector(self):
+        bindings.end(self.heater, Binding.UNINSTALL)
+        self.assertIsNone(outbox.weekly_summary(self.sunday))
 
     def test_nothing_left_to_say_is_not_sent(self):
         d = outbox.weekly_summary(self.sunday)
@@ -232,3 +322,29 @@ class InFlightTests(_Fixture, TransactionTestCase):
             t.join(20)
         self.assertEqual(len(calls), 1)
         self.assertEqual(Delivery.objects.get().status, DELIVERED)
+
+
+class GroupedTextTests(_Fixture, TestCase):
+    """A grouped (parent) push says who is in it when it is sent, not when it was queued."""
+
+    def setUp(self):
+        self.setup()
+
+    def test_a_child_losing_its_connector_refreshes_the_grouped_text(self):
+        from appliances import rules
+
+        pump = appliance(self.install, key="hp1", name="Heat pump")
+        kids = [Incident.objects.create(appliance=a, family=ap.OFFLINE, severity=ap.CHECK, headline="Offline.",
+                                        opened_at=self.now, source_key="host:192.168.10.28")
+                for a in (self.heater, pump)]
+        parent = rules.group(kids[1], self.now)
+        self.assertIsNotNone(parent)
+        self.assertIn("2 appliances", parent.headline)
+        bindings.end(Appliance.objects.get(pk=pump.pk), Binding.UNINSTALL)
+        with mock.patch.object(outbox, "held_until", return_value=None):
+            sender = mock.Mock(return_value=OK)
+            outbox.run_due(self.now + outbox.GROUP_DELAY, sender)
+        sender.assert_called_once()
+        message = sender.call_args[0][1]
+        self.assertIn("Water heater stopped reporting.", message)
+        self.assertNotIn("Heat pump", message)

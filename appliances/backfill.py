@@ -37,6 +37,7 @@ from appliance_history.models import BACKFILL, Agg15m, Event, Obs
 from appliance_history.router import ALIAS, configured
 
 from . import connector
+from .models import Mapping
 from .worker import DEBOUNCE, ha_role_state
 
 log = logging.getLogger(__name__)
@@ -68,15 +69,15 @@ def _decode(appliance, snapshot, tag):
 
 
 def _fenced(appliance, write):
-    """Run `write` only while the run's connector and mapping are still the appliance's (and it isn't
-    being removed), under the history store's fence."""
+    """Run ``write`` (direct history writes) only while the run's ticket still holds (its connector,
+    install and mapping version), checked under the history fence that removals delete under
+    (``appliance_history.store.fenced``), so it works across processes."""
     from . import bindings
 
     held = getattr(appliance, "_backfill_ticket", None)
     if held is None:
-        write()
-        return
-    if not store.append_if(lambda: bindings.still(held), write):
+        raise BackfillError(f"{appliance.key}: no ticket")  # run() always sets one
+    if not store.fenced(appliance.key, lambda: bindings.still(held), write):
         raise BackfillError(f"{appliance.key}: stopped: its connector or mapping changed")
 
 
@@ -271,13 +272,16 @@ def statistics(appliance, mapping, start, end, log_line=None):
                 if mean is None:
                     continue
                 lo, hi = (mean if lo is None else lo), (mean if hi is None else hi)
-                sid = store._series_id((appliance.key, sensor, "num", writer_units.get(sensor, "") or "", version))
-                rows.append(Agg15m(series_id=sid, bucket=_dt(hour), mean=mean, min=min(lo, mean, hi),
-                                   max=max(lo, mean, hi), last=mean, coverage=HOUR, gap=False, low_res=True))
+                # The series id is looked up inside the fenced write: never a Series row made outside it.
+                identity = (appliance.key, sensor, "num", writer_units.get(sensor, "") or "", version)
+                rows.append((identity, dict(bucket=_dt(hour), mean=mean, min=min(lo, mean, hi),
+                                            max=max(lo, mean, hi), last=mean, coverage=HOUR, gap=False,
+                                            low_res=True)))
         if len(rows) >= WRITE_ROWS or chunk_end >= end:
             def write(rows=rows):
                 with transaction.atomic(using=ALIAS):
-                    Agg15m.objects.bulk_create(rows, ignore_conflicts=True, batch_size=1000)
+                    Agg15m.objects.bulk_create([Agg15m(series_id=store._series_id(i), **f) for i, f in rows],
+                                               ignore_conflicts=True, batch_size=1000)
 
             _fenced(appliance, write)
             total += len(rows)
@@ -333,13 +337,18 @@ def run(appliance, days=DEFAULT_DAYS, stats=True, now=None, log_line=None):
         raise BackfillError("history is off on this hub (HISTORY_DB_* not set)")
     if appliance.remove_requested_at is not None:
         raise BackfillError(f"{appliance.key} is being removed")
-    install = bindings.connector_of(appliance)
+    from broker.models import AppInstall
+
+    held = bindings.ticket(appliance)  # one snapshot: binding, install and mapping version
+    install = AppInstall.objects.filter(pk=held.install).first() if held.binding is not None else None
     if install is None:
         raise BackfillError(f"{appliance.key}: No connector: connect it first")
-    appliance._backfill_install, appliance._backfill_ticket = install, bindings.ticket(appliance)
-    mapping = getattr(appliance, "mapping", None)
+    appliance._backfill_install, appliance._backfill_ticket = install, held
+    mapping = Mapping.objects.filter(appliance_id=appliance.pk).first()
     if mapping is None or mapping.approved_at is None or not mapping.version:
         raise BackfillError(f"{appliance.key} has no approved mapping")
+    if mapping.version != held.version:
+        raise BackfillError(f"{appliance.key}: its mapping changed while starting; try again")
     if not mapping.ha_instance or not any(r.get("ha_entity") for r in (mapping.roles or {}).values()):
         raise BackfillError(f"{appliance.key} isn't mapped to Home Assistant entities")
     now = now or timezone.now().timestamp()

@@ -61,11 +61,11 @@ class Command(BaseCommand):
         if opts["disable"]:
             install.enabled = False
         if opts["rotate"] and install.pk is not None:
-            # A new generation under the row's lock; the old one is never issued again.
+            # A new generation under the row's lock, recorded as issued when drawn. With a change pending,
+            # previous_generation (the one the app runs) stays; the one replaced is never issued again.
             with transaction.atomic():
                 locked = AppInstall.objects.select_for_update().get(pk=install.pk)
-                old, install.generation = tokens.rotate(locked)
-                tokens.retire(app_id, old)
+                _old, install.generation = tokens.rotate(locked)
                 AppInstall.objects.filter(pk=install.pk).update(generation=install.generation)
         try:
             install.full_clean(exclude=["port"])
@@ -95,6 +95,7 @@ class Command(BaseCommand):
         connector (or are removed), then the record goes."""
         from appliances import bindings, remove
         from appliances.models import Binding
+        from broker import services
 
         app_id = install.app_id
         with leases.held(app_id, "uninstall"):
@@ -107,18 +108,17 @@ class Command(BaseCommand):
                         remove.store.ping()
                     except Exception as exc:  # noqa: BLE001
                         raise CommandError(f"not removed: the history database didn't answer ({exc})") from exc
-                marked, kept = [], []
-                with transaction.atomic():
-                    if remove_appliances:
-                        for a in bindings.bound_to(install):
-                            remove.mark(a)
-                            marked.append(a.key)
-                    else:
-                        kept = [a.key for a in bindings.unbind_all(install, Binding.UNINSTALL)]
+                summary, marked = services._settle_appliances(
+                    app_id, install, services.REMOVE if remove_appliances else services.KEEP, services.EXPECT_ANY)
+                kept = summary["kept"]
+            with leases.fence():
+                install = AppInstall.objects.filter(pk=install.pk).first()
+                if install is not None:
+                    bindings.unbind_all(install, Binding.UNINSTALL)
                     bindings.release(install)
                     install.delete()
         if marked:
-            removed, pending = remove.finish_pending(keys=marked, force=True)
+            removed, pending = remove.finish_pending(pks=marked, force=True)
             self.stdout.write(f"appliances removed: {', '.join(removed) or '-'}; still removing: {', '.join(pending) or '-'}")
         if kept:
             self.stdout.write(f"appliances kept with no connector: {', '.join(kept)}")

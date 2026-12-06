@@ -16,7 +16,7 @@ from appliances import apply, bindings, outbox, remove, rules
 from appliances.models import Appliance, Binding, CurrentValue, Incident
 from broker import leases
 
-from .base import GOOD_VALUES, SPEC, appliance, approved_mapping, connector_install
+from .base import GOOD_VALUES, SPEC, appliance, approved_mapping, connector_install, signal
 
 # The global order (plan §18.4). Python locks first, then rows in this table order.
 ORDER = ["broker_appinstall", "appliances_appliance", "appliances_binding", "appliances_mapping",
@@ -164,8 +164,34 @@ class LockOrderTests(_Fixture, TransactionTestCase):
 
 
 class FenceTests(_Fixture, TransactionTestCase):
+    """Writes are fenced by the ticket captured when the work started (one snapshot) and checked again
+    under the appliance's row lock at commit; history is buffered only after that commit, tagged with the
+    appliance pk, and the store writes it only while that appliance still owns its key."""
+
+    databases = {"default", "history"}
+
     def setUp(self):
         self.setup()
+
+    def obs(self):
+        from appliance_history.models import Obs
+
+        return Obs.objects.filter(series__appliance_key="heater").count()
+
+    def decoded_all(self):
+        """A reading with values, an event and a signal: every kind of report write."""
+        return ap.Decoded(
+            values=GOOD_VALUES, observed_at=timezone.now().timestamp(),
+            events=(ap.Event("alarm", timezone.now().timestamp(), {"code": "A1"}),),
+            signals=(ap.Signal.from_dict(signal("A1", ap.VENDOR_ALARM, ap.CHECK)),))
+
+    def rebind(self):
+        """End the connector and connect the same one again: a new binding, the same mapping version."""
+        bindings.end(Appliance.objects.get(pk=self.heater.pk), Binding.UNINSTALL)
+        heater = Appliance.objects.get(pk=self.heater.pk)
+        spec = ap.MappingSpec.from_dict(SPEC).to_dict()
+        bindings.bind("heater", "econet", by=None, token=bindings.preview_token(heater, self.install, spec),
+                      spec=spec)
 
     def test_a_rollback_buffers_no_history(self):
         with self.assertRaises(RuntimeError), transaction.atomic():
@@ -173,43 +199,105 @@ class FenceTests(_Fixture, TransactionTestCase):
             raise RuntimeError
         self.assertEqual(self.buffered(), 0)
 
-    def test_history_is_dropped_when_the_connector_ends_between_commit_and_append(self):
-        real = store.append_if
+    def test_a_reading_accepted_before_a_keep_is_kept(self):
+        apply.apply(self.heater, self.decoded(), "esphome", evaluate=False)
+        bindings.end(Appliance.objects.get(pk=self.heater.pk), Binding.UNINSTALL)
+        store.flush(force=True)
+        self.assertGreater(self.obs(), 0)
 
-        def late(check, write):
-            bindings.end(Appliance.objects.get(pk=self.heater.pk), Binding.UNINSTALL)
-            return real(check, write)
+    def test_a_reading_accepted_before_a_rebind_is_kept(self):
+        apply.apply(self.heater, self.decoded(), "esphome", evaluate=False)
+        self.rebind()
+        store.flush(force=True)
+        self.assertGreater(self.obs(), 0)
 
-        with mock.patch.object(store, "append_if", late):
-            apply.apply(self.heater, self.decoded(), "esphome", evaluate=False)
-        self.assertTrue(CurrentValue.objects.exists(), "committed while connected")
-        self.assertEqual(self.buffered(), 0)
+    def test_a_reading_buffered_before_a_removal_is_never_written(self):
+        apply.apply(self.heater, self.decoded(), "esphome", evaluate=False)
+        remove.mark(Appliance.objects.get(pk=self.heater.pk))
+        store.flush(force=True)
+        self.assertEqual(self.obs(), 0)
+
+    def test_a_late_row_for_a_removed_appliance_is_not_written_under_a_reused_key(self):
+        """Another process buffered a row for the old appliance; the key now belongs to a new one."""
+        apply.apply(self.heater, self.decoded(), "esphome", evaluate=False)
+        late = list(store._state.obs)
+        self.assertTrue(late)
+        remove.remove(Appliance.objects.get(pk=self.heater.pk))
+        new = appliance(self.install)  # the key, reused at once
+        self.assertNotEqual(new.pk, self.heater.pk)
+        store._state.obs.extend(late)
+        store.ingest("heater", {"upper_tank_temp": 40.0}, timezone.now().timestamp(), "esphome", appliance_pk=new.pk)
+        store.flush(force=True)
+        from appliance_history.models import Obs
+
+        self.assertEqual(list(Obs.objects.filter(series__appliance_key="heater").values_list("num", flat=True)),
+                         [40.0])
+
+    def test_every_report_write_with_a_ticket_from_before_a_rebind_is_refused(self):
+        """A rebind that keeps the mapping version still changes the ticket (binding and install)."""
+        apply.apply(self.heater, self.decoded(), "esphome", evaluate=False)
+        held = bindings.ticket(self.heater)
+        version = held.version
+        self.rebind()
+        self.assertEqual(bindings.ticket(self.heater).version, version)
+        self.assertNotEqual(bindings.ticket(self.heater), held)
+        events = list(Appliance.objects.get(pk=self.heater.pk).recent_events or [])
+        values = {cv.sensor: cv.observed_at for cv in CurrentValue.objects.all()}
+        buffered = self.buffered()
+        with self.assertRaises(bindings.Stale):
+            apply.apply(self.heater, self.decoded_all(), "esphome", ticket=held, evaluate=False)
+        with self.assertRaises(bindings.Stale):
+            apply.write_status(held, {"last_error": "late"}, False)
+        self.assertEqual(list(Appliance.objects.get(pk=self.heater.pk).recent_events or []), events)
+        self.assertEqual({cv.sensor: cv.observed_at for cv in CurrentValue.objects.all()}, values)
+        from appliances.models import ActiveSignal, Mapping
+
+        self.assertFalse(ActiveSignal.objects.exists())
+        self.assertEqual(Mapping.objects.get().last_error, "")
+        self.assertEqual(self.buffered(), buffered)
 
     def test_work_started_before_a_removal_writes_nothing_after_it(self):
         held = bindings.ticket(self.heater)
         remove.mark(Appliance.objects.get(pk=self.heater.pk))
         with self.assertRaises(bindings.Stale):
-            apply.apply(self.heater, self.decoded(), "esphome", ticket=held)
-        from appliances import history
-
-        history.ingest(self.heater, GOOD_VALUES, 1.0, "esphome", ticket=held)
+            apply.apply(self.heater, self.decoded_all(), "esphome", ticket=held)
         self.assertEqual((CurrentValue.objects.count(), self.buffered()), (0, 0))
 
-    def test_a_heartbeat_across_a_lost_connector_writes_nothing(self):
+    def test_capture_and_ticket_are_one_snapshot(self):
+        """The broker's capture gives the same ticket the write checks, or None for another connector."""
+        held = bindings.capture(self.install, "heater")
+        self.assertEqual(held, bindings.ticket(self.heater))
+        self.rebind()
+        self.assertIsNotNone(bindings.capture(self.install, "heater"))
+        self.assertNotEqual(bindings.capture(self.install, "heater"), held)
+        other = connector_install("other")
+        self.assertIsNone(bindings.capture(other, "heater"))
+
+    def test_a_heartbeat_after_a_removal_writes_nothing(self):
         apply.apply(self.heater, self.decoded(), "esphome", evaluate=False)
         store.reset()
         store._state.started = True
-        real = store.append_if
+        real = bindings.still
 
-        def late(check, write):
-            bindings.end(Appliance.objects.get(pk=self.heater.pk), Binding.UNINSTALL)
-            return real(check, write)
+        def removed_meanwhile(t):
+            ok = real(t)
+            remove.mark(Appliance.objects.get(pk=self.heater.pk))
+            return ok
 
-        with mock.patch.object(store, "append_if", late):
+        with mock.patch.object(bindings, "still", removed_meanwhile):
             store.heartbeats(now=timezone.now().timestamp() + store.HEARTBEAT + 1)
-        self.assertEqual(self.buffered(), 0)
+        store.flush(force=True)
+        self.assertEqual(self.obs(), 0)
+        store.heartbeats(now=timezone.now().timestamp() + 2 * store.HEARTBEAT + 1)
+        self.assertEqual(self.buffered(), 0, "being removed: no heartbeat at all")
+
+    def test_no_heartbeat_with_no_connector(self):
+        apply.apply(self.heater, self.decoded(), "esphome", evaluate=False)
+        store.reset()
+        store._state.started = True
+        bindings.end(Appliance.objects.get(pk=self.heater.pk), Binding.UNINSTALL)
         store.heartbeats(now=timezone.now().timestamp() + store.HEARTBEAT + 1)
-        self.assertEqual(self.buffered(), 0, "no connector: no heartbeat at all")
+        self.assertEqual(self.buffered(), 0)
 
     def test_a_status_write_with_an_old_ticket_changes_nothing(self):
         held = bindings.ticket(self.heater)
@@ -218,6 +306,17 @@ class FenceTests(_Fixture, TransactionTestCase):
             apply.write_status(held, {"last_error": "boom"}, False)
         self.assertEqual(self.heater.mapping.__class__.objects.get().last_error, "")
 
+    def test_the_worker_error_path_is_fenced(self):
+        """A connector error recorded by a worker started under the old binding writes nothing."""
+        from appliances import connector, worker
+        from appliances.models import Mapping
+
+        runner = worker.Runner(worker.Manager().wanted()[Mapping.objects.get().pk])
+        self.rebind()
+        with mock.patch.object(connector, "decode", side_effect=connector.ConnectorError("boom")):
+            runner._default_decode_apply({"x": 1}, "esphome")
+        self.assertEqual(runner.error, "connector: boom")
+        self.assertEqual(Mapping.objects.get().last_error, "")
 
 class ThreadTests(_Fixture, TransactionTestCase):
     """Real interleavings on two connections. A deadlock would fail on the 5 s lock timeout."""
@@ -327,3 +426,88 @@ class ThreadTests(_Fixture, TransactionTestCase):
             t.join(WAIT)
         self.assertEqual([e for e in errors if not isinstance(e[1], (bindings.BindError, leases.Busy))], [])
         self.assertLessEqual(Binding.objects.filter(until__isnull=True).count(), 1)
+
+
+class UninstallRaceTests(ThreadTests):
+    """Manage's uninstall against an appliance added, moved or connected at the same moment: the
+    uninstall either refuses (its list is stale) or runs first and the other step refuses. No appliance
+    is ever removed that the page didn't list, and none is left half-connected."""
+
+    def race(self, other, mode):
+        from broker import services
+
+        token = bindings.uninstall_token(self.install)
+        start = threading.Barrier(2)
+
+        def uninstalling():
+            start.wait(WAIT)
+            return services.uninstall("econet", expect=token, appliances=mode)
+
+        def racing():
+            start.wait(WAIT)
+            return other()
+
+        threads, errors, done = self.run_threads(uninstalling, racing)
+        for t in threads:
+            t.join(WAIT)
+        self.assertFalse(any(t.is_alive() for t in threads))
+        from broker import services
+
+        allowed = (bindings.BindError, bindings.KeyTaken, leases.Busy, services.UninstallStale,
+                   services.ServiceError)
+        self.assertEqual([e for e in errors if not isinstance(e[1], allowed)], [])
+        self.assertLessEqual(Binding.objects.filter(until__isnull=True).values("appliance").distinct().count(),
+                             Appliance.objects.count())
+        return dict(done), dict(errors)
+
+    def test_an_appliance_added_during_a_remove_uninstall_is_never_removed(self):
+        from broker import services
+
+        for round_ in range(3):
+            Appliance.objects.filter(key="boiler").delete()
+
+            def adding():
+                return bindings.create_appliance("boiler", self.install, "water_heater/1", "Boiler")
+
+            done, errors = self.race(adding, services.REMOVE)
+            if "adding" in done:
+                self.assertTrue(Appliance.objects.filter(key="boiler").exists(), "added, then removed unlisted")
+            if "uninstalling" in done:
+                return  # the econet install is gone; later rounds have nothing to race
+
+    def test_an_appliance_moved_during_a_remove_uninstall_stays_with_its_new_connector(self):
+        from broker import services
+
+        other = connector_install("rheem")
+        spec = ap.MappingSpec.from_dict(SPEC).to_dict()
+        heater = Appliance.objects.get(pk=self.heater.pk)
+        token = bindings.preview_token(heater, other, spec)
+
+        def moving():
+            return bindings.bind("heater", "rheem", by=None, token=token, spec=spec)
+
+        done, errors = self.race(moving, services.REMOVE)
+        if "moving" in done:
+            self.assertEqual(bindings.active(Appliance.objects.get(pk=self.heater.pk)).install_id, other.pk)
+            self.assertTrue(Appliance.objects.filter(pk=self.heater.pk, remove_requested_at__isnull=True).exists())
+        elif "uninstalling" in done:  # removed, or being removed (its history is deleted next)
+            self.assertFalse(Appliance.objects.filter(pk=self.heater.pk, remove_requested_at__isnull=True).exists())
+        else:
+            self.assertEqual(bindings.active(Appliance.objects.get(pk=self.heater.pk)).install_id,
+                             self.install.pk, errors)
+
+    def test_an_appliance_connected_during_a_keep_uninstall_is_never_lost(self):
+        from broker import services
+
+        loose = appliance(self.install, key="boiler", name="Boiler")
+        bindings.end(loose, Binding.UNINSTALL)
+        spec = ap.MappingSpec.from_dict(SPEC).to_dict()
+        token = bindings.preview_token(Appliance.objects.get(pk=loose.pk), self.install, spec)
+
+        def connecting():
+            return bindings.bind("boiler", "econet", by=None, token=token, spec=spec)
+
+        done, _errors = self.race(connecting, services.KEEP)
+        self.assertEqual(Appliance.objects.count(), 2, "Keep never removes an appliance")
+        if "uninstalling" in done:
+            self.assertFalse(Binding.objects.filter(install_id=self.install.pk, until__isnull=True).exists())

@@ -521,6 +521,15 @@ def _verify(app_id):
         if install is not None:
             fetch_manifest(install, wake=False)
             installs_changed()
+            from appliances import bindings
+
+            from . import leases
+
+            try:
+                # A rebuild the supervisor made on its own: the hub admits it, or holds it, now.
+                bindings.admit_running(install)
+            except leases.Busy:
+                pass  # the operation holding the app admits it
     except RemoteError as exc:
         log.info("%s: not verified yet: %s", app_id, exc)
     except Exception:

@@ -239,6 +239,9 @@ def _load_manifest(install, tries=MANIFEST_TRIES, attempt=None):
                 with leases.fence():  # the manifest is saved on the record
                     supervisor.start(install.app_id, wait=True)
                     remote.fetch_manifest(install, attempt=attempt)
+                # Committed: now the image it was verified against can be admitted (never inside the
+                # fence's transaction: admission takes rules._lock, which comes before any row lock).
+                _admit(install)
                 return VERIFIED
             except remote.Stale as exc:
                 log.info("%s", exc)
@@ -251,6 +254,17 @@ def _load_manifest(install, tries=MANIFEST_TRIES, attempt=None):
     finally:
         remote.installs_changed()
     return PENDING
+
+
+def _admit(install):
+    """Admit the image ``install``'s manifest was just verified against (appliances.bindings). Never
+    fails the operation: until it is admitted the app's appliances aren't read, and the worker retries."""
+    from appliances import bindings
+
+    try:
+        bindings.admit_running(install)
+    except Exception:  # noqa: BLE001
+        log.exception("%s: admitting its running image failed; the hub tries again", install.app_id)
 
 
 def _entry(app_id, version):
@@ -342,8 +356,9 @@ def _install_new(app_id, version, network, allow_lan, permissions, show_to_guest
             approved_network=approved, allow_lan=bool(allow_lan), approved_companions=want["companions"],
             network=want["network"], lifecycle=entry.get("lifecycle") or "",
             memory_mb=entry.get("memory_mb") if isinstance(entry.get("memory_mb"), int) else None,
-            # Provenance from the catalog read that admitted this image (appliances.bindings).
-            publisher=catalog.publisher_of(entry) or "", admitted_image=entry.get("image") or "")
+            # Staged, not admitted: the image is admitted once a manifest is verified against it
+            # running (appliances.bindings.admit_running).
+            pending_publisher=catalog.publisher_of(entry) or "", pending_image=entry.get("image") or "")
         record.full_clean(exclude=["port"])
         record.save()
     # The delete runs outside the failed block: inside it, the raise would roll it back.
@@ -473,7 +488,7 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
     # image is asked for, so no old binding vouches for it.
     from appliances import bindings
 
-    bindings.admit_image(record, entry)
+    bindings.stage_image(record, entry)
     try:
         with leases.fence():
             # Only the fields an update owns: a stale copy mustn't write back
@@ -845,10 +860,10 @@ def update_build(app_id, *, timeout=INSTALL_TIMEOUT, by="", on_attempt=None):
         from_image = view.get("image") or "?"
         if on_attempt is not None:
             on_attempt({"version": live, "image": want, "failed_before": view.get("rebuild_failed") or {}})
-        # Provenance before the new build is asked for (appliances.bindings.admit_image).
+        # Provenance before the new build is asked for (appliances.bindings.stage_image).
         from appliances import bindings
 
-        bindings.admit_image(record, offer["entry"])
+        bindings.stage_image(record, offer["entry"])
         try:
             with leases.fence():
                 staged = supervisor.put_app(
@@ -1093,32 +1108,78 @@ def uninstall(app_id, purge=False, *, appliances=KEEP, expect=EXPECT_ANY, eligib
     if appliances not in (KEEP, REMOVE):
         raise ServiceError("appliances must be keep or remove")
     with leases.held(app_id, "uninstall"):
+        settled = None
         with leases.fence():
             record = AppInstall.objects.filter(app_id=app_id).first()  # read under the lease
             if eligible is not None:
                 eligible(record)
-            result = _uninstall(app_id, record, purge, appliances, expect)
+            if record is not None:
+                # Committed before anything is deleted: a failure later leaves exactly these appliances
+                # with no connector (and those to remove marked, finished by the worker).
+                settled = _prepare_uninstall(app_id, record, appliances, expect)
+        with leases.fence():
+            record = AppInstall.objects.filter(app_id=app_id).first()
+            result = _uninstall(app_id, record, purge, appliances, settled=settled)
         marked = result["appliances"].pop("marked", [])
         if marked:
-            removed, pending = remove.finish_pending(keys=marked, force=True)
+            removed, pending = remove.finish_pending(pks=marked, force=True)
             result["appliances"]["removed"], result["appliances"]["still_removing"] = removed, pending
     return result
 
 
-def _uninstall(app_id, record, purge, appliances=KEEP, expect=EXPECT_ANY):
+def _settle_appliances(app_id, record, appliances, expect):
+    """Before anything is deleted: check the form's token against the appliances ``record`` reads now,
+    and persist what happens to exactly those (Remove: marked for removal, connector ended; Keep:
+    connector ended), in one transaction, locking the install, then the appliances in pk order, then
+    their bindings. Returns ``(summary, marked appliance pks)``."""
+    from appliances import bindings, rules
+    from appliances import remove as appliance_remove
+    from appliances.models import Appliance
+
+    summary = {"kept": [], "removed": [], "still_removing": []}
+    marked = []
+    with rules._lock, transaction.atomic():
+        AppInstall.objects.select_for_update().filter(pk=record.pk).first()
+        ids = list(bindings.Binding.objects.filter(install_id=record.pk, until__isnull=True)
+                   .order_by("appliance_id").values_list("appliance_id", flat=True))
+        list(Appliance.objects.select_for_update().filter(pk__in=ids).order_by("pk").values_list("pk", flat=True))
+        rows, token = bindings.uninstall_snapshot(record)
+        if expect is not EXPECT_ANY and (not expect or expect != token):
+            raise UninstallStale(f"{app_id}: its appliances changed since the page was shown")
+        if appliances == REMOVE:
+            for pk, key, _name in sorted(rows):
+                a = Appliance.objects.get(pk=pk)
+                appliance_remove.mark(a)
+                marked.append(pk)
+                summary["removed"].append(key)
+        else:
+            summary["kept"] = [a.key for a in bindings.unbind_all(record, bindings.Binding.UNINSTALL)]
+    return summary, marked
+
+
+def _prepare_uninstall(app_id, record, appliances, expect):
     from appliances import bindings
     from appliances import remove as appliance_remove
 
-    summary = {"kept": [], "removed": [], "still_removing": []}
+    if appliances == REMOVE and bindings.bound_to(record).exists():
+        try:  # first: if history can't be cleared, nothing is touched
+            appliance_remove.store.ping()
+        except Exception as exc:  # noqa: BLE001
+            raise HistoryDown(f"{app_id}: the history database didn't answer ({exc})") from exc
+    summary, marked = _settle_appliances(app_id, record, appliances, expect)
+    if marked:
+        summary["marked"] = marked
+        summary["removed"] = []
+    return summary
+
+
+def _uninstall(app_id, record, purge, appliances=KEEP, expect=EXPECT_ANY, settled=None):
+    from appliances import bindings
+
     result = {"deleted": False, "purged_data": False}
-    if record is not None:
-        if expect is not EXPECT_ANY and (not expect or expect != bindings.uninstall_token(record)):
-            raise UninstallStale(f"{app_id}: its appliances changed since the page was shown")
-        if appliances == REMOVE and bindings.bound_to(record).exists():
-            try:  # first: if history can't be cleared, nothing is touched
-                appliance_remove.store.ping()
-            except Exception as exc:  # noqa: BLE001
-                raise HistoryDown(f"{app_id}: the history database didn't answer ({exc})") from exc
+    if record is not None and settled is None:
+        settled = _prepare_uninstall(app_id, record, appliances, expect)
+    summary = settled or {"kept": [], "removed": [], "still_removing": []}
     if record is None or record.is_container:
         # With no record it may still be a container the supervisor knows of.
         try:
@@ -1130,19 +1191,15 @@ def _uninstall(app_id, record, purge, appliances=KEEP, expect=EXPECT_ANY):
         from hub import guest_access
 
         with transaction.atomic():
-            if appliances == REMOVE:
-                for a in bindings.bound_to(record):
-                    appliance_remove.mark(a)
-                    summary.setdefault("marked", []).append(a.key)
-            else:
-                summary["kept"] = [a.key for a in bindings.unbind_all(record, bindings.Binding.UNINSTALL)]
+            # Anything connected meanwhile can't be (adding and connecting take this app's lease); a
+            # Keep for whatever is left is the safe default.
+            bindings.unbind_all(record, bindings.Binding.UNINSTALL)
             guest_access.on_uninstall(app_id)
             bindings.release(record)
-            record.delete()  # its credential generations are retired (broker.apps)
+            record.delete()  # its credential generations stay issued: a reinstall draws a new one
     result = dict(result or {})
     result["appliances"] = summary
     return result
-
 
 TOKEN_RESENDS = 3
 # While a change is pending the hub accepts the previous token as well as the
@@ -1431,10 +1488,9 @@ def rotate_token(app_id):
         record = AppInstall.objects.get(app_id=app_id)
         if not record.is_container:
             with leases.fence():
-                # The row lock serialises generation draws with any other writer of this row.
+                # The row lock serialises this writer of the row; the draw is recorded as issued.
                 record = AppInstall.objects.select_for_update().get(pk=record.pk)
                 old, record.generation = tokens.rotate(record)
-                tokens.retire(app_id, old)
                 record.save(update_fields=["generation", "updated"])
             return record
         if record.settings_pending:
@@ -1477,12 +1533,11 @@ def rotate_token(app_id):
 
 
 def _put_back_generation(record, old):
-    """Never applied: the previous token is the token again, the new one retired."""
-    new = record.generation
+    """Never applied: the previous token is the token again. The new one was recorded as issued when
+    drawn, so it is never given out again."""
     record.generation, record.settings_pending, record.previous_generation = old, False, None
     with leases.fence():
         record.save(update_fields=["generation", "settings_pending", "previous_generation", "updated"])
-        tokens.retire(record.app_id, new)
 
 
 def set_auto_update(app_id, on, *, by=""):

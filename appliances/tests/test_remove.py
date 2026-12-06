@@ -1,10 +1,11 @@
 from unittest import mock
-from urllib.parse import urlencode
+import threading
 
 from django.contrib.auth import get_user_model
 from django.db import OperationalError
 from django.db.models import ProtectedError
-from django.test import TestCase
+from django.db import close_old_connections
+from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 
 from appliance_history import store
@@ -95,13 +96,15 @@ class RemoveTests(TestCase):
         staff = get_user_model().objects.create_user("staff", password="pw", is_staff=True)
         self.client.force_login(staff)
         response = self.client.post(reverse("appliances_delete", args=["heater"]))
-        self.assertRedirects(response, reverse("appliances_connectors") + "?" + urlencode({"removed": self.heater.name}),
+        self.assertRedirects(response, reverse("appliances_connectors") + "?done=removed",
                              fetch_redirect_response=False)
         self.gone()
         # The banner names it.
         page = self.client.get(response.url)
         self.assertContains(page, f"{self.heater.name} removed.")
         self.assertNotContains(page, "> Removed.")
+        # Shown once: the note came from the session, not the URL.
+        self.assertNotContains(self.client.get(response.url), f"{self.heater.name} removed.")
 
     def test_remove_keeps_everything_when_history_cant_be_cleared(self):
         staff = get_user_model().objects.create_user("staff", password="pw", is_staff=True)
@@ -127,3 +130,120 @@ class RemoveTests(TestCase):
         self.assertContains(self.client.get(reverse("appliances_connectors")), "Still being removed")
         remove.finish_pending(force=True)
         self.gone()
+
+
+class ConcurrentRemoveTests(TransactionTestCase):
+    """Removal across processes: identified by the appliance's pk, the key reserved until its row is
+    gone, finishers racing remove it once."""
+
+    databases = {"default", "history"}
+
+    def setUp(self):
+        vault.set_provider(vault.StaticKeyProvider(("k1", vault.new_key())))
+        self.addCleanup(vault.set_provider, None)
+        patcher = mock.patch("appliances.worker.nudge")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        store.reset()
+        store._state.started = True
+        self.addCleanup(store.reset)
+        self.install = connector_install()
+        self.heater = appliance(self.install)
+        approved_mapping(self.heater)
+        store.ingest("heater", {"temp": 50.0}, T0, "esphome", appliance_pk=self.heater.pk)
+        store.flush(force=True)
+
+    def test_concurrent_finishers_remove_it_once(self):
+        remove.mark(self.heater)
+        start, results, errors = threading.Barrier(3), [], []
+
+        def finisher():
+            try:
+                start.wait(10)
+                results.append(remove.finish(self.heater.pk, "heater"))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+            finally:
+                close_old_connections()
+
+        threads = [threading.Thread(target=finisher) for _ in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(20)
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(results), [False, False, True])
+        self.assertFalse(Appliance.objects.exists())
+        self.assertFalse(Series.objects.exists())
+
+    def test_the_key_stays_taken_until_the_row_is_gone(self):
+        remove.mark(self.heater)
+        with self.assertRaises(bindings.KeyTaken):
+            bindings.check_key("heater")
+        with self.assertRaises(bindings.KeyTaken):
+            bindings.create_appliance("heater", self.install, "water_heater/1", "Another")
+
+    def test_a_key_reused_at_once_keeps_the_new_appliances_history_only(self):
+        remove.remove(self.heater)
+        new = appliance(self.install)
+        store.ingest("heater", {"temp": 40.0}, T0 + 60, "esphome", appliance_pk=new.pk)
+        # A finisher in another process still holds the old pk: it removes nothing of the new one.
+        self.assertFalse(remove.finish(self.heater.pk, "heater"))
+        self.assertEqual(remove.finish_pending(force=True), ([], []))
+        store.flush(force=True)
+        self.assertEqual(list(Obs.objects.values_list("num", flat=True)), [40.0])
+        self.assertTrue(Appliance.objects.filter(pk=new.pk).exists())
+
+    def test_a_retry_from_an_old_page_does_not_touch_a_new_appliance_with_the_key(self):
+        remove.remove(self.heater)
+        appliance(self.install)
+        staff = get_user_model().objects.create_user("staff", password="pw", is_staff=True)
+        self.client.force_login(staff)
+        response = self.client.post(reverse("appliances_delete_retry", args=["heater"]))
+        self.assertEqual(response.status_code, 302)
+        self.assertIsNone(Appliance.objects.get().remove_requested_at)
+
+    def test_a_history_writer_waits_for_the_removal_then_writes_nothing(self):
+        """The exclusive fence: a flush in another process that starts while history is being deleted
+        writes nothing for the removed appliance."""
+        from django.db import connections
+
+        remove.mark(self.heater)
+        in_forget, release, wrote = threading.Event(), threading.Event(), []
+        real_fence = store._fence
+
+        def slow_fence(keys, shared=True):
+            real_fence(keys, shared)
+            if not shared:
+                in_forget.set()
+                release.wait(10)
+
+        def remover():
+            try:
+                with mock.patch.object(store, "_fence", slow_fence):
+                    remove.finish(self.heater.pk, "heater")
+            finally:
+                connections.close_all()
+
+        def flusher():
+            # Another process's writer: its own connection, no shared in-memory state, only the fence.
+            try:
+                in_forget.wait(10)
+                still = lambda: store.owners(["heater"]).get("heater") == self.heater.pk  # noqa: E731
+                wrote.append(store.fenced("heater", still, lambda: store.ingest_event(
+                    "heater", "late", T0, {}, "esphome", appliance_pk=self.heater.pk)))
+            finally:
+                connections.close_all()
+
+        threads = [threading.Thread(target=remover), threading.Thread(target=flusher)]
+        for t in threads:
+            t.start()
+        self.assertTrue(in_forget.wait(10))
+        threads[1].join(1)
+        self.assertTrue(threads[1].is_alive(), "the flush waits for the removal's fence")
+        release.set()
+        for t in threads:
+            t.join(20)
+        self.assertEqual(wrote, [False], "after the removal the writer sees it and writes nothing")
+        self.assertFalse(Series.objects.exists())
+        self.assertFalse(Obs.objects.exists())

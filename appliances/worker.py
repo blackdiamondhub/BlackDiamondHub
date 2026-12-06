@@ -216,7 +216,9 @@ class Runner:
         # decoding goes to this install only.
         self.binding_id = getattr(mapping, "binding_id", None)
         self.install_id = getattr(mapping, "binding_install_id", None)
-        self.ticket = (self.appliance_id, self.binding_id, self.version)
+        from .bindings import Ticket
+
+        self.ticket = Ticket(self.appliance_id, self.binding_id, self.install_id, self.version)
         self.host = (mapping.esphome_host or "").strip()
         self.port = mapping.esphome_port or 6053
         self.key_secret = mapping.esphome_key_secret
@@ -557,7 +559,7 @@ class Runner:
         from broker.models import AppInstall
 
         from . import apply, connector
-        from .models import Appliance, Mapping
+        from .models import Appliance
 
         close_old_connections()
         try:
@@ -574,7 +576,11 @@ class Runner:
         except connector.ConnectorError as exc:
             self.error = f"connector: {exc}"[:300]
             log.info("appliance %s: %s", self.appliance_key, self.error)
-            Mapping.objects.filter(pk=self.mapping_id, version=self.version).update(last_error=self.error)
+            try:
+                # Fenced like every other write: never onto a mapping its connector no longer reads.
+                apply.write_status(self.ticket, {"last_error": self.error}, False)
+            except apply.Stale as stale:
+                log.info("appliance %s: error not saved (%s)", self.appliance_key, stale)
         except Exception:  # noqa: BLE001 - never kill the loop
             log.exception("appliance %s: applying a reading failed", self.appliance_key)
         finally:
@@ -700,7 +706,8 @@ class Manager:
         self.housekept = now
         from . import bindings, remove
 
-        for name, job in (("reconnect", bindings.reconnect_due), ("removals", remove.finish_pending)):
+        for name, job in (("admit", bindings.admit_due), ("reconnect", bindings.reconnect_due),
+                          ("removals", remove.finish_pending)):
             try:
                 job()
             except Exception:  # noqa: BLE001

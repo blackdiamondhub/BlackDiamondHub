@@ -39,10 +39,9 @@
         </div>
     </div>
     {% if stale %}
-    <div class="hst-note" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ stale }}</div>
-    <div class="hst-note" role="status">Check the comparison below, then connect.</div>
+    <div class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ stale }} Check the comparison below, then connect.</div>
     {% endif %}
-    {% if error %}<div class="hst-note bad" role="alert"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> {{ error }}{% if retry %} <a href="?to={{ target.app_id|urlencode }}">Try again</a>{% endif %}</div>{% endif %}
+    {% if error %}<div class="hst-note bad" role="alert"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> {{ error }}{% if retry %} <a class="ap-msg-link" href="?to={{ target.app_id|urlencode }}">Try again</a>{% endif %}</div>{% endif %}
 
     {% if candidates|length > 1 %}
     <section class="hst-card">
@@ -78,7 +77,6 @@
         {% csrf_token %}
         <input type="hidden" name="to" value="{{ target.app_id }}">
         <input type="hidden" name="token" value="{{ token }}">
-        <input type="hidden" name="name" value="{{ appliance.name }}">
         <button type="submit" class="hst-btn" id="ap-cn-go"{% if not compare or error %} disabled{% endif %}>{% if compare and not compare.kept %}Connect and review mapping{% else %}Connect to {{ target_name|default:"a connector" }}{% endif %}</button>
         <a class="hst-btn ghost" href="{{ back }}">Cancel</a>
     </form>

@@ -304,6 +304,7 @@ def _appliance(install, grants, payload):
     from bdh_sdk import appliances as ap
 
     from appliances import bindings
+    from appliances.models import Appliance
 
     from . import remote
 
@@ -313,10 +314,15 @@ def _appliance(install, grants, payload):
         ap._name("appliance key", key, ap._KEY_RE)
     except ValueError as exc:
         raise invalid(str(exc)) from None
-    appliance = bindings.bound_to(install).filter(key=key, remove_requested_at__isnull=True).first()
-    if appliance is None or not remote.dispatchable(install):
+    # One snapshot: this install's active binding of the key, with the mapping version, is the ticket
+    # the write is checked against under the appliance's row lock (apply._lock).
+    held = bindings.capture(install, key)
+    if held is None or not remote.dispatchable(install) or not bindings.admitted(install):
         raise OpError("not_found", f"no appliance {key!r} for this app")
-    return appliance, bindings.ticket(appliance)
+    appliance = Appliance.objects.filter(pk=held.appliance).first()
+    if appliance is None:
+        raise OpError("not_found", f"no appliance {key!r} for this app")
+    return appliance, held
 
 
 def _apply(appliance, ticket, decoded, source):

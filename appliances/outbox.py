@@ -201,8 +201,8 @@ def summary_text(appliances):
             lines.append(f"{a.name}: {a.headline or a.verdict}")
         for inc in a.incidents.filter(state__in=LIVE_STATES, severity=ap.MAINTENANCE, hidden=False):
             lines.append(f"{a.name}: {inc.headline}")
-    if not n and not unbound:
-        return None
+    if not n:
+        return None  # nothing but appliances with no connector (or none at all): no summary
     if not lines and n:
         lines.append(f"All {n} appliance{'s' if n != 1 else ''} good.")
     return "Weekly appliance summary", "\n".join(dict.fromkeys(lines + unbound))
@@ -213,62 +213,103 @@ def _backoff(attempts):
 
 
 def recover(now):
-    """Sends whose claim expired (the hub died or hung mid-send) go back to pending. One the sender
-    took before the hub died may go out twice; none is lost, and the re-claim checks again. Each
-    interruption counts as an attempt, so a send that keeps killing the hub ends as failed."""
+    """Claims that expired go back to pending, where the next claim checks everything again.
+
+    A reservation (claimed, never handed to the sender) costs nothing: no attempt is counted. A send
+    that was handed over may have reached ntfy before the hub died, so it may go out twice (accepted;
+    never lost, and never sent after its appliance lost its connector, because the re-claim checks).
+    Each interrupted hand-off counts as an attempt, so a send that keeps killing the hub ends as failed."""
     from django.db.models import F
 
     stale = Delivery.objects.filter(status=SENDING, claim_until__lt=now)
-    n = stale.filter(attempts__gte=MAX_ATTEMPTS - 1).update(
-        status=FAILED, attempts=F("attempts") + 1, claim_id=None, claim_until=None, last_error="interrupted")
-    return n + stale.update(status=PENDING, attempts=F("attempts") + 1, claim_id=None, claim_until=None,
-                            last_error="interrupted; trying again")
+    n = stale.filter(handed_at__isnull=True).update(status=PENDING, claim_id=None, claim_until=None)
+    handed = stale.filter(handed_at__isnull=False)
+    n += handed.filter(attempts__gte=MAX_ATTEMPTS - 1).update(
+        status=FAILED, attempts=F("attempts") + 1, claim_id=None, claim_until=None, handed_at=None,
+        last_error="interrupted")
+    return n + handed.update(status=PENDING, attempts=F("attempts") + 1, claim_id=None, claim_until=None,
+                             handed_at=None, last_error="interrupted; trying again")
+
+
+def _locked(pk, **match):
+    """Lock delivery ``pk`` the way every outbox step does, in the lock order of ``appliances.bindings``
+    (appliance, then incident, then delivery). Caller holds ``rules._lock`` and a transaction.
+    Returns ``(delivery or None, incident or None)``."""
+    peek = Delivery.objects.filter(pk=pk).values("incident_id", "incident__appliance_id").first()
+    if peek is None:
+        return None, None
+    if peek["incident__appliance_id"] is not None:
+        Appliance.objects.select_for_update().filter(pk=peek["incident__appliance_id"]).exists()
+    inc = (Incident.objects.select_for_update(of=("self",)).filter(pk=peek["incident_id"])
+           .select_related("appliance").first() if peek["incident_id"] else None)
+    d = Delivery.objects.select_for_update().filter(pk=pk, **match).first()
+    return d, inc
+
+
+def _check(d, inc, now):
+    """Is ``d`` still worth sending ``now``? Cancels or holds it if not (saved); renders its text again
+    (the grouped headline and the summary change as appliances come and go). Returns True to send."""
+    if d.incident_id is not None:
+        if inc is None or not inc.live or not _deliverable(inc) or inc.state == ACKNOWLEDGED:
+            d.status, d.claim_id, d.claim_until, d.handed_at = CANCELLED, None, None, None
+            d.save(update_fields=["status", "claim_id", "claim_until", "handed_at"])
+            return False
+        hold = held_until(now, inc.severity)
+        if hold is not None:
+            d.status, d.claim_id, d.claim_until, d.handed_at = PENDING, None, None, None
+            d.due_at, d.last_error = hold, "held for the night"
+            d.save(update_fields=["status", "claim_id", "claim_until", "handed_at", "due_at", "last_error"])
+            return False
+        d.title, d.message = _content(inc, d.reason)
+    elif d.reason == "summary":
+        rendered = summary_text(summary_appliances())
+        if rendered is None:
+            d.status, d.claim_id, d.claim_until, d.handed_at = CANCELLED, None, None, None
+            d.last_error = "nothing to say"
+            d.save(update_fields=["status", "claim_id", "claim_until", "handed_at", "last_error"])
+            return False
+        d.title, d.message = rendered
+    return True
 
 
 def _claim(pk, now):
-    """Claim pending delivery ``pk`` for one send. Under the appliance's row lock (the lock order of
-    ``appliances.bindings``) it is checked again: an incident that went away, or an appliance with no
-    connector, cancels it; a summary is rendered again. Returns the claimed row, or None."""
+    """Reserve pending delivery ``pk`` for one send (``sending`` with an expiry, not yet handed over).
+    Checked again under the locks: an incident that went away, or an appliance with no connector,
+    cancels it. Returns the reserved row, or None."""
     from . import rules
 
     with rules._lock, transaction.atomic():
-        peek = Delivery.objects.filter(pk=pk).values("incident_id", "incident__appliance_id").first()
-        if peek is None:
+        d, inc = _locked(pk, status=PENDING, due_at__lte=now)
+        if d is None or not _check(d, inc, now):
             return None
-        if peek["incident__appliance_id"] is not None:
-            Appliance.objects.select_for_update().filter(pk=peek["incident__appliance_id"]).exists()
-        inc = (Incident.objects.select_for_update(of=("self",)).filter(pk=peek["incident_id"])
-               .select_related("appliance").first()
-               if peek["incident_id"] else None)
-        d = Delivery.objects.select_for_update().filter(pk=pk, status=PENDING, due_at__lte=now).first()
-        if d is None:
-            return None
-        if peek["incident_id"] is not None:
-            if inc is None or not inc.live or not _deliverable(inc) or inc.state == ACKNOWLEDGED:
-                d.status = CANCELLED
-                d.save(update_fields=["status"])
-                return None
-            hold = held_until(now, inc.severity)
-            if hold is not None:
-                d.due_at, d.last_error = hold, "held for the night"
-                d.save(update_fields=["due_at", "last_error"])
-                return None
-        elif d.reason == "summary":
-            rendered = summary_text(summary_appliances())
-            if rendered is None:
-                d.status, d.last_error = CANCELLED, "nothing to say"
-                d.save(update_fields=["status", "last_error"])
-                return None
-            d.title, d.message = rendered
-        d.status, d.claim_id, d.claim_until = SENDING, uuid.uuid4(), now + CLAIM_TTL
-        d.save(update_fields=["status", "claim_id", "claim_until", "title", "message"])
+        d.status, d.claim_id, d.claim_until, d.handed_at = SENDING, uuid.uuid4(), now + CLAIM_TTL, None
+        d.save(update_fields=["status", "claim_id", "claim_until", "handed_at", "title", "message"])
         return d
+
+
+def _hand_off(d, clock):
+    """Turn reservation ``d`` into a send, just before the sender gets it. With a fresh time, under the
+    same locks: the claim must still be ours and unexpired, and everything ``_claim`` checked is checked
+    again (the appliance may have lost its connector, the incident cleared, the summary changed). From
+    here on a crash counts as an attempt. Returns the row to send, or None."""
+    from . import rules
+
+    with rules._lock, transaction.atomic():
+        now = clock()
+        row, inc = _locked(d.pk, status=SENDING, claim_id=d.claim_id, handed_at__isnull=True)
+        if row is None or row.claim_until is None or row.claim_until <= now:
+            return None  # expired (recovery took it back) or no longer ours
+        if not _check(row, inc, now):
+            return None
+        row.handed_at, row.claim_until = now, now + CLAIM_TTL
+        row.save(update_fields=["handed_at", "claim_until", "title", "message"])
+        return row
 
 
 def _record(d, ok, detail, now):
     """Write the send's result, only if the claim is still ours."""
     attempts = d.attempts + 1
-    fields = {"attempts": attempts, "claim_id": None, "claim_until": None}
+    fields = {"attempts": attempts, "claim_id": None, "claim_until": None, "handed_at": None}
     if ok:
         fields.update(status=DELIVERED, delivered_at=now, last_error="")
     else:
@@ -277,29 +318,36 @@ def _record(d, ok, detail, now):
             fields["status"] = FAILED
         else:
             fields.update(status=PENDING, due_at=now + _backoff(attempts))
-    return bool(Delivery.objects.filter(pk=d.pk, status=SENDING, claim_id=d.claim_id).update(**fields))
+    return bool(Delivery.objects.filter(pk=d.pk, status=SENDING, claim_id=d.claim_id,
+                                        handed_at__isnull=False).update(**fields))
 
 
-def run_due(now=None, sender=None):
-    """Send what's due; returns how many were delivered. Each send is claimed first (``sending`` with an
-    expiry), made outside any transaction or lock, then recorded against the claim."""
+def run_due(now=None, sender=None, clock=None):
+    """Send what's due; returns how many were delivered. Each send is reserved first (``sending`` with
+    an expiry), handed off with a fresh check just before the sender gets it, made outside any
+    transaction or lock, then recorded against the claim. ``clock`` gives the fresh times (tests)."""
     if sender is None:
         from hub_settings import phone
 
         sender = phone.deliver
-    now = now or timezone.now()
-    recover(now)
+    if clock is None:
+        clock = (lambda: now) if now is not None else timezone.now
+    start = clock()
+    recover(start)
     sent = 0
-    due = Delivery.objects.filter(status=PENDING, due_at__lte=now).order_by("due_at").values_list("pk", flat=True)
+    due = Delivery.objects.filter(status=PENDING, due_at__lte=start).order_by("due_at").values_list("pk", flat=True)
     for pk in list(due[:BATCH]):
-        d = _claim(pk, now)
+        d = _claim(pk, clock())
+        if d is None:
+            continue
+        d = _hand_off(d, clock)
         if d is None:
             continue
         try:
             ok, detail = sender(d.title, d.message, d.priority, _click())
         except Exception as exc:  # noqa: BLE001 - a broken sender is a failed attempt
             ok, detail = False, type(exc).__name__
-        if _record(d, ok, detail, now) and ok:
+        if _record(d, ok, detail, clock()) and ok:
             sent += 1
     return sent
 

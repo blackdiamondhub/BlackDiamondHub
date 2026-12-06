@@ -367,6 +367,59 @@ def admit(app_id, version=None, data=None):
     return out
 
 
+BY_IMAGE_FORCE_EVERY = 900.0
+_by_image_forced = {}
+
+
+def _may_force(app_id, digest):
+    """At most one forced catalog refresh per unlisted build per :data:`BY_IMAGE_FORCE_EVERY` (the
+    worker's housekeeping asks every minute while an image waits to be admitted)."""
+    import time as _time
+
+    now = _time.monotonic()
+    last = _by_image_forced.get((app_id, digest))
+    if last is not None and now - last < BY_IMAGE_FORCE_EVERY:
+        return False
+    _by_image_forced[(app_id, digest)] = now
+    return True
+
+
+def by_image(app_id, image, data=None):
+    """The :class:`Admitted` entry of ``app_id`` whose image is ``image`` (same digest), from one catalog
+    read; None when the catalog lists no such build (after one forced refresh). Yanked or not, any
+    channel: this vouches for who published a build that already runs, not whether to install it.
+    Raises :class:`CatalogError` when no catalog can be read at all."""
+    digest = str(image or "").rsplit("@", 1)[-1]
+    if not digest.startswith("sha256:"):
+        return None
+
+    def look(d):
+        for v in (app(app_id, d) or {}).get("versions") or ():
+            if isinstance(v, dict) and str(v.get("image") or "").rsplit("@", 1)[-1] == digest:
+                out = Admitted(v)
+                out.publisher = publisher(app_id, d)
+                return out
+        return None
+
+    if data is not None:
+        return look(data)
+    data = get()
+    found = look(data) if data is not None else None
+    if found is None and data is not None and not _may_force(app_id, digest):
+        return None  # asked again soon after a forced refresh that didn't list it: the copy is fresh
+    if found is None:
+        try:
+            refresh(force=True)
+        except CatalogError:
+            if data is None:
+                raise
+        data = get(refresh_stale=False)
+        if data is None:
+            raise CatalogError("no catalog")
+        found = look(data)
+    return found
+
+
 def publisher(app_id, data):
     """The GitHub account (org or user) of ``app_id``'s source repo in catalog ``data`` (lower case), or ""."""
     repo = (app(app_id, data) or {}).get("repo")

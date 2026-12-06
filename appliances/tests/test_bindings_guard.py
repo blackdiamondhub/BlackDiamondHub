@@ -25,6 +25,11 @@ SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "static", "staticfiles", "
 LEGACY = {"legacy_install", "legacy_install_id"}
 INSTALL = {"install", "install_id"}
 QUERY_ARGS = {"select_related", "prefetch_related", "values", "values_list", "only", "defer", "order_by"}
+# Manager/queryset methods: ``<install>.appliances.<one of these>`` is the old reverse accessor.
+MANAGER = {"all", "filter", "exclude", "get", "first", "last", "count", "exists", "values", "values_list",
+           "order_by", "select_related", "update", "delete", "create", "get_or_create", "iterator", "none"}
+# Writers to the history store: each must say which appliance row the values were accepted for.
+HISTORY_WRITERS = {"ingest", "ingest_event"}
 
 # (template, expression): a path that looks like the old relation but is something the view prepared.
 TEMPLATE_ALLOW = {
@@ -98,13 +103,32 @@ class _Visitor(ast.NodeVisitor):
                     self.appliance_vars[-1].add(t.id)
         self.generic_visit(node)
 
+    def _appliance_like(self, node):
+        """``appliance``, ``inc.appliance``, ``self.appliance``, a variable assigned from ``Appliance...``."""
+        names = _chain_names(node)
+        return bool(names & self.appliance_vars[-1]) or any("appliance" in n.lower() for n in names
+                                                             if not n.lower().startswith("appliances_"))
+
     def visit_Attribute(self, node):
         if node.attr in LEGACY:
             self.flag(node, "the old connector column")
+        elif node.attr in INSTALL and self._appliance_like(node.value) and "Binding" not in _chain_names(node.value):
+            self.flag(node, "Appliance.install (use appliances.bindings)")
+        elif node.attr == "appliances" and isinstance(node.value, (ast.Name, ast.Attribute)) \
+                and getattr(node, "_manager_call", False):
+            self.flag(node, "the old install.appliances accessor (use bindings.bound_to)")
         self.generic_visit(node)
 
     def visit_Call(self, node):
         on_appliance = self._on_appliance(node.func)
+        func0 = node.func
+        if isinstance(func0, ast.Attribute) and func0.attr in MANAGER and isinstance(func0.value, ast.Attribute) \
+                and func0.value.attr == "appliances":
+            func0.value._manager_call = True
+        if isinstance(func0, ast.Name) and func0.id in {"getattr", "hasattr"} and len(node.args) >= 2:
+            target, attr = node.args[0], node.args[1]
+            if isinstance(attr, ast.Constant) and attr.value in INSTALL | LEGACY and self._appliance_like(target):
+                self.flag(node, "Appliance.install (use appliances.bindings)")
         for kw in node.keywords:
             if kw.arg and (why := _bad_lookup(kw.arg, on_appliance)):
                 self.flag(node, why)
@@ -159,9 +183,27 @@ def _python_files():
 
 
 def _templates():
-    for app in ("appliances", "hub_settings"):
-        for p in (ROOT / app / "templates").rglob("*.html"):
-            yield p.relative_to(ROOT / app / "templates").as_posix(), p
+    """Every template the hub ships: each Django app's ``templates/`` and the root ``templates/``."""
+    for d in ROOT.rglob("templates"):
+        if not d.is_dir() or SKIP_DIRS & set(d.relative_to(ROOT).parts):
+            continue
+        for p in d.rglob("*.html"):
+            yield p.relative_to(d).as_posix(), p
+
+
+def scan_history_writers(source, path="<snippet>"):
+    """Calls to the history store's writers that don't say which appliance row they write for."""
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        name = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else ""
+        owner = f.value.id if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) else ""
+        if name in HISTORY_WRITERS and owner in {"store", ""} and \
+                not any(kw.arg in ("appliance_pk", None) for kw in node.keywords):
+            found.append(f"{path}:{node.lineno}: {name}() without appliance_pk")
+    return found
 
 
 class GuardTests(SimpleTestCase):
@@ -171,6 +213,28 @@ class GuardTests(SimpleTestCase):
             found += scan_python(p.read_text(encoding="utf-8"), rel)
         self.assertEqual(found, [], "\n" + "\n".join(found) + "\n\nAsk appliances.bindings which connector reads "
                          "an appliance (active, connector_of, bound_to, ACTIVE).")
+
+    def test_every_history_write_names_its_appliance_row(self):
+        """Without ``appliance_pk`` the store can't tell an accepted reading from a late one for a removed
+        appliance (or a new one with the same key), so it would write it."""
+        found = []
+        for rel, p in _python_files():
+            if "/tests/" in f"/{rel}" or rel.split("/")[-1].startswith("test_"):
+                continue
+            found += scan_history_writers(p.read_text(encoding="utf-8"), rel)
+        self.assertEqual(found, [], "\n".join(found))
+
+    def test_the_history_writer_guard_catches_a_missing_pk(self):
+        self.assertTrue(scan_history_writers("store.ingest('k', {}, 1, 'esphome')"))
+        self.assertTrue(scan_history_writers("ingest_event('k', 'x', 1, {}, 'ha')"))
+        self.assertEqual(scan_history_writers("store.ingest('k', {}, 1, 'e', appliance_pk=a.pk)"), [])
+        self.assertEqual(scan_history_writers("history.ingest(appliance, v, 1, 'e')"), [])
+
+    def test_the_template_scan_covers_every_template_directory(self):
+        dirs = {p.parent.as_posix() for _rel, p in _templates()}
+        self.assertTrue(any(d.startswith((ROOT / "templates").as_posix()) for d in dirs), "root templates/")
+        for app in ("appliances", "hub_settings", "broker", "display", "wallscreens"):
+            self.assertTrue(any(f"/{app}/templates" in d for d in dirs), app)
 
     def test_no_template_reads_the_old_connector_relation(self):
         found = []
@@ -197,6 +261,15 @@ class GuardTests(SimpleTestCase):
                 "Appliance.objects.filter(install=x)",
                 "Mapping.objects.filter(appliance__bindings__until__isnull=True)",
                 "Appliance.objects.filter(bindings__install=x)",
+                "appliance.install",
+                "appliance.install_id",
+                "inc.appliance.install.app_id",
+                "self.appliance.install_id",
+                "def f():\n    a = Appliance.objects.get(pk=1)\n    return a.install",
+                "getattr(appliance, 'install', None)",
+                "record.appliances.all()",
+                "install.appliances.filter(verdict='good')",
+                "self.install.appliances.count()",
         ):
             with self.subTest(snippet):
                 self.assertTrue(scan_python(snippet), snippet)
@@ -209,6 +282,12 @@ class GuardTests(SimpleTestCase):
                 "install.app_id",
                 "Binding.objects.filter(appliance=a, until__isnull=True).values('install_id')",
                 "Appliance.objects.filter(bindings.ACTIVE)",
+                "binding.install_id",
+                "active.install",
+                "Binding.objects.filter(appliance=a).first().install",
+                "bindings.active(appliance).install",
+                "appliances.bindings",
+                "rows = bindings.bound_to(record)\nrows.all()",
         ):
             with self.subTest(snippet):
                 self.assertEqual(scan_python(snippet), [], snippet)

@@ -206,6 +206,9 @@ class Delivery(models.Model):
     last_error = models.CharField(max_length=200, blank=True)
     claim_id = models.UUIDField(null=True, blank=True)
     claim_until = models.DateTimeField(null=True, blank=True)
+    # Set when a claimed send is handed to the sender: before that the claim is only a reservation,
+    # which recovery returns to pending without counting an attempt.
+    handed_at = models.DateTimeField(null=True, blank=True)
     created = models.DateTimeField(auto_now_add=True)
 
     class Meta:

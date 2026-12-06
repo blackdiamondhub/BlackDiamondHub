@@ -56,7 +56,7 @@
                 <small class="why">{{ row.removing_text }}</small>
                 {% else %}
                 {% if row.was %}<small>{{ row.was }}</small>{% endif %}
-                {% if not row.connect %}<small>To connect it, install a connector for this {{ row.noun }} from <a href="{% url 'hub_settings_apps' %}">Apps</a>.</small>{% endif %}
+                {% if not row.connect %}<small>To connect it, install a connector for this {{ row.noun }} from <a class="ap-msg-link" href="{% url 'hub_settings_apps' %}">Apps</a>.</small>{% endif %}
                 {% endif %}
             </div>
             <div class="acts">
@@ -129,7 +129,7 @@
     </section>
     {% empty %}
     <section class="hst-card">
-        <div class="hst-row"><span class="hst-none">No connector apps are installed. Install one from <a href="{% url 'hub_settings_apps' %}">Apps</a>.</span></div>
+        <div class="hst-row"><span class="hst-none">No connector apps are installed. Install one from <a class="ap-msg-link" href="{% url 'hub_settings_apps' %}">Apps</a>.</span></div>
     </section>
     {% endfor %}
 </div>

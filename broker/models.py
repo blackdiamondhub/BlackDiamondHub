@@ -38,7 +38,7 @@ class AppInstall(models.Model):
     runtime = models.CharField(max_length=16, choices=RUNTIMES, default=EXTERNAL)
     version = models.CharField(max_length=64, blank=True)
     # The token's generation. Drawn by tokens.reserve_generation when the row is created or the token
-    # rotated (never reused for this app id: RetiredGeneration), so a reinstall gets a fresh token.
+    # rotated, and recorded then (IssuedGeneration): never given to this app id twice.
     generation = models.PositiveIntegerField(default=1)
     port = models.PositiveIntegerField(unique=True, help_text="Public port the hub proxies to this app.")
     upstream = models.CharField(max_length=200, blank=True,
@@ -77,11 +77,16 @@ class AppInstall(models.Model):
     previous_generation = models.PositiveIntegerField(
         null=True, blank=True,
         help_text="While a token change is pending, the generation it replaces (still accepted).")
-    # Provenance, from the catalog read that admitted the image (services._install_new, upgrade,
-    # update_build): the GitHub account of the app's repo, "" when unknown (installed before this was kept),
-    # and the image that admission named. DB defaults, so an older image's INSERT (which omits them) works.
+    # Provenance (appliances.bindings, admission): the GitHub account of the app's repo per the catalog
+    # read that admitted the image it RUNS, "" when unknown (installed before this was kept), and that
+    # image. An update stages its admission in pending_* and it is promoted only once the manifest is
+    # verified against that very image (remote.fetch_manifest), so a failed or ambiguous update leaves
+    # the running image's admission in place. DB defaults, so an older image's INSERT (which omits them)
+    # works.
     publisher = models.CharField(max_length=100, blank=True, default="", db_default="")
     admitted_image = models.CharField(max_length=300, blank=True, default="", db_default="")
+    pending_publisher = models.CharField(max_length=100, blank=True, default="", db_default="")
+    pending_image = models.CharField(max_length=300, blank=True, default="", db_default="")
     created = models.DateTimeField(auto_now_add=True)
     updated = models.DateTimeField(auto_now=True)
 
@@ -174,16 +179,16 @@ class AppInstall(models.Model):
     MANIFEST_FIELDS = ("manifest", "manifest_image", "manifest_fetched_at")
 
 
-class RetiredGeneration(models.Model):
-    """A token generation an app id had and must never get again (its install was removed, or the
-    token rotated away from it). tokens.reserve_generation skips these."""
+class IssuedGeneration(models.Model):
+    """A token generation an app id was given (recorded when drawn, by tokens.reserve_generation): it is
+    never given to that app id again, so a reinstall or a rotation always gets a fresh token."""
 
     app_id = models.CharField(max_length=64)
     generation = models.PositiveIntegerField()
-    retired_at = models.DateTimeField(auto_now_add=True)
+    issued_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
-        constraints = [models.UniqueConstraint(fields=["app_id", "generation"], name="retired_generation_once")]
+        constraints = [models.UniqueConstraint(fields=["app_id", "generation"], name="issued_generation_once")]
 
 
 class AppSubscription(models.Model):

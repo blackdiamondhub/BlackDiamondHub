@@ -138,6 +138,9 @@ class ReconnectTests(TestCase):
         patcher = mock.patch("appliances.worker.nudge")
         patcher.start()
         self.addCleanup(patcher.stop)
+        patcher = mock.patch("appliances.connector.mapping", return_value=SPEC)  # what the new image answers
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.first = container_connector()
         self.heater = appliance(self.first)
         self.assertEqual(bindings.active(self.heater).publisher, "blackdiamondhub")
@@ -188,8 +191,10 @@ class ReconnectTests(TestCase):
         self.assertEqual([a.key for a in bindings.reconnect_due()], ["heater"])
 
 
-class AdmitImageTests(TestCase):
-    """Every image-replacing update checks the publisher before the image is replaced."""
+class StageAndAdmitTests(TestCase):
+    """Every image-replacing path: a publisher change ends the bindings before the new image is asked
+    for (``stage_image``), and the hub talks to a replaced image only once it admitted the image that
+    actually runs (``admit_running``), with the publisher the catalog lists for that very build."""
 
     def setUp(self):
         patcher = mock.patch("appliances.worker.nudge")
@@ -198,20 +203,35 @@ class AdmitImageTests(TestCase):
         self.install = container_connector()
         self.heater = appliance(self.install)
 
+    def run_image(self, image=DIGEST_B):
+        """The manifest was verified against ``image`` (an update finished, or the supervisor rebuilt it)."""
+        AppInstall.objects.filter(pk=self.install.pk).update(manifest_image=image)
+        self.install.refresh_from_db()
+
+    def listed(self, publisher, image=DIGEST_B):
+        return mock.patch.object(catalog, "by_image", return_value=admitted(publisher, image))
+
     def test_same_publisher_keeps_the_connector(self):
-        self.assertEqual(bindings.admit_image(self.install, admitted("blackdiamondhub")), [])
+        self.assertEqual(bindings.stage_image(self.install, admitted("blackdiamondhub")), [])
+        self.run_image()
+        self.assertEqual(bindings.admit_running(self.install), "admitted")
         self.assertIsNotNone(bindings.active(self.heater))
-        self.assertEqual(AppInstall.objects.get().admitted_image, DIGEST_B)
+        row = AppInstall.objects.get()
+        self.assertEqual((row.admitted_image, row.pending_image), (DIGEST_B, ""))
+        self.assertTrue(bindings.admitted(row))
 
     def test_unknown_before_records_it_and_is_not_a_change(self):
         AppInstall.objects.update(publisher="")
         self.install.refresh_from_db()
-        self.assertEqual(bindings.admit_image(self.install, admitted("blackdiamondhub")), [])
+        self.assertEqual(bindings.stage_image(self.install, admitted("blackdiamondhub")), [])
+        self.run_image()
+        bindings.admit_running(self.install)
         self.assertIsNotNone(bindings.active(self.heater))
         self.assertEqual(AppInstall.objects.get().publisher, "blackdiamondhub")
+        self.assertFalse(AuditEntry.objects.filter(op="appliance_unbind").exists())
 
     def test_a_different_publisher_ends_its_bindings_first(self):
-        ended = bindings.admit_image(self.install, admitted("someoneelse"))
+        ended = bindings.stage_image(self.install, admitted("someoneelse"))
         self.assertEqual([a.key for a in ended], ["heater"])
         self.assertEqual(Binding.objects.get().ended, Binding.PUBLISHER_CHANGED)
         self.assertEqual([a.key for a in bindings.publisher_lost(self.install)], ["heater"])
@@ -221,16 +241,75 @@ class AdmitImageTests(TestCase):
             Binding.objects.all().delete()
             Appliance.objects.all().delete()
             heater = appliance(self.install)
-            self.assertEqual([a.key for a in bindings.admit_image(self.install, entry)], ["heater"])
+            self.assertEqual([a.key for a in bindings.stage_image(self.install, entry)], ["heater"])
             self.assertIsNone(bindings.active(heater))
 
-    def test_a_failed_update_never_brings_an_ended_binding_back(self):
-        bindings.admit_image(self.install, admitted("someoneelse"))
-        bindings.admit_image(self.install, admitted("blackdiamondhub"))  # a retry, or a rollback of it
+    def test_a_failed_update_keeps_the_old_admission_and_never_brings_an_ended_binding_back(self):
+        bindings.stage_image(self.install, admitted("someoneelse"))
+        # The update failed: the old image still runs and its manifest is the verified one.
+        row = AppInstall.objects.get()
+        self.assertEqual((row.manifest_image, row.admitted_image, row.publisher), (DIGEST_A, DIGEST_A, "blackdiamondhub"))
+        self.assertTrue(bindings.admitted(row))
+        bindings.stage_image(self.install, admitted("blackdiamondhub"))  # a retry, or a rollback of it
         self.assertIsNone(bindings.active(self.heater))
         self.assertEqual(bindings.reconcile(), [])
         self.assertIsNone(bindings.active(self.heater))
 
+    def test_a_failed_update_then_a_retry_of_the_same_publisher(self):
+        bindings.stage_image(self.install, admitted("blackdiamondhub"))
+        self.assertTrue(bindings.admitted(AppInstall.objects.get()))  # failed: old admission stays
+        self.assertIsNotNone(bindings.active(self.heater))
+        bindings.stage_image(self.install, admitted("blackdiamondhub"))
+        self.run_image()
+        self.assertEqual(bindings.admit_running(self.install), "admitted")
+        self.assertIsNotNone(bindings.active(self.heater))
+
+    def test_an_image_the_supervisor_rebuilt_from_the_same_publisher_is_admitted(self):
+        self.run_image()  # no staging: the supervisor applied a rebuild on its own
+        self.assertFalse(bindings.admitted(self.install))  # not before the hub decided
+        with self.listed("blackdiamondhub"):
+            self.assertEqual(bindings.admit_running(self.install), "admitted")
+        self.assertTrue(bindings.admitted(AppInstall.objects.get()))
+        self.assertIsNotNone(bindings.active(self.heater))
+
+    def test_a_rebuild_from_another_publisher_ends_the_bindings(self):
+        self.run_image()
+        with self.listed("someoneelse"):
+            self.assertEqual(bindings.admit_running(self.install), "admitted")
+        self.assertIsNone(bindings.active(self.heater))
+        self.assertEqual(Binding.objects.get().ended, Binding.PUBLISHER_CHANGED)
+
+    def test_an_unlisted_image_or_an_unreadable_catalog_is_held_and_retried(self):
+        self.run_image()
+        with mock.patch.object(catalog, "by_image", return_value=None):
+            self.assertEqual(bindings.admit_running(self.install), bindings.HELD)
+        with mock.patch.object(catalog, "by_image", side_effect=catalog.CatalogError("down")):
+            self.assertEqual(bindings.admit_due(), [])
+        self.assertFalse(bindings.admitted(AppInstall.objects.get()))
+        self.assertIsNotNone(bindings.active(self.heater))  # held, not ended: readings just go stale
+        self.assertFalse(bindings.serves(AppInstall.objects.get(), TYPE))
+        with self.listed("blackdiamondhub"):
+            self.assertEqual(bindings.admit_due(), ["econet"])
+        self.assertTrue(bindings.admitted(AppInstall.objects.get()))
+
+    def test_outbound_calls_refuse_an_image_not_admitted(self):
+        from appliances import connector
+
+        self.run_image()
+        with mock.patch("broker.remote.signed_request") as req, self.assertRaises(connector.ConnectorError):
+            connector.mapping(self.install)
+        req.assert_not_called()
+
+    def test_bind_candidates_are_admitted_connectors_only(self):
+        other = container_connector(app_id="rheem", image=DIGEST_B)
+        plain = make_install("hello", manifest=manifest(id="hello", appliance_types=[TYPE], tiles=[], hooks=[],
+                                                        settings=[], settings_pages=[]),
+                             manifest_fetched_at=timezone.now())
+        bindings.end(self.heater, Binding.UNINSTALL)
+        self.assertEqual([i.app_id for i in bindings.candidates(self.heater)], ["econet", "rheem"])
+        AppInstall.objects.filter(pk=other.pk).update(manifest_image=DIGEST_A)  # running something else
+        self.assertEqual([i.app_id for i in bindings.candidates(self.heater)], ["econet"])
+        self.assertNotIn(plain.app_id, [i.app_id for i in bindings.candidates(self.heater)])
 
 class BindTests(TestCase):
     """An admin connects an appliance with no connector, or moves it to another connector."""
@@ -299,6 +378,8 @@ class BindTests(TestCase):
 
 class UninstallTokenTests(TestCase):
     """The uninstall form's token: what it listed, for this very install."""
+
+    databases = {"default", "history"}  # a Remove asks the history database first
 
     def setUp(self):
         patcher = mock.patch("appliances.worker.nudge")

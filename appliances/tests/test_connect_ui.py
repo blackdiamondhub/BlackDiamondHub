@@ -26,7 +26,7 @@ def connector(app_id, name):
     m = {"id": app_id, "name": name, "kind": "connector", "appliance_types": [TYPE], "tiles": [], "hooks": [],
          "settings": [], "settings_pages": [], "permissions": ["appliances.report"]}
     return AppInstall.objects.create(app_id=app_id, version="1.0.0", runtime="container", memory_mb=48,
-                                     enabled=True, manifest=m, manifest_image=IMAGE,
+                                     enabled=True, manifest=m, manifest_image=IMAGE, admitted_image=IMAGE,
                                      requested_permissions=["appliances.report"],
                                      granted_permissions=["appliances.report"])
 
@@ -80,7 +80,7 @@ class ConnectorsUITests(SeleniumTestCase):
         go = WebDriverWait(self.browser, 15).until(EC.element_to_be_clickable((By.ID, "ap-cn-go")))
         self.assertIn("Now", self.browser.find_element(By.CSS_SELECTOR, "table.cmp").text)
         go.click()
-        WebDriverWait(self.browser, 15).until(EC.url_contains("connected="))
+        WebDriverWait(self.browser, 15).until(lambda d: "done=connected" in d.current_url or "connected=1" in d.current_url)
         b = bindings.active(self.heater)
         self.assertEqual(b.app_id, "rheem")
 

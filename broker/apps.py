@@ -1,10 +1,10 @@
 from django.apps import AppConfig
 
 
-def _retire_generations(sender, instance, **kwargs):
-    from .tokens import retire_install
+def _record_generations(sender, instance, **kwargs):
+    from .tokens import record_install
 
-    retire_install(instance)
+    record_install(instance)
 
 
 class BrokerConfig(AppConfig):
@@ -20,8 +20,8 @@ class BrokerConfig(AppConfig):
 
         post_save.connect(remote.installs_changed, sender=AppInstall, dispatch_uid="broker_install_saved")
         post_delete.connect(remote.installs_changed, sender=AppInstall, dispatch_uid="broker_install_deleted")
-        # Every way an install row goes retires its token generations (a reinstall gets a fresh token).
-        pre_delete.connect(_retire_generations, sender=AppInstall, dispatch_uid="broker_install_retire")
+        # Every way an install row goes keeps its generations issued (a reinstall gets a fresh token).
+        pre_delete.connect(_record_generations, sender=AppInstall, dispatch_uid="broker_install_retire")
 
         from . import shares
 

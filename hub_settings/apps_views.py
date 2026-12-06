@@ -984,7 +984,7 @@ def manage_uninstall(request, app_id):
     choice = services.REMOVE if request.POST.get("appliances") == services.REMOVE else services.KEEP
     expect = request.POST.get("appliances_token", "")  # mandatory: a missing one is refused as stale
     app = _app_name(record)
-    names = {a.key: a.name for a in bindings.bound_to(record)}
+    names = {key: name for _pk, key, name in bindings.uninstall_snapshot(record)[0]} if record is not None else {}
     try:
         result = uninstall_app(app_id, purge=purge, appliances=choice, expect=expect)
     except services.UninstallStale:
@@ -992,14 +992,14 @@ def manage_uninstall(request, app_id):
                 "Check the list, then uninstall.")
         if as_json:
             return JsonResponse({"ok": False, "error": text, "stale": True, **_uninstall_fields(record)}, status=409)
-        messages.info(request, text)
+        messages.info(request, text, extra_tags="neutral slate")
         return _back(app_id)
     except services.HistoryDown:
         text = (f"Not uninstalled: the history database didn't answer. {app} and its appliances are unchanged. "
                 "Try again, or choose Keep.")
         if as_json:
             return JsonResponse({"ok": False, "error": text, "info": True}, status=503)
-        messages.info(request, text)
+        messages.info(request, text, extra_tags="neutral slate")
         return _back(app_id)
     except services.Busy:
         text = "Wait for the current job to finish first."
@@ -1063,9 +1063,14 @@ def _uninstall_fields(record):
 
     if record is None:
         return {"appliances": [], "appliances_token": "", "reconnects": False}
-    return {"appliances": [a.name for a in bindings.bound_to(record).order_by("name")],
-            "appliances_token": bindings.uninstall_token(record),
-            "reconnects": bool(bindings.trusted_publisher(record))}
+    # Names and token from one snapshot: the token covers exactly the list shown.
+    rows, token = bindings.uninstall_snapshot(record)
+    # A reinstall reconnects only bindings that recorded a publisher (the binding's, not the install's:
+    # one connected before the hub knew publishers is never reconnected automatically).
+    publishers = set(bindings.Binding.objects.filter(install_id=record.pk, until__isnull=True)
+                     .values_list("publisher", flat=True))
+    return {"appliances": [name for _pk, _key, name in rows], "appliances_token": token,
+            "reconnects": bool(publishers) and "" not in publishers}
 
 
 BULK_UNREACHABLE = "Not updated: the hub can't reach its app manager right now. Your apps are unchanged."

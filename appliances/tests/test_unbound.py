@@ -19,6 +19,7 @@ from hub_settings.test_apps import uninstall_form
 from .base import SPEC, appliance, approved_mapping, connector_install, mapping_stamp
 
 IMAGE = "ghcr.io/blackdiamondhub/econet@sha256:" + "a" * 64
+IMAGE_B = "ghcr.io/blackdiamondhub/econet@sha256:" + "b" * 64
 
 # Words the UI never uses (UX spec, "Words in the UI"; hub/tests/test_role_names.py for the roles).
 BANNED = re.compile(r"\b(bind|binds|binding|bindings|bound|unbound|rebind|rebound|owners?|staff)\b", re.I)
@@ -51,7 +52,7 @@ class _Admin:
                                                           is_superuser=True)
         self.client.force_login(self.admin)
         self.install = connector_install()
-        AppInstall.objects.filter(pk=self.install.pk).update(runtime=AppInstall.CONTAINER, manifest_image=IMAGE)
+        AppInstall.objects.filter(pk=self.install.pk).update(runtime=AppInstall.CONTAINER, manifest_image=IMAGE, admitted_image=IMAGE)
         self.install.refresh_from_db()
         self.heater = appliance(self.install)
         self.mapping = approved_mapping(self.heater)
@@ -98,7 +99,7 @@ class NoConnectorPagesTests(_Admin, TestCase):
     def test_no_page_uses_the_words_the_ui_avoids(self):
         """Messages built in views.py are covered too (UX suggestion 10)."""
         AppInstall.objects.filter(pk=self.install.pk).delete()
-        AppInstall.objects.filter(pk=connector_install("rheem").pk).update(runtime=AppInstall.CONTAINER, manifest_image=IMAGE)
+        AppInstall.objects.filter(pk=connector_install("rheem").pk).update(runtime=AppInstall.CONTAINER, manifest_image=IMAGE, admitted_image=IMAGE)
         urls = [reverse("appliances"), reverse("appliances_connectors"),
                 reverse("appliances_mapping", args=["heater"]), reverse("appliances_details", args=["heater"]),
                 reverse("appliances_connect", args=["heater"]),
@@ -174,7 +175,7 @@ class StaleRefusalTests(_Admin, TestCase):
         bindings.unbind_all(self.install, Binding.UNINSTALL)
         bindings.release(self.install)
         AppInstall.objects.filter(pk=self.install.pk).delete()
-        AppInstall.objects.filter(pk=connector_install().pk).update(runtime=AppInstall.CONTAINER, manifest_image=IMAGE)  # reinstalled
+        AppInstall.objects.filter(pk=connector_install().pk).update(runtime=AppInstall.CONTAINER, manifest_image=IMAGE, admitted_image=IMAGE)  # reinstalled
         form = dict(uninstall_form("econet"), appliances_token=token)
         self.client.post(reverse("hub_settings_app_uninstall", args=["econet"]), form)
         self.assertTrue(AppInstall.objects.filter(app_id="econet").exists())
@@ -223,3 +224,160 @@ class ConnectFlowTests(_Admin, TestCase):
         self.assertEqual(response.status_code, 409)
         self.assertContains(response, "Not connected: something changed since you opened this page.", status_code=409)
         self.assertIsNone(bindings.active(self.heater))
+
+
+class ApprovalStampTests(_Admin, TestCase):
+    """The mapping form is bound to the connector's image and spec it was opened against."""
+
+    def setUp(self):
+        self.setup()
+
+    def save(self, stamp, **extra):
+        data = {"ha_instance": "ha", "ha_device": "dev1", "esphome_host": "192.168.10.28", "esphome_port": "6053",
+                "stamp": stamp}
+        data.update(extra)
+        return self.client.post(reverse("appliances_mapping", args=["heater"]), data)
+
+    def test_a_rebuild_in_the_same_install_attempt_makes_the_page_stale(self):
+        stamp = mapping_stamp("heater")
+        AppInstall.objects.filter(pk=self.install.pk).update(manifest_image=IMAGE_B, admitted_image=IMAGE_B)
+        self.assertEqual(self.save(stamp).status_code, 409)
+        self.assertEqual(Mapping.objects.get().version, 1)
+
+    def test_a_changed_spec_makes_the_page_stale(self):
+        stamp = mapping_stamp("heater")
+        changed = dict(SPEC, freshness={"upper_temp": 60})
+        with mock.patch("appliances.connector.mapping", return_value=ap.MappingSpec.from_dict(changed)):
+            self.assertEqual(self.save(stamp).status_code, 409)
+        self.assertEqual(Mapping.objects.get().version, 1)
+
+    def test_an_image_not_admitted_cannot_be_saved_against(self):
+        stamp = mapping_stamp("heater")
+        AppInstall.objects.filter(pk=self.install.pk).update(manifest_image=IMAGE_B)  # not admitted yet
+        self.assertEqual(self.save(stamp).status_code, 409)
+
+    def test_a_save_records_the_spec_and_sources_on_the_connector(self):
+        Binding.objects.update(spec_digest="old", sources={})
+        r = self.save(mapping_stamp("heater"))
+        self.assertEqual(r.status_code, 302)
+        b = bindings.active(self.heater)
+        self.assertEqual(b.spec_digest, bindings.spec_digest(SPEC))
+        self.assertEqual(b.sources, bindings.sources_of(Mapping.objects.get()))
+        self.assertEqual(Mapping.objects.get().version, 2)
+
+    def test_the_review_page_fetches_its_spec_from_the_admitted_image_only(self):
+        AppInstall.objects.filter(pk=self.install.pk).update(manifest_image=IMAGE_B)
+        bindings.end(self.heater, Binding.UNINSTALL)
+        with mock.patch("appliances.connector.mapping") as asked:
+            page = self.client.get(reverse("appliances_connect", args=["heater"]))
+        asked.assert_not_called()  # an image the hub hasn't admitted is never asked, nor offered
+        self.assertFalse(page.context.get("token") if page.context else "")
+
+
+class ReconnectReviewTests(_Admin, TestCase):
+    """An automatic reconnect compares the new connector's spec with the approved mapping."""
+
+    def setUp(self):
+        self.setup()
+        Binding.objects.update(publisher="blackdiamondhub")
+        bindings.unbind_all(self.install, Binding.UNINSTALL)
+        bindings.release(self.install)
+        AppInstall.objects.filter(pk=self.install.pk).delete()
+        self.install = connector_install()  # reinstalled
+        AppInstall.objects.filter(pk=self.install.pk).update(runtime=AppInstall.CONTAINER, manifest_image=IMAGE,
+                                                             admitted_image=IMAGE, publisher="blackdiamondhub")
+        self.install.refresh_from_db()
+
+    def test_the_same_spec_keeps_the_approval(self):
+        self.assertEqual([a.key for a in bindings.reconnect_after_install(self.install, fetch=lambda _i: SPEC)],
+                         ["heater"])
+        self.assertIsNotNone(Mapping.objects.get().approved_at)
+
+    def test_a_changed_spec_connects_it_but_the_mapping_waits_for_review(self):
+        changed = dict(SPEC, roles=dict(SPEC["roles"], upper_temp=dict(SPEC["roles"]["upper_temp"], match="x")))
+        self.assertEqual([a.key for a in bindings.reconnect_after_install(self.install, fetch=lambda _i: changed)],
+                         ["heater"])
+        self.assertIsNotNone(bindings.active(self.heater))
+        self.assertIsNone(Mapping.objects.get().approved_at)
+        from broker.models import AuditEntry
+
+        self.assertTrue(AuditEntry.objects.filter(detail__contains="mapping needs review").exists())
+
+    def test_a_connector_that_doesnt_answer_is_tried_again_later(self):
+        from appliances import connector
+
+        def down(_i):
+            raise connector.ConnectorError("down")
+
+        self.assertEqual(bindings.reconnect_after_install(self.install, fetch=down), [])
+        self.assertIsNone(bindings.active(self.heater))
+
+    def test_no_stale_or_offline_alert_right_after_a_reconnect(self):
+        """The mapping was last alive long ago (no connector for days): the reconnect gives it the
+        usual grace before anything is stale or offline."""
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from appliances import rules
+        from appliances.models import Incident
+
+        long_ago = timezone.now() - timedelta(days=3)
+        Mapping.objects.update(alive_at=long_ago.timestamp(), approved_at=long_ago,
+                               role_seen={"upper_temp": {"at": long_ago.timestamp(), "ok": True}})
+        bindings.reconnect_after_install(self.install, fetch=lambda _i: SPEC)
+        rules.evaluate(Appliance.objects.get())
+        rules.tick()
+        self.assertFalse(Incident.objects.exists())
+
+
+class InjectedNoteTests(_Admin, TestCase):
+    """Notes are built on the server; nothing from the URL is shown."""
+
+    def setUp(self):
+        self.setup()
+
+    def test_text_in_the_url_never_renders(self):
+        evil = "<b>PWNED</b> call 555"
+        for q in ({"removed": evil}, {"retry_failed": evil, "why": evil}, {"remove_partial": evil},
+                  {"connected": evil, "to": evil}, {"partial": "1", "key": evil}, {"retry": evil, "key": "heater"},
+                  {"done": evil}, {"created": evil}):
+            with self.subTest(q):
+                page = self.client.get(reverse("appliances_connectors"), q)
+                self.assertEqual(page.status_code, 200)
+                self.assertNotIn("PWNED", page.content.decode())
+                self.assertNotIn("555", visible_text(page.content.decode()))
+
+    def test_a_reason_key_shows_only_while_that_appliance_is_being_removed(self):
+        url = reverse("appliances_connectors")
+        self.assertNotContains(self.client.get(url, {"retry": "history", "key": "heater"}),
+                               "the history database didn")
+        Appliance.objects.update(remove_requested_at=bindings.timezone.now())
+        self.assertContains(self.client.get(url, {"retry": "history", "key": "heater"}),
+                            "the history database didn")
+
+
+class ManageSnapshotTests(_Admin, TestCase):
+    """Settings → Apps → Manage lists the appliances and its token from one snapshot."""
+
+    def setUp(self):
+        self.setup()
+
+    def test_the_list_and_token_agree(self):
+        page = self.client.get(reverse("hub_settings_app_manage", args=["econet"]))
+        rows, token = bindings.uninstall_snapshot(self.install)
+        self.assertContains(page, f'name="appliances_token" value="{token}"')
+        self.assertContains(page, "Water heater")
+        self.assertEqual([n for _pk, _k, n in rows], ["Water heater"])
+
+    def test_the_publisher_note_uses_the_connectors_publisher(self):
+        """Ruling: a connector made before the hub knew publishers is never reconnected by itself, even
+        when the install has a publisher now."""
+        AppInstall.objects.filter(pk=self.install.pk).update(publisher="blackdiamondhub")
+        Binding.objects.update(publisher="")
+        page = self.client.get(reverse("hub_settings_app_manage", args=["econet"]))
+        self.assertContains(page, "<span data-reconnect-no>")
+        self.assertContains(page, "<span data-reconnect-yes hidden>")
+        Binding.objects.update(publisher="blackdiamondhub")
+        page = self.client.get(reverse("hub_settings_app_manage", args=["econet"]))
+        self.assertContains(page, "<span data-reconnect-yes>")

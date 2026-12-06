@@ -22,7 +22,7 @@
 {% if job and job.state == 'failed' %}<div class="hst-note bad">{{ job.label }} failed: {{ job.error }}</div>{% endif %}
 {% if note %}<div class="hst-note{% if note_bad %} bad{% elif note_warn %} warn{% endif %}" role="status" id="ap-note"><i class="fas {% if note_bad or note_warn %}fa-circle-exclamation{% else %}fa-circle-info{% endif %}" aria-hidden="true"></i> {{ note }}</div>{% endif %}
 {% if error %}<div class="hst-note bad">{{ error }}</div>{% endif %}
-{% if publisher_note %}<div class="hst-note warn" role="status" id="ap-publisher-note"><i class="fas fa-circle-exclamation" aria-hidden="true"></i> {{ publisher_note.text }} <a href="{{ publisher_note.link }}">{{ publisher_note.link_text }}</a></div>{% endif %}
+{% if publisher_note %}<div class="hst-note warn" role="status" id="ap-publisher-note"><i class="fas fa-circle-exclamation" aria-hidden="true"></i> {{ publisher_note.text }} <a class="ap-msg-link" href="{{ publisher_note.link }}">{{ publisher_note.link_text }}</a></div>{% endif %}
 {% if app.busy and job.label == 'Updating' and job.info.kind == 'new_build' %}
 <section class="hst-card" id="updating">
     <h3>Updating…</h3>
@@ -203,7 +203,7 @@ document.addEventListener('DOMContentLoaded', function () {
     function note(text, tone) {
         err.textContent = text;
         err.hidden = !text;
-        err.className = 'hst-note' + (tone === 'info' ? '' : ' ' + (tone || 'bad'));
+        err.className = 'hst-note ' + (tone || 'bad');
         err.setAttribute('role', tone === 'warn' || tone === 'info' ? 'status' : 'alert');
         if (tone === 'info' && text) {
             var i = document.createElement('i');

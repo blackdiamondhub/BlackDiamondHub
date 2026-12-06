@@ -32,6 +32,11 @@ class AdmitPathTests(RebuildTestCase):
         self.heater = bindings.create_appliance("heater", record, TYPE, "Water heater")
         return record
 
+    def fetch(self, install, **kw):
+        # Like remote.fetch_manifest: the manifest is verified against the image that runs now.
+        super().fetch(install, **kw)
+        AppInstall.objects.filter(pk=install.pk).update(manifest_image=self.sup.state[install.app_id]["image"])
+
     def publish_from(self, repo, *versions):
         for v in versions:  # a connector build asks for what the install already holds
             v["permissions"] = ["appliances.report"]
@@ -122,7 +127,13 @@ class AdmitPathTests(RebuildTestCase):
         entry = catalog.find("hello", "1.1.0")
         services.upgrade(record, entry, wait=False)
         self.assertIsNotNone(bindings.active(self.heater))
+        row = AppInstall.objects.get()
+        # Staged, not admitted: the hub talks to the new image once its manifest was verified against it.
+        self.assertEqual((row.pending_image, row.admitted_image), (IMG_C, IMG_A))
+        AppInstall.objects.filter(pk=row.pk).update(manifest_image=IMG_C)  # the manifest fetch, later
+        self.assertEqual(bindings.admit_running(row), "admitted")
         self.assertEqual(AppInstall.objects.get().admitted_image, IMG_C)
+        self.assertIsNotNone(bindings.active(self.heater))
 
     def test_an_upgrade_to_another_publisher_ends_it_before_the_supervisor_is_asked(self):
         self.publish_from("someoneelse/y", version("1.1.0", image=IMG_C), version("1.0.0", image=IMG_A))
@@ -166,3 +177,112 @@ class AdmitPathTests(RebuildTestCase):
         with patch.object(remote, "live_image", return_value=record.manifest_image):
             self.assertEqual(self.report(record).status_code, 404)
         self.assertFalse(Appliance.objects.get().bindings.filter(until__isnull=True).exists())
+
+    # -- the supervisor rebuilt it on its own, then the hub refreshed the manifest ----------------------
+
+    def rebuilt_and_refreshed(self, record, image=IMG_B):
+        from django.db import connections
+
+        from hub import guest_access
+
+        def fetched(install, **_kw):
+            AppInstall.objects.filter(pk=install.pk).update(manifest_image=image)
+            install.manifest_image = image
+
+        catalog._by_image_forced.clear()
+        with patch.object(guest_access, "needs_verify", return_value={"hello"}), \
+                patch.object(remote, "fetch_manifest", side_effect=fetched), \
+                patch.object(remote, "installs_changed"), patch.object(connections, "close_all"):
+            remote._verify("hello")
+        record.refresh_from_db()
+
+    def test_a_supervisor_rebuild_from_the_same_publisher_is_admitted_on_the_manifest_refresh(self):
+        self.publish_from("x/y", version("1.0.0", image=IMG_B))
+        record = self.make()
+        self.rebuilt_and_refreshed(record)
+        self.assertEqual((record.admitted_image, record.publisher), (IMG_B, "x"))
+        self.assertIsNotNone(bindings.active(self.heater))
+        self.assertEqual(self.unbinds(), 0)
+
+    def test_a_supervisor_rebuild_from_another_publisher_ends_the_connector(self):
+        self.publish_from("someoneelse/y", version("1.0.0", image=IMG_B))
+        record = self.make()
+        self.rebuilt_and_refreshed(record)
+        self.assertIsNone(bindings.active(self.heater))
+        self.assertEqual(Binding.objects.get(appliance=self.heater).ended, Binding.PUBLISHER_CHANGED)
+
+    def test_a_rebuild_the_catalog_does_not_list_is_held_not_admitted(self):
+        self.publish_from("x/y", version("1.0.0", image=IMG_A))
+        record = self.make()
+        self.rebuilt_and_refreshed(record, image=IMG_C)
+        self.assertEqual(record.admitted_image, IMG_A)
+        self.assertFalse(bindings.admitted(record))
+        with patch.object(remote, "live_image", return_value=IMG_C):
+            self.assertEqual(self.report(record).status_code, 404)
+        self.assertIsNotNone(bindings.active(self.heater))
+
+    def test_a_failed_upgrade_keeps_the_old_admission_then_a_retry_admits(self):
+        self.publish_from("x/y", version("1.0.0", image=IMG_B))
+        record = self.make()
+        self.sup.offer()
+        self.sup.outcome = "verify"
+        with self.assertRaises(services.InstallFailed):
+            services.update_build("hello")
+        record.refresh_from_db()
+        self.assertEqual((record.manifest_image, record.admitted_image), (IMG_A, IMG_A))
+        self.assertTrue(bindings.admitted(record))
+        self.assertIsNotNone(bindings.active(self.heater))
+        self.sup.outcome = "ok"
+        self.sup.offer()
+        services.update_build("hello")
+        record.refresh_from_db()
+        self.assertEqual(record.admitted_image, IMG_B)
+        self.assertIsNotNone(bindings.active(self.heater))
+
+    # -- a restart (a deploy, a supervisor or connector start) changes nothing ------------------------
+
+    def test_a_restart_keeps_every_connector_with_no_note_audit_or_alert(self):
+        """Class test for restarts: every startup path (the worker's first tick with its reconcile and
+        housekeeping, the connector coming up and its manifest being verified again, the admission retry)
+        leaves an existing connector exactly as it was: same binding, no "no connector" audit, no
+        publisher note, no incident and no push."""
+        from appliances import worker
+        from appliances.models import Delivery, Incident
+        from appliances.tests.base import approved_mapping
+
+        class Idle:
+            def __init__(self, mapping):
+                self.version, self.binding_id = mapping.version, getattr(mapping, "binding_id", None)
+
+            def start(self):
+                pass
+
+            def stop(self):
+                pass
+
+            def stuck(self):
+                return False
+
+        self.publish_from("x/y", version("1.0.0", image=IMG_A))
+        record = self.make()
+        approved_mapping(self.heater)
+        before = bindings.active(self.heater)
+        audits = AuditEntry.objects.count()
+        for _ in range(2):  # the hub restarts twice in a row
+            manager = worker.Manager(runner=Idle)
+            with patch("django.db.close_old_connections"):  # the test's transaction stays open
+                manager.once()
+                manager.housekeeping(force=True)
+            self.rebuilt_and_refreshed(record, image=IMG_A)  # the connector came up on the same image
+            bindings.admit_due()
+            bindings.reconnect_due()
+        after = bindings.active(self.heater)
+        self.assertIsNotNone(after)
+        self.assertEqual(after.pk, before.pk)
+        self.assertEqual(Binding.objects.filter(appliance=self.heater).count(), 1)
+        self.assertEqual(self.unbinds(), 0)
+        self.assertEqual(AuditEntry.objects.count(), audits)
+        self.assertEqual(bindings.publisher_lost(record), [])
+        self.assertEqual(Incident.objects.count(), 0)
+        self.assertEqual(Delivery.objects.count(), 0)
+        self.assertNotEqual(Appliance.objects.get(pk=self.heater.pk).headline, bindings.NO_CONNECTOR)

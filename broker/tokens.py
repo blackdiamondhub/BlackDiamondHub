@@ -4,8 +4,9 @@ import secrets
 
 from bdh_sdk.identity import app_token
 from django.conf import settings
+from django.db import IntegrityError, transaction
 
-from .models import AppInstall, RetiredGeneration, is_reserved
+from .models import AppInstall, IssuedGeneration, is_reserved
 
 # Generations are drawn at random from this range. It starts above any generation an install made
 # before this rule could have reached (they started at 1 and rotated by +1), and ends at the column's
@@ -26,40 +27,58 @@ def _draw():
     return GENERATION_MIN + randbelow(GENERATION_MAX - GENERATION_MIN + 1)
 
 
-def reserve_generation(app_id, exclude=()):
-    """A token generation ``app_id`` never had: not retired, not in ``exclude`` (the install's current
-    and previous ones). The only generator of generations.
+def reserve_generation(app_id):
+    """A token generation ``app_id`` never had, recorded as issued before it is returned. The only
+    generator of generations.
 
-    Called where creating or rotating the app's token is serialised: under the app's lease (services),
-    the install row's lock (rotate), or the unique ``app_id`` of a new row. The caller writes it in the
-    same transaction."""
-    used = set(RetiredGeneration.objects.filter(app_id=app_id).values_list("generation", flat=True))
-    used.update(g for g in exclude if g)
+    One rule for every path that makes a token (a new install row, a rotation by the services or the
+    CLI, with or without a change pending): the draw is inserted into ``IssuedGeneration``, whose
+    ``(app_id, generation)`` is unique, in a savepoint. A collision (with any generation issued before,
+    including ones rotated away from long ago, or a concurrent draw) rolls the savepoint back and draws
+    again. Two writers can never both get one generation, and nothing has to remember to retire one
+    later (a confirmation, a put-back or an uninstall that is interrupted loses nothing). Generations
+    the install row holds that an older hub image made (unrecorded) are recorded first."""
+    _record_held(app_id)
     for _ in range(DRAWS):
         n = _draw()
-        if n not in used and GENERATION_MIN <= n <= GENERATION_MAX:
-            return n
+        if not GENERATION_MIN <= n <= GENERATION_MAX:
+            continue
+        try:
+            with transaction.atomic():
+                IssuedGeneration.objects.create(app_id=app_id, generation=n)
+        except IntegrityError:
+            continue
+        return n
     raise NoGeneration(f"no free token generation for {app_id}")
 
 
-def retire(app_id, *generations):
-    """Record ``generations`` of ``app_id`` as never to be issued again (idempotent)."""
+def record(app_id, *generations):
+    """Record ``generations`` of ``app_id`` as issued (idempotent): for ones an older image made."""
     for g in generations:
         if g:
-            RetiredGeneration.objects.get_or_create(app_id=app_id, generation=g)
+            try:
+                with transaction.atomic():
+                    IssuedGeneration.objects.get_or_create(app_id=app_id, generation=g)
+            except IntegrityError:
+                pass  # recorded meanwhile
 
 
-def retire_install(install):
-    """Before ``install``'s row is deleted: its current and pending-previous generations."""
-    retire(install.app_id, install.generation, install.previous_generation)
+def _record_held(app_id):
+    for gen, prev in AppInstall.objects.filter(app_id=app_id).values_list("generation", "previous_generation"):
+        record(app_id, gen, prev)
+
+
+def record_install(install):
+    """Before ``install``'s row is deleted: its generations stay issued (each was recorded when drawn;
+    this covers ones an older image made)."""
+    record(install.app_id, install.generation, install.previous_generation)
 
 
 def rotate(install):
     """A new generation for ``install`` (the caller holds its lease or row lock and saves it).
-    Returns ``(old, new)``."""
-    old = install.generation
-    new = reserve_generation(install.app_id, exclude=(old, install.previous_generation))
-    return old, new
+    Returns ``(old, new)``. While a change is pending the caller keeps ``previous_generation`` (the one
+    the app runs): the one replaced was recorded when drawn, so it is never issued again."""
+    return install.generation, reserve_generation(install.app_id)
 
 
 def token_for(install):
@@ -99,15 +118,11 @@ def signing_tokens(install):
 def confirm_token(install, generation):
     """The app was seen using ``generation``'s token (it accepted a call signed
     with it, or signed one of its own): the pending change is in place, and
-    the token it replaced is retired. Only if that is still the pending one.
+    the token it replaced stops working. Only if that is still the pending one.
     A supervisor's acknowledgement of the settings is not this: it may not
     have restarted the app yet."""
-    previous = (AppInstall.objects.filter(pk=install.pk, generation=generation, settings_pending=True)
-                .values_list("previous_generation", flat=True).first())
     done = AppInstall.objects.filter(pk=install.pk, generation=generation, settings_pending=True).update(
-        settings_pending=False, previous_generation=None)
-    if done:
-        retire(install.app_id, previous)  # rotated away from: never issued again
+        settings_pending=False, previous_generation=None)  # the previous one was recorded when drawn
     if done and install.generation == generation:
         install.settings_pending, install.previous_generation = False, None
     return bool(done)

@@ -2,8 +2,9 @@
 
 Every write is fenced by a ticket (``appliances.bindings``): taken when the work started, compared
 under the appliance's row lock here, :class:`~.bindings.Stale` when the appliance's connector or
-mapping changed since. History is handed over only after the transaction commits, and only while the
-ticket still holds (``appliance_history.store.append_if``).
+mapping changed since. History is handed over only after the transaction commits, tagged with the
+appliance pk (``appliance_history.store`` writes it only while that appliance exists and isn't being
+removed).
 """
 import logging
 import time
@@ -28,14 +29,18 @@ def _dt(epoch):
 
 def _lock(appliance_id, ticket):
     """Lock the appliance and check ``ticket`` (None: whatever is current, if it has a connector).
-    Returns ``(appliance, ticket)``; raises :class:`Stale`."""
+    Returns ``(appliance, ticket)``; raises :class:`Stale`.
+
+    Every change of an appliance's binding or mapping version locks the appliance row first (lock
+    order: install → appliance → binding → mapping → incident/delivery), so the ticket read here,
+    under that lock, can't change before this transaction commits."""
     locked = Appliance.objects.select_for_update().filter(pk=appliance_id).first()
     if locked is None:
         raise Stale(f"appliance {appliance_id} is gone")
     now = bindings.ticket(locked)
     if now[1] is None or locked.remove_requested_at is not None:
         raise Stale(f"{locked.key} has no connector")
-    if ticket is not None and tuple(ticket) != now:
+    if ticket is not None and tuple(ticket) != tuple(now):
         raise Stale(f"{locked.key}: its connector or mapping changed")
     return locked, now
 
@@ -93,12 +98,15 @@ def _history_on_commit(appliance, held, values, observed, events, source):
     def write():
         try:
             if values:
-                history.ingest(appliance, values, observed, source, ticket=held)
+                history.ingest(appliance, values, observed, source, version=held.version)
             for e in events:
-                history.ingest_event(appliance, e, source, ticket=held)
+                history.ingest_event(appliance, e, source)
         except Exception:  # noqa: BLE001 - history must never lose the live state
             log.exception("appliances: history ingest failed for %s", appliance.key)
 
+    # Only once committed: a rolled-back reading never reaches history. Not checked against the
+    # binding again: it was accepted under it (a Keep or a rebind keeps it); the store drops it only
+    # if the appliance itself is removed (appliance_history.store.flush).
     transaction.on_commit(write)
 
 
@@ -109,6 +117,6 @@ def write_status(ticket, fields, evaluate):
 
     with transaction.atomic():
         locked, _held = _lock(ticket[0], ticket)
-        Mapping.objects.filter(appliance=locked, version=ticket[2]).update(**fields)
+        Mapping.objects.filter(appliance=locked, version=ticket[3]).update(**fields)
     if evaluate:
         rules.evaluate(locked)
