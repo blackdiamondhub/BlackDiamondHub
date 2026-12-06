@@ -55,7 +55,7 @@
     .hst-head .act { margin-left: auto; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
     /* A header that starts with its title block: the block takes the row first (28rem basis), and the
        actions sit top-right beside it, or drop to their own row below it, left-aligned, when they
-       don't fit. Button labels never wrap (.hst-btn is nowrap). */
+       don't fit. Fixed button labels never wrap (.hst-btn is nowrap); a .wrap label built from data does. */
     .hst-head:has(> div:first-child:not(.act)) { flex-wrap: wrap; }
     .hst-head > div:first-child:not(.act) { flex: 1 1 28rem; min-width: 0; }
     .hst-head > div:first-child:not(.act) ~ .act { margin-left: 0; }
@@ -63,7 +63,14 @@
         display: inline-flex; align-items: center; justify-content: center; gap: 8px; box-sizing: border-box;
         height: 48px; padding: 0 22px; border-radius: 12px; border: 0; font-size: 15px; font-weight: 600;
         background: var(--acc); color: #0c1622; cursor: pointer; text-decoration: none; vertical-align: middle;
-        white-space: nowrap;
+        white-space: nowrap; max-width: 100%;
+    }
+    /* A label built from data (an appliance or connector name) can be any length: .wrap lets it wrap
+       inside its column, any character a break point, and the button grows from 48 px to fit. Short
+       fixed labels stay on one line. */
+    .hst-btn.wrap {
+        white-space: normal; overflow-wrap: anywhere; text-align: center; line-height: 1.3;
+        height: auto; min-height: 48px; padding-top: 10px; padding-bottom: 10px;
     }
     .hst-btn.ghost { background: rgba(255,255,255,.05); color: var(--fg); }
     .hst-btn.ghost:not(:disabled):not([aria-disabled="true"]):hover { color: var(--acc2); background: rgba(91,164,230,.14); }

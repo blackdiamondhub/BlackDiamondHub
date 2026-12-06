@@ -29,7 +29,12 @@ STYLE_BLOCK = re.compile(r"(<style\b[^>]*>)(.*?)</style>", re.S | re.I)
 # A quoted CSS string: its contents are blanked before parsing, so a brace,
 # comma, semicolon or space inside one never splits anything.
 CSS_STRING = re.compile(r""""(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'""", re.S)
-CSS_RULE = re.compile(r"([^{};]*)\{([^{}]*)\}")
+# A CSS comment is nothing at all (`.a/**/.b` is the one compound `.a.b`), so
+# it's filled with NULs, which are dropped before a selector or property name
+# is read; a markup comment becomes spaces. Either way offsets don't move.
+GONE = "\0"
+# The four pseudo-elements CSS 2 wrote with one colon.
+LEGACY_PSEUDO = re.compile(r"(?<!:):(?:before|after|first-line|first-letter)(?![\w-])", re.I)
 HTML_TAG = re.compile(r"""<[a-zA-Z](?:"[^"]*"|'[^']*'|[^'">])*>""")
 HTML_ATTR = re.compile(r"""([^\s=/>"']+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+))?""")
 CLASS_NAME = re.compile(r"\.(-?[_a-zA-Z][\w-]*)")
@@ -44,6 +49,12 @@ SAME_ELEMENT = {"is", "where", "matches", "-webkit-any", "-moz-any"}
 
 def _blank(pattern, text):
     return pattern.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
+
+
+def _hide_comments(text):
+    return MARKUP_COMMENT.sub(
+        lambda m: re.sub(r".", GONE, m.group(), flags=re.S) if m.group().startswith("/*")
+        else re.sub(r"[^\n]", " ", m.group()), text)
 
 
 def _blank_strings(css):
@@ -90,23 +101,28 @@ def _styles_column(selector):
             depth = max(depth - 1, 0)
         elif not depth and (ch.isspace() or ch in ">+~"):
             cut = i + 1
-    compound, own, i = sel[cut:], [], 0
-    if "::" in compound:
-        return False  # a pseudo-element, not the column
+    compound, own, args, i = sel[cut:], [], [], 0
     while i < len(compound):
         ch = compound[i]
         if ch in "([":
             j = _close(compound, i)
             if ch == "(":
-                name = PSEUDO_NAME.search("".join(own))
-                if name and name.group(1).lower() in SAME_ELEMENT and any(
-                        _styles_column(s) for _, s in _split_top(compound[i + 1:j], ",")):
-                    return True
+                args.append(("".join(own), compound[i + 1:j]))
             i = j + 1
             continue
         own.append(ch)
         i += 1
-    return bool(WIDTH_CLASSES.intersection(CLASS_NAME.findall("".join(own))))
+    own = "".join(own)
+    if "::" in own or LEGACY_PSEUDO.search(own):
+        return False  # a pseudo-element, not the column
+    if WIDTH_CLASSES.intersection(CLASS_NAME.findall(own)):
+        return True
+    for before, inner in args:
+        name = PSEUDO_NAME.search(before)
+        if name and name.group(1).lower() in SAME_ELEMENT and any(
+                _styles_column(s) for _, s in _split_top(inner, ",")):
+            return True
+    return False
 
 
 def _width_declarations(block):
@@ -114,18 +130,47 @@ def _width_declarations(block):
     as --max-width aren't one)."""
     for start, decl in _split_top(block, ";"):
         name, colon, _ = decl.partition(":")
-        if colon and name.strip().lower() in WIDTH_PROPERTIES:
-            yield start + len(name) - len(name.lstrip())
+        if colon and name.replace(GONE, "").strip().lower() in WIDTH_PROPERTIES:
+            yield start + len(name) - len(name.lstrip(" \t\r\n\f" + GONE))
+
+
+def _resolve(prelude, parents):
+    """The selectors a rule's prelude names. A nested rule is relative to its
+    parent: `&` is the parent (as :is() would be), and with no `&` the rule is
+    a descendant of it."""
+    parts = [p.strip() for _, p in _split_top(prelude, ",")]
+    if parents is None:
+        return parts
+    return [p.replace("&", f":is({parent})") if "&" in p else f"{parent} {p}" for p in parts for parent in parents]
+
+
+def _declarations(css):
+    """(selectors, offset, text) for each declaration in a style sheet, nested
+    rules (CSS nesting, at-rules inside a rule) included. A rule's own
+    declarations are the ones outside its nested blocks, before or after them.
+    selectors is None outside any style rule."""
+    stack, start = [None], 0
+    for i, ch in enumerate(css):
+        if ch == "{":
+            prelude, parents = css[start:i].replace(GONE, "").strip(), stack[-1]
+            stack.append(parents if prelude.startswith("@") else _resolve(prelude, parents))
+            start = i + 1
+        elif ch in ";}":
+            if stack[-1] is not None:
+                yield stack[-1], start, css[start:i]
+            if ch == "}" and len(stack) > 1:
+                stack.pop()
+            start = i + 1
 
 
 def css_width_overrides(css):
-    """Offsets in a style sheet (comments and template tags already blanked) of
+    """Offsets in a style sheet (comments hidden and template tags blanked) of
     each max-width that applies to the Settings column."""
     css = _blank_strings(css)
-    for rule in CSS_RULE.finditer(css):
-        if any(_styles_column(s) for _, s in _split_top(rule.group(1), ",")):
-            for at in _width_declarations(rule.group(2)):
-                yield rule.start(2) + at
+    for selectors, start, decl in _declarations(css):
+        if any(_styles_column(s) for s in selectors):
+            for at in _width_declarations(decl):
+                yield start + at
 
 
 def inline_width_overrides(html):
@@ -150,11 +195,11 @@ def _sources():
 
 def scan(text, css=False):
     """Line numbers in one file's text that set the Settings column's width."""
-    clean = _blank(TEMPLATE_TAG, _blank(MARKUP_COMMENT, text))
+    clean = _blank(TEMPLATE_TAG, _hide_comments(text))
     sheets = [(0, clean)] if css else [(m.start(2), m.group(2)) for m in STYLE_BLOCK.finditer(clean)]
-    hits = {clean.count("\n", 0, off + at) + 1 for off, sheet in sheets for at in css_width_overrides(sheet)}
+    hits = {text.count("\n", 0, off + at) + 1 for off, sheet in sheets for at in css_width_overrides(sheet)}
     if not css:
-        hits |= {clean.count("\n", 0, at) + 1 for at in inline_width_overrides(clean)}
+        hits |= {text.count("\n", 0, at) + 1 for at in inline_width_overrides(clean)}
     return sorted(hits)
 
 
@@ -167,6 +212,34 @@ def width_overrides():
         text = path.read_text(encoding="utf-8", errors="replace")
         found += [f"{path.relative_to(ROOT)}:{n}" for n in scan(text, path.suffix == ".css")]
     return found
+
+
+# A button label with a {{ value }} in it can be any length, so it carries
+# .wrap (bdh-sdk#100), unless the value is one of these: a count or a version,
+# short whatever the data.
+SHORT_LABEL_VALUES = {"updates", "a.update", "app.update", "row.more", "talks.total"}
+BUTTON = re.compile(r"""<(a|button)\b((?:"[^"]*"|'[^']*'|[^'">])*)>(.*?)</\1\s*>""", re.S | re.I)
+CLASS_ATTR = re.compile(r"""\bclass\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+)""", re.I)
+
+
+def labels_without_wrap(text):
+    """Line numbers of .hst-btn elements whose label holds data and that aren't .wrap."""
+    found = []
+    for m in BUTTON.finditer(text):
+        cls = CLASS_ATTR.search(m.group(2))
+        classes = cls.group(1).strip("\"'").split() if cls else []
+        if "hst-btn" not in classes or "wrap" in classes:
+            continue
+        label = re.sub(r"<[^>]*>", "", m.group(3))
+        values = {v.split("|")[0].strip() for v in re.findall(r"\{\{(.*?)\}\}", label, re.S)}
+        if values - SHORT_LABEL_VALUES:
+            found.append(text.count("\n", 0, m.start()) + 1)
+    return found
+
+
+def data_labels_without_wrap():
+    return [f"{path.relative_to(ROOT)}:{n}" for path in _sources() if path.suffix == ".html"
+            for n in labels_without_wrap(path.read_text(encoding="utf-8", errors="replace"))]
 
 
 WIDTH_CASES = [
@@ -201,6 +274,30 @@ WIDTH_CASES = [
     ('<main class="hst-main" style="--max-width:1px">', False),
     ('<main class="hst-mainx" style="max-width:1px">', False),
     ('<main class="hst-main" title="style=max-width:1px">', False),
+    # A comment is nothing: inside a selector it doesn't make a descendant.
+    ("<style>.hst-main/* c */.page { max-width: 1200px; }</style>", True),
+    ("<style>.hst-main/* a\nb */.page { max-width: 1px }</style>", True),
+    ("<style>.hst-main { max-width/* x */: 1px }</style>", True),
+    ("<style>.hst-main /* c */ .page { max-width: 1px }</style>", False),
+    # CSS nesting: the parent's own declarations, before or after a nested
+    # rule, and nested rules that resolve to the column through &.
+    ("<style>.hst-main { max-width: 1200px; & > p { color: red; } }</style>", True),
+    ("<style>.hst-main { & > p { color: red } max-width: 1px }</style>", True),
+    ("<style>.hst-main { @media (min-width: 761px) { max-width: 1px } }</style>", True),
+    ("<style>.page { & .hst-main { max-width: 1px } }</style>", True),
+    ("<style>.hst-main { &.hst-wide { max-width: 1px } }</style>", True),
+    ("<style>.a, .b { .hst-main { max-width: 1px } }</style>", True),
+    ("<style>.hst-main { & > p { max-width: 900px } }</style>", False),
+    ("<style>.hst-main { p { max-width: 900px } }</style>", False),
+    ("<style>.hst-main { &::before { max-width: 1px } }</style>", False),
+    # CSS 2's one-colon pseudo-elements are pseudo-elements; a pseudo-class
+    # is still the column.
+    ("<style>.hst-main:before { max-width: 1px }</style>", False),
+    ("<style>.hst-main:AFTER { max-width: 1px }</style>", False),
+    ("<style>.hst-main:first-line, .hst-main:first-letter { max-width: 1px }</style>", False),
+    ("<style>.hst-main { &:before { max-width: 1px } }</style>", False),
+    ("<style>.hst-main:hover { max-width: 1px }</style>", True),
+    ("<style>.hst-main:first-child { max-width: 1px }</style>", True),
 ]
 
 
@@ -256,6 +353,26 @@ class SettingsWidthSourceTest(SimpleTestCase):
         css = LAYOUT.read_text(encoding="utf-8")
         self.assertRegex(css, r"\.hst-row \{[^}]*flex-wrap: wrap")
         self.assertRegex(css, r"\.hst-row \.ctl \{[^}]*flex-wrap: wrap[^}]*max-width: 100%")
+
+    def test_a_label_built_from_data_wraps(self):
+        # bdh-sdk#100 review: with every .hst-btn nowrap, "Connect <appliance
+        # name> ›" ran 609 px wide in a 342 px column on a phone. A fixed label
+        # stays on one line; one built from data carries .wrap.
+        css = LAYOUT.read_text(encoding="utf-8")
+        self.assertRegex(css, r"\.hst-btn \{[^}]*white-space: nowrap; max-width: 100%;")
+        rule = re.search(r"\.hst-btn\.wrap \{([^}]*)\}", css)
+        self.assertIsNotNone(rule)
+        for decl in ("white-space: normal", "overflow-wrap: anywhere", "height: auto", "min-height: 48px"):
+            self.assertIn(decl, rule.group(1))
+        self.assertEqual(data_labels_without_wrap(), [])
+
+    def test_the_label_scan_finds_a_data_label(self):
+        self.assertEqual(labels_without_wrap('<a class="hst-btn ghost" href="x">Connect {{ appliance.name }} ›</a>'), [1])
+        self.assertEqual(labels_without_wrap('<button\n class="x hst-btn">Connect to {{ name|default:"a" }}</button>'), [1])
+        self.assertEqual(labels_without_wrap('<a class="hst-btn ghost wrap">Connect {{ appliance.name }}</a>'), [])
+        self.assertEqual(labels_without_wrap('<a class="hst-btn">Update all ({{ updates }})</a>'), [])
+        self.assertEqual(labels_without_wrap('<a class="hst-btn" title="{{ a.name }}">Open</a>'), [])
+        self.assertEqual(labels_without_wrap('<a class="link">{{ a.name }}</a>'), [])
 
 
 class DisplayIsWideTest(TestCase):
@@ -369,3 +486,73 @@ return out;"""
                 form = self.measure("hub_settings_location", width, height)
                 wide = self.measure("display_settings", width, height)
                 self.assertEqual((wide["left"], wide["width"]), (form["left"], form["width"]))
+
+# A label built from data inside its column (bdh-sdk#100 review): the button,
+# and the text in it, sit within .hst-main; the button is at least 48 px tall.
+DATA_LABEL = """
+const b = document.querySelector('.ap-nc a.hst-btn'), col = document.querySelector('.hst-main').getBoundingClientRect();
+const r = b.getBoundingClientRect(), range = document.createRange();
+range.selectNodeContents(b);
+const t = Array.from(range.getClientRects()).filter(x => x.width > 0);
+return {btn: [r.left, r.right, r.height], text: [Math.min(...t.map(x => x.left)), Math.max(...t.map(x => x.right))],
+        col: [col.left, col.right], lines: new Set(t.map(x => Math.round(x.top))).size, label: b.textContent.trim(),
+        scroll: document.documentElement.scrollWidth, inner: innerWidth};
+"""
+LONG_NAMES = ("Rheem ProTerra hybrid heat pump water heater, upstairs plant rm.",
+              "RheemProTerraHybridHeatPumpWaterHeaterUpstairsMechanicalRoomUnit")
+
+
+@tag("selenium")
+class DataLabelBrowserTest(SeleniumTestCase):
+    databases = {"default", "history"}
+
+    def setUp(self):
+        super().setUp()
+        from unittest import mock
+
+        from appliances import bindings
+        from appliances.models import Binding
+        from appliances.tests.base import appliance, approved_mapping, connector_install, supervisor_runs_admitted
+        from appliances.tests.test_views import KEY, REGISTRY
+        from hub_settings import vault
+
+        vault.set_provider(vault.StaticKeyProvider(("k1", KEY)))
+        self.addCleanup(vault.set_provider, None)
+        for target, value in (("bdh_sdk.ha.get_registry", REGISTRY),
+                              ("hub_settings.ha.instances", [{"id": "ha", "name": "Home Assistant"}]),
+                              ("hub_settings.ha.default_id", "ha"),
+                              ("appliances.worker.nudge", None)):
+            patcher = mock.patch(target, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        supervisor_runs_admitted(self)
+        install = connector_install(app_id="label_gone")
+        for n, name in enumerate(LONG_NAMES):
+            approved_mapping(appliance(install, key=f"long-{n}", name=name))
+        bindings.unbind_all(install, Binding.UNINSTALL)
+        get_user_model().objects.create_user("testuser", password="testpassword", is_staff=True)
+        login_via_browser(self.browser, self.live_server_url)
+
+    def test_connect_with_a_long_appliance_name_stays_in_its_column(self):
+        b = self.browser
+        for n, name in enumerate(LONG_NAMES):
+            self.assertEqual(len(name), 64)
+            for width, height in ((390, 844), (1920, 1080)):
+                with self.subTest(name=name, size=f"{width}x{height}"):
+                    b.execute_cdp_cmd("Emulation.setDeviceMetricsOverride",
+                                      {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": width <= 600})
+                    self.addCleanup(b.execute_cdp_cmd, "Emulation.clearDeviceMetricsOverride", {})
+                    b.get(self.live_server_url + reverse("appliances_mapping", args=[f"long-{n}"]))
+                    wait_for_paint(b)
+                    WebDriverWait(b, 10).until(lambda d: d.execute_script("return !!document.querySelector('.ap-nc a.hst-btn')"))
+                    got = b.execute_script(DATA_LABEL)
+                    self.assertIn(name, got["label"])
+                    left, right = got["col"]
+                    self.assertGreaterEqual(got["btn"][0], left - 1, got)
+                    self.assertLessEqual(got["btn"][1], right + 1, got)
+                    self.assertGreaterEqual(got["text"][0], got["btn"][0], got)
+                    self.assertLessEqual(got["text"][1], got["btn"][1], got)
+                    self.assertGreaterEqual(got["btn"][2], 48, got)
+                    self.assertLessEqual(got["scroll"], got["inner"], "no sideways scroll")
+                    if width == 390:
+                        self.assertGreater(got["lines"], 1, "wraps on a phone")
