@@ -103,6 +103,7 @@ def reset_broker():
 
     supervisor.forget_capabilities()
     remote.installs_changed()
+    remote.forget_retries()
     lifecycle.reset()
     events_bridge.reset()
     limiter.reset()
