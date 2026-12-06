@@ -54,6 +54,54 @@ CALLS = {
 }
 
 
+def _attr(name, want):
+    return lambda before, after: after["attributes"].get(name) == want
+
+
+def _state_in(*states):
+    return lambda before, after: after["state"] in states
+
+
+def _flipped(before, after):
+    return after["state"] != before["state"]
+
+
+def _changed(before, after):
+    return after["last_updated"] != before["last_updated"]
+
+
+# What each reviewed call visibly does to its entity in the real HA (a
+# representative state change; ``before``/``after`` are its state objects).
+EFFECT = {
+    ("climate", "set_hvac_mode"): _state_in("heat"),
+    ("climate", "set_preset_mode"): _attr("preset_mode", "eco"),
+    ("climate", "set_temperature"): _attr("temperature", 21),
+    ("cover", "close_cover"): _state_in("closing", "closed"),
+    ("cover", "open_cover"): _state_in("opening", "open"),
+    ("cover", "set_cover_position"): _state_in("opening", "closing", "open"),
+    ("cover", "stop_cover"): _state_in("open", "closed"),
+    ("input_boolean", "turn_on"): _state_in("on"),
+    ("input_boolean", "turn_off"): _state_in("off"),
+    ("light", "toggle"): _flipped,
+    ("light", "turn_off"): _state_in("off"),
+    ("light", "turn_on"): lambda b, a: a["state"] == "on" and a["attributes"].get("brightness") == 128,
+    ("media_player", "join"): lambda b, a: "media_player.kitchen" in (a["attributes"].get("group_members") or ()),
+    ("media_player", "unjoin"): lambda b, a: "media_player.kitchen" not in (a["attributes"].get("group_members")
+                                                                           or ()),
+    ("media_player", "media_next_track"): _changed,
+    ("media_player", "media_pause"): _state_in("paused"),
+    ("media_player", "media_play"): _state_in("playing"),
+    ("media_player", "media_previous_track"): _changed,
+    ("media_player", "volume_mute"): _attr("is_volume_muted", True),
+    ("media_player", "volume_set"): _attr("volume_level", 0.3),
+    ("number", "set_value"): lambda b, a: float(a["state"]) == 40,
+    ("scene", "turn_on"): _flipped,  # a scene's state is when it was last activated
+    ("switch", "toggle"): _flipped,
+    ("switch", "turn_off"): _state_in("off"),
+    ("switch", "turn_on"): _state_in("on"),
+}
+
+
 class Fixture:
     def instances(self):
         return [{"id": "ha", "name": "Fixture", "site": "", "default": True}]
@@ -103,7 +151,7 @@ class RealHATests(TestCase):
             p = mock.patch(f"hub_settings.ha.{name}", fn)
             p.start()
             self.addCleanup(p.stop)
-        ha_policy.set_mode("enforce")
+        ha_policy._store_mode("enforce")
         self.app = make_install(app_id="hello", requested=["alerts"], grants=["alerts"])
 
     def grant(self, *perms):
@@ -135,16 +183,32 @@ class RealHATests(TestCase):
         self.grant(*sorted(grants))
         ha_policy.store_exact_scenes(self.app, sorted(grants))
         self.enterContext(speakers_registered())
+        self.assertEqual(set(EFFECT), set(CALLS))
+        direct("POST", "/api/services/media_player/media_play", json={"entity_id": "media_player.walkman"})
+        direct("POST", "/api/services/cover/close_cover", json={"entity_id": "cover.hall_window"})
+        time.sleep(1)
+
+        def run(d, s, eid, extra):
+            with self.subTest(f"{d}.{s}"):
+                before = state(eid)
+                time.sleep(0.05)  # so last_updated can differ
+                resp = self.call(d, s, eid, extra)
+                self.assertEqual(resp.status_code, 200, resp.content)
+                self.assertIs(resp.json()["result"][0], True, resp.content)  # HA itself said yes
+                after = before
+                for _ in range(30):  # the effect, as the real HA shows it
+                    after = state(eid)
+                    if EFFECT[(d, s)](before, after):
+                        break
+                    time.sleep(0.2)
+                self.assertTrue(EFFECT[(d, s)](before, after), (d, s, before, after))
+
         for (d, s), (eid, extra) in CALLS.items():
             if (d, s) == ("media_player", "unjoin"):
                 continue  # after join below
-            with self.subTest(f"{d}.{s}"):
-                resp = self.call(d, s, eid, extra)
-                self.assertEqual(resp.status_code, 200, resp.content)
+            run(d, s, eid, extra)
             if (d, s) == ("media_player", "join"):
-                with self.subTest("media_player.unjoin"):
-                    time.sleep(0.5)
-                    self.assertEqual(self.call("media_player", "unjoin", eid).status_code, 200)
+                run("media_player", "unjoin", eid, None)
 
     def test_real_ha_state_follows_and_refusals_change_nothing(self):
         self.grant("ha.call:light.turn_on@light.bed_light", "ha.call:light.turn_off@light.bed_light")

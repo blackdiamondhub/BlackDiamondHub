@@ -44,11 +44,12 @@ class Command(BaseCommand):
             if clash:
                 raise CommandError(f"{app_id} clashes with installed app {clash}")
             install = AppInstall(app_id=app_id)
-        for p in (opts["request"] or []) + (opts["grant"] or []):
-            if not services._ha_call_ok(p):
-                from bdh_sdk import ha_scope
+        from bdh_sdk.plugins import permission_problem
 
-                raise CommandError(f"{p}: {ha_scope.call_grant_problem(p)}")
+        for p in (opts["request"] or []) + (opts["grant"] or []):
+            problem = permission_problem(p)
+            if problem is not None:
+                raise CommandError(f"{p}: {problem}")
         holdings = services._ha_holdings(install) if install.pk else ()
         if opts["upstream"] is not None:
             install.upstream = opts["upstream"]
@@ -66,7 +67,7 @@ class Command(BaseCommand):
         from broker import ha_policy
 
         services.apply_access(install, holdings if install.pk else (
-            install.granted_permissions if ha_policy.legacy_accept() else ()))
+            install.granted_permissions if ha_policy.accepts_legacy() else ()))
         if opts["enable"]:
             install.enabled = True
         if opts["disable"]:

@@ -28,9 +28,15 @@ def v(ver, *perms):
 
 
 @override_settings(**SUPERVISOR)
-class AccessTests(SupervisorMixin, CatalogTestCase, TestCase):
+class AccessBase(SupervisorMixin, CatalogTestCase, TestCase):
+    """A hub with a fake supervisor, catalog and Home Assistant (no tests)."""
+
     def setUp(self):
         super().setUp()
+        # A supervisor that reports the running token (token_id) and the
+        # catalog's image, as the scoped-grant supervisor does.
+        self.sup.token_ids = True
+        self.sup.image_for = lambda app_id, ver: version(ver)["image"]
         for target, fn in (("broker.services.sleep", lambda s: None),
                            ("broker.remote.fetch_manifest", lambda install, **kw: None),
                            ("hub_settings.ha.default_id", lambda: "ha"),
@@ -63,6 +69,8 @@ class AccessTests(SupervisorMixin, CatalogTestCase, TestCase):
                                 content_type="application/json", SERVER_PORT="8099",
                                 HTTP_AUTHORIZATION=f"Bearer {token}")
 
+
+class AccessTests(AccessBase):
     # --- fresh installs ---------------------------------------------------------
 
     def test_a_fresh_legacy_install_is_shadowed_while_the_hub_accepts_it(self):
@@ -81,12 +89,12 @@ class AccessTests(SupervisorMixin, CatalogTestCase, TestCase):
         self.assertFalse(any(r.method == "PUT" for r in self.sup.requests))
 
     def test_a_fresh_legacy_install_is_refused_once_this_hub_blocks(self):
-        ha_policy.set_mode("enforce")
+        ha_policy._store_mode("enforce")
         self.publish(v("1.0.0", LEGACY))
         with self.assertRaisesMessage(services.UnlimitedRefused, "so it can't be installed"):
             services.install("hello")
         self.assertFalse(AppInstall.objects.exists())
-        ha_policy.set_mode("log")
+        ha_policy._store_mode("log")
         services.install("hello")
         self.assertEqual(self.access(), [LEGACY])
 
@@ -196,6 +204,10 @@ class AccessTests(SupervisorMixin, CatalogTestCase, TestCase):
         record = self.record()
         self.assertIsNone(record.pending_access)
         self.assertNotIn(HALL, self.access())
+        # The supervisor runs 1.0.0 with the token it was given (the new
+        # generation): the old access is bound to that one, not the retired one.
+        self.assertEqual(self.access(record.generation), [KITCHEN])
+        self.assertEqual(previous_token(record), "")  # the old token is retired
 
     def test_an_unrelated_update_needs_no_fence(self):
         self.publish(v("1.0.0", KITCHEN))
@@ -224,10 +236,15 @@ class AccessTests(SupervisorMixin, CatalogTestCase, TestCase):
             self.publish(v("1.0.0", PICK))
             services.install("hello")
         record = self.record()
+        # Proposed, not picked: nothing is authorized until Save.
+        self.assertFalse(HaTargetPick.objects.filter(install=record).exists())
+        st = HaPickState.objects.get(install=record)
+        self.assertEqual((st.proposed, st.missing, st.confirmed_at), (["light.kitchen"], ["light.gone"], None))
+        self.assertEqual(self.light(token_for(record)).status_code, 403)
+        services.save_ha_access("hello", by="stefan")
         self.assertEqual(list(HaTargetPick.objects.filter(install=record).values_list("target", flat=True)),
                          ["light.kitchen"])
-        st = HaPickState.objects.get(install=record)
-        self.assertEqual((st.missing, st.confirmed_at), (["light.gone"], None))
+        self.assertEqual(self.light(token_for(record)).status_code, 200)
 
     def test_no_seeds_while_home_assistant_cant_be_read(self):
         self.ha.states.clear()
@@ -238,7 +255,8 @@ class AccessTests(SupervisorMixin, CatalogTestCase, TestCase):
             self.ha.add("light.kitchen")
             self.publish(v("1.0.1", PICK), v("1.0.0", PICK))
             services.update_to("hello")
-        self.assertTrue(HaTargetPick.objects.filter(target="light.kitchen").exists())
+        self.assertEqual(HaPickState.objects.get().proposed, ["light.kitchen"])
+        self.assertFalse(HaTargetPick.objects.exists())
 
 
 class CliTests(TestCase):

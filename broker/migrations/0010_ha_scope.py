@@ -38,7 +38,7 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name='appinstall',
             name='ha_held',
-            field=models.JSONField(blank=True, default=list),
+            field=models.JSONField(blank=True, default=list, null=True),
         ),
         migrations.AddField(
             model_name='appinstall',
@@ -53,13 +53,14 @@ class Migration(migrations.Migration):
                 ('day', models.DateField(db_index=True)),
                 ('policy_version', models.PositiveIntegerField()),
                 ('kind', models.CharField(max_length=64)),
+                ('revision', models.CharField(blank=True, default='', max_length=16)),
                 ('calls', models.PositiveIntegerField(default=0)),
                 ('would_refuse', models.PositiveIntegerField(default=0)),
                 ('eval_errors', models.PositiveIntegerField(default=0)),
                 ('telemetry_gaps', models.PositiveIntegerField(default=0)),
             ],
             options={
-                'constraints': [models.UniqueConstraint(fields=('app_id', 'day', 'policy_version', 'kind'), name='broker_hashadowcount_unique')],
+                'constraints': [models.UniqueConstraint(fields=('app_id', 'day', 'policy_version', 'kind', 'revision'), name='broker_hashadowcount_unique')],
             },
         ),
         migrations.CreateModel(
@@ -88,6 +89,7 @@ class Migration(migrations.Migration):
                 ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
                 ('cap', models.CharField(max_length=120)),
                 ('seeded_from', models.CharField(blank=True, max_length=64)),
+                ('proposed', models.JSONField(blank=True, default=list)),
                 ('missing', models.JSONField(blank=True, default=list)),
                 ('confirmed_at', models.DateTimeField(blank=True, null=True)),
                 ('confirmed_by', models.CharField(blank=True, max_length=150)),
@@ -111,6 +113,18 @@ class Migration(migrations.Migration):
             ],
             options={
                 'constraints': [models.UniqueConstraint(fields=('install', 'instance', 'scene'), name='broker_hasceneapproval_unique')],
+            },
+        ),
+        migrations.CreateModel(
+            name='HaDeclinedGrant',
+            fields=[
+                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
+                ('permission', models.CharField(max_length=255)),
+                ('at', models.DateTimeField(auto_now_add=True)),
+                ('install', models.ForeignKey(on_delete=django.db.models.deletion.CASCADE, related_name='ha_declined', to='broker.appinstall')),
+            ],
+            options={
+                'constraints': [models.UniqueConstraint(fields=('install', 'permission'), name='broker_hadeclinedgrant_unique')],
             },
         ),
         migrations.CreateModel(

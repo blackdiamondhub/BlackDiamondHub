@@ -1,4 +1,5 @@
 """App tokens: derived from SECRET_KEY, so the hub stores only a generation."""
+import hashlib
 import hmac
 
 from bdh_sdk.identity import app_token
@@ -9,6 +10,12 @@ from .models import AppInstall, is_reserved
 
 def token_for(install):
     return app_token(settings.SECRET_KEY, install.app_id, install.generation)
+
+
+def token_id(app_id, generation):
+    """A short, non-secret id of ``app_id``'s token for ``generation``: what
+    the supervisor reports (``token_id``) for the token its container runs."""
+    return hashlib.sha256(app_token(settings.SECRET_KEY, app_id, generation).encode()).hexdigest()[:16]
 
 
 def previous_token(install):
@@ -46,12 +53,35 @@ def confirm_token(install, generation):
     with it, or signed one of its own): the pending change is in place, and
     the token it replaced is retired. Only if that is still the pending one.
     A supervisor's acknowledgement of the settings is not this: it may not
-    have restarted the app yet."""
-    done = AppInstall.objects.filter(pk=install.pk, generation=generation, settings_pending=True).update(
-        settings_pending=False, previous_generation=None)
-    if done and install.generation == generation:
+    have restarted the app yet.
+
+    While an update swaps the app's Home Assistant access (``pending_access``
+    for this generation), nothing is retired: the use is only noted
+    (``seen``), and the swap's settle (broker.services.settle_ha_access)
+    retires the old token when it promotes the new access. Otherwise HA
+    access, if bound to a generation, follows the token that is now the
+    only one."""
+    from django.db import transaction
+
+    with transaction.atomic():
+        row = AppInstall.objects.select_for_update().filter(pk=install.pk).first()
+        if row is None or row.generation != generation or not row.settings_pending:
+            return False
+        pending = row.pending_access
+        if pending and pending.get("generation") == generation:
+            if not pending.get("seen"):
+                row.pending_access = {**pending, "seen": True}
+                row.save(update_fields=["pending_access"])
+            return False
+        fields = {"settings_pending": False, "previous_generation": None}
+        if row.ha_generation is not None and not pending:
+            fields["ha_generation"] = generation
+        AppInstall.objects.filter(pk=row.pk).update(**fields)
+    if install.generation == generation:
         install.settings_pending, install.previous_generation = False, None
-    return bool(done)
+        if "ha_generation" in fields:
+            install.ha_generation = generation
+    return True
 
 
 def bearer(header):

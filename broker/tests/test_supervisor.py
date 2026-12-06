@@ -48,13 +48,24 @@ class FakeSupervisor:
         self.leftovers = []
         # DELETE /data/{id}: (status, body) to answer, default 200 deleting the listed volumes.
         self.data_reply = None
+        # A supervisor that reports the running token's id (token_id), and
+        # the image it runs per version (None: a digest made from the version).
+        self.token_ids = False
+        self.image_for = None
 
     def view(self, app_id):
         rec = self.apps[app_id]
-        return {"app_id": app_id, "status": self.status, "desired": "running", "installed_version": rec["version"],
+        extra = {}
+        if self.token_ids and rec.get("token"):
+            import hashlib
+
+            extra["token_id"] = hashlib.sha256(rec["token"].encode()).hexdigest()[:16]
+        image = (self.image_for(app_id, rec["version"]) if self.image_for
+                 else f"ghcr.io/blackdiamondhub/bdh-app-{app_id}@sha256:{rec['version']}")
+        return {**extra, "app_id": app_id, "status": self.status, "desired": "running", "installed_version": rec["version"],
                 "error": "boom" if self.status == "failed" else "", "network": rec["network"],
                 "lifecycle": "on_demand", "memory_mb": 128, "upstream": f"http://10.213.{rec['slot']}.2:8000",
-                "image": f"ghcr.io/blackdiamondhub/bdh-app-{app_id}@sha256:{rec['version']}"}
+                "image": image}
 
     def __call__(self, request):
         self.requests.append(request)

@@ -28,6 +28,7 @@ class FakeHA:
         self.platforms = dict(platforms or {})
         self.posted = []
         self.legacy = []
+        self.services = {}  # get_services: {domain: {service: {}}}
 
     def add(self, eid, platform="hue", **attrs):
         self.states[eid] = attrs
@@ -42,6 +43,8 @@ class FakeHA:
         return {i: self.get_entity_state(i) for i in ids if i in self.states}
 
     def ws_commands(self, *messages, instance=None):
+        if messages and messages[0].get("type") == "get_services":
+            return [copy.deepcopy(self.services)]
         return [{"entities": [{"ei": e, "pl": p} for e, p in self.platforms.items()]}]
 
     def post_service(self, domain, service, body, instance=None):
@@ -128,8 +131,8 @@ class EveryWritePathTests(HATestCase):
     def setUp(self):
         super().setUp()
         for d in {d for d, _ in ha_scope.SERVICES}:
-            self.ha.add(f"{d}.granted", platform="group" if d == "scene" else "hue",
-                        **({"entity_id": []} if d == "scene" else {}))
+            self.ha.add(f"{d}.granted", platform="homeassistant" if d == "scene" else "hue",
+                        **({"entity_id": ["light.granted"]} if d == "scene" else {}))
             self.ha.add(f"{d}.outside")
         self.ha.add("media_player.granted2")
 
@@ -205,7 +208,7 @@ class EveryWritePathTests(HATestCase):
     def test_services_outside_the_table_are_never_reachable(self):
         """A script, automation or generic service is itself a bypass: no
         scoped grant can name one, and Block refuses the legacy ones."""
-        ha_policy.set_mode("enforce")
+        ha_policy._store_mode("enforce")
         for d, s in (("script", "turn_on"), ("script", "bedtime"), ("automation", "trigger"),
                      ("homeassistant", "turn_on"), ("homeassistant", "turn_off"), ("scene", "apply"),
                      ("scene", "create"), ("notify", "notify"), ("notify", "persistent_notification"),
@@ -365,16 +368,16 @@ class ModeTests(HATestCase):
     def test_switching_to_log_never_reopens_a_scoped_grant(self):
         self.grant("ha.call:switch.turn_on@switch.granted")
         for mode in ("log", "off", "enforce"):
-            ha_policy.set_mode(mode)
+            ha_policy._store_mode(mode)
             with self.subTest(mode=mode):
                 self.assert_refused(self.call("switch", "turn_on", "switch.outside"), "out_of_scope")
         self.nothing_sent()
 
     def test_enforce_and_legacy_refusal(self):
         self.grant("ha.call:switch.turn_on")
-        ha_policy.set_mode("enforce")
+        ha_policy._store_mode("enforce")
         self.assert_refused(self.call("switch", "turn_on", "switch.x"), "legacy_grant")
-        ha_policy.set_mode("log")
+        ha_policy._store_mode("log")
         ha_policy.set_legacy_accept(False)
         self.assert_refused(self.call("switch", "turn_on", "switch.x"), "legacy_grant")
         self.nothing_sent()
@@ -467,16 +470,25 @@ class SeedTests(TestCase):
 
     def test_seeds_apply_once_and_only_what_exists(self):
         install = make_install(app_id="frame", requested=["ha.call:switch.turn_on@pick:switch.*"], grants=[])
-        exists = lambda e: e != "switch.office_tv_socket_1"  # noqa: E731
+        calls = []
+
+        def exists(cap, targets, inst):
+            calls.append((cap, inst))
+            return {t for t in targets if t != "switch.office_tv_socket_1"}
+
         with mock.patch("hub_settings.ha.default_id", lambda: "ha"):
             ha_policy.apply_seeds(install, exists)
-            picked = set(HaTargetPick.objects.filter(install=install).values_list("target", flat=True))
-            self.assertEqual(picked, set(ha_policy.SEEDS["frame"]["pick:switch.*"]) - {"switch.office_tv_socket_1"})
+            want = [t for t in ha_policy.SEEDS["frame"]["pick:switch.*"] if t != "switch.office_tv_socket_1"]
             st = HaPickState.objects.get(install=install)
-            self.assertEqual((st.missing, st.confirmed_at), (["switch.office_tv_socket_1"], None))
-            HaTargetPick.objects.filter(target="switch.living_room_tv_socket_1").delete()
-            ha_policy.apply_seeds(install, exists)  # a removed pick isn't brought back
-            self.assertFalse(HaTargetPick.objects.filter(target="switch.living_room_tv_socket_1").exists())
+            self.assertEqual((st.proposed, st.missing, st.confirmed_at),
+                             (want, ["switch.office_tv_socket_1"], None))
+            self.assertEqual(ha_policy.proposal(install, "pick:switch.*"), want)
+            self.assertFalse(HaTargetPick.objects.exists())  # a proposal authorizes nothing
+            ha_policy.save_picks(install, "pick:switch.*", want[1:], by="stefan")
+            ha_policy.apply_seeds(install, exists)  # once per list ever: a removed pick isn't brought back
+            self.assertNotIn(want[0], HaTargetPick.objects.values_list("target", flat=True))
+            self.assertEqual(ha_policy.proposal(install, "pick:switch.*"), [])
+            self.assertEqual(calls, [("pick:switch.*", "ha")])
 
 
 class GateTests(TestCase):
@@ -488,9 +500,12 @@ class GateTests(TestCase):
     def day(self, n):
         return self.today - datetime.timedelta(days=n)
 
-    def count(self, n, app="frame", kind="scoped", **kw):
+    def count(self, n, app="frame", kind="scoped", rev=None, **kw):
+        if rev is None:
+            install = AppInstall.objects.filter(app_id=app).first()
+            rev = ha_policy.revision(install) if install else ""
         HaShadowCount.objects.create(app_id=app, day=self.day(n), policy_version=ha_scope.POLICY_VERSION,
-                                     kind=kind, **{"calls": 1, **kw})
+                                     kind=kind, revision=rev, **{"calls": 1, **kw})
 
     def gate(self):
         return ha_policy.gate(self.today)
@@ -557,7 +572,7 @@ class GateTests(TestCase):
 
         def write(n):
             with mock.patch.object(ha_policy, "today", return_value=self.day(n)):
-                ha_policy.record("frame", kind="scoped", instance="ha", domain="switch",
+                ha_policy.record(self.app, kind="scoped", instance="ha", domain="switch",
                                  service="turn_on", targets=("switch.a",))
 
         for n in range(9, 0, -1):

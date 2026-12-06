@@ -36,6 +36,12 @@ class Command(BaseCommand):
 
     def handle(self, *args, nightly, all, timeout, **opts):
         if supervisor.enabled():
+            # Every pass: settle Home Assistant access an update left pending
+            # (it timed out, the hub restarted, or the supervisor rolled back).
+            try:
+                services.settle_pending_access()
+            except Exception as exc:  # noqa: BLE001 - never stops the version pass
+                self.stderr.write(f"settling Home Assistant access failed: {exc}")
             # Every pass, at any hour: tell a supervisor that applies new builds
             # in its own 03:00 window each app's auto-update setting and the
             # hub's time zone (a settings sync; versions and pins stay). Does

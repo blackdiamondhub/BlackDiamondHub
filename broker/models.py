@@ -79,7 +79,9 @@ class AppInstall(models.Model):
     # Legacy (unscoped) ha.call grants an install held before it moved to a
     # version asking for scoped ones: still in force until the admin saves
     # the scoped list on Manage, then dropped. Never added by any admin path.
-    ha_held = models.JSONField(default=list, blank=True)
+    # Nullable (no DB default needed): an older hub image that doesn't know
+    # the column can still insert rows after a downgrade.
+    ha_held = models.JSONField(default=list, blank=True, null=True)
     # An update that changes HA access: {"generation", "version", "old",
     # "requested", "granted", "held"}. The old access stays in force for the
     # old container's token; calls with the new token are refused (not_ready)
@@ -345,6 +347,9 @@ class HaPickState(models.Model):
     install = models.ForeignKey(AppInstall, on_delete=models.CASCADE, related_name="ha_pick_states")
     cap = models.CharField(max_length=120)
     seeded_from = models.CharField(max_length=64, blank=True)
+    # The reviewed seeds HA has, waiting for the admin's Save: never used to
+    # authorize a call (HaTargetPick rows are what Save confirmed).
+    proposed = models.JSONField(default=list, blank=True)
     missing = models.JSONField(default=list, blank=True)
     confirmed_at = models.DateTimeField(null=True, blank=True)
     confirmed_by = models.CharField(max_length=150, blank=True)
@@ -400,14 +405,31 @@ class HaShadowCount(models.Model):
     day = models.DateField(db_index=True)
     policy_version = models.PositiveIntegerField()
     kind = models.CharField(max_length=64)
+    # ha_policy.revision(): the install's version and approval the call ran
+    # under (the gate counts coverage only under the current one).
+    revision = models.CharField(max_length=16, blank=True, default="")
     calls = models.PositiveIntegerField(default=0)
     would_refuse = models.PositiveIntegerField(default=0)
     eval_errors = models.PositiveIntegerField(default=0)
     telemetry_gaps = models.PositiveIntegerField(default=0)
 
     class Meta:
-        constraints = [models.UniqueConstraint(fields=["app_id", "day", "policy_version", "kind"],
+        constraints = [models.UniqueConstraint(fields=["app_id", "day", "policy_version", "kind", "revision"],
                                                name="broker_hashadowcount_unique")]
+
+
+class HaDeclinedGrant(models.Model):
+    """A limited ``ha.call`` permission the admin left off: Save on Manage
+    never grants it; ticking it on again (install, update or Manage) removes
+    this row."""
+
+    install = models.ForeignKey(AppInstall, on_delete=models.CASCADE, related_name="ha_declined")
+    permission = models.CharField(max_length=255)
+    at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["install", "permission"],
+                                               name="broker_hadeclinedgrant_unique")]
 
 
 class HaGateWaiver(models.Model):

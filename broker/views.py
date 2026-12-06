@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import socket
 
 import requests
@@ -111,23 +112,68 @@ def _summary(op, payload, reason=None):
     if op in ops.SECRET_OPS:
         name = payload.get("name")
         return json.dumps({"name": name if isinstance(name, str) else None})[:500]
-    keys = ("domain", "service", "entity_id", "key", "topic", "patterns", "filename", "message",
-            "provider", "name", "mime", "main", "expected_revision", "kind", "speakers", "volume", "night",
-            "instance", "folder", "path")
-    out = {k: payload[k] for k in keys if k in payload}
     if op.startswith("ha."):
-        from bdh_sdk.ha_scope import POLICY_VERSION
+        return _ha_summary(op, payload, reason)
+    keys = ("domain", "service", "entity_id", "key", "topic", "patterns", "filename", "message",
+            "provider", "name", "mime", "main", "expected_revision", "kind", "speakers", "volume", "night")
+    out = {k: payload[k] for k in keys if k in payload}
+    return json.dumps(out, default=str)[:500]
 
-        extra = payload.get("extra_data")
-        if op == "ha.call_service" and isinstance(extra, dict):
-            # Every key that can aim a call, so the audit shows where it went.
-            targets = {k: extra[k] for k in ("entity_id", "target", "area_id", "device_id",
-                                             "floor_id", "label_id", "group_members") if k in extra}
-            if targets:
-                out["targets"] = targets
-        if reason:
-            out["reason"] = reason
-        out["policy_version"] = POLICY_VERSION
+
+_ID_RE = re.compile(r"[a-z0-9_]{1,64}(\.[a-z0-9_]{1,128})?")
+
+
+def _ids(value):
+    """Ids as given when they are ids (``switch.x``, ``area_1``, ``all``);
+    anything else only as a count, never its raw text."""
+    if isinstance(value, str):
+        value = [v.strip() for v in value.split(",")]
+    if not isinstance(value, list):
+        return "<invalid>"
+    good = [v for v in value[:20] if isinstance(v, str) and _ID_RE.fullmatch(v)]
+    bad = len(value) - len(good)
+    return good + ([f"<{bad} invalid>"] if bad > 0 else [])
+
+
+def _ha_summary(op, payload, reason):
+    """An HA op's audit detail: where the call was aimed, never raw payload
+    text (messages, data, signed URL queries)."""
+    from bdh_sdk.ha_scope import POLICY_VERSION
+
+    out = {}
+    for k in ("domain", "service", "instance", "engine_id"):
+        v = payload.get(k)
+        if v is not None:
+            out[k] = v if isinstance(v, str) and _ID_RE.fullmatch(v) else "<invalid>"
+    for k in ("folder", "filename"):
+        v = payload.get(k)
+        if isinstance(v, str):
+            out[k] = v[:128]
+    path = payload.get("path")
+    if isinstance(path, str):
+        out["path"] = path.split("?", 1)[0][:200]  # a signed URL's token stays out
+    if "entity_id" in payload:
+        out["entity_id"] = _ids(payload["entity_id"]) if payload["entity_id"] is not None else None
+    if isinstance(payload.get("message"), str):
+        out["message_len"] = len(payload["message"])
+    extra = payload.get("extra_data")
+    if op == "ha.call_service" and isinstance(extra, dict):
+        # Every key that can aim a call, so the audit shows where it went.
+        targets = {}
+        for k in ("entity_id", "area_id", "device_id", "floor_id", "label_id", "group_members"):
+            if k in extra:
+                targets[k] = _ids(extra[k])
+        if isinstance(extra.get("target"), dict):
+            targets["target"] = {k: _ids(v) for k, v in list(extra["target"].items())[:6]
+                                 if isinstance(k, str) and _ID_RE.fullmatch(k)}
+        elif "target" in extra:
+            targets["target"] = "<invalid>"
+        if targets:
+            out["targets"] = targets
+        out["data_keys"] = sorted(k for k in extra if isinstance(k, str) and _ID_RE.fullmatch(k))[:20]
+    if reason:
+        out["reason"] = reason
+    out["policy_version"] = POLICY_VERSION
     return json.dumps(out, default=str)[:500]
 
 

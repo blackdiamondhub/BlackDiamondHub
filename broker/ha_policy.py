@@ -144,11 +144,35 @@ def legacy_accept():
     return bool(state().legacy_accept)
 
 
-def set_mode(value, *, by=""):
-    from .models import AuditEntry, HaPolicyState
+def accepts_legacy():
+    """Whether a version asking for unlimited access may be installed anew:
+    only in log mode, and only while the hub still accepts such versions."""
+    return mode() != "enforce" and legacy_accept()
 
+
+class GateClosed(ValueError):
+    """Block was asked for but the gate isn't open (see :func:`gate`)."""
+
+    def __init__(self, result):
+        super().__init__("this hub can't block yet: " + ", ".join(sorted({p["kind"] for p in result["problems"]})))
+        self.result = result
+
+
+def set_mode(value, *, by=""):
+    """Set the hub's mode. ``enforce`` only once :func:`gate` is open (checked
+    here, whatever page or command asks): raises :class:`GateClosed`."""
     if value not in MODES:
         raise ValueError(f"mode must be one of {', '.join(MODES)}")
+    if value == "enforce" and mode() != "enforce":
+        result = gate()
+        if not result["ok"]:
+            raise GateClosed(result)
+    return _store_mode(value, by=by)
+
+
+def _store_mode(value, *, by=""):
+    from .models import AuditEntry, HaPolicyState
+
     row, _ = HaPolicyState.objects.get_or_create(pk=1)
     before = row.mode
     row.mode, row.changed_by, row.changed_at = value, by, timezone.now()
@@ -215,8 +239,11 @@ def grants_for_call(install, generation=None):
             raise ScopeError("not_ready", f"{install.app_id} is being updated; Home Assistant "
                              "access starts once the new version is running")
         return sorted(set(_calls(pending.get("old"))))
-    if install.ha_generation and generation is not None and generation < install.ha_generation:
-        raise ScopeError("not_ready", f"{install.app_id}'s Home Assistant access moved to its new version")
+    if install.ha_generation and generation is not None and generation != install.ha_generation:
+        # Access belongs to exactly one token generation (the container the
+        # supervisor confirmed), never to both sides of a swap.
+        raise ScopeError("not_ready", f"{install.app_id}'s Home Assistant access belongs to its "
+                         "other version")
     return current_grants(install)
 
 
@@ -275,8 +302,10 @@ class Reader:
 
 
 def _members(reader, eid):
-    """The entities ``eid`` passes a call on to (empty for a plain entity).
-    Raises ScopeError (``indirect_target``) when that can't be known."""
+    """``(nested, peers)``: the entities ``eid`` passes a call on to through
+    its ``entity_id`` attribute (groups, scenes), and its speaker-group peers
+    (``group_members``). Empty for a plain entity. Raises ScopeError
+    (``indirect_target``) when that can't be known."""
     st = reader.state(eid)
     if not isinstance(st, dict):
         raise ScopeError("indirect_target", f"{eid}'s state can't be read", eid)
@@ -285,9 +314,14 @@ def _members(reader, eid):
     if platform in OPAQUE_PLATFORMS:
         raise ScopeError("indirect_target", f"{eid} passes calls on to entities the hub can't see", eid)
     listed = attrs.get("entity_id")
-    members = []
+    members, peers = [], []
+    if eid.startswith("scene.") and (not isinstance(listed, list) or not listed):
+        # A scene that doesn't list what it sets can't be checked (and an
+        # empty list would hash like "changes nothing").
+        raise ScopeError("indirect_target", f"{eid} doesn't say what it changes", eid)
     if listed is not None:
-        if not isinstance(listed, list) or not all(isinstance(m, str) for m in listed):
+        if not isinstance(listed, list) or not all(isinstance(m, str) and ha_scope._ENTITY_RE.fullmatch(m)
+                                                   for m in listed):
             raise ScopeError("indirect_target", f"{eid}'s members can't be read", eid)
         members += listed
     elif platform == "group":
@@ -298,19 +332,37 @@ def _members(reader, eid):
     if eid.startswith("media_player."):
         grouped = attrs.get("group_members")
         if grouped is not None:
-            if not isinstance(grouped, list) or not all(isinstance(m, str) for m in grouped):
+            if not isinstance(grouped, list) or not all(
+                    isinstance(m, str) and m.startswith("media_player.") and ha_scope._ENTITY_RE.fullmatch(m)
+                    for m in grouped):
                 raise ScopeError("indirect_target", f"{eid}'s speaker group can't be read", eid)
-            members += [m for m in grouped if m != eid]
-    return members
+            peers += [m for m in grouped if m != eid]
+    return members, peers
+
+
+MAX_PEERS = 32
 
 
 def reach(reader, eid):
     """Every entity a call on ``eid`` changes besides ``eid``, expanded
-    through groups, scenes and speaker groups (depth <= 4, cycles refused)."""
+    through groups and scenes (``entity_id`` members: depth <= 4, a loop is
+    refused) and speaker groups. Speaker grouping is symmetric (each speaker
+    lists the others and itself), so peers are a set closed over, not a
+    path: their own nested members are still walked with the loop check."""
     out = set()
+    peers_seen = set()
 
     def walk(node, depth, path):
-        for m in _members(reader, node):
+        nested, peers = _members(reader, node)
+        for m in peers:
+            if m in peers_seen or m == eid:
+                continue
+            peers_seen.add(m)
+            if len(peers_seen) > MAX_PEERS:
+                raise ScopeError("indirect_target", f"{eid}'s speaker group is too big to check", m)
+            out.add(m)
+            walk(m, depth, {m})
+        for m in nested:
             if m in path:
                 raise ScopeError("indirect_target", f"{eid}'s members loop back on themselves", m)
             if depth >= MAX_DEPTH:
@@ -318,6 +370,7 @@ def reach(reader, eid):
             out.add(m)
             walk(m, depth + 1, path | {m})
 
+    peers_seen.add(eid)
     walk(eid, 1, {eid})
     out.discard(eid)
     return out
@@ -404,7 +457,9 @@ def shadow(install, domain, service, entity_id, extra, instance):
 # --- telemetry ------------------------------------------------------------------
 
 _lock = threading.Lock()
-_gaps = {}  # app_id -> writes that failed and weren't counted yet
+_gaps = {}  # app_id -> writes whose counts weren't stored yet (this process)
+_pruned = {"day": None}
+KEEP_DAYS = 60  # HaShadowCount rows older than this are deleted
 
 
 def _gap_file():
@@ -416,17 +471,41 @@ def _gap_file():
         return None
 
 
+def _read_gap_file():
+    path = _gap_file()
+    if path is None or not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+    except Exception:
+        # Unreadable: treat it as a gap of its own, so the gate stays shut.
+        return {"(unreadable)": 1}
+    return {k: int(v) for k, v in data.items() if isinstance(k, str) and isinstance(v, int) and v > 0} \
+        if isinstance(data, dict) else {"(unreadable)": 1}
+
+
+def _write_gap_file(data):
+    path = _gap_file()
+    if path is None:
+        raise OSError("no cache dir for the telemetry gap file")
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(path)
+
+
 def _save_gaps_at_exit():
     with _lock:
         pending = {k: v for k, v in _gaps.items() if v}
-    path = _gap_file()
-    if not pending or path is None:
+    if not pending:
         return
     try:
-        old = json.loads(path.read_text()) if path.exists() else {}
+        old = _read_gap_file()
         for k, v in pending.items():
             old[k] = old.get(k, 0) + v
-        path.write_text(json.dumps(old))
+        _write_gap_file(old)
+        with _lock:
+            for k, v in pending.items():
+                _gaps[k] = _gaps.get(k, 0) - v
     except Exception:
         log.warning("HA telemetry: %s unrecorded writes lost at exit", sum(pending.values()))
 
@@ -434,28 +513,46 @@ def _save_gaps_at_exit():
 atexit.register(_save_gaps_at_exit)
 
 
-def _take_gaps(app_id):
+def pending_gaps():
+    """``{app_id: n}`` writes whose counts are lost or not stored yet (this
+    process's and the ones saved at an earlier exit)."""
     with _lock:
-        n = _gaps.pop(app_id, 0)
-    path = _gap_file()
-    if path is not None and path.exists():
-        try:
-            saved = json.loads(path.read_text())
-            n += int(saved.pop(app_id, 0))
-            path.write_text(json.dumps(saved))
-        except Exception:
-            log.warning("HA telemetry: couldn't read the saved gaps")
-    return n
+        out = {k: v for k, v in _gaps.items() if v}
+    for k, v in _read_gap_file().items():
+        out[k] = out.get(k, 0) + v
+    return out
 
 
 def today():
-    return timezone.localdate()
+    """The day where the hub is (its location's time zone)."""
+    from zoneinfo import ZoneInfo
+
+    from . import services
+
+    try:
+        zone = ZoneInfo(services.time_zone())
+    except Exception:
+        zone = datetime.timezone.utc
+    return timezone.now().astimezone(zone).date()
 
 
-def _count(app_id, kind, *, calls=1, would_refuse=0, eval_errors=0, gaps=0):
+def revision(install):
+    """A short id of ``install``'s version and HA approval (grants, picks,
+    scene approvals): coverage for the gate counts only under the current one."""
+    from .models import HaSceneApproval, HaTargetPick
+
+    picks_ = sorted(HaTargetPick.objects.filter(install=install).values_list("instance", "cap", "target"))
+    scenes = sorted(HaSceneApproval.objects.filter(install=install).values_list("instance", "scene",
+                                                                                "members_hash"))
+    raw = json.dumps([install.version or "", current_grants(install), picks_, scenes], default=list)
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def _count(app_id, kind, *, rev="", calls=1, would_refuse=0, eval_errors=0, gaps=0):
     from .models import HaShadowCount
 
-    key = {"app_id": app_id, "day": today(), "policy_version": POLICY_VERSION, "kind": kind[:64]}
+    key = {"app_id": app_id, "day": today(), "policy_version": POLICY_VERSION, "kind": kind[:64],
+           "revision": rev}
     n = HaShadowCount.objects.filter(**key).update(
         calls=F("calls") + calls, would_refuse=F("would_refuse") + would_refuse,
         eval_errors=F("eval_errors") + eval_errors, telemetry_gaps=F("telemetry_gaps") + gaps)
@@ -490,25 +587,59 @@ def _use(app_id, instance, domain, service, target, would_refuse, reason):
         HaTargetUse.objects.filter(**key).update(count=F("count") + 1)
 
 
-def record(app_id, *, kind, instance, domain, service, targets=(), would_refuse=False, reason="",
+def _prune():
+    from .models import HaShadowCount
+
+    day = today()
+    if _pruned["day"] == day:
+        return
+    HaShadowCount.objects.filter(day__lt=day - datetime.timedelta(days=KEEP_DAYS)).delete()
+    _pruned["day"] = day
+
+
+def record(install, *, kind, instance, domain, service, targets=(), would_refuse=False, reason="",
            eval_error=False, path=None, migration=None):
-    """Count one HA write call. Never raises: a telemetry failure is counted
-    as a gap (reported with the next write) and never touches the call."""
-    gaps = 0
+    """Count one HA write call by ``install``. Never raises: a telemetry
+    failure is kept as a gap (in memory, saved to a file at exit) and never
+    touches the call; a gap is cleared only once the count that carries it
+    is stored. ``path`` counts only when the app's manifest declares it."""
+    app_id = install.app_id
+    with _lock:
+        mine = _gaps.pop(app_id, 0)
+    saved = 0
     try:
-        gaps = _take_gaps(app_id)
-        _count(app_id, kind, would_refuse=int(would_refuse), eval_errors=int(eval_error), gaps=gaps)
-        gaps = 0
-        if migration is not None:
-            _count(app_id, "migration", would_refuse=int(migration))
-        if isinstance(path, str) and path:
-            _count(app_id, f"path:{path[:59]}")
-        for t in targets or (f"{domain}.{service}",):
-            _use(app_id, instance, domain, service, t, would_refuse, reason)
+        saved = _read_gap_file().get(app_id, 0)
+        rev = revision(install)
+        with transaction.atomic():
+            _count(app_id, kind, rev=rev, would_refuse=int(would_refuse), eval_errors=int(eval_error),
+                   gaps=mine + saved)
+            if migration is not None:
+                _count(app_id, "migration", rev=rev, would_refuse=int(migration))
+            if isinstance(path, str) and path:
+                if path in _paths(install):
+                    _count(app_id, f"path:{path[:59]}", rev=rev)
+                else:
+                    log.info("%s: HA call tagged with undeclared path %r (not counted)", app_id, path[:64])
+            for t in targets or (f"{domain}.{service}",):
+                _use(app_id, instance, domain, service, t, would_refuse, reason)
     except Exception:
         log.exception("HA telemetry for %s failed", app_id)
         with _lock:
-            _gaps[app_id] = _gaps.get(app_id, 0) + 1 + gaps
+            _gaps[app_id] = _gaps.get(app_id, 0) + mine + 1
+        return
+    if saved:
+        # Stored: only now drop the saved gaps from the file (a failure here
+        # counts them twice, never zero times).
+        try:
+            data = _read_gap_file()
+            data.pop(app_id, None)
+            _write_gap_file(data)
+        except Exception:
+            log.warning("HA telemetry: couldn't clear %s's saved gaps", app_id)
+    try:
+        _prune()
+    except Exception:
+        log.exception("HA telemetry: prune failed")
 
 
 # --- the gate to Block -----------------------------------------------------------
@@ -528,8 +659,9 @@ def _paths(install):
 def gate(day=None):
     """Whether this hub may be set to Block: :data:`GATE_DAYS` complete local
     days (ending yesterday) under the current policy version with no would-be
-    refusals, evaluation errors or telemetry gaps, and every app that writes
-    to HA seen calling on each declared path (or waived by the admin).
+    refusals, evaluation errors or telemetry gaps (stored, in memory or saved
+    at an exit), and every app that writes to HA seen calling on each declared
+    path under its current version and approval (or waived by the admin).
 
     Returns ``{"ok", "days", "clean_since", "problems", "apps"}``."""
     from .models import HaGateWaiver, HaShadowCount
@@ -542,6 +674,9 @@ def gate(day=None):
     problems = []
     if bad_days:
         problems.append({"kind": "refusals", "last": bad_days[-1].isoformat()})
+    gaps = pending_gaps()
+    if gaps:
+        problems.append({"kind": "telemetry_gap", "apps": sorted(gaps)})
     first = HaShadowCount.objects.filter(policy_version=POLICY_VERSION).order_by("day").values_list(
         "day", flat=True).first()
     if first is None or first > start:
@@ -549,7 +684,8 @@ def gate(day=None):
     waived = {w.app_id: w for w in HaGateWaiver.objects.all()}
     apps = []
     for install in _writers():
-        mine = [r for r in rows if r.app_id == install.app_id]
+        rev = revision(install)
+        mine = [r for r in rows if r.app_id == install.app_id and r.revision == rev]
         calls = sum(r.calls for r in mine if not r.kind.startswith("path:") and r.kind != "migration")
         seen = {r.kind[5:] for r in mine if r.kind.startswith("path:") and r.calls}
         missing = [p for p in _paths(install) if p not in seen]
@@ -558,12 +694,15 @@ def gate(day=None):
         covered = (calls > 0 and not missing) or w is not None
         apps.append({"app_id": install.app_id, "calls": calls, "missing_paths": missing,
                      "legacy": legacy, "waived": bool(w), "waived_by": w.by if w else "",
-                     "waived_at": w.at if w else None, "covered": covered})
+                     "waived_at": w.at if w else None, "covered": covered,
+                     "gaps": gaps.get(install.app_id, 0)})
         if not covered:
             problems.append({"kind": "unexercised", "app_id": install.app_id})
         if legacy:
             problems.append({"kind": "legacy", "app_id": install.app_id})
     clean_since = (bad_days[-1] + datetime.timedelta(days=1)) if bad_days else (first or None)
+    if gaps:
+        clean_since = None
     return {"ok": not problems, "days": GATE_DAYS, "clean_since": clean_since,
             "problems": problems, "apps": apps}
 
@@ -606,36 +745,91 @@ def _instance_of(perms, cap):
     return default_instance()
 
 
-def apply_seeds(install, exists):
-    """Pick the reviewed seeds for ``install``'s requested caps, once per cap
-    ever (a cap seeded before is never seeded again, so a removed pick isn't
-    brought back). ``exists(entity_id)`` says whether HA has it; the ones it
-    doesn't are kept on the state row for Manage. Picks stay unconfirmed."""
-    from .models import HaPickState, HaTargetPick
+def seed_exists(install, cap, targets, instance):
+    """The seeds of ``cap`` Home Assistant has, as a set; None when HA can't
+    be read (try again later). Entities are looked up as states; notify
+    services (not entities) in HA's service list."""
+    from bdh_sdk import ha
+
+    if not targets:
+        return set()
+    if cap.startswith("pick:notify."):
+        try:
+            reply = ha.ws_commands({"type": "get_services"}, instance=instance)
+            services_ = reply[0] if reply else None
+        except Exception:
+            log.exception("%s: couldn't read Home Assistant's services to seed %s", install.app_id, cap)
+            return None
+        names = services_.get("notify") if isinstance(services_, dict) else None
+        if not isinstance(names, (dict, list)) or not names:
+            return None
+        return {t for t in targets if t.split(".", 1)[1] in names}
+    try:
+        found = ha.get_entity_states(list(targets), instance=instance) or {}
+    except Exception:
+        log.exception("%s: couldn't read Home Assistant to seed %s", install.app_id, cap)
+        return None
+    if not found:  # HA down looks the same as "none of them exist": wait
+        return None
+    return {t for t in targets if t in found}
+
+
+def apply_seeds(install, exists_for):
+    """Propose the reviewed seeds for ``install``'s requested caps, once per
+    cap ever (a cap seeded before is never seeded again, so a removed pick
+    isn't brought back). ``exists_for(cap, targets, instance)`` returns the
+    ones HA has (None: can't tell yet, so that cap waits). The others are
+    kept on the state row for Manage.
+
+    A proposal never authorizes anything: it is shown on Manage ("Chosen for
+    you") and only Save makes it the app's picks."""
+    from .models import HaPickState
 
     requested = scoped(install.requested_permissions)
     for cap, grants in caps(requested).items():
-        seed = seed_for(install.app_id, cap)
-        st, created = HaPickState.objects.get_or_create(install=install, cap=cap)
-        if not created or not seed:
+        if HaPickState.objects.filter(install=install, cap=cap).exists():
             continue
+        seed = seed_for(install.app_id, cap)
         inst = _instance_of(grants, cap)
-        missing = []
-        for target in seed:
-            pattern = cap[5:] if cap.startswith("pick:") else "scene.*"
-            if not fnmatchcase(target, pattern):
-                continue
-            if exists(target):
-                HaTargetPick.objects.get_or_create(install=install, instance=inst, cap=cap, target=target)
-            else:
-                missing.append(target)
-        st.seeded_from, st.missing = "plan", missing
-        st.save(update_fields=["seeded_from", "missing"])
+        pattern = cap[5:] if cap.startswith("pick:") else "scene.*"
+        seed = [s for s in seed if fnmatchcase(s, pattern)]
+        found = exists_for(cap, seed, inst) if seed else set()
+        if found is None:
+            continue
+        HaPickState.objects.get_or_create(install=install, cap=cap, defaults={
+            "seeded_from": "plan" if seed else "", "proposed": [s for s in seed if s in found],
+            "missing": [s for s in seed if s not in found]})
 
 
-def save_picks(install, cap, targets, *, by="", reader_for=None):
+def proposal(install, cap):
+    """The seeded list for ``cap`` waiting for the admin's Save ([] once saved)."""
+    from .models import HaPickState
+
+    st = HaPickState.objects.filter(install=install, cap=cap).first()
+    if st is None or st.confirmed_at is not None:
+        return []
+    return list(st.proposed or ())
+
+
+def _approve_scenes(install, inst, scenes, *, by, reader_for, reapprove):
+    """Hash the scenes to approve. A scene already approved keeps its stored
+    hash, unless it is in ``reapprove`` (then it gets the current one). A
+    scene whose reach can't be checked is refused (ScopeError)."""
+    from .models import HaSceneApproval
+
+    have = {a.scene: a for a in HaSceneApproval.objects.filter(install=install, instance=inst)}
+    out = {}
+    for s in scenes:
+        if s in have and s not in reapprove:
+            continue
+        out[s] = scene_reach(inst, s) if reader_for is None else reader_for(inst, s)
+    return out
+
+
+def save_picks(install, cap, targets, *, by="", reader_for=None, reapprove=()):
     """The admin's picks for ``cap`` (replacing the old ones), confirmed. A
-    scene is stored with the hash of what it reaches now. Every target must
+    new scene is stored with the hash of what it reaches now; one approved
+    before keeps its hash unless listed in ``reapprove``. Every target must
     fit the cap's glob; heating-risk entities may be picked (with the warning)."""
     from .models import AuditEntry, HaPickState, HaSceneApproval, HaTargetPick
 
@@ -650,9 +844,8 @@ def save_picks(install, cap, targets, *, by="", reader_for=None):
             raise ValueError(f"{t!r} isn't a {pattern} entity")
     hashes = {}
     if cap == "approve:scene":
-        for s in targets:
-            members, digest = scene_reach(inst, s) if reader_for is None else reader_for(inst, s)
-            hashes[s] = (members, digest)
+        hashes = _approve_scenes(install, inst, targets, by=by, reader_for=reader_for,
+                                 reapprove=set(reapprove))
     with transaction.atomic():
         before = set(HaTargetPick.objects.filter(install=install, instance=inst, cap=cap)
                      .values_list("target", flat=True))
@@ -670,22 +863,56 @@ def save_picks(install, cap, targets, *, by="", reader_for=None):
         st.save(update_fields=["confirmed_at", "confirmed_by"])
     AuditEntry.record(install.app_id, "ha.picks", True, json.dumps(
         {"cap": cap, "added": sorted(set(targets) - before), "removed": sorted(before - set(targets)),
-         "by": by})[:500])
+         "reapproved": sorted(set(reapprove) & set(hashes)), "by": by})[:500])
 
 
-def store_exact_scenes(install, perms, *, by="", reader_for=None):
+def store_exact_scenes(install, perms, *, by="", reader_for=None, reapprove=()):
     """Hash the scenes named by exact ``scene.turn_on@scene.x`` grants in
-    ``perms`` (approved at install or on Save)."""
+    ``perms`` that have no approval yet (or are listed in ``reapprove``)."""
     from .models import HaSceneApproval
 
     for p in scoped(perms):
         g = ha_scope.parse_call_grant(p)
         if g and g.kind == "exact" and g.domain == "scene":
             inst = g.instance or default_instance()
+            exists = HaSceneApproval.objects.filter(install=install, instance=inst, scene=g.target).exists()
+            if exists and g.target not in reapprove:
+                continue
             members, digest = scene_reach(inst, g.target) if reader_for is None else reader_for(inst, g.target)
             HaSceneApproval.objects.update_or_create(
                 install=install, instance=inst, scene=g.target,
                 defaults={"members_hash": digest, "members": members, "approved_by": by})
+
+
+def changed_scenes(install, reader_for=None):
+    """Approved scenes whose reach differs from the stored hash now (or
+    can't be read): ``[(instance, scene)]``, for Manage's "changed" note."""
+    from .models import HaSceneApproval
+
+    out = []
+    for a in HaSceneApproval.objects.filter(install=install):
+        try:
+            _, digest = scene_reach(a.instance, a.scene) if reader_for is None else reader_for(a.instance, a.scene)
+        except Exception:
+            digest = None
+        if digest != a.members_hash:
+            out.append((a.instance, a.scene))
+    return out
+
+
+def controls(install, entity_id, instance):
+    """Whether ``install`` may read or aim some write at ``entity_id`` (so a
+    refusal may name it)."""
+    from . import grants as g
+
+    perms = list(install.granted_permissions or ())
+    if g.can_read(perms, entity_id):
+        return True
+    for p in current_grants(install):
+        gr = ha_scope.parse_call_grant(p)
+        if gr is not None and gr.kind == "exact" and gr.target == entity_id:
+            return True
+    return any(entity_id in ts for (inst, _), ts in picks(install).items() if inst == instance)
 
 
 def confirmed(install):

@@ -519,15 +519,23 @@ def ha_get_history(install, grants, payload):
     return _jsonable_history(_ha_call(ha.get_history, ids, start, end, instance=_instance(payload)))
 
 
-def _scope_error(exc, instance=None):
+def _scope_error(exc, instance=None, install=None):
     """A refused Home Assistant call as a typed ``forbidden`` OpError, with
-    the friendly name of the entity it's about when HA has one."""
+    the friendly name of the entity it's about when HA has one and the app
+    may read or control it (never a name it couldn't learn otherwise)."""
     name = None
     entity = getattr(exc, "entity", None)
     from bdh_sdk import ha_scope
 
-    if isinstance(entity, str) and ha_scope._ENTITY_RE.fullmatch(entity):  # never a malformed id
-        name = _friendly(entity, instance)
+    from . import ha_policy
+
+    if (install is not None and instance is not None and isinstance(entity, str)
+            and ha_scope._ENTITY_RE.fullmatch(entity)):  # never a malformed id
+        try:
+            if ha_policy.controls(install, entity, instance):
+                name = _friendly(entity, instance)
+        except Exception:
+            name = None
     return OpError("forbidden", str(exc), reason=exc.reason, entity_name=name)
 
 
@@ -590,7 +598,7 @@ def ha_call_service(install, grants, payload):
                                         generation=generation)
     except ScopeError as exc:
         _note_scoped(install, instance, domain, service, exc, path)
-        raise _scope_error(exc, instance) from None
+        raise _scope_error(exc, instance, install) from None
     if how == "legacy":
         if mode == "enforce" or not ha_policy.legacy_accept():
             exc = ScopeError("legacy_grant", f"{install.app_id}'s permission to call {domain}.{service} "
@@ -608,7 +616,7 @@ def ha_call_service(install, grants, payload):
             _shadow(install, instance, domain, service, entity_id, extra, path)
         return [bool(ok), err]
     ok, err = _ha_call(ha.post_service, domain, service, checked.body, instance=instance)
-    ha_policy.record(install.app_id, kind="scoped", instance=instance, domain=domain,
+    ha_policy.record(install, kind="scoped", instance=instance, domain=domain,
                      service=service, targets=(*checked.targets, *checked.extra_targets),
                      path=path)
     return [bool(ok), err]
@@ -617,7 +625,7 @@ def ha_call_service(install, grants, payload):
 def _note_scoped(install, instance, domain, service, exc, path):
     from . import ha_policy
 
-    ha_policy.record(install.app_id, kind="scoped", instance=instance, domain=str(domain),
+    ha_policy.record(install, kind="scoped", instance=instance, domain=str(domain),
                      service=str(service), targets=(exc.entity,) if exc.entity else (),
                      would_refuse=True, reason=exc.reason, path=path)
 
@@ -631,14 +639,14 @@ def _shadow(install, instance, domain, service, entity_id, extra, path):
         refuse, reason, targets = ha_policy.shadow(install, domain, service, entity_id, extra, instance)
     except Exception:
         ha_policy.log.exception("HA shadow check for %s failed", install.app_id)
-        ha_policy.record(install.app_id, kind="legacy", instance=instance, domain=domain,
+        ha_policy.record(install, kind="legacy", instance=instance, domain=domain,
                          service=service, would_refuse=True, reason="legacy_grant",
                          eval_error=True, path=path)
         return
     # Until the admin saves, every legacy call is a would-be refusal
     # (legacy_grant); whether the pending scoped list would fit it is the
     # separate migration decision.
-    ha_policy.record(install.app_id, kind="legacy", instance=instance, domain=domain,
+    ha_policy.record(install, kind="legacy", instance=instance, domain=domain,
                      service=service, targets=targets, would_refuse=True,
                      reason=reason or "legacy_grant", path=path, migration=refuse)
 
@@ -718,18 +726,40 @@ def ha_upload_media(install, grants, payload):
                     instance=instance)
 
 
+_TTS_ENGINE_RE = re.compile(r"tts\.[a-z0-9_]{1,64}")
+_VOICE_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
 def ha_get_tts(install, grants, payload):
+    """Speech audio for a short message: only a ``tts.*`` engine Home
+    Assistant has, a message of at most MAX_TTS_TEXT characters, and no
+    options but a ``voice`` name."""
     from bdh_sdk import ha
+    from bdh_sdk.alerts import MAX_TTS_TEXT
 
     _require(grants, g.MEDIA)
+    engine = _str(payload, "engine_id")
+    if not _TTS_ENGINE_RE.fullmatch(engine):
+        raise invalid("engine_id must be a tts.* entity")
+    message = _str(payload, "message").strip()
+    if not message or len(message) > MAX_TTS_TEXT:
+        raise invalid(f"message must be 1 to {MAX_TTS_TEXT} characters")
     options = payload.get("options")
-    if options is not None and not isinstance(options, dict):
-        raise invalid("options must be an object")
+    if options in (None, {}):
+        options = None
+    elif not (isinstance(options, dict) and set(options) == {"voice"}
+              and isinstance(options["voice"], str) and _VOICE_RE.fullmatch(options["voice"])):
+        raise invalid("options may only name a voice")
     instance = _default_only(payload)
+    try:
+        known = isinstance(ha.get_entity_state(engine, instance=instance), dict)
+    except Exception:
+        known = False
+    if not known:
+        raise invalid(f"{engine} isn't a TTS engine in Home Assistant")
     # bdh_sdk.ha.get_tts fetches only the TTS file HA returned for this
     # request, on HA's own origin, without following redirects.
-    audio, ctype = _ha_call(ha.get_tts, _str(payload, "engine_id"), _str(payload, "message"), options,
-                            instance=instance)
+    audio, ctype = _ha_call(ha.get_tts, engine, message, options, instance=instance)
     return {"audio": _b64(audio), "content_type": ctype}
 
 
