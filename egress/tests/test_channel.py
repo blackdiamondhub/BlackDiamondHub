@@ -28,6 +28,44 @@ class ChannelTestCase(TestCase):
                                 REMOTE_ADDR=addr, **headers)
 
 
+class NotAppActivityTests(ChannelTestCase):
+    """A gateway report, accepted or refused, is never an app's activity: it can't
+    refresh any app's trust window (the hub's "it's running" belief) or its idle clock,
+    even when the report names the app. Only the app's own broker calls do."""
+
+    def setUp(self):
+        super().setUp()
+        from broker import lifecycle
+
+        self.lifecycle = lifecycle
+        lifecycle.reset()
+        self.addCleanup(lifecycle.reset)
+        self.app = make_install()
+        p = mock.patch.object(lifecycle, "managed", return_value=True)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def marks(self):
+        return (dict(self.lifecycle._running_until), dict(self.lifecycle._last_activity))
+
+    def test_gateway_reports_never_refresh_an_app(self):
+        rows = [row(app=self.app.app_id)]
+        with gateway():
+            self.assertEqual(self.post(envelope(rows)).status_code, 200)  # accepted
+            self.assertEqual(self.post(envelope(rows), token="bdhgw1_" + "b" * 43).status_code, 403)
+            self.assertEqual(self.post(envelope(rows), addr="10.213.0.2").status_code, 403)
+            self.assertEqual(self.post(envelope(rows), token="").status_code, 401)
+            self.assertEqual(self.post({}, op="gateway.nope").status_code, 404)
+        self.assertEqual(self.marks(), ({}, {}))
+
+    def test_negative_control_an_app_call_does(self):
+        resp = self.client.post("/_broker/rpc/state.keys", json.dumps({"app": self.app.app_id}), SERVER_PORT="8099",
+                                content_type="application/json",
+                                HTTP_AUTHORIZATION=app_auth(self.app))
+        self.assertNotEqual(resp.status_code, 403, resp.content)  # authenticated as the app
+        self.assertIn(self.app.app_id, self.marks()[0])
+
+
 class AuthTests(ChannelTestCase):
     def test_the_gateway_is_accepted(self):
         with gateway():

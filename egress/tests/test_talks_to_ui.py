@@ -342,18 +342,64 @@ class TalksToBrowserTests(TalksToBrowserCase):
                 self.assertTrue(self.browser.find_elements(By.CSS_SELECTOR, ".tt-didnt summary .flag-ic"))
                 self.check()
                 self.shot("flagged-didnt-connect", size, at=".tt-dc.flag")
-        size = SHOT_SIZES[0]
-        self.open(size)
-        before = self.browser.find_element(By.CSS_SELECTOR, "#tt-check-link").text
-        self.click(".tt-dc.flag .tt-fine")
-        WebDriverWait(self.browser, 10).until(EC.visibility_of_element_located((By.CSS_SELECTOR, "#tt-snack")))
-        self.assertIn("x.example.io marked as fine.", self.browser.find_element(By.CSS_SELECTOR, "#tt-snack").text)
-        self.assertTrue(self.browser.find_elements(By.CSS_SELECTOR, ".tt-dc.flag [data-tt-stamp].ok"))
-        self.shot("flagged-looks-fine", size, at=".tt-dc.flag")
-        self.click("#tt-undo button")
-        WebDriverWait(self.browser, 10).until(
-            lambda b: not b.find_elements(By.CSS_SELECTOR, ".tt-dc.flag [data-tt-stamp].ok"))
-        self.assertEqual(self.browser.find_element(By.CSS_SELECTOR, "#tt-check-link").text, before)
+        summary_flag = ".tt-didnt summary .tt-sum-flag"
+        for size in ((1920, 1080), (390, 844)):
+            with self.subTest(size=size):
+                self.open(size)
+                before = self.browser.find_element(By.CSS_SELECTOR, "#tt-check-link").text
+                self.assertTrue(self.browser.find_element(By.CSS_SELECTOR, summary_flag).is_displayed())
+                self.click(".tt-dc.flag .tt-fine")
+                WebDriverWait(self.browser, 10).until(EC.visibility_of_element_located((By.CSS_SELECTOR, "#tt-snack")))
+                self.assertIn("x.example.io marked as fine.",
+                              self.browser.find_element(By.CSS_SELECTOR, "#tt-snack").text)
+                # The same green "OK" pill the rows use, not a bare check.
+                pill = self.browser.find_element(By.CSS_SELECTOR, ".tt-dc.flag [data-tt-stamp]")
+                self.assertEqual(pill.get_attribute("class").split(), ["tt-badge", "tt-stamp", "ok"])
+                self.assertEqual(pill.text.strip(), "OK")
+                # No flagged item is left, so the summary's warning goes in place (no reload).
+                self.assertFalse(self.browser.find_element(By.CSS_SELECTOR, summary_flag).is_displayed())
+                self.check()
+                self.shot("flagged-looks-fine", size, at=".tt-dc.flag")
+                self.click("#tt-undo button")
+                WebDriverWait(self.browser, 10).until(
+                    lambda b: not b.find_elements(By.CSS_SELECTOR, ".tt-dc.flag [data-tt-stamp].ok"))
+                self.assertEqual(self.browser.find_element(By.CSS_SELECTOR, "#tt-check-link").text, before)
+                # Negative control: Undo brings the warning back.
+                self.assertTrue(self.browser.find_element(By.CSS_SELECTOR, summary_flag).is_displayed())
+
+    def test_didnt_connect_columns_line_up(self):
+        """Above 760 px flagged and plain items share one grid: each column starts at the same x
+        whether or not the item has a button (UX spec 4.5)."""
+        self.full()
+        cols = """
+        const items = Array.from(document.querySelectorAll('.tt-dc'));
+        return items.map(i => ({flag: i.classList.contains('flag'), tracks: getComputedStyle(i).gridTemplateColumns,
+            name: Math.round(i.querySelector('.tt-name').getBoundingClientRect().left),
+            why: Math.round(i.querySelector('.why').getBoundingClientRect().left),
+            n: Math.round(i.querySelector('.n').getBoundingClientRect().right)}));
+        """
+        for width in (800, 1024, 1440, 1920):
+            with self.subTest(width=width):
+                self.open((width, 900))
+                got = self.browser.execute_script(cols)
+                flagged = [g for g in got if g["flag"]]
+                plain = [g for g in got if not g["flag"]]
+                self.assertTrue(flagged and plain, got)
+                for key in ("tracks", "name", "why", "n"):
+                    self.assertEqual(len({g[key] for g in got}), 1, f"{key} at {width}: {got}")
+                # The action column is there for everyone (plain items leave it empty); below 1024 px the facts stack.
+                self.assertEqual(len(flagged[0]["tracks"].split()), 4 if width >= 1024 else 2, flagged[0]["tracks"])
+                self.assertTrue(flagged[0]["tracks"].endswith("132px"), flagged[0]["tracks"])
+                # Negative control: without the shared action column, the columns no longer line up.
+                self.browser.execute_script("document.querySelector('.tt-dc-list').classList.remove('has-action');"
+                                            "document.querySelectorAll('.tt-dc:not(.flag)').forEach("
+                                            "e => e.style.setProperty('--dc-act', '0px'));"
+                                            "document.querySelectorAll('.tt-dc.flag').forEach("
+                                            "e => e.style.setProperty('--dc-act', '132px'));")
+                moved = self.browser.execute_script(cols)
+                self.assertGreater(len({g["tracks"] for g in moved}), 1, moved)
+                if width >= 1024:
+                    self.assertGreater(len({g["why"] for g in moved}), 1, moved)
 
     def test_card_top_spacing(self):
         """The first thing under the heading sits 12 px below it, as the chips do."""

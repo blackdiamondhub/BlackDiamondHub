@@ -17,8 +17,9 @@ from hub import quiet_hours
 from . import baseline, psl
 from . import names as N
 from .models import (
-    GAP_LOST, GAP_RESTART, GAP_SPILL, GAPS_UNLISTED, LOCAL_NAME, MISMATCH, NEW, NEW_DOMAIN, OK, REVIEWED, THROTTLED,
-    EgressDomain, EgressHost, EgressMismatchClear, EgressNotice, EgressPurge, EgressState, GatewayGap, GatewayReport,
+    GAP_DROPPED, GAP_LOST, GAP_RESTART, GAP_SPILL, GAPS_UNLISTED, LOCAL_NAME, MISMATCH, NEW, NEW_DOMAIN, OK, REVIEWED,
+    THROTTLED, EgressDomain, EgressHost, EgressMismatchClear, EgressNotice, EgressPurge, EgressState, GatewayGap,
+    GatewayReport,
 )
 
 RANGES = (7, 30, 90)
@@ -293,8 +294,15 @@ def card(app_id, app_name, network, days=DEFAULT_RANGE, show_all=False, now=None
     start = now - timedelta(days=days)
     gaps = GatewayGap.objects.filter(end__gte=start).filter(Q(app_id="") | Q(app_id=app_id))
     # Each kind has its own line; counts are never added across kinds.
-    out["spill"] = gaps.filter(kind=GAP_SPILL).exists()
-    out["unlisted"] = gaps.filter(kind__in=GAPS_UNLISTED).exists()
+    # Connections that couldn't be listed by name get the line that matches where they went (UX spec 4.6):
+    # into an (other) row the card shows, or into no row at all (the gateway's spill, a fold that didn't fit).
+    # No cause is named: the same line covers a full table, a busy hour and an offline hub.
+    other = (EgressHost.objects.filter(app_id=app_id, host=N.OTHER, day__gte=since)
+             .exclude(outcome=THROTTLED).exists())
+    nowhere = gaps.filter(kind__in=(GAP_SPILL, GAP_DROPPED)).exists()
+    folded = gaps.filter(kind__in=GAPS_UNLISTED).exclude(kind=GAP_DROPPED).exists()
+    out["unlisted_other"] = other
+    out["unlisted_low"] = nowhere or (folded and not other)
     restart = gaps.filter(kind__in=(GAP_RESTART, GAP_LOST)).order_by("-end").first()
     out["gap_at"] = when(restart.start, now, tz) if restart else ""
     out["clearing"] = EgressPurge.objects.filter(app_id=app_id, purged_at__isnull=False, done=False).exists()

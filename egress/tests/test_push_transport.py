@@ -59,10 +59,14 @@ class Ntfy:
                         break
                     body += chunk
                 self.requests += 1  # the message reached "ntfy"
-                if self.mode == "ok":
+                if self.mode == "ok" or (self.mode in ("307", "308") and self.requests > 1):
                     conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
                 elif self.mode == "reject":
                     conn.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                elif self.mode in ("307", "308") and self.requests == 1:
+                    # Sends the client back here: a client that follows it POSTs the message again.
+                    conn.sendall(f"HTTP/1.1 {self.mode} Moved\r\nLocation: http://127.0.0.1:{self.port}/again\r\n"
+                                 "Content-Length: 0\r\nConnection: close\r\n\r\n".encode())
                 # "drop": close having read it all
 
     def close(self):
@@ -151,6 +155,27 @@ class StageTests(TransportCase):
         mixed = requests.ReadTimeout("read")
         mixed.__context__ = ConnectionRefusedError()
         self.assertEqual(phone.failure_stage(mixed), "ambiguous")
+
+    def test_a_redirect_is_ambiguous_and_posts_once(self):
+        for mode in ("307", "308"):
+            with self.subTest(mode=mode):
+                EgressNotice.objects.all().delete()
+                EgressPushBatch.objects.all().delete()
+                ntfy = self.serve(mode)
+                self.assertEqual(self.first_send(), "ambiguous")
+                for minute in (31, 46, 59):
+                    self.assertEqual(push.tick(at(12, minute)), "idle")  # never retried
+                self.assertEqual(ntfy.requests, 1)  # exactly one POST reached the receiver
+                b = EgressPushBatch.objects.get()
+                self.assertEqual((b.state, b.detail), (AMBIGUOUS, f"HTTP {mode}"))
+
+    def test_negative_control_following_a_redirect_posts_twice(self):
+        real = requests.post
+        ntfy = self.serve("307")
+        with mock.patch("hub_settings.phone.requests.post",
+                        side_effect=lambda *a, **k: real(*a, **{**k, "allow_redirects": True})):
+            self.first_send()
+        self.assertEqual(ntfy.requests, 2)
 
     def test_server_error_is_ambiguous(self):
         with mock.patch("hub_settings.phone.requests.post", return_value=mock.Mock(status_code=502)):

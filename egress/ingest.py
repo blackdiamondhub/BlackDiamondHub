@@ -220,8 +220,10 @@ def _flag(app, host, r, domain, base, first, last, now):
         notices.raise_local_name(app, domain, host, pushable=app in base, now=now)
 
 
-def ingest(env, now=None):
-    """Store a validated chunk. Returns the reply's ``result``; raises Duplicate."""
+def ingest(env, now=None, counts=None):
+    """Store a validated chunk. Returns the reply's ``result``; raises Duplicate.
+    ``counts`` (a dict, if given) gets ``rejected``: connections refused as
+    reported to a non-public address (a count, for the audit log; never names)."""
     now = now or timezone.now()
     epoch_now = int(now.timestamp())
     tz = quiet_hours.site_tz()
@@ -282,6 +284,8 @@ def ingest(env, now=None):
         if rejected:
             GatewayGap.objects.create(kind=GAP_REJECTED, start=at, end=at, conns=rejected)
             log.warning("refused %d connection(s) reported as made to a non-public address", rejected)
+            if counts is not None:
+                counts["rejected"] = rejected
         if stale:
             # Times clamped to the chunk's window: a row far in the future isn't a date to show.
             lo, hi = epoch_now - schema.ROW_PAST, env["sealed_at"]

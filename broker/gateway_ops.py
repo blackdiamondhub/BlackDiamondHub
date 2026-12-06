@@ -111,12 +111,17 @@ def dispatch(request, op, token, audit):
     except schema.Invalid as exc:
         audit(AUDIT_NAME, op_name, False, f"invalid: {exc}")
         return _error("invalid", str(exc), 422)
+    counts = {}
     try:
-        result = ingest(env)
+        result = ingest(env, counts=counts)
     except Duplicate:
         return _error("duplicate", "already stored", 409)
     except Exception as exc:
         # The type only: a database error's message can quote the row (names).
         log.error("connection report not stored: %s", type(exc).__name__)
         return _error("error", type(exc).__name__, 500)
+    if counts.get("rejected"):
+        # A report the gateway can't have made (it never connects to a local
+        # address): stored as a gap, and audited as a count only.
+        audit(AUDIT_NAME, op_name, False, f"rows refused: {counts['rejected']} connection(s) to a non-public address")
     return _sized(JsonResponse({"ok": True, "result": result}))

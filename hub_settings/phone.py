@@ -226,7 +226,7 @@ def deliver_staged(title, message, priority="default", click_path=None, who="app
 
     ``stage`` is ``"sent"`` (2xx), ``"no_topic"``, ``"rejected"`` (a 4xx: ntfy
     answered and said no), one of :data:`BEFORE_SENDING`, or ``"ambiguous"``
-    (a 5xx, a read timeout, the connection dropping after the request went
+    (a 3xx, never followed; a 5xx, a read timeout, the connection dropping after the request went
     out, anything else): a sender that must never send twice retries only
     :data:`BEFORE_SENDING`.
     """
@@ -235,7 +235,9 @@ def deliver_staged(title, message, priority="default", click_path=None, who="app
         return False, "no_topic", "no_topic"
     url, headers, body = _request(topic, f"{hub_name()}: {title}", message, priority, _click(click_path))
     try:
-        response = requests.post(url, data=body, headers=headers, timeout=timeout)
+        # No redirects: following a 307/308 would POST the message a second
+        # time. A 3xx is "ambiguous" below (ntfy may have taken it).
+        response = requests.post(url, data=body, headers=headers, timeout=timeout, allow_redirects=False)
     except Exception as exc:  # noqa: BLE001 - anything the transport raises is classified, never re-raised
         log.warning("phone notification from %s not sent: %s", who, type(exc).__name__)
         return False, type(exc).__name__, failure_stage(exc)

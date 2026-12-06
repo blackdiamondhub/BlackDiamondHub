@@ -17,7 +17,7 @@ from django.utils import timezone
 from . import auth, baseline, notices, push, regroup
 from .models import (
     CATALOG, NEW, REVIEWED, UNSEEDED, EgressAction, EgressCount, EgressDomain, EgressHost, EgressMismatchClear,
-    EgressNotice, EgressPurge, EgressPushBatch, GatewayGap, GatewayReport,
+    EgressNotice, EgressPurge, EgressPushBatch, EgressState, GatewayGap, GatewayReport,
 )
 
 log = logging.getLogger(__name__)
@@ -136,27 +136,38 @@ def unmark_purge(app_id):
 
 
 def confirm_purge(app_id, now=None, cutoff=None):
-    """The app is gone: the cutoff is now (or ``cutoff``). Returns True if a purge was owed."""
+    """The app is gone: the cutoff is now (or ``cutoff``). Returns True if a purge was owed.
+
+    Under the reporting lock that ingest holds for a whole chunk: a chunk
+    being stored finishes first (its old rows are then deleted by the purge),
+    and a chunk stored after reads this cutoff (and drops what came before it)."""
     cutoff = cutoff or now or timezone.now()
-    return EgressPurge.objects.filter(app_id=app_id, requested__isnull=False).update(
-        requested=None, purged_at=cutoff, done=False) == 1
+    with transaction.atomic():
+        EgressState.locked()
+        return EgressPurge.objects.filter(app_id=app_id, requested__isnull=False).update(
+            requested=None, purged_at=cutoff, done=False) == 1
 
 
 GONE, REINSTALLED = "gone", "reinstalled"
 
 
-def _manager_has_none(app_id):
-    """True only when the app manager answers that it has no such app;
-    None when it has it, or can't be asked (unreachable, disabled, odd reply)."""
+def _manager(app_id):
+    """What the app manager says: ``"none"`` (it has no such app),
+    ``"has"`` (it answered with it), or None (it can't be asked: unreachable,
+    disabled, an odd reply)."""
     from broker import supervisor
 
     try:
         supervisor.get_app(app_id)
     except supervisor.NotFound:
-        return True
+        return "none"
     except Exception:  # noqa: BLE001 - can't say
         return None
-    return None
+    return "has"
+
+
+def _manager_has_none(app_id):
+    return _manager(app_id) == "none"
 
 
 def confirm_if_gone(app_id, now=None):
@@ -186,7 +197,12 @@ def _gone(row):
         return None  # an uninstall (or install) is running now
     current = AppInstall.objects.filter(app_id=app_id).values_list("pk", flat=True).first()
     if current is not None:
-        return REINSTALLED if row.install_pk is not None and current != row.install_pk else False
+        if row.install_pk is not None and current != row.install_pk:
+            return REINSTALLED
+        # The same record: still installed only if the app manager still has
+        # it. A record left behind by an uninstall whose last step failed
+        # (the app itself removed) keeps the request until it is finished.
+        return False if _manager(app_id) == "has" else None
     # No record: gone only if the app manager says so (else an uninstall half done, or no answer).
     return GONE if _manager_has_none(app_id) else None
 
@@ -233,6 +249,7 @@ def run_purge(app_id):
     (then ``done``). False while it isn't confirmed, or when it failed."""
     try:
         with transaction.atomic():
+            EgressState.locked()  # serial with ingest (see confirm_purge)
             row = EgressPurge.objects.select_for_update().filter(app_id=app_id, purged_at__isnull=False).first()
             if row is None:
                 return False

@@ -160,6 +160,44 @@ class CardTests(CardTestCase):
         self.assertNotContains(page, "(other)")
         self.assertPlain(page)
 
+    def test_the_unlisted_line_matches_where_the_connections_went(self):
+        """UX 4.6: counted under Other -> the Other line; counted in no row -> "may be a little low".
+        Neither names a cause (the hub being offline is one of several)."""
+        other_line = "They're counted under Other (not itemised)."
+        low_line = "so the totals above may be a little low."
+        # Negative control: nothing unlisted, and a throttled (other) count isn't a listing gap.
+        self.report({"kind": "proxy", "host": "(other)", "sni": "(other)", "port": 0, "outcome": "throttled",
+                     "addrs": [], "up": 0, "down": 0, "conns": 2})
+        c = self.card()
+        self.assertEqual((c["unlisted_other"], c["unlisted_low"]), (False, False))
+        page = self.manage()
+        self.assertNotContains(page, other_line)
+        self.assertNotContains(page, low_line)
+        # Gateway spill: totals only, no row anywhere.
+        ingest.ingest(envelope([], overflow=4, spill={"conns": 4, "up": 10, "down": 20}))
+        c = self.card()
+        self.assertEqual((c["unlisted_other"], c["unlisted_low"]), (False, True))
+        page = self.manage()
+        self.assertContains(page, low_line)
+        self.assertNotContains(page, other_line)
+        self.assertNotIn("offline", self.assertPlain(page))
+        # An (other) row the card shows: its own line as well.
+        self.report({"host": "(other)", "sni": "(other)", "port": 0, "addrs": []})
+        c = self.card()
+        self.assertEqual((c["unlisted_other"], c["unlisted_low"]), (True, True))
+        page = self.manage()
+        self.assertContains(page, other_line)
+        self.assertNotIn("offline", self.assertPlain(page))
+
+    def test_an_overflow_that_landed_in_other_says_other_only(self):
+        self.report({"host": "(other)", "sni": "(other)", "port": 0, "addrs": []})
+        ingest.ingest(envelope([], overflow=3))
+        c = self.card()
+        self.assertEqual((c["unlisted_other"], c["unlisted_low"]), (True, False))
+        # Negative control: the same overflow with no (other) row anywhere went nowhere the card shows.
+        EgressHost.objects.filter(host="(other)").delete()
+        self.assertEqual((self.card()["unlisted_other"], self.card()["unlisted_low"]), (False, True))
+
     def test_more_than_a_page(self):
         self.report(*({"host": f"h.d{i}.example", "sni": f"h.d{i}.example"} for i in range(25)))
         c = self.card()
@@ -452,9 +490,9 @@ class JobTests(TestCase):
         ingest.ingest(envelope([row()]))
         with patch("broker.supervisor.delete_app", return_value={"deleted": True, "purged_data": True}), \
                 self.gone():
-            services._uninstall("weather", None, False)
+            services.uninstall("weather", False)
             self.assertTrue(EgressHost.objects.exists())
-            result = services._uninstall("weather", None, True)
+            result = services.uninstall("weather", True)
         self.assertFalse(EgressHost.objects.exists())
         self.assertTrue(EgressPurge.objects.get(app_id="weather").done)
         self.assertFalse(result["report_pending"])
@@ -469,7 +507,7 @@ class JobTests(TestCase):
             with self.subTest(answer=answer), \
                     patch("broker.supervisor.delete_app", return_value={"deleted": True, "purged_data": True}), \
                     patch("broker.supervisor.get_app", **answer):
-                result = services._uninstall("weather", None, True)
+                result = services.uninstall("weather", True)
                 self.assertTrue(result["report_pending"])
                 self.assertTrue(EgressHost.objects.exists())
                 row_ = EgressPurge.objects.get(app_id="weather")
@@ -487,7 +525,7 @@ class JobTests(TestCase):
         ingest.ingest(envelope([row()]))
         with patch("broker.supervisor.delete_app", return_value={"deleted": True, "purged_data": True}), \
                 patch.object(jobs, "_purge_rows", side_effect=DatabaseError("down")), self.gone():
-            self.assertTrue(services._uninstall("weather", None, True)["report_pending"])
+            self.assertTrue(services.uninstall("weather", True)["report_pending"])
         purge = EgressPurge.objects.get(app_id="weather")
         self.assertEqual((purge.done, purge.attempts), (False, 1))
         self.assertTrue(EgressHost.objects.exists())  # not gone yet...
@@ -516,7 +554,7 @@ class JobTests(TestCase):
         ingest.ingest(envelope([row()]))
         with patch("broker.supervisor.delete_app", side_effect=RuntimeError("boom")):
             with self.assertRaises(RuntimeError):
-                services._uninstall("weather", None, True)
+                services.uninstall("weather", True)
         self.assertFalse(EgressPurge.objects.exists())
         self.assertTrue(EgressHost.objects.exists())
 
@@ -538,7 +576,7 @@ class JobTests(TestCase):
         with patch("broker.supervisor.delete_app", side_effect=delete_app), \
                 patch("appliances.remove.remove_all"), self.gone():
             with self.assertRaises(RuntimeError):
-                services._uninstall("weather", AppInstall.objects.get(app_id="weather"), True)
+                services.uninstall("weather", True)
             self.assertEqual(ticks, [0])
             self.assertFalse(EgressPurge.objects.exists())  # withdrawn
             self.assertEqual(jobs.retry_purges(), 0)
@@ -546,14 +584,14 @@ class JobTests(TestCase):
 
     def test_a_withdraw_that_fails_is_settled_from_the_install(self):
         # The uninstall failed and couldn't withdraw its request: the same install
-        # is still there, so the waker drops the request without deleting.
+        # is still there (the app manager still has it), so the waker drops the request without deleting.
         from broker.models import AppInstall
 
         AppInstall.objects.create(app_id="weather", runtime="container", port=9301)
         ingest.ingest(envelope([row()]))
         jobs.mark_purge("weather")
-        with self.gone():
-            self.assertEqual(jobs.retry_purges(), 0)
+        with patch("broker.supervisor.get_app", return_value={"id": "weather"}):
+            self.assertEqual(jobs.retry_purges(), 0)  # nothing deleted
         self.assertFalse(EgressPurge.objects.exists())
         self.assertTrue(EgressHost.objects.exists())
 
@@ -591,7 +629,7 @@ class JobTests(TestCase):
         with patch("egress.jobs.mark_purge", side_effect=DatabaseError("db")), \
                 patch("broker.supervisor.delete_app") as delete:
             with self.assertRaises(services.ServiceError):
-                services._uninstall("weather", None, True)
+                services.uninstall("weather", True)
         delete.assert_not_called()
 
 
