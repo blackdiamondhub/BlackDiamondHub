@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import socket
 
 import requests
@@ -18,7 +19,7 @@ from django.utils.cache import patch_vary_headers
 from django.utils.encoding import escape_uri_path, iri_to_uri
 from django.views.decorators.csrf import csrf_exempt
 
-from . import gateway_ops, lifecycle, names, remote, rpc as ops, starting, visitor
+from . import gateway_ops, lifecycle, names, remote, rpc as ops, services, starting, visitor
 from .models import AppInstall, AuditEntry
 from .ratelimit import limiter
 from .tokens import authenticate, bearer
@@ -40,8 +41,14 @@ NAV_NAMES = frozenset({"landing_page", "broker:shell", "broker:shell_path", "hub
 
 # --- RPC -------------------------------------------------------------------------
 
-def _error(code, message, status):
-    return JsonResponse({"ok": False, "error": {"code": code, "message": message}}, status=status)
+def _error(code, message, status, reason=None, entity_name=None):
+    error = {"code": code, "message": message}
+    # A scoped Home Assistant refusal says why, and names the entity.
+    if reason:
+        error["reason"] = reason
+    if entity_name:
+        error["entity_name"] = entity_name
+    return JsonResponse({"ok": False, "error": error}, status=status)
 
 
 def _audit(install_id, op, allowed, detail=""):
@@ -73,6 +80,14 @@ def rpc(request, op):
     fn = ops.OPS.get(op)
     if fn is None:
         return _error("unknown_op", f"no op {op!r}", 404)
+    if install.pending_access:
+        # The new container presents the pending token (on any call: the
+        # SDK's startup hub.brand comes first): settle the swap now, or once
+        # the lease is free. Never fails the call itself.
+        try:
+            install = services.settle_presented(install)
+        except Exception:
+            log.exception("settling %s's access swap failed", install.app_id)
     limit = ops.max_body(op)
     try:
         declared = int(request.META.get("CONTENT_LENGTH") or 0)
@@ -97,11 +112,16 @@ def rpc(request, op):
         result = fn(install, install.grants, payload)
     except ops.OpError as exc:
         if exc.code == "forbidden" or op in ops.AUDITED:
-            detail = f"{exc.code}: {exc}"
-            if op in ops.SECRET_OPS:
-                detail += " " + _summary(op, payload)
+            if op.startswith("ha."):
+                # Validated metadata only: never the exception's text (it can
+                # echo a rejected path, folder, filename or value).
+                detail = f"{exc.code} " + _summary(op, payload, reason=exc.reason)
+            else:
+                detail = f"{exc.code}: {exc}"
+                if op in ops.SECRET_OPS:
+                    detail += " " + _summary(op, payload, reason=exc.reason)
             _audit(install.app_id, op, exc.code != "forbidden", detail)
-        return _error(exc.code, str(exc), exc.status)
+        return _error(exc.code, str(exc), exc.status, exc.reason, exc.entity_name)
     except Exception as exc:
         log.exception("broker op %s for %s failed", op, install.app_id)
         return _error("error", type(exc).__name__, 500)
@@ -110,13 +130,69 @@ def rpc(request, op):
     return JsonResponse({"ok": True, "result": result}, encoder=DjangoJSONEncoder)
 
 
-def _summary(op, payload):
+def _summary(op, payload, reason=None):
     if op in ops.SECRET_OPS:
         name = payload.get("name")
         return json.dumps({"name": name if isinstance(name, str) else None})[:500]
+    if op.startswith("ha."):
+        return _ha_summary(op, payload, reason)
     keys = ("domain", "service", "entity_id", "key", "topic", "patterns", "filename", "message",
             "provider", "name", "mime", "main", "expected_revision", "kind", "speakers", "volume", "night")
-    return json.dumps({k: payload[k] for k in keys if k in payload}, default=str)[:500]
+    out = {k: payload[k] for k in keys if k in payload}
+    return json.dumps(out, default=str)[:500]
+
+
+_ID_RE = re.compile(r"[a-z0-9_]{1,64}(\.[a-z0-9_]{1,128})?")
+
+
+def _ids(value):
+    """Ids as given when they are ids (``switch.x``, ``area_1``, ``all``);
+    anything else only as a count, never its raw text."""
+    if isinstance(value, str):
+        value = [v.strip() for v in value.split(",")]
+    if not isinstance(value, list):
+        return "<invalid>"
+    good = [v for v in value[:20] if isinstance(v, str) and _ID_RE.fullmatch(v)]
+    bad = len(value) - len(good)
+    return good + ([f"<{bad} invalid>"] if bad > 0 else [])
+
+
+def _ha_summary(op, payload, reason):
+    """An HA op's audit detail: where the call was aimed, as validated ids
+    only. Never raw payload text (messages, data), paths, folders or
+    filenames (a rejected one could carry anything), nor URL queries."""
+    from bdh_sdk.ha_scope import POLICY_VERSION
+
+    out = {}
+    for k in ("domain", "service", "instance", "engine_id"):
+        v = payload.get(k)
+        if v is not None:
+            out[k] = v if isinstance(v, str) and _ID_RE.fullmatch(v) else "<invalid>"
+    if isinstance(payload.get("data"), str):
+        out["data_len"] = len(payload["data"])
+    if "entity_id" in payload:
+        out["entity_id"] = _ids(payload["entity_id"]) if payload["entity_id"] is not None else None
+    if isinstance(payload.get("message"), str):
+        out["message_len"] = len(payload["message"])
+    extra = payload.get("extra_data")
+    if op == "ha.call_service" and isinstance(extra, dict):
+        # Every key that can aim a call, so the audit shows where it went.
+        targets = {}
+        for k in ("entity_id", "area_id", "device_id", "floor_id", "label_id", "group_members"):
+            if k in extra:
+                targets[k] = _ids(extra[k])
+        if isinstance(extra.get("target"), dict):
+            targets["target"] = {k: _ids(v) for k, v in list(extra["target"].items())[:6]
+                                 if isinstance(k, str) and _ID_RE.fullmatch(k)}
+        elif "target" in extra:
+            targets["target"] = "<invalid>"
+        if targets:
+            out["targets"] = targets
+        out["data_keys"] = sorted(k for k in extra if isinstance(k, str) and _ID_RE.fullmatch(k))[:20]
+    if reason:
+        out["reason"] = reason if isinstance(reason, str) and _ID_RE.fullmatch(reason) else "<invalid>"
+    out["policy_version"] = POLICY_VERSION
+    return json.dumps(out, default=str)[:500]
 
 
 # --- the hub's pages for container apps --------------------------------------------

@@ -10,7 +10,8 @@ from django.test import TransactionTestCase
 from django.utils import timezone
 
 BEFORE = [("appliances", "0003_install_protect"), ("broker", "0009_settings_pending")]
-AFTER = [("appliances", "0006_remove_confirmed"), ("broker", "0011_admittedbuild")]
+# The deploy migrates the broker to its latest schema: the live models below query every column.
+AFTER = [("appliances", "0006_remove_confirmed"), ("broker", "0017_ha_image_log_since_waiver_path")]
 
 
 def _migrate(targets):

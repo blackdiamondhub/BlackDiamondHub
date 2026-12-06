@@ -1,0 +1,176 @@
+{% extends 'hub_settings/_layout.html' %}
+{% load static broker_tags %}
+
+{% block section %}
+{% include 'hub_settings/_apps_style.html' %}
+<style>
+    /* .hst-card clips (overflow: hidden), which would make the card the sticky
+       container and push the tools 62px down over the first rows. */
+    #hc-form.hst-card { overflow: visible; }
+    .hc-tools { position: sticky; top: 62px; z-index: 5; background: var(--card); padding: 14px 18px 10px; border-bottom: 1px solid var(--line); border-radius: 22px 22px 0 0; }
+    .hc-foot { border-radius: 0 0 22px 22px; }
+    #hc-q::-webkit-search-cancel-button { -webkit-appearance: none; display: none; }
+    .hc-search { display: flex; align-items: center; gap: 8px; }
+    .hc-search .hst-in { flex: 1; width: 100%; }
+    .hc-chips { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+    .hc-chip { min-height: 48px; padding: 0 18px; border-radius: 999px; border: 1px solid var(--line); background: var(--card2); color: var(--mut); font-size: 15px; cursor: pointer; }
+    .hc-chip[aria-pressed="true"] { background: #1d3352; border-color: var(--acc); color: var(--fg); font-weight: 600; }
+    .hc-room { position: sticky; top: calc(62px + var(--hc-tools, 0px)); z-index: 4; display: flex; justify-content: space-between; gap: 12px;
+        padding: 12px 22px 8px; background: var(--card); font-size: 12.5px; letter-spacing: .14em; text-transform: uppercase; color: var(--dim); font-weight: 600; border-bottom: 1px solid rgba(255,255,255,.05); }
+    .hc-room .n { letter-spacing: 0; text-transform: none; font-weight: 500; white-space: nowrap; }
+    .hc-row { display: flex; align-items: flex-start; gap: 14px; min-height: 56px; padding: 10px 22px; cursor: pointer; border-bottom: 1px solid rgba(255,255,255,.04); }
+    .hc-row:hover { background: rgba(91,164,230,.06); }
+    .hc-row input { width: 24px; height: 24px; accent-color: var(--acc); flex: none; margin: 4px 0 0; }
+    .hc-row .lbl { flex: 1; min-width: 0; }
+    .hc-row .lbl b { display: block; font-size: 16px; font-weight: 500; overflow-wrap: break-word; }
+    .hc-row .lbl small { display: block; color: var(--mut); font-size: 13.5px; margin-top: 2px; overflow-wrap: break-word; }
+    .hc-row.hc-mark { box-shadow: inset 3px 0 0 #ffc94d; background: rgba(255,201,77,.08); }
+    .hc-row .warn { color: #fcd34d; }
+    .hc-empty { padding: 18px 22px; color: var(--mut); }
+    .hc-foot { padding: 14px 22px; color: var(--dim); font-size: 13px; display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+    .hc-foot .sp { flex: 1; }
+    [hidden] { display: none !important; }
+    /* One Save at a time: the bar's while it shows. */
+    body:has(.hst-dirty.on) .hst-choose-save { display: none; }
+    @media (max-width: 760px) {
+        .hc-foot .hst-btn { width: 100%; }
+    }
+</style>
+<div class="hst-head ap-mhead">
+    <a class="hst-btn ghost ap-back" href="{{ manage_url }}#ha" aria-label="Back to {{ name }}"><i class="fas fa-chevron-left" aria-hidden="true"></i></a>
+    {% include 'hub_settings/_app_icon.html' with src=icon lg=1 %}
+    <div class="ap-title">
+        <h2>{{ title }}</h2>
+        <p>{{ sub }}{% if where %} · {{ where }}{% endif %}</p>
+    </div>
+</div>
+{% include 'hub_settings/_apps_messages.html' %}
+{% if items.seeded %}<div class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> Chosen for you from what {{ name }} used before. Check them, then tap Save.</div>{% endif %}
+{% if items.missing_seeds %}<div class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ name }} used to list these, but Home Assistant doesn't have them: {{ items.missing_seeds|join:", " }}.</div>{% endif %}
+{% if not items.names_ok %}<div class="hst-note warn" role="status"><i class="fas fa-circle-exclamation" aria-hidden="true"></i> {{ ha_note }}</div>{% endif %}
+<form method="post" id="hc-form" class="hst-card"{% if items.seeded and items.names_ok %} data-save-ready{% endif %}>{% csrf_token %}
+    {% if not items.flat %}
+    <div class="hc-tools" id="hc-tools">
+        <div class="hc-search">
+            <label class="visually-hidden" for="hc-q">Search {{ plural }} or rooms</label>
+            <input class="hst-in" type="search" id="hc-q" data-clean name="q" placeholder="Search {{ plural }} or rooms" value="{{ q }}" autocomplete="off">
+            <button type="button" class="hst-btn ghost" id="hc-clear" aria-label="Clear search"{% if not q %} hidden{% endif %}><i class="fas fa-xmark" aria-hidden="true"></i></button>
+        </div>
+        <div class="hc-chips" role="group" aria-label="Show">
+            <button type="button" class="hc-chip" data-show="chosen" aria-pressed="{% if start_all or q %}false{% else %}true{% endif %}">Chosen <span data-n="chosen">{{ items.chosen }}</span></button>
+            <button type="button" class="hc-chip" data-show="all" aria-pressed="{% if start_all or q %}true{% else %}false{% endif %}">All <span>{{ items.total }}</span></button>
+        </div>
+    </div>
+    {% endif %}
+    <div id="hc-list">
+    {% for g in items.groups %}
+    <div class="hc-group" data-room="{{ g.room }}">
+        {% if g.room %}<div class="hc-room"><span>{{ g.room }}</span><span class="n"><span data-on>0</span> of {{ g.rows|length }}</span></div>{% endif %}
+        {% for r in g.rows %}
+        <label class="hc-row{% if r.id == mark %} hc-mark{% endif %}" data-s="{{ r.search }}" data-name="{{ r.name }}" data-heat="{{ r.heat|yesno:'1,' }}" data-out="{{ r.outdoor|yesno:'1,' }}" data-outheat="{{ r.outdoor_heat|yesno:'1,' }}" title="{{ r.id }}">
+            <input type="checkbox" name="pick" value="{{ r.id }}"{% if r.on %} checked{% endif %}{% if not items.names_ok %} disabled{% endif %}>
+            <div class="lbl"><b>{{ r.label }}</b>
+                {% if not r.found %}<small><i class="fas fa-circle-info" aria-hidden="true"></i> Home Assistant doesn't have this any more.</small>
+                {% else %}<small>{{ r.second }}{% if r.last %} · Last used {{ r.last }}{% endif %}</small>{% endif %}
+                {% if r.heat %}<small class="warn"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Heating</small>{% endif %}
+            </div>
+        </label>
+        {% endfor %}
+    </div>
+    {% empty %}
+    <p class="hc-empty">{% if items.names_ok %}Home Assistant has no {{ plural }}.{% else %}None chosen yet.{% endif %}</p>
+    {% endfor %}
+    </div>
+    <div class="hc-empty" id="hc-none" hidden><span></span> <button type="button" class="hst-btn ghost" id="hc-none-clear">Clear search</button></div>
+    {# Nothing can be checked against Home Assistant while it's silent: no Save (the POST refuses too). #}
+    <div class="hc-foot"><span class="sp">{{ tz_note }}</span>{% if items.names_ok %}<button class="hst-btn hst-choose-save" type="submit" data-save>Save</button>{% endif %}</div>
+</form>
+<script>
+(function () {
+    var form = document.getElementById('hc-form'), list = document.getElementById('hc-list');
+    var q = document.getElementById('hc-q'), clear = document.getElementById('hc-clear');
+    var none = document.getElementById('hc-none'), tools = document.getElementById('hc-tools');
+    var PLURAL = '{{ plural|escapejs }}';
+    var rows = Array.prototype.slice.call(list.querySelectorAll('.hc-row'));
+    var start = {};
+    rows.forEach(function (r) { var b = r.querySelector('input'); start[b.value] = b.checked; });
+    var show = 'all', shown = {};
+    var chips = document.querySelectorAll('.hc-chip');
+    chips.forEach(function (c) { if (c.getAttribute('aria-pressed') === 'true') show = c.dataset.show; });
+    function fold(t) { return (t || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase(); }
+    function counts() {
+        var n = 0;
+        list.querySelectorAll('.hc-group').forEach(function (g) {
+            var on = g.querySelectorAll('input:checked').length; n += on;
+            var el = g.querySelector('[data-on]'); if (el) el.textContent = on;
+        });
+        var c = document.querySelector('[data-n="chosen"]'); if (c) c.textContent = n;
+    }
+    // A row unticked under Chosen stays until the filter changes (nothing jumps under the finger).
+    function filter() {
+        var term = q ? fold(q.value.trim()) : '', any = false;
+        if (clear) clear.hidden = !term;
+        rows.forEach(function (r) {
+            var box = r.querySelector('input');
+            var ok = (!term || r.dataset.s.indexOf(term) >= 0) && (show === 'all' || box.checked);
+            r.hidden = !ok; shown[box.value] = ok; any = any || ok;
+        });
+        list.querySelectorAll('.hc-group').forEach(function (g) {
+            g.hidden = !g.querySelector('.hc-row:not([hidden])');
+        });
+        none.hidden = any || !rows.length;
+        if (!any && rows.length) {
+            none.querySelector('span').textContent = term ? 'No ' + PLURAL + ' match \u201c' + q.value.trim() + '\u201d.' : 'None chosen yet.';
+            document.getElementById('hc-none-clear').hidden = !term;
+        }
+    }
+    function names(list) {
+        if (list.length <= 2) return list.join(' and ');
+        return list.slice(0, 2).join(', ') + ' and ' + (list.length - 2) + ' more';
+    }
+    // The save bar says what changes: "Adds 2, removes 1", naming heating and outdoor adds.
+    function summary() {
+        var add = 0, rem = 0, risky = [];
+        rows.forEach(function (r) {
+            var b = r.querySelector('input');
+            if (b.checked && !start[b.value]) {
+                add++;
+                if (r.dataset.outheat) risky.push(r.dataset.name + ' (outdoor heating)');
+                else if (r.dataset.heat) risky.push(r.dataset.name + ' (heating)');
+                else if (r.dataset.out) risky.push(r.dataset.name + ' (outdoor)');
+            }
+            if (!b.checked && start[b.value]) rem++;
+        });
+        var bar = document.querySelector('#hst-dirty span');
+        if (!bar) return;
+        var parts = [];
+        if (risky.length) parts.push('Adds ' + names(risky) + (add > risky.length ? ' and ' + (add - risky.length) + ' other' + (add - risky.length > 1 ? 's' : '') : ''));
+        else if (add) parts.push('Adds ' + add);
+        if (rem) parts.push('removes ' + rem);
+        var text = parts.join(', ');
+        bar.textContent = text ? text.charAt(0).toUpperCase() + text.slice(1) : 'Unsaved changes';
+    }
+    form.addEventListener('change', function () { counts(); summary(); });
+    if (q) q.addEventListener('input', filter);
+    function clearSearch() { if (!q) return; q.value = ''; filter(); q.focus(); }
+    if (clear) clear.addEventListener('click', clearSearch);
+    document.getElementById('hc-none-clear').addEventListener('click', clearSearch);
+    chips.forEach(function (c) {
+        c.addEventListener('click', function () {
+            show = c.dataset.show;
+            chips.forEach(function (o) { o.setAttribute('aria-pressed', o === c ? 'true' : 'false'); });
+            filter();
+        });
+    });
+    if (tools) {
+        var setTop = function () { document.documentElement.style.setProperty('--hc-tools', tools.offsetHeight + 'px'); };
+        setTop(); window.addEventListener('resize', setTop);
+    }
+    // The search box is not a choice: Enter in it doesn't save.
+    if (q) q.addEventListener('keydown', function (e) { if (e.key === 'Enter') e.preventDefault(); });
+    counts(); filter(); summary();
+    var mark = list.querySelector('.hc-row.hc-mark');
+    if (mark) mark.scrollIntoView({ block: 'center' });
+})();
+</script>
+{% endblock %}

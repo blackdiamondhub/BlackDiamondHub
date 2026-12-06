@@ -111,6 +111,9 @@
     }
     .hst-tog input:checked + span { background: var(--acc); }
     .hst-tog input:checked + span::after { transform: translateX(24px); }
+    /* Mixed (some of a grouped line): knob in the middle, half lit. */
+    .hst-tog input:indeterminate + span { background: linear-gradient(90deg, var(--acc) 50%, #2b3d5c 50%); }
+    .hst-tog input:indeterminate + span::after { transform: translateX(12px); }
     .hst-tog input:focus-visible + span { outline: 2px solid var(--acc2); outline-offset: 2px; }
     .hst-row.multi { flex-wrap: wrap; }
     /* A block that takes its row's full width, under the label (multi, text and the site-facts note). */
@@ -154,6 +157,9 @@
     }
     .hst-reset:hover { color: var(--acc2); }
     .hst-note { padding: 12px 18px; border-radius: 14px; margin-bottom: 16px; font-size: 14.5px; }
+/* A note can be a link (e.g. "Limits ... are off" on Apps): as an inline <a>
+   its padding overlapped the next card and its margin did nothing. */
+a.hst-note { display: block; text-decoration: none; }
     .hst-note.ok { background: rgba(127,216,164,.10); color: var(--ok); }
     .hst-note.bad { background: rgba(255,154,154,.10); color: var(--red); }
     /* Done, but not all of it, or not known: amber. Red is only for "not done". */
@@ -182,6 +188,10 @@
     /* While the bar is up, leave room under the last row so it can scroll clear (bar ~70px + 18px gap). */
     body.hst-dirty-up .hst { padding-bottom: 112px; }
     .hst-dirty span { color: var(--mut); margin-right: 6px; }
+    /* Notes and the save bar never bleed or cover (UI rule 41): a note inside a card
+       keeps the card's inset, and the page leaves room under the bar while it shows. */
+    .hst-card > .hst-note { margin: 16px 22px 0; }
+    body:has(.hst-dirty.on) .hst-main { padding-bottom: 104px; }
     .hst-modal { position: fixed; inset: 0; z-index: 1080; display: none; place-items: center; background: rgba(0,0,0,.6); }
     .hst-modal.on { display: grid; }
     .hst-modal .box { width: min(440px, 92vw); padding: 26px 26px 20px; border-radius: 22px; background: var(--card2);
@@ -207,6 +217,11 @@
         .hst-nav.folds:not(.open) .hst-nav-list { display: none; }
         .hst-in.txt { width: 100%; }
         .hst-in.area { min-height: 128px; }
+        body:has(.hst-dirty.on) .hst-main { padding-bottom: 150px; }
+        .hst-dirty { left: 12px; right: 12px; bottom: 12px; transform: translateY(140%); flex-wrap: wrap; gap: 10px; padding: 12px 14px; }
+        .hst-dirty.on { transform: none; }
+        .hst-dirty > span { flex: 1 0 100%; margin: 0; }
+        .hst-dirty .hst-btn { flex: 1 1 0; }
     }
 </style>
 {% endblock %}
@@ -327,10 +342,13 @@
             }
             var start = state();
             var always = form.hasAttribute('data-dirty');
+            // data-save-ready: what's shown isn't saved yet (e.g. a list chosen for the admin), so
+            // Save works from the start, but nothing was changed here: no bar, no leave guard.
+            var ready = form.hasAttribute('data-save-ready');
             var entry = { form: form, btn: btn, dirty: function () { return always || state() !== start; } };
             tracked.push(entry);
             // A form that is busy (aria-busy, e.g. a Delete on its way) can't be saved meanwhile.
-            function check() { btn.disabled = !entry.dirty() || form.getAttribute('aria-busy') === 'true'; refresh(); }
+            function check() { btn.disabled = !(ready || entry.dirty()) || form.getAttribute('aria-busy') === 'true'; refresh(); }
             form.addEventListener('input', check);
             form.addEventListener('change', check);
             new MutationObserver(check).observe(form, {

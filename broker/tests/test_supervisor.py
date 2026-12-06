@@ -1,10 +1,13 @@
 """Container apps: the supervisor client, the catalog, install/upgrade/uninstall
 and keeping apps running from the proxy."""
 import asyncio
+import contextlib
+import hashlib
 import io
 import json
 import os
 import tempfile
+import threading
 import time
 from unittest.mock import patch
 
@@ -25,7 +28,9 @@ SUPERVISOR = {"BDH_SUPERVISOR_SOCKET": "/run/test.sock", "BDH_SUPERVISOR_TOKEN":
 
 
 def version(v="1.0.0", **kw):
-    out = {"version": v, "kind": "image", "image": f"ghcr.io/blackdiamondhub/bdh-app-hello@sha256:{'0' * 64}",
+    # Each version is its own build (as in the real catalog): its own digest.
+    digest = hashlib.sha256(v.encode()).hexdigest()
+    out = {"version": v, "kind": "image", "image": f"ghcr.io/blackdiamondhub/bdh-app-hello@sha256:{digest}",
            "wheel_url": f"https://x/app-{v}.whl", "sha256": "0" * 64, "hub_api": 2, "requires_sdk": "", "permissions": ["alerts"], "network": "none", "lifecycle": "on_demand",
            "memory_mb": 128, "companions": [], "provides": [], "changelog": ""}
     out.update(kw)
@@ -48,38 +53,100 @@ class FakeSupervisor:
         self.leftovers = []
         # DELETE /data/{id}: (status, body) to answer, default 200 deleting the listed volumes.
         self.data_reply = None
+        # A supervisor that reports the running token's id (token_id), and
+        # the image it runs per version (None: a digest made from the version).
+        self.token_ids = False
+        self.image_for = None
+        # The catalog's current image for the installed version (None: not
+        # reported, as an older supervisor).
+        self.catalog_image_for = None
+        # Lifecycle every view reports, the holds set (app_id, key) -> body,
+        # and a hook run on POST /apps/{id}/start (a container starting).
+        self.lifecycle = "on_demand"
+        self.holds = {}
+        self.on_start = None
+        # The container's own evidence (one inspection): whether it runs,
+        # the image it runs and the fingerprint of the token in its env.
+        # ``evidence`` False: a supervisor too old to report it.
+        self.evidence = True
+        self.running = True
+        self.container_image_for = None  # None: the image the record names
+        self.container_token = None      # None: the token the record names
+        self.pinned = False
+        # A supervisor (or the Docker daemon behind it) that hangs: GET
+        # /apps/{id} waits on ``release`` while ``hang`` is set.
+        self.hang = False
+        self.release = threading.Event()
+        # Called with every request first (a test's own hang or fault).
+        self.before = None
 
     def view(self, app_id):
         rec = self.apps[app_id]
-        return {"app_id": app_id, "status": self.status, "desired": "running", "installed_version": rec["version"],
+        extra = {}
+        if self.token_ids and rec.get("token"):
+            import hashlib
+
+            extra["token_id"] = hashlib.sha256(rec["token"].encode()).hexdigest()[:16]
+        image = (self.image_for(app_id, rec["version"]) if self.image_for
+                 else f"ghcr.io/blackdiamondhub/bdh-app-{app_id}@sha256:{rec['version']}")
+        if self.catalog_image_for is not None:
+            extra["catalog_image"] = self.catalog_image_for(app_id, rec["version"]) or ""
+        if self.evidence:
+            import hashlib
+
+            token = self.container_token if self.container_token is not None else rec.get("token") or ""
+            extra.update(running=self.running, pinned=self.pinned,
+                         container_image=(self.container_image_for(app_id, rec["version"])
+                                          if self.container_image_for else image),
+                         container_token_id=hashlib.sha256(token.encode()).hexdigest()[:16] if token else None)
+        return {**extra, "app_id": app_id, "status": self.status, "desired": "running", "installed_version": rec["version"],
                 "error": "boom" if self.status == "failed" else "", "network": rec["network"],
-                "lifecycle": "on_demand", "memory_mb": 128, "upstream": f"http://10.213.{rec['slot']}.2:8000",
-                "image": f"ghcr.io/blackdiamondhub/bdh-app-{app_id}@sha256:{rec['version']}"}
+                "lifecycle": self.lifecycle, "memory_mb": 128, "upstream": f"http://10.213.{rec['slot']}.2:8000",
+                "image": image}
+
+    def list_view(self, app_id):
+        return {k: v for k, v in self.view(app_id).items() if k not in LIST_OMITS}
 
     def __call__(self, request):
         self.requests.append(request)
+        if self.before is not None:
+            self.before(request)
         if request.headers.get("authorization") != "Bearer " + "t" * 64:
             return httpx.Response(401, json={"detail": "bad token"})
         path, method = request.url.path, request.method
         if path == "/healthz":
-            return httpx.Response(200, json={"ok": True, "prepared": True, "hub_api": 2, "apps": len(self.apps)})
+            body = {"ok": True, "prepared": True, "hub_api": 2, "apps": len(self.apps)}
+            if self.evidence:
+                body["container_evidence"] = True
+            return httpx.Response(200, json=body)
         if path == "/apps":
-            return httpx.Response(200, json={"apps": [self.view(a) for a in self.apps]})
+            # Like the real one: the list inspects no container.
+            return httpx.Response(200, json={"apps": [self.list_view(a) for a in self.apps]})
+        if self.hang and method == "GET" and path.startswith("/apps/"):
+            self.release.wait(10)
         parts = path.strip("/").split("/")
         if parts[0] == "data":
             return self.data(request, parts)
         app_id = parts[1]
-        if method == "PUT":
+        if method == "PUT" and len(parts) == 2:
             body = json.loads(request.content)
             self.apps[app_id] = body
             return httpx.Response(202, json=self.view(app_id))
         if app_id not in self.apps:
             return httpx.Response(404, json={"error": "app_not_found", "app": app_id, "detail": f"unknown app {app_id}"})
+        if len(parts) == 4 and parts[2] == "holds":
+            if method == "PUT":
+                self.holds[(app_id, parts[3])] = json.loads(request.content)
+            else:
+                self.holds.pop((app_id, parts[3]), None)
+            return httpx.Response(200, json={"ok": True})
         if method == "DELETE":
             del self.apps[app_id]
             return httpx.Response(200, json={"deleted": app_id,
                                              "purged_data": request.url.params["purge_data"] == "true"})
         if len(parts) == 3 and parts[2] == "start":
+            if self.on_start:
+                self.on_start(app_id)
             return httpx.Response(200, json={**self.view(app_id), "healthy": True})
         if len(parts) == 3 and parts[2] == "logs":
             return httpx.Response(200, text="line1\nline2\n")
@@ -104,12 +171,34 @@ class FakeSupervisor:
         return httpx.Response(405, json={"detail": "Method Not Allowed"})
 
 
+# What GET /apps leaves out of each app (no container is inspected for it).
+LIST_OMITS = frozenset({"running", "container_image", "container_token_id", "container_status"})
+
+
 def leftover(app_id="hello", generation="a" * 32, state="not_installed", snapshot=True):
     """A row of the supervisor's GET /data."""
     volumes = [{"name": f"bdh-app-{app_id}-data", "role": "data"}]
     if snapshot:
         volumes.append({"name": f"bdh-app-{app_id}-data-snap", "role": "snapshot"})
     return {"app_id": app_id, "generation": generation, "state": state, "volumes": volumes}
+
+
+@contextlib.contextmanager
+def supervisor_down_for(app_id, seconds):
+    """The supervisor stops answering (a Watchtower restart, a crash) and
+    the hub's last good view of ``app_id`` is ``seconds`` old. On the way
+    out it answers again at once (no outage backoff left over)."""
+    supervisor.forget_views()
+    supervisor.running_view(app_id)
+    with supervisor._fence_lock:
+        when, view = supervisor._views[app_id]
+        supervisor._views[app_id] = (when - seconds, view)
+    try:
+        with patch.object(supervisor, "get_app_bounded", side_effect=supervisor.SupervisorUnavailable("down")):
+            yield
+    finally:
+        with supervisor._fence_lock:
+            supervisor._outage_until = 0.0
 
 
 class SupervisorMixin:
@@ -380,16 +469,17 @@ class ServiceTests(SupervisorMixin, CatalogTestCase, TestCase):
 
     def test_update_that_widens_needs_reapproval(self):
         self.install(version())
-        self.served = catalog_data(version("2.0.0", permissions=["alerts", "ha.call:light.turn_on"],
+        lamp = "ha.call:light.turn_on@light.kitchen"
+        self.served = catalog_data(version("2.0.0", permissions=["alerts", lamp],
                                            network="outbound"), version())
         catalog.refresh(force=True)
         with self.assertRaises(services.ReapprovalRequired) as ctx:
             services.install("hello")
-        self.assertEqual(ctx.exception.widened, {"permissions": ["ha.call:light.turn_on"], "network": "outbound"})
+        self.assertEqual(ctx.exception.widened, {"permissions": [lamp], "network": "outbound"})
         self.assertEqual(AppInstall.objects.get().version, "1.0.0")
         record = services.install("hello", approve=True)
         self.assertEqual((record.version, record.approved_network), ("2.0.0", "outbound"))
-        self.assertEqual(record.granted_permissions, ["alerts", "ha.call:light.turn_on"])
+        self.assertEqual(record.granted_permissions, ["alerts", lamp])
 
     def test_update_that_asks_for_less_needs_no_approval(self):
         self.install(version(permissions=["alerts", "x"]))

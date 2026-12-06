@@ -1520,7 +1520,7 @@ class AppliedUpdateNotRestoredTests(PairedTestCase):
         """The old order: the source put back on every request error, applied or not."""
         with patch.object(services, "_source_stays",
                           lambda exc, op, app_id: services._not_taken(exc, op, app_id) or True), \
-                patch.object(services, "_undo_mint", lambda record, before: None):
+                patch.object(services, "_undo_mint", lambda record, before, **kw: None):
             self.updated_reply_lost()
         self.assertEqual(self.row().version, "1.0.0")  # the bug: the row names A while B runs
         AppLease.objects.all().delete()

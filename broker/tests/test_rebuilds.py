@@ -135,6 +135,8 @@ class NewSupervisor(FakeSupervisor):
             body = {"ok": True, "prepared": True, "hub_api": 2, "apps": len(self.apps)}
             if self.flag:
                 body["rebuild_window"] = self.flag
+            if self.evidence:
+                body["container_evidence"] = True
             if self.dispatch_flag:
                 body["dispatch"] = self.dispatch_flag
             return httpx.Response(200, json=body)
@@ -874,6 +876,7 @@ class OwnedSettingsTests(RebuildTestCase):
             services.rotate_token("hello")
         self.assertEqual(str(ctx.exception), asleep)
         self.sup.state["hello"].pop("running")  # no state in the reply: unknown
+        self.sup.evidence = False
         with self.assertRaises(services.TokenChangePending) as ctx:
             services.rotate_token("hello")
         self.assertEqual(str(ctx.exception), asleep)
