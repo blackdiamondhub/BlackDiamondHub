@@ -4,7 +4,8 @@ from datetime import timedelta
 from django.utils import timezone
 
 from broker.tests.base import make_install, manifest
-from appliances.models import Appliance, Mapping
+from appliances import bindings
+from appliances.models import Appliance, Mapping  # noqa: F401  (re-exported for the tests)
 
 TYPE = "water_heater/1"
 
@@ -29,7 +30,17 @@ def connector_install(app_id="econet", grants=None):
 
 
 def appliance(install, key="heater", name="Water heater"):
-    return Appliance.objects.create(key=key, install=install, type=TYPE, name=name)
+    """An appliance read by ``install`` (an active ``added`` binding, as the Connectors page makes)."""
+    return bindings.create_appliance(key, install, TYPE, name)
+
+
+def mapping_stamp(key, spec=SPEC):
+    """The mapping form's hidden `stamp` as the page would render it now, built from the connector's
+    ``spec`` (a POST without it, or against another spec, is refused)."""
+    from appliances.views import _mapping_stamp
+
+    a = Appliance.objects.get(key=key)
+    return _mapping_stamp(a, spec if bindings.active(a) is not None else None)
 
 
 def approved_mapping(appliance, host="192.168.10.28", ha_instance="ha", **kw):
@@ -50,3 +61,43 @@ def signal(code, family, severity, active=True, text=None, explains=(), howto=No
     return {"code": code, "family": family, "severity": severity, "active": active,
             "text": text if text is not None else f"{code} reported", "guest_text": "", "howto": howto,
             "facts": {}, "explains": list(explains)}
+
+
+def supervisor_runs_admitted(test, spec=SPEC, answer_mapping=True):
+    """For a container connector in a test with no supervisor: the supervisor (``remote.live_image``)
+    runs whatever build the hub admitted, and ``connector.mapping`` answers ``spec`` as a dispatch through
+    it would, recording who answered (that build and the install's current token), so the commits that
+    check it (connect, reconnect, a mapping save) see a real answer. Returns the mapping mock (None with
+    `answer_mapping=False`, for tests of `connector.mapping` itself)."""
+    from unittest import mock
+
+    from bdh_sdk import appliances as ap
+
+    from appliances import connector
+    from broker import remote, tokens
+    from broker.models import AppInstall
+
+    def live(install, fresh=False):
+        row = AppInstall.objects.filter(pk=getattr(install, "pk", install)).first()
+        return (row.admitted_image or None) if row is not None else None
+
+    def answer(install, image=connector.ANY):
+        row = AppInstall.objects.get(pk=install.pk)
+        if row.runtime == AppInstall.CONTAINER:
+            connector._record((row.admitted_image, tokens.fingerprint(tokens.token_for(row))))
+        return ap.MappingSpec.from_dict(spec)
+
+    patcher = mock.patch.object(remote, "live_image", side_effect=live)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    # A manifest this test stores as verified (`manifest_image`) was verified against the build that runs.
+    patcher = mock.patch.object(remote, "running_image", side_effect=lambda install: (
+        (AppInstall.objects.get(pk=install.pk).manifest_image or None) if install.is_container else ""))
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    if not answer_mapping:
+        return None
+    patcher = mock.patch("appliances.connector.mapping", side_effect=answer)
+    asked = patcher.start()
+    test.addCleanup(patcher.stop)
+    return asked

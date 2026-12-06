@@ -5,7 +5,7 @@ import time
 from datetime import datetime
 from urllib.parse import urlencode
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 import requests
 from django.http import Http404, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
@@ -14,6 +14,7 @@ from django.utils import timezone
 from django.views.decorators.debug import sensitive_post_parameters
 from django.views.decorators.http import require_POST
 
+from appliance_history.store import FenceUnavailable
 from bdh_sdk import appliances as ap
 from broker.models import AppInstall
 from hub_settings.views import _render, staff_page
@@ -97,8 +98,19 @@ def _card(appliance, now):
         level = ap.CRITICAL
     for i in alerts:
         i.icon = ICONS.get(i.severity, "check")
+    connected = getattr(appliance, "connected", True)
+    removing = appliance.remove_requested_at is not None
+    since = ""
+    if not connected and not removing:
+        from . import bindings
+
+        ended = bindings.last(appliance)
+        since = when(ended.until) if ended is not None and ended.until else ""
     return {
         "appliance": appliance,
+        "no_connector": not connected and not removing,
+        "removing": removing,
+        "no_connector_since": since,
         "verdict": appliance.verdict,
         "level": level,
         "icon": ICONS.get(level, "unknown"),
@@ -116,19 +128,77 @@ def _card(appliance, now):
         "source": (mapping.source if mapping else "") or "",
         "error": mapping.last_error if mapping else "",
         "identity": identity.header(appliance),
+    } | (_loose_card(appliance) if (not connected or removing) else {})
+
+
+def _loose_card(appliance):
+    """No connector reads it, or it is being removed: no verdict colours, alerts, "checked" or "via"
+    (UX spec E, E2). Readings stay, with their ages."""
+    from . import bindings
+
+    removing = appliance.remove_requested_at is not None
+    return {
+        "level": "loose", "icon": "unplug", "maintenance": [], "alerts": [], "checked": "", "source": "",
+        "error": "", "deliveries": [],
+        "verdict_label": "Being removed" if removing else "No connector",
+        "loose_head": ("Being removed. The hub keeps trying." if removing
+                       else "Nothing is reading it. Readings and history are kept."),
+        "connect_url": ("" if removing or not bindings.candidates(appliance)
+                        else reverse("appliances_connect", args=[appliance.key])),
     }
 
 
 @staff_page
 def appliances_page(request):
+    from . import bindings
+
     now = timezone.now()
-    appliances = Appliance.objects.select_related("install", "mapping").prefetch_related("values")
+    appliances = (Appliance.objects.annotate(connected=bindings.ACTIVE).select_related("mapping")
+                  .prefetch_related("values"))
+    cards = [_card(a, now) for a in appliances]
+    loose = [c["appliance"].name for c in cards if c["no_connector"]]
     return render(request, "appliances/appliances.html", {
-        "cards": [_card(a, now) for a in appliances],
+        "cards": cards,
+        "no_connector_note": no_connector_note(loose),
         "hub_alerts": list(Incident.objects.filter(appliance__isnull=True, family=rules.HISTORY,
                                                    state__in=LIVE_STATES).order_by("-opened_at")),
         "acked": request.GET.get("acked") == "1",
     })
+
+
+def names_text(names, most=3):
+    """"A", "A and B", "A, B and C", "A, B, C and 2 more"."""
+    names = list(names)
+    if len(names) > most:
+        return f"{', '.join(names[:most])} and {len(names) - most} more"
+    if len(names) <= 1:
+        return "".join(names)
+    return f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def no_connector_note(names):
+    """The /appliances/ note for appliances no connector reads (UX spec E)."""
+    if not names:
+        return ""
+    if len(names) == 1:
+        return f"{names[0]} has no connector."
+    return f"{len(names)} appliances have no connector: {names_text(names)}."
+
+
+def when(dt, now=None):
+    """``dt`` for people: "Today, 2:05 PM", "Yesterday, 6:15 PM", "Mon, Nov 30, 9:00 AM" (hub time)."""
+    if dt is None:
+        return ""
+    tz = rules._local_tz()
+    local = timezone.localtime(dt, tz)
+    today = timezone.localtime(now or timezone.now(), tz).date()
+    clock = f"{local.hour % 12 or 12}:{local.minute:02d} {'AM' if local.hour < 12 else 'PM'}"
+    days = (today - local.date()).days
+    if days == 0:
+        return f"Today, {clock}"
+    if days == 1:
+        return f"Yesterday, {clock}"
+    return f"{local:%a}, {local:%b} {local.day}, {clock}"
 
 
 def _howto_url(pk):
@@ -179,6 +249,14 @@ def _types(install):
     return [t for t in (install.manifest or {}).get("appliance_types") or () if isinstance(t, str)]
 
 
+def _known_type(type_id):
+    try:
+        ap.get_type(type_id)
+    except ValueError:
+        return False
+    return True
+
+
 def _type_title(type_id):
     try:
         return ap.get_type(type_id).title
@@ -199,23 +277,97 @@ def _status(appliance):
     return f"Mapped (version {mapping.version})"
 
 
+def _app_label(install=None, app_id=""):
+    if install is not None:
+        return _install_name(install)
+    from broker.names import app_name
+
+    return app_name(app_id)
+
+
+def _was_read_by(binding, now=None):
+    """"Was read by Rheem Water Heater until Today, 2:05 PM[, when an update changed its publisher]"."""
+    if binding is None or binding.until is None:
+        return ""
+    from .models import Binding
+
+    text = f"Was read by {_app_label(binding.install, binding.app_id)} until {when(binding.until, now)}"
+    if binding.ended == Binding.PUBLISHER_CHANGED:
+        text += ", when an update changed its publisher"
+    return text
+
+
+def _loose_rows(now):
+    """The "No connector" card: appliances no connector reads, with being-removed ones last."""
+    from . import bindings, remove
+
+    rows = []
+    for a in Appliance.objects.unbound().select_related("mapping").order_by("remove_requested_at", "name", "key"):
+        removing = a.remove_requested_at is not None
+        cands = [] if removing else bindings.candidates(a)
+        failed = remove.last_failure(a) if removing else ""
+        rows.append({
+            "appliance": a, "type_title": _type_title(a.type), "removing": removing,
+            "was": "" if removing else _was_read_by(bindings.last(a), now),
+            "connect": bool(cands),
+            "noun": _type_title(a.type).lower(),
+            "removing_text": ("Still being removed: the history database didn't answer. The hub tries again by itself."
+                              if failed == remove.HISTORY_FAILED
+                              else "Still being removed. The hub tries again by itself."),
+        })
+    return rows
+
+
+FLASH = "appliances_flash"
+RETRY_REASONS = {"history": "the history database didn't answer", "other": "something on the hub failed"}
+
+
+def _flash(request, **what):
+    """A note for the next Connectors page, kept on the server (never text from the URL): names are
+    looked up here, when the redirect is made."""
+    request.session[FLASH] = {k: str(v)[:80] for k, v in what.items()}
+
+
+def _notes(request):
+    """The Connectors page's one-off notes. Text from the session (set by this hub) or built here from
+    an appliance that is still being removed; the URL carries only a reason key and an appliance key."""
+    q = request.GET
+    flash = request.session.pop(FLASH, None) or {}
+    out = {"removed": flash.get("removed", ""), "connected": flash.get("connected", ""), "gone": flash.get("gone", ""),
+           "connected_to": flash.get("to", ""), "remove_failed": q.get("remove_failed") == "1",
+           "remove_partial": "", "retry_failed": "", "retry_reason": ""}
+    key, ident = q.get("key", ""), q.get("id", "")
+    removing = (Appliance.objects.filter(key=key, pk=int(ident), remove_requested_at__isnull=False)
+                .values_list("name", flat=True).first() if key and ident.isdigit() else None)
+    if removing:
+        if q.get("partial") == "1":
+            out["remove_partial"] = removing
+        reason = RETRY_REASONS.get(q.get("retry", ""))
+        if reason:
+            out["retry_failed"], out["retry_reason"] = removing, reason
+    return out
+
+
 @staff_page
 def connectors(request, errors=None, form=None, status=200):
+    from . import bindings
+
+    now = timezone.now()
     rows = []
     for install in _connector_installs():
         types = _types(install)
-        rows.append({
-            "install": install, "name": _install_name(install), "types": [(t, _type_title(t)) for t in types],
-            "appliances": [{"appliance": a, "status": _status(a), "type_title": _type_title(a.type),
-                            "approved": bool(getattr(a, "mapping", None) and a.mapping.approved)}
-                           for a in install.appliances.select_related("mapping")],
-        })
+        items = []
+        for a in bindings.bound_to(install).select_related("mapping"):
+            items.append({"appliance": a, "status": _status(a), "type_title": _type_title(a.type),
+                          "approved": bool(getattr(a, "mapping", None) and a.mapping.approved),
+                          "change": bool(bindings.candidates(a))})
+        rows.append({"install": install, "name": _install_name(install), "types": [(t, _type_title(t)) for t in types],
+                     "appliances": items})
     form = form or {}
-    return _render(request, "appliances/connectors.html", "connectors", rows=rows,
-                   errors_for=(errors or {}).get(form.get("app_id"), {}), form=form, created=request.GET.get("created", ""),
-                   deleted=request.GET.get("deleted") == "1", removed=request.GET.get("removed", "")[:80],
-                   remove_failed=request.GET.get("remove_failed") == "1",
-                   status=status)
+    q = request.GET
+    return _render(request, "appliances/connectors.html", "connectors", rows=rows, loose=_loose_rows(now),
+                   errors_for=(errors or {}).get(form.get("app_id"), {}), form=form, created=q.get("created", ""),
+                   deleted=q.get("deleted") == "1", status=status, **_notes(request))
 
 
 def _key_from(name):
@@ -226,7 +378,15 @@ def _key_from(name):
 @staff_page
 @require_POST
 def appliance_new(request, app_id):
-    install = get_object_or_404(AppInstall, app_id=app_id)
+    from . import bindings
+
+    install = AppInstall.objects.filter(app_id=app_id).first()
+    if install is None:  # uninstalled since the page was shown: a note, not a 404
+        from broker import names
+
+        # Only a name the hub knows (its catalog), never text from the URL.
+        _flash(request, gone=names._clean(names._catalog_app(app_id, None).get("name")) or "That connector")
+        return redirect(reverse("appliances_connectors"))
     if (install.manifest or {}).get("kind") != "connector":
         raise Http404("not a connector")
     name = request.POST.get("name", "").strip()
@@ -239,15 +399,55 @@ def appliance_new(request, app_id):
         errors["name"] = "At most 80 characters."
     if not ap._KEY_RE.fullmatch(key or ""):
         errors["key"] = "Lowercase letters, digits, - and _, starting with a letter or digit."
-    elif Appliance.objects.filter(key=key).exists():
-        errors["key"] = "Another appliance has this id."
+    else:
+        try:
+            bindings.check_key(key)
+        except bindings.KeyTaken as exc:
+            errors["key"] = str(exc)
     if type_id not in _types(install):
-        errors["type"] = "Pick a type this connector reads."
+        if type_id and _known_type(type_id):
+            # A type it read when the page was shown: an update dropped it, and with it maybe the
+            # picker, so the note goes above the form.
+            errors["form"] = (f"{_install_name(install)} can't read a {_type_title(type_id).lower()} now. "
+                              "Nothing has changed.")
+        else:
+            errors["type"] = "Pick a type this connector reads."
+    status = 400
+    if not errors:
+        from broker import leases
+
+        try:
+            bindings.create_appliance(key, install, type_id, name, by=request.user)
+        except bindings.KeyTaken as exc:  # added meanwhile
+            errors["key"] = str(exc)
+        except IntegrityError:
+            errors["key"] = bindings.KeyTaken("Another appliance has this id.").args[0]
+        except leases.Busy:
+            # An update, an uninstall or another change of it is running: nothing was added.
+            errors["form"] = f"{_install_name(install)} is updating. Nothing has changed. Try again in a minute."
+            status = 409
+        except bindings.BindError as exc:
+            if str(exc) == "gone_install" or not AppInstall.objects.filter(pk=install.pk).exists():
+                _flash(request, gone=_install_name(install))
+                return redirect(reverse("appliances_connectors"))
+            # Above the form: an update that dropped the type also hides the form's type picker.
+            errors["form"] = (f"{_install_name(install)} can't read a {_type_title(type_id).lower()} now. "
+                              "Nothing has changed.")
+            status = 409
     if errors:
         return connectors(request, errors={app_id: errors},
-                          form={"app_id": app_id, "name": name, "key": key, "type": type_id}, status=400)
-    Appliance.objects.create(key=key, install=install, type=type_id, name=name)
+                          form={"app_id": app_id, "name": name, "key": key, "type": type_id}, status=status)
     return redirect(reverse("appliances_mapping", args=[key]))
+
+
+def _posted_appliance(request, key):
+    """The appliance a Remove or Retry form was rendered for: its pk (a hidden field) AND its key, so a
+    stale page never acts on another appliance that reuses the key. None when that one is gone."""
+    try:
+        pk = int(request.POST.get("pk", ""))
+    except ValueError:
+        return None
+    return Appliance.objects.filter(pk=pk, key=key).first()
 
 
 @staff_page
@@ -255,15 +455,233 @@ def appliance_new(request, app_id):
 def appliance_delete(request, key):
     from . import remove
 
-    appliance = get_object_or_404(Appliance, key=key)
+    appliance = _posted_appliance(request, key)
+    if appliance is None:  # gone already (removed meanwhile), or the key is another appliance's now
+        return redirect(reverse("appliances_connectors"))
     name = appliance.name
     try:
         remove.remove(appliance)
     except Exception:  # noqa: BLE001 - usually the history database being unreachable
         logging.getLogger(__name__).warning("couldn't remove appliance %s", key, exc_info=True)
-        return redirect(reverse("appliances_connectors") + "?remove_failed=1")
+        marked = Appliance.objects.filter(pk=appliance.pk, remove_requested_at__isnull=False).exists()
+        if not marked:
+            return redirect(reverse("appliances_connectors") + "?remove_failed=1")
+        if remove.last_failure(appliance) == remove.HISTORY_FAILED:
+            return redirect(reverse("appliances_connectors"))  # its row says it's still being removed
+        return redirect(reverse("appliances_connectors") + "?" + urlencode({"partial": "1", "key": key,
+                                                                             "id": appliance.pk}))
     # The banner names what went ("Water heater removed.").
-    return redirect(reverse("appliances_connectors") + "?" + urlencode({"removed": name}))
+    _flash(request, removed=name)
+    return redirect(reverse("appliances_connectors") + "?done=removed")
+
+
+@staff_page
+@require_POST
+def appliance_retry_remove(request, key):
+    """"Retry now" on an appliance still being removed: a removal an uninstall prepared is decided first
+    (``remove.resolve_prepared``), then a confirmed one is finished."""
+    from . import remove
+
+    appliance = _posted_appliance(request, key)
+    if appliance is None or appliance.remove_requested_at is None:
+        return redirect(reverse("appliances_connectors"))
+    if appliance.remove_confirmed_at is None:
+        remove.resolve_prepared(pks=[appliance.pk])
+        appliance = Appliance.objects.filter(pk=appliance.pk).first()
+        if appliance is None or appliance.remove_requested_at is None:
+            return redirect(reverse("appliances_connectors"))
+        if appliance.remove_confirmed_at is None:
+            return redirect(reverse("appliances_connectors") + "?" + urlencode(
+                {"retry": "other", "key": appliance.key, "id": appliance.pk}))
+    try:
+        remove.finish(appliance.pk, appliance.key)
+    except remove.NotRemoved as exc:
+        step = exc.step if exc.step in RETRY_REASONS else "other"
+        return redirect(reverse("appliances_connectors") + "?" + urlencode(
+            {"retry": step, "key": appliance.key, "id": appliance.pk}))
+    _flash(request, removed=appliance.name)
+    return redirect(reverse("appliances_connectors") + "?done=removed")
+
+
+# -- connecting an appliance to a connector (the review page) ----------------------------------------------
+
+def _sources_text(mapping):
+    from . import bindings
+
+    s = bindings.sources_of(mapping)
+    if s["primary"] == "esphome":
+        host = (mapping.esphome_host or "").strip()
+        return f"ESPHome board {host}, then Home Assistant" if s.get("fallback") else f"ESPHome board {host}"
+    if s["primary"] == "ha":
+        return "Home Assistant"
+    return "Not mapped yet"
+
+
+def _mapped_text(mapping):
+    from . import bindings
+
+    if mapping is None or not mapping.approved:
+        return "Not mapped yet"
+    ids = [r for r in (mapping.roles or {})]
+    return ", ".join(bindings.role_labels(mapping.spec or {}, ids)) or "Not mapped yet"
+
+
+def _publisher_cell(now_pub, after_pub):
+    if not after_pub:
+        return {"text": "", "flag": "Unknown"}
+    if now_pub and now_pub != after_pub:
+        return {"text": after_pub, "flag": "Different"}
+    return {"text": after_pub, "flag": ""}
+
+
+def _compare(appliance, target, spec_dict, now):
+    from . import bindings
+
+    current = bindings.active(appliance)
+    mapping = getattr(appliance, "mapping", None)
+    review = bindings.review_mapping(mapping, spec_dict)
+    target_name = _install_name(target)
+    if current is not None:
+        now_connector = _install_name(current.install)
+        now_pub = current.publisher or bindings.trusted_publisher(current.install)
+    else:
+        ended = bindings.last(appliance)
+        now_connector = "No connector"
+        if ended is not None and ended.until:
+            now_connector += f" ({_app_label(ended.install, ended.app_id)} until {when(ended.until, now)})"
+        now_pub = ended.publisher if ended is not None else ""
+    after_mapping = []
+    if review["kept"]:
+        after_mapping.append({"text": "Kept as is", "flag": ""})
+    else:
+        if review["unmapped"]:
+            after_mapping.append({"text": f"Needs review: {names_text(review['unmapped'], most=99)} isn't mapped"
+                                  if len(review["unmapped"]) == 1 else
+                                  f"Needs review: {names_text(review['unmapped'], most=99)} aren't mapped",
+                                  "flag": "warn"})
+        if review["unused"]:
+            after_mapping.append({"text": f"{target_name} doesn't use: {', '.join(review['unused'])}", "flag": ""})
+        if not review["unmapped"] and not review["unused"]:
+            after_mapping.append({"text": "Needs review", "flag": "warn"})
+    return {
+        "rows": [
+            {"label": "Connector", "now": now_connector, "after": [{"text": target_name, "flag": ""}]},
+            {"label": "Publisher", "now": now_pub or "Unknown",
+             "after": [_publisher_cell(now_pub, bindings.trusted_publisher(target))]},
+            # The sources come from the mapping: when its approval is cleared, nothing is read until it
+            # is reviewed, so "Same" would be wrong.
+            {"label": "Reads from", "now": _sources_text(mapping),
+             "after": [{"text": "Same", "flag": ""} if review["kept"] else {"text": "Mapping needs review", "flag": "warn"}]},
+            {"label": "Mapping", "now": _mapped_text(mapping), "after": after_mapping},
+            {"label": "History", "now": "Kept", "after": [{"text": "Continues. Nothing is lost.", "flag": ""}]},
+        ],
+        "kept": review["kept"],
+        "current": current,
+    }
+
+
+def _still_text(appliance, current):
+    if current is not None:
+        return f"{appliance.name} is still read by {_install_name(current.install)}."
+    return f"{appliance.name} still has no connector."
+
+
+@staff_page
+def connect_page(request, key):
+    """Connect an appliance to an installed connector, after the comparison (UX spec C, G)."""
+    from broker import leases
+
+    from . import bindings
+
+    now = timezone.now()
+    appliance = Appliance.objects.select_related("mapping").filter(key=key).first()
+    if appliance is None:
+        return redirect(reverse("appliances_connectors"))
+    back = reverse("appliances_connectors")
+    if appliance.remove_requested_at is not None:
+        return redirect(back)
+    cands = bindings.candidates(appliance)
+    wanted = (request.POST.get("to") if request.method == "POST" else request.GET.get("to")) or ""
+    target = next((c for c in cands if c.app_id == wanted), None)
+    if target is None and len(cands) == 1 and not wanted:
+        target = cands[0]
+    current = bindings.active(appliance)
+    ctx = {"appliance": appliance, "candidates": [{"app_id": c.app_id, "name": _install_name(c)} for c in cands],
+           "target": target, "target_name": _install_name(target) if target else "", "error": "", "stale": "",
+           "compare": None, "token": "", "back": back}
+    status = 200
+    if target is None:
+        if wanted:
+            # Named from the hub's own records only (the install, else the catalog), never from the URL.
+            from broker import names
+
+            gone = AppInstall.objects.filter(app_id=wanted).first()
+            label = (_install_name(gone) if gone is not None
+                     else names._clean(names._catalog_app(wanted, None).get("name")) or "That connector")
+            ctx["error"] = (f"{label} isn't installed any more. Nothing has changed."
+                            + _nothing_suffix(appliance, current))
+            status = 409
+        elif not cands:
+            return redirect(back)
+        return _render(request, "appliances/connect.html", "connectors", status=status, **ctx)
+    def fetch_failed():
+        ctx["error"] = (f"{ctx['target_name']} didn't answer, so the hub can't compare the mapping. Nothing has "
+                        f"changed: {_still_text(appliance, current)} Try again in a minute.")
+        ctx["retry"] = True
+        return _render(request, "appliances/connect.html", "connectors", status=502, **ctx)
+
+    if request.method == "POST":
+        # bind() asks the connector for its spec itself, inside its lease and pinned to the admitted
+        # image; the token says whether that is what this page showed.
+        try:
+            _b, review = bindings.bind(appliance.key, target.app_id, by=request.user,
+                                       token=request.POST.get("token", ""))
+        except leases.Busy:
+            ctx["error"] = f"{ctx['target_name']} is updating. Nothing has changed. Try again in a minute."
+            status = 409
+        except FenceUnavailable:
+            ctx["error"] = "Couldn't connect right now. Nothing has changed. Try again in a moment."
+            status = 503
+        except connector.ConnectorError:
+            return fetch_failed()
+        except bindings.BindError as exc:
+            code = str(exc)
+            if code == "gone_appliance":
+                _flash(request, removed=appliance.name)
+                return redirect(back + "?done=removed")
+            if code in ("gone_install", "not_a_connector"):
+                ctx["error"] = (f"{ctx['target_name']} isn't installed any more. Nothing has changed."
+                                + _nothing_suffix(appliance, current))
+            elif code == "removing":
+                return redirect(back)
+            else:
+                appliance = Appliance.objects.select_related("mapping").get(pk=appliance.pk)
+                current = bindings.active(appliance)
+                ctx["appliance"] = appliance
+                ctx["stale"] = (f"Not connected: something changed since you opened this page. "
+                                f"{_still_text(appliance, current)}")
+            status = 409
+        else:
+            if review["kept"]:
+                _flash(request, connected=appliance.name, to=ctx["target_name"])
+                return redirect(back + "?done=connected")
+            return redirect(reverse("appliances_mapping", args=[appliance.key]) + "?connected=1")
+    try:
+        target = AppInstall.objects.get(pk=target.pk)
+        spec_dict, _image = bindings.pinned_spec(target)
+    except (connector.ConnectorError, AppInstall.DoesNotExist):
+        return fetch_failed()
+    appliance = Appliance.objects.select_related("mapping").get(pk=appliance.pk)
+    ctx["appliance"] = appliance
+    ctx["compare"] = _compare(appliance, target, spec_dict, now)
+    ctx["token"] = bindings.preview_token(appliance, target, spec_dict)
+    return _render(request, "appliances/connect.html", "connectors", status=status, **ctx)
+
+
+def _nothing_suffix(appliance, current):
+    if current is None:
+        return ""
+    return f" {appliance.name} is still read by {_install_name(current.install)}."
 
 
 # -- the mapping page ---------------------------------------------------------------------------------
@@ -345,8 +763,10 @@ def _registry(instance):
 
 @staff_page
 def details_page(request, key):
-    """What the appliance is: reported, known by its connector, or entered here. Staff only."""
-    appliance = get_object_or_404(Appliance.objects.select_related("install", "mapping"), key=key)
+    """What the appliance is: reported, known by its connector, or entered here. Admin only."""
+    from . import bindings
+
+    appliance = get_object_or_404(Appliance.objects.select_related("mapping"), key=key)
     if request.method == "POST":
         reset = [request.POST["reset"]] if request.POST.get("reset") in identity.NAMES else []
         posted = {} if reset else {n: request.POST[n] for n in identity.NAMES if n in request.POST}
@@ -354,9 +774,64 @@ def details_page(request, key):
         if staff != (appliance.identity_staff or {}):
             Appliance.objects.filter(pk=appliance.pk).update(identity_staff=staff)
         return redirect(reverse("appliances_details", args=[appliance.key]) + "?saved=1")
+    current = bindings.connector_of(appliance)
     return _render(request, "appliances/details.html", "connectors", appliance=appliance,
                    fields=identity.fields(appliance), type_title=_type_title(appliance.type),
+                   read_by=_install_name(current) if current is not None else "No connector",
+                   connector_history=connector_history(appliance),
                    saved=request.GET.get("saved") == "1")
+
+
+BEGAN = {"added": "connected when it was added", "reinstall": "reconnected after a reinstall",
+         "backfill": "connected when the hub was updated"}
+ENDED = {"uninstall": "ended when uninstalled", "publisher_changed": "ended when an update changed its publisher",
+         "removed": "ended when it was removed"}
+
+
+def _day(dt, now):
+    tz = rules._local_tz()
+    local, today = timezone.localtime(dt, tz).date(), timezone.localtime(now, tz).date()
+    if local == today:
+        return "Today"
+    if (today - local).days == 1:
+        return "Yesterday"
+    return f"{local:%b} {local.day}"
+
+
+def connector_history(appliance, now=None):
+    """The details page's "Connector history", newest first (UX spec F)."""
+    from . import bindings
+    from .models import Binding
+
+    now = now or timezone.now()
+    rows = bindings.history(appliance)
+    out = []
+    for i, b in enumerate(rows):
+        name = _app_label(b.install, b.app_id)
+        span = f"{_day(b.since, now)} – {'now' if b.until is None else _day(b.until, now)}"
+        if b.approval == Binding.ADMIN:
+            who = b.approved_by.get_username() if b.approved_by else ""
+            began = f"connected by {who}" if who else "connected by an admin"
+        else:
+            began = BEGAN.get(b.approval, "connected")
+        parts = [name, span, began]
+        if b.until is not None:
+            if b.ended == Binding.REBIND:
+                newer = rows[i - 1] if i > 0 else None
+                parts.append(f"ended when {_app_label(newer.install, newer.app_id)} took over" if newer
+                             else "ended when another connector took over")
+            elif b.ended in ENDED:
+                parts.append(ENDED[b.ended])
+        out.append(" · ".join(parts))
+    return out
+
+
+def _mapping_stamp(appliance, spec=None, pin=None):
+    """``bindings.mapping_stamp``: the connector (binding, install attempt, image: the ``pin`` the spec
+    came with), the spec the page was built from and the approved mapping version."""
+    from . import bindings
+
+    return bindings.mapping_stamp(appliance, spec.to_dict() if hasattr(spec, "to_dict") else spec, pin=pin)
 
 
 @staff_page
@@ -365,16 +840,25 @@ def mapping_page(request, key):
     from hub_settings import ha as ha_settings
     from hub_settings import vault
 
-    appliance = get_object_or_404(Appliance.objects.select_related("install"), key=key)
+    from . import bindings
+
+    appliance = get_object_or_404(Appliance, key=key)
     mapping = getattr(appliance, "mapping", None) or Mapping(appliance=appliance)
     data = request.POST if request.method == "POST" else request.GET
     errors = {}
-
-    spec, spec_error = None, ""
-    try:
-        spec = connector.mapping(appliance.install)
-    except connector.ConnectorError as exc:
-        spec_error = str(exc)
+    current = bindings.connector_of(appliance)
+    removing = appliance.remove_requested_at is not None
+    spec, spec_error, pin, served = None, "", None, []
+    if current is not None and not removing:
+        try:
+            # The spec and exactly the connection it came from (binding, attempt, image): the stamp is
+            # built from that pin, never from a later read. ``served``: who answered (checked at the save).
+            spec, pin = bindings.pinned_mapping_spec(appliance, served=served)
+        except connector.ConnectorError as exc:
+            spec_error = str(exc)
+    stamp = _mapping_stamp(appliance, spec, pin) if pin is not None else _mapping_stamp(appliance, None)
+    stale = request.method == "POST" and request.POST.get("stamp", "") != stamp
+    cands = bindings.candidates(appliance) if current is None and not removing else []
 
     instances = ha_settings.instances()
     instance = data.get("ha_instance") or mapping.ha_instance or ha_settings.default_id() or ""
@@ -413,7 +897,10 @@ def mapping_page(request, key):
     secret = worker.secret_name(appliance.key)
     key_set = secret in vault.names(worker.VAULT_OWNER)
 
-    if request.method == "POST":
+    save_busy = False
+    if request.method == "POST" and (stale or current is None or removing):
+        pass  # refused before anything changed: the page says why and keeps what was typed
+    elif request.method == "POST":
         if spec is None:
             errors["spec"] = "The connector didn't answer, so the mapping can't be approved."
         if not device_row:
@@ -433,32 +920,91 @@ def mapping_page(request, key):
         if new_key and not vault.available():
             errors["esphome_key"] = "The secret store has no key on this hub, so a key can't be saved."
         if not errors:
-            with transaction.atomic():
-                if data.get("clear_key"):
-                    vault.delete_secret(worker.VAULT_OWNER, secret)
-                    key_set = False
-                elif new_key:
-                    vault.set_secret(worker.VAULT_OWNER, secret, new_key.strip(), user=request.user)
-                    key_set = True
-                mapping.esphome_host, mapping.esphome_port = host, port
-                mapping.esphome_key_secret = secret if key_set else ""
-                mapping.ha_instance, mapping.ha_device = instance or "", device_id
-                mapping.roles = {r["id"]: {"ha_entity": r["entity"], "esphome_object_id": r["object_id"]}
-                                 for r in roles if r["entity"]}
-                mapping.spec = spec.to_dict()
-                mapping.version += 1
-                mapping.approved_at, mapping.approved_by = timezone.now(), request.user
-                mapping.source, mapping.alive_at, mapping.source_down_since = "", None, None
-                mapping.role_seen, mapping.last_error, mapping.device_info = {}, "", {}
-                mapping.save()
-            transaction.on_commit(worker.nudge)
-            return redirect(reverse("appliances_mapping", args=[appliance.key]) + "?approved=1")
+            try:
+                key_set = _save_mapping(request, appliance, stamp, data, secret, key_set, host, port, instance,
+                                        device_id, roles, spec, pin, served)
+            except bindings.Stale:
+                stale = True
+            except FenceUnavailable:
+                save_busy = True  # nothing changed: the page says to try again
+            else:
+                transaction.on_commit(worker.nudge)
+                return redirect(reverse("appliances_mapping", args=[appliance.key]) + "?approved=1")
 
+    if current is None and not removing:
+        connect_url = (reverse("appliances_connect", args=[appliance.key]) if cands
+                       else reverse("appliances_connectors") + f"#appliance-{appliance.key}")
+    else:
+        connect_url = ""
     return _render(request, "appliances/mapping.html", "connectors",
                    appliance=appliance, mapping=mapping, spec=spec, spec_error=spec_error,
                    instances=instances, instance=instance, registry_error=registry_error,
                    devices=[{"id": d.get("id"), "label": _device_label(d), "matches": n} for d, _e, n in devices],
                    device_id=device_id, roles=roles, host=host, port=port, key_set=key_set,
                    vault_ok=vault.available(), errors=errors, approved=request.GET.get("approved") == "1",
-                   type_title=_type_title(appliance.type), status=400 if errors else 200,
-                   now=time.time())
+                   type_title=_type_title(appliance.type),
+                   status=409 if stale else (400 if errors else (503 if save_busy else 200)),
+                   save_busy=SAVE_BUSY if save_busy else "",
+                   now=time.time(), read_by=_install_name(current) if current is not None else "",
+                   no_connector=current is None, removing=removing, connect_url=connect_url, stale=stale,
+                   stamp=stamp,
+                   connected=(_install_name(current) if request.GET.get("connected") == "1" and current is not None
+                              else ""))
+
+
+SAVE_BUSY = "Couldn't save right now. Try again in a moment."
+
+
+def _save_mapping(request, appliance, stamp, data, secret, key_set, host, port, instance, device_id, roles, spec,
+                  pin, served=None):
+    """Approve the mapping, only while the connector (and its image), the spec and the mapping version
+    the form was opened against are still the ones in place (checked under the install, appliance and
+    binding locks, in that order). The connection's recorded spec and sources follow the approved
+    mapping. Returns whether a key is set.
+
+    Under the key's exclusive history fence (taken before the hub transaction, left after it commits):
+    a heartbeat or report accepted under the old mapping version either committed before the save or
+    sees the new version and writes nothing (``appliance_history.store.exclusive``). Strict: when history
+    is configured and the fence can't be taken, nothing is saved (``FenceUnavailable``: the page says to
+    try again). Who answered the spec (``served``) must be the identity approved for the connector, under
+    its install row lock (``bindings.identity_ok``)."""
+    from hub_settings import vault
+
+    from . import bindings
+
+    with bindings.history_fence([appliance.key], strict=True), rules._lock, transaction.atomic():
+        install_id = (bindings.Binding.objects.filter(appliance_id=appliance.pk, until__isnull=True)
+                      .values_list("install_id", flat=True).first())
+        locked_install = None
+        if install_id is not None:
+            locked_install = AppInstall.objects.select_for_update().filter(pk=install_id).first()
+        locked = Appliance.objects.select_for_update().get(pk=appliance.pk)
+        binding = bindings.Binding.objects.select_for_update().filter(appliance=locked, until__isnull=True).first()
+        # The connection the spec was fetched from (the pin) must be the one in place now, under the locks.
+        if (locked.remove_requested_at is not None or binding is None or binding.install_id != install_id
+                or pin is None or bindings.current_pin(locked) != pin
+                or _mapping_stamp(locked, spec, pin) != stamp or not bindings.live(binding.install, pin.image)
+                or locked_install is None or not bindings.identity_ok(locked_install, served or [], need=True)):
+            raise bindings.Stale()
+        mapping = Mapping.objects.select_for_update().filter(appliance=locked).first() or Mapping(appliance=locked)
+        if data.get("clear_key"):
+            vault.delete_secret(worker.VAULT_OWNER, secret)
+            key_set = False
+        elif data.get("esphome_key", ""):
+            vault.set_secret(worker.VAULT_OWNER, secret, data.get("esphome_key", "").strip(), user=request.user)
+            key_set = True
+        mapping.esphome_host, mapping.esphome_port = host, port
+        mapping.esphome_key_secret = secret if key_set else ""
+        mapping.ha_instance, mapping.ha_device = instance or "", device_id
+        mapping.roles = {r["id"]: {"ha_entity": r["entity"], "esphome_object_id": r["object_id"]}
+                         for r in roles if r["entity"]}
+        mapping.spec = spec.to_dict()
+        mapping.version += 1
+        mapping.approved_at, mapping.approved_by = timezone.now(), request.user
+        mapping.source, mapping.alive_at, mapping.source_down_since = "", None, None
+        mapping.role_seen, mapping.last_error, mapping.device_info = {}, "", {}
+        mapping.save()
+        binding.spec_digest = bindings.spec_digest(mapping.spec)
+        binding.sources = bindings._sources(locked)
+        binding.save(update_fields=["spec_digest", "sources"])
+    return key_set

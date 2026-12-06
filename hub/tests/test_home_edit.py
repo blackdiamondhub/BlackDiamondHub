@@ -319,12 +319,12 @@ class UninstallApiTests(TestCase):
 
                 with patch("broker.leases.acquire", side_effect=acquire), \
                         patch("broker.services.supervisor") as sup, \
-                        patch("appliances.remove.remove_all") as remove_all:
+                        patch("appliances.remove.finish_pending") as finish_pending:
                     response = self.client.post(self.url)
                 self.assertEqual(response.status_code, status, response.content)
                 self.assertEqual(response.json()["code"], code)
                 sup.delete_app.assert_not_called()
-                remove_all.assert_not_called()
+                finish_pending.assert_not_called()
                 self.assertFalse(AppLease.objects.exists())
 
     def test_a_failed_delete_is_reported_and_keeps_the_app(self):
@@ -334,7 +334,7 @@ class UninstallApiTests(TestCase):
         self.client.force_login(self.admin)
         with patch.object(supervisor, "delete_app", side_effect=supervisor.SupervisorError("disk busy")) as delete, \
                 patch.object(supervisor, "get_app", return_value={"status": "installed"}), \
-                patch("appliances.remove.remove_all"):
+                patch("appliances.remove.finish_pending"):
             response = self.client.post(self.url)
         self.assertEqual(response.status_code, 502, response.content)
         self.assertEqual(response.json()["code"], "failed")
@@ -344,7 +344,7 @@ class UninstallApiTests(TestCase):
         self.assertFalse(AppLease.objects.exists())
         # Nothing is stuck: a second try goes through.
         with patch.object(supervisor, "delete_app", return_value={"deleted": "speakers", "purged_data": True}), \
-                patch("appliances.remove.remove_all"):
+                patch("appliances.remove.finish_pending"):
             response = self.client.post(self.url)
         self.assertEqual(response.json(), {"ok": True, "purged_data": True})
         self.assertFalse(AppInstall.objects.filter(app_id="speakers").exists())

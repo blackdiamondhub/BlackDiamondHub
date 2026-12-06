@@ -57,6 +57,18 @@
     }
     .ap-purge input { width: 22px; height: 22px; accent-color: #f87171; }
     .ap-purge:has(input:disabled) { opacity: .5; cursor: default; }
+    #ap-uninstall-appl { align-self: stretch; }
+    .ap-appl { border: 0; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+    .ap-appl legend { margin-bottom: 6px; font-size: inherit; float: none; width: auto; }
+    .ap-choice { display: flex; align-items: flex-start; gap: 12px; min-height: 48px; padding: 10px; margin: 0 -10px; border-radius: 10px; cursor: pointer; }
+    .ap-choice input { width: 22px; height: 22px; margin-top: 1px; flex: none; accent-color: var(--acc2); }
+    .ap-choice b { display: block; font-weight: 600; }
+    .ap-choice small { display: block; color: var(--mut); font-size: 13.5px; margin-top: 2px; }
+    .ap-choice:has(input:disabled) { opacity: .5; cursor: default; }
+    @supports selector(:has(*)) {
+        .ap-choice input:focus-visible { outline: none; }
+        .ap-choice:has(input:focus-visible) { outline: 2px solid var(--acc2); outline-offset: 0; }
+    }
     .ap-uninstall .bdh-hold { width: auto; max-width: 100%; }
     .ap-sub { color: var(--mut); font-size: 14px; }
     .ap-empty { padding: 26px 22px; color: var(--mut); }
@@ -94,7 +106,8 @@
     .ap-left-err { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; padding: 10px 22px 18px; color: var(--mut); }
     .ap-left-err .hst-btn { min-height: 48px; }
     /* A link in a message is a 48 px target without making the line taller. */
-    .hst-note a.ap-msg-link { display: inline-block; padding: 12px 0; margin: -12px 0; color: var(--acc2); }
+    .hst-note a.ap-msg-link { display: inline-block; position: relative; color: var(--acc2); }
+    .hst-note a.ap-msg-link::after { content: ""; position: absolute; left: 50%; top: 50%; width: max(100%, 48px); height: 48px; transform: translate(-50%, -50%); }
     @media (max-width: 1100px) { .ap-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
     @media (max-width: 760px) { .ap-grid, .ap-resource-grid { grid-template-columns: 1fr; } .ap-mem { display: none; } }
     /* Manage header buttons are touch targets at every width (the wall screen is touch). */

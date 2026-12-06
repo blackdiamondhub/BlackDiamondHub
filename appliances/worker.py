@@ -54,6 +54,7 @@ PROBE_TIMEOUT = 10
 STATUS_TIMEOUT = 20  # one status save (HA refresh + DB write) may take at most this long
 HA_TIMEOUT = 15
 STUCK_AFTER = 300  # a runner whose heartbeat hasn't completed for this long is restarted
+HOUSEKEEPING = 60  # reconnects after a late manifest, removals that failed partway
 DEVICE_INFO_FIELDS = ("name", "friendly_name", "manufacturer", "model", "project_name", "project_version",
                       "esphome_version", "mac_address")
 HA_ATTRIBUTES = ("unit_of_measurement", "device_class", "state_class", "current_temperature", "temperature",
@@ -211,6 +212,17 @@ class Runner:
         self.version = mapping.version
         self.appliance_id = mapping.appliance_id
         self.appliance_key = mapping.appliance.key
+        # The connector the runner reads for (appliances.bindings): every write checks this ticket, and
+        # decoding goes to this install only.
+        self.binding_id = getattr(mapping, "binding_id", None)
+        self.install_id = getattr(mapping, "binding_install_id", None)
+        from .bindings import Ticket, _ticket_image
+
+        # The image the connector was admitted with when the runner started: decodes go to it only.
+        self.image = _ticket_image(getattr(mapping, "binding_runtime", None), getattr(mapping, "binding_enabled", None),
+                                   getattr(mapping, "binding_manifest_image", None),
+                                   getattr(mapping, "binding_admitted_image", None))
+        self.ticket = Ticket(self.appliance_id, self.binding_id, self.install_id, self.version, self.image)
         self.host = (mapping.esphome_host or "").strip()
         self.port = mapping.esphome_port or 6053
         self.key_secret = mapping.esphome_key_secret
@@ -548,20 +560,32 @@ class Runner:
     def _default_decode_apply(self, snapshot, source):
         from django.db import close_old_connections
 
+        from broker.models import AppInstall
+
         from . import apply, connector
-        from .models import Appliance, Mapping
+        from .models import Appliance
 
         close_old_connections()
         try:
-            appliance = Appliance.objects.select_related("install").get(pk=self.appliance_id)
-            decoded = connector.decode(appliance, snapshot)
-            apply.apply(appliance, decoded, source)
+            appliance = Appliance.objects.get(pk=self.appliance_id)
+            install = AppInstall.objects.filter(pk=self.install_id).first() if self.install_id else None
+            if install is None:
+                raise apply.Stale(f"{self.appliance_key}: its connector is gone")
+            with connector.answered_by() as served:
+                decoded = connector.decode(appliance, snapshot, install=install, image=self.ticket.image)
+            apply.apply(appliance, decoded, source, ticket=self.ticket, served=served)
             if self.error.startswith("connector"):
                 self.error = ""
+        except apply.Stale as exc:
+            log.info("appliance %s: reading dropped (%s)", self.appliance_key, exc)
         except connector.ConnectorError as exc:
             self.error = f"connector: {exc}"[:300]
             log.info("appliance %s: %s", self.appliance_key, self.error)
-            Mapping.objects.filter(pk=self.mapping_id).update(last_error=self.error)
+            try:
+                # Fenced like every other write: never onto a mapping its connector no longer reads.
+                apply.write_status(self.ticket, {"last_error": self.error}, False)
+            except apply.Stale as stale:
+                log.info("appliance %s: error not saved (%s)", self.appliance_key, stale)
         except Exception:  # noqa: BLE001 - never kill the loop
             log.exception("appliance %s: applying a reading failed", self.appliance_key)
         finally:
@@ -603,15 +627,14 @@ class Runner:
     def _default_write_status(self, status, evaluate):
         from django.db import close_old_connections
 
-        from . import rules
-        from .models import Appliance, Mapping
+        from . import apply
 
         close_old_connections()
         try:
             fields = {k: v for k, v in status.items() if v is not None or k == "source_down_since"}
-            Mapping.objects.filter(pk=self.mapping_id, version=self.version).update(**fields)
-            if evaluate:
-                rules.evaluate(Appliance.objects.get(pk=self.appliance_id))
+            apply.write_status(self.ticket, fields, evaluate)
+        except apply.Stale as exc:
+            log.info("appliance %s: status dropped (%s)", self.appliance_key, exc)
         except Exception:  # noqa: BLE001
             log.exception("appliance %s: saving the source status failed", self.appliance_key)
         finally:
@@ -636,20 +659,48 @@ class Runner:
 
 # -- the manager ------------------------------------------------------------------------------------------
 
+def _image_of(mapping):
+    from .bindings import _ticket_image
+
+    return _ticket_image(getattr(mapping, "binding_runtime", None), getattr(mapping, "binding_enabled", None),
+                         getattr(mapping, "binding_manifest_image", None),
+                         getattr(mapping, "binding_admitted_image", None))
+
+
 class Manager:
     def __init__(self, runner=Runner):
         self.runner = runner
         self.runners = {}  # mapping pk -> Runner
+        self.housekept = 0.0
+        self.reconciled = False
+
+    def wanted(self):
+        """Approved mappings of appliances with a connector whose install is enabled, each with its
+        active binding's pk and install pk."""
+        from django.db.models import OuterRef, Subquery
+
+        from .models import Binding, Mapping
+
+        active = Binding.objects.filter(appliance=OuterRef("appliance_id"), until__isnull=True)
+        rows = (Mapping.objects.filter(approved_at__isnull=False, version__gt=0,
+                                       appliance__remove_requested_at__isnull=True)
+                .annotate(binding_id=Subquery(active.values("pk")[:1]),
+                          binding_install_id=Subquery(active.values("install_id")[:1]),
+                          binding_enabled=Subquery(active.values("install__enabled")[:1]),
+                          binding_runtime=Subquery(active.values("install__runtime")[:1]),
+                          binding_manifest_image=Subquery(active.values("install__manifest_image")[:1]),
+                          binding_admitted_image=Subquery(active.values("install__admitted_image")[:1]))
+                .filter(binding_id__isnull=False, binding_enabled=True)
+                .select_related("appliance"))
+        return {m.pk: m for m in rows}
 
     def sync(self):
-        from .models import Mapping
-
-        wanted = {m.pk: m for m in Mapping.objects.filter(approved_at__isnull=False, version__gt=0,
-                                                           appliance__install__enabled=True)
-                  .select_related("appliance")}
+        wanted = self.wanted()
         for pk, runner in list(self.runners.items()):
             mapping = wanted.get(pk)
-            if mapping is None or mapping.version != runner.version:
+            if (mapping is None or mapping.version != runner.version
+                    or getattr(mapping, "binding_id", None) != getattr(runner, "binding_id", None)
+                    or _image_of(mapping) != getattr(runner, "image", _image_of(mapping))):
                 runner.stop()
                 del self.runners[pk]
             elif runner.stuck():
@@ -663,19 +714,41 @@ class Manager:
                 self.runners[pk] = runner
                 runner.start()
 
+    def housekeeping(self, force=False):
+        """Every :data:`HOUSEKEEPING`: reconnect after a reinstall whose manifest was verified late,
+        and finish removals that failed partway. Each guarded; never raises."""
+        now = time.monotonic()
+        if not force and now - self.housekept < HOUSEKEEPING:
+            return
+        self.housekept = now
+        from . import bindings, remove
+
+        for name, job in (("admit", bindings.admit_due), ("reconnect", bindings.reconnect_due),
+                          ("prepared removals", remove.resolve_prepared), ("removals", remove.finish_pending)):
+            try:
+                job()
+            except Exception:  # noqa: BLE001
+                log.exception("appliances: %s failed", name)
+
     def once(self):
         from django.db import close_old_connections
 
         from appliance_history import store as history_store
 
-        from . import outbox, rules
-        from .models import PENDING, Appliance, Delivery
+        from . import bindings, outbox, rules
+        from .models import PENDING, SENDING, Appliance, Delivery
 
         close_old_connections()
+        if not self.reconciled:
+            try:
+                bindings.reconcile()
+                self.reconciled = True
+            except Exception:  # noqa: BLE001
+                log.exception("appliances: reconciling connectors failed")
         try:
             self.sync()
             # Inert on hubs without appliances: no settings reads, no sends.
-            busy = Appliance.objects.exists() or Delivery.objects.filter(status=PENDING).exists()
+            busy = Appliance.objects.exists() or Delivery.objects.filter(status__in=(PENDING, SENDING)).exists()
         except Exception:  # noqa: BLE001
             log.exception("appliances: syncing the source workers failed")
             busy = False
@@ -683,6 +756,7 @@ class Manager:
             rules.tick()
             outbox.tick()
             history_store.tick()
+            self.housekeeping()
         close_old_connections()
 
     def run(self):

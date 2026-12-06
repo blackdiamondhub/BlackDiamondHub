@@ -2,6 +2,7 @@
 in its own 03:00 window to apps with auto-update on; the hub tells it each
 app's setting (a settings-only PUT that never touches the version, the pin or
 the install attempt), offers them to the admin and applies one on request."""
+import base64
 import json
 from unittest.mock import patch
 
@@ -11,11 +12,11 @@ from django.core.cache import cache
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
-from broker import catalog, services, supervisor
+from broker import catalog, services, supervisor, tokens
 from broker.admin import AppInstallAdmin
 from broker.models import AppInstall, AuditEntry
 
-from .base import make_install, manifest, reset_broker
+from .base import G, make_install, manifest, reset_broker, sequential_generations
 from .test_supervisor import SUPERVISOR, CatalogTestCase, FakeSupervisor, SupervisorMixin, catalog_data, version
 
 IMG_A = "ghcr.io/blackdiamondhub/bdh-app-hello@sha256:" + "a" * 64
@@ -49,6 +50,16 @@ class NewSupervisor(FakeSupervisor):
         self.staged = None          # (app_id, target, GETs left)
         self.during_put = None      # called as a rebuild PUT is taken (another writer's turn)
         self.lost_put = None        # a rebuild PUT times out unapplied; called first (what happens meanwhile)
+        # POST /apps/{id}/dispatch (hub M2): forwarded only to the build named, as one step under the
+        # app's lock (so no swap between the check and the answer). ``app`` answers it:
+        # ``app(app_id, body) -> (status, json)``; ``after_answer`` runs once the answer is taken
+        # (a swap after it). ``dispatch_flag`` 0 is a supervisor without the route.
+        self.dispatch_flag = 1
+        self.app = None
+        self.after_answer = None
+        self.stopped = set()
+        self.dispatched = []
+        self.answer_token = None
 
     def seed(self, app_id="hello", version="1.0.0", image=IMG_A, slot=1, network="none", **fields):
         self.apps[app_id] = {"version": version, "slot": slot, "network": network, "token": "x"}
@@ -64,6 +75,30 @@ class NewSupervisor(FakeSupervisor):
 
     def puts(self):
         return [json.loads(r.content) for r in self.requests if r.method == "PUT"]
+
+    def _dispatch(self, request, app_id):
+        self.requests.append(request)
+        if not self.dispatch_flag:
+            return httpx.Response(404, json={"detail": "Not Found"})
+        body = json.loads(request.content)
+        st = self.state.get(app_id)
+        if st is None:
+            return httpx.Response(404, json={"error": "app_not_found", "app": app_id, "detail": f"unknown app {app_id}"})
+        if body["image"].rsplit("@", 1)[-1] != (st["image"] or "").rsplit("@", 1)[-1]:
+            return httpx.Response(409, json={"detail": "another build", "kind": "image_mismatch"})
+        if app_id in self.stopped:
+            return httpx.Response(409, json={"detail": "not running", "kind": "not_running"})
+        self.dispatched.append(body)
+        status, out = self.app(app_id, body) if self.app else (200, {})
+        # Who answered: the fingerprint of the token the app's container runs (the one the hub last
+        # sent it), or ``answer_token`` (a container recreated with another one).
+        token = self.answer_token if self.answer_token is not None else (self.apps.get(app_id) or {}).get("token")
+        reply = {"status": status, "content_type": "application/json", "image": st["image"],
+                 "token_fp": tokens.fingerprint(token or ""),
+                 "body": base64.b64encode(json.dumps(out).encode()).decode()}
+        if self.after_answer:
+            self.after_answer()
+        return httpx.Response(200, json=reply)
 
     def rebuild_puts(self):
         return [b for b in self.puts() if b.get("mode") == "rebuild"]
@@ -100,10 +135,14 @@ class NewSupervisor(FakeSupervisor):
             body = {"ok": True, "prepared": True, "hub_api": 2, "apps": len(self.apps)}
             if self.flag:
                 body["rebuild_window"] = self.flag
+            if self.dispatch_flag:
+                body["dispatch"] = self.dispatch_flag
             return httpx.Response(200, json=body)
         if self.down_after_put and any(r.method == "PUT" for r in self.requests):
             raise httpx.ConnectError("down")
         parts = path.strip("/").split("/")
+        if method == "POST" and len(parts) == 3 and parts[2] == "dispatch":
+            return self._dispatch(request, parts[1])
         if method != "PUT" or len(parts) != 2 or parts[0] != "apps":
             return super().__call__(request)
         self.requests.append(request)
@@ -233,6 +272,7 @@ class RebuildMixin(NewSupervisorMixin):
         super().setUp()
         reset_broker()
         self.addCleanup(reset_broker)
+        sequential_generations(self)
         keys = [services.ASKS_MORE_KEY.format(a) for a in ("hello", "other")]
         cache.delete_many(keys)
         self.addCleanup(cache.delete_many, keys)
@@ -748,7 +788,7 @@ class OwnedSettingsTests(RebuildTestCase):
         with self.assertRaises(supervisor.SupervisorUnavailable):
             services.rotate_token("hello")
         row = AppInstall.objects.get()
-        self.assertEqual((row.generation, row.settings_pending), (1, False))
+        self.assertEqual((row.generation, row.settings_pending), (G(1), False))
         self.assertEqual(self.sup.puts(), [])
 
     def test_a_token_that_never_left_is_put_back(self):
@@ -758,7 +798,7 @@ class OwnedSettingsTests(RebuildTestCase):
             with self.assertRaises(supervisor.NotSent):
                 services.rotate_token("hello")
         row = AppInstall.objects.get()
-        self.assertEqual((row.generation, row.settings_pending), (1, False))
+        self.assertEqual((row.generation, row.settings_pending), (G(1), False))
 
     def test_a_refused_token_is_put_back(self):
         # Ruling item 4: only a definite refusal rolls it back.
@@ -771,7 +811,7 @@ class OwnedSettingsTests(RebuildTestCase):
                 with self.assertRaises(type(exc)):
                     services.rotate_token("hello")
             row = AppInstall.objects.get()
-            self.assertEqual((row.generation, row.settings_pending), (1, False), exc)
+            self.assertEqual((row.generation, row.settings_pending), (G(1), False), exc)
 
     def test_an_unclear_failure_leaves_the_token_pending(self):
         # Ruling item 4: a 5xx, a malformed 2xx, a 401 or a 409 that doesn't
@@ -787,7 +827,7 @@ class OwnedSettingsTests(RebuildTestCase):
                 with self.assertRaises(services.OutcomeUnknown):
                     services.rotate_token("hello")
             row = AppInstall.objects.get()
-            self.assertEqual((row.generation, row.settings_pending), (2 + n, True), exc)
+            self.assertEqual((row.generation, row.settings_pending), (G(2 + n), True), exc)
 
     def test_a_pending_token_change_refuses_a_new_one(self):
         self.publish(version())
@@ -804,21 +844,21 @@ class OwnedSettingsTests(RebuildTestCase):
                          "Try again in a minute.")
         row = AppInstall.objects.get()
         self.assertEqual((row.generation, row.settings_pending, row.previous_generation, len(self.sup.puts())),
-                         (2, True, 1, puts))
+                         (G(2), True, G(1), puts))
         # Token ruling: while pending, the app works with either token.
         from broker.tokens import authenticate, token_for
 
-        old, new = token_for(AppInstall(app_id="hello", generation=1)), token_for(row)
+        old, new = token_for(AppInstall(app_id="hello", generation=G(1))), token_for(row)
         self.assertEqual(authenticate(old).app_id, "hello")
         services.backfill_auto_update()  # the nightly resend delivers it: still not in use
         row = AppInstall.objects.get()
-        self.assertEqual((row.settings_pending, row.previous_generation), (True, 1))
+        self.assertEqual((row.settings_pending, row.previous_generation), (True, G(1)))
         self.assertEqual(authenticate(new).app_id, "hello")  # the app signs with it: confirmed
         row = AppInstall.objects.get()
         self.assertEqual((row.settings_pending, row.previous_generation), (False, None))
         self.assertIsNone(authenticate(old))  # retired once confirmed
         services.rotate_token("hello")
-        self.assertEqual(AppInstall.objects.get().generation, 3)
+        self.assertEqual(AppInstall.objects.get().generation, G(3))
         self.assertEqual(authenticate(new).app_id, "hello")  # taken, not in use yet: still accepted
 
     def test_a_pending_token_change_of_an_asleep_or_unknown_app_says_when_it_finishes(self):
@@ -841,7 +881,7 @@ class OwnedSettingsTests(RebuildTestCase):
             with self.assertRaises(services.TokenChangePending) as ctx:
                 services.rotate_token("hello")
         self.assertEqual(str(ctx.exception), asleep)
-        self.assertEqual(AppInstall.objects.get().generation, 2)
+        self.assertEqual(AppInstall.objects.get().generation, G(2))
 
     def test_a_taken_token_change_keeps_the_old_token_until_the_app_uses_the_new_one(self):
         # Reviewer delta item 5: the supervisor's 202 means it stored the token
@@ -856,7 +896,7 @@ class OwnedSettingsTests(RebuildTestCase):
         row = AppInstall.objects.get()
         new = token_for(row)
         self.assertEqual(self.sup.apps["hello"]["token"], new)
-        self.assertEqual((row.generation, row.settings_pending, row.previous_generation), (2, True, 1))
+        self.assertEqual((row.generation, row.settings_pending, row.previous_generation), (G(2), True, G(1)))
         self.assertEqual([t for t, _g in signing_tokens(row)], [old, new])  # hub→app: old first
         self.assertEqual(authenticate(old).app_id, "hello")  # app→hub from the old container
         self.assertTrue(AppInstall.objects.get().settings_pending)
@@ -874,7 +914,7 @@ class OwnedSettingsTests(RebuildTestCase):
         self.publish(version())
         self.make()
         old = token_for(AppInstall.objects.get())
-        new = token_for(AppInstall(app_id="hello", generation=2))
+        new = token_for(AppInstall(app_id="hello", generation=G(2)))
         seen = []
 
         def refused(record, *args):
@@ -886,7 +926,7 @@ class OwnedSettingsTests(RebuildTestCase):
                 services.rotate_token("hello")
         self.assertEqual(seen, [(True, True)])  # both while it was being sent
         row = AppInstall.objects.get()
-        self.assertEqual((row.generation, row.settings_pending, row.previous_generation), (1, False, None))
+        self.assertEqual((row.generation, row.settings_pending, row.previous_generation), (G(1), False, None))
         self.assertEqual(authenticate(old).app_id, "hello")
         self.assertIsNone(authenticate(new))
 
@@ -896,10 +936,10 @@ class OwnedSettingsTests(RebuildTestCase):
 
         self.publish(version())
         self.make()
-        AppInstall.objects.update(generation=2, previous_generation=1, settings_pending=False)
+        AppInstall.objects.update(generation=G(2), previous_generation=G(1), settings_pending=False)
         row = AppInstall.objects.get()
         self.assertEqual(previous_token(row), "")
-        self.assertIsNone(authenticate(token_for(AppInstall(app_id="hello", generation=1))))
+        self.assertIsNone(authenticate(token_for(AppInstall(app_id="hello", generation=G(1)))))
 
     def test_an_old_supervisor_never_gets_a_token_change(self):
         self.publish(version())
@@ -908,7 +948,7 @@ class OwnedSettingsTests(RebuildTestCase):
         with self.assertRaises(supervisor.Unsupported):
             services.rotate_token("hello")
         row = AppInstall.objects.get()
-        self.assertEqual((row.generation, row.settings_pending, self.sup.puts()), (1, False, []))
+        self.assertEqual((row.generation, row.settings_pending, self.sup.puts()), (G(1), False, []))
 
     def test_a_token_sent_without_an_answer_stays_pending_and_is_resent(self):
         self.publish(version())
@@ -918,10 +958,10 @@ class OwnedSettingsTests(RebuildTestCase):
             with self.assertRaises(services.OutcomeUnknown):
                 services.rotate_token("hello")
         row = AppInstall.objects.get()
-        self.assertEqual((row.generation, row.settings_pending), (2, True))
+        self.assertEqual((row.generation, row.settings_pending), (G(2), True))
         self.assertEqual(services.backfill_auto_update(), ["hello"])  # the next pass resends it
         row = AppInstall.objects.get()
-        self.assertEqual((row.generation, row.settings_pending), (2, True))  # delivered, not yet in use
+        self.assertEqual((row.generation, row.settings_pending), (G(2), True))  # delivered, not yet in use
         from broker.tokens import token_for
 
         self.assertEqual(self.sup.apps["hello"]["token"], token_for(row))
@@ -942,7 +982,7 @@ class OwnedSettingsTests(RebuildTestCase):
         with patch.object(services, "_send", side_effect=flaky):
             services.rotate_token("hello")  # no OutcomeUnknown: the supervisor has it
         row = AppInstall.objects.get()
-        self.assertEqual((row.generation, row.settings_pending, len(calls)), (2, True, 2))
+        self.assertEqual((row.generation, row.settings_pending, len(calls)), (G(2), True, 2))
 
 
 class AutoupdateCommandTests(RebuildTestCase):
@@ -972,6 +1012,136 @@ class AutoupdateCommandTests(RebuildTestCase):
         self.assertEqual(AppInstall.objects.get().version, "1.1.0")
 
 
+class BuildGenerationTests(RebuildTestCase):
+    """A token generation identifies ONE build. An update or a rebuild the hub asks for mints the attempt's
+    one generation, recorded (generation → build) before the request, so the new container's first broker
+    call already carries a token tied to its build. A put-back or a rollback goes back to an existing
+    generation: nothing is minted or overwritten. Every change goes through settings_pending."""
+
+    def issued(self):
+        from broker.models import IssuedGeneration
+
+        return sorted(IssuedGeneration.objects.filter(app_id="hello").values_list("generation", "image"))
+
+    def watch_puts(self):
+        """What the hub had recorded for the token in each PUT, at the moment it was sent."""
+        seen, real = [], supervisor.put_app
+
+        def put_app(app_id, **kw):
+            row = AppInstall.objects.get(app_id=app_id)
+            sent = [g for g in (row.generation, row.previous_generation) if g and
+                    tokens.app_token(tokens.settings.SECRET_KEY, app_id, g) == kw["token"]]
+            seen.append((kw.get("mode"), sent[0] if sent else None,
+                         tokens.image_of(app_id, sent[0]) if sent else None, row.settings_pending))
+            return real(app_id, **kw)
+
+        patcher = patch.object(supervisor, "put_app", side_effect=put_app)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return seen
+
+    def test_a_rebuild_sends_a_token_recorded_for_the_new_build_before_the_request(self):
+        self.publish(version("1.0.0", image=IMG_B))
+        self.make()
+        self.sup.offer()
+        seen = self.watch_puts()
+        services.update_build("hello")
+        self.assertEqual(seen[0], (supervisor.REBUILD, G(2), IMG_B, True))
+        self.assertEqual(self.issued(), [(G(1), ""), (G(2), IMG_B)])  # one mint for the attempt
+        row = AppInstall.objects.get()
+        self.assertEqual((row.generation, row.previous_generation, row.settings_pending), (G(2), G(1), True))
+        # The new container signs with it: confirmed, the old build's token retired.
+        self.assertEqual(tokens.authenticate(tokens.token_for(row)), row)
+        row.refresh_from_db()
+        self.assertEqual((row.settings_pending, row.previous_generation), (False, None))
+
+    def test_an_update_sends_a_token_recorded_for_the_new_version_before_the_request(self):
+        self.publish(version("1.1.0", image=IMG_C), version("1.0.0", image=IMG_A))
+        self.make()
+        seen = self.watch_puts()
+        services.update_to("hello", "1.1.0")
+        installs = [s for s in seen if s[0] == supervisor.INSTALL]
+        self.assertEqual(installs[0], (supervisor.INSTALL, G(2), IMG_C, True))
+        self.assertEqual(self.issued(), [(G(1), ""), (G(2), IMG_C)])
+
+    def test_a_retry_of_the_same_build_mints_nothing_more(self):
+        self.publish(version("1.0.0", image=IMG_B))
+        self.make()
+        self.sup.offer()
+        self.sup.drop_reply = self.sup.down_after_put = True
+        with self.assertRaises(services.OutcomeUnknown):
+            services.update_build("hello")
+        # A lost reply: it may have been taken, so the new token stays (pending) and is resent.
+        row = AppInstall.objects.get()
+        self.assertEqual((row.generation, row.previous_generation, row.settings_pending), (G(2), G(1), True))
+        self.sup.drop_reply = self.sup.down_after_put = False
+        self.sup.state["hello"]["image"] = IMG_A
+        self.sup.offer()
+        from broker.models import AppLease
+
+        AppLease.objects.all().delete()  # the lost attempt's lease, held for its unknown outcome, ended
+        services.update_build("hello")
+        self.assertEqual(self.issued(), [(G(1), ""), (G(2), IMG_B)])
+
+    def test_a_request_never_taken_puts_the_existing_generation_back(self):
+        self.publish(version("1.0.0", image=IMG_B))
+        self.make()
+        self.sup.offer()
+        for refusal in ("not sent", "refused"):
+            with self.subTest(refusal):
+                if refusal == "not sent":
+                    with patch.object(supervisor, "put_app", side_effect=supervisor.NotSent("refused")), \
+                            self.assertRaises(supervisor.NotSent):
+                        services.update_build("hello")
+                else:
+                    self.sup.refuse = (409, "version_mismatch")
+                    with self.assertRaises(services.RebuildRefused):
+                        services.update_build("hello")
+                    self.sup.refuse = None
+                row = AppInstall.objects.get()
+                self.assertEqual((row.generation, row.previous_generation, row.settings_pending),
+                                 (G(1), None, False))
+        # Each attempt minted once; the put-back minted and overwrote nothing.
+        self.assertEqual(self.issued(), [(G(1), ""), (G(2), IMG_B), (G(3), IMG_B)])
+
+    def test_a_failed_build_goes_back_to_the_generation_of_the_build_that_still_runs(self):
+        self.publish(version("1.0.0", image=IMG_B))
+        self.make()
+        self.sup.offer()
+        self.sup.outcome = "verify"
+        seen = self.watch_puts()
+        with self.assertRaises(services.InstallFailed):
+            services.update_build("hello")
+        # The settings put back carry the old build's token (an existing generation: no mint).
+        self.assertEqual([s[:3] for s in seen], [(supervisor.REBUILD, G(2), IMG_B), (supervisor.SETTINGS, G(1), "")])
+        self.assertEqual(self.issued(), [(G(1), ""), (G(2), IMG_B)])
+        row = AppInstall.objects.get()
+        self.assertEqual((row.generation, row.previous_generation, row.settings_pending), (G(1), G(2), True))
+        # The old build is seen using its token: confirmed, the failed build's retired.
+        tokens.authenticate(tokens.token_for(row))
+        row.refresh_from_db()
+        self.assertEqual((row.generation, row.previous_generation, row.settings_pending), (G(1), None, False))
+
+    def test_a_failed_update_goes_back_to_the_old_versions_generation(self):
+        self.publish(version("1.1.0", image=IMG_C), version("1.0.0", image=IMG_A))
+        self.make()
+        seen = self.watch_puts()
+        with patch.object(services, "_finish", side_effect=services.InstallFailed("nope")), \
+                self.assertRaises(services.InstallFailed):
+            services.update_to("hello", "1.1.0")
+        self.assertEqual([s[:3] for s in seen], [(supervisor.INSTALL, G(2), IMG_C), (supervisor.INSTALL, G(1), "")])
+        self.assertEqual(self.issued(), [(G(1), ""), (G(2), IMG_C)])
+        row = AppInstall.objects.get()
+        self.assertEqual((row.version, row.generation, row.previous_generation), ("1.0.0", G(1), G(2)))
+
+    def test_a_rotation_keeps_the_build(self):
+        record = self.make(admitted_image=IMG_A)
+        with patch.object(services, "_send"):
+            services.rotate_token("hello")
+        self.assertEqual(self.issued(), [(G(1), IMG_A), (G(2), IMG_A)])
+        self.assertEqual(AppInstall.objects.get(pk=record.pk).settings_pending, True)
+
+
 class SaveFieldsTests(TestCase):
     """A stale AppInstall instance never writes back the manifest or the image
     it was verified for (a verified fetch may have replaced them since)."""
@@ -979,6 +1149,7 @@ class SaveFieldsTests(TestCase):
     def setUp(self):
         reset_broker()
         self.addCleanup(reset_broker)
+        sequential_generations(self)
 
     def winner(self, record):
         AppInstall.objects.filter(pk=record.pk).update(
@@ -1013,7 +1184,7 @@ class SaveFieldsTests(TestCase):
                 patch.object(supervisor, "capabilities", return_value=supervisor.NEW):
             services.rotate_token("hello")
         row = AppInstall.objects.get(pk=record.pk)
-        self.assertEqual((row.manifest_image, row.generation), (IMG_B, 3))
+        self.assertEqual((row.manifest_image, row.generation), (IMG_B, G(3)))
 
     def test_setting_a_manifest_on_purpose_still_saves_it(self):
         record = make_install("hello", runtime=AppInstall.CONTAINER, version="1.0.0")

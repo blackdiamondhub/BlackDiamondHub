@@ -106,16 +106,20 @@ def _spec(mapping):
         return None
 
 
-def stale_roles(mapping, now_ts):
+def stale_roles(mapping, now_ts, since=None):
     """Required, bound roles not current within their freshness: ``[(role, last_current_epoch|None)]``.
 
     A role was last current when it last changed, or, while a live stream had it, when that stream
-    was last alive (an unchanged state is current while the stream is up).
+    was last alive (an unchanged state is current while the stream is up). Nothing is stale sooner
+    than its freshness after the approval or after ``since`` (when the connector reading it now
+    started: a reconnect gets the same grace as a fresh approval).
     """
     spec = _spec(mapping)
     if spec is None:
         return []
     approved = mapping.approved_at.timestamp() if mapping.approved_at else 0.0
+    if since is not None:
+        approved = max(approved, since.timestamp())
     out = []
     for role, r in spec.roles.items():
         if not r.required or role not in (mapping.roles or {}):
@@ -160,8 +164,16 @@ def _signal_condition(appliance, family, signals):
 
 def conditions(appliance, now):
     """What holds right now: ``({family: Condition}, verdict_is_unknown, unknown_headline)``."""
+    from .models import Binding
+
     conds, unknown, unknown_headline = {}, False, ""
     mapping = Mapping.objects.filter(appliance=appliance).first()
+    # A reconnect (an earlier connector ended) gets the grace of a fresh approval from when the new
+    # connector started; an appliance's first connector doesn't (its approval is the start).
+    bound_since = (Binding.objects.filter(appliance=appliance, until__isnull=True)
+                   .values_list("since", flat=True).first())
+    if bound_since is not None and not Binding.objects.filter(appliance=appliance, until__isnull=False).exists():
+        bound_since = None
     if mapping is not None and mapping.approved:
         key = source_key(mapping)
         if mapping.source_down_since:
@@ -172,10 +184,10 @@ def conditions(appliance, now):
                 f"Offline since {local_when(down, now)}: its board and Home Assistant are both unreachable.",
                 source_key=key)
         else:
-            stale = stale_roles(mapping, now.timestamp())
+            stale = stale_roles(mapping, now.timestamp(), bound_since)
             if stale:
                 last = [at for _role, at in stale if at]
-                since = _since(min(last) if last else None, mapping.approved_at)
+                since = _since(min(last) if last else None, max(filter(None, [mapping.approved_at, bound_since])))
                 conds[ap.STALE] = Condition(
                     ap.STALE, ap.CHECK, f"No fresh readings since {local_when(since, now)}.",
                     text="Not heard from: " + ", ".join(role_label(role) for role, _at in stale) + ".",
@@ -188,7 +200,11 @@ def conditions(appliance, now):
                                 else "Not set up yet: approve its mapping in Settings → Connectors.")
         else:
             newest = max(v.observed_at for v in values)
-            if (now - newest).total_seconds() > PUSH_FRESHNESS:
+            if bound_since is not None and bound_since > newest:
+                newest_for_grace = bound_since
+            else:
+                newest_for_grace = newest
+            if (now - newest_for_grace).total_seconds() > PUSH_FRESHNESS:
                 conds[ap.STALE] = Condition(ap.STALE, ap.CHECK,
                                             f"No fresh readings since {local_when(newest, now)}.")
     by_family = {}
@@ -247,6 +263,8 @@ def evaluate(appliance, now=None):
     now = now or timezone.now()
     with _lock, transaction.atomic():
         appliance = Appliance.objects.select_for_update().get(pk=appliance.pk)
+        if not Appliance.objects.filter(pk=appliance.pk).bound().exists():
+            return _no_connector(appliance, now)
         conds, unknown, unknown_headline = conditions(appliance, now)
         hidden = hidden_families(conds)
         live = {i.family: i for i in Incident.objects.filter(appliance=appliance, state__in=LIVE_STATES)}
@@ -318,14 +336,35 @@ def evaluate(appliance, now=None):
     return appliance.verdict
 
 
+def _no_connector(appliance, now):
+    """An appliance no connector reads: unknown, "No connector.", no incidents and no pushes (any left
+    live are resolved; ending the binding normally did that already). Caller holds the row lock."""
+    from . import outbox
+    from .bindings import NO_CONNECTOR, UNBOUND_EVIDENCE
+
+    stray = list(Incident.objects.select_for_update().filter(appliance=appliance, state__in=LIVE_STATES))
+    for inc in stray:
+        inc.state, inc.resolved_at = RESOLVED, now
+        _evidence(inc, now, UNBOUND_EVIDENCE, "No connector")
+        inc.save(update_fields=["state", "resolved_at", "evidence"])
+        outbox.cancel_pending(inc)
+    if stray:
+        _settle_parents(now)
+    appliance.verdict, appliance.headline, appliance.verdict_at = ap.UNKNOWN, NO_CONNECTOR, now
+    appliance.save(update_fields=["verdict", "headline", "verdict_at"])
+    return appliance.verdict
+
+
 def group(incident, now):
     """Link offline incidents that opened together and share a source under one parent."""
     from . import outbox
+    from .bindings import active_for
 
     keys = set(incident.source_key.split())
     if not keys:
         return None
     others = Incident.objects.filter(
+        active_for("appliance_id"),
         family=ap.OFFLINE, state__in=LIVE_STATES, appliance__isnull=False,
         opened_at__gte=incident.opened_at - GROUP_WINDOW).exclude(pk=incident.pk).select_related("appliance")
     shared = [o for o in others if keys & set(o.source_key.split())]
@@ -364,6 +403,8 @@ def _describe(source_key):
 
 def parent_headline(children, source_key):
     names = sorted({c.appliance.name for c in children if c.appliance})
+    if len(names) == 1:  # the others recovered or lost their connector
+        return f"{names[0]} stopped reporting. It uses {_describe(source_key)}."
     return (f"{len(names)} appliances stopped reporting together ({', '.join(names)}). "
             f"They share {_describe(source_key)}.")
 
@@ -379,6 +420,10 @@ def _settle_parents(now):
             parent.save()
             outbox.cancel_pending(parent)
             continue
+        headline = parent_headline(children, parent.source_key)[:400]
+        if headline != parent.headline:
+            parent.headline = headline  # a child left (no connector, resolved): the next push says so
+            parent.save(update_fields=["headline"])
         top = max(children, key=lambda c: ap.severity_rank(c.severity)).severity
         if ap.severity_rank(top) > ap.severity_rank(parent.severity):
             parent.severity = top
