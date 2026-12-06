@@ -1,10 +1,11 @@
 {% extends 'hub_settings/_layout.html' %}
 {% load static %}
 
+{% block hst_main_class %} hst-wide{% endblock %}
+
 {% block section %}
 <link rel="stylesheet" href="{% static 'display/library.css' %}">
 <style>
-    .hst-main { max-width: 1560px; }
     .dsp { display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(320px, 1fr); gap: 18px; align-items: start; }
     .dsp .hst-card h3 { display: flex; align-items: baseline; gap: 12px; }
     .dsp .hst-card h3 span { margin-left: auto; letter-spacing: 0; text-transform: none; font-weight: 400; font-size: 13.5px; color: var(--mut); }

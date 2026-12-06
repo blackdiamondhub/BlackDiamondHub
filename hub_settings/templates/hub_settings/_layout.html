@@ -43,18 +43,28 @@
     .hst-nav img { height: 20px; object-fit: contain; }
     .hst-nav .n { margin-left: auto; font-size: 13px; color: var(--dim); }
     .hst-foot { padding: 14px 22px 0; font-size: 13px; color: var(--dim); line-height: 1.4; }
+    /* Two widths only (UI rule 45): 900 for forms, and .hst-wide (the hst_main_class
+       block) for table-heavy pages, up to the shell's full 1864 at 1920. Both stay
+       left-aligned. Pages never set their own max-width here (hub/tests/test_settings_width.py). */
     .hst-main { min-width: 0; max-width: 900px; }
+    .hst-main.hst-wide { max-width: 1864px; }
+    .hst-wide .hst-head p, .hst-wide .hst-note, .hst-wide .hst-prose { max-width: 900px; }
     .hst-head { display: flex; align-items: flex-start; gap: 16px; margin: 6px 0 18px; }
     .hst-head h2 { font-size: 34px; font-weight: 300; margin: 0; }
     .hst-head p { margin: 4px 0 0; color: var(--mut); font-size: 15px; }
     .hst-head .act { margin-left: auto; display: flex; gap: 10px; align-items: center; }
     .hst-btn {
+        display: inline-flex; align-items: center; justify-content: center; gap: 8px; box-sizing: border-box;
         height: 48px; padding: 0 22px; border-radius: 12px; border: 0; font-size: 15px; font-weight: 600;
-        background: var(--acc); color: #0c1622; cursor: pointer;
+        background: var(--acc); color: #0c1622; cursor: pointer; text-decoration: none; vertical-align: middle;
     }
-    .hst-btn.ghost { background: rgba(255,255,255,.05); color: var(--mut); }
-    .hst-btn.ghost:hover { color: var(--acc2); background: rgba(91,164,230,.14); }
-    .hst-btn:disabled { opacity: .4; cursor: default; }
+    .hst-btn.ghost { background: rgba(255,255,255,.05); color: var(--fg); }
+    .hst-btn.ghost:not(:disabled):not([aria-disabled="true"]):hover { color: var(--acc2); background: rgba(91,164,230,.14); }
+    /* Disabled: no fill, grey text and a grey outline, so it can't pass for a ghost button. */
+    .hst-btn:disabled, .hst-btn[aria-disabled="true"] {
+        background: transparent; color: var(--dim); box-shadow: inset 0 0 0 1px var(--dim); cursor: default;
+    }
+    .hst-btn[aria-disabled="true"] { pointer-events: none; }
     .hst-card { background: var(--card); border: 1px solid var(--line); border-radius: 22px; margin-bottom: 18px; overflow: hidden; }
     .hst-card h3 {
         margin: 0; padding: 16px 22px 12px; font-size: 12.5px; letter-spacing: .14em; color: var(--dim);
@@ -204,7 +214,8 @@
             sync();
         })();
     </script>
-    <main class="hst-main">
+    {# A table-heavy page opts in to the wide layout by filling hst_main_class with " hst-wide". #}
+    <main class="hst-main{% block hst_main_class %}{% endblock %}">
         {% block section %}{% endblock %}
     </main>
 </div>
