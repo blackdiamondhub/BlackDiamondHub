@@ -713,17 +713,30 @@ def pending_gaps():
     return out
 
 
-def today():
-    """The day where the hub is (its location's time zone)."""
+def hub_zone():
+    """The zone the gate counts days in (the hub's location; UTC without one).
+    Every day boundary of the gate, and the time it opens, use this one."""
     from zoneinfo import ZoneInfo
 
     from . import services
 
     try:
-        zone = ZoneInfo(services.time_zone())
+        return ZoneInfo(services.time_zone())
     except Exception:
-        zone = datetime.timezone.utc
-    return timezone.now().astimezone(zone).date()
+        return datetime.timezone.utc
+
+
+def today():
+    """The day where the hub is (its location's time zone)."""
+    return timezone.now().astimezone(hub_zone()).date()
+
+
+def gate_opens_at(clean_since):
+    """When :func:`gate` stops saying ``too_new`` for a clean run that began
+    on day ``clean_since``: midnight (hub time) starting day
+    ``clean_since + GATE_DAYS``, as an aware datetime."""
+    day = clean_since + datetime.timedelta(days=GATE_DAYS)
+    return datetime.datetime.combine(day, datetime.time(), tzinfo=hub_zone())
 
 
 def log_since():
@@ -747,15 +760,7 @@ def log_since():
 
 
 def _local_day(when):
-    from zoneinfo import ZoneInfo
-
-    from . import services
-
-    try:
-        zone = ZoneInfo(services.time_zone())
-    except Exception:
-        zone = datetime.timezone.utc
-    return when.astimezone(zone).date()
+    return when.astimezone(hub_zone()).date()
 
 
 def log_window():

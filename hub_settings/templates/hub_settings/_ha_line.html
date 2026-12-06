@@ -15,7 +15,7 @@
         <b>{{ ln.phrase }}{% if ln.where %} · {{ ln.where }}{% endif %}</b>
         <small class="ha-names">{% for t in ln.things %}<span title="{{ t.id }}">{{ t.label }}</span>{% if not forloop.last %}&nbsp;<span class="sep">·</span> {% endif %}{% endfor %}</small>
         {% if ln.missing %}<small class="ha-info"><i class="fas fa-circle-info" aria-hidden="true"></i> Not found in Home Assistant: {{ ln.missing|join:", " }}.</small>{% endif %}
-        {% if ln.mixed %}<small class="ha-info ha-mixed"><i class="fas fa-circle-info" aria-hidden="true"></i> Only part of this is allowed. Turn it on to allow all of it.</small>{% endif %}
+        {% if ln.mixed %}<small class="ha-info ha-mixed"><i class="fas fa-circle-info" aria-hidden="true"></i> Some of these are allowed. Turn it on to allow all of them.</small>{% endif %}
         {% endif %}
         {% if ln.heat %}<small class="ha-warn"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Includes heating. Turning it down too far can let pipes freeze.</small>{% endif %}
         {% if ln.outside %}<small class="ha-warn"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Opens things to the outside.</small>{% endif %}

@@ -28,7 +28,11 @@ def _manage(app_id, anchor="ha"):
 
 
 SCENE_CHANGED = "This scene changed. Check its list again."
-HA_SILENT = "Home Assistant didn't answer. Nothing changed."
+# Choose, after a Save Home Assistant didn't answer (UX §6.1): the page's one
+# amber note; the ticks show the saved list, not the picks that weren't saved.
+HA_UNSAVED = "Home Assistant isn't answering, so nothing was saved. You can change this list when it's back."
+HA_DOWN = "Home Assistant isn't answering, so this list can't be changed now. What's saved is unchanged."
+_UNSAVED_KEY = "ha_choose_unsaved"
 
 
 def selection(card, posted_lines, posted_scenes, posted_keep=()):
@@ -144,7 +148,7 @@ def choose(request, app_id, kind):
                                        names_of=lambda i: ha_access.names_for(i, fresh=True))
         if not items["names_ok"]:
             # The list can't be checked against Home Assistant: every pick stays as it was.
-            messages.info(request, HA_SILENT, extra_tags="neutral")
+            request.session[_UNSAVED_KEY] = request.path
             return redirect(request.path)
         chosen = [t for t in request.POST.getlist("pick") if t in items["valid"]]
         before = sum(1 for g in items["groups"] for r in g["rows"] if r["on"])
@@ -167,7 +171,14 @@ def choose(request, app_id, kind):
         what = plural if n != 1 else ha_access.noun(domain, things, one=True)
         messages.success(request, f"Saved. {name} can use {n} {what}." if n else f"Saved. {name} can't use any {plural}.")
         return saved_redirect(request, request.path)
-    items = ha_access.choose_items(record, inst, cap)
+    # Save is offered only if Home Assistant answers now, whatever the names
+    # cache (up to NAMES_TTL old) says.
+    items = ha_access.choose_items(record, inst, cap,
+                                   live=nm.ok_for(cap[5:]) and ha_access.answers(inst))
+    unsaved = request.session.pop(_UNSAVED_KEY, None) == request.path
+    if unsaved or not items["names_ok"]:
+        # Nothing can be saved now: the saved list shows, read-only (one note).
+        items = {**items, "names_ok": False}
     meta_icon = names.install_icon(record)
     mark = request.GET.get("mark") or ""
     return _render(request, "hub_settings/ha_choose.html", "apps", app_id=app_id, name=name, icon=meta_icon,
@@ -175,6 +186,7 @@ def choose(request, app_id, kind):
                    sub=f"{name} can {phrase[4:]} the {plural} you choose." if phrase.startswith("Can ")
                    else f"{name} can use the {plural} you choose.",
                    items=items, q=request.GET.get("q") or "", mark=mark,
+                   ha_note=HA_UNSAVED if unsaved else HA_DOWN,
                    # Only when the page shows a time ("Last used ..."); otherwise it's noise.
                    tz_note=ha_access.tz_note() if any(r.get("last") for g in items["groups"]
                                                       for r in g["rows"]) else "",

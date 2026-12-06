@@ -12,7 +12,7 @@ import logging
 import re
 import time
 import unicodedata
-from datetime import timedelta
+from datetime import timedelta, timezone as dt_timezone
 from fnmatch import fnmatchcase
 
 from django.urls import reverse
@@ -83,12 +83,27 @@ def fold(text):
 
 class Names:
     """Home Assistant's names, rooms and device classes for one instance.
-    ``ok`` False when Home Assistant couldn't be read (names are humanised)."""
 
-    def __init__(self, ok, things=None, phones=None):
-        self.ok = ok
+    Each list carries its own flag: ``things_ok`` (states and the registry)
+    and ``phones_ok`` (the notify services). A list whose lookup failed is
+    empty with its flag False, never an empty list that reads as "none":
+    a save checks the flag of the list it validates against
+    (:meth:`ok_for`). ``ok`` is every list read."""
+
+    def __init__(self, ok, things=None, phones=None, phones_ok=None):
+        self.things_ok = bool(ok)
+        self.phones_ok = self.things_ok if phones_ok is None else bool(phones_ok)
         self.things = things or {}
         self.phones = phones or {}
+
+    @property
+    def ok(self):
+        return self.things_ok and self.phones_ok
+
+    def ok_for(self, pattern):
+        """Whether the list ``pattern`` (an entity id or glob) is matched
+        against was read."""
+        return self.phones_ok if pattern.startswith("notify.") else self.things_ok
 
     def has(self, eid):
         if eid.startswith("notify."):
@@ -99,11 +114,11 @@ class Names:
         if eid.startswith("notify."):
             name = self.phones.get(eid) or humanise(eid.split(".", 1)[1].removeprefix("mobile_app_"))
             return {"id": eid, "name": name, "room": "", "device_id": "", "device_class": "",
-                    "domain": "notify", "found": eid in self.phones or not self.ok}
+                    "domain": "notify", "found": eid in self.phones or not self.phones_ok}
         t = self.things.get(eid)
         if t is None:
             return {"id": eid, "name": humanise(eid), "room": "", "device_id": "", "device_class": "",
-                    "domain": eid.split(".", 1)[0], "found": not self.ok}
+                    "domain": eid.split(".", 1)[0], "found": not self.things_ok}
         return t
 
     def matching(self, pattern):
@@ -125,13 +140,38 @@ def names_for(instance, fresh=False):
     if hit and not fresh and time.monotonic() - hit[0] < NAMES_TTL:
         return hit[1]
     value = _load_names(instance)
-    if value.ok:
+    if value.ok:  # only a complete read is reused
         _names_cache[instance] = (time.monotonic(), value)
     return value
 
 
 def forget_names():
     _names_cache.clear()
+
+
+PROBE_TIMEOUT = 2  # seconds: the Choose page's "does Home Assistant answer now?"
+
+
+def _probe(instance):
+    """A cheap, uncached check that Home Assistant answers (``GET /api/``)."""
+    import requests
+
+    from . import ha as ha_config
+
+    try:
+        url, token = ha_config.connection(instance)
+        resp = requests.get(f"{url.rstrip('/')}/api/", headers={"Authorization": f"Bearer {token}"},
+                            timeout=PROBE_TIMEOUT, allow_redirects=False)
+        return resp.status_code == 200
+    except Exception as exc:
+        log.info("Home Assistant %s didn't answer the probe: %s", instance, exc)
+        return False
+
+
+def answers(instance):
+    """Whether ``instance`` answers now. The Choose page offers Save only
+    then, whatever the names cache holds."""
+    return _probe(instance)
 
 
 def _load_names(instance):
@@ -143,9 +183,15 @@ def _load_names(instance):
     except Exception as exc:  # HA down, not set up, a bad reply
         log.info("Home Assistant names for %s unavailable: %s", instance, exc)
         return Names(False)
+    # The phones list has its own flag: a failed get_services is "not read",
+    # never "no phones" (a save of the phone list is refused as a whole then).
     try:
-        services_ = (ha.ws_commands({"type": "get_services"}, instance=instance) or [None])[0] or {}
-    except Exception:
+        services_ = (ha.ws_commands({"type": "get_services"}, instance=instance) or [None])[0]
+        phones_ok = isinstance(services_, dict)
+    except Exception as exc:
+        log.info("Home Assistant services for %s unavailable: %s", instance, exc)
+        services_, phones_ok = None, False
+    if not phones_ok:
         services_ = {}
     areas = {a.get("area_id"): a.get("name") or "" for a in reg.get("areas") or () if isinstance(a, dict)}
     devices = {d.get("id"): d for d in reg.get("devices") or () if isinstance(d, dict)}
@@ -171,7 +217,7 @@ def _load_names(instance):
     for svc in (notify or {}):
         if isinstance(svc, str) and svc.startswith("mobile_app_"):
             phones[f"notify.{svc}"] = by_slug.get(svc[len("mobile_app_"):]) or humanise(svc[len("mobile_app_"):])
-    return Names(True, things, phones)
+    return Names(True, things, phones, phones_ok=phones_ok)
 
 
 # --- words -------------------------------------------------------------------------
@@ -542,7 +588,7 @@ def describe_lines(perms, record=None, *, on=None, names_of=names_for, uses=(), 
                            "phrase": "Can run the scene" if len(rows) == 1 else "Can run these scenes", "rows": rows,
                            # An empty list says why (UX item 6): Home Assistant has none, or none is allowed yet.
                            "none_text": "" if rows else (
-                               "None allowed yet." if names.ok and names.matching("scene.*")
+                               "None allowed yet." if names.ok_for("scene.*") and names.matching("scene.*")
                                else "No scenes in Home Assistant yet."),
                            "approve_perms": sorted(s["approve"]),
                            "changed": sum(1 for r in rows if r["changed"] is not None),
@@ -823,12 +869,16 @@ def choose_line(record, kind):
     return None
 
 
-def choose_items(record, inst, cap, *, names_of=names_for, now=None):
-    """The Choose page's rows: ``{"groups", "chosen", "total", "flat", "seeded", "names_ok"}``."""
+def choose_items(record, inst, cap, *, names_of=names_for, now=None, live=True):
+    """The Choose page's rows: ``{"groups", "chosen", "total", "flat", "seeded", "names_ok"}``.
+    ``names_ok``: the list this page validates against was read and
+    Home Assistant answers now (``live``); only then can it be saved."""
     from broker.models import HaPickState
 
     now = now or timezone.now()
     names = names_of(inst)
+    listed = names.ok_for(cap[5:])
+    names_ok = listed and live
     st = HaPickState.objects.filter(install=record, instance=inst, cap=cap).first()
     seeded = st is not None and st.confirmed_at is None and bool(st.proposed)
     current = set(ha_policy.picks(record).get((inst, cap), ()))
@@ -839,7 +889,7 @@ def choose_items(record, inst, cap, *, names_of=names_for, now=None):
     # page never reads as if nothing were chosen; it offers no Save then.
     gone = [dict(names.get(t)) for t in sorted(chosen - ids)]
     for t in gone:
-        t["found"] = not names.ok
+        t["found"] = not listed
     uses = _uses(record.app_id)
     last = {}
     for u in uses:
@@ -870,8 +920,8 @@ def choose_items(record, inst, cap, *, names_of=names_for, now=None):
         order += [k for k in ("No room", "Not found in Home Assistant") if k in by_room]
         groups = [{"room": k, "rows": sorted(by_room[k], key=lambda r: fold(r["name"])),
                    "missing": k == "Not found in Home Assistant"} for k in order]
-    return {"groups": groups, "chosen": len(chosen & (ids | set(t["id"] for t in gone))) if names.ok else len(chosen),
-            "total": len(rows), "flat": flat, "seeded": seeded, "names_ok": names.ok,
+    return {"groups": groups, "chosen": len(chosen & (ids | set(t["id"] for t in gone))) if listed else len(chosen),
+            "total": len(rows), "flat": flat, "seeded": seeded, "names_ok": names_ok,
             "missing_seeds": [humanise(m) for m in (st.missing or ())] if seeded and st else [],
             "valid": ids | chosen}
 
@@ -890,21 +940,20 @@ def _day_text(day):
 
 
 def days_left(g, now):
-    """Whole days the recording still needs, rounded up (UX): it ends
-    GATE_DAYS after it started, or, after a day that restarted the clock,
-    GATE_DAYS after the start of the next day (hub time). At least 1 while
-    the gate says it's too new."""
-    import datetime
-    import math
-
-    since, clean = g.get("log_since"), g.get("clean_since")
-    zone = _hub_time(now).tzinfo
-    if since is not None and clean == _hub_time(since).date() + timedelta(days=1):
-        start = since
-    else:
-        start = datetime.datetime.combine(clean, datetime.time(), tzinfo=zone)
-    left = (start + timedelta(days=ha_policy.GATE_DAYS) - now).total_seconds() / 86400
-    return max(1, math.ceil(left))
+    """Whole days until Block can be chosen, rounded up: the gate opens at
+    :func:`ha_policy.gate_opens_at` (midnight, hub time, after the clean
+    days), so "1 more day" exactly when that is less than 24 hours away.
+    None once it has opened (no count). Counted in elapsed time, so a
+    23- or 25-hour day around an offset change counts as it really is."""
+    clean = g.get("clean_since")
+    if clean is None:
+        return None
+    opens = ha_policy.gate_opens_at(clean)
+    # In UTC: two datetimes in the same ZoneInfo subtract by wall clock.
+    left = (opens.astimezone(dt_timezone.utc) - now.astimezone(dt_timezone.utc)).total_seconds()
+    if left <= 0:
+        return None
+    return int(left // 86400) + 1
 
 
 def mode_view(now=None):
@@ -973,8 +1022,8 @@ def mode_view(now=None):
             parts.append(f"{n} app{' is' if n == 1 else 's are'} still unlimited")
         if kinds & {"telemetry_gap", "in_flight"}:
             parts.append("some calls haven't been counted yet")
-        if "too_new" in kinds and g.get("clean_since"):
-            left = days_left(g, now)
+        left = days_left(g, now) if "too_new" in kinds else None
+        if left:
             parts.append(f"recording for {left} more day{'' if left == 1 else 's'}")
         gate_text = "Not yet: " + (", ".join(parts) if parts else "still recording") + "."
     return {"mode": mode, "gate": g, "ready": g["ok"], "gate_text": gate_text, "rows": rows,

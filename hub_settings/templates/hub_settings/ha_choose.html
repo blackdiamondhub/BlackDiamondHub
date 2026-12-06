@@ -47,7 +47,7 @@
 {% include 'hub_settings/_apps_messages.html' %}
 {% if items.seeded %}<div class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> Chosen for you from what {{ name }} used before. Check them, then tap Save.</div>{% endif %}
 {% if items.missing_seeds %}<div class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ name }} used to list these, but Home Assistant doesn't have them: {{ items.missing_seeds|join:", " }}.</div>{% endif %}
-{% if not items.names_ok %}<div class="hst-note warn" role="status"><i class="fas fa-circle-exclamation" aria-hidden="true"></i> Home Assistant isn't answering, so this list can't be changed now. What's saved is unchanged.</div>{% endif %}
+{% if not items.names_ok %}<div class="hst-note warn" role="status"><i class="fas fa-circle-exclamation" aria-hidden="true"></i> {{ ha_note }}</div>{% endif %}
 <form method="post" id="hc-form" class="hst-card"{% if items.seeded and items.names_ok %} data-save-ready{% endif %}>{% csrf_token %}
     {% if not items.flat %}
     <div class="hc-tools" id="hc-tools">
