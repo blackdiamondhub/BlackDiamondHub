@@ -7,12 +7,14 @@
  * list row, even one the edge cuts off: it sits in the side gutter outside
  * every card (the right one by preference, the same side all the way down),
  * else over a shorter fade under the content, else it hides (see fit()).
+ * The side is picked once per page and viewport width (gutter()).
  *
  *   data-scroll-hint="off"   on a scroller or an ancestor: no chevron there
  *                            (on <body>: none on the whole page)
  *   --hub-scroll-hint-bg     colour the fade ends in (default: the background
  *   --hub-scroll-hint-fg     behind the scroller) / the chevron colour
  *   window.hubScrollHint.refresh()   rescan now, e.g. after swapping content
+ *                                    (it keeps each scroller's side)
  */
 (function () {
     var SLACK = 8, MIN_H = 120, MIN_W = 160;
@@ -115,7 +117,7 @@
     // or the whole gutter when that is narrower, down to MIN_GUTTER (the 24 px
     // chevron with 8 px either side).
     var GUTTER = 64, MIN_GUTTER = 40, INSET = 38, MIN_BAND = 32, PAD = 6;
-    var sides = new Map();  // scroller -> its gutter (gutter()), until the next scan
+    var sides = new Map();  // scroller -> its latched gutter (gutter())
     // Phones: a row cut off by the screen edge is cue enough, and there is no room beside it.
     var PHONE = window.matchMedia ? window.matchMedia('(max-width: 600px)') : { matches: false };
 
@@ -269,7 +271,11 @@
     // band (a toolbar or heading at the top, whose bottom is above the band at
     // scrollTop 0; a sticky one where it is now) doesn't decide the side.
     // A box as wide as the scroller (a page background) has no edge to cross.
-    // {x: centre, w: width} or null; kept until the next scan.
+    // {x: centre, w: width} or null. Latched: picked once per scroller, then
+    // kept until its width (or the chevron's height) changes or the page
+    // finishes loading, so scrolling and rescans (sticky content moving in and
+    // out of the band) can hide the chevron or fall back to the fade but never
+    // move it to the other side (#105). An empty scroller doesn't latch.
     function gutter(el, left, right, h) {
         var k = sides.get(el);
         if (k && Math.abs(k.left - left) < 1 && Math.abs(k.right - right) < 1 && k.h === h) return k.side;
@@ -300,7 +306,8 @@
                 side = { x: x, w: Math.min(GUTTER, 2 * Math.min(Math.abs(x - hi), Math.abs(x - lo), x - left, right - x)) };
             }
         }
-        sides.set(el, { left: left, right: right, h: h, side: side });
+        if (found.content.length) sides.set(el, { left: left, right: right, h: h, side: side });
+        else sides.delete(el);
         return side;
     }
 
@@ -384,11 +391,10 @@
 
     function scan() {
         if (!document.body || document.hidden || paused) return;
-        sides.clear();
         var want = innerScrollers(), page = pageScroller();
         if (page) want.push(page);
         hints.forEach(function (hint, el) {
-            if (want.indexOf(el) < 0 || !hint.isConnected) { hint.remove(); hints.delete(el); }
+            if (want.indexOf(el) < 0 || !hint.isConnected) { hint.remove(); hints.delete(el); sides.delete(el); }
         });
         want.forEach(function (el) { if (!hints.has(el)) hints.set(el, make(el)); });
         update();
@@ -397,7 +403,8 @@
     document.addEventListener('scroll', schedule, true);
     document.addEventListener('transitionend', schedule, true);
     window.addEventListener('resize', scan);
-    window.addEventListener('load', scan);
+    // Late images and fonts move content: pick the sides again once loaded.
+    window.addEventListener('load', function () { sides.clear(); scan(); });
     document.addEventListener('visibilitychange', scan);
     if (document.readyState !== 'loading') scan();
     else document.addEventListener('DOMContentLoaded', scan);
