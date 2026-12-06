@@ -9,6 +9,7 @@ support".
 """
 import hashlib
 import logging
+import math
 import re
 import time
 import unicodedata
@@ -145,33 +146,53 @@ def names_for(instance, fresh=False):
     return value
 
 
+def cached_names(instance):
+    """The cached :class:`Names` for ``instance`` if still fresh, else None
+    (never reads Home Assistant)."""
+    hit = _names_cache.get(instance)
+    if hit and time.monotonic() - hit[0] < NAMES_TTL:
+        return hit[1]
+    return None
+
+
 def forget_names():
     _names_cache.clear()
 
 
-PROBE_TIMEOUT = 2  # seconds: the Choose page's "does Home Assistant answer now?"
+FRESH_TIMEOUT = 2  # seconds: the Choose page's fresh read before it offers Save
+_fresh_pool = None
 
 
-def _probe(instance):
-    """A cheap, uncached check that Home Assistant answers (``GET /api/``)."""
-    import requests
-
-    from . import ha as ha_config
+def _fresh_load(instance):
+    from django.db import connection
 
     try:
-        url, token = ha_config.connection(instance)
-        resp = requests.get(f"{url.rstrip('/')}/api/", headers={"Authorization": f"Bearer {token}"},
-                            timeout=PROBE_TIMEOUT, allow_redirects=False)
-        return resp.status_code == 200
-    except Exception as exc:
-        log.info("Home Assistant %s didn't answer the probe: %s", instance, exc)
-        return False
+        return _load_names(instance)
+    finally:
+        connection.close()  # a worker thread's own connection, if the provider opened one
 
 
-def answers(instance):
-    """Whether ``instance`` answers now. The Choose page offers Save only
-    then, whatever the names cache holds."""
-    return _probe(instance)
+def fresh_names(instance):
+    """:class:`Names` read from Home Assistant now, from the same sources as
+    every list (states and registry for things, ``get_services`` for phones),
+    never the cache. A read that doesn't finish within FRESH_TIMEOUT is
+    ``Names(False)``: nothing is read, so nothing can be saved. A complete
+    read refreshes the cache."""
+    global _fresh_pool
+    from concurrent.futures import ThreadPoolExecutor
+
+    if _fresh_pool is None:
+        _fresh_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ha-fresh")
+    future = _fresh_pool.submit(_fresh_load, instance)
+    try:
+        value = future.result(timeout=FRESH_TIMEOUT)
+    except Exception as exc:  # timed out, or the read itself failed
+        future.cancel()
+        log.info("Home Assistant %s: no fresh read for Choose: %r", instance, exc)
+        return Names(False)
+    if value.ok:
+        _names_cache[instance] = (time.monotonic(), value)
+    return value
 
 
 def _load_names(instance):
@@ -940,9 +961,10 @@ def _day_text(day):
 
 
 def days_left(g, now):
-    """Whole days until Block can be chosen, rounded up: the gate opens at
-    :func:`ha_policy.gate_opens_at` (midnight, hub time, after the clean
-    days), so "1 more day" exactly when that is less than 24 hours away.
+    """Whole days until Block can be chosen, rounded up (a real ceiling):
+    the gate opens at :func:`ha_policy.gate_opens_at` (midnight, hub time,
+    after the clean days), so "1 more day" from 24 hours away down to the
+    moment it opens, and exactly 48 hours is "2 more days".
     None once it has opened (no count). Counted in elapsed time, so a
     23- or 25-hour day around an offset change counts as it really is."""
     clean = g.get("clean_since")
@@ -953,7 +975,7 @@ def days_left(g, now):
     left = (opens.astimezone(dt_timezone.utc) - now.astimezone(dt_timezone.utc)).total_seconds()
     if left <= 0:
         return None
-    return int(left // 86400) + 1
+    return math.ceil(left / 86400)
 
 
 def mode_view(now=None):

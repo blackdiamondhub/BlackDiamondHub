@@ -136,7 +136,16 @@ def choose(request, app_id, kind):
     record = _record(app_id)
     inst, cap, grants = _parse_kind(record, kind)
     name = names.install_name(record)
-    nm = ha_access.names_for(inst)
+    if request.method == "POST":
+        nm = ha_access.names_for(inst)
+    else:
+        # Save is offered only if the list this page shows was read from Home
+        # Assistant now (the same source: get_services for phones, states and
+        # the registry for things). A cached flag never enables Save; the
+        # cache only supplies names when the fresh read failed.
+        fresh = ha_access.fresh_names(inst)
+        live = fresh.ok_for(cap[5:])
+        nm = fresh if live else (ha_access.cached_names(inst) or fresh)
     things = nm.matching(cap[5:])
     domain = cap[5:].split(".", 1)[0]
     plural = ha_access.noun(domain, things)
@@ -171,10 +180,7 @@ def choose(request, app_id, kind):
         what = plural if n != 1 else ha_access.noun(domain, things, one=True)
         messages.success(request, f"Saved. {name} can use {n} {what}." if n else f"Saved. {name} can't use any {plural}.")
         return saved_redirect(request, request.path)
-    # Save is offered only if Home Assistant answers now, whatever the names
-    # cache (up to NAMES_TTL old) says.
-    items = ha_access.choose_items(record, inst, cap,
-                                   live=nm.ok_for(cap[5:]) and ha_access.answers(inst))
+    items = ha_access.choose_items(record, inst, cap, names_of=lambda i: nm, live=live)
     unsaved = request.session.pop(_UNSAVED_KEY, None) == request.path
     if unsaved or not items["names_ok"]:
         # Nothing can be saved now: the saved list shows, read-only (one note).

@@ -9,8 +9,10 @@ import ast
 import datetime
 import html
 import itertools
+import math
 import pathlib
 import re
+import time
 from html.parser import HTMLParser
 from unittest import mock
 from zoneinfo import ZoneInfo
@@ -350,18 +352,15 @@ class ChooseOutageTests(Base):
 
     def test_a_warm_cache_with_home_assistant_down_offers_no_save(self):
         self.assertIn("hst-choose-save", self.client.get(self.url).content.decode())  # cache warm
-        self.ha_up = False  # HA stops answering; the names cache still holds an ok list
+        self.names = ha_access.Names(False, {}, {})  # HA stops answering; no forget: the cache still says ok
         page = self.client.get(self.url).content.decode()
         self.no_save(page)
         self.assertIn(html.escape(ha_access_views.HA_DOWN), page)
         self.assertIn('value="switch.loose_1" checked', page)
         # and a POST from the earlier page is still refused
-        self.names = ha_access.Names(False, {}, {})
         self.client.post(self.url, {"pick": ["switch.loose_2"]}, follow=True)
         self.assertEqual(sorted(self.picks()), ["switch.loose_1"])
-        self.ha_up = True  # back: Save again
-        self.names = self.ok_names
-        ha_access.forget_names()
+        self.names = self.ok_names  # back: Save again (no forget needed: the GET reads afresh)
         self.assertIn("hst-choose-save", self.client.get(self.url).content.decode())
 
     def test_the_in_page_save_hides_under_the_save_bar(self):
@@ -382,7 +381,7 @@ class ListFlagTests(Base):
 
     LOOKUPS = ("get_all_states", "get_registry", "get_services")
 
-    def sdk(self, failing=(), services_reply=None):
+    def sdk(self, failing=(), services_reply=None, slow=()):
         from bdh_sdk.ha import HAError
 
         states = [{"entity_id": "switch.loose_1", "attributes": {"friendly_name": "Loose 1"}},
@@ -393,6 +392,8 @@ class ListFlagTests(Base):
 
         def lookup(name, value):
             def f(*a, **kw):
+                if name in slow:
+                    time.sleep(1)
                 if name in failing:
                     raise HAError(f"{name} failed")
                 return value
@@ -454,7 +455,7 @@ class ListFlagTests(Base):
     def test_a_phone_save_is_refused_whole_when_only_get_services_failed(self):
         url = self.phone_setup()
         # Remove A and add B in one Save, with the entity reads fine and get_services failing.
-        with self.sdk(("get_services",)), mock.patch("hub_settings.ha_access._probe", return_value=True):
+        with self.sdk(("get_services",)):
             ha_access.forget_names()
             page = self.client.get(url).content.decode()
             self.assertNotRegex(page, r'<button[^>]*data-save>')
@@ -464,11 +465,64 @@ class ListFlagTests(Base):
 
     def test_the_same_phone_save_goes_through_when_get_services_answers(self):
         url = self.phone_setup()
-        with self.sdk(), mock.patch("hub_settings.ha_access._probe", return_value=True):
+        with self.sdk():
             ha_access.forget_names()
             self.assertRegex(self.client.get(url).content.decode(), r'<button[^>]*data-save>')
             self.client.post(url, {"pick": ["notify.mobile_app_phone_b"]}, follow=True)
         self.assertEqual(self.phone_picks(), ["notify.mobile_app_phone_b"])
+
+    # --- the fresh read before Save uses each list's own source (class) ---------
+
+    def both_pages(self):
+        self.publish(v("1.0.0", SWITCH_PICK, PHONES))
+        services.install("hello")
+        self.real_names()
+        with self.sdk():
+            services.save_ha_picks("hello", "ha", "pick:switch.*", ["switch.loose_1"], by="stefan")
+            services.save_ha_picks("hello", "ha", "pick:notify.*", ["notify.mobile_app_phone_a"], by="stefan")
+            lines = self.card()["desc"]["all"]
+        return {cap: next(ln["url"] for ln in lines if ln["cap"] == cap)
+                for cap in ("pick:switch.*", "pick:notify.*")}
+
+    def saves(self, url):
+        return bool(re.search(r'<button[^>]*data-save>', self.client.get(url).content.decode()))
+
+    def warm(self, urls):
+        with self.sdk():
+            for url in urls.values():
+                self.assertTrue(self.saves(url), url)  # every list read: Save, and the cache is warm
+        self.assertTrue(ha_access.cached_names("ha").ok)
+
+    def test_a_warm_cache_never_offers_save_for_a_list_that_cant_be_read_now(self):
+        urls = self.both_pages()
+        # Each list's sources: things = states + registry, phones = get_services
+        # (a failed states or registry read reads nothing at all).
+        sources = {"pick:switch.*": {"get_all_states", "get_registry"},
+                   "pick:notify.*": {"get_all_states", "get_registry", "get_services"}}
+        cases = [((f,), None) for f in self.LOOKUPS] + [((), "not a dict"), ((), [])]
+        for failing, reply in cases:
+            for cap, url in urls.items():
+                with self.subTest(failing=failing, reply=reply, page=cap):
+                    self.warm(urls)
+                    broken = set(failing) | ({"get_services"} if reply is not None else set())
+                    with self.sdk(failing, reply):
+                        self.assertEqual(self.saves(url), not (broken & sources[cap]))
+
+    def test_rest_healthy_and_only_get_services_failing_offers_no_phone_save(self):
+        urls = self.both_pages()
+        self.warm(urls)
+        with self.sdk(("get_services",)):
+            self.assertFalse(self.saves(urls["pick:notify.*"]))
+            self.assertTrue(self.saves(urls["pick:switch.*"]))
+
+    def test_a_fresh_read_slower_than_the_limit_offers_no_save(self):
+        urls = self.both_pages()
+        for slow in ("get_all_states", "get_services"):
+            for cap, url in urls.items():
+                with self.subTest(slow=slow, page=cap):
+                    self.warm(urls)
+                    with mock.patch.object(ha_access, "FRESH_TIMEOUT", 0.2), self.sdk(slow=(slow,)):
+                        self.assertFalse(self.saves(url))
 
 
 # --- class rules --------------------------------------------------------------------
@@ -531,14 +585,16 @@ class DaysLeftTests(Base):
         with mock.patch("django.utils.timezone.now", return_value=now):
             return ha_policy.gate(), ha_access.mode_view(now)
 
-    def test_one_more_day_exactly_when_less_than_24_hours_away(self):
+    def test_whole_days_rounded_up(self):
         self.zone("America/Phoenix")
         g = {"clean_since": datetime.date(2026, 12, 7)}
         opens = ha_policy.gate_opens_at(g["clean_since"])
         self.assertEqual(opens, self.at(ZoneInfo("America/Phoenix"), 2026, 12, 14))
         h = datetime.timedelta(hours=1)
-        for before, want in ((datetime.timedelta(seconds=1), 1), (23 * h, 1), (24 * h - datetime.timedelta(seconds=1), 1),
-                             (24 * h, 2), (47 * h, 2), (48 * h, 3), (7 * 24 * h - datetime.timedelta(seconds=1), 7)):
+        s1 = datetime.timedelta(seconds=1)
+        # days = ceil(seconds left / 86400): exactly 24 h is "1 more day", 48 h is "2".
+        for before, want in ((s1, 1), (23 * h, 1), (24 * h - s1, 1), (24 * h, 1), (24 * h + s1, 2),
+                             (47 * h, 2), (48 * h, 2), (48 * h + s1, 3), (7 * 24 * h, 7), (7 * 24 * h + s1, 8)):
             with self.subTest(before=before):
                 self.assertEqual(ha_access.days_left(g, opens - before), want)
         for after in (datetime.timedelta(0), h, 30 * h):
@@ -582,7 +638,8 @@ class DaysLeftTests(Base):
 
     def test_the_count_matches_the_gate_every_hour(self):
         # Class rule: the text shows a count exactly while the gate says too_new,
-        # and "1 more day" only in the last 24 hours, in zones with and
+        # and "1 more day" only in the last 24 hours (24 h itself included),
+        # and the count is ceil(time left / 24 h), in zones with and
         # without offset changes, across both 2026 US changes.
         for name, since in (("America/Los_Angeles", (2026, 10, 24, 18, 0)),
                             ("America/Los_Angeles", (2026, 2, 28, 9, 0)),
@@ -600,5 +657,6 @@ class DaysLeftTests(Base):
                     if left is not None:
                         utc = datetime.timezone.utc
                         to_open = (ha_policy.gate_opens_at(g["clean_since"]).astimezone(utc) - now.astimezone(utc))
-                        self.assertEqual(left == 1, to_open < datetime.timedelta(hours=24))
+                        self.assertEqual(left == 1, to_open <= datetime.timedelta(hours=24))
+                        self.assertEqual(left, math.ceil(to_open.total_seconds() / 86400))
                 now += datetime.timedelta(minutes=50)

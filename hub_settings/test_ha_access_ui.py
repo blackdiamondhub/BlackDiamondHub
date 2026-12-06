@@ -59,10 +59,6 @@ class HaScreens(AccessBase):
         p.start()
         self.addCleanup(p.stop)
         # The Choose page's uncached "does it answer now?" check.
-        self.ha_up = True
-        p = mock.patch("hub_settings.ha_access._probe", lambda inst: self.ha_up and self.names.things_ok)
-        p.start()
-        self.addCleanup(p.stop)
         self.addCleanup(ha_access.forget_names)
 
     def manage(self):
