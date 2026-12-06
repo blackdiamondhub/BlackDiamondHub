@@ -2686,18 +2686,27 @@ def _minted_for_running(row, generation, view, image):
 
 
 def _grandfather(row, generation, view, image):
-    """Adopt, once, a token generation an older hub image made (the provenance migration recorded it
-    with no build: ``IssuedGeneration.image`` ""), so an app keeps the Home Assistant access it had
-    across the deploy without a re-pair. Only when the container itself presents that generation's
-    token, runs, and its build is the catalog's digest for the version it runs, which is a version of
-    ``row`` (the installed one, or the one a pending swap's rollback restores). Records the build on
-    the generation (one-time: it is no longer "" after) and audits it. Anything else: False (fenced).
-    The caller holds ``row``'s identity locks (leases.fence + _lock_identity)."""
+    """Adopt, once, a token generation an older hub image made, so an app keeps the Home Assistant
+    access it had across the deploy without a re-pair. Such a generation was recorded by the
+    provenance migration either with no build (``IssuedGeneration.image`` "": the install named none)
+    or with the build the hub had admitted for its version (``admitted_image``), which a supervisor's
+    own same-version rebuild (#505) may have replaced since: a stale digest of the same version.
+
+    Only when the container itself runs and presents that generation's token, the version it runs is
+    the one the install's admitted build is for (the installed version; while a swap is pending, the
+    version it replaces), its image is the catalog's digest of that version, and the generation isn't a
+    pending swap's new token (minted by this hub for its build). A recorded digest must be the
+    install's admitted build and no other version's catalog build. Records the running build on the
+    generation (one-time: it is minted for that build after) and audits it. Anything else: False
+    (fenced). The caller holds ``row``'s identity locks (leases.fence + _lock_identity)."""
     from .models import AuditEntry, IssuedGeneration
 
-    issued = IssuedGeneration.objects.filter(app_id=row.app_id, generation=generation, image="")
-    if not issued.exists() or view.get("running") is not True:
+    issued = IssuedGeneration.objects.filter(app_id=row.app_id, generation=generation).first()
+    if issued is None or view.get("running") is not True:
         return False
+    recorded = issued.image or ""
+    if recorded and _same_build(recorded, image):
+        return False  # minted for it already: nothing to adopt
     tid = view.get("container_token_id")
     if not isinstance(tid, str) or tid != tokens.token_id(row.app_id, generation):
         return False
@@ -2705,19 +2714,29 @@ def _grandfather(row, generation, view, image):
     pending = row.pending_access or {}
     if generation == pending.get("generation"):
         return False  # a swap's new token: minted by this hub for its build, never one an older hub made
-    if not live or live not in {row.version, pending.get("old_version"), pending.get("version")} - {None, ""}:
+    if not live or live != (pending.get("old_version") if pending else row.version):
         return False
     data = catalog.get(refresh_stale=False)  # the cached copy: no network under the identity locks
+    if data is None:
+        return False
     try:
-        entry = catalog.by_image(row.app_id, image, data) if data is not None else None
+        entry = catalog.by_image(row.app_id, image, data)
+        stale = catalog.by_image(row.app_id, recorded, data) if recorded else None
     except catalog.CatalogError:
-        entry = None
+        return False
     if not entry or entry.get("version") != live or not _same_build(image, entry.get("image")):
         return False
-    if not issued.update(image=image):
+    if recorded:
+        # A same-version rebuild the hub didn't drive: the build the hub admitted for this version,
+        # replaced in the catalog since (or still listed, as this version only).
+        if not _same_build(recorded, row.admitted_image) or (stale and stale.get("version") != live):
+            return False
+    if not IssuedGeneration.objects.filter(pk=issued.pk, image=issued.image).update(image=image):
         return False
-    AuditEntry.record(row.app_id, "ha.generation_adopted", True, json.dumps(
-        {"generation": generation, "version": live, "image": _digest(image)}))
+    detail = {"generation": generation, "version": live, "image": _digest(image)}
+    if recorded:
+        detail["from_image"] = _digest(recorded)
+    AuditEntry.record(row.app_id, "ha.generation_adopted", True, json.dumps(detail))
     log.info("%s: token generation from before the provenance record adopted for %s", row.app_id, live)
     return True
 

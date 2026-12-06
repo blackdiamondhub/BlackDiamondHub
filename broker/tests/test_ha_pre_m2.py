@@ -1,6 +1,7 @@
 """An upgrade from a hub before token provenance (broker 0009): no app loses the Home Assistant
 access it holds. The provenance migration records a generation an older hub made with no build
-(``IssuedGeneration.image`` "") when the install named none; the first time such a generation
+(``IssuedGeneration.image`` "") when the install named none, or with the build the hub admitted,
+which a supervisor's own same-version rebuild may have replaced since; the first time such a generation
 must prove which build it was minted for (a swap's settle), it is adopted once, only when the
 container itself presents its token and runs the catalog's build of the version it runs
 (services._grandfather). Anything else stays fenced."""
@@ -31,7 +32,9 @@ def _migrate(targets=None):
 
 
 @override_settings(**SUPERVISOR)
-class PreM2UpgradeTests(AccessSetup, TransactionTestCase):
+class PreM2Base(AccessSetup, TransactionTestCase):
+    """A pre-M2 hub's snapshot, then the deploy (no tests)."""
+
     databases = {"default"}
 
     def setUp(self):
@@ -57,6 +60,8 @@ class PreM2UpgradeTests(AccessSetup, TransactionTestCase):
     def issued(self):
         return IssuedGeneration.objects.get(app_id="hello", generation=GEN).image
 
+
+class PreM2UpgradeTests(PreM2Base):
     def test_an_app_holding_access_keeps_it_across_the_deploy_with_no_new_token(self):
         self.publish(v("1.0.0", LEGACY))
         record = self.upgrade_from(LEGACY)
@@ -141,3 +146,104 @@ class PreM2UpgradeTests(AccessSetup, TransactionTestCase):
         self.assertEqual(self.issued(), "")
         self.assertTrue(services._grandfather(record, GEN, good, image))
         self.assertEqual(self.issued(), image)
+
+
+# A build of 1.0.0 the hub admitted before the supervisor rebuilt it on its own (#505): the catalog
+# replaced it in place with version("1.0.0")["image"], so it no longer lists it.
+STALE = "ghcr.io/blackdiamondhub/bdh-app-hello@sha256:" + "5" * 64
+
+
+class StaleRebuildTests(PreM2Base):
+    """A pre-M2 token recorded for the build the hub admitted, which a supervisor's same-version rebuild
+    has replaced since: adopted once for the catalog's current build of that version."""
+
+    def swap_back(self, perms=(KITCHEN,), after_deploy=None):
+        self.publish(v("1.0.0", *perms))
+        record = self.upgrade_from(*perms, manifest_image=STALE)
+        self.assertEqual((record.admitted_image, self.issued()), (STALE, STALE))  # the snapshot
+        if after_deploy:
+            after_deploy()
+        old = token_for(record)
+        self.assertEqual(self.light(old).status_code, 200)  # steady state checks no build
+        self.publish(v("2.0.0", HALL), v("1.0.0", *perms))
+        services.update_to("hello", approve=True, wait=False)
+        self.sup.apps["hello"].update(version="1.0.0", token=old)
+        services.settle_ha_access(self.record(), supervisor.get_app("hello"))
+        return old
+
+    def test_a_stale_same_version_build_is_adopted_once(self):
+        old = self.swap_back()
+        record = self.record()
+        self.assertIsNone(record.pending_access)
+        self.assertEqual((record.generation, record.ha_generation), (GEN, GEN))
+        self.assertEqual(self.issued(), version("1.0.0")["image"])
+        self.assertEqual(self.light(old).status_code, 200)
+        detail = json.loads(AuditEntry.objects.get(app_id="hello", op="ha.generation_adopted").detail)
+        self.assertEqual((detail["generation"], detail["from_image"]), (GEN, services._digest(STALE)))
+
+    def test_a_recorded_digest_that_isnt_the_admitted_build_stays_fenced(self):
+        other = "ghcr.io/blackdiamondhub/bdh-app-hello@sha256:" + "6" * 64
+        self.swap_back(after_deploy=lambda: IssuedGeneration.objects.filter(
+            app_id="hello", generation=GEN).update(image=other))
+        self.assertIsNotNone(self.record().pending_access)
+        self.assertEqual(self.issued(), other)
+        self.assertFalse(AuditEntry.objects.filter(op="ha.generation_adopted").exists())
+
+    def test_a_recorded_digest_of_another_version_stays_fenced(self):
+        # The digest the token was recorded for is the catalog's build of another version.
+        self.publish(v("1.0.0", KITCHEN))
+        record = self.upgrade_from(KITCHEN, manifest_image=version("0.9.0")["image"])
+        old = token_for(record)
+        self.publish(v("2.0.0", HALL), v("1.0.0", KITCHEN), v("0.9.0", KITCHEN))
+        services.update_to("hello", approve=True, wait=False)
+        self.sup.apps["hello"].update(version="1.0.0", token=old)
+        services.settle_ha_access(self.record(), supervisor.get_app("hello"))
+        self.assertIsNotNone(self.record().pending_access)
+        self.assertEqual(self.issued(), version("0.9.0")["image"])
+        self.assertFalse(AuditEntry.objects.filter(op="ha.generation_adopted").exists())
+
+    def test_each_condition_is_needed_for_a_stale_build(self):
+        self.publish(v("1.0.0", LEGACY))
+        record = self.upgrade_from(LEGACY, manifest_image=STALE)
+        good = supervisor.get_app("hello")
+        image = version("1.0.0")["image"]
+        for change in ({"running": False}, {"container_token_id": tokens.token_id("hello", GEN + 1)},
+                       {"installed_version": "2.0.0"}):
+            with self.subTest(change=change):
+                self.assertFalse(services._grandfather(record, GEN, {**good, **change}, image))
+        other = "ghcr.io/blackdiamondhub/bdh-app-hello@sha256:" + "6" * 64
+        with self.subTest("not the admitted build"):
+            self.assertFalse(services._grandfather(record.__class__(**{
+                **{f.attname: getattr(record, f.attname) for f in record._meta.concrete_fields},
+                "admitted_image": other}), GEN, good, image))
+        with self.subTest("the admitted build is another version's catalog build"):
+            self.publish(v("1.0.0", LEGACY), v("0.9.0", LEGACY))
+            gone = version("0.9.0")["image"]
+            IssuedGeneration.objects.filter(app_id="hello", generation=GEN).update(image=gone)
+            record.admitted_image = gone
+            self.assertFalse(services._grandfather(record, GEN, good, image))
+            IssuedGeneration.objects.filter(app_id="hello", generation=GEN).update(image=STALE)
+            record.admitted_image = STALE
+        with self.subTest("a swap's new version on the old token"):
+            # The old token's build is the version the swap replaces; never the version it installs.
+            self.publish(v("2.0.0", HALL), v("1.0.0", LEGACY))
+            record.pending_access = {"generation": GEN + 1, "old_generation": GEN,
+                                     "version": "2.0.0", "old_version": "1.0.0"}
+            new = {**good, "installed_version": "2.0.0"}
+            self.assertFalse(services._grandfather(record, GEN, new, version("2.0.0")["image"]))
+            record.pending_access = None
+        self.assertEqual(self.issued(), STALE)
+        self.assertTrue(services._grandfather(record, GEN, good, image))
+        self.assertEqual(self.issued(), image)
+        self.assertFalse(services._grandfather(record, GEN, good, image))  # once
+
+    def test_the_new_version_running_on_the_old_token_stays_fenced(self):
+        # The update ran but on the old token: the old token's build is the old version's, never the new.
+        self.publish(v("1.0.0", KITCHEN))
+        old = token_for(self.upgrade_from(KITCHEN, manifest_image=STALE))
+        self.publish(v("2.0.0", HALL), v("1.0.0", KITCHEN))
+        services.update_to("hello", approve=True, wait=False)
+        self.sup.apps["hello"].update(version="2.0.0", token=old)
+        services.settle_ha_access(self.record(), supervisor.get_app("hello"))
+        self.assertEqual(self.issued(), STALE)
+        self.assertFalse(AuditEntry.objects.filter(op="ha.generation_adopted").exists())
