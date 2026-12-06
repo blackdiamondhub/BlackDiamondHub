@@ -77,13 +77,13 @@
         margin: 0; padding: 16px 22px 12px; font-size: 12.5px; letter-spacing: .14em; color: var(--dim);
         font-weight: 600; text-transform: uppercase; border-bottom: 1px solid var(--line);
     }
-    .hst-row { display: flex; align-items: center; gap: 18px; padding: 16px 22px; border-bottom: 1px solid rgba(255,255,255,.05); }
+    .hst-row { display: flex; flex-wrap: wrap; align-items: center; gap: 18px; padding: 16px 22px; border-bottom: 1px solid rgba(255,255,255,.05); } /* wraps rather than overflow its card (.hst-card clips) */
     .hst-row:last-child { border-bottom: 0; }
     .hst-row .lbl { flex: 1; min-width: 0; }
     .hst-row .lbl b { display: block; font-size: 16px; font-weight: 500; }
     .hst-row .lbl small { display: block; color: var(--mut); font-size: 13.5px; margin-top: 3px; line-height: 1.35; }
     .hst-row .lbl .err { color: var(--red); }
-    .hst-row .ctl { display: flex; align-items: center; gap: 10px; }
+    .hst-row .ctl { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-width: 0; max-width: 100%; }
     .hst-in {
         height: 48px; border-radius: 12px; border: 1px solid var(--line); background: var(--card2); color: var(--fg);
         padding: 0 14px; font-size: 15px; min-width: 0;
@@ -174,7 +174,6 @@
         .hst-nav-tog[aria-expanded="true"] .chev { transform: rotate(180deg); }
         .hst-nav-list { padding: 0 0 16px; border-top: 1px solid var(--line); }
         .hst-nav.folds:not(.open) .hst-nav-list { display: none; }
-        .hst-row { flex-wrap: wrap; }
         .hst-in.txt { width: 100%; }
     }
 </style>

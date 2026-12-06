@@ -250,6 +250,13 @@ class SettingsWidthSourceTest(SimpleTestCase):
         self.assertRegex(css, r"\.hst-head > div:first-child:not\(\.act\) \{ flex: 1 1 28rem; min-width: 0; \}")
         self.assertRegex(css, r"\.hst-head \.act \{[^}]*flex-wrap: wrap")
 
+    def test_rows_wrap_rather_than_overflow_the_card(self):
+        # bdh-sdk#100 review: .hst-card hides overflow, so a row of buttons wider
+        # than the card was cut off on a phone with no sideways scroll to show it.
+        css = LAYOUT.read_text(encoding="utf-8")
+        self.assertRegex(css, r"\.hst-row \{[^}]*flex-wrap: wrap")
+        self.assertRegex(css, r"\.hst-row \.ctl \{[^}]*flex-wrap: wrap[^}]*max-width: 100%")
+
 
 class DisplayIsWideTest(TestCase):
     def test_display_settings_uses_the_wide_layout(self):
@@ -341,6 +348,20 @@ return out;"""
         self.assertLessEqual(abs(got["act"][0] - got["head"][0]), 1, "left-aligned")
         self.assertTrue(got["heights"] and min(got["heights"]) >= 48, got["heights"])
         self.assertLessEqual(phone["scroll"], phone["inner"], "no sideways scroll")
+
+    def test_no_card_cuts_anything_off(self):
+        # .hst-card hides overflow, so a too-wide row is cut off with no sideways scroll.
+        js = """const out = [];
+                for (const c of document.querySelectorAll('.hst-card')) {
+                    if (c.checkVisibility() && c.scrollWidth > c.clientWidth + 1)
+                        out.push(`${(c.querySelector('h3') || c).textContent.trim().slice(0, 30)}: ${c.scrollWidth - c.clientWidth} px`);
+                }
+                return out;"""
+        for name in ("hub_settings_guests", "hub_settings_location", "display_settings"):
+            for width, height in ((390, 844), (761, 900), (1920, 1080)):
+                with self.subTest(page=name, size=f"{width}x{height}"):
+                    self.measure(name, width, height)
+                    self.assertEqual(self.browser.execute_script(js), [])
 
     def test_phone_widths_match(self):
         for width, height in ((390, 844), (700, 1000)):
