@@ -510,3 +510,31 @@ class GateReviewTests(TestCase):
         self.assertEqual(ha_policy.mode(), "enforce")
         ha_policy.set_mode("log", by="stefan")  # going back never needs the gate
         self.assertEqual(ha_policy.mode(), "log")
+
+
+class DowngradeSchemaTests(TestCase):
+    """The previous hub image must keep working on the migrated schema: it
+    inserts installs without the new columns and deletes installs without
+    knowing about the new child tables (blocker 7)."""
+
+    def test_new_install_columns_are_nullable_in_the_database(self):
+        from django.db import connection
+        with connection.cursor() as c:
+            c.execute("SELECT column_name, is_nullable FROM information_schema.columns "
+                      "WHERE table_name = 'broker_appinstall' AND column_name = ANY(%s)",
+                      [["ha_held", "ha_generation", "pending_access"]])
+            self.assertEqual(dict(c.fetchall()), {"ha_held": "YES", "ha_generation": "YES",
+                                                  "pending_access": "YES"})
+
+    def test_a_raw_delete_of_an_install_cascades_to_its_ha_rows(self):
+        from django.db import connection
+        app = make_install("scoped")
+        HaTargetPick.objects.create(install=app, instance="", cap="pick:switch.*", target="switch.x")
+        HaPickState.objects.create(install=app, cap="pick:switch.*", confirmed_by="admin")
+        HaDeclinedGrant.objects.create(install=app, permission="ha.call:light.turn_on@light.x")
+        HaSceneApproval.objects.create(install=app, instance="", scene="scene.movie", members_hash="h")
+        with connection.cursor() as c:
+            c.execute("SET CONSTRAINTS ALL IMMEDIATE")  # check now, not at a commit TestCase never makes
+            c.execute("DELETE FROM broker_appinstall WHERE id = %s", [app.pk])  # what an older image's ORM sends
+        for model in (HaTargetPick, HaPickState, HaDeclinedGrant, HaSceneApproval):
+            self.assertFalse(model.objects.exists(), model.__name__)
