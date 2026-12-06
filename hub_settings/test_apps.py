@@ -18,6 +18,14 @@ from .apps_views import _fits, describe
 from .models import AppSetting
 
 
+def uninstall_form(app_id, **fields):
+    """The Manage page's uninstall form as posted: its appliances token (mandatory) plus ``fields``."""
+    from appliances import bindings
+
+    record = AppInstall.objects.filter(app_id=app_id).first()
+    return {"appliances_token": bindings.uninstall_token(record) if record else "", **fields}
+
+
 @override_settings(**SUPERVISOR)
 class AppsPageTests(SupervisorMixin, CatalogTestCase, TestCase):
     def setUp(self):
@@ -151,15 +159,15 @@ class AppsPageTests(SupervisorMixin, CatalogTestCase, TestCase):
         self.install(perm=["alerts"])
         url = reverse("hub_settings_app_uninstall", args=["hello"])
         with patch("hub_settings.apps_views.jobs.running", return_value=True):
-            busy = self.client.post(url, HTTP_ACCEPT="application/json")
+            busy = self.client.post(url, uninstall_form("hello"), HTTP_ACCEPT="application/json")
         self.assertEqual(busy.status_code, 409)
         self.assertEqual(busy.json(), {"ok": False, "error": "Wait for the current job to finish first."})
         with patch.object(services, "uninstall", side_effect=services.ServiceError("supervisor is down")):
-            failed = self.client.post(url, HTTP_ACCEPT="application/json")
+            failed = self.client.post(url, uninstall_form("hello"), HTTP_ACCEPT="application/json")
         self.assertEqual(failed.status_code, 502)
         self.assertEqual(failed.json()["error"], "Couldn't uninstall: supervisor is down")
         self.assertTrue(AppInstall.objects.exists())
-        done = self.client.post(url, HTTP_ACCEPT="application/json")
+        done = self.client.post(url, uninstall_form("hello"), HTTP_ACCEPT="application/json")
         self.assertEqual(done.json(), {"ok": True, "purged_data": False, "next": reverse("hub_settings_apps")})
         self.assertFalse(AppInstall.objects.exists())
         self.assertContains(self.client.get(reverse("hub_settings_apps")), "Uninstalled.")
@@ -172,9 +180,9 @@ class AppsPageTests(SupervisorMixin, CatalogTestCase, TestCase):
             with self.subTest(purged=purged):
                 self.install(perm=["alerts"])
                 AppInstall.objects.filter(app_id="hello").update(manifest={"id": "hello", "name": "Hello"})
-                with patch.object(services, "uninstall", side_effect=lambda app_id, purge, eligible: (
+                with patch.object(services, "uninstall", side_effect=lambda app_id, purge, eligible, **kw: (
                         AppInstall.objects.filter(app_id=app_id).delete(), {"deleted": app_id, "purged_data": purged})[1]):
-                    done = self.client.post(url, {"purge": "on"}, HTTP_ACCEPT="application/json")
+                    done = self.client.post(url, uninstall_form("hello", purge="on"), HTTP_ACCEPT="application/json")
                 self.assertEqual(done.json()["purged_data"], purged)
                 page = self.client.get(reverse("hub_settings_apps"))
                 if purged:
@@ -427,22 +435,27 @@ class AppsPageTests(SupervisorMixin, CatalogTestCase, TestCase):
 
     def test_uninstall(self):
         self.install(perm=["alerts"])
-        response = self.client.post(reverse("hub_settings_app_uninstall", args=["hello"]), {"purge": "on"})
+        response = self.client.post(reverse("hub_settings_app_uninstall", args=["hello"]),
+                                    uninstall_form("hello", purge="on"))
         self.assertRedirects(response, reverse("hub_settings_apps"), fetch_redirect_response=False)
         self.assertFalse(AppInstall.objects.exists())
         delete = next(r for r in self.sup.requests if r.method == "DELETE")
         self.assertEqual(delete.url.params["purge_data"], "true")
 
-    def test_manage_page_warns_which_appliances_go_with_the_app(self):
-        from appliances.models import Appliance
+    def test_manage_page_offers_keep_or_remove_for_its_appliances(self):
+        from appliances import bindings
 
         self.install(perm=["alerts"])
+        page = self.client.get(reverse("hub_settings_app_manage", args=["hello"]))
+        self.assertContains(page, 'id="ap-uninstall-appl" hidden')
         record = AppInstall.objects.get(app_id="hello")
+        bindings.create_appliance("heater", record, "water_heater/1", "Water heater")
         page = self.client.get(reverse("hub_settings_app_manage", args=["hello"]))
-        self.assertNotContains(page, "Uninstalling also removes")
-        Appliance.objects.create(key="heater", install=record, type="water_heater/1", name="Water heater")
-        page = self.client.get(reverse("hub_settings_app_manage", args=["hello"]))
-        self.assertContains(page, "Uninstalling also removes Water heater with its readings, incidents and history.")
+        self.assertNotContains(page, 'id="ap-uninstall-appl" hidden')
+        self.assertContains(page, "Its appliances: <span data-appl-names>Water heater</span>")
+        self.assertContains(page, "Keep them, with no connector")
+        self.assertContains(page, "Remove them and their history")
+        self.assertContains(page, f'name="appliances_token" value="{bindings.uninstall_token(record)}"')
 
     def test_install_blocked_when_memory_budget_is_full(self):
         sheet = self.client.get(reverse("hub_settings_store_app", args=["hello"]))

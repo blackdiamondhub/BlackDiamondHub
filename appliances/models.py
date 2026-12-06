@@ -10,15 +10,35 @@ INCIDENT_STATES = [(s, s) for s in (OPEN, ACKNOWLEDGED, RESOLVED, SNOOZED)]
 LIVE_STATES = (OPEN, ACKNOWLEDGED, SNOOZED)
 
 PENDING, DELIVERED, FAILED, CANCELLED = "pending", "delivered", "failed", "cancelled"
-DELIVERY_STATES = [(s, s) for s in (PENDING, DELIVERED, FAILED, CANCELLED)]
+# Claimed by one outbox pass and being sent now (outbox.run_due); recovered to pending when its claim expires.
+SENDING = "sending"
+DELIVERY_STATES = [(s, s) for s in (PENDING, SENDING, DELIVERED, FAILED, CANCELLED)]
 
 RECENT_EVENTS = 20
 
 
+class ApplianceQuerySet(models.QuerySet):
+    def bound(self):
+        from .bindings import ACTIVE
+
+        return self.filter(ACTIVE)
+
+    def unbound(self):
+        from .bindings import ACTIVE
+
+        return self.filter(~ACTIVE)
+
+
 class Appliance(models.Model):
     key = models.SlugField(max_length=64, unique=True, help_text="Stable id the connector reports under.")
-    # PROTECT: an appliance only goes through appliances.remove (it's the hub's, not the connector's).
-    install = models.ForeignKey("broker.AppInstall", on_delete=models.PROTECT, related_name="appliances")
+    # The connector that serves it is its active Binding (appliances.bindings). This column is a shadow of
+    # that, kept for one stable release so the previous image still runs on this schema; only
+    # appliances.bindings reads or writes it (appliances/tests/test_bindings_guard.py). PROTECT: an
+    # appliance only goes through appliances.remove.
+    legacy_install = models.ForeignKey("broker.AppInstall", on_delete=models.PROTECT, null=True, blank=True,
+                                       db_column="install_id", related_name="+")
+    # Set while a removal is pending or retrying (appliances.remove): silent and fenced meanwhile.
+    remove_requested_at = models.DateTimeField(null=True, blank=True)
     type = models.CharField(max_length=48)
     name = models.CharField(max_length=80)
     created = models.DateTimeField(auto_now_add=True)
@@ -32,11 +52,52 @@ class Appliance(models.Model):
     identity = models.JSONField(default=dict, blank=True)
     identity_staff = models.JSONField(default=dict, blank=True)
 
+    objects = ApplianceQuerySet.as_manager()
+
     class Meta:
         ordering = ["name", "key"]
 
     def __str__(self):
         return self.name
+
+
+class Binding(models.Model):
+    """Which connector install served an appliance, over which interval. At most one is active (``until``
+    is null). History series don't carry it: a binding is a time interval on the appliance."""
+
+    UNINSTALL, REBIND, REMOVED, PUBLISHER_CHANGED = "uninstall", "rebind", "removed", "publisher_changed"
+    BACKFILL, ADDED, REINSTALL, ADMIN = "backfill", "added", "reinstall", "admin"
+
+    appliance = models.ForeignKey(Appliance, on_delete=models.CASCADE, related_name="bindings")
+    install = models.ForeignKey("broker.AppInstall", on_delete=models.SET_NULL, null=True, blank=True,
+                                related_name="bindings")
+    app_id = models.CharField(max_length=64)  # kept after the install row is gone
+    publisher = models.CharField(max_length=100, blank=True)  # "" = unknown
+    image = models.CharField(max_length=300, blank=True)
+    contract = models.CharField(max_length=48)
+    sources = models.JSONField(default=dict, blank=True)
+    spec_digest = models.CharField(max_length=64, blank=True)
+    since = models.DateTimeField()
+    until = models.DateTimeField(null=True, blank=True)
+    ended = models.CharField(max_length=24, blank=True)
+    approval = models.CharField(max_length=16)
+    approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
+                                    related_name="+")
+
+    class Meta:
+        ordering = ["-since", "-pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["appliance"], condition=Q(until__isnull=True), name="one_active_binding"),
+            models.CheckConstraint(condition=Q(until__isnull=True) | Q(until__gte=models.F("since")),
+                                   name="binding_interval"),
+            models.CheckConstraint(condition=Q(until__isnull=False) | Q(install__isnull=False),
+                                   name="active_binding_has_install"),
+        ]
+        indexes = [models.Index(fields=["app_id", "until"], name="binding_app_until")]
+
+    @property
+    def active(self):
+        return self.until is None
 
 
 class Mapping(models.Model):
@@ -143,6 +204,8 @@ class Delivery(models.Model):
     status = models.CharField(max_length=12, choices=DELIVERY_STATES, default=PENDING)
     delivered_at = models.DateTimeField(null=True, blank=True)
     last_error = models.CharField(max_length=200, blank=True)
+    claim_id = models.UUIDField(null=True, blank=True)
+    claim_until = models.DateTimeField(null=True, blank=True)
     created = models.DateTimeField(auto_now_add=True)
 
     class Meta:

@@ -247,6 +247,8 @@ def evaluate(appliance, now=None):
     now = now or timezone.now()
     with _lock, transaction.atomic():
         appliance = Appliance.objects.select_for_update().get(pk=appliance.pk)
+        if not Appliance.objects.filter(pk=appliance.pk).bound().exists():
+            return _no_connector(appliance, now)
         conds, unknown, unknown_headline = conditions(appliance, now)
         hidden = hidden_families(conds)
         live = {i.family: i for i in Incident.objects.filter(appliance=appliance, state__in=LIVE_STATES)}
@@ -318,14 +320,35 @@ def evaluate(appliance, now=None):
     return appliance.verdict
 
 
+def _no_connector(appliance, now):
+    """An appliance no connector reads: unknown, "No connector.", no incidents and no pushes (any left
+    live are resolved; ending the binding normally did that already). Caller holds the row lock."""
+    from . import outbox
+    from .bindings import NO_CONNECTOR, UNBOUND_EVIDENCE
+
+    stray = list(Incident.objects.select_for_update().filter(appliance=appliance, state__in=LIVE_STATES))
+    for inc in stray:
+        inc.state, inc.resolved_at = RESOLVED, now
+        _evidence(inc, now, UNBOUND_EVIDENCE, "No connector")
+        inc.save(update_fields=["state", "resolved_at", "evidence"])
+        outbox.cancel_pending(inc)
+    if stray:
+        _settle_parents(now)
+    appliance.verdict, appliance.headline, appliance.verdict_at = ap.UNKNOWN, NO_CONNECTOR, now
+    appliance.save(update_fields=["verdict", "headline", "verdict_at"])
+    return appliance.verdict
+
+
 def group(incident, now):
     """Link offline incidents that opened together and share a source under one parent."""
     from . import outbox
+    from .bindings import active_for
 
     keys = set(incident.source_key.split())
     if not keys:
         return None
     others = Incident.objects.filter(
+        active_for("appliance_id"),
         family=ap.OFFLINE, state__in=LIVE_STATES, appliance__isnull=False,
         opened_at__gte=incident.opened_at - GROUP_WINDOW).exclude(pk=incident.pk).select_related("appliance")
     shared = [o for o in others if keys & set(o.source_key.split())]
@@ -379,6 +402,10 @@ def _settle_parents(now):
             parent.save()
             outbox.cancel_pending(parent)
             continue
+        headline = parent_headline(children, parent.source_key)[:400]
+        if len(children) >= 2 and headline != parent.headline:
+            parent.headline = headline  # a child left (no connector, resolved): the next push says so
+            parent.save(update_fields=["headline"])
         top = max(children, key=lambda c: ap.severity_rank(c.severity)).severity
         if ap.severity_rank(top) > ap.severity_rank(parent.severity):
             parent.severity = top

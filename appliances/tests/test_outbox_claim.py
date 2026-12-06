@@ -1,0 +1,234 @@
+"""The outbox's persisted ``sending`` claim (plan §9.2, §18.1): a push is never lost, never sent after
+its appliance lost its connector, and at most duplicated by a hub that died mid-send."""
+import threading
+from datetime import timedelta
+from datetime import timezone as dt_timezone
+from unittest import mock
+
+from bdh_sdk import appliances as ap
+from django.core.management import call_command
+from django.core.management.base import CommandError
+from django.db import connection
+from django.test import TestCase, TransactionTestCase
+from django.utils import timezone
+
+from appliances import bindings, outbox
+from appliances.models import (CANCELLED, DELIVERED, FAILED, PENDING, SENDING, Appliance, Binding, Delivery,
+                               Incident)
+
+from .base import appliance, connector_install
+
+OK = (True, "HTTP 200")
+
+
+class _Fixture:
+    def setup(self):
+        for name, value in (("site_tz", dt_timezone.utc), ("night_window", (0, 0))):
+            patcher = mock.patch.object(outbox, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch("appliances.worker.nudge")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.install = connector_install()
+        self.heater = appliance(self.install)
+        self.now = timezone.now()
+
+    def queued(self, severity=ap.CRITICAL):
+        inc = Incident.objects.create(appliance=self.heater, family=ap.VENDOR_ALARM, severity=severity,
+                                      headline="Fault.", opened_at=self.now)
+        return outbox.on_open(inc, self.now)
+
+
+class ClaimTests(_Fixture, TestCase):
+    def setUp(self):
+        self.setup()
+
+    def test_sent_once_while_connected(self):
+        d = self.queued()
+        sender = mock.Mock(return_value=OK)
+        self.assertEqual(outbox.run_due(self.now, sender), 1)
+        self.assertEqual(outbox.run_due(self.now, sender), 0)
+        sender.assert_called_once()
+        d.refresh_from_db()
+        self.assertEqual((d.status, d.claim_id, d.attempts), (DELIVERED, None, 1))
+
+    def test_no_connector_before_dispatch_cancels_it(self):
+        d = self.queued()
+        bindings.end(self.heater, Binding.UNINSTALL)
+        sender = mock.Mock(return_value=OK)
+        self.assertEqual(outbox.run_due(self.now, sender), 0)
+        sender.assert_not_called()
+        d.refresh_from_db()
+        self.assertEqual(d.status, CANCELLED)
+
+    def test_a_pending_row_that_survived_the_unbind_is_cancelled_at_claim(self):
+        """Belt and braces: even if a pending row was left (an older writer), the claim rechecks."""
+        d = self.queued()
+        bindings.end(self.heater, Binding.UNINSTALL)
+        Delivery.objects.filter(pk=d.pk).update(status=PENDING)
+        sender = mock.Mock(return_value=OK)
+        outbox.run_due(self.now, sender)
+        sender.assert_not_called()
+        d.refresh_from_db()
+        self.assertEqual(d.status, CANCELLED)
+
+    def test_an_expired_claim_is_recovered_and_sent_again(self):
+        d = self.queued()
+        claim = outbox._claim(d.pk, self.now)  # the hub claimed it, then died before recording
+        self.assertEqual(claim.status, SENDING)
+        sender = mock.Mock(return_value=OK)
+        self.assertEqual(outbox.run_due(self.now, sender), 0)  # still claimed: not sent twice in parallel
+        later = self.now + outbox.CLAIM_TTL + timedelta(seconds=1)
+        self.assertEqual(outbox.run_due(later, sender), 1)
+        d.refresh_from_db()
+        self.assertEqual((d.status, d.attempts), (DELIVERED, 2))
+
+    def test_a_recovered_claim_after_the_unbind_is_cancelled(self):
+        d = self.queued()
+        outbox._claim(d.pk, self.now)
+        bindings.end(self.heater, Binding.UNINSTALL)
+        sender = mock.Mock(return_value=OK)
+        outbox.run_due(self.now + outbox.CLAIM_TTL + timedelta(seconds=1), sender)
+        sender.assert_not_called()
+        d.refresh_from_db()
+        self.assertEqual(d.status, CANCELLED)
+
+    def test_a_late_record_for_a_claim_taken_again_writes_nothing(self):
+        d = self.queued()
+        first = outbox._claim(d.pk, self.now)
+        later = self.now + outbox.CLAIM_TTL + timedelta(seconds=1)
+        outbox.recover(later)
+        second = outbox._claim(d.pk, later)
+        self.assertNotEqual(first.claim_id, second.claim_id)
+        self.assertFalse(outbox._record(first, True, "HTTP 200", later))
+        d.refresh_from_db()
+        self.assertEqual((d.status, d.claim_id), (SENDING, second.claim_id))
+
+    def test_a_send_that_keeps_dying_ends_as_failed(self):
+        d = self.queued()
+        Delivery.objects.filter(pk=d.pk).update(attempts=outbox.MAX_ATTEMPTS - 1, status=SENDING,
+                                                claim_until=self.now - timedelta(seconds=1))
+        outbox.recover(self.now)
+        d.refresh_from_db()
+        self.assertEqual(d.status, FAILED)
+
+    def test_acknowledged_while_sending_is_not_repeated(self):
+        d = self.queued(ap.CRITICAL)
+
+        def sender(*args):
+            outbox.acknowledge(d.incident)
+            return OK
+
+        self.assertEqual(outbox.run_due(self.now, sender), 1)
+        outbox.reminders(self.now + timedelta(hours=2))
+        self.assertEqual(Delivery.objects.filter(status=PENDING).count(), 0)
+
+    def test_the_rollback_check_fails_while_a_send_is_claimed(self):
+        d = self.queued()
+        outbox._claim(d.pk, self.now)
+        with self.assertRaises(CommandError):
+            call_command("appliance_bindings", "--check", stdout=mock.Mock(), stderr=mock.Mock())
+
+
+class SummaryTests(_Fixture, TestCase):
+    def setUp(self):
+        self.setup()
+        self.sunday = self.now
+        while self.sunday.weekday() != outbox.SUMMARY_DAY:
+            self.sunday += timedelta(days=1)
+        self.sunday = self.sunday.replace(hour=outbox.SUMMARY_HOUR + 1)
+        Appliance.objects.filter(pk=self.heater.pk).update(verdict=ap.GOOD)
+
+    def message(self):
+        return outbox.summary_text(outbox.summary_appliances())
+
+    def test_no_connector_is_one_line_and_not_counted(self):
+        pump = appliance(self.install, key="hp1", name="Heat pump")
+        Appliance.objects.filter(pk=pump.pk).update(verdict="offline", headline="Offline")
+        bindings.end(pump, Binding.UNINSTALL)
+        _, text = self.message()
+        self.assertEqual(text.splitlines(), ["All 1 appliance good.", "Heat pump has no connector."])
+
+    def test_appliances_being_removed_are_left_out(self):
+        pump = appliance(self.install, key="hp1", name="Heat pump")
+        Appliance.objects.filter(pk=pump.pk).update(remove_requested_at=self.now)
+        _, text = self.message()
+        self.assertNotIn("Heat pump", text)
+
+    def test_a_queued_summary_is_rendered_again_when_sent(self):
+        d = outbox.weekly_summary(self.sunday)
+        self.assertIn("All 1 appliance good.", d.message)
+        bindings.end(self.heater, Binding.UNINSTALL)
+        sender = mock.Mock(return_value=OK)
+        outbox.run_due(self.sunday, sender)
+        self.assertEqual(sender.call_args[0][1], "Water heater has no connector.")
+
+    def test_nothing_left_to_say_is_not_sent(self):
+        d = outbox.weekly_summary(self.sunday)
+        Appliance.objects.update(remove_requested_at=self.now)
+        sender = mock.Mock(return_value=OK)
+        self.assertEqual(outbox.run_due(self.sunday, sender), 0)
+        sender.assert_not_called()
+        d.refresh_from_db()
+        self.assertEqual(d.status, CANCELLED)
+
+
+class InFlightTests(_Fixture, TransactionTestCase):
+    """Real threads and connections: the send holds no lock, so an unbind never waits on it."""
+
+    def setUp(self):
+        self.setup()
+
+    def test_unbind_during_a_send_does_not_wait_and_nothing_more_is_sent(self):
+        self.queued()
+        sending, release = threading.Event(), threading.Event()
+        calls = []
+
+        def sender(*args):
+            calls.append(args)
+            sending.set()
+            release.wait(10)
+            return OK
+
+        worker = threading.Thread(target=lambda: (outbox.run_due(self.now, sender), connection.close()))
+        worker.start()
+        self.assertTrue(sending.wait(10))
+        done = threading.Event()
+
+        def unbind():
+            try:
+                bindings.end(Appliance.objects.get(pk=self.heater.pk), Binding.UNINSTALL)
+                done.set()
+            finally:
+                connection.close()
+
+        t = threading.Thread(target=unbind)
+        t.start()
+        self.assertTrue(done.wait(10), "the unbind waited on a send in flight")
+        release.set()
+        worker.join(10)
+        t.join(10)
+        self.assertEqual(Delivery.objects.get().status, DELIVERED)  # it was sent; the record says so
+        outbox.run_due(self.now + timedelta(days=2), sender)
+        outbox.reminders(self.now + timedelta(days=2))
+        self.assertEqual(len(calls), 1)
+
+    def test_two_runs_at_once_send_each_push_once(self):
+        self.queued()
+        calls, gate = [], threading.Barrier(2)
+
+        def run():
+            try:
+                gate.wait(10)
+                outbox.run_due(self.now, lambda *a: (calls.append(a), OK)[1])
+            finally:
+                connection.close()
+
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(20)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(Delivery.objects.get().status, DELIVERED)

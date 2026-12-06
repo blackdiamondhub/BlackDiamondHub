@@ -37,6 +37,8 @@ class AppInstall(models.Model):
     app_id = models.SlugField(max_length=64, unique=True)
     runtime = models.CharField(max_length=16, choices=RUNTIMES, default=EXTERNAL)
     version = models.CharField(max_length=64, blank=True)
+    # The token's generation. Drawn by tokens.reserve_generation when the row is created or the token
+    # rotated (never reused for this app id: RetiredGeneration), so a reinstall gets a fresh token.
     generation = models.PositiveIntegerField(default=1)
     port = models.PositiveIntegerField(unique=True, help_text="Public port the hub proxies to this app.")
     upstream = models.CharField(max_length=200, blank=True,
@@ -75,6 +77,11 @@ class AppInstall(models.Model):
     previous_generation = models.PositiveIntegerField(
         null=True, blank=True,
         help_text="While a token change is pending, the generation it replaces (still accepted).")
+    # Provenance, from the catalog read that admitted the image (services._install_new, upgrade,
+    # update_build): the GitHub account of the app's repo, "" when unknown (installed before this was kept),
+    # and the image that admission named. DB defaults, so an older image's INSERT (which omits them) works.
+    publisher = models.CharField(max_length=100, blank=True, default="", db_default="")
+    admitted_image = models.CharField(max_length=300, blank=True, default="", db_default="")
     created = models.DateTimeField(auto_now_add=True)
     updated = models.DateTimeField(auto_now=True)
 
@@ -150,6 +157,13 @@ class AppInstall(models.Model):
             self.port = self.free_port()
         # Positional arguments too (Django's order): save(False, False) is a full save.
         given = {**dict(zip(("force_insert", "force_update", "using", "update_fields"), args)), **kwargs}
+        if self._state.adding and not getattr(self, "_generation_reserved", False):
+            # A new row never starts on a generation this app id had before (a reinstall's token
+            # would otherwise be the uninstalled one's).
+            from .tokens import reserve_generation
+
+            self.generation = reserve_generation(self.app_id)
+            self._generation_reserved = True
         if not self._state.adding and given.get("update_fields") is None and not given.get("force_insert"):
             # An existing row is only ever saved field by field (#505): a full
             # save of a loaded copy would write back a manifest (or a token
@@ -158,6 +172,18 @@ class AppInstall(models.Model):
         super().save(*args, **kwargs)
 
     MANIFEST_FIELDS = ("manifest", "manifest_image", "manifest_fetched_at")
+
+
+class RetiredGeneration(models.Model):
+    """A token generation an app id had and must never get again (its install was removed, or the
+    token rotated away from it). tokens.reserve_generation skips these."""
+
+    app_id = models.CharField(max_length=64)
+    generation = models.PositiveIntegerField()
+    retired_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["app_id", "generation"], name="retired_generation_once")]
 
 
 class AppSubscription(models.Model):

@@ -10,7 +10,7 @@ from appliances import apply, identity, views, worker
 from appliances.models import Appliance, Incident, Mapping
 from hub_settings import vault
 
-from .base import SPEC, appliance, approved_mapping, connector_install
+from .base import SPEC, appliance, approved_mapping, connector_install, mapping_stamp
 
 KEY = vault.new_key()
 REGISTRY = {
@@ -76,7 +76,7 @@ class PagesTests(TestCase):
         self.assertContains(page, "Not encrypted")
         r = self.client.post(reverse("appliances_mapping", args=["water-heater"]), {
             "ha_instance": "ha", "ha_device": "dev1", "esphome_host": "192.168.10.28", "esphome_port": "6053",
-            "esphome_key": "c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0MTI=",
+            "esphome_key": "c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0MTI=", "stamp": mapping_stamp("water-heater"),
         })
         self.assertEqual(r.status_code, 302)
         m = Appliance.objects.get(key="water-heater").mapping
@@ -91,7 +91,8 @@ class PagesTests(TestCase):
     def test_approve_needs_the_required_roles(self):
         appliance(self.install)
         r = self.client.post(reverse("appliances_mapping", args=["heater"]), {
-            "ha_instance": "ha", "ha_device": "dev1", "role_upper_temp": "", "esphome_host": ""})
+            "ha_instance": "ha", "ha_device": "dev1", "role_upper_temp": "", "esphome_host": "",
+            "stamp": mapping_stamp("heater")})
         self.assertEqual(r.status_code, 400)
         self.assertFalse(Mapping.objects.filter(appliance__key="heater", approved_at__isnull=False).exists())
 

@@ -3,16 +3,29 @@
 {% block section %}
 <style>
     .ap-con .hst-row .lbl small { display: block; color: var(--mut); font-size: 13px; }
+    .ap-con .hst-row .lbl small.why { color: var(--mut); }
     .ap-con .st { color: var(--mut); font-size: 13.5px; white-space: nowrap; }
     .ap-con .st.ok { color: var(--ok); }
-    .ap-con a.hst-btn { display: inline-flex; align-items: center; text-decoration: none; height: 38px; padding: 0 16px; font-size: 14px; }
+    .ap-con a.hst-btn, .ap-con button.hst-btn { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; min-height: 48px; padding: 0 18px; font-size: 14.5px; }
+    .ap-con .acts { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; justify-content: flex-end; }
+    .ap-con .acts form { margin: 0; }
+    .ap-loose .intro { padding: 0 22px 14px; color: var(--mut); font-size: 14px; margin: 0; }
     .ap-new { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-start; padding: 14px 22px 18px; }
     .ap-new .fld { display: flex; flex-direction: column; gap: 4px; }
     .ap-new .fld small { color: var(--mut); font-size: 12.5px; }
     .ap-new .fld small.err { color: var(--red); }
-    .ap-new .hst-btn { height: 40px; }
+    .ap-new .hst-btn { height: 48px; }
     .ap-del .bdh-hold { width: auto; max-width: 100%; }
-    @media (max-width: 600px) { .ap-del { -webkit-flex: 1 0 100%; flex: 1 0 100%; } }
+    @media (max-width: 760px) {
+        .ap-con .hst-row { flex-wrap: wrap; }
+        .ap-con .hst-row .lbl { flex: 1 0 100%; }
+        .ap-con .acts { flex: 1 0 100%; justify-content: stretch; }
+        .ap-con .acts > a.hst-btn, .ap-con .acts > form.ap-retry { flex: 1 1 0; }
+        .ap-con .acts > form.ap-retry button { width: 100%; }
+        .ap-con .acts > form.ap-del { flex: 1 0 100%; }
+        .ap-con .acts > form.ap-del .bdh-hold { width: 100%; }
+        .ap-loose .acts > a.hst-btn { flex: 1 0 100%; }
+    }
 </style>
 <div class="ap-con">
     <div class="hst-head">
@@ -23,26 +36,68 @@
         </div>
     </div>
     {% if created %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Added.</div>{% endif %}
+    {% if connected %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> {{ connected }} is connected to {{ connected_to }}.</div>{% endif %}
     {% if removed %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> {{ removed }} removed.</div>
     {% elif deleted %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Removed.</div>{% endif %}
-    {% if remove_failed %}<div class="hst-note" role="alert"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Couldn't remove it: the history database didn't answer. Nothing was deleted; try again.</div>{% endif %}
+    {% if remove_partial %}<div class="hst-note warn" role="status"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> {{ remove_partial }}'s history is deleted, but the rest isn't removed yet. The hub finishes it by itself.</div>{% endif %}
+    {% if retry_failed %}<div class="hst-note bad" role="alert"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> {{ retry_failed }} isn't removed yet: {{ retry_reason }}. The hub keeps trying.</div>{% endif %}
+    {% if remove_failed %}<div class="hst-note" role="alert"><i class="fas fa-circle-info" aria-hidden="true"></i> Couldn't remove it: the history database didn't answer. Nothing was deleted; try again.</div>{% endif %}
+
+    {% if loose %}
+    <section class="hst-card ap-loose" id="no-connector">
+        <h3>No connector</h3>
+        <p class="intro">Nothing is reading these appliances. Their readings, history and mapping are kept, and they send no alerts. Connect each one, or remove it to delete its history.</p>
+        {% for row in loose %}
+        <div class="hst-row" id="appliance-{{ row.appliance.key }}">
+            <div class="lbl">
+                <b>{{ row.appliance.name }}</b>
+                <small>{{ row.type_title }} &middot; id {{ row.appliance.key }}</small>
+                {% if row.removing %}
+                <small class="why">{{ row.removing_text }}</small>
+                {% else %}
+                {% if row.was %}<small>{{ row.was }}</small>{% endif %}
+                {% if not row.connect %}<small>To connect it, install a connector for this {{ row.noun }} from <a href="{% url 'hub_settings_apps' %}">Apps</a>.</small>{% endif %}
+                {% endif %}
+            </div>
+            <div class="acts">
+                {% if row.removing %}
+                <form method="post" action="{% url 'appliances_delete_retry' row.appliance.key %}" class="ap-retry">
+                    {% csrf_token %}
+                    <button type="submit" class="hst-btn ghost" data-busy="Retrying…">Retry now</button>
+                </form>
+                {% else %}
+                {% if row.connect %}<a class="hst-btn ghost" href="{% url 'appliances_connect' row.appliance.key %}">Connect ›</a>{% endif %}
+                <form method="post" action="{% url 'appliances_delete' row.appliance.key %}" class="ap-del">
+                    {% csrf_token %}
+                    <button type="button" data-bdh-hold data-hold-variant="compact" data-hold-tone="danger" data-hold-pending="Removing…"
+                            aria-label="Press and hold to remove {{ row.appliance.name }}"><span class="lbl">Remove {{ row.appliance.name }}</span></button>
+                </form>
+                {% endif %}
+            </div>
+        </div>
+        {% endfor %}
+    </section>
+    {% endif %}
 
     {% for row in rows %}
     <section class="hst-card" id="connector-{{ row.install.app_id }}">
         <h3>{{ row.name }}</h3>
         {% for item in row.appliances %}
-        <div class="hst-row">
+        <div class="hst-row" id="appliance-{{ item.appliance.key }}">
             <div class="lbl">
                 <b>{{ item.appliance.name }}</b>
                 <small>{{ item.type_title }} &middot; id {{ item.appliance.key }}</small>
             </div>
             <span class="st{% if item.approved %} ok{% endif %}">{{ item.status }}</span>
-            <a class="hst-btn ghost" href="{% url 'appliances_mapping' item.appliance.key %}">Mapping</a>
-            <form method="post" action="{% url 'appliances_delete' item.appliance.key %}" class="ap-del">
-                {% csrf_token %}
-                <button type="button" data-bdh-hold data-hold-variant="compact" data-hold-tone="danger" data-hold-pending="Removing…"
-                        aria-label="Press and hold to remove {{ item.appliance.name }}"><span class="lbl">Remove {{ item.appliance.name }}</span></button>
-            </form>
+            <div class="acts">
+                <a class="hst-btn ghost" href="{% url 'appliances_mapping' item.appliance.key %}">Mapping</a>
+                {% if item.change %}<a class="hst-btn ghost" href="{% url 'appliances_connect' item.appliance.key %}">Change connector ›</a>{% endif %}
+                <form method="post" action="{% url 'appliances_delete' item.appliance.key %}" class="ap-del">
+                    {% csrf_token %}
+                    <button type="button" data-bdh-hold data-hold-variant="compact" data-hold-tone="danger" data-hold-pending="Removing…"
+                            aria-label="Press and hold to remove {{ item.appliance.name }}"><span class="lbl">Remove {{ item.appliance.name }}</span></button>
+                </form>
+            </div>
         </div>
         {% empty %}
         <div class="hst-row"><span class="hst-none">No appliances yet.</span></div>
@@ -81,12 +136,20 @@
 <script>
     // Remove is a 1.5 s hold (bdh/hold.js); a full hold posts the row's form
     // and the button reads "Removing…" until the page comes back with "<Name> removed.".
+    // Retry now is a plain tap (the removal was already confirmed); it reads "Retrying…" while it runs.
     document.addEventListener('DOMContentLoaded', function () {
         document.querySelectorAll('.ap-del [data-bdh-hold]').forEach(function (btn) {
             window.bdh.hold(btn, function () {
                 var form = btn.form;
                 if (form.requestSubmit) form.requestSubmit(); else form.submit();
                 return new Promise(function () {});
+            });
+        });
+        document.querySelectorAll('.ap-retry').forEach(function (form) {
+            form.addEventListener('submit', function () {
+                var btn = form.querySelector('button');
+                btn.textContent = btn.getAttribute('data-busy');
+                setTimeout(function () { btn.disabled = true; }, 0);
             });
         });
     });

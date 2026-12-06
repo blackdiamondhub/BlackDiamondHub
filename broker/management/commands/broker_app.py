@@ -1,7 +1,8 @@
 """Add, change or remove a container app's install record and print its token."""
 from django.core.management.base import BaseCommand, CommandError
+from django.db import transaction
 
-from broker import remote
+from broker import leases, remote, tokens
 from broker.models import AppInstall
 from broker.tokens import token_for
 
@@ -22,20 +23,21 @@ class Command(BaseCommand):
         toggle = parser.add_mutually_exclusive_group()
         toggle.add_argument("--enable", action="store_true")
         toggle.add_argument("--disable", action="store_true")
-        parser.add_argument("--rotate", action="store_true", help="Bump the token generation.")
+        parser.add_argument("--rotate", action="store_true", help="Change the token (a new generation).")
         parser.add_argument("--refresh", action="store_true", help="Fetch the manifest now.")
-        parser.add_argument("--remove", action="store_true")
+        parser.add_argument("--remove", action="store_true",
+                            help="Remove the record. Its appliances are kept, with no connector.")
+        parser.add_argument("--remove-appliances", action="store_true",
+                            help="With --remove: remove its appliances and their history too.")
 
     def handle(self, *args, app_id, **opts):
         install = AppInstall.objects.filter(app_id=app_id).first()
+        if opts["remove_appliances"] and not opts["remove"]:
+            raise CommandError("--remove-appliances needs --remove")
         if opts["remove"]:
             if install is None:
                 raise CommandError(f"no app {app_id}")
-            from appliances import remove
-
-            remove.remove_all(install)
-            install.delete()
-            self.stdout.write(f"removed {app_id}")
+            self._remove(install, opts["remove_appliances"])
             return
         if install is None:
             key = AppInstall.cookie_key(app_id)
@@ -58,19 +60,23 @@ class Command(BaseCommand):
             install.enabled = True
         if opts["disable"]:
             install.enabled = False
-        if opts["rotate"]:
-            install.generation += 1
+        if opts["rotate"] and install.pk is not None:
+            # A new generation under the row's lock; the old one is never issued again.
+            with transaction.atomic():
+                locked = AppInstall.objects.select_for_update().get(pk=install.pk)
+                old, install.generation = tokens.rotate(locked)
+                tokens.retire(app_id, old)
+                AppInstall.objects.filter(pk=install.pk).update(generation=install.generation)
         try:
             install.full_clean(exclude=["port"])
         except Exception as exc:
             raise CommandError(str(exc))
         if install.pk is None:
-            install.save()
+            install.save()  # draws a fresh generation (AppInstall.save)
         else:
             # Only what this command sets: never the manifest another process wrote.
             install.save(update_fields=[
-                "upstream", "version", "requested_permissions", "granted_permissions", "enabled",
-                "generation", "updated"])
+                "upstream", "version", "requested_permissions", "granted_permissions", "enabled", "updated"])
         if opts["refresh"]:
             try:
                 remote.fetch_manifest(install)
@@ -83,3 +89,37 @@ class Command(BaseCommand):
         self.stdout.write(f"enabled={install.enabled}")
         self.stdout.write(f"grants={','.join(sorted(install.grants))}")
         self.stdout.write(f"BDH_APP_TOKEN={token_for(install)}")
+
+    def _remove(self, install, remove_appliances):
+        """Like an uninstall (without the container): under the app's lease, its appliances lose their
+        connector (or are removed), then the record goes."""
+        from appliances import bindings, remove
+        from appliances.models import Binding
+
+        app_id = install.app_id
+        with leases.held(app_id, "uninstall"):
+            with leases.fence():
+                install = AppInstall.objects.filter(pk=install.pk).first()
+                if install is None:
+                    raise CommandError(f"no app {app_id}")
+                if remove_appliances and bindings.bound_to(install).exists():
+                    try:
+                        remove.store.ping()
+                    except Exception as exc:  # noqa: BLE001
+                        raise CommandError(f"not removed: the history database didn't answer ({exc})") from exc
+                marked, kept = [], []
+                with transaction.atomic():
+                    if remove_appliances:
+                        for a in bindings.bound_to(install):
+                            remove.mark(a)
+                            marked.append(a.key)
+                    else:
+                        kept = [a.key for a in bindings.unbind_all(install, Binding.UNINSTALL)]
+                    bindings.release(install)
+                    install.delete()
+        if marked:
+            removed, pending = remove.finish_pending(keys=marked, force=True)
+            self.stdout.write(f"appliances removed: {', '.join(removed) or '-'}; still removing: {', '.join(pending) or '-'}")
+        if kept:
+            self.stdout.write(f"appliances kept with no connector: {', '.join(kept)}")
+        self.stdout.write(f"removed {app_id}")

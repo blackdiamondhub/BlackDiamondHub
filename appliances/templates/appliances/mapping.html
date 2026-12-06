@@ -13,15 +13,26 @@
     .ap-map .req { color: var(--acc2); font-size: 12px; }
     .ap-map a.back { color: var(--mut); text-decoration: none; font-size: 14px; }
     .ap-map .hst-note.bad { margin: 0 0 16px; }
+    .ap-map .ap-nc { display: flex; gap: 10px; flex-wrap: wrap; }
+    .ap-map .ap-nc .hst-btn { min-height: 48px; display: inline-flex; align-items: center; text-decoration: none; }
+    .ap-map #ap-approve { min-height: 48px; }
 </style>
 <div class="ap-map">
     <p><a class="back" href="{% url 'appliances_connectors' %}"><i class="fas fa-arrow-left" aria-hidden="true"></i> Connectors</a></p>
     <div class="hst-head">
         <div>
             <h2>{{ appliance.name }}</h2>
-            <p>{{ type_title }}, read by {{ appliance.install|app_name }}. Pick its Home Assistant device, check the entity for each role, and approve. The hub reads the ESPHome board directly and falls back to Home Assistant when the board doesn't answer.</p>
+            {% if removing %}
+            <p>{{ type_title }}. Being removed. The hub keeps trying.</p>
+            {% elif no_connector %}
+            <p>{{ type_title }}. No connector reads it, so its mapping can't be changed. It's kept as it was.</p>
+            {% else %}
+            <p>{{ type_title }}, read by {{ read_by }}. Pick its Home Assistant device, check the entity for each role, and approve. The hub reads the ESPHome board directly and falls back to Home Assistant when the board doesn't answer.</p>
+            {% endif %}
         </div>
     </div>
+    {% if connected %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> {{ appliance.name }} is connected to {{ connected }}. Check the mapping, then approve.</div>{% endif %}
+    {% if stale %}<div class="hst-note" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> Not saved: the connector changed since you opened this page. Your changes are below; check them against the new connector, then save.</div>{% endif %}
     {% if approved %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Approved (version {{ mapping.version }}). The hub starts reading it now.</div>{% endif %}
     {% if spec_error %}<div class="hst-note bad" role="alert">The connector didn't answer: {{ spec_error }}</div>{% endif %}
     {% if registry_error %}<div class="hst-note bad" role="alert">{{ registry_error }}</div>{% endif %}
@@ -35,6 +46,7 @@
     </section>
     {% endif %}
 
+    {% if not no_connector %}
     <form method="get" id="ap-pick">
         <section class="hst-card">
             <h3>Device</h3>
@@ -63,10 +75,27 @@
             </div>
         </section>
     </form>
+    {% endif %}
 
-    {% if spec %}
+    {% if no_connector and not removing %}
+    {% if mapping.roles %}
+    <section class="hst-card">
+        <h3>Roles</h3>
+        {% for role_id, r in mapping.roles.items %}
+        <div class="hst-row"><div class="lbl"><b>{{ role_id }}</b><small>{{ r.ha_entity|default:"—" }}{% if r.esphome_object_id %} &middot; ESPHome {{ r.esphome_object_id }}{% endif %}</small></div></div>
+        {% endfor %}
+    </section>
+    {% endif %}
+    <div class="hst-head"><div class="act ap-nc">
+        <a class="hst-btn ghost" href="{{ connect_url }}">Connect {{ appliance.name }} ›</a>
+        <button type="button" class="hst-btn" id="ap-approve" disabled>Connect it first</button>
+    </div></div>
+    {% endif %}
+
+    {% if spec and not no_connector %}
     <form method="post" autocomplete="off">
         {% csrf_token %}
+        <input type="hidden" name="stamp" value="{{ stamp }}">
         <input type="hidden" name="ha_instance" value="{{ instance }}">
         <input type="hidden" name="ha_device" value="{{ device_id }}">
         <section class="hst-card">

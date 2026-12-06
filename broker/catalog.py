@@ -13,6 +13,7 @@ bdh-sdk doesn't meet and, unless the hub follows the beta channel
 import json
 import logging
 import os
+import re
 import threading
 import time
 from importlib.metadata import PackageNotFoundError, version as dist_version
@@ -331,19 +332,49 @@ def find(app_id, version=None, data=None):
     """The catalog entry for ``app_id`` at ``version`` (newest usable when None).
 
     With the cached catalog, an app or version it doesn't list yet (published
-    since the last hourly fetch) triggers one forced refresh before giving up."""
-    if data is not None:
-        return _find(app_id, version, data)
-    data = get()
-    entry = app(app_id, data)
-    if entry is None or (version is not None and not any(
-            isinstance(v, dict) and v.get("version") == version for v in entry.get("versions") or ())):
-        try:
-            refresh(force=True)
-        except CatalogError as exc:
-            log.warning("%s", exc)
-        data = get(refresh_stale=False)
-    return _find(app_id, version, data)
+    since the last hourly fetch) triggers one forced refresh before giving up.
+    The entry is an :class:`Admitted` (a dict) that also says the publisher."""
+    return admit(app_id, version, data)
+
+
+class Admitted(dict):
+    """A catalog version entry plus ``publisher``: the GitHub account of the app's repo in the same catalog
+    read that listed the entry ("" when it names none). An entry built by hand (tests, old callers) is
+    a plain dict, whose publisher is unknown (:func:`publisher_of` gives None)."""
+
+    publisher = ""
+
+
+def publisher_of(entry):
+    """``entry``'s admitting publisher, or None when ``entry`` didn't come from :func:`admit`."""
+    return entry.publisher if isinstance(entry, Admitted) else None
+
+
+def admit(app_id, version=None, data=None):
+    """:func:`find`'s entry as an :class:`Admitted`, its publisher from the same ``data``."""
+    if data is None:
+        data = get()
+        entry = app(app_id, data)
+        if entry is None or (version is not None and not any(
+                isinstance(v, dict) and v.get("version") == version for v in entry.get("versions") or ())):
+            try:
+                refresh(force=True)
+            except CatalogError as exc:
+                log.warning("%s", exc)
+            data = get(refresh_stale=False)
+    out = Admitted(_find(app_id, version, data))
+    out.publisher = publisher(app_id, data)
+    return out
+
+
+def publisher(app_id, data):
+    """The GitHub account (org or user) of ``app_id``'s source repo in catalog ``data`` (lower case), or ""."""
+    repo = (app(app_id, data) or {}).get("repo")
+    if not isinstance(repo, str) or "/" not in repo:
+        return ""
+    repo = repo.strip().removeprefix("https://github.com/").removeprefix("github.com/")
+    org = repo.split("/", 1)[0].strip().lower()
+    return org if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,99}", org or "") else ""
 
 
 def _find(app_id, version, data):

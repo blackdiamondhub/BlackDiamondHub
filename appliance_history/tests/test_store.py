@@ -224,9 +224,12 @@ class OutageTests(TestCase):
         return client
 
     def test_apply_feeds_history_with_the_mapping_version_and_units(self):
-        apply.apply(self.heater, ap.Decoded(values=GOOD_VALUES, observed_at=T0,
-                                            events=(ap.Event("alarm", T0, {"code": "A1"}),)), "esphome",
-                    evaluate=False)
+        # History is written only once the hub's own transaction has committed.
+        with self.captureOnCommitCallbacks(execute=True) as callbacks:
+            apply.apply(self.heater, ap.Decoded(values=GOOD_VALUES, observed_at=T0,
+                                                events=(ap.Event("alarm", T0, {"code": "A1"}),)), "esphome",
+                        evaluate=False)
+        self.assertTrue(callbacks)
         store.flush(force=True)
         temp = Series.objects.get(sensor="upper_tank_temp")
         self.assertEqual((temp.mapping_version, temp.unit), (1, ap.get_type("water_heater/1")

@@ -62,7 +62,22 @@ def _replay_key(appliance, tag):
 
 
 def _decode(appliance, snapshot, tag):
-    return connector.decode(appliance, snapshot, key=_replay_key(appliance, tag))
+    # Pinned to the connector the run started with (run() sets it), never whatever reads it later.
+    return connector.decode(appliance, snapshot, key=_replay_key(appliance, tag),
+                            install=getattr(appliance, "_backfill_install", None))
+
+
+def _fenced(appliance, write):
+    """Run `write` only while the run's connector and mapping are still the appliance's (and it isn't
+    being removed), under the history store's fence."""
+    from . import bindings
+
+    held = getattr(appliance, "_backfill_ticket", None)
+    if held is None:
+        write()
+        return
+    if not store.append_if(lambda: bindings.still(held), write):
+        raise BackfillError(f"{appliance.key}: stopped: its connector or mapping changed")
 
 
 def _ws(instance, message, retries=1):
@@ -78,6 +93,7 @@ class _Writer:
     """Writes backfilled obs with the live store's change + heartbeat rule, in capped transactions."""
 
     def __init__(self, appliance, mapping, source):
+        self.appliance = appliance
         self.key = appliance.key
         self.units = store.units_for(appliance.type)
         self.version = int(mapping.version or 0)
@@ -120,6 +136,9 @@ class _Writer:
                                  data=dict(event.data or {}), source=self.source, provenance=BACKFILL))
 
     def flush(self):
+        _fenced(self.appliance, self._flush)
+
+    def _flush(self):
         with transaction.atomic(using=ALIAS):
             rows = []
             for identity, at, value, num in self.obs:
@@ -256,8 +275,11 @@ def statistics(appliance, mapping, start, end, log_line=None):
                 rows.append(Agg15m(series_id=sid, bucket=_dt(hour), mean=mean, min=min(lo, mean, hi),
                                    max=max(lo, mean, hi), last=mean, coverage=HOUR, gap=False, low_res=True))
         if len(rows) >= WRITE_ROWS or chunk_end >= end:
-            with transaction.atomic(using=ALIAS):
-                Agg15m.objects.bulk_create(rows, ignore_conflicts=True, batch_size=1000)
+            def write(rows=rows):
+                with transaction.atomic(using=ALIAS):
+                    Agg15m.objects.bulk_create(rows, ignore_conflicts=True, batch_size=1000)
+
+            _fenced(appliance, write)
             total += len(rows)
             rows = []
             if log_line:
@@ -305,8 +327,16 @@ def run(appliance, days=DEFAULT_DAYS, stats=True, now=None, log_line=None):
     """Backfill ``appliance`` from its mapped HA instance. Returns a summary dict."""
     from django.utils import timezone
 
+    from . import bindings
+
     if not configured():
         raise BackfillError("history is off on this hub (HISTORY_DB_* not set)")
+    if appliance.remove_requested_at is not None:
+        raise BackfillError(f"{appliance.key} is being removed")
+    install = bindings.connector_of(appliance)
+    if install is None:
+        raise BackfillError(f"{appliance.key}: No connector: connect it first")
+    appliance._backfill_install, appliance._backfill_ticket = install, bindings.ticket(appliance)
     mapping = getattr(appliance, "mapping", None)
     if mapping is None or mapping.approved_at is None or not mapping.version:
         raise BackfillError(f"{appliance.key} has no approved mapping")

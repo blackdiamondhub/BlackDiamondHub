@@ -9,7 +9,7 @@ from django.urls import reverse
 
 from appliance_history import store
 from appliance_history.models import Obs, Series
-from appliances import worker
+from appliances import bindings, remove, worker
 from appliances.models import Appliance, Mapping
 from broker import services
 from broker.models import AppInstall
@@ -21,7 +21,7 @@ T0 = 1_764_000_000
 
 
 class RemoveTests(TestCase):
-    """An appliance belongs to the hub: it only goes when staff remove it or uninstall its connector."""
+    """An appliance belongs to the hub: it goes only when an admin removes it, or picks Remove at uninstall."""
     databases = {"default", "history"}
 
     def setUp(self):
@@ -58,16 +58,38 @@ class RemoveTests(TestCase):
             self.install.delete()
         self.kept()
 
-    def test_uninstalling_the_connector_removes_its_appliances_and_their_history(self):
-        services.uninstall(self.install.app_id)
+    def test_uninstalling_the_connector_keeps_its_appliances_with_no_connector(self):
+        result = services.uninstall(self.install.app_id)
         self.assertFalse(AppInstall.objects.exists())
+        self.assertEqual(result["appliances"]["kept"], ["heater"])
+        self.assertTrue(Appliance.objects.exists())
+        self.assertTrue(Mapping.objects.exists())
+        self.assertTrue(Series.objects.exists())
+        self.assertIsNone(bindings.active(Appliance.objects.get()))
+
+    def test_uninstall_with_remove_deletes_its_appliances_and_their_history(self):
+        result = services.uninstall(self.install.app_id, appliances=services.REMOVE)
+        self.assertFalse(AppInstall.objects.exists())
+        self.assertEqual(result["appliances"]["removed"], ["heater"])
         self.gone()
 
-    def test_uninstall_is_refused_whole_when_history_cant_be_cleared(self):
-        with mock.patch.object(store, "forget", side_effect=OperationalError("down")):
-            with self.assertRaises(services.ServiceError):
-                services.uninstall(self.install.app_id)
+    def test_uninstall_with_remove_is_refused_whole_when_history_doesnt_answer(self):
+        with mock.patch.object(store, "ping", side_effect=OperationalError("down")):
+            with self.assertRaises(services.HistoryDown):
+                services.uninstall(self.install.app_id, appliances=services.REMOVE)
         self.kept()
+        self.assertIsNotNone(bindings.active(self.heater))
+        self.assertIsNone(Appliance.objects.get().remove_requested_at)
+
+    def test_uninstall_with_remove_finishes_later_when_history_fails_partway(self):
+        with mock.patch.object(store, "forget", side_effect=OperationalError("down")):
+            result = services.uninstall(self.install.app_id, appliances=services.REMOVE)
+        self.assertEqual(result["appliances"]["still_removing"], ["heater"])
+        self.assertFalse(AppInstall.objects.exists())
+        self.assertIsNotNone(Appliance.objects.get().remove_requested_at)
+        self.assertTrue(Series.objects.exists())  # nothing irreversible happened yet
+        remove.finish_pending(force=True)
+        self.gone()
 
     def test_remove_on_the_connectors_page_deletes_history_too(self):
         staff = get_user_model().objects.create_user("staff", password="pw", is_staff=True)
@@ -84,9 +106,24 @@ class RemoveTests(TestCase):
     def test_remove_keeps_everything_when_history_cant_be_cleared(self):
         staff = get_user_model().objects.create_user("staff", password="pw", is_staff=True)
         self.client.force_login(staff)
-        with mock.patch.object(store, "forget", side_effect=OperationalError("down")):
+        with mock.patch.object(store, "ping", side_effect=OperationalError("down")):
             response = self.client.post(reverse("appliances_delete", args=["heater"]))
         self.assertRedirects(response, reverse("appliances_connectors") + "?remove_failed=1",
                              fetch_redirect_response=False)
         self.kept()
+        self.assertIsNone(Appliance.objects.get().remove_requested_at)
+        self.assertIsNotNone(bindings.active(self.heater))
         self.assertIn(self.secret, vault.names(worker.VAULT_OWNER))
+
+    def test_remove_that_fails_after_marking_shows_being_removed_and_finishes_later(self):
+        staff = get_user_model().objects.create_user("staff", password="pw", is_staff=True)
+        self.client.force_login(staff)
+        with mock.patch.object(store, "forget", side_effect=OperationalError("down")):
+            response = self.client.post(reverse("appliances_delete", args=["heater"]))
+        self.assertRedirects(response, reverse("appliances_connectors"), fetch_redirect_response=False)
+        self.assertIsNotNone(Appliance.objects.get().remove_requested_at)
+        self.assertIsNone(bindings.active(self.heater))
+        self.assertTrue(Series.objects.exists())
+        self.assertContains(self.client.get(reverse("appliances_connectors")), "Still being removed")
+        remove.finish_pending(force=True)
+        self.gone()

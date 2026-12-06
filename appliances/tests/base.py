@@ -4,7 +4,8 @@ from datetime import timedelta
 from django.utils import timezone
 
 from broker.tests.base import make_install, manifest
-from appliances.models import Appliance, Mapping
+from appliances import bindings
+from appliances.models import Appliance, Mapping  # noqa: F401  (re-exported for the tests)
 
 TYPE = "water_heater/1"
 
@@ -29,7 +30,15 @@ def connector_install(app_id="econet", grants=None):
 
 
 def appliance(install, key="heater", name="Water heater"):
-    return Appliance.objects.create(key=key, install=install, type=TYPE, name=name)
+    """An appliance read by ``install`` (an active ``added`` binding, as the Connectors page makes)."""
+    return bindings.create_appliance(key, install, TYPE, name)
+
+
+def mapping_stamp(key):
+    """The mapping form's hidden `stamp` as the page would render it now (a POST without it is refused)."""
+    from appliances.views import _mapping_stamp
+
+    return _mapping_stamp(Appliance.objects.get(key=key))
 
 
 def approved_mapping(appliance, host="192.168.10.28", ha_instance="ha", **kw):

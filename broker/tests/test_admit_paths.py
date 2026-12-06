@@ -1,0 +1,168 @@
+"""Provenance on every path that replaces a connector's image (plan §18.2): the publisher is checked
+before the supervisor is asked, a change ends the appliances' connector first, and nothing brings it
+back; an image the hub hasn't verified can't report."""
+import json
+from unittest.mock import patch
+
+from django.test import override_settings
+
+from appliances import bindings
+from appliances.models import Appliance, Binding, CurrentValue
+from broker import catalog, remote, services, supervisor
+from broker.models import AppInstall, AuditEntry
+
+from .base import auth, make_install, manifest
+from .test_rebuilds import IMG_A, IMG_B, IMG_C, RebuildTestCase
+from .test_supervisor import SUPERVISOR, catalog_data, version
+
+TYPE = "water_heater/1"
+
+
+@override_settings(**SUPERVISOR)
+class AdmitPathTests(RebuildTestCase):
+    def make(self, version_="1.0.0", live=None, publisher="x", **kw):
+        m = manifest(id="hello", version=version_, kind="connector", appliance_types=[TYPE], tiles=[], hooks=[],
+                     settings=[], settings_pages=[], permissions=["appliances.report"])
+        record = make_install("hello", runtime=AppInstall.CONTAINER, version=version_, approved_network="none",
+                              manifest=m, requested=["appliances.report"], grants=["appliances.report"], **kw)
+        AppInstall.objects.filter(pk=record.pk).update(publisher=publisher, admitted_image=IMG_A,
+                                                       manifest_image=IMG_A)
+        record.refresh_from_db()
+        self.sup.seed("hello", version=live or version_, slot=record.slot)
+        self.heater = bindings.create_appliance("heater", record, TYPE, "Water heater")
+        return record
+
+    def publish_from(self, repo, *versions):
+        for v in versions:  # a connector build asks for what the install already holds
+            v["permissions"] = ["appliances.report"]
+        data = catalog_data(*versions)
+        data["apps"]["hello"]["repo"] = repo
+        self.served = data
+        catalog.refresh(force=True)
+
+    def watch_puts(self):
+        """What the heater's connector was each time the supervisor was asked to change the image."""
+        seen = []
+        real = supervisor.put_app
+
+        def put(*a, **k):
+            seen.append(bindings.active(self.heater) is not None)
+            return real(*a, **k)
+
+        patcher = patch.object(supervisor, "put_app", side_effect=put)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return seen
+
+    def unbinds(self):
+        return AuditEntry.objects.filter(app_id="hello", op="appliance_unbind").count()
+
+    # -- update_build (same version, new digest) ---------------------------------------------------
+
+    def test_a_new_build_from_the_same_publisher_keeps_the_connector(self):
+        self.publish_from("x/y", version("1.0.0", image=IMG_B))
+        record = self.make()
+        self.sup.offer()
+        services.update_build("hello")
+        record.refresh_from_db()
+        self.assertEqual((record.publisher, record.admitted_image), ("x", IMG_B))
+        self.assertIsNotNone(bindings.active(self.heater))
+        self.assertEqual(self.unbinds(), 0)
+
+    def test_the_first_known_publisher_is_recorded_not_a_change(self):
+        self.publish_from("x/y", version("1.0.0", image=IMG_B))
+        record = self.make(publisher="")
+        self.sup.offer()
+        services.update_build("hello")
+        record.refresh_from_db()
+        self.assertEqual(record.publisher, "x")
+        self.assertIsNotNone(bindings.active(self.heater))
+        self.assertEqual(self.unbinds(), 0)
+
+    def test_a_new_publisher_ends_the_connector_before_the_supervisor_is_asked(self):
+        self.publish_from("someoneelse/y", version("1.0.0", image=IMG_B))
+        self.make()
+        self.sup.offer()
+        seen = self.watch_puts()
+        services.update_build("hello")
+        self.assertTrue(seen)
+        self.assertEqual(set(seen), {False})
+        ended = Binding.objects.get(appliance=self.heater)
+        self.assertEqual(ended.ended, Binding.PUBLISHER_CHANGED)
+        self.assertEqual(AppInstall.objects.get().publisher, "someoneelse")
+
+    def test_a_catalog_naming_no_publisher_is_ambiguous_and_ends_it(self):
+        self.publish_from("", version("1.0.0", image=IMG_B))
+        self.make()
+        self.sup.offer()
+        services.update_build("hello")
+        self.assertIsNone(bindings.active(self.heater))
+
+    def test_a_failed_build_after_a_publisher_change_never_brings_it_back(self):
+        self.publish_from("someoneelse/y", version("1.0.0", image=IMG_B))
+        self.make()
+        self.sup.offer()
+        self.sup.outcome = "verify"
+        with self.assertRaises(services.InstallFailed):
+            services.update_build("hello")
+        self.assertIsNone(bindings.active(self.heater))
+        bindings.reconcile()
+        bindings.reconnect_due()
+        bindings.reconnect_after_install(AppInstall.objects.get())
+        self.assertIsNone(bindings.active(self.heater))
+        self.assertEqual(Binding.objects.filter(appliance=self.heater).count(), 1)
+        # The rollback gate says so too: an image rollback would need it connected again first.
+        self.assertEqual(bindings.check(), ["heater: no connector"])
+
+    # -- upgrade (new version) -----------------------------------------------------------------------
+
+    def test_an_upgrade_from_the_same_publisher_keeps_the_connector(self):
+        self.publish_from("x/y", version("1.1.0", image=IMG_C), version("1.0.0", image=IMG_A))
+        record = self.make()
+        entry = catalog.find("hello", "1.1.0")
+        services.upgrade(record, entry, wait=False)
+        self.assertIsNotNone(bindings.active(self.heater))
+        self.assertEqual(AppInstall.objects.get().admitted_image, IMG_C)
+
+    def test_an_upgrade_to_another_publisher_ends_it_before_the_supervisor_is_asked(self):
+        self.publish_from("someoneelse/y", version("1.1.0", image=IMG_C), version("1.0.0", image=IMG_A))
+        record = self.make()
+        seen = self.watch_puts()
+        services.upgrade(record, catalog.find("hello", "1.1.0"), wait=False)
+        self.assertEqual(set(seen), {False})
+        self.assertIsNone(bindings.active(self.heater))
+
+    def test_an_upgrade_from_an_unadmitted_entry_is_ambiguous(self):
+        """A plain dict (no catalog read named its publisher) can't vouch for anything."""
+        self.publish_from("x/y", version("1.1.0", image=IMG_C), version("1.0.0", image=IMG_A))
+        record = self.make()
+        services.upgrade(record, dict(catalog.find("hello", "1.1.0")), wait=False)
+        self.assertIsNone(bindings.active(self.heater))
+
+    # -- reports while the image is changing ------------------------------------------------------------
+
+    def report(self, record):
+        return self.client.post("/_broker/rpc/appliances.report",
+                                json.dumps({"key": "heater", "values": {"hot_water_pct": 80}}),
+                                content_type="application/json", SERVER_PORT="8099", HTTP_AUTHORIZATION=auth(record))
+
+    def test_an_image_the_hub_has_not_verified_cannot_report(self):
+        self.publish_from("x/y", version("1.0.0", image=IMG_A))
+        record = self.make()
+        with patch.object(remote, "live_image", return_value=IMG_A):
+            self.assertEqual(self.report(record).status_code, 200)
+        # The supervisor rebuilt it (or the update is still under way): the live image isn't the one the
+        # manifest was verified against, so the old token and binding vouch for nothing.
+        with patch.object(remote, "live_image", return_value=IMG_B):
+            self.assertEqual(self.report(record).status_code, 404)
+        self.assertEqual(CurrentValue.objects.filter(appliance__key="heater").count(), 1)
+
+    def test_a_report_after_a_publisher_change_is_not_found(self):
+        self.publish_from("someoneelse/y", version("1.0.0", image=IMG_B))
+        record = self.make()
+        self.sup.offer()
+        services.update_build("hello")
+        record.refresh_from_db()
+        with patch.object(remote, "live_image", return_value=record.manifest_image):
+            self.assertEqual(self.report(record).status_code, 404)
+        self.assertFalse(Appliance.objects.get().bindings.filter(until__isnull=True).exists())

@@ -57,6 +57,18 @@
     }
     .ap-purge input { width: 22px; height: 22px; accent-color: #f87171; }
     .ap-purge:has(input:disabled) { opacity: .5; cursor: default; }
+    #ap-uninstall-appl { align-self: stretch; }
+    .ap-appl { border: 0; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+    .ap-appl legend { margin-bottom: 6px; font-size: inherit; float: none; width: auto; }
+    .ap-choice { display: flex; align-items: flex-start; gap: 12px; min-height: 48px; padding: 10px; margin: 0 -10px; border-radius: 10px; cursor: pointer; }
+    .ap-choice input { width: 22px; height: 22px; margin-top: 1px; flex: none; accent-color: var(--acc2); }
+    .ap-choice b { display: block; font-weight: 600; }
+    .ap-choice small { display: block; color: var(--mut); font-size: 13.5px; margin-top: 2px; }
+    .ap-choice:has(input:disabled) { opacity: .5; cursor: default; }
+    @supports selector(:has(*)) {
+        .ap-choice input:focus-visible { outline: none; }
+        .ap-choice:has(input:focus-visible) { outline: 2px solid var(--acc2); outline-offset: 0; }
+    }
     .ap-uninstall .bdh-hold { width: auto; max-width: 100%; }
     .ap-sub { color: var(--mut); font-size: 14px; }
     .ap-empty { padding: 26px 22px; color: var(--mut); }

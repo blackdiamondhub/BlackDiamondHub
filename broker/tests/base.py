@@ -1,9 +1,12 @@
 """Shared fixtures for the broker tests."""
 import copy
+import itertools
+from unittest.mock import patch
 
 from broker import events_bridge, lifecycle, remote, visitor
 from broker.models import AppInstall
 from broker.ratelimit import limiter
+from broker import tokens
 from broker.tokens import token_for
 
 MANIFEST = {
@@ -27,6 +30,19 @@ MANIFEST = {
     "provides": [],
     "permissions": ["ha.read:sensor.*", "ha.call:light.turn_on", "alerts", "events.subscribe:ha/state/sensor/#"],
 }
+
+
+def G(n):
+    """The n-th generation drawn under :func:sequential_generations (1-based)."""
+    return tokens.GENERATION_MIN + n - 1
+
+
+def sequential_generations(test):
+    """Token generations drawn in order (G(1), G(2), ...) instead of at random, for the rest of `test`."""
+    counter = itertools.count()
+    patcher = patch.object(tokens, "randbelow", lambda bound: next(counter))
+    patcher.start()
+    test.addCleanup(patcher.stop)
 
 
 def save_all(install):

@@ -265,7 +265,7 @@ class HoldCancelTests(SeleniumTestCase):
         AppInstall.objects.get_or_create(app_id=SPEAKERS.id, defaults=dict(
             runtime=AppInstall.CONTAINER, port=9150, upstream="http://127.0.0.1:9250"))
         self.patch("hub_settings.apps_views.uninstall_app",
-                   side_effect=lambda app_id, purge=False: (
+                   side_effect=lambda app_id, purge=False, **kw: (
                        AppInstall.objects.filter(app_id=app_id).delete(), {"purged_data": True})[1])
 
         def open_panel():

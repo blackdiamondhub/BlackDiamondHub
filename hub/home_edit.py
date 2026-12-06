@@ -235,6 +235,8 @@ def uninstall_api(request, app_id):
     if request.method == "GET":
         return JsonResponse({"busy": bool(jobs.running(app_id)) or leases.busy(app_id)})
     try:
+        # The hold menu keeps a connector's appliances (they show "No connector"): removing them is a
+        # separate choice on Settings → Apps → Manage, which sends the list it showed.
         result = uninstall_app(app_id, purge=True)
     except services.Busy:
         return JsonResponse({"code": "busy"}, status=409)

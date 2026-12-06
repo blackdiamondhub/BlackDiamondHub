@@ -20,6 +20,7 @@ from broker import jobs, leases, services, supervisor
 from broker.models import AppInstall, AppLease, AuditEntry
 from broker.tests.base import reset_broker
 from broker.tests.test_supervisor import SUPERVISOR, CatalogTestCase, SupervisorMixin, leftover
+from hub_settings.test_apps import uninstall_form
 
 GEN = "a" * 32
 OTHER = "b" * 32
@@ -678,8 +679,8 @@ class OutcomeTests(LeftoverTestCase):
         # An uninstall (no leftover tag) says it above the tabs' content, not in the card's slot.
         AppInstall.objects.create(app_id="hello", runtime=AppInstall.CONTAINER)
         self.sup.apps["hello"] = {"version": "1.0.0", "network": "none", "slot": 1}
-        with patch("appliances.remove.remove_all"):
-            self.client.post(reverse("hub_settings_app_uninstall", args=["hello"]))
+        with patch("appliances.remove.finish_pending"):
+            self.client.post(reverse("hub_settings_app_uninstall", args=["hello"]), uninstall_form("hello"))
         body = self.client.get(APPS).content.decode()
         self.assertLess(body.index("Uninstalled."), body.index('<div id="leftover-data"'))
         self.assertIn('<div id="ap-leftover-msg"></div>', body)
@@ -708,8 +709,8 @@ class UninstallLinkTests(LeftoverTestCase):
             out = real(app_id, purge_data=purge_data)
             return {**out, "purged_data": purge_data and not keeps}
 
-        with patch.object(supervisor, "delete_app", side_effect=delete_app), patch("appliances.remove.remove_all"):
-            data = {"purge": "on"} if purge else {}
+        with patch.object(supervisor, "delete_app", side_effect=delete_app), patch("appliances.remove.finish_pending"):
+            data = uninstall_form("hello", **({"purge": "on"} if purge else {}))
             response = self.client.post(reverse("hub_settings_app_uninstall", args=["hello"]), data)
         self.assertFalse(AppInstall.objects.exists())
         return self.said(response)

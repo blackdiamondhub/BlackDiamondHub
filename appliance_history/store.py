@@ -88,6 +88,9 @@ class _State:
     def __init__(self):
         self.lock = threading.Lock()
         self.flush_lock = threading.Lock()
+        # Serialises a fenced append (append_if: check, then buffer) with forget's purge, so a row whose
+        # check passed before an appliance was removed is purged, and one checked after is never added.
+        self.fence_lock = threading.Lock()
         self.obs = deque()  # (identity, epoch, value, num, source, provenance)
         self.events = deque()  # (appliance_key, kind, epoch, data, source, provenance)
         self.first_at = None
@@ -185,6 +188,28 @@ def ingest_event(appliance_key, kind, observed_at, data, source, provenance="liv
         _append(_state.events, (appliance_key, kind, observed_at, dict(data or {}), source, provenance))
 
 
+def append_if(check, write):
+    """Run ``write`` (which buffers rows with :func:`ingest`/:func:`ingest_event`) only if ``check()``
+    holds, both under the fence lock :func:`forget` purges under. Returns whether it wrote."""
+    with _state.fence_lock:
+        if not check():
+            return False
+        write()
+        return True
+
+
+def ping():
+    """Raise unless the history database answers (nothing to do when it isn't configured)."""
+    if not configured():
+        return
+    try:
+        with connections[ALIAS].cursor() as cursor:
+            cursor.execute("SELECT 1")
+    except Exception:
+        _drop_connection()
+        raise
+
+
 def _series_id(identity):
     from .models import Series
 
@@ -255,11 +280,19 @@ def flush(force=False):
 
 
 def forget(appliance_key):
-    """Delete all of ``appliance_key``'s history, stored and buffered. Raises if the database is unreachable."""
+    """Delete all of ``appliance_key``'s history, stored and buffered. Raises if the database is unreachable.
+
+    The database goes first: when it can't be reached nothing is purged, so the buffer still holds what
+    it held. Callers end the appliance's connector before (``appliances.remove``), so no fenced append
+    adds rows once the purge has run."""
     from .models import Event, Series
 
     with _state.flush_lock:
-        with _state.lock:
+        if configured():
+            with transaction.atomic(using=ALIAS):
+                Series.objects.filter(appliance_key=appliance_key).delete()
+                Event.objects.filter(appliance_key=appliance_key).delete()
+        with _state.fence_lock, _state.lock:
             _state.obs = deque(row for row in _state.obs if row[0][0] != appliance_key)
             _state.events = deque(row for row in _state.events if row[0] != appliance_key)
             for key in [k for k in _state.last if k[0] == appliance_key]:
@@ -271,11 +304,6 @@ def forget(appliance_key):
                 _state.dirty.pop(sid, None)
             for key in [k for k in _state.rolled if k[0] in gone]:
                 del _state.rolled[key]
-        if not configured():
-            return
-        with transaction.atomic(using=ALIAS):
-            Series.objects.filter(appliance_key=appliance_key).delete()
-            Event.objects.filter(appliance_key=appliance_key).delete()
 
 
 def down_since(now=None):
@@ -387,12 +415,17 @@ def retention(now=None):
 
 
 def heartbeats(now=None):
-    """Re-record unchanged current values of appliances whose source is alive, every :data:`HEARTBEAT`."""
+    """Re-record unchanged current values of appliances whose source is alive, every :data:`HEARTBEAT`.
+
+    Only appliances with a connector, each fenced by its ticket like a reading."""
+    from appliances import bindings
     from appliances.models import CurrentValue, Mapping
 
     now = now or time.time()
-    alive = {m.appliance_id: m for m in Mapping.objects.filter(approved_at__isnull=False, version__gt=0,
-                                                               alive_at__gte=now - ALIVE_WITHIN)
+    alive = {m.appliance_id: m for m in Mapping.objects.filter(bindings.active_for("appliance_id"),
+                                                               approved_at__isnull=False, version__gt=0,
+                                                               alive_at__gte=now - ALIVE_WITHIN,
+                                                               appliance__remove_requested_at__isnull=True)
              .exclude(source="").select_related("appliance")}
     by_appliance = {}
     for cv in CurrentValue.objects.filter(appliance_id__in=list(alive)):
@@ -402,8 +435,12 @@ def heartbeats(now=None):
         due = {s: v for s, v in values.items()
                if now - (_state.last.get((m.appliance.key, s)) or (None, 0.0))[1] >= HEARTBEAT}
         if due:
-            ingest(m.appliance.key, due, now, m.source, units=units_for(m.appliance.type),
-                   mapping_version=m.version)
+            held = bindings.ticket(pk)
+            if held[1] is None or held[2] != m.version:
+                continue
+            append_if(lambda held=held: bindings.still(held),
+                      lambda m=m, due=due: ingest(m.appliance.key, due, now, m.source,
+                                                  units=units_for(m.appliance.type), mapping_version=m.version))
 
 
 def units_for(type_id):

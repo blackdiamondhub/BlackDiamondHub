@@ -494,6 +494,8 @@ def _heal(record, live):
 
 @staff_page
 def manage(request, app_id):
+    from appliances import bindings
+
     record = _record(app_id)
     live = _live(app_id) if supervisor.enabled() else {}
     _heal(record, live)
@@ -531,7 +533,8 @@ def manage(request, app_id):
             note, note_warn = BUILD_UNCONFIRMED.format(app=_app_name(record)), True
     note_bad = bool(note and build and (job.get("info") or {}).get("outcome") == "failed")
     return _render(request, "hub_settings/app_manage.html", "apps", app=row, record=record,
-                   appliances=[a.name for a in record.appliances.order_by("name")],
+                   appliances=[a.name for a in bindings.bound_to(record).order_by("name")],
+                   uninstall=_uninstall_fields(record), publisher_note=_publisher_note(record),
                    job=job, note=note, note_bad=note_bad, note_warn=note_warn, guests=_guests_row(record),
                    error=(live.get("error") if live.get("status") == "failed" and not live.get("rebuild_failed")
                           else ""),
@@ -916,13 +919,15 @@ def manage_permissions(request, app_id):
     return saved_redirect(request, reverse("hub_settings_app_manage", args=[app_id]))
 
 
-def uninstall_app(app_id, purge):
+def uninstall_app(app_id, purge, appliances=services.KEEP, expect=services.EXPECT_ANY):
     """Uninstall container app ``app_id``: the one path for Settings → Apps and the home screen's hold menu.
 
     Everything is checked again under the app's lease, just before anything is
     touched: raises ``services.Busy`` while a job runs for the app here or its
     lease is held anywhere (an install, update or another uninstall), and
     ``services.NotEligible`` if it is no longer an installed container app.
+    ``appliances`` and ``expect`` are as for ``services.uninstall``: the Manage
+    form sends what it listed; the home screen keeps the appliances.
     """
     if jobs.running(app_id):
         raise services.Busy(app_id, "update")
@@ -933,19 +938,69 @@ def uninstall_app(app_id, purge):
         if jobs.running(app_id):  # a job started while we took the lease
             raise services.Busy(app_id, "update")
 
-    result = services.uninstall(app_id, purge=purge, eligible=eligible)
+    result = services.uninstall(app_id, purge=purge, appliances=appliances, expect=expect, eligible=eligible)
     jobs.clear(app_id)
     return result
+
+
+def _names_and(names):
+    names = list(names)
+    if len(names) <= 1:
+        return "".join(names)
+    return f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def _appliances_note(app, chosen, outcome, names):
+    """The Apps page note for what happened to a connector's appliances (UX spec D, E2): (text, warn)."""
+    kept = [names.get(k, k) for k in outcome.get("kept", [])]
+    removed = [names.get(k, k) for k in outcome.get("removed", [])]
+    pending = [names.get(k, k) for k in outcome.get("still_removing", [])]
+    if chosen == services.KEEP:
+        if not kept:
+            return "", False
+        verb = "is" if len(kept) == 1 else "are"
+        return f"{app} uninstalled. {_names_and(kept)} {verb} kept with no connector.", False
+    if not removed and not pending:
+        return "", False
+    if not pending:
+        verb = "was" if len(removed) == 1 else "were"
+        return f"{app} uninstalled. {_names_and(removed)} {verb} removed.", False
+    text = f"{app} uninstalled."
+    if removed:
+        text += f" {_names_and(removed)} {'was' if len(removed) == 1 else 'were'} removed."
+    text += (f" {_names_and(pending)} {'is' if len(pending) == 1 else 'are'} still being removed: the history "
+             "database didn't answer. The hub keeps trying; you can see it in Settings → Connectors.")
+    return text, True
 
 
 @staff_page
 @require_POST
 def manage_uninstall(request, app_id):
+    from appliances import bindings
+
     record = _record(app_id)
     as_json = wants_json(request)
     purge = request.POST.get("purge") == "on"
+    choice = services.REMOVE if request.POST.get("appliances") == services.REMOVE else services.KEEP
+    expect = request.POST.get("appliances_token", "")  # mandatory: a missing one is refused as stale
+    app = _app_name(record)
+    names = {a.key: a.name for a in bindings.bound_to(record)}
     try:
-        result = uninstall_app(app_id, purge=purge)
+        result = uninstall_app(app_id, purge=purge, appliances=choice, expect=expect)
+    except services.UninstallStale:
+        text = (f"Not uninstalled: its appliances changed since you opened this page. {app} is still installed. "
+                "Check the list, then uninstall.")
+        if as_json:
+            return JsonResponse({"ok": False, "error": text, "stale": True, **_uninstall_fields(record)}, status=409)
+        messages.info(request, text)
+        return _back(app_id)
+    except services.HistoryDown:
+        text = (f"Not uninstalled: the history database didn't answer. {app} and its appliances are unchanged. "
+                "Try again, or choose Keep.")
+        if as_json:
+            return JsonResponse({"ok": False, "error": text, "info": True}, status=503)
+        messages.info(request, text)
+        return _back(app_id)
     except services.Busy:
         text = "Wait for the current job to finish first."
         if as_json:
@@ -961,11 +1016,20 @@ def manage_uninstall(request, app_id):
     purged = isinstance(result, dict) and bool(result.get("purged_data"))
     # Data that stayed is pointed at Leftover data only when that card lists it now.
     leftover = not purged and services.leftover_row(app_id) is not None
+    ap_text, ap_warn = _appliances_note(app, choice, (result or {}).get("appliances") or {}, names)
     if purge and not purged:
         # Uninstalled, but the data asked to go with it is still on the hub: say so.
-        text = f"{_app_name(record)} was uninstalled, but its data couldn\u2019t be deleted, so it\u2019s still on the hub."
+        text = f"{app} was uninstalled, but its data couldn\u2019t be deleted, so it\u2019s still on the hub."
         messages.warning(request, format_html("{} You can delete it under {}.", text, _leftover_link())
                          if leftover else text)
+        if ap_text:
+            (messages.warning if ap_warn else messages.success)(request, ap_text)
+    elif ap_text:
+        if leftover:
+            (messages.warning if ap_warn else messages.success)(
+                request, format_html("{} Its data is kept under {}.", ap_text, _leftover_link()))
+        else:
+            (messages.warning if ap_warn else messages.success)(request, ap_text)
     elif leftover:
         messages.success(request, format_html("Uninstalled. Its data is kept under {}.", _leftover_link()))
     else:
@@ -973,6 +1037,35 @@ def manage_uninstall(request, app_id):
     if as_json:
         return JsonResponse({"ok": True, "purged_data": purged, "next": reverse("hub_settings_apps")})
     return redirect("hub_settings_apps")
+
+
+def _publisher_note(record):
+    """UX spec E4: after an update changed the connector's publisher, until its appliances are
+    connected again (or removed). ``{text, link}`` or None."""
+    from appliances import bindings
+
+    lost = bindings.publisher_lost(record) if record is not None else []
+    if not lost:
+        return None
+    names = _names_and([a.name for a in lost])
+    link = (reverse("appliances_connect", args=[lost[0].key]) if len(lost) == 1
+            else reverse("appliances_connectors") + "#no-connector")
+    return {"text": f"{_app_name(record)} updated. It now comes from a different publisher, so {names} "
+                    f"{'has' if len(lost) == 1 else 'have'} no connector until you connect "
+                    f"{'it' if len(lost) == 1 else 'them'} again.",
+            "link": link, "link_text": "Connect it ›" if len(lost) == 1 else "Connect them ›"}
+
+
+def _uninstall_fields(record):
+    """What the uninstall form lists about a connector's appliances (UX spec D), for the page and for a
+    stale reply that reloads the fieldset."""
+    from appliances import bindings
+
+    if record is None:
+        return {"appliances": [], "appliances_token": "", "reconnects": False}
+    return {"appliances": [a.name for a in bindings.bound_to(record).order_by("name")],
+            "appliances_token": bindings.uninstall_token(record),
+            "reconnects": bool(bindings.trusted_publisher(record))}
 
 
 BULK_UNREACHABLE = "Not updated: the hub can't reach its app manager right now. Your apps are unchanged."

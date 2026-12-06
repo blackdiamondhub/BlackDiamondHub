@@ -15,7 +15,7 @@ from broker import catalog, services, supervisor
 from broker.admin import AppInstallAdmin
 from broker.models import AppInstall, AuditEntry
 
-from .base import make_install, manifest, reset_broker
+from .base import G, make_install, manifest, reset_broker, sequential_generations
 from .test_supervisor import SUPERVISOR, CatalogTestCase, FakeSupervisor, SupervisorMixin, catalog_data, version
 
 IMG_A = "ghcr.io/blackdiamondhub/bdh-app-hello@sha256:" + "a" * 64
@@ -233,6 +233,7 @@ class RebuildMixin(NewSupervisorMixin):
         super().setUp()
         reset_broker()
         self.addCleanup(reset_broker)
+        sequential_generations(self)
         keys = [services.ASKS_MORE_KEY.format(a) for a in ("hello", "other")]
         cache.delete_many(keys)
         self.addCleanup(cache.delete_many, keys)
@@ -748,7 +749,7 @@ class OwnedSettingsTests(RebuildTestCase):
         with self.assertRaises(supervisor.SupervisorUnavailable):
             services.rotate_token("hello")
         row = AppInstall.objects.get()
-        self.assertEqual((row.generation, row.settings_pending), (1, False))
+        self.assertEqual((row.generation, row.settings_pending), (G(1), False))
         self.assertEqual(self.sup.puts(), [])
 
     def test_a_token_that_never_left_is_put_back(self):
@@ -758,7 +759,7 @@ class OwnedSettingsTests(RebuildTestCase):
             with self.assertRaises(supervisor.NotSent):
                 services.rotate_token("hello")
         row = AppInstall.objects.get()
-        self.assertEqual((row.generation, row.settings_pending), (1, False))
+        self.assertEqual((row.generation, row.settings_pending), (G(1), False))
 
     def test_a_refused_token_is_put_back(self):
         # Ruling item 4: only a definite refusal rolls it back.
@@ -771,7 +772,7 @@ class OwnedSettingsTests(RebuildTestCase):
                 with self.assertRaises(type(exc)):
                     services.rotate_token("hello")
             row = AppInstall.objects.get()
-            self.assertEqual((row.generation, row.settings_pending), (1, False), exc)
+            self.assertEqual((row.generation, row.settings_pending), (G(1), False), exc)
 
     def test_an_unclear_failure_leaves_the_token_pending(self):
         # Ruling item 4: a 5xx, a malformed 2xx, a 401 or a 409 that doesn't
@@ -787,7 +788,7 @@ class OwnedSettingsTests(RebuildTestCase):
                 with self.assertRaises(services.OutcomeUnknown):
                     services.rotate_token("hello")
             row = AppInstall.objects.get()
-            self.assertEqual((row.generation, row.settings_pending), (2 + n, True), exc)
+            self.assertEqual((row.generation, row.settings_pending), (G(2 + n), True), exc)
 
     def test_a_pending_token_change_refuses_a_new_one(self):
         self.publish(version())
@@ -804,21 +805,21 @@ class OwnedSettingsTests(RebuildTestCase):
                          "Try again in a minute.")
         row = AppInstall.objects.get()
         self.assertEqual((row.generation, row.settings_pending, row.previous_generation, len(self.sup.puts())),
-                         (2, True, 1, puts))
+                         (G(2), True, G(1), puts))
         # Token ruling: while pending, the app works with either token.
         from broker.tokens import authenticate, token_for
 
-        old, new = token_for(AppInstall(app_id="hello", generation=1)), token_for(row)
+        old, new = token_for(AppInstall(app_id="hello", generation=G(1))), token_for(row)
         self.assertEqual(authenticate(old).app_id, "hello")
         services.backfill_auto_update()  # the nightly resend delivers it: still not in use
         row = AppInstall.objects.get()
-        self.assertEqual((row.settings_pending, row.previous_generation), (True, 1))
+        self.assertEqual((row.settings_pending, row.previous_generation), (True, G(1)))
         self.assertEqual(authenticate(new).app_id, "hello")  # the app signs with it: confirmed
         row = AppInstall.objects.get()
         self.assertEqual((row.settings_pending, row.previous_generation), (False, None))
         self.assertIsNone(authenticate(old))  # retired once confirmed
         services.rotate_token("hello")
-        self.assertEqual(AppInstall.objects.get().generation, 3)
+        self.assertEqual(AppInstall.objects.get().generation, G(3))
         self.assertEqual(authenticate(new).app_id, "hello")  # taken, not in use yet: still accepted
 
     def test_a_pending_token_change_of_an_asleep_or_unknown_app_says_when_it_finishes(self):
@@ -841,7 +842,7 @@ class OwnedSettingsTests(RebuildTestCase):
             with self.assertRaises(services.TokenChangePending) as ctx:
                 services.rotate_token("hello")
         self.assertEqual(str(ctx.exception), asleep)
-        self.assertEqual(AppInstall.objects.get().generation, 2)
+        self.assertEqual(AppInstall.objects.get().generation, G(2))
 
     def test_a_taken_token_change_keeps_the_old_token_until_the_app_uses_the_new_one(self):
         # Reviewer delta item 5: the supervisor's 202 means it stored the token
@@ -856,7 +857,7 @@ class OwnedSettingsTests(RebuildTestCase):
         row = AppInstall.objects.get()
         new = token_for(row)
         self.assertEqual(self.sup.apps["hello"]["token"], new)
-        self.assertEqual((row.generation, row.settings_pending, row.previous_generation), (2, True, 1))
+        self.assertEqual((row.generation, row.settings_pending, row.previous_generation), (G(2), True, G(1)))
         self.assertEqual([t for t, _g in signing_tokens(row)], [old, new])  # hub→app: old first
         self.assertEqual(authenticate(old).app_id, "hello")  # app→hub from the old container
         self.assertTrue(AppInstall.objects.get().settings_pending)
@@ -874,7 +875,7 @@ class OwnedSettingsTests(RebuildTestCase):
         self.publish(version())
         self.make()
         old = token_for(AppInstall.objects.get())
-        new = token_for(AppInstall(app_id="hello", generation=2))
+        new = token_for(AppInstall(app_id="hello", generation=G(2)))
         seen = []
 
         def refused(record, *args):
@@ -886,7 +887,7 @@ class OwnedSettingsTests(RebuildTestCase):
                 services.rotate_token("hello")
         self.assertEqual(seen, [(True, True)])  # both while it was being sent
         row = AppInstall.objects.get()
-        self.assertEqual((row.generation, row.settings_pending, row.previous_generation), (1, False, None))
+        self.assertEqual((row.generation, row.settings_pending, row.previous_generation), (G(1), False, None))
         self.assertEqual(authenticate(old).app_id, "hello")
         self.assertIsNone(authenticate(new))
 
@@ -896,10 +897,10 @@ class OwnedSettingsTests(RebuildTestCase):
 
         self.publish(version())
         self.make()
-        AppInstall.objects.update(generation=2, previous_generation=1, settings_pending=False)
+        AppInstall.objects.update(generation=G(2), previous_generation=G(1), settings_pending=False)
         row = AppInstall.objects.get()
         self.assertEqual(previous_token(row), "")
-        self.assertIsNone(authenticate(token_for(AppInstall(app_id="hello", generation=1))))
+        self.assertIsNone(authenticate(token_for(AppInstall(app_id="hello", generation=G(1)))))
 
     def test_an_old_supervisor_never_gets_a_token_change(self):
         self.publish(version())
@@ -908,7 +909,7 @@ class OwnedSettingsTests(RebuildTestCase):
         with self.assertRaises(supervisor.Unsupported):
             services.rotate_token("hello")
         row = AppInstall.objects.get()
-        self.assertEqual((row.generation, row.settings_pending, self.sup.puts()), (1, False, []))
+        self.assertEqual((row.generation, row.settings_pending, self.sup.puts()), (G(1), False, []))
 
     def test_a_token_sent_without_an_answer_stays_pending_and_is_resent(self):
         self.publish(version())
@@ -918,10 +919,10 @@ class OwnedSettingsTests(RebuildTestCase):
             with self.assertRaises(services.OutcomeUnknown):
                 services.rotate_token("hello")
         row = AppInstall.objects.get()
-        self.assertEqual((row.generation, row.settings_pending), (2, True))
+        self.assertEqual((row.generation, row.settings_pending), (G(2), True))
         self.assertEqual(services.backfill_auto_update(), ["hello"])  # the next pass resends it
         row = AppInstall.objects.get()
-        self.assertEqual((row.generation, row.settings_pending), (2, True))  # delivered, not yet in use
+        self.assertEqual((row.generation, row.settings_pending), (G(2), True))  # delivered, not yet in use
         from broker.tokens import token_for
 
         self.assertEqual(self.sup.apps["hello"]["token"], token_for(row))
@@ -942,7 +943,7 @@ class OwnedSettingsTests(RebuildTestCase):
         with patch.object(services, "_send", side_effect=flaky):
             services.rotate_token("hello")  # no OutcomeUnknown: the supervisor has it
         row = AppInstall.objects.get()
-        self.assertEqual((row.generation, row.settings_pending, len(calls)), (2, True, 2))
+        self.assertEqual((row.generation, row.settings_pending, len(calls)), (G(2), True, 2))
 
 
 class AutoupdateCommandTests(RebuildTestCase):
@@ -979,6 +980,7 @@ class SaveFieldsTests(TestCase):
     def setUp(self):
         reset_broker()
         self.addCleanup(reset_broker)
+        sequential_generations(self)
 
     def winner(self, record):
         AppInstall.objects.filter(pk=record.pk).update(
@@ -1013,7 +1015,7 @@ class SaveFieldsTests(TestCase):
                 patch.object(supervisor, "capabilities", return_value=supervisor.NEW):
             services.rotate_token("hello")
         row = AppInstall.objects.get(pk=record.pk)
-        self.assertEqual((row.manifest_image, row.generation), (IMG_B, 3))
+        self.assertEqual((row.manifest_image, row.generation), (IMG_B, G(3)))
 
     def test_setting_a_manifest_on_purpose_still_saves_it(self):
         record = make_install("hello", runtime=AppInstall.CONTAINER, version="1.0.0")

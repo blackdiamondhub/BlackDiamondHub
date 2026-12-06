@@ -298,9 +298,14 @@ def notify_phone(install, grants, payload):
 # --- appliances (connectors) ----------------------------------------------------
 
 def _appliance(install, grants, payload):
+    """The appliance ``payload["key"]`` names, which ``install`` must be the connector of now, with the
+    ticket the write is fenced by (``appliances.bindings``). Anything else is ``not_found``: an
+    appliance with no connector, another connector's, or a live image the hub hasn't verified."""
     from bdh_sdk import appliances as ap
 
-    from appliances.models import Appliance
+    from appliances import bindings
+
+    from . import remote
 
     _require(grants, g.APPLIANCES_REPORT)
     key = payload.get("key")
@@ -308,10 +313,19 @@ def _appliance(install, grants, payload):
         ap._name("appliance key", key, ap._KEY_RE)
     except ValueError as exc:
         raise invalid(str(exc)) from None
-    appliance = Appliance.objects.filter(key=key, install=install).first()
-    if appliance is None:
+    appliance = bindings.bound_to(install).filter(key=key, remove_requested_at__isnull=True).first()
+    if appliance is None or not remote.dispatchable(install):
         raise OpError("not_found", f"no appliance {key!r} for this app")
-    return appliance
+    return appliance, bindings.ticket(appliance)
+
+
+def _apply(appliance, ticket, decoded, source):
+    from appliances import apply
+
+    try:
+        apply.apply(appliance, decoded, source=source, ticket=ticket)
+    except apply.Stale:
+        raise OpError("not_found", f"no appliance {appliance.key!r} for this app") from None
 
 
 def _observed_at(payload):
@@ -330,9 +344,7 @@ def appliances_report(install, grants, payload):
     """A connector's current values for one of its appliances."""
     from bdh_sdk import appliances as ap
 
-    from appliances import apply
-
-    appliance = _appliance(install, grants, payload)
+    appliance, ticket = _appliance(install, grants, payload)
     values = payload.get("values")
     try:
         ap.check_values(values, appliance.type)
@@ -347,35 +359,31 @@ def appliances_report(install, grants, payload):
             ap.check_source(source)  # a vendor connection the connector holds itself (design §5.2)
         except ValueError as exc:
             raise invalid(str(exc)) from None
-    apply.apply(appliance, ap.Decoded(values=values, observed_at=observed_at), source=source)
+    _apply(appliance, ticket, ap.Decoded(values=values, observed_at=observed_at), source)
     return {"accepted": True}
 
 
 def appliances_event(install, grants, payload):
     from bdh_sdk import appliances as ap
 
-    from appliances import apply
-
-    appliance = _appliance(install, grants, payload)
+    appliance, ticket = _appliance(install, grants, payload)
     try:
         event = ap.Event.from_dict({k: v for k, v in payload.items() if k != "key"})
     except (TypeError, ValueError) as exc:
         raise invalid(str(exc)) from None
-    apply.apply(appliance, ap.Decoded(events=(event,)), source="connector")
+    _apply(appliance, ticket, ap.Decoded(events=(event,)), "connector")
     return {"accepted": True}
 
 
 def appliances_signal(install, grants, payload):
     from bdh_sdk import appliances as ap
 
-    from appliances import apply
-
-    appliance = _appliance(install, grants, payload)
+    appliance, ticket = _appliance(install, grants, payload)
     try:
         signal = ap.Signal.from_dict(payload.get("signal"))
     except (AttributeError, TypeError, ValueError) as exc:
         raise invalid(str(exc)) from None
-    apply.apply(appliance, ap.Decoded(signals=(signal,)), source="connector")
+    _apply(appliance, ticket, ap.Decoded(signals=(signal,)), "connector")
     return {"accepted": True}
 
 

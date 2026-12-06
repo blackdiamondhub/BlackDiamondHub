@@ -37,15 +37,22 @@ def mapping(install):
         raise ConnectorError(f"{install.app_id}: bad mapping: {exc}") from None
 
 
-def decode(appliance, snapshot, key=None):
+def decode(appliance, snapshot, key=None, install=None):
     """``snapshot`` decoded by ``appliance``'s connector, checked against its type; raises ConnectorError.
 
-    ``key`` replaces the appliance key the connector sees, so a replay of old
-    readings keeps its own connector state (``appliances.backfill``).
+    ``install`` pins the call to the connector the work started with (the source worker's ticket);
+    None asks the one reading the appliance now. ``key`` replaces the appliance key the connector
+    sees, so a replay of old readings keeps its own connector state (``appliances.backfill``).
     """
+    from . import bindings
+
+    if install is None:
+        install = bindings.connector_of(appliance)
+    if install is None:
+        raise ConnectorError(f"{appliance.key}: no connector")
     ref = ap.ApplianceRef(key or appliance.key, appliance.type, appliance.name)
-    body = _call(appliance.install, "POST", DECODE_PATH, {"appliance": ref.to_dict(), "snapshot": snapshot.to_dict()})
+    body = _call(install, "POST", DECODE_PATH, {"appliance": ref.to_dict(), "snapshot": snapshot.to_dict()})
     try:
         return ap.Decoded.from_dict(body, type_id=appliance.type)
     except (TypeError, ValueError) as exc:
-        raise ConnectorError(f"{appliance.install.app_id}: bad decode: {exc}") from None
+        raise ConnectorError(f"{install.app_id}: bad decode: {exc}") from None
