@@ -35,7 +35,7 @@ from django.utils import timezone
 
 from hub import quiet_hours
 
-from . import baseline, notices, psl, regroup, schema
+from . import baseline, notices, psl, regroup, schema, slots
 from . import names as N
 from .models import (
     GAP_DROPPED, GAP_FOLDED, GAP_LOST, GAP_OVERFLOW, GAP_REJECTED, GAP_RESTART, GAP_SPILL, NEW, OK, EgressCount,
@@ -253,6 +253,9 @@ def ingest(env, now=None, counts=None):
         # in its group until the regroup moves it: ingest takes no slot ahead
         # of the regroup's order (listed names first).
         pending = regroup.stored_groups(state, [(r["app"], r["host"]) for r in env["rows"]])
+        # Groups a regroup emptied of their slot: a name of their own takes
+        # one only if there's room, else it folds, as any name at the cap does.
+        given = slots.given({r["app"] for r in env["rows"]}) if state.psl_sha != regroup.list_sha() else set()
         base = baseline.current()
         # Only a confirmed purge drops rows: one still being asked for may not happen.
         purged = dict(EgressPurge.objects.filter(purged_at__isnull=False).values_list("app_id", "purged_at"))
@@ -274,7 +277,10 @@ def ingest(env, now=None, counts=None):
             key = {"app_id": app, "install": r["install"], "version": r["version"], "digest": r["digest"],
                    "day": day, "kind": r["kind"], "host": host, "sni": r["sni"], "port": r["port"],
                    "outcome": r["outcome"]}
-            stored = _store(r, key, domain, first, last)
+            if (app, domain) in given and (app, host) not in pending and not slots.claim(app, domain):
+                stored = _store(r, _fold(key), N.OTHER, first, last)
+            else:
+                stored = _store(r, key, domain, first, last)
             if stored is None:
                 dropped[app] = dropped.get(app, 0) + r["conns"]
                 continue

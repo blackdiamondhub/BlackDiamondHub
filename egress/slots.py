@@ -46,6 +46,28 @@ def delete_domains(qs):
     return n
 
 
+def given(app_ids):
+    """``{(app, domain)}`` of the apps' rows that gave their slot away (only
+    while a regroup is under way)."""
+    return set(EgressDomain.objects.filter(app_id__in=app_ids, slot=GIVEN).values_list("app_id", "domain"))
+
+
+def claim(app_id, domain):
+    """A given row that gets a name of its own (ingest, or still holding one
+    when a regroup ends) takes a slot like any new domain: True if it had
+    room under the cap (the row owns one again), False if not (the caller
+    folds the name into (other)). True for any row that isn't a given one."""
+    from . import ingest  # ingest imports this module
+
+    dom = EgressDomain.objects.select_for_update().filter(app_id=app_id, domain=domain, slot=GIVEN).first()
+    if dom is None:
+        return True
+    if not ingest._reserve(scope(app_id), DAY, ingest.APP_DOMAINS):
+        return False
+    EgressDomain.objects.filter(pk=dom.pk).update(slot=OWNED)
+    return True
+
+
 def held(app_id):
     """The slots the app's rows hold (what the counter must say)."""
     return owning(EgressDomain.objects.filter(app_id=app_id)).count()

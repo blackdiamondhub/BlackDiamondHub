@@ -491,14 +491,15 @@ class RegroupAtTheCapTests(Lists, TestCase):
         self.assertEqual(list(EgressDomain.objects.values_list("domain", "slot")), [("shared.com", slots.OWNED)])
         self.assertEqual(EgressCount.objects.get(scope="domains:weather").keys, 1)
 
-    def test_a_group_ingest_refills_mid_way_counts_again(self):
+    def test_a_group_ingest_refills_mid_way_stays_under_the_cap(self):
         self.write(NEW_LIST)
         while EgressState.get().regroup_pass == 1 or not EgressDomain.objects.filter(slot=slots.GIVEN).exists():
             regroup.ensure(budget=0, batch=1)
         ingest.ingest(envelope([row(host="shared.com", sni="shared.com")]))  # a name that stays in shared.com
         regroup.ensure(budget=1e9)
         self.assertEqual(EgressCount.objects.get(scope="domains:weather").keys,
-                         EgressDomain.objects.filter(app_id="weather").count())  # over the cap, but counted
+                         EgressDomain.objects.filter(app_id="weather").count())
+        self.assertEqual(EgressCount.objects.get(scope="domains:weather").keys, 1)  # the cap held: it folded
         self.assertFalse(EgressDomain.objects.exclude(slot=slots.OWNED).exists())
 
     def test_negative_control_one_pass_gives_the_slot_to_an_unlisted_name(self):

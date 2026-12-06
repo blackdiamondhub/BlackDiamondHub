@@ -109,14 +109,21 @@ def prepare(state):
 
 
 def _settle_slots():
-    """Between regroups every row owns its slot: a given row that still has
-    names (ingest gave it one meanwhile) takes one again, over the cap if need
-    be (the counter follows the rows); an offer nobody took is withdrawn."""
-    from . import ingest
-
-    for app_id in EgressDomain.objects.filter(slot=slots.GIVEN).values_list("app_id", flat=True):
-        ingest._reserve(slots.scope(app_id), slots.DAY, 1 << 30)
-    EgressDomain.objects.exclude(slot=slots.OWNED).update(slot=slots.OWNED)
+    """Between regroups every row owns its slot. A given row that still has
+    names takes one only if the cap has room; otherwise its names fold into
+    (other) and it goes (it owns no slot, so nothing is given back). The cap
+    is never exceeded here. An offer nobody took is withdrawn."""
+    for dom in list(EgressDomain.objects.select_for_update().filter(slot=slots.GIVEN).order_by("pk")):
+        hosts = list(EgressHost.objects.filter(app_id=dom.app_id, domain=dom.domain)
+                     .values_list("host", flat=True).distinct())
+        if hosts and slots.claim(dom.app_id, dom.domain):
+            continue
+        if hosts:
+            _fold_hosts(dom.app_id, dom.domain, hosts)
+        for n in EgressNotice.objects.filter(app_id=dom.app_id, domain=dom.domain, acked_at__isnull=True):
+            _retarget(n, dom.app_id, N.OTHER)
+        slots.delete_domains(EgressDomain.objects.filter(pk=dom.pk))
+    EgressDomain.objects.filter(slot=slots.OFFERED).update(slot=slots.OWNED)
 
 
 def stored_groups(state, pairs):

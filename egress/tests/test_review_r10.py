@@ -137,6 +137,7 @@ class SlotCase(Lists, TestCase):
     def setUp(self):
         utc(self)
         self.lists()
+        self.cap = 1
         cap = mock.patch.object(ingest, "APP_DOMAINS", 1)
         cap.start()
         self.addCleanup(cap.stop)
@@ -149,9 +150,10 @@ class SlotCase(Lists, TestCase):
         self.invariant()
 
     def invariant(self):
-        """The counter is exactly the rows that own a slot."""
-        self.assertEqual(slots.counted("weather"), slots.held("weather"),
-                         sorted(EgressDomain.objects.values_list("domain", "slot")))
+        """The counter is exactly the rows that own a slot, and never more than the cap."""
+        rows = sorted(EgressDomain.objects.values_list("domain", "slot"))
+        self.assertEqual(slots.counted("weather"), slots.held("weather"), rows)
+        self.assertLessEqual(slots.held("weather"), ingest.APP_DOMAINS, rows)
 
     def conns(self, host):
         return sum(EgressHost.objects.filter(app_id="weather", host=host).values_list("conns", flat=True))
@@ -185,7 +187,8 @@ class IngestDuringRegroupTests(SlotCase):
         for batch in (1, 1000):
             steps = 7 if batch == 1 else 5
             for when in range(steps):
-                for host, conns in (("a.shared.com", 4), ("x.shared.com", 5), ("y.shared.com", 6)):
+                for host, conns in (("a.shared.com", 4), ("x.shared.com", 5), ("y.shared.com", 6),
+                                    ("shared.com", 7)):
                     with self.subTest(batch=batch, when=when, host=host):
                         sid = transaction.savepoint()
                         self.write(NEW_LIST)
@@ -202,6 +205,16 @@ class IngestDuringRegroupTests(SlotCase):
                         if when > k:  # after the regroup
                             ingest.ingest(envelope([row(host=host, sni=host, conns=conns)]))
                             self.invariant()
+                        total = sum(EgressHost.objects.values_list("conns", flat=True))
+                        self.assertEqual(total, 7 + conns)  # nothing dropped
+                        if host == "shared.com":
+                            # A name that stays in shared.com: before the regroup reaches a, it keeps
+                            # shared.com its slot (that group isn't emptied); after, it folds. Either
+                            # way one slot, at the cap (checked after every step above).
+                            self.assertEqual(slots.counted("weather"), 1)
+                            transaction.savepoint_rollback(sid)
+                            self.write(OLD_LIST)
+                            continue
                         self.assertEqual(self.domains(), [("a.shared.com", CATALOG, slots.OWNED)])
                         self.assertEqual(slots.counted("weather"), 1)
                         self.assertEqual(self.conns("a.shared.com"), 2 + (conns if host == "a.shared.com" else 0))
@@ -264,13 +277,54 @@ class OneReleasePerSlotTests(SlotCase):
         self.assertFalse(EgressDomain.objects.filter(domain="shared.com").exists())
         self.assertEqual(slots.counted("weather"), 1)
 
-    def test_a_given_row_kept_by_ingest_counts_again(self):
+    def test_a_name_in_a_given_row_at_the_cap_folds(self):
         self.to_given()
-        ingest.ingest(envelope([row(host="shared.com", sni="shared.com")]))  # stays in shared.com
+        ingest.ingest(envelope([row(host="shared.com", sni="shared.com", conns=3)]))  # a name of shared.com's own
         self.invariant()
+        self.assertFalse(EgressHost.objects.filter(host="shared.com").exists())  # folded at once
+        self.assertEqual(EgressDomain.objects.get(domain="shared.com").slot, slots.GIVEN)
         self.finish()
-        self.assertEqual(slots.counted("weather"), 2)  # over the cap, but counted: both own a slot
-        self.assertFalse(EgressDomain.objects.exclude(slot=slots.OWNED).exists())
+        self.assertEqual(self.domains(), [("a.shared.com", CATALOG, slots.OWNED)])
+        self.assertEqual(slots.counted("weather"), 1)
+        self.assertEqual(self.conns(N.OTHER), 5 + 3)  # x and the shared.com name, under Other
+        self.assertFalse(EgressNotice.objects.filter(acked_at__isnull=True).exists())
+
+    def test_a_name_in_a_given_row_with_room_takes_a_slot(self):
+        with mock.patch.object(ingest, "APP_DOMAINS", 2):
+            self.to_given()
+            ingest.ingest(envelope([row(host="shared.com", sni="shared.com", conns=3)]))
+            self.invariant()
+            self.assertEqual(EgressDomain.objects.get(domain="shared.com").slot, slots.OWNED)
+            self.assertEqual(slots.counted("weather"), 2)
+            self.finish()
+            self.assertEqual(self.conns("shared.com"), 3)
+            self.assertEqual([d for d, _, _ in self.domains()], ["a.shared.com", "shared.com"])
+            self.assertEqual(slots.counted("weather"), 2)
+
+    def test_settling_a_given_row_with_names_at_the_cap_folds_them(self):
+        """A list change mid-way: the regroup starts over and settles the
+        given shared.com, which still holds x, with a.shared.com on the slot."""
+        self.to_given()
+        self.write(OLD_LIST)
+        self.finish()
+        self.assertEqual(slots.counted("weather"), 1)
+        self.assertEqual(self.domains(), [("shared.com", CATALOG, slots.OWNED)])
+        self.assertEqual(self.conns(N.OTHER), 5)  # x folded at the settle
+        self.assertEqual(self.conns("a.shared.com"), 2)  # a back in shared.com
+
+    def test_negative_control_an_unconditional_settle_exceeds_the_cap(self):
+        def old_settle():  # the rule before: a given row with names takes a slot whatever the cap
+            for app_id in EgressDomain.objects.filter(slot=slots.GIVEN).values_list("app_id", flat=True):
+                ingest._reserve(slots.scope(app_id), slots.DAY, 1 << 30)
+            EgressDomain.objects.exclude(slot=slots.OWNED).update(slot=slots.OWNED)
+
+        self.to_given()
+        self.write(OLD_LIST)
+        with mock.patch.object(regroup, "_settle_slots", side_effect=old_settle):
+            with transaction.atomic():
+                regroup.prepare(EgressState.locked())  # the restart settles, before any name moves
+        self.assertEqual(slots.held("weather"), 2)
+        self.assertGreater(slots.held("weather"), ingest.APP_DOMAINS)
 
     def test_negative_control_releasing_for_every_row_double_counts(self):
         self.to_given()
