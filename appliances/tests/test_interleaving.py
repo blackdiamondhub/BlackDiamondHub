@@ -1,8 +1,6 @@
 """The write fence across a change of connector (plan §12.2, §18.4): one lock order everywhere, and no
 write from work that started under a connector the appliance no longer has."""
-import re
 import threading
-from contextlib import contextmanager
 from datetime import timezone as dt_timezone
 from unittest import mock
 
@@ -16,183 +14,11 @@ from appliances import apply, bindings, outbox, remove, rules
 from appliances.models import Appliance, Binding, CurrentValue, Incident
 from broker import leases
 
-from .base import GOOD_VALUES, SPEC, appliance, approved_mapping, connector_install, signal
+from .base import GOOD_VALUES, SPEC, appliance, approved_mapping, connector_install, signal, supervisor_runs_admitted
 
-# The global order (plan §18.4). Python locks first, then rows in this table order.
-ORDER = ["broker_appinstall", "appliances_appliance", "appliances_binding", "appliances_mapping",
-         "appliances_incident", "appliances_delivery"]
-_FROM = re.compile(r'FROM "(\w+)"')
+from .lockorder import ORDER, recording
+
 WAIT = 10
-
-
-# Writes lock too: an UPDATE or DELETE locks its rows like FOR UPDATE, and an INSERT, or an UPDATE that
-# sets a foreign key to a new non-null value, takes a KEY SHARE lock on the parent row, which waits for
-# a FOR UPDATE on it. The rows an UPDATE/DELETE touches aren't parsed here, so it counts as a lock on
-# the table unless the transaction already locked one of its rows.
-_WRITE = re.compile(r'^\s*(UPDATE|DELETE FROM|INSERT INTO) "(\w+)"')
-_BY_PK = re.compile(r'^\s*UPDATE "(\w+)" SET (.*) WHERE "\1"\."id" = %s$', re.S)
-PARENTS = {  # child table: {foreign key column: parent table}
-    "appliances_binding": {"install_id": "broker_appinstall", "appliance_id": "appliances_appliance"},
-    "appliances_appliance": {"install_id": "broker_appinstall"},
-    "appliances_mapping": {"appliance_id": "appliances_appliance"},
-    "appliances_currentvalue": {"appliance_id": "appliances_appliance"},
-    "appliances_activesignal": {"appliance_id": "appliances_appliance"},
-    "appliances_incident": {"appliance_id": "appliances_appliance"},
-    "appliances_delivery": {"incident_id": "appliances_incident"},
-}
-# Rows of these tables belong to one appliance and are only locked while that appliance's row is held,
-# so going back from one to another (the next appliance's mapping after this one's incident) is fine.
-CHILDREN = {"appliances_mapping", "appliances_incident", "appliances_delivery"}
-TOP = [t for t in ORDER if t not in CHILDREN]
-
-
-def _set_param(set_clause, column):
-    """The index (among the SET clause's params) of ``"column" = %s``, or None."""
-    m = re.search(rf'"{column}" = %s', set_clause)
-    return set_clause[:m.start()].count("%s") if m else None
-
-
-class LockRecorder:
-    """Records the rows each transaction locks, in order: ``SELECT … FOR UPDATE`` (with the pks, so
-    several rows of install, appliance or binding must come in pk order), UPDATE/DELETE (the table) and
-    the KEY SHARE lock a write takes on a parent row. Also whether the fence was ever taken while
-    ``rules._lock`` was held."""
-
-    def __init__(self):
-        self.by_txn = {}
-        self.pks = {}
-        self.held = {}
-        self.depth = 0
-        self.inverted = []
-        self.op = ""
-
-    def _txid(self, context):
-        with context["connection"].connection.cursor() as raw:
-            raw.execute("SELECT txid_current()")
-            return raw.fetchone()[0]
-
-    def _take(self, txid, table, rows):
-        held = self.held.setdefault(txid, set())
-        if rows is None:  # a write: the table, unless this transaction holds rows of it already
-            if any(t == table for t, _pk in held):
-                return
-            rows = [(table, "*")]
-        new = [r for r in rows if r not in held]
-        if not new:
-            return
-        self.by_txn.setdefault((self.op, txid), []).append(table)
-        self.pks.setdefault((self.op, txid, table), []).extend(pk for _t, pk in new if pk != "*")
-        held |= set(new)
-
-    def _key_shares(self, context, kind, table, sql, params):
-        """The parent tables a write to ``table`` takes KEY SHARE locks in."""
-        fks = PARENTS.get(table, {})
-        if not fks or kind == "DELETE FROM":
-            return []
-        params = list(params or [])
-        out = []
-        if kind == "INSERT INTO":
-            cols = re.findall(r'"(\w+)"', sql[sql.index("(") + 1:sql.index(")")])
-            width = len(cols)
-            for col, parent in fks.items():
-                if col in cols:
-                    i = cols.index(col)
-                    if any(params[j] is not None for j in range(i, len(params), width)):
-                        out.append(parent)
-            return out
-        by_pk = _BY_PK.match(sql)
-        set_clause = by_pk.group(2) if by_pk else sql.split(" SET ", 1)[1].split(" WHERE ", 1)[0]
-        for col, parent in fks.items():
-            i = _set_param(set_clause, col)
-            if i is None or params[i] is None:
-                continue  # not set, or set to NULL: no lock on a parent
-            if by_pk:  # unchanged keys aren't checked again
-                with context["connection"].connection.cursor() as raw:
-                    raw.execute(f'SELECT "{col}" FROM "{table}" WHERE id = %s', [params[-1]])
-                    row = raw.fetchone()
-                if row is not None and row[0] == params[i]:
-                    continue
-            out.append(parent)
-        return out
-
-    def __call__(self, execute, sql, params, many, context):
-        if not connection.atomic_blocks or many:
-            return execute(sql, params, many, context)
-        write = _WRITE.match(sql)
-        if write:
-            kind, table = write.group(1), write.group(2)
-            parents = self._key_shares(context, kind, table, sql, params)
-            if parents or (table in ORDER and kind != "INSERT INTO"):
-                txid = self._txid(context)
-                for parent in parents:
-                    if parent in ORDER:
-                        self._take(txid, parent, None)
-                if table in ORDER and kind != "INSERT INTO":
-                    self._take(txid, table, None)
-            return execute(sql, params, many, context)
-        out = execute(sql, params, many, context)
-        if "FOR UPDATE" in sql:
-            m = _FROM.search(sql)
-            if m and m.group(1) in ORDER:
-                # The database's own transaction id: a decorator's Atomic object is reused across calls.
-                table = m.group(1)
-                txid = self._txid(context)
-                with context["connection"].connection.cursor() as raw:
-                    # The rows it locked (already ours, so this can't wait), in the order it locked them.
-                    # Its pks, whatever it selects (.exists() selects a constant, values_list() a column).
-                    head = re.match(r'^\s*SELECT .*? FROM ', sql, re.S).group(0)
-                    raw.execute(f'SELECT "{table}"."id" FROM ' + sql[len(head):],
-                                list(params or [])[head.count('%s'):])  # (.exists() selects %s AS "a")
-                    rows = [(table, r[0]) for r in raw.fetchall()]
-                self._take(txid, table, rows)
-        return out
-
-    def violations(self):
-        out = []
-        for (op, _txid), tables in self.by_txn.items():
-            max_rank = -1
-            for t in tables:
-                rank = ORDER.index(t)
-                if rank < max_rank and not (t in CHILDREN and ORDER[max_rank] in CHILDREN):
-                    out.append([op] + tables)
-                    break
-                max_rank = max(max_rank, rank)
-        for (op, _txid, table), pks in self.pks.items():
-            if table in TOP and pks != sorted(pks):
-                out.append([op, table, "pk order"] + pks)
-        return out + self.inverted
-
-
-@contextmanager
-def recording(test):
-    rec = LockRecorder()
-    real_lock, real_fence = rules._lock, leases.fence
-
-    class Lock:
-        def __enter__(self):
-            real_lock.acquire()
-            rec.depth += 1
-
-        def __exit__(self, *exc):
-            rec.depth -= 1
-            real_lock.release()
-
-        def acquire(self, *a, **k):
-            return real_lock.acquire(*a, **k)
-
-        def release(self):
-            real_lock.release()
-
-    @contextmanager
-    def fence(*a, **k):
-        if rec.depth:
-            rec.inverted.append(["rules._lock", "fence"])
-        with real_fence(*a, **k):
-            yield
-
-    with mock.patch.object(rules, "_lock", Lock()), mock.patch.object(leases, "fence", fence), \
-            connection.execute_wrapper(rec):
-        yield rec
 
 
 class _Fixture:
@@ -910,3 +736,243 @@ class ReconcileRaceTests(ThreadTests):
             self.assertFalse(Binding.objects.filter(until__isnull=True, app_id=install.app_id).exists()
                              and not type(install).objects.filter(pk=install.pk).exists())
 
+
+class ContainerThreadTests(ThreadTests):
+    """A container connector the hub admitted (DIGEST_A from blackdiamondhub), with the supervisor
+    running what it admitted."""
+
+    def setUp(self):
+        from .test_bindings import container_connector
+
+        patcher = mock.patch("appliances.worker.nudge")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for name, value in (("site_tz", dt_timezone.utc), ("night_window", (0, 0))):
+            patcher = mock.patch.object(outbox, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        store.reset()
+        store._state.started = True
+        self.addCleanup(store.reset)
+        supervisor_runs_admitted(self, answer_mapping=False)
+        self.install = container_connector()
+        self.heater = appliance(self.install)
+        approved_mapping(self.heater)
+
+    def auth(self, generation=None):
+        """``(generation, fingerprint)`` of the install's token ``generation`` (default: its current one),
+        as ``tokens.authenticate`` records it for a request signed with it."""
+        from broker import tokens
+        from broker.models import AppInstall
+
+        row = AppInstall.objects.get(pk=self.install.pk)
+        gen = generation or row.generation
+        return gen, tokens.fingerprint(tokens.app_token(tokens.settings.SECRET_KEY, row.app_id, gen))
+
+    def paused_apply(self, **kw):
+        """A thread applying a reading, paused right after it locked the appliance row (and read its
+        ticket under it). Returns (threads, errors, done, paused, go)."""
+        paused, go = threading.Event(), threading.Event()
+        real = bindings.ticket
+
+        def slow_ticket(appliance_):
+            out = real(appliance_)
+            if threading.current_thread() is not threading.main_thread() and not paused.is_set():
+                paused.set()
+                go.wait(WAIT)
+            return out
+
+        def applying():
+            with mock.patch.object(bindings, "ticket", slow_ticket):
+                try:
+                    return apply.apply(Appliance.objects.get(pk=self.heater.pk), self.decoded(), "connector",
+                                       evaluate=False, **kw)
+                except bindings.Stale as exc:
+                    return f"stale: {exc}"
+
+        threads, errors, done = self.run_threads(applying)
+        self.assertTrue(paused.wait(WAIT), "the apply never reached its lock")
+        return threads, errors, done, paused, go
+
+    def pending_rotation(self):
+        """A token change in flight (``services.rotate_token``'s rows): a new generation, the previous one
+        still accepted until the app is seen using the new one. Returns (old, new)."""
+        from broker import tokens
+        from broker.models import AppInstall
+
+        row = AppInstall.objects.get(pk=self.install.pk)
+        old, new = tokens.rotate(row)
+        AppInstall.objects.filter(pk=row.pk).update(generation=new, settings_pending=True, previous_generation=old)
+        return old, new
+
+
+class AdmissionLockOrderTests(ContainerThreadTests):
+    """An admission that changes the publisher ends the bindings: it locks the install, then the
+    appliances, then the bindings, the order a live apply takes them in (appliance → binding)."""
+
+    def test_an_apply_paused_after_locking_the_appliance_and_a_publisher_change_admission_both_finish(self):
+        from broker import catalog
+        from broker.models import AppInstall
+
+        from .test_bindings import DIGEST_B, admitted
+
+        threads, errors, done, _paused, go = self.paused_apply(auth=self.auth())
+        # The supervisor rebuilt the connector from another publisher; its manifest was verified.
+        AppInstall.objects.filter(pk=self.install.pk).update(manifest_image=DIGEST_B)
+
+        def admitting():
+            with mock.patch.object(catalog, "by_image", return_value=admitted("someoneelse")):
+                return bindings.admit_running(AppInstall.objects.get(pk=self.install.pk))
+
+        more, errors2, done2 = self.run_threads(admitting)
+        more[0].join(0.5)
+        self.assertTrue(more[0].is_alive(), "the admission waits for the appliance row")
+        go.set()
+        for t in threads + more:
+            t.join(WAIT * 2)
+        self.assertFalse(any(t.is_alive() for t in threads + more))
+        self.assertEqual(errors + errors2, [])  # no deadlock (a 5 s lock timeout or a detected deadlock)
+        # The apply re-checks the running image under the binding lock before it commits: the rebuild
+        # it slept through is seen, and the write is refused (fail-closed; the connector sends again).
+        self.assertEqual(done[0][1], "stale: heater: its connector's running image changed", done)
+        self.assertFalse(CurrentValue.objects.exists())
+        self.assertEqual(done2[0][1], "admitted")
+        self.assertEqual(Binding.objects.get().ended, Binding.PUBLISHER_CHANGED)
+
+    def test_the_admission_takes_install_then_appliance_then_binding(self):
+        from broker import catalog
+        from broker.models import AppInstall
+
+        from .test_bindings import DIGEST_B, admitted
+
+        boiler = appliance(self.install, key="boiler", name="Boiler")
+        approved_mapping(boiler)
+        AppInstall.objects.filter(pk=self.install.pk).update(manifest_image=DIGEST_B)
+        with recording(self) as rec, mock.patch.object(catalog, "by_image", return_value=admitted("someoneelse")):
+            rec.op = "admit_running (publisher change)"
+            self.assertEqual(bindings.admit_running(AppInstall.objects.get(pk=self.install.pk)), "admitted")
+        self.assertEqual(rec.violations(), [])
+        self.assertIn(["broker_appinstall", "appliances_appliance", "appliances_binding"],
+                      [tables[:3] for (op, _t), tables in rec.by_txn.items() if op.startswith("admit")])
+
+
+class InboundIdentityTests(ContainerThreadTests):
+    """A connector's own writes (report, event, signal) carry the token they were signed with to the
+    commit, which checks it under the binding's row lock; retiring or rotating a token takes that lock
+    first (``tokens.confirm_token``, ``services.rotate_token``: ``bindings.lock_identity``)."""
+
+    def test_a_write_signed_with_a_token_retired_in_flight_is_refused(self):
+        from broker import tokens
+        from broker.models import AppInstall
+
+        old, new = self.pending_rotation()
+        auth = self.auth(old)  # authenticated with the previous token, while it was still accepted
+        self.assertTrue(tokens.confirm_token(AppInstall.objects.get(pk=self.install.pk), new))
+        with self.assertRaises(bindings.Stale):
+            apply.apply(self.heater, self.decoded(), "connector", evaluate=False, auth=auth)
+        self.assertFalse(CurrentValue.objects.exists())
+        apply.apply(self.heater, self.decoded(), "connector", evaluate=False, auth=self.auth(new))
+        self.assertTrue(CurrentValue.objects.exists())
+
+    def test_a_write_signed_with_a_token_rotated_away_is_refused(self):
+        from broker import services
+
+        auth = self.auth()
+        with mock.patch.object(services, "_send"), \
+                mock.patch.object(services.supervisor, "capabilities", return_value=services.supervisor.NEW):
+            services.rotate_token("econet")
+        # Pending: the previous token is still accepted until the app is seen using the new one.
+        apply.apply(self.heater, self.decoded(), "connector", evaluate=False, auth=auth)
+        from broker import tokens
+        from broker.models import AppInstall
+
+        row = AppInstall.objects.get(pk=self.install.pk)
+        tokens.confirm_token(row, row.generation)
+        with self.assertRaises(bindings.Stale):
+            apply.apply(self.heater, self.decoded(), "connector", evaluate=False, auth=auth)
+
+    def test_a_retirement_waits_for_a_write_that_checked_the_token_then_the_next_is_refused(self):
+        from broker import tokens
+        from broker.models import AppInstall
+
+        old, new = self.pending_rotation()
+        auth = self.auth(old)
+        threads, errors, done, _paused, go = self.paused_apply(auth=auth)
+
+        def confirming():
+            return tokens.confirm_token(AppInstall.objects.get(pk=self.install.pk), new)
+
+        more, errors2, done2 = self.run_threads(confirming)
+        more[0].join(0.5)
+        self.assertTrue(more[0].is_alive(), "the retirement waits for the write in flight")
+        go.set()
+        for t in threads + more:
+            t.join(WAIT)
+        self.assertEqual(errors + errors2, [])
+        self.assertEqual(done[0][1], None, done)  # committed: the token was current at its commit
+        self.assertTrue(done2[0][1])
+        with self.assertRaises(bindings.Stale):
+            apply.apply(self.heater, self.decoded(), "connector", evaluate=False, auth=auth)
+
+    def test_a_dispatched_answer_from_a_token_retired_in_flight_is_refused(self):
+        from broker import tokens
+        from broker.models import AppInstall
+
+        from .test_bindings import DIGEST_A
+
+        old, new = self.pending_rotation()
+        served = [(DIGEST_A, self.auth(old)[1])]
+        threads, errors, done, _paused, go = self.paused_apply(served=served)
+
+        def confirming():
+            return tokens.confirm_token(AppInstall.objects.get(pk=self.install.pk), new)
+
+        more, errors2, done2 = self.run_threads(confirming)
+        more[0].join(0.5)
+        self.assertTrue(more[0].is_alive(), "the retirement waits for the answer being committed")
+        go.set()
+        for t in threads + more:
+            t.join(WAIT)
+        self.assertEqual(errors + errors2, [])
+        self.assertEqual(done[0][1], None, done)
+        with self.assertRaises(bindings.Stale):
+            apply.apply(self.heater, self.decoded(), "connector", evaluate=False, served=served)
+
+    def test_a_replaced_install_refuses_the_old_installs_token(self):
+        from broker.models import AppInstall
+
+        from .test_bindings import container_connector, uninstall_row
+
+        auth = self.auth()
+        uninstall_row(AppInstall.objects.get(pk=self.install.pk))
+        supervisor_runs_admitted(self)  # the reinstalled connector answers its mapping spec: it reconnects
+        self.install = container_connector()  # reinstalled: a fresh generation
+        bindings.reconnect_after_install(self.install)
+        self.heater = Appliance.objects.get(pk=self.heater.pk)
+        self.assertIsNotNone(bindings.active(self.heater))
+        with self.assertRaises(bindings.Stale):
+            apply.apply(self.heater, self.decoded(), "connector", evaluate=False, auth=auth)
+        apply.apply(self.heater, self.decoded(), "connector", evaluate=False, auth=self.auth())
+
+    def test_the_broker_refuses_an_appliance_write_it_did_not_authenticate(self):
+        from broker import rpc
+        from broker.models import AppInstall
+
+        row = AppInstall.objects.get(pk=self.install.pk)
+        self.assertFalse(hasattr(row, "auth"))
+        with self.assertRaises(rpc.OpError) as caught:
+            rpc.appliances_report(row, ["appliances.report"], {"key": "heater", "values": GOOD_VALUES})
+        self.assertEqual(caught.exception.code, "forbidden")
+
+    def test_authenticate_records_which_token_signed_the_request(self):
+        from broker import tokens
+        from broker.models import AppInstall
+
+        old, new = self.pending_rotation()
+        row = AppInstall.objects.get(pk=self.install.pk)
+        for gen in (old, new):
+            token = tokens.app_token(tokens.settings.SECRET_KEY, row.app_id, gen)
+            AppInstall.objects.filter(pk=row.pk).update(generation=new, settings_pending=True,
+                                                        previous_generation=old)
+            got = tokens.authenticate(token)
+            self.assertEqual(got.auth, (gen, tokens.fingerprint(token)))

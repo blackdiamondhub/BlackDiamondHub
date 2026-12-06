@@ -136,9 +136,21 @@ def confirm_token(install, generation):
     with it, or signed one of its own): the pending change is in place, and
     the token it replaced stops working. Only if that is still the pending one.
     A supervisor's acknowledgement of the settings is not this: it may not
-    have restarted the app yet."""
-    done = AppInstall.objects.filter(pk=install.pk, generation=generation, settings_pending=True).update(
-        settings_pending=False, previous_generation=None)  # the previous one was recorded when drawn
+    have restarted the app yet.
+
+    Retiring a token changes the identity a connector's writes are committed
+    against, so it takes the same locks every such change takes first
+    (``appliances.bindings.lock_identity``: the install, its appliances, their
+    bindings): a write that authenticated with the retired token either
+    committed before, or is refused at its commit (``bindings.auth_ok``)."""
+    from appliances.bindings import lock_identity
+
+    with transaction.atomic():
+        if not AppInstall.objects.filter(pk=install.pk, generation=generation, settings_pending=True).exists():
+            return False
+        lock_identity(install.pk)
+        done = AppInstall.objects.filter(pk=install.pk, generation=generation, settings_pending=True).update(
+            settings_pending=False, previous_generation=None)  # the previous one was recorded when drawn
     if done and install.generation == generation:
         install.settings_pending, install.previous_generation = False, None
     return bool(done)
@@ -167,8 +179,24 @@ def authenticate(token):
         previous = previous_token(install)
         if previous and hmac.compare_digest(previous, token):
             found, current = install, False
+    if found is not None:
+        # Who this request is from, to the write that commits it (appliances: bindings.auth_ok): the
+        # generation and fingerprint of the token it was signed with.
+        found.auth = (found.generation if current else found.previous_generation, fingerprint(token))
     if found is not None and current and found.settings_pending:
         # The app signs with its new token: it runs it, so the change is
         # confirmed and the one it replaced retired (#505).
         confirm_token(found, found.generation)
     return found
+
+
+def still_current(install_id, auth):
+    """Whether ``auth`` (``(generation, fingerprint)`` from :func:`authenticate`) is still a token
+    install ``install_id`` may run, read from its row now. The caller holds a lock that serialises it
+    with :func:`confirm_token` and rotations (an active binding of the install)."""
+    if not auth or len(auth) != 2 or not auth[0] or not auth[1]:
+        return False
+    row = AppInstall.objects.filter(pk=install_id).first()
+    if row is None or not row.enabled:
+        return False
+    return any(g == auth[0] and hmac.compare_digest(fingerprint(t), auth[1]) for t, g in signing_tokens(row))

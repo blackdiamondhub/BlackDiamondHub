@@ -3,6 +3,8 @@ from django.conf import settings
 from django.db import models
 from django.db.models import Q
 
+from broker.models import LockFirstDelete, LockFirstQuerySet
+
 UNKNOWN = "unknown"
 
 OPEN, ACKNOWLEDGED, RESOLVED, SNOOZED = "open", "acknowledged", "resolved", "snoozed"
@@ -17,7 +19,7 @@ DELIVERY_STATES = [(s, s) for s in (PENDING, SENDING, DELIVERED, FAILED, CANCELL
 RECENT_EVENTS = 20
 
 
-class ApplianceQuerySet(models.QuerySet):
+class ApplianceQuerySet(LockFirstQuerySet):
     def bound(self):
         from .bindings import ACTIVE
 
@@ -29,7 +31,7 @@ class ApplianceQuerySet(models.QuerySet):
         return self.filter(~ACTIVE)
 
 
-class Appliance(models.Model):
+class Appliance(LockFirstDelete):
     key = models.SlugField(max_length=64, unique=True, help_text="Stable id the connector reports under.")
     # The connector that serves it is its active Binding (appliances.bindings). This column is a shadow of
     # that, kept for one stable release so the previous image still runs on this schema; only
@@ -60,13 +62,23 @@ class Appliance(models.Model):
     class Meta:
         ordering = ["name", "key"]
 
+    @classmethod
+    def lock_children(cls, using, pks):
+        """Binding, mapping, incident, then delivery, each in pk order: the order an apply takes them."""
+        for model, field in ((Binding, "appliance"), (Mapping, "appliance"), (Incident, "appliance"),
+                             (Delivery, "incident__appliance")):
+            list(model._base_manager.using(using).select_for_update(of=("self",))
+                 .filter(**{f"{field}__in": pks}).order_by("pk").values_list("pk", flat=True))
+
     def __str__(self):
         return self.name
 
 
-class Binding(models.Model):
+class Binding(LockFirstDelete):
     """Which connector install served an appliance, over which interval. At most one is active (``until``
     is null). History series don't carry it: a binding is a time interval on the appliance."""
+
+    objects = LockFirstQuerySet.as_manager()
 
     UNINSTALL, REBIND, REMOVED, PUBLISHER_CHANGED = "uninstall", "rebind", "removed", "publisher_changed"
     BACKFILL, ADDED, REINSTALL, ADMIN = "backfill", "added", "reinstall", "admin"
@@ -103,7 +115,9 @@ class Binding(models.Model):
         return self.until is None
 
 
-class Mapping(models.Model):
+class Mapping(LockFirstDelete):
+    objects = LockFirstQuerySet.as_manager()
+
     appliance = models.OneToOneField(Appliance, on_delete=models.CASCADE, related_name="mapping")
     version = models.PositiveIntegerField(default=0, help_text="Bumped on every approval.")
     esphome_host = models.CharField(max_length=200, blank=True)
@@ -160,7 +174,9 @@ class ActiveSignal(models.Model):
         ordering = ["code"]
 
 
-class Incident(models.Model):
+class Incident(LockFirstDelete):
+    objects = LockFirstQuerySet.as_manager()
+
     # Null for a parent grouping several appliances' incidents.
     appliance = models.ForeignKey(Appliance, null=True, blank=True, on_delete=models.CASCADE,
                                   related_name="incidents")
@@ -191,7 +207,9 @@ class Incident(models.Model):
         return self.state in LIVE_STATES
 
 
-class Delivery(models.Model):
+class Delivery(LockFirstDelete):
+    objects = LockFirstQuerySet.as_manager()
+
     incident = models.ForeignKey(Incident, null=True, blank=True, on_delete=models.CASCADE,
                                  related_name="deliveries")
     channel = models.CharField(max_length=16, default="phone")

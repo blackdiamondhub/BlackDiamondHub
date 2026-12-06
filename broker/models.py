@@ -22,7 +22,47 @@ def is_reserved(app_id):
     return str(app_id or "").strip().lower().replace("-", "_") in RESERVED_APP_IDS
 
 
-class AppInstall(models.Model):
+class LockFirstQuerySet(models.QuerySet):
+    """A delete that locks the rows it deletes first, in pk order, before its cascade touches any child
+    row: the order every other path takes (install, then appliance, then binding, mapping, incident and
+    delivery; appliances/bindings.py). Without it Django updates and deletes the children first and the
+    parent last, the reverse, and can deadlock with a live apply (appliances/tests/lockorder.py)."""
+
+    def delete(self):
+        with transaction.atomic(using=self.db):
+            pks = list(self.model._base_manager.using(self.db).select_for_update()
+                       .filter(pk__in=list(self.values_list("pk", flat=True))).order_by("pk")
+                       .values_list("pk", flat=True))
+            self.model.lock_children(self.db, pks)
+            return super().delete()
+
+    delete.alters_data = True
+    delete.queryset_only = True
+
+
+class LockFirstDelete(models.Model):
+    """Same for ``instance.delete()``."""
+
+    class Meta:
+        abstract = True
+
+    @classmethod
+    def lock_children(cls, using, pks):
+        """Lock the rows the cascade will write, in the lock order, once ``pks`` are locked: Django
+        deletes grandchildren before children (a delivery before its binding)."""
+
+    def delete(self, using=None, keep_parents=False):
+        using = using or self._state.db or "default"
+        with transaction.atomic(using=using):
+            pks = list(type(self)._base_manager.using(using).select_for_update().filter(pk=self.pk)
+                       .values_list("pk", flat=True))
+            type(self).lock_children(using, pks)
+            return super().delete(using=using, keep_parents=keep_parents)
+
+    delete.alters_data = True
+
+
+class AppInstall(LockFirstDelete):
     """One container app. Its token is derived from SECRET_KEY, ``app_id`` and
     ``generation``; bump the generation to rotate it.
 
@@ -36,6 +76,8 @@ class AppInstall(models.Model):
 
     app_id = models.SlugField(max_length=64, unique=True)
     runtime = models.CharField(max_length=16, choices=RUNTIMES, default=EXTERNAL)
+
+    objects = LockFirstQuerySet.as_manager()
     version = models.CharField(max_length=64, blank=True)
     # The token's generation. Drawn by tokens.reserve_generation when the row is created or the token
     # rotated, and recorded then (IssuedGeneration): never given to this app id twice.

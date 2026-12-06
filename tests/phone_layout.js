@@ -332,6 +332,21 @@
         Array.prototype.forEach.call(el.labels || [], function (l) {
             if (styled(l)) boxes.push(l.getBoundingClientRect());
         });
+        // A ::after hit area (absolutely positioned, as a.ap-msg-link does)
+        // widens the tap box without growing the line. It is measured by
+        // hit-testing, not by reading the CSS: points 23 px above, below,
+        // left and right of the control's centre must all land on it.
+        var pa = getComputedStyle(el, '::after');
+        if (pa.content && pa.content !== 'none' && pa.position === 'absolute') {
+            el.scrollIntoView({ block: 'center', inline: 'center' });
+            var c = el.getBoundingClientRect(), cx = (c.left + c.right) / 2, cy = (c.top + c.bottom) / 2;
+            var d = MIN / 2 - 1, hw = Math.max(c.width / 2 - 1, d);
+            var ok = [[cx - hw, cy], [cx + hw, cy], [cx, cy - d], [cx, cy + d]].every(function (p) {
+                var h = document.elementFromPoint(p[0], p[1]);
+                return h && (h === el || el.contains(h));
+            });
+            if (ok) boxes.push({ width: Math.max(c.width, MIN), height: MIN });
+        }
         if (boxes.some(function (b) { return b.width >= MIN - 0.5 && b.height >= MIN - 0.5; })) return;
         if (el.tagName === 'A' && getComputedStyle(el).display === 'inline' && el.parentElement
             && Array.prototype.some.call(el.parentElement.childNodes, function (c) { return c.nodeType === 3 && /\S/.test(c.nodeValue); })) return;

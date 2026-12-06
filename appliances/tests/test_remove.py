@@ -24,6 +24,10 @@ GONE_BODY = {"error": "app_not_found", "app": "econet", "detail": "unknown app e
 # 404s that confirm nothing: a route an older supervisor doesn't have, another app, no body at all.
 UNRELATED_404 = ({"detail": "Not Found"}, {"error": "app_not_found", "app": "other"}, None,
                  {"detail": "unknown app econet"})
+# The supervisor has no record of the app but Docker still has a container of it (a lost or corrupt
+# state file), or Docker can't be asked: not gone.
+STATE_UNKNOWN = {"error": "app_state_unknown", "app": "econet",
+                 "detail": "econet: it has no record here but Docker has a container of it"}
 
 
 class RemoveTests(TestCase):
@@ -691,6 +695,37 @@ class UninstallOutcomeTests(TransactionTestCase):
                 self.kept_with_no_connector()
                 self.assertTrue(AppInstall.objects.exists())
                 self.reconnect()
+
+    def test_a_container_with_no_record_is_not_gone_on_delete_get_or_housekeeping(self):
+        """The supervisor lost its record but a container is still there: it answers app_state_unknown
+        (503) to DELETE and GET alike. Unconfirmed, never absence: the removal stays prepared and nothing
+        local or historical is deleted, whoever asks."""
+        from broker.models import AppLease
+
+        unknown = self.sup.SupervisorError(STATE_UNKNOWN["detail"], 503, STATE_UNKNOWN)
+
+        def untouched():
+            a = Appliance.objects.get(pk=self.heater.pk)
+            self.assertIsNone(a.remove_confirmed_at)
+            self.assertIsNone(bindings.active(a))
+            self.assertTrue(Series.objects.exists())
+            self.assertTrue(Obs.objects.exists())
+            self.assertTrue(AppInstall.objects.exists(), "nothing local was deleted")
+
+        self.delete_effects = [unknown]
+        self.get_effects = [unknown, unknown, unknown]
+        with self.assertRaises(services.UninstallFailed) as caught:
+            self.uninstall()
+        self.assertTrue(caught.exception.waiting)  # "Couldn't confirm that ... was uninstalled"
+        untouched()
+        AppLease.objects.all().delete()  # housekeeping may take it over now
+        self.get_effects = [unknown]
+        self.housekeeping()
+        untouched()
+        self.get_effects = [self.sup.SupervisorNoReply("no")]
+        self.housekeeping()
+        untouched()
+        self.assertGreaterEqual(len(self.gets), 3)
 
     def test_an_unrelated_404_in_housekeeping_keeps_them(self):
         for body in UNRELATED_404:

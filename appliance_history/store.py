@@ -2,9 +2,21 @@
 
 Live health and control never depend on this: :func:`ingest` only appends to an
 in-memory buffer, a background thread flushes it to the history database in
-batches, and while that database is unreachable rows stay buffered (up to
-:data:`MAX_BUFFER`) and :func:`down_since` reports the outage so the rules can
-raise a check-level incident.
+batches, and while that database is unreachable rows stay buffered and
+:func:`down_since` reports the outage so the rules can raise a check-level
+incident.
+
+What a restart can lose (nothing is buffered durably):
+
+- healthy: a row is written at most :data:`FLUSH_WITHIN` seconds after it was
+  buffered, so a restart loses at most that window. A connector that sends a
+  reading again after the restart is stored once (``obs`` and ``events`` are
+  unique on their time), in time order.
+- degraded (the history database unreachable): the buffer keeps at most
+  :data:`MAX_BUFFER` rows and :data:`MAX_BUFFER_AGE` seconds, whichever is
+  smaller. Older rows are dropped first, counted (:func:`status`, ``/healthz``)
+  and logged at most once every :data:`DROP_LOG_EVERY` seconds. A restart loses
+  at most that cap.
 
 What is stored:
 
@@ -35,15 +47,18 @@ from .router import ALIAS, configured
 log = logging.getLogger(__name__)
 
 FLUSH_EVERY = 2.0
+FLUSH_WITHIN = 10.0  # healthy: a buffered row is written at most this long after it was buffered
 BATCH_ROWS = 500
-BATCH_AGE = 10.0
+BATCH_AGE = FLUSH_WITHIN - FLUSH_EVERY  # the flusher wakes every FLUSH_EVERY: due by then, written by FLUSH_WITHIN
 WRITE_ROWS = 5000
 HEARTBEAT = 300
 ALIVE_WITHIN = 90
 MAX_HOLD = 900
 WATERMARK = 2 * 3600
 RETENTION = timedelta(days=90)
-MAX_BUFFER = 200_000
+MAX_BUFFER = 5000  # degraded: rows kept in memory at most...
+MAX_BUFFER_AGE = 900.0  # ...and seconds, whichever is smaller (oldest dropped first)
+DROP_LOG_EVERY = 60.0
 DOWN_GRACE = 300
 RETRY_EVERY = 30
 ROLLUP_EVERY = 60
@@ -51,6 +66,11 @@ RETENTION_EVERY = 3600
 DELETE_BATCH = 5000
 MAX_OBS_RANGE = timedelta(days=31)
 STEPS = {"1m": 60, "15m": 900}
+
+
+def _now():
+    """Monotonic seconds (tests replace it)."""
+    return time.monotonic()
 
 
 def _drop_connection():
@@ -90,8 +110,9 @@ class _State:
     def __init__(self):
         self.lock = threading.Lock()
         self.flush_lock = threading.Lock()
-        self.obs = deque()  # (identity, epoch, value, num, source, provenance, appliance pk)
-        self.events = deque()  # (appliance_key, kind, epoch, data, source, provenance, appliance pk)
+        # Each row ends with the ticket it is fenced by and when it was buffered (_now()).
+        self.obs = deque()  # (identity, epoch, value, num, source, provenance, appliance pk, ticket, queued)
+        self.events = deque()  # (key, kind, epoch, data, source, provenance, appliance pk, ticket, queued)
         self.first_at = None
         self.last = {}  # (appliance_key, sensor) -> (value, epoch, kind, appliance pk)
         self.key_pk = {}  # appliance_key -> the appliance pk its cached series ids were made for
@@ -101,6 +122,9 @@ class _State:
         self.seeded = False
         self.down_since = None
         self.dropped = 0
+        self.dropped_unlogged = 0
+        self.inflight = 0  # rows a flush took out of the queues and hasn't written or put back yet
+        self.last_drop_log = None
         self.started = False
         self.last_rollup = 0.0
         self.last_retention = 0.0
@@ -145,12 +169,32 @@ def _flusher():
 # -- writing --------------------------------------------------------------------------------------
 
 def _append(queue, row):
-    queue.append(row)
+    """Buffer ``row`` (the caller holds ``_state.lock``), stamped with when it was buffered."""
+    now = _now()
+    queue.append(row + (now,))
     if _state.first_at is None:
-        _state.first_at = time.monotonic()
-    while len(_state.obs) + len(_state.events) > MAX_BUFFER:
-        (_state.obs if _state.obs else _state.events).popleft()
+        _state.first_at = now
+    _prune(now)
+
+
+def _prune(now=None):
+    """Enforce the buffer cap (the caller holds ``_state.lock``): at most :data:`MAX_BUFFER` rows, none
+    buffered more than :data:`MAX_BUFFER_AGE` seconds ago. The oldest go first, across both queues;
+    each is counted in ``dropped``, and drops are logged at most once every :data:`DROP_LOG_EVERY`."""
+    now = _now() if now is None else now
+    obs, events = _state.obs, _state.events
+    while obs or events:
+        queue = obs if (obs and (not events or obs[0][-1] <= events[0][-1])) else events
+        if len(obs) + len(events) <= MAX_BUFFER and now - queue[0][-1] <= MAX_BUFFER_AGE:
+            break
+        queue.popleft()
         _state.dropped += 1
+        _state.dropped_unlogged += 1
+    if _state.dropped_unlogged and (_state.last_drop_log is None or now - _state.last_drop_log >= DROP_LOG_EVERY):
+        log.warning("history: buffer over its cap (%d rows, %.0f s): dropped the %d oldest (%d since start)",
+                    MAX_BUFFER, MAX_BUFFER_AGE, _state.dropped_unlogged, _state.dropped)
+        _state.dropped_unlogged = 0
+        _state.last_drop_log = now
 
 
 def ingest(appliance_key, values, observed_at, source, units=None, mapping_version=0, provenance="live",
@@ -353,19 +397,22 @@ def flush(force=False):
         return 0
     with _state.flush_lock:
         with _state.lock:
+            now = _now()
+            _prune(now)  # the age cap holds while nothing new arrives too
             pending = len(_state.obs) + len(_state.events)
             if not pending:
                 return 0
             due = (pending >= BATCH_ROWS or _state.first_at is None
-                   or time.monotonic() - _state.first_at >= BATCH_AGE)
+                   or now - _state.first_at >= BATCH_AGE)
             if not (force or due):
                 return 0
-            if _state.down_since is not None and time.monotonic() - _state.last_attempt < RETRY_EVERY:
+            if _state.down_since is not None and now - _state.last_attempt < RETRY_EVERY:
                 return 0
-            _state.last_attempt = time.monotonic()
+            _state.last_attempt = now
             obs = [_state.obs.popleft() for _ in range(min(WRITE_ROWS, len(_state.obs)))]
             events = [_state.events.popleft() for _ in range(min(WRITE_ROWS, len(_state.events)))]
             _state.first_at = None if not (_state.obs or _state.events) else 0.0
+            _state.inflight = len(obs) + len(events)
         try:
             dirty = {}
             with transaction.atomic(using=ALIAS):
@@ -377,7 +424,7 @@ def flush(force=False):
                 tickets = _tickets_hold({r[7] for r in obs if r[7] is not None}
                                         | {e[7] for e in events if e[7] is not None})
                 rows = []
-                for identity, epoch, value, num, source, provenance, pk, held in obs:
+                for identity, epoch, value, num, source, provenance, pk, held, _queued in obs:
                     if not _owned(identity[0], pk, live) or not tickets.get(held, True):
                         continue  # removed, the key belongs to another appliance now, or its connector changed
                     sid = _series_id(identity)
@@ -387,14 +434,17 @@ def flush(force=False):
                 Obs.objects.bulk_create(rows, ignore_conflicts=True, batch_size=1000)
                 Event.objects.bulk_create(
                     [Event(appliance_key=k, kind=kind, observed_at=_dt(epoch), data=data, source=source,
-                           provenance=provenance) for k, kind, epoch, data, source, provenance, pk, held in events
+                           provenance=provenance)
+                     for k, kind, epoch, data, source, provenance, pk, held, _queued in events
                      if _owned(k, pk, live) and tickets.get(held, True)],
                     ignore_conflicts=True, batch_size=1000)
         except Exception as exc:  # noqa: BLE001 - keep the rows and try again later
             with _state.lock:
                 _state.obs.extendleft(reversed(obs))
                 _state.events.extendleft(reversed(events))
+                _state.inflight = 0
                 _state.first_at = 0.0
+                _prune()
                 was_up = _state.down_since is None
                 if was_up:
                     _state.down_since = time.time()
@@ -407,6 +457,7 @@ def flush(force=False):
             if _state.down_since is not None:
                 log.info("history: database reachable again after %.0f s", time.time() - _state.down_since)
             _state.down_since = None
+            _state.inflight = 0
             for sid, epoch in dirty.items():
                 _state.dirty[sid] = min(_state.dirty.get(sid, epoch), epoch)
         return len(obs) + len(events)
@@ -498,7 +549,11 @@ def down_since(now=None):
 
 
 def status():
-    return {"enabled": enabled(), "buffered": len(_state.obs) + len(_state.events), "dropped": _state.dropped,
+    """The buffer: rows not yet written (waiting, or in a write that may still fail and put them back),
+    rows dropped over the cap since the hub started, and the outage."""
+    with _state.lock:
+        buffered = len(_state.obs) + len(_state.events) + _state.inflight
+    return {"enabled": enabled(), "buffered": buffered, "dropped": _state.dropped,
             "down_since": _dt(_state.down_since) if _state.down_since else None}
 
 

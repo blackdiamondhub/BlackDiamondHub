@@ -85,6 +85,100 @@ class IngestTests(SimpleTestCase):
         self.assertEqual(store.status()["dropped"], 2)
 
 
+class Clock:
+    """A fake ``store._now``."""
+
+    def __init__(self, t=1000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+class BufferCapTests(SimpleTestCase):
+    """Degraded (history database unreachable): at most MAX_BUFFER rows and MAX_BUFFER_AGE seconds,
+    whichever is smaller; the oldest dropped first, counted, logged at most once a minute."""
+
+    def setUp(self):
+        started()
+        self.clock = Clock()
+        patcher = mock.patch.object(store, "_now", self.clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        store.reset()
+
+    def test_the_cap_is_5000_rows_or_15_minutes(self):
+        self.assertEqual((store.MAX_BUFFER, store.MAX_BUFFER_AGE), (5000, 900.0))
+
+    def test_the_row_cap_drops_the_oldest_and_counts_them(self):
+        with self.assertLogs("appliance_history.store", "WARNING"):
+            for i in range(store.MAX_BUFFER + 10):
+                store.ingest("heater", {"temp": float(i)}, T0 + i, "esphome")
+        values = [r[2] for r in store._state.obs]
+        self.assertEqual(len(values), store.MAX_BUFFER)
+        self.assertEqual(values[0], 10.0)  # the ten oldest went
+        self.assertEqual(values, sorted(values))  # order kept
+        self.assertEqual(store.status()["dropped"], 10)
+
+    def test_the_age_cap_drops_rows_buffered_15_minutes_ago_across_both_queues(self):
+        store.ingest_event("heater", "alarm", T0, {"n": 0}, "esphome")
+        store.ingest("heater", {"temp": 1.0}, T0, "esphome")
+        self.clock.t += 600
+        store.ingest("heater", {"temp": 2.0}, T0 + 600, "esphome")
+        store.ingest_event("heater", "alarm", T0 + 600, {"n": 1}, "esphome")
+        self.clock.t += 301  # the first two are 901 s old, the others 301 s
+        with self.assertLogs("appliance_history.store", "WARNING"):
+            store._state.down_since = time.time()
+            store._state.last_attempt = self.clock.t  # degraded: no retry due, the cap still holds
+            self.assertEqual(store.flush(), 0)
+        self.assertEqual([r[2] for r in store._state.obs], [2.0])
+        self.assertEqual([r[3] for r in store._state.events], [{"n": 1}])
+        self.assertEqual(store.status()["dropped"], 2)
+
+    def test_whichever_is_smaller(self):
+        # Few rows but old: the age cap. Many rows but new: the row cap.
+        with mock.patch.object(store, "MAX_BUFFER", 3), self.assertLogs("appliance_history.store", "WARNING"):
+            store.ingest("heater", {"temp": 1.0}, T0, "esphome")
+            self.clock.t += store.MAX_BUFFER_AGE + 1
+            store.ingest("heater", {"temp": 2.0}, T0 + 1, "esphome")
+            self.assertEqual([r[2] for r in store._state.obs], [2.0])
+            for i in range(3, 7):
+                store.ingest("heater", {"temp": float(i)}, T0 + i, "esphome")
+            self.assertEqual([r[2] for r in store._state.obs], [4.0, 5.0, 6.0])
+        self.assertEqual(store.status()["dropped"], 3)
+
+    def test_drops_are_logged_at_most_once_a_minute(self):
+        with mock.patch.object(store, "MAX_BUFFER", 1):
+            with self.assertLogs("appliance_history.store", "WARNING") as logs:
+                for i in range(3):
+                    store.ingest("heater", {"temp": float(i)}, T0 + i, "esphome")
+                    self.clock.t += 20
+                self.clock.t += store.DROP_LOG_EVERY
+                store.ingest("heater", {"temp": 9.0}, T0 + 9, "esphome")
+        self.assertEqual(len(logs.records), 2, logs.output)
+        self.assertIn("dropped the 1 oldest", logs.output[0])
+        self.assertIn("dropped the 2 oldest (3 since start)", logs.output[1])
+        self.assertEqual(store.status()["dropped"], 3)
+
+    def test_rows_put_back_after_a_failed_write_still_count_against_the_cap(self):
+        class Down(Exception):
+            pass
+
+        with mock.patch.object(store, "MAX_BUFFER", 3), mock.patch.object(store, "configured", return_value=True), \
+                mock.patch.object(store, "transaction", mock.Mock(**{"atomic.side_effect": Down("down")})), \
+                mock.patch.object(store, "_drop_connection"):
+            for i in range(3):
+                store.ingest("heater", {"temp": float(i)}, T0 + i, "esphome")
+            self.assertEqual(store.flush(force=True), 0)  # down: all three are put back
+            self.assertEqual([r[2] for r in store._state.obs], [0.0, 1.0, 2.0])
+            with self.assertLogs("appliance_history.store", "WARNING"):
+                store.ingest("heater", {"temp": 3.0}, T0 + 3, "esphome")
+        self.assertEqual([r[2] for r in store._state.obs], [1.0, 2.0, 3.0])
+        self.assertEqual(store.status()["dropped"], 1)
+
+
 class RouterTests(SimpleTestCase):
     def test_history_tables_live_only_in_the_history_database(self):
         r = HistoryRouter()
@@ -132,6 +226,52 @@ class StoreTests(TestCase):
         store.rollup(now + 60)
         self.assertEqual(Agg1m.objects.get(bucket=store._dt(T0)).mean, 50.0)
         self.assertEqual(Agg1m.objects.get(bucket=store._dt(T0 + 60)).mean, 60.0)
+
+    def test_a_healthy_store_writes_a_row_within_flush_within_of_buffering_it(self):
+        # The flusher wakes every FLUSH_EVERY; a batch is due BATCH_AGE after its first row: written by
+        # FLUSH_WITHIN (10 s), the most a restart can lose while history is healthy.
+        self.assertLessEqual(store.BATCH_AGE + store.FLUSH_EVERY, store.FLUSH_WITHIN)
+        self.assertEqual(store.FLUSH_WITHIN, 10.0)
+        clock = Clock()
+        with mock.patch.object(store, "_now", clock):
+            store.ingest("heater", {"temp": 50.0}, T0, "esphome")
+            clock.t += store.BATCH_AGE - 0.1
+            self.assertEqual(store.flush(), 0)  # not due yet
+            clock.t += 0.1
+            self.assertEqual(store.flush(), 1)
+        self.assertEqual(Obs.objects.count(), 1)
+
+    def test_rows_in_a_write_still_count_as_buffered_until_it_is_done(self):
+        """status() (healthz, and anything that waits for a drain) must not read 0 while a write that
+        may still fail and put its rows back is in flight."""
+        store.ingest("heater", {"temp": 50.0}, T0, "esphome")
+        store.ingest_event("heater", "alarm", T0, {"code": "A1"}, "esphome")
+        seen = []
+        real = Obs.objects.bulk_create
+
+        def watching(fail):
+            def write(*a, **k):
+                seen.append(store.status()["buffered"])
+                if fail:
+                    raise OperationalError("down")
+                return real(*a, **k)
+            return write
+
+        with mock.patch.object(Obs.objects, "bulk_create", side_effect=watching(True)):
+            self.assertEqual(store.flush(force=True), 0)
+        self.assertEqual(store.status()["buffered"], 2)
+        store._state.last_attempt = 0.0
+        with mock.patch.object(Obs.objects, "bulk_create", side_effect=watching(False)):
+            self.assertEqual(store.flush(force=True), 2)
+        self.assertEqual(seen, [2, 2])
+        self.assertEqual(store.status()["buffered"], 0)
+
+    def test_healthz_shows_the_buffer_and_what_was_dropped(self):
+        store._state.dropped = 7
+        store.ingest("heater", {"temp": 50.0}, T0, "esphome")
+        body = Client().get("/healthz").json()
+        self.assertEqual(body["status"], "ok")
+        self.assertEqual(body["history"], {"buffered": 1, "dropped": 7, "down": False})
 
     def test_text_series_are_not_aggregated(self):
         store.ingest("heater", {"mode": "eco"}, T0, "esphome")

@@ -27,7 +27,7 @@ def _dt(epoch):
     return datetime.fromtimestamp(epoch, tz=dt_timezone.utc)
 
 
-def _lock(appliance_id, ticket, served=None):
+def _lock(appliance_id, ticket, served=None, auth=None):
     """Lock the appliance and check ``ticket`` (None: whatever is current, if it has a connector).
     Returns ``(appliance, ticket)``; raises :class:`Stale`.
 
@@ -39,7 +39,11 @@ def _lock(appliance_id, ticket, served=None):
     ``connector.answered_by``) is checked against the identity approved for the connector under the
     binding's row lock (``bindings.served_ok``), which every change of that identity takes first, so
     the commit can't race one. Without it (a report the app sent itself, a status) the supervisor is
-    asked whether the admitted build still runs."""
+    asked whether the admitted build still runs.
+
+    ``auth`` (a write the connector sent itself, through the broker: ``(generation, fingerprint)`` of
+    the token it was signed with) is checked the same way, under the binding's row lock: the token
+    must still be one the install may run (``bindings.auth_ok``); retired meanwhile, it is refused."""
     locked = Appliance.objects.select_for_update().filter(pk=appliance_id).first()
     if locked is None:
         raise Stale(f"appliance {appliance_id} is gone")
@@ -56,6 +60,8 @@ def _lock(appliance_id, ticket, served=None):
         if not bindings.served_ok(now[1], served):
             raise Stale(f"{locked.key}: answered by another build or token than the one approved")
         return locked, now
+    if auth is not None and not bindings.auth_ok(now[1], auth):
+        raise Stale(f"{locked.key}: sent with a token that was retired")
     # The rows match; the build that produced this must also still be the one running, the supervisor
     # asked now (it may have swapped it after answering, before this commit).
     if not bindings.live(now[2], now[4]):
@@ -63,17 +69,18 @@ def _lock(appliance_id, ticket, served=None):
     return locked, now
 
 
-def apply(appliance, decoded, source, evaluate=True, ticket=None, served=None):
+def apply(appliance, decoded, source, evaluate=True, ticket=None, served=None, auth=None):
     """Store ``decoded`` (a checked ``bdh_sdk.appliances.Decoded``) for ``appliance`` from ``source``.
 
     ``ticket`` is what the work was started under (``bindings.ticket``); None checks only that the
-    appliance has a connector now. ``served``: who answered the decode (:func:`_lock`). Raises
-    :class:`Stale` (nothing written)."""
+    appliance has a connector now. ``served``: who answered the decode; ``auth``: the token a write
+    the connector sent itself was signed with (:func:`_lock`). Raises :class:`Stale` (nothing
+    written)."""
     observed = decoded.observed_at or time.time()
     at = _dt(observed)
     now = timezone.now()
     with transaction.atomic():
-        locked, held = _lock(appliance.pk, ticket, served)
+        locked, held = _lock(appliance.pk, ticket, served, auth)
         for sensor, value in decoded.values.items():
             current = CurrentValue.objects.filter(appliance=appliance, sensor=sensor).first()
             if current is None:

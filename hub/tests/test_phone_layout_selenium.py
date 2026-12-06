@@ -626,3 +626,21 @@ class LayoutCheckerTest(SeleniumTestCase):
         self.assertNotIn("tall-in", small)
         self.assertNotIn("inline", small)
 
+    def test_small_tap_boxes_count_a_pseudo_hit_area_only_when_it_takes_the_tap(self):
+        # a.ap-msg-link widens its tap box with an absolutely positioned ::after, so the
+        # line doesn't grow. The checker hit-tests it: a 48x48 area passes; a short one,
+        # or one another box sits over, is still small.
+        self.add('<style>.pz{position:relative}.pz::after{content:"";position:absolute;left:50%;top:50%;'
+                 'width:max(100%,48px);height:48px;transform:translate(-50%,-50%)}'
+                 '.pz.short::after{height:30px}</style>'
+                 '<div style="position:absolute;top:400px;left:700px;line-height:18px">'
+                 '<div><a href="#a" id="pz-ok" class="pz">Apps</a></div>'
+                 '<div style="margin-top:60px"><a href="#b" id="pz-short" class="pz short">Apps</a></div>'
+                 '<div style="margin-top:60px;position:relative"><a href="#c" id="pz-hidden" class="pz">Apps</a>'
+                 '<div style="position:absolute;left:0;top:-20px;width:200px;height:12px;z-index:5"></div></div>'
+                 '</div>')
+        small = " ".join(check_layout(self.browser)["small"])
+        self.assertNotIn("pz-ok", small)
+        self.assertIn("a#pz-short", small)
+        self.assertIn("a#pz-hidden", small)
+

@@ -203,14 +203,32 @@ def served_ok(binding_pk, served):
     return row is not None and identity_ok(row, served)
 
 
+def auth_ok(binding_pk, auth):
+    """Lock active binding ``binding_pk`` and check that ``auth``, the token a connector's own write (a
+    report, an event, a signal) was signed with, is still one its install may run (read after the lock,
+    which a token's retirement or rotation takes first: :func:`lock_identity`). False if the binding
+    ended or the token was retired since: the write is refused and the connector sends it again."""
+    from broker.tokens import still_current
+
+    install_id = (Binding.objects.select_for_update(of=("self",)).filter(pk=binding_pk, until__isnull=True)
+                  .values_list("install_id", flat=True).first())
+    return install_id is not None and still_current(install_id, auth)
+
+
 def lock_identity(install_pk):
     """Before a change of install ``install_pk``'s approved identity (in a transaction): lock its row, then
-    its active bindings in pk order (lock order: install → binding), so no commit that checked the old
-    identity under a binding lock (:func:`served_ok`) is in flight. Returns the locked install row (None if
+    the appliances it reads, then their active bindings, each in pk order (the one lock order: install →
+    appliance → binding), so no commit that checked the old identity under those locks (:func:`served_ok`,
+    :func:`auth_ok`) is in flight, and a caller that goes on to end the bindings (:func:`unbind_all`) or
+    touch the appliances already holds them in order. Holding the install row keeps new bindings to it
+    out (:func:`bind` and :func:`create_appliance` lock it first). Returns the locked install row (None if
     it is gone)."""
     from broker.models import AppInstall
 
     row = AppInstall.objects.select_for_update().filter(pk=install_pk).first()
+    list(Appliance.objects.select_for_update(of=("self",))
+         .filter(pk__in=Binding.objects.filter(install_id=install_pk, until__isnull=True).values("appliance_id"))
+         .order_by("pk").values_list("pk", flat=True))
     list(Binding.objects.select_for_update(of=("self",)).filter(install_id=install_pk, until__isnull=True)
          .order_by("pk").values_list("pk", flat=True))
     return row
