@@ -256,6 +256,11 @@ class IssuedGeneration(models.Model):
     generation = models.PositiveIntegerField()
     image = models.CharField(max_length=300, blank=True, default="", db_default="")
     issued_at = models.DateTimeField(auto_now_add=True)
+    # An older hub image (before provenance) made this generation; its ``image`` is what the hub recorded
+    # for it, not what it was minted for. Set only by migration 0018 and :func:`broker.tokens.record`,
+    # never by a draw (``next_generation``); cleared when it is adopted for a build
+    # (``broker.services._grandfather``), so the exception is used at most once.
+    legacy = models.BooleanField(default=False, db_default=False)
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["app_id", "generation"], name="issued_generation_once")]

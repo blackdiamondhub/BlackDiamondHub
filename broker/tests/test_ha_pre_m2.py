@@ -237,6 +237,52 @@ class StaleRebuildTests(PreM2Base):
         self.assertEqual(self.issued(), image)
         self.assertFalse(services._grandfather(record, GEN, good, image))  # once
 
+    def test_only_generations_an_older_image_made_are_legacy(self):
+        self.publish(v("1.0.0", LEGACY))
+        record = self.upgrade_from(LEGACY, manifest_image=STALE)
+        self.assertTrue(IssuedGeneration.objects.get(app_id="hello", generation=GEN).legacy)  # migration 0018
+        drawn = tokens.next_generation("hello", image=STALE)
+        self.assertFalse(IssuedGeneration.objects.get(app_id="hello", generation=drawn).legacy)
+        tokens.record("hello", GEN + 1)  # one an older image made, recorded late
+        self.assertTrue(IssuedGeneration.objects.get(app_id="hello", generation=GEN + 1).legacy)
+        self.assertEqual(record.generation, GEN)
+
+    def test_a_post_m2_token_on_a_same_version_rebuild_stays_fenced(self):
+        # A token this hub drew for the admitted build (a rotation): never adopted for another build of
+        # that version, though everything else about it matches a pre-M2 one.
+        self.publish(v("1.0.0", KITCHEN))
+        record = self.upgrade_from(KITCHEN, manifest_image=STALE)
+        _old, drawn = tokens.rotate(record)
+        self.assertEqual(tokens.image_of("hello", drawn), STALE)
+        type(record).objects.filter(pk=record.pk).update(generation=drawn)
+        token = tokens.app_token(settings.SECRET_KEY, "hello", drawn)
+        self.sup.apps["hello"]["token"] = token
+        view = supervisor.get_app("hello")
+        image = version("1.0.0")["image"]
+        self.assertFalse(services._grandfather(self.record(), drawn, view, image))
+        self.publish(v("2.0.0", HALL), v("1.0.0", KITCHEN))
+        services.update_to("hello", approve=True, wait=False)
+        self.sup.apps["hello"].update(version="1.0.0", token=token)
+        services.settle_ha_access(self.record(), supervisor.get_app("hello"))
+        self.assertIsNotNone(self.record().pending_access)
+        self.assertEqual(tokens.image_of("hello", drawn), STALE)
+        self.assertFalse(AuditEntry.objects.filter(op="ha.generation_adopted").exists())
+
+    def test_a_second_adoption_after_the_admitted_build_moves_on_is_refused(self):
+        self.publish(v("1.0.0", LEGACY))
+        record = self.upgrade_from(LEGACY, manifest_image=STALE)
+        good = supervisor.get_app("hello")
+        first = version("1.0.0")["image"]
+        self.assertTrue(services._grandfather(record, GEN, good, first))
+        self.assertFalse(IssuedGeneration.objects.get(app_id="hello", generation=GEN).legacy)
+        # The hub admits that build; the supervisor rebuilds 1.0.0 again on its own.
+        type(record).objects.filter(pk=record.pk).update(admitted_image=first)
+        again = "ghcr.io/blackdiamondhub/bdh-app-hello@sha256:" + "7" * 64
+        self.publish(version("1.0.0", permissions=["alerts", LEGACY], image=again))
+        self.assertFalse(services._grandfather(self.record(), GEN, good, again))
+        self.assertEqual(self.issued(), first)
+        self.assertEqual(AuditEntry.objects.filter(op="ha.generation_adopted").count(), 1)
+
     def test_the_new_version_running_on_the_old_token_stays_fenced(self):
         # The update ran but on the old token: the old token's build is the old version's, never the new.
         self.publish(v("1.0.0", KITCHEN))

@@ -77,12 +77,14 @@ def build_of(install):
 
 
 def record(app_id, *generations):
-    """Record ``generations`` of ``app_id`` as issued (idempotent): for ones an older image made."""
+    """Record ``generations`` of ``app_id`` as issued (idempotent): for ones an older image made, so one
+    recorded here is ``legacy`` (a draw records its own when it is made)."""
     for g in generations:
         if g:
             try:
                 with transaction.atomic():
-                    IssuedGeneration.objects.get_or_create(app_id=app_id, generation=g)
+                    IssuedGeneration.objects.get_or_create(app_id=app_id, generation=g,
+                                                           defaults={"legacy": True})
             except IntegrityError:
                 pass  # recorded meanwhile
 

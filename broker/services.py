@@ -2692,8 +2692,10 @@ def _grandfather(row, generation, view, image):
     or with the build the hub had admitted for its version (``admitted_image``), which a supervisor's
     own same-version rebuild (#505) may have replaced since: a stale digest of the same version.
 
-    Only when the container itself runs and presents that generation's token, the version it runs is
-    the one the install's admitted build is for (the installed version; while a swap is pending, the
+    Only a ``legacy`` generation (one an older image made; never one this hub drew, whatever build it
+    was drawn for), and only once: adoption clears the mark in the same write. Only when the container
+    itself runs and presents that generation's token, the version it runs is the one the install's
+    admitted build is for (the installed version; while a swap is pending, the
     version it replaces), its image is the catalog's digest of that version, and the generation isn't a
     pending swap's new token (minted by this hub for its build). A recorded digest must be the
     install's admitted build and no other version's catalog build. Records the running build on the
@@ -2701,7 +2703,7 @@ def _grandfather(row, generation, view, image):
     (fenced). The caller holds ``row``'s identity locks (leases.fence + _lock_identity)."""
     from .models import AuditEntry, IssuedGeneration
 
-    issued = IssuedGeneration.objects.filter(app_id=row.app_id, generation=generation).first()
+    issued = IssuedGeneration.objects.filter(app_id=row.app_id, generation=generation, legacy=True).first()
     if issued is None or view.get("running") is not True:
         return False
     recorded = issued.image or ""
@@ -2731,7 +2733,8 @@ def _grandfather(row, generation, view, image):
         # replaced in the catalog since (or still listed, as this version only).
         if not _same_build(recorded, row.admitted_image) or (stale and stale.get("version") != live):
             return False
-    if not IssuedGeneration.objects.filter(pk=issued.pk, image=issued.image).update(image=image):
+    if not IssuedGeneration.objects.filter(pk=issued.pk, image=issued.image, legacy=True).update(image=image,
+                                                                                                legacy=False):
         return False
     detail = {"generation": generation, "version": live, "image": _digest(image)}
     if recorded:
