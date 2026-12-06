@@ -18,7 +18,7 @@ from django.utils.cache import patch_vary_headers
 from django.utils.encoding import escape_uri_path, iri_to_uri
 from django.views.decorators.csrf import csrf_exempt
 
-from . import lifecycle, names, remote, rpc as ops, starting, visitor
+from . import gateway_ops, lifecycle, names, remote, rpc as ops, starting, visitor
 from .models import AppInstall, AuditEntry
 from .ratelimit import limiter
 from .tokens import authenticate, bearer
@@ -54,9 +54,16 @@ def _audit(install_id, op, allowed, detail=""):
 @csrf_exempt
 def rpc(request, op):
     """``POST /_broker/rpc/<op>`` with ``Authorization: Bearer <app token>``."""
+    token = bearer(request.META.get("HTTP_AUTHORIZATION"))
+    if op.startswith("gateway."):
+        # The gateway's own channel: never an app's token, grant or op table.
+        return gateway_ops.dispatch(request, op, token, _audit)
     if request.method != "POST":
         return _error("invalid", "POST only", 405)
-    install = authenticate(bearer(request.META.get("HTTP_AUTHORIZATION")))
+    if gateway_ops.is_gateway_token(token):
+        _audit(gateway_ops.AUDIT_NAME, op, False, "gateway token on an app op")
+        return _error("forbidden", "unknown or disabled app token", 403)
+    install = authenticate(token)
     if install is None:
         _audit("?", op, False, "bad token")
         return _error("forbidden", "unknown or disabled app token", 403)

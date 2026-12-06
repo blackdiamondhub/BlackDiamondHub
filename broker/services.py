@@ -1071,6 +1071,13 @@ def _uninstall(app_id, record, purge):
         with transaction.atomic():
             guest_access.on_uninstall(app_id)
             record.delete()
+    if purge:
+        try:
+            from egress.jobs import purge_app
+
+            purge_app(app_id)
+        except Exception:  # noqa: BLE001 - the report ages out by itself anyway
+            log.exception("couldn't clear %s's connection report", app_id)
     return result
 
 

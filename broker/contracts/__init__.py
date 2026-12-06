@@ -69,7 +69,10 @@ def is_read(perm):
 
 
 def grantable(perm):
-    """Whether the admin can grant ``perm``: any ``reads:`` must name a registered contract."""
+    """Whether the admin can grant ``perm``: any ``reads:`` must name a registered contract.
+    ``gateway.*`` is the hub gateway's own channel and never an app's."""
+    if isinstance(perm, str) and perm.startswith("gateway."):
+        return False
     return not is_read(perm) or get(contract_of(perm)) is not None
 
 

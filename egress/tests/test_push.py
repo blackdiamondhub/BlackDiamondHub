@@ -1,0 +1,267 @@
+"""The one daily connection push: counts only, held over quiet hours, at most one per local date."""
+from datetime import datetime, timedelta, timezone as dt_timezone
+from unittest import mock
+from zoneinfo import ZoneInfo
+
+from django.test import TestCase
+
+from egress import notices, push
+from egress.models import AMBIGUOUS, FAILED, GATHERING, SENDING, SENT, EgressNotice, EgressPushBatch, EgressState
+
+from .base import TIMES, WORDS
+
+UTC = dt_timezone.utc
+NAMES = {"weather": "Weather", "frame": "Frame", "flights": "Flights", "webcams": "Webcams"}
+NAMES_OUT = ("example", "http", "203.0.113")  # counts only: no names, addresses or links in the text
+
+
+def at(day, hour, minute=0, tz=UTC):
+    return datetime(2026, 12, day, hour, minute, tzinfo=tz)
+
+
+class PushTestCase(TestCase):
+    tz = UTC
+
+    def setUp(self):
+        self.sent = []
+        self.answer = (True, "HTTP 200")
+        for target, kw in (("hub.quiet_hours.site_tz", {"side_effect": lambda: self.tz}),
+                           ("hub.quiet_hours.night_window", {"return_value": (22 * 60, 7 * 60)}),
+                           ("egress.push._app_name", {"side_effect": lambda a: NAMES.get(a, a)}),
+                           ("egress.push._deliver", {"side_effect": self.deliver})):
+            p = mock.patch(target, **kw)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def deliver(self, title, body, click):
+        self.sent.append((title, body, click))
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+    def new(self, app, when, domain="example.net"):
+        return notices.raise_new_domain(app, domain, pushable=True, now=when)
+
+    def mismatch(self, app, when):
+        return notices.raise_mismatch(app, "example.net", "api.example.net", "cdn.example.org", pushable=True,
+                                      now=when)
+
+    def assertClean(self, message):
+        title, body, click = message
+        text = title + " " + body
+        for word in NAMES_OUT:
+            self.assertNotIn(word, text.lower())
+        self.assertEqual([m[0] for m in WORDS.findall(text)], [])
+        self.assertEqual(TIMES.findall(text), [])
+
+
+class DailyTests(PushTestCase):
+    def test_one_push_a_day_across_apps(self):
+        self.new("weather", at(3, 12))
+        self.new("frame", at(3, 12, 2))
+        self.mismatch("frame", at(3, 12, 3))
+        self.assertEqual(push.tick(at(3, 12, 10)), "idle")  # gathering for 15 minutes
+        self.assertEqual(push.tick(at(3, 12, 16)), "sent")
+        title, body, click = self.sent[0]
+        self.assertEqual(title, "Apps: worth a look")
+        self.assertEqual(body.splitlines(), ["Weather: 1 new name.", "Frame: 1 new name, 1 doesn't match.",
+                                             "Open Settings → Apps."])
+        self.assertEqual(click, "/settings/apps/")
+        self.assertClean(self.sent[0])
+        # Later the same day: kept for tomorrow morning, after quiet hours.
+        self.new("flights", at(3, 13))
+        self.assertEqual(push.tick(at(3, 13, 16)), "tomorrow")
+        self.assertEqual(EgressPushBatch.objects.get(state=GATHERING).due_at, at(4, 7))
+        self.assertEqual(push.tick(at(3, 20)), "idle")
+        self.assertEqual(push.tick(at(4, 7, 5)), "sent")
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.sent[1][0], "Flights: worth a look")
+        dates = sorted(EgressPushBatch.objects.filter(state=SENT).values_list("send_date", flat=True))
+        self.assertEqual([d.day for d in dates], [3, 4])
+
+    def test_single_app_wording(self):
+        self.new("weather", at(3, 12))
+        self.new("weather", at(3, 12), domain="ads.example.org")
+        push.tick(at(3, 12, 16))
+        title, body, click = self.sent[0]
+        self.assertEqual(title, "Weather: worth a look")
+        self.assertEqual(body, "Weather: 2 new names.\nOpen Settings → Apps → Weather → Talks to.")
+        self.assertEqual(click, "/settings/apps/weather/manage/?show=talks-to")
+
+    def test_mismatch_only_wording(self):
+        self.mismatch("weather", at(3, 12))
+        push.tick(at(3, 12, 16))
+        self.assertEqual(self.sent[0][1], "Weather: 1 connection doesn't match.\n"
+                                          "Often harmless, but worth a look: Settings → Apps → Weather → Talks to.")
+
+    def test_at_most_three_apps(self):
+        for i, app in enumerate(("weather", "frame", "flights", "webcams")):
+            self.new(app, at(3, 12, i))
+        push.tick(at(3, 12, 20))
+        lines = self.sent[0][1].splitlines()
+        self.assertEqual(lines[3], "…and 1 more app.")
+        self.assertNotIn("Webcams", self.sent[0][1])
+
+    def test_dns_line_comes_first(self):
+        self.new("weather", at(3, 12))
+        notices.dns_changed("leak", now=at(3, 12, 1))
+        push.tick(at(3, 12, 16))
+        lines = self.sent[0][1].splitlines()
+        self.assertEqual(lines[0], push.DNS_LINE)
+        self.assertClean(self.sent[0])
+
+    def test_unpushable_notices_never_push(self):
+        notices.raise_mismatch("weather", "example.net", "api.example.net", "cdn.example.org", pushable=False,
+                               now=at(3, 12))
+        notices.raise_new_domain("frame", "example.net", pushable=False, now=at(3, 12))
+        self.assertFalse(EgressPushBatch.objects.exists())
+        self.assertEqual(push.tick(at(3, 13)), "idle")
+        self.assertEqual(self.sent, [])
+
+    def test_acknowledged_before_send_frees_the_date(self):
+        self.new("weather", at(3, 12))
+        notices.looks_fine("weather", "example.net", None, now=at(3, 12, 5))
+        self.assertEqual(push.tick(at(3, 12, 16)), "empty")
+        self.assertEqual(self.sent, [])
+        self.new("frame", at(3, 14))
+        self.assertEqual(push.tick(at(3, 14, 16)), "sent")  # the date was still free
+
+    def test_reports_off(self):
+        self.new("weather", at(3, 12))
+        EgressState.objects.update_or_create(pk=1, defaults={"reporting": False})
+        self.assertEqual(push.tick(at(3, 12, 16)), "off")
+        self.assertEqual(self.sent, [])
+
+    def test_old_notices_stay_in_the_hub(self):
+        self.new("weather", at(3, 12))
+        EgressNotice.objects.update(created=at(3, 12) - push.STALE - timedelta(minutes=1))
+        self.assertEqual(push.tick(at(3, 12, 16)), "empty")
+
+
+class QuietHoursTests(PushTestCase):
+    def test_held_until_morning(self):
+        self.new("weather", at(3, 23))
+        batch = EgressPushBatch.objects.get()
+        self.assertEqual(batch.due_at, at(4, 7))  # due inside the night: moved at gather
+        self.assertEqual(push.tick(at(3, 23, 30)), "idle")
+        self.assertEqual(push.tick(at(4, 7)), "sent")
+        self.assertEqual(EgressPushBatch.objects.get().send_date.day, 4)
+
+    def test_due_before_night_but_ticked_inside_it(self):
+        self.new("weather", at(3, 21, 40))  # due 21:55
+        self.assertEqual(push.tick(at(3, 22, 1)), "held")
+        self.assertEqual(EgressPushBatch.objects.get().due_at, at(4, 7))
+
+    def test_overnight_carryover_uses_the_send_date(self):
+        # Day 3's push goes at 21:00; a notice at 21:50 is held overnight and
+        # still goes on day 4 (the cap is per actual send date).
+        self.new("weather", at(3, 20, 40))
+        self.assertEqual(push.tick(at(3, 21)), "sent")
+        self.new("frame", at(3, 21, 50))
+        self.assertEqual(EgressPushBatch.objects.get(state=GATHERING).due_at, at(4, 7))
+        self.assertEqual(push.tick(at(4, 7)), "sent")
+        self.assertEqual(len(self.sent), 2)
+        # ...and that used day 4: a later notice on day 4 waits for day 5.
+        self.new("flights", at(4, 12))
+        self.assertEqual(push.tick(at(4, 12, 16)), "tomorrow")
+
+    def test_dst_spring_forward(self):
+        self.tz = ZoneInfo("America/Los_Angeles")
+        when = datetime(2027, 3, 13, 23, 0, tzinfo=self.tz)  # night before the change
+        self.new("weather", when.astimezone(UTC))
+        due = EgressPushBatch.objects.get().due_at
+        self.assertEqual(due, datetime(2027, 3, 14, 7, 0, tzinfo=self.tz).astimezone(UTC))
+        self.assertEqual(due, datetime(2027, 3, 14, 14, 0, tzinfo=UTC))  # 07:00 PDT
+
+    def test_fixed_utc_minus_seven(self):
+        self.tz = dt_timezone(timedelta(hours=-7))
+        self.new("weather", at(4, 5, 30))  # 22:30 on the 3rd, local
+        self.assertEqual(EgressPushBatch.objects.get().due_at, at(4, 14))
+        push.tick(at(4, 14, 1))
+        self.assertEqual(EgressPushBatch.objects.get().send_date.day, 4)
+
+
+class FailureTests(PushTestCase):
+    def test_definite_failure_retries_on_the_same_day(self):
+        self.answer = (False, "HTTP 502")
+        self.new("weather", at(3, 12))
+        self.assertEqual(push.tick(at(3, 12, 16)), "retry")
+        self.assertEqual(push.tick(at(3, 12, 20)), "idle")
+        self.answer = (True, "HTTP 200")
+        self.assertEqual(push.tick(at(3, 12, 31)), "sent")
+        b = EgressPushBatch.objects.get()
+        self.assertEqual((b.state, b.attempts), (SENT, 2))
+
+    def test_gives_up_after_three(self):
+        self.answer = (False, "ConnectionError")
+        self.new("weather", at(3, 12))
+        for minute in (16, 31, 46):
+            push.tick(at(3, 12, minute))
+        self.assertEqual(push.tick(at(3, 13, 30)), "idle")
+        self.assertEqual(len(self.sent), 3)
+        self.assertEqual(EgressPushBatch.objects.get().state, FAILED)
+
+    def test_a_retry_rechecks_quiet_hours(self):
+        self.answer = (False, "HTTP 503")
+        self.new("weather", at(3, 21, 30))
+        self.assertEqual(push.tick(at(3, 21, 46)), "failed")  # retry at 22:01 would fall in the night
+        self.assertEqual(EgressNotice.objects.get().batch_id, None)  # back to wait
+        self.assertEqual(EgressPushBatch.objects.get(state=GATHERING).due_at, at(4, 7))
+        self.answer = (True, "HTTP 200")
+        self.assertEqual(push.tick(at(4, 7, 1)), "sent")
+        self.assertEqual(len(self.sent), 2)
+
+    def test_a_retry_due_inside_the_night_is_held_through_held_until(self):
+        # A retry scheduled before the night changed (the display moved its night window).
+        self.answer = (False, "HTTP 503")
+        self.new("weather", at(3, 12))
+        push.tick(at(3, 12, 16))
+        with mock.patch("hub.quiet_hours.night_window", return_value=(12 * 60, 13 * 60)):
+            self.assertEqual(push.tick(at(3, 12, 31)), "held")
+        self.assertEqual(EgressPushBatch.objects.get().due_at, at(3, 13))
+        self.answer = (True, "HTTP 200")
+        self.assertEqual(push.tick(at(3, 13)), "sent")
+
+    def test_unknown_outcome_is_never_resent(self):
+        self.answer = TimeoutError("late")
+        self.new("weather", at(3, 12))
+        self.assertEqual(push.tick(at(3, 12, 16)), "ambiguous")
+        self.assertEqual(push.tick(at(3, 12, 40)), "idle")
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(EgressPushBatch.objects.get().state, AMBIGUOUS)
+
+    def test_no_topic(self):
+        self.answer = (False, "no_topic")
+        self.new("weather", at(3, 12))
+        self.assertEqual(push.tick(at(3, 12, 16)), "no_topic")
+        self.assertEqual(push.tick(at(3, 12, 40)), "idle")
+
+    def test_crash_while_sending(self):
+        self.new("weather", at(3, 12))
+        batch = EgressPushBatch.objects.get()
+        EgressPushBatch.objects.filter(pk=batch.pk).update(state=SENDING, send_date=at(3, 12).date(),
+                                                           claimed_at=at(3, 12, 16))
+        EgressNotice.objects.update(batch=batch)
+        self.assertEqual(push.tick(at(3, 12, 20)), "idle")  # not stuck yet
+        push.tick(at(3, 12, 30))
+        self.assertEqual(EgressPushBatch.objects.get().state, AMBIGUOUS)
+        self.new("frame", at(3, 13))
+        self.assertEqual(push.tick(at(3, 13, 16)), "tomorrow")  # that date may have gone
+        self.assertEqual(self.sent, [])
+
+    def test_two_workers_one_claim(self):
+        self.new("weather", at(3, 12))
+        batch = EgressPushBatch.objects.get()
+        real = push._send
+        calls = []
+
+        def send(pk, pending, now):
+            calls.append(pk)
+            # The other worker reaches the claim while this one is sending.
+            self.assertEqual(push.tick(now), "idle")
+            return real(pk, pending, now)
+
+        with mock.patch.object(push, "_send", side_effect=send):
+            push.tick(at(3, 12, 16))
+        self.assertEqual(calls, [batch.pk])
+        self.assertEqual(len(self.sent), 1)

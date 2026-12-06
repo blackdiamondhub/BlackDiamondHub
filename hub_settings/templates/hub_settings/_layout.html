@@ -112,6 +112,7 @@
     .hst-note.bad { background: rgba(255,154,154,.10); color: var(--red); }
     /* Done, but not all of it, or not known: amber. Red is only for "not done". */
     .hst-note.warn { background: rgba(180,83,9,.16); color: #fcd34d; }
+.hst-nav-warn { color: #ffc94d; margin-left: 8px; }
     .hst-app { display: flex; align-items: center; gap: 16px; padding: 14px 22px; border-bottom: 1px solid rgba(255,255,255,.05); }
     .hst-app:last-child { border-bottom: 0; }
     .hst-app img { width: 36px; height: 36px; object-fit: contain; }
@@ -170,7 +171,7 @@
         <div class="hst-grp">Lodge</div>
         {% for s in lodge_sections %}
         <a href="{{ s.url }}" class="{% if s.id == active %}on{% endif %}"{% if s.id == active %} aria-current="page"{% endif %}>
-            <i class="fas {{ s.icon }}" aria-hidden="true"></i>{{ s.label }}{% if s.count %}<span class="n">{{ s.count }}</span>{% endif %}
+            <i class="fas {{ s.icon }}" aria-hidden="true"></i>{{ s.label }}{% if s.count %}<span class="n">{{ s.count }}</span>{% endif %}{% if s.warn %}<i class="fa-solid fa-triangle-exclamation hst-nav-warn" role="img" aria-label="Something to check"></i>{% endif %}
         </a>
         {% endfor %}
         <div class="hst-grp">Apps</div>

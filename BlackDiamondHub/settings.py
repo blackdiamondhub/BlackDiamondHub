@@ -94,6 +94,7 @@ INSTALLED_APPS = [
     'broker',
     'hub_mcp',
     'appliances',
+    'egress',
     'appliance_history',
     'wallscreens',
 ]

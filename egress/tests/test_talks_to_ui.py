@@ -1,0 +1,267 @@
+"""The Talks to card and the Apps-list marker in a browser (UX spec section 5).
+
+A width sweep with real-length data (a 63-character label, 40 names under one
+domain) checks that nothing leaves the card, that every button and chip is a
+48 px touch target and that short words stay on one line. Each state the spec
+lists is drawn at 1920x1080, 1440x900 and 390x844.
+
+Set BDH_SHOTS to a directory to save the screenshots (for review).
+"""
+import base64
+import os
+import time
+from datetime import timedelta
+
+from django.test import override_settings, tag
+from django.urls import reverse
+from django.utils import timezone
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
+
+from broker.tests.test_supervisor import SUPERVISOR
+from egress import baseline, notices
+from egress.models import EgressState, GatewayReport
+from tests.selenium_helpers import SeleniumTestCase, login_via_browser
+
+from .test_pages import CardMixin
+
+WIDTHS = (390, 601, 760, 761, 1024, 1280, 1440, 1680, 1920)
+SHOT_SIZES = ((1920, 1080), (1440, 900), (390, 844))
+TOUCH_PX = 48
+LABEL = "northwest-regional-weather-observations-and-forecast-data-feeds"  # 63 characters
+assert len(LABEL) == 63
+
+# Everything inside the card that sticks out past its right edge, and every
+# touch target smaller than 48 px.
+CHECK = """
+const card = document.querySelector(arguments[0]);
+if (!card) return null;
+const cr = card.getBoundingClientRect(), out = [], small = [], wrapped = [];
+card.querySelectorAll('*').forEach(e => {
+  const r = e.getBoundingClientRect(), cs = getComputedStyle(e);
+  if (r.width === 0 || cs.display === 'none' || cs.visibility === 'hidden') return;
+  if (r.right > cr.right + 0.5 || r.left < cr.left - 0.5)
+    out.push(e.tagName + '.' + e.className + ' ' + Math.round(r.left) + '-' + Math.round(r.right));
+});
+card.querySelectorAll(arguments[1]).forEach(e => {
+  const r = e.getBoundingClientRect(), cs = getComputedStyle(e);
+  if (r.width === 0 || cs.display === 'none' || cs.visibility === 'hidden') return;
+  if (Math.min(r.width, r.height) < 48)
+    small.push(e.textContent.trim() + ' ' + Math.round(r.width) + 'x' + Math.round(r.height));
+});
+card.querySelectorAll(arguments[2]).forEach(e => {
+  // The text's own line boxes (an icon beside it sits on its own baseline).
+  const walker = document.createTreeWalker(e, NodeFilter.SHOW_TEXT), tops = [];
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    if (!n.textContent.trim()) continue;
+    const range = document.createRange(); range.selectNodeContents(n);
+    Array.from(range.getClientRects()).filter(x => x.width > 0).forEach(x => tops.push(x.top));
+  }
+  const em = parseFloat(getComputedStyle(e).fontSize);
+  if (tops.length && Math.max(...tops) - Math.min(...tops) > em * 0.6) wrapped.push(e.textContent.trim());
+});
+// Text squeezed into a narrow column (a long name must get the row's width).
+const squeezed = [];
+card.querySelectorAll('.tt-row .l1, .tt-row .tt-line').forEach(e => {
+  const r = e.getBoundingClientRect(), row = e.closest('.tt-row'), rs = getComputedStyle(row);
+  const inner = row.clientWidth - parseFloat(rs.paddingLeft) - parseFloat(rs.paddingRight);
+  const button = row.querySelector('.tt-act');
+  // Above 760 px the row is two columns (16 px apart); the second holds the button, if any.
+  const room = inner - (innerWidth > 760 ? (button ? button.offsetWidth : 0) + 16 : 0);
+  if (r.width > 0 && r.width < room - 2)
+    squeezed.push(e.textContent.trim().slice(0, 30) + ' ' + Math.round(r.width) + '/' + Math.round(room));
+});
+return {out, small, wrapped, squeezed, vw: innerWidth, page: document.documentElement.scrollWidth,
+        card: [Math.round(cr.left), Math.round(cr.right)]};
+"""
+TARGETS = "button, a.hst-btn, summary, .ap-tabs a"
+SHORT = ".tt-facts span, .tt-fine, .tt-fresh, .ap-tabs a, .tt-badge, .tt-dc .n, .tt-more"
+
+
+@tag("selenium")
+@override_settings(**SUPERVISOR)
+class TalksToBrowserCase(CardMixin, SeleniumTestCase):
+    def setUp(self):
+        super().setUp()
+        login_via_browser(self.browser, self.live_server_url, "stefan", "pw")
+        self.addCleanup(self.browser.execute_cdp_cmd, "Emulation.clearDeviceMetricsOverride", {})
+
+    def resize(self, size):
+        self.browser.set_window_size(*size)
+        self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
+            "width": size[0], "height": size[1], "deviceScaleFactor": 1, "mobile": size[0] < 600})
+
+    def open(self, size, name="hub_settings_app_manage", args=("hello",), query="?show=talks-to", wait="#talks-to"):
+        self.resize(size)
+        self.browser.get(self.live_server_url + reverse(name, args=args) + query)
+        WebDriverWait(self.browser, 15).until(EC.visibility_of_element_located((By.CSS_SELECTOR, wait)))
+
+    def shot(self, name, size, at=None, card=False):
+        folder = os.environ.get("BDH_SHOTS")
+        if not folder:
+            return
+        os.makedirs(folder, exist_ok=True)
+        if at:
+            self.browser.execute_script("document.querySelector(arguments[0]).scrollIntoView({block: 'center'})", at)
+        self.browser.save_screenshot(os.path.join(folder, f"{name}-{size[0]}x{size[1]}.png"))
+        if card:  # the whole card, however tall: a viewport taller than the card, then back
+            tall = self.browser.execute_script("return document.querySelector('#talks-to').offsetHeight")
+            self.resize((size[0], size[1] + tall))
+            box = self.browser.execute_script(
+                "const c = document.querySelector('#talks-to'); c.scrollIntoView({block: 'start'});"
+                "const r = c.getBoundingClientRect();"
+                "return {x: r.left + scrollX, y: r.top + scrollY, width: r.width, height: r.height, scale: 1};")
+            png = self.browser.execute_cdp_cmd("Page.captureScreenshot", {"format": "png", "clip": box})["data"]
+            self.resize(size)
+            with open(os.path.join(folder, f"{name}-card-{size[0]}x{size[1]}.png"), "wb") as f:
+                f.write(base64.b64decode(png))
+
+    def click(self, selector):
+        element = self.browser.find_element(By.CSS_SELECTOR, selector)
+        self.browser.execute_script("arguments[0].scrollIntoView({block: 'center'})", element)
+        element.click()
+
+    def check(self, selector="#talks-to", targets=TARGETS, short=SHORT):
+        got = self.browser.execute_script(CHECK, selector, targets, short)
+        self.assertIsNotNone(got, selector)
+        self.assertEqual(got["out"], [], f"inside the card at {got['vw']} px")
+        self.assertEqual(got["small"], [], f"touch targets at {got['vw']} px")
+        self.assertEqual(got["wrapped"], [], f"short words on one line at {got['vw']} px")
+        self.assertEqual(got["squeezed"], [], f"long names get the row's width at {got['vw']} px")
+        self.assertLessEqual(got["page"], got["vw"], "the page doesn't scroll sideways")
+        return got
+
+    def full(self, seeded=True):
+        """New, Doesn't match, ordinary and long rows, 40 names, a refusal and a slowed-down count."""
+        if seeded:
+            baseline.apply({"hello": frozenset({"openweathermap.org", "example.org", "bigcdn.net",
+                                                f"{LABEL}.com"})})
+        self.report(
+            {"host": "tracker.example.net", "sni": "tracker.example.net", "conns": 4, "down": 9_100},
+            {"host": "cdn.example.org", "sni": "other.example.com", "mismatch": True},
+            {"host": "api.openweathermap.org", "sni": "api.openweathermap.org", "conns": 1440, "down": 4_200_000},
+            {"host": "tile.openweathermap.org", "sni": "tile.openweathermap.org", "down": 48_000},
+            {"host": f"images.{LABEL}.com", "sni": f"images.{LABEL}.com", "down": 2_100},
+            {"host": f"api.{LABEL}.com", "sni": f"api.{LABEL}.com"},
+            *({"host": f"edge-{i:02d}.static-assets.bigcdn.net", "sni": f"edge-{i:02d}.static-assets.bigcdn.net"}
+              for i in range(40)),
+            {"host": "203.0.113.9", "sni": ""},
+            {"host": "x.example.io", "sni": "", "outcome": "private_addr", "addrs": [], "up": 0, "down": 0},
+            {"host": f"{LABEL}.example.io", "sni": "", "outcome": "unresolved", "addrs": [], "up": 0, "down": 0},
+            {"kind": "proxy", "host": "(other)", "sni": "(other)", "port": 0, "outcome": "throttled", "addrs": [],
+             "up": 0, "down": 0, "conns": 12},
+        )
+
+
+class TalksToBrowserTests(TalksToBrowserCase):
+    def test_width_sweep(self):
+        self.full()
+        for width in WIDTHS:
+            with self.subTest(width=width):
+                self.open((width, 900))
+                self.click(".tt-more")
+                self.click(".tt-didnt summary")
+                self.check()
+
+    def test_apps_list_marker_and_note(self):
+        self.full()
+        notices.dns_changed("leak")
+        for width in WIDTHS:
+            with self.subTest(width=width):
+                self.open((width, 900), "hub_settings_apps", (), "", ".ap-check")
+                self.check(".hst-card:has(.ap-check)", targets=".ap-item a.hst-btn", short=".ap-check")
+                self.check("#ap-dns-note", targets="a", short="i")
+        for size in SHOT_SIZES:
+            self.open(size, "hub_settings_apps", (), "", ".ap-check")
+            self.shot("apps-marker-dns", size, at=".ap-check")
+
+    def test_rows_more_and_didnt_connect(self):
+        self.full()
+        for size in SHOT_SIZES:
+            with self.subTest(size=size):
+                self.open(size)
+                self.shot("manage-rows", size, card=True)
+                self.click(".tt-more")
+                self.assertEqual(self.browser.find_element(By.CSS_SELECTOR, ".tt-more")
+                                 .get_attribute("aria-expanded"), "true")
+                # The rest of the names come before the button, and no
+                # comma ever wraps onto a line of its own.
+                lone = self.browser.execute_script(
+                    "var r=document.querySelector('.tt-rest'),b=r.parentNode.querySelector('.tt-more');"
+                    "var bad=[];document.querySelectorAll('#talks-to .tt-line').forEach(function(l){"
+                    "l.childNodes.forEach(function(n){if(n.nodeType===3&&n.textContent.trim()===',')bad.push(l.textContent)})});"
+                    "return [!!(r.compareDocumentPosition(b)&Node.DOCUMENT_POSITION_FOLLOWING), bad];")
+                self.assertTrue(lone[0], "button should follow the expanded names")
+                self.assertEqual(lone[1], [])
+                self.shot("more-expanded", size, at=".tt-more")
+                self.click(".tt-didnt summary")
+                time.sleep(0.3)  # let the chevron finish turning
+                self.shot("didnt-open", size, at=".tt-didnt")
+                self.assertIn("was slowed down 12 times",
+                              self.browser.find_element(By.CSS_SELECTOR, ".tt-foot").text)
+
+    def test_looks_fine_and_undo(self):
+        self.full()
+        for size in SHOT_SIZES:
+            with self.subTest(size=size):
+                self.open(size)
+                self.click(".tt-row .tt-fine")
+                WebDriverWait(self.browser, 10).until(
+                    EC.visibility_of_element_located((By.CSS_SELECTOR, "#tt-snack")))
+                snack = self.browser.find_element(By.CSS_SELECTOR, "#tt-snack")
+                self.assertIn("marked as fine.", snack.text)
+                undo = self.browser.find_element(By.CSS_SELECTOR, "#tt-undo button")
+                self.assertGreaterEqual(undo.size["height"], TOUCH_PX)
+                self.assertGreaterEqual(undo.size["width"], TOUCH_PX)
+                # The message keeps whole words on a line (it isn't squeezed).
+                text = self.browser.find_element(By.CSS_SELECTOR, "#tt-snack-text")
+                self.assertLessEqual(text.size["height"], 2 * 24,
+                                     "snackbar message wraps word by word")
+                self.shot("looks-fine-undo", size, at=".tt-badge.ok")
+                undo.click()
+                WebDriverWait(self.browser, 10).until(
+                    EC.invisibility_of_element_located((By.CSS_SELECTOR, "#tt-snack")))
+                WebDriverWait(self.browser, 10).until(
+                    lambda b: not b.find_elements(By.CSS_SELECTOR, ".tt-badge.ok"))
+
+    def test_states(self):
+        cases = (
+            ("empty", lambda: self.report()),
+            ("no-baseline", lambda: self.full(seeded=False)),
+            ("stale", lambda: GatewayReport.objects.update(received=timezone.now() - timedelta(minutes=40))),
+            ("reports-off", lambda: EgressState.objects.filter(pk=1).update(reporting=False)),
+        )
+        for name, step in cases:
+            step()
+            for size in SHOT_SIZES:
+                with self.subTest(state=name, size=size):
+                    self.open(size)
+                    self.check()
+                    self.shot(f"state-{name}", size, at="#talks-to-h", card=True)
+
+
+class NoneBrowserTests(TalksToBrowserCase):
+    network = "none"
+
+    def test_none_state(self):
+        self.report({"host": "api.example.net", "sni": "", "outcome": "refused_none", "addrs": [], "up": 0,
+                     "down": 0, "conns": 7})
+        for size in SHOT_SIZES:
+            with self.subTest(size=size):
+                self.open(size)
+                self.click(".tt-didnt summary")
+                self.check()
+                self.shot("state-none", size, at="#talks-to-h", card=True)
+
+
+class LanBrowserTests(TalksToBrowserCase):
+    network = "lan"
+
+    def test_lan_state(self):
+        for size in SHOT_SIZES:
+            with self.subTest(size=size):
+                self.open(size)
+                self.check()
+                self.assertIn("the hub can't list them", self.browser.find_element(By.CSS_SELECTOR, "#talks-to").text)
+                self.shot("state-lan", size, at="#talks-to-h", card=True)
