@@ -381,16 +381,17 @@ class ServiceTests(SupervisorMixin, CatalogTestCase, TestCase):
 
     def test_update_that_widens_needs_reapproval(self):
         self.install(version())
-        self.served = catalog_data(version("2.0.0", permissions=["alerts", "ha.call:light.turn_on"],
+        lamp = "ha.call:light.turn_on@light.kitchen"
+        self.served = catalog_data(version("2.0.0", permissions=["alerts", lamp],
                                            network="outbound"), version())
         catalog.refresh(force=True)
         with self.assertRaises(services.ReapprovalRequired) as ctx:
             services.install("hello")
-        self.assertEqual(ctx.exception.widened, {"permissions": ["ha.call:light.turn_on"], "network": "outbound"})
+        self.assertEqual(ctx.exception.widened, {"permissions": [lamp], "network": "outbound"})
         self.assertEqual(AppInstall.objects.get().version, "1.0.0")
         record = services.install("hello", approve=True)
         self.assertEqual((record.version, record.approved_network), ("2.0.0", "outbound"))
-        self.assertEqual(record.granted_permissions, ["alerts", "ha.call:light.turn_on"])
+        self.assertEqual(record.granted_permissions, ["alerts", lamp])
 
     def test_update_that_asks_for_less_needs_no_approval(self):
         self.install(version(permissions=["alerts", "x"]))

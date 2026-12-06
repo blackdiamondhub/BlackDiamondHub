@@ -75,6 +75,18 @@ class AppInstall(models.Model):
     previous_generation = models.PositiveIntegerField(
         null=True, blank=True,
         help_text="While a token change is pending, the generation it replaces (still accepted).")
+    # Scoped Home Assistant writes (broker/ha_policy.py).
+    # Legacy (unscoped) ha.call grants an install held before it moved to a
+    # version asking for scoped ones: still in force until the admin saves
+    # the scoped list on Manage, then dropped. Never added by any admin path.
+    ha_held = models.JSONField(default=list, blank=True)
+    # An update that changes HA access: {"generation", "version", "old",
+    # "requested", "granted", "held"}. The old access stays in force for the
+    # old container's token; calls with the new token are refused (not_ready)
+    # until the new container is healthy and this is promoted.
+    pending_access = models.JSONField(null=True, blank=True)
+    # The token generation the current HA access belongs to (None: any).
+    ha_generation = models.PositiveIntegerField(null=True, blank=True)
     created = models.DateTimeField(auto_now_add=True)
     updated = models.DateTimeField(auto_now=True)
 
@@ -290,3 +302,118 @@ class AuditEntry(models.Model):
             cutoff = list(cls.objects.order_by("-id").values_list("id", flat=True)[keep:keep + 1])
             if cutoff:
                 cls.objects.filter(id__lte=cutoff[0]).delete()
+
+
+# --- scoped Home Assistant writes (broker/ha_policy.py) ------------------------
+
+class HaPolicyState(models.Model):
+    """The hub's HA write policy (one row, pk 1). ``mode``: ``off``, ``log``
+    (legacy grants run as before and are recorded) or ``enforce``. Scoped
+    grants are enforced in every mode. ``legacy_accept`` off blocks installing
+    any version with an unscoped ``ha.call`` grant."""
+
+    MODES = [("off", "Off"), ("log", "Record"), ("enforce", "Block")]
+
+    mode = models.CharField(max_length=8, choices=MODES, default="log")
+    legacy_accept = models.BooleanField(default=True)
+    changed_by = models.CharField(max_length=150, blank=True)
+    changed_at = models.DateTimeField(null=True, blank=True)
+
+
+class HaTargetPick(models.Model):
+    """An entity the admin chose for an install's ``pick:<glob>`` grant (or a
+    scene approved under ``approve:scene``), on one HA instance."""
+
+    install = models.ForeignKey(AppInstall, on_delete=models.CASCADE, related_name="ha_picks")
+    instance = models.CharField(max_length=40)
+    cap = models.CharField(max_length=120)
+    target = models.CharField(max_length=255)
+    created = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["install", "instance", "cap", "target"],
+                                               name="broker_hatargetpick_unique")]
+
+    def __str__(self):
+        return f"{self.install_id} {self.cap} {self.target}"
+
+
+class HaPickState(models.Model):
+    """Per install and cap: whether picks were seeded (once, ever) and when
+    the admin confirmed them."""
+
+    install = models.ForeignKey(AppInstall, on_delete=models.CASCADE, related_name="ha_pick_states")
+    cap = models.CharField(max_length=120)
+    seeded_from = models.CharField(max_length=64, blank=True)
+    missing = models.JSONField(default=list, blank=True)
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+    confirmed_by = models.CharField(max_length=150, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["install", "cap"], name="broker_hapickstate_unique")]
+
+
+class HaSceneApproval(models.Model):
+    """A scene the admin allowed, with the hash of what it reached then: a
+    scene that now reaches something else is refused (``changed``)."""
+
+    install = models.ForeignKey(AppInstall, on_delete=models.CASCADE, related_name="ha_scenes")
+    instance = models.CharField(max_length=40)
+    scene = models.CharField(max_length=255)
+    members_hash = models.CharField(max_length=64)
+    members = models.JSONField(default=list, blank=True)
+    approved_by = models.CharField(max_length=150, blank=True)
+    approved_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["install", "instance", "scene"],
+                                               name="broker_hasceneapproval_unique")]
+
+
+class HaTargetUse(models.Model):
+    """What an app aimed its HA writes at (capped; "Last used" on Manage)."""
+
+    app_id = models.CharField(max_length=64, db_index=True)
+    instance = models.CharField(max_length=40)
+    domain = models.CharField(max_length=64)
+    service = models.CharField(max_length=64)
+    target = models.CharField(max_length=255)
+    would_refuse = models.BooleanField(default=False)
+    reason = models.CharField(max_length=32, blank=True)
+    policy_version = models.PositiveIntegerField()
+    first_seen = models.DateTimeField(auto_now_add=True)
+    last_seen = models.DateTimeField(auto_now=True)
+    count = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(
+            fields=["app_id", "instance", "domain", "service", "target", "would_refuse", "reason",
+                    "policy_version"], name="broker_hatargetuse_unique")]
+
+
+class HaShadowCount(models.Model):
+    """Per app, local day, policy version and kind: calls and what the policy
+    said. Kinds: ``legacy``, ``scoped``, ``migration`` and ``path:<name>``.
+    Feeds the gate to Block."""
+
+    app_id = models.CharField(max_length=64, db_index=True)
+    day = models.DateField(db_index=True)
+    policy_version = models.PositiveIntegerField()
+    kind = models.CharField(max_length=64)
+    calls = models.PositiveIntegerField(default=0)
+    would_refuse = models.PositiveIntegerField(default=0)
+    eval_errors = models.PositiveIntegerField(default=0)
+    telemetry_gaps = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["app_id", "day", "policy_version", "kind"],
+                                               name="broker_hashadowcount_unique")]
+
+
+class HaGateWaiver(models.Model):
+    """The admin's "Block anyway" for an app the gate hasn't seen call HA
+    (one per app; Undo deletes it)."""
+
+    app_id = models.CharField(max_length=64, unique=True)
+    by = models.CharField(max_length=150, blank=True)
+    at = models.DateTimeField(auto_now_add=True)

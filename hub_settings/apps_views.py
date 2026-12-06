@@ -39,7 +39,6 @@ LIFECYCLES = {"always": "always on", "on_demand": "starts when opened"}
 PERMISSIONS = (
     ("ha.read:", "fa-house", "Read Home Assistant", None),
     ("ha.call:", "fa-sliders", "Control Home Assistant", None),
-    ("ha.ws", "fa-bolt", "Live Home Assistant updates", ""),
     ("speakers", "fa-volume-high", "Announce on speakers", ""),
     ("alerts", "fa-bell", "Show alerts on the hub", ""),
     ("media", "fa-photo-film", "Upload media", ""),

@@ -40,8 +40,14 @@ NAV_NAMES = frozenset({"landing_page", "broker:shell", "broker:shell_path", "hub
 
 # --- RPC -------------------------------------------------------------------------
 
-def _error(code, message, status):
-    return JsonResponse({"ok": False, "error": {"code": code, "message": message}}, status=status)
+def _error(code, message, status, reason=None, entity_name=None):
+    error = {"code": code, "message": message}
+    # A scoped Home Assistant refusal says why, and names the entity.
+    if reason:
+        error["reason"] = reason
+    if entity_name:
+        error["entity_name"] = entity_name
+    return JsonResponse({"ok": False, "error": error}, status=status)
 
 
 def _audit(install_id, op, allowed, detail=""):
@@ -89,10 +95,10 @@ def rpc(request, op):
     except ops.OpError as exc:
         if exc.code == "forbidden" or op in ops.AUDITED:
             detail = f"{exc.code}: {exc}"
-            if op in ops.SECRET_OPS:
-                detail += " " + _summary(op, payload)
+            if op in ops.SECRET_OPS or op.startswith("ha."):
+                detail += " " + _summary(op, payload, reason=exc.reason)
             _audit(install.app_id, op, exc.code != "forbidden", detail)
-        return _error(exc.code, str(exc), exc.status)
+        return _error(exc.code, str(exc), exc.status, exc.reason, exc.entity_name)
     except Exception as exc:
         log.exception("broker op %s for %s failed", op, install.app_id)
         return _error("error", type(exc).__name__, 500)
@@ -101,13 +107,28 @@ def rpc(request, op):
     return JsonResponse({"ok": True, "result": result}, encoder=DjangoJSONEncoder)
 
 
-def _summary(op, payload):
+def _summary(op, payload, reason=None):
     if op in ops.SECRET_OPS:
         name = payload.get("name")
         return json.dumps({"name": name if isinstance(name, str) else None})[:500]
     keys = ("domain", "service", "entity_id", "key", "topic", "patterns", "filename", "message",
-            "provider", "name", "mime", "main", "expected_revision", "kind", "speakers", "volume", "night")
-    return json.dumps({k: payload[k] for k in keys if k in payload}, default=str)[:500]
+            "provider", "name", "mime", "main", "expected_revision", "kind", "speakers", "volume", "night",
+            "instance", "folder", "path")
+    out = {k: payload[k] for k in keys if k in payload}
+    if op.startswith("ha."):
+        from bdh_sdk.ha_scope import POLICY_VERSION
+
+        extra = payload.get("extra_data")
+        if op == "ha.call_service" and isinstance(extra, dict):
+            # Every key that can aim a call, so the audit shows where it went.
+            targets = {k: extra[k] for k in ("entity_id", "target", "area_id", "device_id",
+                                             "floor_id", "label_id", "group_members") if k in extra}
+            if targets:
+                out["targets"] = targets
+        if reason:
+            out["reason"] = reason
+        out["policy_version"] = POLICY_VERSION
+    return json.dumps(out, default=str)[:500]
 
 
 # --- the hub's pages for container apps --------------------------------------------

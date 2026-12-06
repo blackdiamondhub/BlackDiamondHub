@@ -18,7 +18,7 @@ from django.db import transaction
 from django.utils import timezone
 from packaging.version import InvalidVersion, Version
 
-from . import catalog, contracts, leases, names, remote, supervisor
+from . import catalog, contracts, ha_policy, leases, names, remote, supervisor
 from .errors import ServiceError
 from .leases import Busy
 from .models import AppInstall, is_reserved
@@ -77,8 +77,11 @@ def _rank(network):
 
 
 def declined(install):
-    """Permissions an earlier version asked for and the admin left off."""
-    return set(install.requested_permissions or ()) - set(install.granted_permissions or ())
+    """Permissions an earlier version asked for and the admin left off (not
+    ones waiting for the admin's Home Assistant check, see :func:`apply_access`)."""
+    waiting = _ha_waiting(install)
+    return {p for p in set(install.requested_permissions or ()) - set(install.granted_permissions or ())
+            if p not in waiting}
 
 
 def widened(install, entry):
@@ -89,8 +92,13 @@ def widened(install, entry):
     want = requested(entry)
     out = {}
     # Reads of contracts this hub doesn't know can't be granted, so there's nothing to approve.
+    # A legacy (unlimited) ha.call string is never granted anew, so it isn't
+    # asked for; limited ones under Home Assistant access the app holds wait
+    # for the admin's check on Manage (plan §6.1), not for this update.
+    held = _ha_held_domains(install)
     perms = sorted(p for p in set(want["permissions"]) - set(install.granted_permissions or ()) - declined(install)
-                   if contracts.grantable(p))
+                   if contracts.grantable(p) and not _is_legacy_call(p) and _ha_call_ok(p)
+                   and not (_is_call(p) and _call_domain(p) in held))
     if perms:
         out["permissions"] = perms
     if _rank(want["network"]) > _rank(install.approved_network):
@@ -311,6 +319,7 @@ def install(app_id, version=None, *, network=None, allow_lan=None, approve=False
     if existing is not None:
         return update_to(app_id, version, approve=approve, network=network, allow_lan=allow_lan,
                          permissions=permissions, wait=wait, timeout=timeout)
+    _refuse_unlimited(app_id, _entry(app_id, version))
     with leases.held(app_id, "install") as lease:
         if AppInstall.objects.filter(app_id=app_id).exists():  # installed while we waited
             return update_to(app_id, version, approve=approve, network=network, allow_lan=allow_lan,
@@ -342,6 +351,10 @@ def _install_new(app_id, version, network, allow_lan, permissions, show_to_guest
             approved_network=approved, allow_lan=bool(allow_lan), approved_companions=want["companions"],
             network=want["network"], lifecycle=entry.get("lifecycle") or "",
             memory_mb=entry.get("memory_mb") if isinstance(entry.get("memory_mb"), int) else None)
+        # A fresh install of a version that still asks for unlimited access
+        # gets it only while the hub accepts such versions (today's install,
+        # shadowed in log mode); refused outright after that (_refuse_unlimited).
+        apply_access(record, holdings=record.granted_permissions if ha_policy.legacy_accept() else ())
         record.full_clean(exclude=["port"])
         record.save()
     # The delete runs outside the failed block: inside it, the raise would roll it back.
@@ -373,6 +386,8 @@ def _finish(record, timeout, attempt=None):
     # not from the app, so it doesn't wait for the manifest's verification.
     if not _apply_view(record, view, attempt):
         return SUPERSEDED, None
+    settle_ha_access(record, view)
+    seed_ha_picks(record)
     record.guest_result = None
     state = _load_manifest(record, attempt=attempt)
     return state, getattr(record, "guest_result", None)
@@ -407,6 +422,7 @@ def update_to_locked(app_id, version=None, *, approve=False, network=None, allow
     if not record.is_container:
         raise ServiceError(f"{app_id} isn't a container app")
     entry = _entry(app_id, version)
+    _refuse_unlimited(app_id, entry, record)
     extra = widened(record, entry)
     if extra and not approve:
         raise ReapprovalRequired(app_id, entry["version"], extra)
@@ -428,6 +444,8 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
         raise ReapprovalRequired(record.app_id, entry["version"], extra)
     want = requested(entry)
     before = {f: getattr(record, f) for f in _UPGRADE_FIELDS}
+    holdings = _ha_holdings(record)
+    old_access = ha_policy.current_grants(record)
     if approve:
         if permissions is None:
             skip = declined(record)
@@ -450,6 +468,10 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
     record.requested_permissions = want["permissions"]
     record.granted_permissions = _grantable(p for p in record.granted_permissions or ()
                                             if p in want["permissions"])
+    apply_access(record, holdings)
+    fence = ha_policy.current_grants(record) != old_access
+    if fence:
+        _fence_ha(record, old_access, before)
     # The old manifest stays until the new version's is fetched: clearing it
     # took the app's pages down (404) for the whole update.
     try:
@@ -465,7 +487,13 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
                     record.auto_update = stored
             record.save(update_fields=fields)
             _put(record)
-    except supervisor.SupervisorError:
+    except supervisor.SupervisorError as exc:
+        if fence and not (isinstance(exc, supervisor.NotSent) or _definite_refusal(exc)):
+            # It may have gone through with the new token: keep both tokens
+            # accepted (settings_pending) and the old Home Assistant access.
+            before = {**before, "generation": record.generation,
+                      "settings_pending": True, "previous_generation": before["generation"],
+                      "ha_generation": before["generation"]}
         _restore(record, before, reput=False)
         raise
     if wait:
@@ -481,7 +509,9 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
 
 # What upgrade() changes on the record, put back when the new version fails.
 _UPGRADE_FIELDS = ("version", "version_changed", "requested_permissions", "granted_permissions",
-                   "approved_companions", "approved_network", "allow_lan")
+                   "approved_companions", "approved_network", "allow_lan", "ha_held",
+                   "pending_access", "ha_generation", "generation", "settings_pending",
+                   "previous_generation")
 
 
 def _restore(record, before, *, reput):
@@ -507,8 +537,10 @@ def set_permissions(app_id, permissions):
 
     record = AppInstall.objects.get(app_id=app_id)
     before = contracts.readable(record)
+    holdings = _ha_holdings(record)
     record.granted_permissions = _grantable(_narrow(record.requested_permissions or [], permissions))
-    record.save(update_fields=["granted_permissions", "updated"])
+    apply_access(record, holdings)
+    record.save(update_fields=["granted_permissions", "ha_held", "updated"])
     remote.installs_changed()
     transaction.on_commit(lambda: _reads_changed(shares, app_id, before))
     return record
@@ -582,7 +614,11 @@ def _finish_attempt(app_id, attempt, timeout):
         log.info("%s: install attempt %s was superseded; not finishing it", app_id, attempt)
         jobs.set_info(app_id, result=SUPERSEDED)
         return record
-    state, guest = _finish(record, timeout, attempt)
+    try:
+        state, guest = _finish(record, timeout, attempt)
+    except InstallFailed:
+        _settle_quietly(record)
+        raise
     jobs.set_info(app_id, result=state)
     if state == PENDING:
         log.info("%s: installed; its manifest isn't verified yet (guests can't use it until it is)", app_id)
@@ -597,7 +633,8 @@ def update_available(record, data=None, version=None):
     if not record.is_container:
         return None
     api = catalog.hub_api()
-    usable = [v for v in catalog.versions(record.app_id, data) if v.get("hub_api") == api]
+    usable = [v for v in catalog.versions(record.app_id, data) if v.get("hub_api") == api
+              and catalog.compatible(v)[0] and not _unlimited_refused(v)]
     if not usable:
         return None
     newest = usable[0]
@@ -971,10 +1008,12 @@ def _follow_live(record, view):
     record.version_changed = timezone.now()
     record.version = live
     record.requested_permissions = asked
+    holdings = _ha_holdings(record)
     record.granted_permissions = _grantable(p for p in record.granted_permissions or () if p in asked)
+    apply_access(record, holdings)
     with leases.fence():
         record.save(update_fields=["version", "version_changed", "requested_permissions",
-                                   "granted_permissions", "updated"])
+                                   "granted_permissions", "ha_held", "updated"])
     log.info("%s: the hub's record follows the live version %s", record.app_id, live)
 
 
@@ -994,6 +1033,12 @@ def backfill_auto_update(views=None):
         view = views.get(record.app_id)
         if not view or not view.get("installed_version"):
             continue
+        if record.pending_access:
+            try:
+                with leases.held(record.app_id, "update"):
+                    settle_ha_access(AppInstall.objects.get(pk=record.pk), view)
+            except (Busy, AppInstall.DoesNotExist):
+                pass
         if view.get("auto_update") is record.auto_update and (view.get("time_zone") or "") == zone \
                 and not record.settings_pending:
             continue
@@ -1440,3 +1485,221 @@ def resync(record):
         record.upstream = view["upstream"]
         record.save(update_fields=["upstream", "updated"])
     return view
+
+
+# --- Home Assistant write access (plan §6) -----------------------------------
+#
+# Every writer of granted_permissions goes through apply_access: it never
+# grants an unlimited (legacy) ha.call string the install didn't already
+# hold, keeps a held one while the admin hasn't checked the limited list
+# that replaces it (ha_held), and leaves the limited strings of such a
+# domain waiting for that check (Save on Manage, save_ha_access). An update
+# that changes what the app can control in Home Assistant gets a new token
+# generation, and its access starts only once the new container is up
+# (pending_access, settle_ha_access).
+
+class UnlimitedRefused(ServiceError):
+    """This hub no longer installs versions that can control anything in Home Assistant."""
+
+
+def _is_call(p):
+    return isinstance(p, str) and p.startswith("ha.call:")
+
+
+def _is_legacy_call(p):
+    from bdh_sdk import ha_scope
+
+    return _is_call(p) and ha_scope.is_legacy_call(p)
+
+
+def _ha_call_ok(p):
+    """Whether ``p`` may ever be granted: not an ha.call, or a valid one."""
+    from bdh_sdk import ha_scope
+
+    return not _is_call(p) or ha_scope.call_grant_problem(p) in (None, "legacy")
+
+
+def _call_domain(p):
+    return p[len("ha.call:"):].split(".", 1)[0]
+
+
+def _ha_holdings(record):
+    """The unlimited ha.call strings ``record`` holds now (granted or held)."""
+    requested = set(record.requested_permissions or ())
+    granted = {p for p in record.granted_permissions or () if p in requested}
+    return sorted(p for p in granted | set(record.ha_held or ()) if _is_legacy_call(p))
+
+
+def _ha_held_domains(record):
+    return {_call_domain(p) for p in _ha_holdings(record)}
+
+
+def _ha_waiting(record):
+    """Limited ha.call strings ``record`` asks for that wait for the admin's check."""
+    held = _ha_held_domains(record)
+    return {p for p in record.requested_permissions or ()
+            if _is_call(p) and not _is_legacy_call(p) and _call_domain(p) in held}
+
+
+def apply_access(record, holdings):
+    """Make ``record.granted_permissions``/``ha_held`` follow the rules above,
+    given the unlimited strings it held before this change (``holdings``)."""
+    requested = list(record.requested_permissions or ())
+    holdings = set(holdings)
+    granted = [p for p in record.granted_permissions or ()
+               if _ha_call_ok(p) and not (_is_legacy_call(p) and p not in holdings)]
+    # Held unlimited access the version asks for again (a rollback before
+    # Save) is granted again: it never stopped being in force.
+    # (Only held ones: one the admin turned off on Manage stays off.)
+    granted += [p for p in sorted(holdings) if p in requested and p not in granted
+                and p in (record.ha_held or ())]
+    limited = [p for p in requested if _is_call(p) and not _is_legacy_call(p)]
+    held = sorted(p for p in holdings if p not in requested
+                  and any(_call_domain(s) == _call_domain(p) for s in limited))
+    domains = {_call_domain(p) for p in held} | {_call_domain(p) for p in granted if _is_legacy_call(p)}
+    record.granted_permissions = [p for p in granted if not (
+        _is_call(p) and not _is_legacy_call(p) and _call_domain(p) in domains)]
+    record.ha_held = held
+    return record
+
+
+def _unlimited_refused(entry):
+    return not ha_policy.legacy_accept() and any(
+        _is_legacy_call(p) for p in requested(entry)["permissions"])
+
+
+def _refuse_unlimited(app_id, entry, record=None):
+    """Once this hub no longer accepts unlimited Home Assistant access, a
+    version asking for it isn't installed (UX spec §2.11)."""
+    if not _unlimited_refused(entry):
+        return
+    name = names.app_name(app_id)
+    msg = (f"Not installed: this version of {name} can control anything in Home Assistant, "
+           f"which this hub no longer allows")
+    if record is not None and record.version:
+        raise UnlimitedRefused(f"{msg}. {name} stays on v{record.version}.")
+    raise UnlimitedRefused(f"{msg}, so it can't be installed.")
+
+
+def _fence_ha(record, old_access, before):
+    """The update changes Home Assistant access: give the new container a
+    new token generation and keep the old access for the old one until the
+    new one is up (plan §4.10 item 4)."""
+    if record.settings_pending:
+        raise TokenChangePending(_token_pending_note(record.app_id))
+    old = record.generation
+    record.generation, record.settings_pending, record.previous_generation = old + 1, True, old
+    record.pending_access = {
+        "generation": record.generation, "version": record.version, "old": list(old_access),
+        "old_granted": [p for p in before["granted_permissions"] or () if _is_call(p)],
+        "old_held": list(before["ha_held"] or ()),
+    }
+    record.ha_generation = old
+
+
+def settle_ha_access(record, view):
+    """Settle an update's pending Home Assistant access from the supervisor's
+    ``view``: up at the new version, the new access starts and the old token
+    is retired; failed or running another version, the old access is put
+    back. Nothing pending: nothing to do."""
+    pending = record.pending_access
+    if not pending:
+        return
+    installed = view.get("status") == "installed"
+    live = view.get("installed_version") or (view.get("version") if installed else "")
+    if installed and live == pending.get("version"):
+        with transaction.atomic(), leases.fence():
+            n = AppInstall.objects.filter(pk=record.pk, generation=pending.get("generation")).update(
+                pending_access=None, ha_generation=pending.get("generation"),
+                settings_pending=False, previous_generation=None, updated=timezone.now())
+        if n:
+            record.pending_access, record.ha_generation = None, pending.get("generation")
+            record.settings_pending, record.previous_generation = False, None
+        return
+    if installed or view.get("status") == "failed":
+        _discard_pending(record, pending)
+
+
+def _discard_pending(record, pending):
+    """The update didn't take: the HA access in force before it is back."""
+    # The old access is pending["old"]: limited strings the new version
+    # still asks for stay granted, unlimited ones come back as held (in force
+    # whatever this version asks for, until the admin's Save drops them).
+    old = pending.get("old") or ()
+    asked = set(record.requested_permissions or ())
+    others = [p for p in record.granted_permissions or () if not _is_call(p)]
+    record.granted_permissions = others + [p for p in old if not _is_legacy_call(p) and p in asked]
+    record.ha_held = sorted({p for p in old if _is_legacy_call(p)})
+    record.pending_access = None
+    with leases.fence():
+        record.save(update_fields=["granted_permissions", "ha_held", "pending_access", "updated"])
+    log.info("%s: update didn't take; Home Assistant access is as before", record.app_id)
+
+
+def _settle_quietly(record):
+    try:
+        fresh = AppInstall.objects.get(pk=record.pk)
+        if fresh.pending_access:
+            settle_ha_access(fresh, supervisor.get_app(record.app_id))
+    except Exception:
+        log.exception("%s: couldn't settle the pending Home Assistant access", record.app_id)
+
+
+def save_ha_access(app_id, *, picks=None, by="", reader_for=None):
+    """The admin's Save on Manage's Home Assistant card: the listed (limited)
+    access becomes the app's, the unlimited access it held is dropped, and
+    ``picks`` (``{cap: [entity, ...]}``) replace the chosen lists given.
+
+    Only strings the app asks for are granted, and never an unlimited one."""
+    from .models import AuditEntry
+
+    with transaction.atomic():
+        record = AppInstall.objects.select_for_update().get(app_id=app_id)
+        for cap, targets in (picks or {}).items():
+            ha_policy.save_picks(record, cap, targets, by=by, reader_for=reader_for)
+        limited = [p for p in record.requested_permissions or ()
+                   if _is_call(p) and not _is_legacy_call(p) and _ha_call_ok(p)]
+        dropped = list(record.ha_held or ())
+        granted = [p for p in record.granted_permissions or () if not _is_legacy_call(p)]
+        record.granted_permissions = granted + [p for p in limited if p not in granted]
+        record.ha_held = []
+        record.save(update_fields=["granted_permissions", "ha_held", "updated"])
+        current = ha_policy.picks(record)
+        for cap, grants in ha_policy.caps(limited).items():
+            if cap not in (picks or {}):  # Save confirms the shown (seeded) list as is
+                inst = ha_policy._instance_of(grants, cap)
+                ha_policy.save_picks(record, cap, current.get((inst, cap), ()), by=by,
+                                     reader_for=reader_for)
+        ha_policy.store_exact_scenes(record, limited, by=by, reader_for=reader_for)
+        AuditEntry.record(app_id, "ha.access_saved", True, json.dumps(
+            {"granted": limited, "dropped": dropped, "by": by})[:500])
+    remote.installs_changed()
+    return record
+
+
+def seed_ha_picks(record):
+    """Pick the plan's reviewed seeds for the "choose" lists ``record`` asks
+    for, among the entities Home Assistant has (ha_policy.apply_seeds; once per
+    list ever). Unconfirmed until the admin's Save. Nothing is seeded while
+    HA can't be read: a later install or update tries again."""
+    from bdh_sdk import ha
+
+    caps = ha_policy.caps(ha_policy.scoped(record.requested_permissions))
+    if not caps:
+        return
+    from .models import HaPickState
+
+    if not set(caps) - set(HaPickState.objects.filter(install=record).values_list("cap", flat=True)):
+        return
+    wanted = sorted({t for cap in caps for t in ha_policy.seed_for(record.app_id, cap)})
+    found = set()
+    if wanted:
+        try:
+            found = set(ha.get_entity_states(wanted, instance=ha_policy.default_instance()) or {})
+        except Exception:
+            log.exception("%s: couldn't read Home Assistant to seed its lists", record.app_id)
+            return
+        if not found:  # HA down looks the same as "none of them exist": wait
+            log.warning("%s: Home Assistant has none of the seeded entities; not seeding yet", record.app_id)
+            return
+    ha_policy.apply_seeds(record, found.__contains__)

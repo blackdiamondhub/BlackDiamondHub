@@ -281,6 +281,12 @@ def put_app(app_id, *, version, token, slot, network, allow_lan=False, time_zone
     body = {**legacy, "time_zone": time_zone, "mode": mode}
     if auto_update is not None:
         body["auto_update"] = bool(auto_update)
+    if health_info().get("min_hub") is True:
+        # A supervisor that checks catalog entries' min_hub against the hub's
+        # level (one without it rejects unknown fields, so it isn't sent).
+        from .catalog import HUB_LEVEL
+
+        body["hub_level"] = HUB_LEVEL
     if mode == REBUILD and expect_image:
         body["expect_image"] = expect_image
     try:

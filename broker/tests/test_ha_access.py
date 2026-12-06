@@ -1,0 +1,244 @@
+"""Who holds which Home Assistant access through install, update, rollback,
+Save and the CLI (plan §6.1, §6.4): unlimited access is never granted
+anew, scoped access moves only with the container that runs it, and a
+rollback never brings unlimited access back silently."""
+import io
+import json
+from unittest import mock
+
+from django.core.management import CommandError, call_command
+from django.test import TestCase, override_settings
+
+from broker import catalog, ha_policy, services, supervisor
+from broker.models import AppInstall, AuditEntry, HaPickState, HaTargetPick
+from broker.ratelimit import limiter
+from broker.tokens import previous_token, token_for
+
+from .test_ha_scope import FakeHA
+from .test_supervisor import SUPERVISOR, CatalogTestCase, SupervisorMixin, catalog_data, version
+
+LEGACY = "ha.call:light.turn_on"
+KITCHEN = "ha.call:light.turn_on@light.kitchen"
+HALL = "ha.call:light.turn_on@light.hall"
+PICK = "ha.call:light.turn_on@pick:light.*"
+
+
+def v(ver, *perms):
+    return version(ver, permissions=["alerts", *perms])
+
+
+@override_settings(**SUPERVISOR)
+class AccessTests(SupervisorMixin, CatalogTestCase, TestCase):
+    def setUp(self):
+        super().setUp()
+        for target, fn in (("broker.services.sleep", lambda s: None),
+                           ("broker.remote.fetch_manifest", lambda install, **kw: None),
+                           ("hub_settings.ha.default_id", lambda: "ha"),
+                           ("hub_settings.ha.exists", lambda i: i == "ha")):
+            p = mock.patch(target, fn)
+            p.start()
+            self.addCleanup(p.stop)
+        self.ha = FakeHA()
+        for eid in ("light.kitchen", "light.hall"):
+            self.ha.add(eid)
+        for name in ("get_entity_state", "get_entity_states", "ws_commands", "post_service", "call_service"):
+            p = mock.patch(f"bdh_sdk.ha.{name}", getattr(self.ha, name))
+            p.start()
+            self.addCleanup(p.stop)
+
+    def publish(self, *versions):
+        self.served = catalog_data(*versions)
+        catalog.refresh(force=True)
+
+    def record(self):
+        return AppInstall.objects.get(app_id="hello")
+
+    def access(self, generation=None):
+        return ha_policy.grants_for_call(self.record(), generation)
+
+    def light(self, token, entity="light.kitchen"):
+        limiter.reset()
+        return self.client.post("/_broker/rpc/ha.call_service",
+                                json.dumps({"domain": "light", "service": "turn_on", "entity_id": entity}),
+                                content_type="application/json", SERVER_PORT="8099",
+                                HTTP_AUTHORIZATION=f"Bearer {token}")
+
+    # --- fresh installs ---------------------------------------------------------
+
+    def test_a_fresh_legacy_install_is_shadowed_while_the_hub_accepts_it(self):
+        self.publish(v("1.0.0", LEGACY))
+        services.install("hello")
+        self.assertEqual(self.access(), [LEGACY])
+
+    def test_a_fresh_legacy_install_is_refused_once_the_hub_stops_accepting_it(self):
+        ha_policy.set_legacy_accept(False)
+        self.publish(v("1.0.0", LEGACY))
+        with self.assertRaisesMessage(services.UnlimitedRefused,
+                                      "can control anything in Home Assistant, which this hub no longer "
+                                      "allows, so it can't be installed"):
+            services.install("hello")
+        self.assertFalse(AppInstall.objects.exists())
+        self.assertFalse(any(r.method == "PUT" for r in self.sup.requests))
+
+    def test_a_scoped_install_gets_exactly_its_grant(self):
+        self.publish(v("1.0.0", KITCHEN))
+        services.install("hello")
+        self.assertEqual(self.access(), [KITCHEN])
+
+    # --- legacy -> scoped -------------------------------------------------------
+
+    def test_an_update_to_scoped_keeps_the_old_access_until_save(self):
+        self.publish(v("1.0.0", LEGACY))
+        services.install("hello")
+        self.publish(v("2.0.0", KITCHEN), v("1.0.0", LEGACY))
+        services.update_to("hello")  # no reapproval: it asks for less
+        record = self.record()
+        self.assertEqual((record.version, record.ha_held), ("2.0.0", [LEGACY]))
+        self.assertNotIn(KITCHEN, record.granted_permissions)  # waits for the admin's check
+        self.assertEqual(self.access(), [LEGACY])
+        self.assertEqual(services.widened(record, v("2.0.0", KITCHEN)), {})
+
+        services.save_ha_access("hello", by="stefan")
+        record = self.record()
+        self.assertEqual((record.ha_held, self.access()), ([], [KITCHEN]))
+        self.assertIn(KITCHEN, record.granted_permissions)
+        row = AuditEntry.objects.filter(op="ha.access_saved").latest("pk")
+        self.assertEqual(json.loads(row.detail), {"granted": [KITCHEN], "dropped": [LEGACY], "by": "stefan"})
+
+    def test_a_rollback_after_save_has_no_home_assistant_writes(self):
+        self.publish(v("1.0.0", LEGACY))
+        services.install("hello")
+        self.publish(v("2.0.0", KITCHEN), v("1.0.0", LEGACY))
+        services.update_to("hello")
+        services.save_ha_access("hello")
+        services.update_to("hello", "1.0.0")  # never needs approval, never brings it back
+        record = self.record()
+        self.assertEqual((record.version, record.ha_held), ("1.0.0", []))
+        self.assertNotIn(LEGACY, record.granted_permissions)
+        self.assertEqual(self.access(), [])
+        # rolling forward again: the scoped string is back but waits for Save
+        services.update_to("hello", "2.0.0", approve=True)
+        self.assertEqual(self.access(), [KITCHEN])
+
+    def test_a_rollback_before_save_keeps_the_held_access(self):
+        self.publish(v("1.0.0", LEGACY))
+        services.install("hello")
+        self.publish(v("2.0.0", KITCHEN), v("1.0.0", LEGACY))
+        services.update_to("hello")
+        services.update_to("hello", "1.0.0")
+        self.assertEqual(self.access(), [LEGACY])
+
+    def test_permissions_narrowed_on_manage_never_add_unlimited(self):
+        self.publish(v("1.0.0", KITCHEN, LEGACY.replace("light", "switch")))
+        services.install("hello")
+        services.set_permissions("hello", ["alerts", KITCHEN, "ha.call:switch.turn_on"])
+        self.assertIn("ha.call:switch.turn_on", self.access())  # held from the install (log mode)
+        services.set_permissions("hello", ["alerts", KITCHEN])
+        services.set_permissions("hello", ["alerts", KITCHEN, "ha.call:switch.turn_on"])
+        self.assertNotIn("ha.call:switch.turn_on", self.access())  # dropped once, never re-granted
+
+    # --- the swap fence ---------------------------------------------------------
+
+    def test_access_moves_with_the_container_that_runs_it(self):
+        self.publish(v("1.0.0", KITCHEN))
+        services.install("hello")
+        old_token = token_for(self.record())
+        self.assertEqual(self.light(old_token).status_code, 200)
+        self.publish(v("2.0.0", HALL), v("1.0.0", KITCHEN))
+        record = services.update_to("hello", approve=True, wait=False)
+        new_token = token_for(self.record())
+        self.assertNotEqual(old_token, new_token)
+        self.assertEqual(previous_token(self.record()), old_token)
+
+        # mid-swap: the old container keeps the old access, the new has none yet
+        self.assertEqual(self.light(old_token).status_code, 200)
+        self.assertEqual(self.light(old_token, "light.hall").status_code, 403)
+        resp = self.light(new_token, "light.hall")
+        self.assertEqual(resp.status_code, 403, resp.content)
+        self.assertEqual(resp.json()["error"]["reason"], "not_ready")
+
+        services.settle_ha_access(self.record(), supervisor.get_app("hello"))
+        record = self.record()
+        self.assertIsNone(record.pending_access)
+        self.assertEqual(self.light(new_token, "light.hall").status_code, 200)
+        self.assertEqual(self.light(new_token).status_code, 403)
+        self.assertNotEqual(self.light(old_token).status_code, 200)  # retired
+
+    def test_a_failed_update_puts_the_old_access_back(self):
+        self.publish(v("1.0.0", KITCHEN))
+        services.install("hello")
+        before = self.record().generation
+        self.publish(v("2.0.0", HALL), v("1.0.0", KITCHEN))
+        self.sup.status = "failed"
+        with self.assertRaises(services.InstallFailed):
+            services.update_to("hello", approve=True)
+        record = self.record()
+        self.assertEqual((record.version, record.pending_access, record.generation), ("1.0.0", None, before))
+        self.assertEqual(self.access(before), [KITCHEN])
+
+    def test_a_pending_swap_the_supervisor_rolled_back_is_discarded(self):
+        self.publish(v("1.0.0", KITCHEN))
+        services.install("hello")
+        self.publish(v("2.0.0", HALL), v("1.0.0", KITCHEN))
+        services.update_to("hello", approve=True, wait=False)
+        self.sup.apps["hello"]["version"] = "1.0.0"  # it came back up on the old version
+        services.settle_ha_access(self.record(), supervisor.get_app("hello"))
+        record = self.record()
+        self.assertIsNone(record.pending_access)
+        self.assertNotIn(HALL, self.access())
+
+    def test_an_unrelated_update_needs_no_fence(self):
+        self.publish(v("1.0.0", KITCHEN))
+        services.install("hello")
+        gen = self.record().generation
+        self.publish(v("1.1.0", KITCHEN), v("1.0.0", KITCHEN))
+        services.update_to("hello")
+        self.assertEqual((self.record().generation, self.record().pending_access), (gen, None))
+
+    # --- once the hub stops accepting unlimited versions -----------------------
+
+    def test_legacy_versions_are_neither_offered_nor_installed(self):
+        self.publish(v("1.0.0", KITCHEN))
+        services.install("hello")
+        ha_policy.set_legacy_accept(False)
+        self.publish(v("2.0.0", LEGACY), v("1.0.0", KITCHEN))
+        self.assertIsNone(services.update_available(self.record()))
+        with self.assertRaisesMessage(services.UnlimitedRefused, "Hello stays on v1.0.0"):
+            services.update_to("hello", "2.0.0", approve=True)
+        self.assertEqual(self.record().version, "1.0.0")
+
+    # --- seeds ------------------------------------------------------------------
+
+    def test_seeds_pick_only_what_exists_and_wait_for_save(self):
+        with mock.patch.dict(ha_policy.SEEDS, {"hello": {"pick:light.*": ("light.kitchen", "light.gone")}}):
+            self.publish(v("1.0.0", PICK))
+            services.install("hello")
+        record = self.record()
+        self.assertEqual(list(HaTargetPick.objects.filter(install=record).values_list("target", flat=True)),
+                         ["light.kitchen"])
+        st = HaPickState.objects.get(install=record)
+        self.assertEqual((st.missing, st.confirmed_at), (["light.gone"], None))
+
+    def test_no_seeds_while_home_assistant_cant_be_read(self):
+        self.ha.states.clear()
+        with mock.patch.dict(ha_policy.SEEDS, {"hello": {"pick:light.*": ("light.kitchen",)}}):
+            self.publish(v("1.0.0", PICK))
+            services.install("hello")
+            self.assertFalse(HaPickState.objects.exists())
+            self.ha.add("light.kitchen")
+            self.publish(v("1.0.1", PICK), v("1.0.0", PICK))
+            services.update_to("hello")
+        self.assertTrue(HaTargetPick.objects.filter(target="light.kitchen").exists())
+
+
+class CliTests(TestCase):
+    def test_bad_grants_are_refused(self):
+        for bad in ("ha.call:light.turn_on@*", "ha.call:light.turn_on@pick:scene.*", "ha.call:shell.run@none"):
+            with self.subTest(bad), self.assertRaises(CommandError):
+                call_command("broker_app", "hello", "--grant", bad, stdout=io.StringIO())
+        self.assertFalse(AppInstall.objects.exists())
+
+    def test_the_cli_never_grants_unlimited_access_anew(self):
+        call_command("broker_app", "hello", "--request", KITCHEN, "--grant-requested", stdout=io.StringIO())
+        call_command("broker_app", "hello", "--request", LEGACY, "--grant", LEGACY, stdout=io.StringIO())
+        self.assertEqual(ha_policy.current_grants(AppInstall.objects.get()), [])

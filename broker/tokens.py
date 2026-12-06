@@ -77,6 +77,10 @@ def authenticate(token):
         previous = previous_token(install)
         if previous and hmac.compare_digest(previous, token):
             found, current = install, False
+    if found is not None:
+        # Which container's token this is: Home Assistant access is bound to
+        # it during an update (broker.ha_policy.grants_for_call).
+        found.auth_generation = found.generation if current else found.previous_generation
     if found is not None and current and found.settings_pending:
         # The app signs with its new token: it runs it, so the change is
         # confirmed and the one it replaced retired (#505).

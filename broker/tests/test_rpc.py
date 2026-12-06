@@ -267,26 +267,39 @@ class HomeAssistantTests(RpcTestCase):
         self.refused("ha.get_tts", {"engine_id": "tts.x", "message": "hi"})
         self.app.granted_permissions = self.app.requested_permissions = ["media"]
         save_all(self.app)
+        own = "/media/local/bdh/apps/cams/x.png"
         with mock.patch("bdh_sdk.ha.get_static", return_value=b"png") as static:
-            self.assertEqual(self.ok("ha.get_static", {"path": "/local/x.png"}), base64.b64encode(b"png").decode())
-            self.refused("ha.get_static", {"path": "http://evil/"}, code="invalid", status=400)
+            self.assertEqual(self.ok("ha.get_static", {"path": own}), base64.b64encode(b"png").decode())
+            self.refused("ha.get_static", {"path": "http://evil/"}, code="forbidden", status=403)
+            # Not this app's own media folder (or a proxy for an entity it reads).
+            for path in ("/local/x.png", "/media/local/bdh/apps/other/x.png", "/api/tts_proxy/abc.mp3",
+                         "/media/local/bdh/apps/cams/../other/x.png", own + "?x=1"):
+                self.refused("ha.get_static", {"path": path}, code="forbidden", status=403)
+            self.refused("ha.get_static", {"path": own, "instance": "other"}, code="invalid", status=400)
         static.assert_called_once()
         with mock.patch("bdh_sdk.ha.upload_media", return_value="media-source://x") as up:
-            self.ok("ha.upload_media", {"folder": "cams", "filename": "a.jpg",
+            self.ok("ha.upload_media", {"folder": "snaps", "filename": "a.jpg",
                                         "data": base64.b64encode(b"x").decode(), "content_type": "image/jpeg"})
-            self.refused("ha.upload_media", {"folder": "../etc", "filename": "a", "data": "eA==",
+            self.refused("ha.upload_media", {"folder": "../etc", "filename": "a.jpg", "data": "eA==",
                                              "content_type": "x"}, code="invalid", status=400)
+            self.refused("ha.upload_media", {"folder": "snaps", "filename": "a.sh", "data": "eA==",
+                                             "content_type": "x"}, code="invalid", status=400)
+        # Always under the app's own namespace, whatever folder it names.
+        self.assertEqual(up.call_args.args[0], "bdh/apps/cams/snaps")
         self.assertEqual(up.call_args.args[2], b"x")
 
-    def test_ws_commands_need_ha_ws(self):
-        self.refused("ha.ws_commands", {"messages": [{"type": "get_config"}]})
-        self.app.granted_permissions = self.app.requested_permissions = [g.HA_WS]
+    def test_no_raw_websocket_for_apps(self):
+        """Apps can't send raw Home Assistant WebSocket commands (they could
+        call any service on anything)."""
+        self.app.granted_permissions = self.app.requested_permissions = ["ha.ws", "ha.call:light.*"]
         save_all(self.app)
-        with mock.patch("bdh_sdk.ha.ws_commands", return_value=[{"ok": 1}]):
-            self.assertEqual(self.ok("ha.ws_commands", {"messages": [{"type": "get_config"}]}), [{"ok": 1}])
+        with mock.patch("bdh_sdk.ha.ws_commands") as ws:
+            self.refused("ha.ws_commands", {"messages": [{"type": "get_config"}]},
+                         code="unknown_op", status=404)
+        ws.assert_not_called()
 
     def test_registry_needs_a_read_grant(self):
-        self.app.granted_permissions = self.app.requested_permissions = [g.HA_WS]
+        self.app.granted_permissions = self.app.requested_permissions = ["alerts"]
         save_all(self.app)
         with mock.patch("bdh_sdk.ha.get_registry") as reg:
             self.refused("ha.registry")
