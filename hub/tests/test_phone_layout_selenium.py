@@ -545,6 +545,10 @@ class LayoutCheckerTest(SeleniumTestCase):
     ICO_528 = ('<svg class="ico" viewBox="0 0 24 24" style="display:inline-block;width:1em;height:1em;'
                'vertical-align:-.14em;margin-right:.35em;{turn}"><circle cx="12" cy="12" r="9"/></svg>')
     GEN_528 = ('<style>.gen528::before { content: "Signing in as Stefan"; }</style>')
+    # A wrapper that turns, with an icon inside that may move on its own.
+    NEST_528 = ('<span class="ico" style="display:inline-block;width:1em;height:1em;vertical-align:-.14em;'
+                'margin-right:.35em;{turn}"><svg viewBox="0 0 24 24" style="display:block;width:1em;height:1em;'
+                '{child}"><circle cx="12" cy="12" r="9"/></svg></span>')
 
     def add_528(self, cases):
         """Hold buttons, three to a row, from ``(id, icon html, text, label style)``."""
@@ -568,11 +572,13 @@ class LayoutCheckerTest(SeleniumTestCase):
             ("spins-dots", self.ICO_528.format(turn="transform:rotate(45deg)"), "Signing in as a very long name", ell),
             ("spins-moved", self.ICO_528.format(turn="transform:rotate(45deg)"),
              '<span style="display:inline-block;transform:translateX(200px)">Removing…</span>', ""),
+            ("spins-nested", self.NEST_528.format(turn="transform:rotate(45deg)", child=""), "Signing in…", ""),
         ])
         before = self.styles_528()
         cut = " ".join(check_layout(self.browser)["cut"])
         self.assertNotIn("button#spins ", cut)
         self.assertNotIn("button#spins-rotate ", cut)
+        self.assertNotIn("button#spins-nested ", cut)
         self.assertIn("button#spins-dots", cut)
         self.assertIn("button#spins-moved", cut)
         # The icons' own styles are put back as they were.
@@ -580,7 +586,7 @@ class LayoutCheckerTest(SeleniumTestCase):
         # And the hold check in the holds suite agrees.
         from .test_holds_ui import HOLD_TEXT_CUT
 
-        for bid, want in (("spins", []), ("spins-rotate", []), ("spins-dots", ["lbl overflows"]),
+        for bid, want in (("spins", []), ("spins-rotate", []), ("spins-nested", []), ("spins-dots", ["lbl overflows"]),
                           ("spins-moved", ["lbl overflows"])):
             with self.subTest(button=bid):
                 self.assertEqual(self.browser.execute_script(
@@ -588,28 +594,34 @@ class LayoutCheckerTest(SeleniumTestCase):
         self.assertEqual(self.styles_528(), before)
 
     def test_only_a_text_free_turn_in_place_is_let_off(self):
-        # #528: only a pure turn about the icon's own middle is held off while measuring. An
-        # icon moved, scaled or turned about a point off its middle out of the button, and
-        # generated (::before) text moved or turned, still count as cut hold text, as they
-        # did before the turn was let off.
+        # #528: only a pure turn about the icon's own middle, of an icon that turns as one
+        # piece, is held off while measuring. An icon moved, scaled or turned about a point off
+        # its middle out of the button; a turned wrapper whose icon is moved, offset or sticks
+        # out of it (the turn swings it out of the button); and generated (::before) text moved
+        # or turned, still count as cut hold text, as they did before the turn was let off.
         self.add(self.GEN_528)
         gen = '<span class="gen528" style="display:inline-block;{turn}"></span>'
-        self.add_528([
+        turn70 = "transform:rotate(70deg)"
+        cases = [
             ("ico-out", self.ICO_528.format(turn="transform:translateX(400px)"), "Signing in…", ""),
             ("ico-turned-out", self.ICO_528.format(turn="transform:rotate(45deg) translateX(400px)"), "Signing in…", ""),
             ("ico-translate", self.ICO_528.format(turn="rotate:45deg;translate:400px"), "Signing in…", ""),
             ("ico-scaled", self.ICO_528.format(turn="transform:scale(6)"), "Signing in…", ""),
             ("ico-off-centre", self.ICO_528.format(turn="transform-origin:-300px 50%;transform:rotate(180deg)"),
              "Signing in…", ""),
+            ("nest-moved", self.NEST_528.format(turn=turn70, child="transform:translateX(48px)"), "Signing in…", ""),
+            ("nest-offset", self.NEST_528.format(turn=turn70, child="position:relative;left:48px"), "Signing in…", ""),
+            ("nest-sticks-out", self.NEST_528.format(turn=turn70, child="margin-left:48px"), "Signing in…", ""),
             ("gen-out", gen.format(turn="transform:translateX(400px)"), "Removing…", ""),
             ("gen-turned", gen.format(turn="transform:rotate(45deg)"), "Removing…", ""),
-        ])
+        ]
+        self.add_528(cases)
         before = self.styles_528()
         cut = " ".join(check_layout(self.browser)["cut"])
         self.assertEqual(self.styles_528(), before)
         from .test_holds_ui import HOLD_TEXT_CUT
 
-        for bid in ("ico-out", "ico-turned-out", "ico-translate", "ico-scaled", "ico-off-centre", "gen-out", "gen-turned"):
+        for bid, *_ in cases:
             with self.subTest(button=bid):
                 self.assertIn(f"button#{bid} ", cut)
                 self.assertNotEqual(self.browser.execute_script(

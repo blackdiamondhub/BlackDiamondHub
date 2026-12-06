@@ -349,10 +349,15 @@
     //    - has no text: no DOM text and no ::before/::after content, its own or inside;
     //    - has no translate or scale, and a transform that is a pure 2D rotation
     //      (no translation, scale, skew, flip or 3D) and/or a plain `rotate` angle;
-    //    - keeps its centre with the turn held off, so it turns about its middle.
-    //    A moved or scaled icon, generated text, an off-centre turn and turned text
-    //    all still count. putTurnsBack() restores the inline styles, also when the
-    //    measuring throws (the shared text is also used by test_holds_ui.py).
+    //    - keeps its centre with the turn held off, so it turns about its middle;
+    //    - turns as one piece: nothing inside it has a transform, translate, rotate or
+    //      scale of its own or is positioned, and all of it lies within its own box,
+    //      so the turn can only swing its content within its own circle, never off
+    //      somewhere a child's offset would carry it.
+    //    A moved or scaled icon, generated text, an off-centre turn, a turned box
+    //    whose content is moved or sticks out, and turned text all still count.
+    //    putTurnsBack() restores the inline styles, also when the measuring throws
+    //    (the shared text is also used by test_holds_ui.py).
     // turns-in-place: start
     function pseudoText(e) {
         return [e].concat(Array.prototype.slice.call(e.querySelectorAll('*'))).some(function (n) {
@@ -376,7 +381,18 @@
         }
         return !!t || turned;
     }
-    var TURN = ['transform', 'rotate'];
+    var TURN = ['transform', 'rotate'], MOVES = ['transform', 'translate', 'rotate', 'scale'];
+    function onePiece(e) {
+        // Measured with e's own turn held off.
+        var box = e.getBoundingClientRect();
+        return Array.prototype.every.call(e.querySelectorAll('*'), function (d) {
+            var s = getComputedStyle(d);
+            if (s.position !== 'static' || MOVES.some(function (p) { return s[p] && s[p] !== 'none'; })) return false;
+            var r = d.getBoundingClientRect();
+            return (!r.width && !r.height) || (r.left >= box.left - 0.5 && r.right <= box.right + 0.5
+                && r.top >= box.top - 0.5 && r.bottom <= box.bottom + 0.5);
+        });
+    }
     function putTurnsBack(held) {
         held.forEach(function (h) {
             h[1].forEach(function (v) { if (v[1]) h[0].style.setProperty(v[0], v[1], v[2]); else h[0].style.removeProperty(v[0]); });
@@ -390,8 +406,9 @@
             held.push([e, TURN.map(function (p) { return [p, e.style.getPropertyValue(p), e.style.getPropertyPriority(p)]; })]);
             TURN.forEach(function (p) { e.style.setProperty(p, 'none', 'important'); });
             var r0 = e.getBoundingClientRect();
-            if (Math.abs(r1.left + r1.right - r0.left - r0.right) > 1 || Math.abs(r1.top + r1.bottom - r0.top - r0.bottom) > 1)
-                putTurnsBack([held.pop()]);  // turned about a point off its middle: it moved, so it counts
+            if (Math.abs(r1.left + r1.right - r0.left - r0.right) > 1 || Math.abs(r1.top + r1.bottom - r0.top - r0.bottom) > 1
+                || !onePiece(e))
+                putTurnsBack([held.pop()]);  // turned off its middle, or its content moves on its own: it counts
         });
     }
     // turns-in-place: end
