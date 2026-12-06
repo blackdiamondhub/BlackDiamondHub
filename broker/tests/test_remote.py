@@ -648,6 +648,99 @@ class StoppedStaleManifestTests(TestCase):
             self.load_for(5 * remote.STALE_RETRY, step=remote.STALE_RETRY)
         self.assertEqual(len(self.records(logs)), 5)
 
+    # --- overlaps and resets (review of #525) ---
+
+    def fetches(self):
+        return [c for c in self.app.calls if c[1] == "/_bdh/manifest"]
+
+    def test_an_overlapping_load_does_not_log_the_stop_twice(self):
+        """A second load runs while the first one's slow try is in flight
+        (here: inside it, after the retry interval has passed)."""
+        real_ready, nested = remote._ready, []
+
+        def slow_ready(install, wake):
+            if not nested:
+                nested.append(1)
+                self.now += remote.STALE_RETRY + 1
+                remote._load(set())
+            return real_ready(install, wake)
+
+        with mock.patch("broker.remote._ready", side_effect=slow_ready), \
+                self.assertLogs("broker.remote", level="DEBUG") as logs:
+            remote._load(set())
+            self.load_for(5 * 60)
+        loud = [r for r in self.records(logs) if r.levelno >= logging.INFO]
+        self.assertEqual(len(loud), 1, [r.getMessage() for r in loud])
+
+    def test_seen_up_while_a_stopped_answer_is_in_flight_wins(self):
+        """The app is seen up between the supervisor's "stopped" and its
+        handling: that older answer must not start the minute's backoff."""
+        real_ready = remote._ready
+
+        def raced_ready(install, wake):
+            try:
+                return real_ready(install, wake)
+            except remote._NotRunning:
+                self.running = True
+                lifecycle.seen(self.install)
+                raise
+
+        with mock.patch("broker.remote._ready", side_effect=raced_ready):
+            remote._load(set())
+        self.assertEqual(self.fetches(), [])
+        self.now += remote.STALE_RETRY + 1  # well before a minute
+        remote._load(set())
+        self.assertEqual(len(self.fetches()), 1)
+        self.install.refresh_from_db()
+        self.assertEqual(self.install.manifest_image, self.NEW)
+
+    def test_specs_thrown_away_during_a_load_are_not_cached_by_it(self):
+        def get_app(app_id):
+            remote.installs_changed()  # e.g. another app saved meanwhile
+            return self.view()
+
+        with mock.patch("broker.supervisor.get_app", side_effect=get_app):
+            remote.remote_specs()
+        self.assertIsNone(remote._specs)
+
+    def test_an_unrelated_save_or_verify_keeps_the_stopped_backoff(self):
+        remote._load(set())  # stopped: told once
+        other = mock.Mock(app_id="other", enabled=True)
+        with mock.patch("broker.remote.fetch_manifest", wraps=remote.fetch_manifest) as fetch, \
+                self.assertNoLogs("broker.remote", level="INFO"):
+            self.now += 15
+            remote.installs_changed(instance=other)  # app B saved
+            remote.installs_changed()  # app B verified in the background
+            self.load_for(30)  # still inside the minute
+        self.assertEqual(fetch.call_count, 0)
+
+    def test_a_change_to_the_stopped_app_itself_retries_and_tells_again(self):
+        remote._load(set())
+        self.now += 15
+        remote.installs_changed(instance=self.install)
+        with mock.patch("broker.remote.fetch_manifest", wraps=remote.fetch_manifest) as fetch, \
+                self.assertLogs("broker.remote", level="INFO") as logs:
+            remote._load(set())
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(len(self.records(logs)), 1)
+
+    def test_a_page_visit_that_finds_it_already_up_refreshes_it(self):
+        """The proxy's start check finds it running (started elsewhere): that
+        counts as seeing it up, before the stopped backoff is over."""
+        import asyncio
+
+        remote.remote_specs()  # stopped: cached, backing off
+        self.running = True
+        with mock.patch("broker.supervisor.aactivity", side_effect=self.aactivity), \
+                mock.patch("broker.supervisor.astart", side_effect=AssertionError("restarted")):
+            self.assertTrue(asyncio.run(lifecycle.ensure_running(self.install, hold=5)))
+        remote.remote_specs()  # same instant
+        self.assertEqual(len(self.fetches()), 1)
+        self.assertEqual(remote._installs["cams"].manifest_image, self.NEW)
+
+    async def aactivity(self, app_id):
+        return {"running": self.running}
+
 
 class OriginTests(TestCase):
     def test_origins(self):

@@ -12,6 +12,7 @@ shown in an iframe by the shell page at ``/apps/<app>/<path>``. Paths an app
 returns (images, card links, alert popups) are rewritten onto the hub:
 ``/apps/<app>/_raw/...`` for media, ``/apps/<app>/...`` for pages.
 """
+import itertools
 import json
 import logging
 import threading
@@ -39,7 +40,9 @@ MANIFEST_RETRY = 60.0
 # How often to retry while an app's manifest is missing or an old version's.
 STALE_RETRY = 10.0
 # ... and while that app is stopped (each retry only asks the supervisor; the
-# app is never woken for it). Seeing the app up resets it (app_running).
+# app is never woken for it). A retry interval, not a detection bound: a start
+# the hub doesn't see is noticed on the first load after it (cached specs add
+# up to STALE_RETRY). Seeing the app up (app_running) retries on the next load.
 STOPPED_RETRY = 60.0
 HOOK_TIMEOUT = (2.0, 5.5)
 REMOTE_HOOKS = ("status", "shortcuts", "run_shortcut", "run_action", "stay", "card", "tools", "run_tool",
@@ -884,23 +887,75 @@ def _gate(specs, installs):
 
 _lock = threading.Lock()
 _specs = None
+# Bumped whenever the cached specs are thrown away: a load that started before
+# serves what it read but doesn't cache it.
+_specs_gen = 0
 _installs = {}
-_last_attempt = {}
-# Apps whose stale manifest couldn't be fetched because they are stopped: told
-# once (INFO), then retried quietly every STOPPED_RETRY until they run (#525).
-_stopped = set()
 _signature = None
+_gens = itertools.count(1)
+
+
+@dataclass
+class _Retry:
+    """Per app, while its manifest isn't current: when to try again, and
+    whether the last try found it stopped (told once at INFO, then retried
+    quietly every STOPPED_RETRY until it runs, #525). ``gen`` changes when a
+    newer observation (it's up) supersedes a try in flight."""
+    next_at: float = 0.0
+    stopped: bool = False
+    gen: int = field(default_factory=lambda: next(_gens))
+
+
+_retries = {}
+
+
+def forget_retries():
+    """Tests: start every app's retry afresh."""
+    with _lock:
+        _retries.clear()
 
 
 def app_running(app_id):
     """The hub just saw ``app_id`` up: if its manifest waited for that, fetch
     it on the next load instead of after :data:`STOPPED_RETRY`."""
-    global _specs
+    global _specs, _specs_gen
     with _lock:
-        if app_id in _stopped:
-            _stopped.discard(app_id)
-            _last_attempt.pop(app_id, None)
+        state = _retries.get(app_id)
+        if state is None:
+            return
+        state.gen = next(_gens)  # a "stopped" answer still in flight is out of date
+        if state.stopped:
+            state.stopped = False
+            state.next_at = 0.0
             _specs = None  # reload now, not when the cached specs expire
+            _specs_gen += 1
+
+
+def _reserve(app_id, now):
+    """Claim ``app_id``'s next manifest try if it's due: its gen, or None."""
+    with _lock:
+        state = _retries.setdefault(app_id, _Retry())
+        if now < state.next_at:
+            return None
+        state.next_at = now + (STOPPED_RETRY if state.stopped else STALE_RETRY)
+        return state.gen
+
+
+def _settle(app_id, gen, stopped, now):
+    """Record a try's outcome unless something newer superseded it; True
+    when this is the try that first found the app stopped (log it)."""
+    with _lock:
+        state = _retries.get(app_id)
+        if state is None or state.gen != gen:
+            return False
+        if not stopped:
+            state.stopped = False
+            return False
+        if state.stopped:
+            return False
+        state.stopped = True
+        state.next_at = max(state.next_at, now + STOPPED_RETRY)
+        return True
 
 
 def installs_changed(instance=None, signal=None, **_kwargs):
@@ -910,15 +965,18 @@ def installs_changed(instance=None, signal=None, **_kwargs):
 
     from hub import guest_access
 
-    global _specs
+    global _specs, _specs_gen
     with _lock:
         _specs = None
+        _specs_gen += 1
         _installs.clear()
-        _last_attempt.clear()
-        if instance is None:
-            _stopped.clear()
+        if instance is not None:
+            _retries.pop(instance.app_id, None)  # that app changed: try (and tell) afresh
         else:
-            _stopped.discard(instance.app_id)
+            # Not known which: retry running apps at once, but a stopped app
+            # keeps its backoff (nothing says it changed).
+            for app_id in [a for a, s in _retries.items() if not s.stopped]:
+                del _retries[app_id]
     guest_access.invalidate()
     if instance is not None and signal is post_delete:
         events_bridge.forget(instance.app_id)
@@ -948,34 +1006,32 @@ def _load(local_ids):
         installs[install.app_id] = install
         if not install.manifest_current and install.upstream:
             now = time.monotonic()
-            stopped = install.app_id in _stopped
-            every = STOPPED_RETRY if stopped else STALE_RETRY
-            if now - _last_attempt.get(install.app_id, -every) >= every:
-                _last_attempt[install.app_id] = now
+            gen = _reserve(install.app_id, now)
+            if gen is not None:
                 try:
                     fetch_manifest(install, timeout=HOT_MANIFEST_TIMEOUT, wake=False)
                 except Stale as exc:
                     # Another fetch won: build from what it wrote, not this copy.
                     log.info("%s", exc)
                     install.refresh_from_db()
-                    _stopped.discard(install.app_id)
+                    _settle(install.app_id, gen, False, now)
                 except Stopped as exc:
                     # Not woken for it: say so once, then retry quietly until it runs.
-                    if stopped:
-                        log.debug("%s", exc)
-                    else:
-                        _stopped.add(install.app_id)
+                    if _settle(install.app_id, gen, True, now):
                         log.info("%s: stopped; its manifest is fetched once it runs again", install.app_id)
+                    else:
+                        log.debug("%s", exc)
                 except RemoteError as exc:
-                    _stopped.discard(install.app_id)
+                    _settle(install.app_id, gen, False, now)
                     log.warning("%s", exc)
                 else:
-                    _stopped.discard(install.app_id)
+                    _settle(install.app_id, gen, False, now)
         manifest = install.manifest
         if not install.manifest_current:
             missing = True
         else:
-            _stopped.discard(install.app_id)
+            with _lock:
+                _retries.pop(install.app_id, None)  # a later stale spell starts afresh
         if manifest is None:
             continue
         try:
@@ -1000,6 +1056,7 @@ def remote_specs(local_ids=()):
     global _specs, _signature
     with _lock:
         cached = _specs
+        gen = _specs_gen
     # Re-read every minute too: `broker_refresh` runs in another process.
     # Sooner while an app waits for its manifest, so it shows up within seconds.
     if cached is not None and time.monotonic() - cached[3] < (STALE_RETRY if cached[2] else MANIFEST_RETRY):
@@ -1012,6 +1069,9 @@ def remote_specs(local_ids=()):
         log.debug("remote specs unavailable: %s", exc)
         return _gate(cached[0], cached[1]) if cached else ()
     with _lock:
+        if _specs_gen != gen:
+            # Thrown away while this load ran: serve it, but don't cache it.
+            return _gate(specs, installs)
         _specs = (specs, installs, missing, time.monotonic())
         _signature = signature
         _installs.clear()
