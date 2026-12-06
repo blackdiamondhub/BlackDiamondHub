@@ -4,10 +4,15 @@ check_layout() looks at the page as it is now; check_scrolled() also scrolls
 every scroller (the page and any inner one) to its middle and its end and
 checks again, since a pinned bar or a scroll hint can cover what scrolls under it.
 """
+import re
 from pathlib import Path
 
 JS = (Path(__file__).with_name("phone_layout.js")).read_text()
 KEYS = ("covered", "clipped", "hit", "missing", "cut")
+
+# phone_layout.js's holdTurns()/putTurnsBack() (a text-free box turning in place is measured
+# as laid out; see its section 3), for checks of one hold that share its rule (#528).
+TURNS_IN_PLACE = re.search(r"// turns-in-place: start\r?\n(.*?)// turns-in-place: end", JS, re.S).group(1)
 
 SCROLLERS = """
 const out = [document.scrollingElement];
