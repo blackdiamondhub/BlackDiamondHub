@@ -18,7 +18,7 @@ from django.db import transaction
 from django.utils import timezone
 from packaging.version import InvalidVersion, Version
 
-from . import catalog, contracts, leases, names, remote, supervisor
+from . import catalog, contracts, grants, leases, names, oplog, remote, supervisor, tokens
 from .errors import ServiceError
 from .leases import Busy
 from .models import AppInstall, is_reserved
@@ -129,28 +129,221 @@ def _local_ids():
     return {spec.id for spec in getattr(settings, "HUB_PLUGINS", ())}
 
 
-def _put(install, opt_in=False):
+def _put(install, opt_in=False, expect_image=None, op=None):
     """Send ``install`` to the supervisor as a new install attempt: a finish or a
     manifest fetch still running for an earlier attempt then writes nothing.
 
     The install screen's "show to guests" (``opt_in``) is written in the same
     update as the new attempt, bound to it (R-5); any new attempt drops an
-    earlier attempt's opt-in."""
+    earlier attempt's opt-in. ``expect_image``: the build the install's token
+    was minted for (the supervisor installs exactly it, or refuses)."""
     install.install_attempt = uuid.uuid4()
     install.guest_opt_in = bool(opt_in)
     install.guest_opt_in_attempt = install.install_attempt if opt_in else None
     AppInstall.objects.filter(pk=install.pk).update(
         install_attempt=install.install_attempt, guest_opt_in=install.guest_opt_in,
         guest_opt_in_attempt=install.guest_opt_in_attempt)
-    return _send(install, supervisor.INSTALL)
+    return _send(install, supervisor.INSTALL, expect_image=expect_image, op=op)
 
 
-def _send(install, mode, caps=None):
-    return supervisor.put_app(
-        install.app_id, version=install.version, token=token_for(install), slot=install.slot,
-        network=install.approved_network or "none", allow_lan=install.allow_lan,
-        time_zone=time_zone(strict=True), legacy_time_zone=time_zone(), hub_brand=hub_brand(),
-        mode=mode, auto_update=install.auto_update, caps=caps)
+def hub_builds(install):
+    """Whether the hub drives ``install``'s builds (hub M2): an appliance connector, whose token is paired
+    with one build, so every build change is the hub's (minted first, then asked for by digest) and the
+    supervisor never swaps its build by itself. Every connector, bound or not yet: a binding made between
+    a nightly swap's check and the swap must not find a build the hub never minted for."""
+    return ((install.manifest or {}).get("kind") == "connector"
+            or grants.APPLIANCES_REPORT in (install.requested_permissions or ()))
+
+
+def rollback_paired(install, view):
+    """Whether a rollback of ``install`` changes a hub-paired build at EITHER end (hub M2), so it goes only
+    with an operation id to a supervisor that keeps outcomes (``supervisor._with_op``): the build that
+    runs (:func:`hub_builds`), or the one it restores (``view``'s ``previous_image``), classified only by
+    the catalog entry of that exact digest (``catalog.by_image``): one that asks ``appliances.report`` is
+    a connector. Never by its version: another build of the same version says nothing about this one. A
+    build no entry lists by digest counts as hub-paired (fail closed). An update's or a
+    rebuild's both ends are in :func:`hub_builds` already (the row asks for the target's permissions
+    before its request; a rebuild keeps the version)."""
+    if hub_builds(install):
+        return True
+    prev = (view or {}).get("previous_image") or ""
+    try:
+        entry = catalog.by_image(install.app_id, prev) if prev else None
+    except catalog.CatalogError:
+        entry = None
+    if entry is None:
+        return True
+    return grants.APPLIANCES_REPORT in requested(entry)["permissions"]
+
+
+def _catalog_moved(app_id, exc):
+    """The supervisor refused a build because its catalog names another one than the hub checked
+    (``image_mismatch``; ``digest_changed`` from one before hub M2): read the catalog again, so the next
+    attempt asks for (and mints for) the build listed now. Nothing was installed or started."""
+    if getattr(exc, "kind", "") not in ("image_mismatch", "digest_changed"):
+        return
+    try:
+        catalog.refresh(force=True)
+    except Exception as err:  # noqa: BLE001 - the next page load tries again
+        log.info("%s: catalog not refreshed after %s: %s", app_id, exc.kind, err)
+
+
+def _send(install, mode, caps=None, expect_image=None, rebase=True, op=None):
+    """``install``'s settings (``mode``) to the supervisor. A connector's write always names the build its
+    token was minted for (hub M2: ``tokens.image_of`` of its generation, unless the caller names it), so
+    the supervisor applies a token only with the build it is for. A connector's token write the supervisor
+    refuses (``image_mismatch``: that build isn't the installed or staged one, as after an interrupted
+    update or rollback) re-bases the token on the build that runs (:func:`_rebase_token`) and is sent
+    once more; a refused or unconfirmed pairing is recorded for the admin (``apps.pairing``)."""
+    driven = hub_builds(install)
+    if driven and not expect_image:
+        expect_image = tokens.image_of(install.app_id, install.generation)
+    try:
+        return supervisor.put_app(
+            install.app_id, version=install.version, token=token_for(install), slot=install.slot,
+            network=install.approved_network or "none", allow_lan=install.allow_lan,
+            time_zone=time_zone(strict=True), legacy_time_zone=time_zone(), hub_brand=hub_brand(),
+            mode=mode, auto_update=install.auto_update, caps=caps, expect_image=expect_image or None,
+            generation=install.generation, hub_builds=driven, op=op or supervisor.new_op())
+    except supervisor.Unpaired as exc:
+        _note_pairing(install, str(exc))
+        raise
+    except supervisor.Conflict as exc:
+        if not (driven and rebase and mode == supervisor.SETTINGS and exc.kind == "image_mismatch"):
+            raise
+        if not _rebase_token(install):
+            _note_pairing(install, f"its token is for a build that isn't running; held: {exc}")
+            raise
+        return _send(install, mode, caps, rebase=False)
+
+
+def _note_pairing(install, detail):
+    """Admin-visible (Settings → Apps, the audit log): a connector write the hub didn't send or the
+    supervisor refused because the build and its token couldn't be paired. Once per distinct reason."""
+    from .models import AuditEntry
+
+    detail = str(detail)[:300]
+    last = (AuditEntry.objects.filter(app_id=install.app_id, op="apps.pairing").order_by("-pk")
+            .values_list("detail", flat=True).first())
+    if last != detail:
+        AuditEntry.record(install.app_id, "apps.pairing", False, detail)
+    log.warning("%s: %s", install.app_id, detail)
+
+
+def _rebase_token(install):
+    """A connector's token names a build the supervisor won't run (its write was refused
+    ``image_mismatch``: a crash or a lost reply left A running with B's generation pending, B never went
+    live). Discard that generation and pair the token with what runs (``remote.running_image``): back to
+    the generation minted for it when that is the one the pending change replaces (nothing minted), else
+    one minted for it now, through ``settings_pending``. The row's version follows what runs, in the same
+    transaction (a crash after the row took a new version but before its PUT left it ahead), so the build
+    is admitted again (``bindings.admitted_now``). False (nothing re-paired: held) when what runs can't be
+    told, when an image-changing operation of the app can't be settled yet (``oplog.settle``: a request
+    still on its way could land after the re-pair), or when the token is already for what runs."""
+    from . import oplog
+    from .models import AuditEntry
+
+    # Every operation that could still change the build is settled first: refused, applied, or marked
+    # dead so it is refused if it arrives. Then what runs is what will keep running.
+    if not oplog.settle(install.app_id):
+        return False
+    # Whatever version the hub's row says: a crash after the row took a new version but before its PUT
+    # leaves the row ahead of what runs, and the token and the row must be paired with what runs.
+    live, live_version = remote.running_build(install)
+    if not live:
+        return False
+    with leases.fence():
+        row = _lock_identity(install.pk)
+        _version_follows(row, live_version)
+        repaired = not _same_build(tokens.image_of(row.app_id, row.generation), live)
+        if repaired:
+            held = row.previous_generation if row.settings_pending else None
+            if held and _same_build(tokens.image_of(row.app_id, held), live):
+                tokens.switch_generation(row, held, pending=False)  # the token it runs: nothing to confirm
+            else:
+                tokens.switch_generation(row, tokens.next_generation(row.app_id, row.generation, image=live))
+    install.version = row.version
+    if not repaired:
+        return False
+    tokens.copy_generation(install, row)
+    AuditEntry.record(install.app_id, "apps.token", True, f"token re-paired with the running build {live[-19:]}")
+    return True
+
+
+def _version_follows(row, live_version):
+    """THE live-version reconcile (hub M2), on ``row`` locked by the caller (``_lock_identity``, in its
+    transaction): the row's version becomes the one the supervisor runs, so the build is verified and
+    admitted again (``remote.fetch_manifest``, ``bindings.admitted_now`` read the row's version), and what
+    it asks for becomes that version's (granted permissions narrowed to it). Audited. True when it
+    changed."""
+    from .models import AppInstall, AuditEntry
+
+    was = row.version
+    if not live_version or was == live_version:
+        return False
+    try:
+        asked = requested(catalog.find(row.app_id, live_version))["permissions"]
+    except catalog.CatalogError:
+        asked = list(row.requested_permissions or ())
+    now = timezone.now()
+    granted = list(_grantable(p for p in row.granted_permissions or () if p in asked))
+    AppInstall.objects.filter(pk=row.pk).update(version=live_version, version_changed=now,
+                                                requested_permissions=asked, granted_permissions=granted,
+                                                updated=now)
+    row.version, row.version_changed = live_version, now
+    row.requested_permissions, row.granted_permissions = asked, granted
+    AuditEntry.record(row.app_id, "apps.version", True, f"version {was} → {live_version}: the version that runs")
+    log.info("%s: the hub's record follows the live version %s (was %s)", row.app_id, live_version, was)
+    return True
+
+
+def _installed_version(view):
+    """The version ``view`` (the supervisor's) says is installed, or None while that isn't settled (an
+    install or update still under way, nothing installed yet, no view)."""
+    if not isinstance(view, dict) or view.get("upgrade_stage"):
+        return None
+    return view.get("installed_version") or None
+
+
+def close_applied(app_id, ops=(), view=None, record=None):
+    """THE close of applied image-changing operations (hub M2): ``ops`` (journal operations of ``app_id``
+    the supervisor applied) come off the hub's journal (``broker.oplog``) only in the transaction that
+    puts the app's row on the version installed (:func:`_version_follows`), read from ``view`` (the
+    supervisor's answer after the change) or asked now. So no applied operation is ever off the journal
+    while the row may still name the build it replaced: a restart before the follow finds it there.
+
+    Raises :class:`OutcomeUnknown` (``ops`` stay) when the supervisor can't be asked. Returns None (``ops``
+    stay; the follow after the install, or a later ``oplog.settle``, closes them) while the change is
+    still being installed; else the view. ``record`` (the caller's copy) takes the row's new version."""
+    from .models import PendingOp
+
+    ops = [o for o in ops or () if o]
+    if view is None:
+        try:
+            view = supervisor.get_app(app_id)
+        except supervisor.SupervisorError as exc:
+            raise OutcomeUnknown(f"{app_id}: an applied operation can't be followed yet; what is installed "
+                                 f"can't be told: {exc}") from exc
+    install = record if record is not None and record.pk else AppInstall.objects.filter(app_id=app_id).first()
+    live_version = _installed_version(view)
+    if install is None:  # uninstalled since: nothing to follow
+        PendingOp.objects.filter(app_id=app_id, op__in=ops).delete()
+        return view
+    if not live_version:
+        return None
+    try:
+        with leases.fence():
+            row = _lock_identity(install.pk)
+            _version_follows(row, live_version)
+            if ops:
+                PendingOp.objects.filter(app_id=app_id, op__in=ops).delete()
+    except AppInstall.DoesNotExist:
+        PendingOp.objects.filter(app_id=app_id, op__in=ops).delete()
+        return view
+    if record is not None:
+        for name in ("version", "version_changed", "requested_permissions", "granted_permissions"):
+            setattr(record, name, getattr(row, name))
+    return view
 
 
 def put_settings(install):
@@ -239,6 +432,9 @@ def _load_manifest(install, tries=MANIFEST_TRIES, attempt=None):
                 with leases.fence():  # the manifest is saved on the record
                     supervisor.start(install.app_id, wait=True)
                     remote.fetch_manifest(install, attempt=attempt)
+                # Committed: now the image it was verified against can be admitted (never inside the
+                # fence's transaction: admission takes rules._lock, which comes before any row lock).
+                _admit(install)
                 return VERIFIED
             except remote.Stale as exc:
                 log.info("%s", exc)
@@ -251,6 +447,17 @@ def _load_manifest(install, tries=MANIFEST_TRIES, attempt=None):
     finally:
         remote.installs_changed()
     return PENDING
+
+
+def _admit(install):
+    """Admit the image ``install``'s manifest was just verified against (appliances.bindings). Never
+    fails the operation: until it is admitted the app's appliances aren't read, and the worker retries."""
+    from appliances import bindings
+
+    try:
+        bindings.admit_running(install)
+    except Exception:  # noqa: BLE001
+        log.exception("%s: admitting its running image failed; the hub tries again", install.app_id)
 
 
 def _entry(app_id, version):
@@ -341,17 +548,27 @@ def _install_new(app_id, version, network, allow_lan, permissions, show_to_guest
                                            else _narrow(want["permissions"], permissions)),
             approved_network=approved, allow_lan=bool(allow_lan), approved_companions=want["companions"],
             network=want["network"], lifecycle=entry.get("lifecycle") or "",
-            memory_mb=entry.get("memory_mb") if isinstance(entry.get("memory_mb"), int) else None)
+            memory_mb=entry.get("memory_mb") if isinstance(entry.get("memory_mb"), int) else None,
+            # Staged, not admitted: the image is admitted once a manifest is verified against it
+            # running (appliances.bindings.admit_running).
+            pending_publisher=catalog.publisher_of(entry) or "", pending_image=entry.get("image") or "")
         record.full_clean(exclude=["port"])
         record.save()
     # The delete runs outside the failed block: inside it, the raise would roll it back.
+    op = oplog.begin(app_id, "install", record.pending_image, record.generation)
     try:
         with leases.fence():
-            _put(record, opt_in=show_to_guests)
-    except supervisor.SupervisorError:
+            # Its first generation was minted for pending_image (AppInstall.save): the supervisor
+            # installs exactly that build, or refuses before it creates anything.
+            _put(record, opt_in=show_to_guests, expect_image=record.pending_image, op=op)
+    except supervisor.SupervisorError as exc:
+        if _definitely_not_taken(exc):
+            _off_journal(op, exc)
+        _catalog_moved(app_id, exc)
         with leases.fence():
             record.delete()
         raise
+    # Applied, not followed yet: it stays on the journal until the install is followed (``_finish``).
     return record
 
 
@@ -369,13 +586,34 @@ def _finish(record, timeout, attempt=None):
     guest result (``hub.guest_access.on_manifest``) or None."""
     attempt = attempt or record.install_attempt
     view = wait_installed(record.app_id, timeout)
+    # The install's applied operation comes off the journal only with the row on what is installed
+    # (close_applied); one that can't be settled now stays for the next settle.
+    try:
+        oplog.settle(record.app_id, view=view)
+    except Exception:  # noqa: BLE001 - never fails the install: it stays on the journal
+        log.exception("%s: its operations weren't settled after the install", record.app_id)
     # The supervisor's own view (where the app is, its network and lifecycle):
     # not from the app, so it doesn't wait for the manifest's verification.
     if not _apply_view(record, view, attempt):
         return SUPERSEDED, None
     record.guest_result = None
     state = _load_manifest(record, attempt=attempt)
+    if state == VERIFIED:
+        _reconnect(record)
     return state, getattr(record, "guest_result", None)
+
+
+def _reconnect(record):
+    """A reinstall of the same app from the same verified publisher reads its appliances again.
+    Never fails the install: the worker's housekeeping retries."""
+    from appliances import bindings
+
+    try:
+        fresh = AppInstall.objects.filter(pk=record.pk).first()
+        if fresh is not None:
+            bindings.reconnect_after_install(fresh)
+    except Exception:  # noqa: BLE001
+        log.exception("%s: reconnecting its appliances failed; the hub tries again", record.app_id)
 
 
 def update_to(app_id, version=None, *, approve=False, network=None, allow_lan=None, permissions=None,
@@ -452,6 +690,17 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
                                             if p in want["permissions"])
     # The old manifest stays until the new version's is fetched: clearing it
     # took the app's pages down (404) for the whole update.
+    # Provenance first, committed: a new publisher ends its appliances' connector before the new
+    # image is asked for, so no old binding vouches for it.
+    from appliances import bindings
+
+    bindings.stage_image(record, entry)
+    # The build this attempt runs: a new version's catalog build, or for the same version the build that
+    # runs now (an install never pulls a new build of the version it runs: the supervisor checks it is the
+    # running one). The attempt's one token generation is minted for it, recorded before the request.
+    build = (entry.get("image") or "") if changed else (tokens.build_of(record) or entry.get("image") or "")
+    minted = _mint_for_build(record, build)
+    op = oplog.begin(record.app_id, "update", build, record.generation)
     try:
         with leases.fence():
             # Only the fields an update owns: a stale copy mustn't write back
@@ -464,19 +713,85 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
                 if stored is not None:
                     record.auto_update = stored
             record.save(update_fields=fields)
-            _put(record)
-    except supervisor.SupervisorError:
-        _restore(record, before, reput=False)
+            _put(record, expect_image=build, op=op)
+    except supervisor.SupervisorError as exc:
+        source = _source_stays(exc, op, record.app_id)
+        if source:
+            _undo_mint(record, minted)
+        _catalog_moved(record.app_id, exc)
+        if source:
+            _restore(record, before, reput=False)
         raise
+    # Applied, not followed yet: off the journal once the update is followed (``_finish``).
     if wait:
         try:
             _finish(record, timeout)
-        except InstallFailed:
+        except InstallFailed as exc:
             # The supervisor kept (and restarts) the old version; say so, or
             # the app would look current and never be offered the update again.
-            _restore(record, before, reput=True)
+            if _source_stays(exc, op, record.app_id):
+                _back_on_old_build(record, minted)
+                _restore(record, before, reput=True)
             raise
     return record
+
+
+def _source_stays(exc, op, app_id):
+    """THE decision whether a failed update puts its source back (:func:`_restore`, the only caller is
+    :func:`upgrade`): only on a definite non-application of the new version. A request that raised:
+    :func:`_not_taken` (never sent, a definite refusal, or the supervisor's record of ``op`` says
+    ``refused`` or ``dead``). The wait after an applied request: :class:`InstallFailed`, the supervisor's
+    own state (``failed``: it kept the old version and runs it). ``applied`` (``close_applied`` already
+    put the row on what is installed) or an unknown outcome restores nothing: the row stays as it is and
+    the operation stays on the journal, whose settle puts the row on what runs."""
+    if isinstance(exc, InstallFailed):
+        return True
+    return _not_taken(exc, op, app_id)
+
+
+def _not_taken(exc, op, app_id):
+    """Whether request ``op`` (which raised ``exc``) certainly changed nothing, so what it staged may be
+    undone: :func:`_definitely_not_taken`, or, for an ambiguous answer, the supervisor's own record of the
+    operation says ``refused``, or ``dead`` (never seen, and marked so it never takes effect if it arrives
+    late). ``applied``, ``unknown`` or no record (an older supervisor) is never "not taken"."""
+    if _definitely_not_taken(exc):
+        _off_journal(op, exc)
+        return True
+    return _settled(op, app_id) in ("refused", "dead")
+
+
+def _off_journal(op, exc):
+    """Request ``op`` was certainly not sent (``exc``): off the hub's journal, unless the hub held it back
+    because the supervisor keeps no operation outcomes (:class:`supervisor.OpHeld`, a hub-paired app's
+    image change): that one stays on the journal, holding every re-pair of the app, until a supervisor that
+    keeps outcomes settles it (``oplog.settle``: marked dead) or the hub discards it."""
+    if not isinstance(exc, supervisor.OpHeld):
+        oplog.finish(op)
+
+
+def _settled(op, app_id):
+    """The supervisor's record of operation ``op`` (:func:`supervisor.settle_op`). ``refused`` or ``dead``
+    takes it off the hub's journal (``broker.oplog``); ``applied`` only with the row on what is installed
+    (:func:`close_applied`), and when that can't be read it stays and counts as ``unknown``; anything else
+    leaves it there to be settled before the app's token is re-paired."""
+    outcome = supervisor.settle_op(op, app_id)
+    if outcome == "applied":
+        try:
+            close_applied(app_id, [op])
+        except OutcomeUnknown as exc:
+            log.warning("%s", exc)
+            return "unknown"
+    elif outcome in oplog.FINAL:
+        oplog.finish(op)
+    return outcome
+
+
+def _definitely_not_taken(exc):
+    """Whether a supervisor request that raised ``exc`` certainly changed nothing: never sent, or a
+    definite refusal (:func:`_definite_refusal`). A lost reply, a generic 5xx, a 401/403 or a malformed
+    answer may have been taken: never "not taken" (the pairing it minted stays pending until what runs is
+    known; a token write for a build that doesn't run is refused and re-paired, :func:`_rebase_token`)."""
+    return isinstance(exc, supervisor.NotSent) or _definite_refusal(exc)
 
 
 # What upgrade() changes on the record, put back when the new version fails.
@@ -488,16 +803,25 @@ def _restore(record, before, *, reput):
     log.warning("%s: upgrade to %s failed; staying on %s", record.app_id, record.version, before["version"])
     for name, value in before.items():
         setattr(record, name, value)
+    op = oplog.begin(record.app_id, "restore", "", record.generation) if reput else None
+    reply, applied = None, False
     with leases.fence():
         record.save(update_fields=[*before, "updated"])
         if reput:
             # Point the supervisor back at the version that is still installed,
             # which clears its failed state without pulling anything.
             try:
-                _put(record)
+                reply, applied = _put(record, op=op), True
             except supervisor.SupervisorError as exc:
+                if _definitely_not_taken(exc):
+                    _off_journal(op, exc)
                 log.warning("%s: couldn't point the supervisor back at %s: %s",
                             record.app_id, record.version, exc)
+    if applied:
+        try:  # off the journal only with the row on what is installed (close_applied)
+            close_applied(record.app_id, [op], view=reply if isinstance(reply, dict) else None)
+        except OutcomeUnknown as exc:
+            log.warning("%s", exc)
     remote.installs_changed()
 
 
@@ -612,7 +936,7 @@ def _newer(a, b):
         return a != b
 
 
-def pending_updates(data=None, *, only_auto=False, views=None, builds=True, only=None):
+def pending_updates(data=None, *, only_auto=False, views=None, builds=True, only=None, hub_driven=False):
     """``[(record, entry, kind)]`` for installed container apps with an update.
 
     ``kind`` is ``new_version`` (a newer usable version) or, given the
@@ -620,7 +944,13 @@ def pending_updates(data=None, *, only_auto=False, views=None, builds=True, only
     the version it runs, see :func:`rebuild_offer`). New builds are the
     supervisor's to apply in its nightly window, so ``only_auto`` (the hub's
     own nightly pass) never lists them; an admin's "Update all" does,
-    whatever the app's auto-update setting. `builds=False` leaves them out
+    whatever the app's auto-update setting. The exception (``hub_driven``, the
+    nightly pass): an app whose builds the hub drives (:func:`hub_builds`, and
+    its supervisor says so) is never swapped by the supervisor on its own, so
+    the nightly pass lists its new build when the nightly window would have
+    taken it (not ``manual``, not the build that failed before), and
+    :func:`update_build` mints its token before the container starts.
+    `builds=False` leaves them out
     (the `views` then only say which apps are pinned): given ``views``, an
     app without one is left out (whether it is pinned can't be told).
     ``only`` limits it to those app ids."""
@@ -645,21 +975,42 @@ def pending_updates(data=None, *, only_auto=False, views=None, builds=True, only
             offer = rebuild_offer(record, views.get(record.app_id), data)
             if offer is not None:
                 out.append((record, offer["entry"], NEW_BUILD))
+        elif views is not None and hub_driven and (nightly := _nightly_build(record, view, data)):
+            out.append((record, nightly, NEW_BUILD))
     return out
 
 
-def update_all(*, only_auto=False, timeout=INSTALL_TIMEOUT, views=None, by="", builds=True, only=None):
+def _nightly_build(record, view, data):
+    """The catalog entry of the new build the nightly pass installs for an app whose builds the hub
+    drives, or None: the supervisor says it drives them no more (``hub_builds``), the app is one
+    (:func:`hub_builds`), and the build is one its own nightly window would have taken (offered, not
+    ``manual``, not the build that failed last time)."""
+    if not (isinstance(view, dict) and view.get("hub_builds") and hub_builds(record)):
+        return None
+    offer = rebuild_offer(record, view, data)
+    if offer is None or offer["manual"]:
+        return None
+    failed = (view.get("rebuild_failed") or {}).get("image") or ""
+    if failed and _same_build(failed, offer["entry"].get("image")):
+        return None
+    return offer["entry"]
+
+
+def update_all(*, only_auto=False, timeout=INSTALL_TIMEOUT, views=None, by="", builds=True, only=None,
+               hub_driven=False):
     """Update every app with a newer version (or, with ``views``, a new build)
     that needs no new approval. ``by`` is the admin who asked (audited);
     ``only`` limits it to those app ids (the ones the admin was shown).
-    ``views`` come from :func:`bulk_views`.
+    ``views`` come from :func:`bulk_views`. ``hub_driven`` (the nightly pass): also the new builds
+    of apps whose builds the hub drives (:func:`pending_updates`).
 
     Returns ``{app_id: "updated <v>" | "updated <v> (new build)" | "needs approval"
     | "busy" | "failed: ..."}``; an app that is being installed, updated or
     uninstalled elsewhere is "busy".
     """
     results = {}
-    for record, entry, kind in pending_updates(only_auto=only_auto, views=views, builds=builds, only=only):
+    for record, entry, kind in pending_updates(only_auto=only_auto, views=views, builds=builds, only=only,
+                                               hub_driven=hub_driven):
         try:
             if kind == NEW_BUILD:
                 update_build(record.app_id, timeout=timeout, by=by)
@@ -823,6 +1174,13 @@ def update_build(app_id, *, timeout=INSTALL_TIMEOUT, by="", on_attempt=None):
         from_image = view.get("image") or "?"
         if on_attempt is not None:
             on_attempt({"version": live, "image": want, "failed_before": view.get("rebuild_failed") or {}})
+        # Provenance before the new build is asked for (appliances.bindings.stage_image).
+        from appliances import bindings
+
+        bindings.stage_image(record, offer["entry"])
+        # The attempt's one token generation, minted for the build asked for and recorded before the request.
+        minted = _mint_for_build(record, want)
+        op = oplog.begin(app_id, "rebuild", want, record.generation)
         try:
             with leases.fence():
                 staged = supervisor.put_app(
@@ -830,38 +1188,37 @@ def update_build(app_id, *, timeout=INSTALL_TIMEOUT, by="", on_attempt=None):
                     network=record.approved_network or "none", allow_lan=record.allow_lan,
                     time_zone=time_zone(strict=True), legacy_time_zone=time_zone(), hub_brand=hub_brand(),
                     mode=supervisor.REBUILD, auto_update=record.auto_update, caps=caps,
-                    expect_image=want or None)
-        except supervisor.Conflict as exc:
-            kind = getattr(exc, "kind", "")
-            audit(False, f"{live}: {kind} {exc}")
-            if kind == "needs_approval":
-                cache.set(ASKS_MORE_KEY.format(app_id),
-                          view.get("catalog_image") or want, ASKS_MORE_TTL)
-            elif kind == "digest_changed":
-                # Not retried: the admin reloads, and the page then offers the
-                # newer build (the hub's catalog copy is read again now).
-                try:
-                    catalog.refresh(force=True)
-                except Exception as err:  # noqa: BLE001 - the next page load tries again
-                    log.info("%s: catalog not refreshed after digest_changed: %s", app_id, err)
-            raise RebuildRefused(str(exc), kind) from exc
-        except supervisor.NotSent:
-            raise  # it never reached the supervisor: nothing changed
-        except supervisor.SupervisorUnavailable as exc:
-            # The PUT may have been taken but its answer was lost: the outcome
-            # isn't known (never "not updated"). Only a view that ties a build
-            # to this request (the build it checked) counts; anything else,
-            # including no change yet (the PUT may still be waiting for the
-            # supervisor's lock), stays unconfirmed.
-            staged = _staged_after_lost_reply(app_id, view, want)
-            if staged is None:
-                audit(False, f"{live}: outcome unknown (no reply); was {from_image}")
-                raise OutcomeUnknown(str(exc)) from exc
+                    expect_image=want or None, generation=record.generation, hub_builds=hub_builds(record),
+                    op=op)
         except supervisor.SupervisorError as exc:
-            if getattr(exc, "kind", "") == "catalog_unavailable":
-                audit(False, f"{live}: catalog_unavailable")
-                raise RebuildRefused(str(exc), "catalog_unavailable") from exc
-            raise
+            if _not_taken(exc, op, app_id):
+                _undo_mint(record, minted)
+                if not _definitely_not_taken(exc):
+                    audit(False, f"{live}: not taken ({getattr(exc, 'kind', '') or type(exc).__name__}); "
+                                 f"stays on {from_image}")
+                    raise
+            if isinstance(exc, supervisor.Conflict):
+                _refused_build(app_id, exc, live, view, want, audit)
+            if isinstance(exc, supervisor.NotSent):
+                raise  # it never reached the supervisor: nothing changed
+            if isinstance(exc, supervisor.SupervisorUnavailable):
+                # The PUT may have been taken but its answer was lost: the outcome
+                # isn't known (never "not updated"). Only a view that ties a build
+                # to this request (the build it checked) counts; anything else,
+                # including no change yet (the PUT may still be waiting for the
+                # supervisor's lock), stays unconfirmed.
+                staged = _staged_after_lost_reply(app_id, view, want)
+                if staged is None:
+                    audit(False, f"{live}: outcome unknown (no reply); was {from_image}")
+                    raise OutcomeUnknown(str(exc)) from exc
+            else:
+                if getattr(exc, "kind", "") == "catalog_unavailable":
+                    audit(False, f"{live}: catalog_unavailable")
+                    raise RebuildRefused(str(exc), "catalog_unavailable") from exc
+                raise
+            replied = []  # an outcome inferred from a view: it stays on the journal for oplog.settle
+        else:
+            replied = [op]  # applied: off the journal with the follow below (close_applied)
         target = (staged.get("rebuild_target") or {}).get("image") or ""
         audit(True, f"{live}: started {from_image} -> {target or '(build not reported)'}")
         try:
@@ -877,8 +1234,9 @@ def update_build(app_id, *, timeout=INSTALL_TIMEOUT, by="", on_attempt=None):
                 audit(False, f"{live}: outcome unknown (build not reported)")
                 raise OutcomeUnknown(str(exc)) from exc
             audit(False, f"{live}: failed ({getattr(exc, 'kind', '') or 'error'}) {target}")
-            # Put the hub's settings back on the build that still runs (a
-            # settings sync: the version and the pin stay).
+            # Back on the generation minted for the build that still runs (no mint), then put the hub's
+            # settings back on that build (a settings sync: the version and the pin stay).
+            _back_on_old_build(record, minted)
             try:
                 put_settings(AppInstall.objects.get(pk=record.pk))
             except supervisor.SupervisorError as err:
@@ -887,7 +1245,7 @@ def update_build(app_id, *, timeout=INSTALL_TIMEOUT, by="", on_attempt=None):
         except ServiceError as exc:  # still installing at the deadline
             audit(False, f"{live}: outcome unknown ({exc})")
             raise OutcomeUnknown(str(exc)) from exc
-        _follow_live(record, done)
+        _follow_live(record, done, replied)
         attempt = record.install_attempt
         if _apply_view(record, done, attempt):
             _load_manifest(record, attempt=attempt)
@@ -896,6 +1254,140 @@ def update_build(app_id, *, timeout=INSTALL_TIMEOUT, by="", on_attempt=None):
             raise OutcomeUnknown(f"{app_id}: the supervisor didn't say which build it took")
         audit(True, f"{live}: updated to {done.get('image') or target}")
         return record
+
+
+def _refused_build(app_id, exc, live, view, want, audit):
+    """``update_build``'s answer to a refusal (409) from the supervisor: raises :class:`RebuildRefused`."""
+    kind = getattr(exc, "kind", "")
+    audit(False, f"{live}: {kind} {exc}")
+    if kind == "needs_approval":
+        cache.set(ASKS_MORE_KEY.format(app_id), view.get("catalog_image") or want, ASKS_MORE_TTL)
+    elif kind in ("image_mismatch", "digest_changed"):
+        # Not retried: the admin reloads, and the page then offers the
+        # newer build (the hub's catalog copy is read again now).
+        _catalog_moved(app_id, exc)
+    raise RebuildRefused(str(exc), kind) from exc
+
+
+def rollback(app_id, *, by=""):
+    """Back to ``app_id``'s previous build (and the data snapshot the supervisor took before the update),
+    with the token generation and publisher this install was admitted with for THAT build
+    (:class:`broker.models.AdmittedBuild`, proof of admission): an existing generation, nothing minted or
+    overwritten. With no admission record (a build admitted before the record existed) nothing is
+    substituted: a fresh generation is drawn and the build is admitted only if the catalog lists it, held
+    otherwise ("can't confirm the earlier build"). The generation is written through
+    ``settings_pending`` before the request (so generation → build is on record before the restored
+    container's first broker call), and the supervisor switches the token in the same write as the image,
+    or refuses (``image_mismatch``) when its previous build isn't the one the hub paired. A definite
+    refusal puts the generation back; an ambiguous answer puts it back only when the supervisor's record
+    of the operation (:func:`supervisor.settle_op`) says ``refused`` or ``dead`` (never seen, and refused
+    if it arrives late), finishes on ``applied``, and keeps the pairing otherwise. Raises
+    :class:`supervisor.Unsupported` from a supervisor that can't pair, :class:`RebuildRefused` (``kind``:
+    ``no_previous`` or the supervisor's) or :class:`OutcomeUnknown` (still not known)."""
+    from .models import AdmittedBuild, AuditEntry
+
+    who = f" by {by}" if by else ""
+    if not supervisor.can_pair():
+        raise supervisor.Unsupported("the supervisor can't pair a rollback's build with its token")
+    with leases.held(app_id, "update"):
+        record = AppInstall.objects.get(app_id=app_id)
+        if not record.is_container:
+            raise ServiceError(f"{app_id} isn't a container app")
+        # Every earlier image-changing request of the app is settled first (broker.oplog): one still on
+        # its way could land after the rollback and leave the restored build with the wrong token.
+        if not oplog.settle(app_id):
+            AuditEntry.record(app_id, "apps.rollback", False, f"an earlier request isn't settled yet; held{who}")
+            raise OutcomeUnknown(f"{app_id}: an earlier update's outcome isn't known yet; try again in a moment")
+        view = supervisor.get_app(app_id)
+        prev = view.get("previous_image") or ""
+        if not prev or not view.get("rollback_available"):
+            raise RebuildRefused(f"{app_id} has no previous build to go back to", "no_previous")
+        # Proof of admission, never of issue: the generation and publisher this install ran the build with
+        # when it was admitted (broker.models.AdmittedBuild). A generation minted for an attempt the
+        # supervisor refused, or the publisher the install has now, is never substituted. With no record
+        # the restored build gets a fresh generation and is admitted only through the catalog
+        # (bindings.admit_running holds it otherwise: "can't confirm the earlier build").
+        # Both ends classified (rollback_paired): restoring a connector's build, or leaving one, needs a
+        # supervisor that keeps operation outcomes, whatever the build that runs now is.
+        paired = rollback_paired(record, view)
+        proof = AdmittedBuild.latest(record, prev)
+        gen = proof.generation if proof is not None and proof.generation else None
+        if gen is not None and not tokens.minted_for(record, gen, prev):
+            gen = None
+        publisher = proof.publisher if proof is not None else None
+        with leases.fence():
+            row = _lock_identity(record.pk)
+            before = (row.generation, row.settings_pending, row.previous_generation)
+            staged = None
+            if publisher is not None and not _same_build(row.admitted_image, prev):
+                staged = (row.pending_image, row.pending_publisher)
+                row.pending_image, row.pending_publisher = prev, publisher
+                row.save(update_fields=["pending_image", "pending_publisher", "updated"])
+            if gen is None:
+                gen = tokens.next_generation(row.app_id, row.generation, image=prev)
+            if row.generation != gen:
+                tokens.switch_generation(row, gen, previous=row.generation)
+            else:
+                before = None
+        from_image = view.get("image") or ""
+        tokens.copy_generation(record, row)
+        record.pending_image, record.pending_publisher = row.pending_image, row.pending_publisher
+        op = oplog.begin(app_id, "rollback", prev, gen)
+        try:
+            with leases.fence():
+                done = supervisor.rollback(app_id, expect_image=prev, token=token_for(record), generation=gen,
+                                           op=op, hub_builds=paired)
+        except supervisor.SupervisorError as exc:
+            kind = getattr(exc, "kind", "") or type(exc).__name__
+            if _definitely_not_taken(exc):
+                _off_journal(op, exc)
+                _undo_mint(record, before)
+                _unstage(record, prev, staged)
+                AuditEntry.record(app_id, "apps.rollback", False, f"{prev}: {kind}{who}")
+                if isinstance(exc, supervisor.Conflict):
+                    raise RebuildRefused(str(exc), kind) from exc
+                raise
+            # An ambiguous answer (a lost reply, a 5xx, a malformed body): only the supervisor's record of
+            # THIS operation decides. ``refused``, or ``dead`` (never seen, now refused if it arrives late),
+            # undoes; ``applied`` finishes; anything else keeps the pairing (reconciled later). A read of
+            # what runs proves nothing: a delayed request can still land after it.
+            outcome = _settled(op, app_id)
+            if outcome in ("refused", "dead"):
+                _undo_mint(record, before)
+                _unstage(record, prev, staged)
+                AuditEntry.record(app_id, "apps.rollback", False, f"{prev}: {kind}, {outcome}: not taken{who}")
+                raise
+            done = None
+            if outcome == "applied":  # followed by _settled (close_applied), or still on the journal
+                try:
+                    done = supervisor.get_app(app_id)
+                except supervisor.SupervisorError:
+                    done = None
+            if done is None:
+                AuditEntry.record(app_id, "apps.rollback", False, f"{prev}: outcome {outcome}{who}")
+                raise OutcomeUnknown(str(exc)) from exc
+        # Applied: off the journal only with the row on what is installed (_follow_live → close_applied).
+        unconfirmed = "" if proof is not None else (
+            "; can't confirm the earlier build: held until the catalog lists it")
+        AuditEntry.record(app_id, "apps.rollback", True, f"to {prev} (generation {gen}){who}{unconfirmed}"[:300])
+        _follow_live(record, done, [op])
+        attempt = record.install_attempt
+        if _apply_view(record, done, attempt):
+            _load_manifest(record, attempt=attempt)
+        return record
+
+
+def _unstage(record, image, staged):
+    """A refused rollback: the build it staged for admission is unstaged (only if it is still the one
+    staged)."""
+    if staged is None:
+        return
+    with leases.fence():
+        row = _lock_identity(record.pk)
+        if row is not None and _same_build(row.pending_image, image):
+            row.pending_image, row.pending_publisher = staged
+            row.save(update_fields=["pending_image", "pending_publisher", "updated"])
+            record.pending_image, record.pending_publisher = staged
 
 
 def _build_asks_more(record, live, data):
@@ -956,26 +1448,16 @@ def _staged_after_lost_reply(app_id, before, want):
     return None
 
 
-def _follow_live(record, view):
+def _follow_live(record, view, ops=()):
     """After a new build installed, make the hub's row say the version that
     runs (after a rollback it still says the one rolled back from), before
-    anything reads the manifest against it. Fenced by the app's lease."""
-    live = view.get("installed_version") or ""
-    if not live or live == record.version:
-        return
+    anything reads the manifest against it, and take the request's applied
+    operations ``ops`` off the journal in the same transaction
+    (:func:`close_applied`). Fenced by the app's lease."""
     try:
-        entry = catalog.find(record.app_id, live)
-        asked = requested(entry)["permissions"]
-    except catalog.CatalogError:
-        asked = list(record.requested_permissions or ())
-    record.version_changed = timezone.now()
-    record.version = live
-    record.requested_permissions = asked
-    record.granted_permissions = _grantable(p for p in record.granted_permissions or () if p in asked)
-    with leases.fence():
-        record.save(update_fields=["version", "version_changed", "requested_permissions",
-                                   "granted_permissions", "updated"])
-    log.info("%s: the hub's record follows the live version %s", record.app_id, live)
+        close_applied(record.app_id, ops, view=view, record=record)
+    except OutcomeUnknown as exc:  # only without a view; never here
+        log.warning("%s", exc)
 
 
 def backfill_auto_update(views=None):
@@ -989,17 +1471,36 @@ def backfill_auto_update(views=None):
     if views is None:
         return []
     zone = time_zone(strict=True)
+    pairs = supervisor.can_pair()
     synced = []
     for record in AppInstall.objects.filter(runtime=AppInstall.CONTAINER).order_by("app_id"):
         view = views.get(record.app_id)
         if not view or not view.get("installed_version"):
             continue
+        # A supervisor that pairs builds learns which apps' builds the hub drives (hub M2) here too:
+        # until then it may still swap a connector on its own (admission re-mints for that swap).
+        flag_ok = not pairs or bool(view.get("hub_builds")) == hub_builds(record)
+        # A connector the supervisor holds unpaired (its start gate refused it) is re-paired by this sync.
+        if pairs and hub_builds(record) and view.get("paired") is False:
+            flag_ok = False
+        # A connector whose row isn't on the version that runs (an image change applied while the hub
+        # wasn't following it: a restart before _follow_live) is reconciled even when its token matches:
+        # until then its build can't be verified or admitted, and no appliance call goes to it.
+        drifted = hub_builds(record) and view["installed_version"] != record.version
         if view.get("auto_update") is record.auto_update and (view.get("time_zone") or "") == zone \
-                and not record.settings_pending:
+                and not record.settings_pending and flag_ok and not drifted:
             continue
         try:
             with leases.held(record.app_id, "update"):
                 fresh = AppInstall.objects.get(pk=record.pk)
+                if drifted:
+                    # Settled first (oplog.settle): an operation still on its way could change what runs.
+                    # Then the version (and, when it names another build, the token) follows what runs.
+                    _rebase_token(fresh)
+                    fresh = AppInstall.objects.get(pk=record.pk)
+                    if view.get("auto_update") is fresh.auto_update and (view.get("time_zone") or "") == zone \
+                            and not fresh.settings_pending and flag_ok:
+                        continue
                 if put_settings(fresh) is not None:
                     synced.append(record.app_id)
         except (Busy, AppInstall.DoesNotExist):
@@ -1034,13 +1535,44 @@ class NotEligible(ServiceError):
     """The app may not be removed this way (checked under its lease)."""
 
 
-def uninstall(app_id, purge=False, *, eligible=None):
-    """Remove ``app_id``: the appliances it serves, its container (and with ``purge`` its data) and its record.
+class UninstallStale(ServiceError):
+    """The appliances it reads changed since the uninstall form was shown (or no form token was sent)."""
+
+
+class HistoryDown(ServiceError):
+    """Remove was chosen and the history database didn't answer; nothing changed."""
+
+
+class UninstallFailed(ServiceError):
+    """The app wasn't uninstalled (or it isn't known whether it was) after its appliances were settled:
+    ``appliances`` (keys) are left with no connector. ``waiting``: some removals wait for the worker to
+    learn whether the app is gone."""
+
+    def __init__(self, message, *, appliances, waiting=False):
+        super().__init__(message)
+        self.appliances = appliances
+        self.waiting = waiting
+
+
+KEEP, REMOVE = "keep", "remove"
+EXPECT_ANY = object()  # the CLI: computed under the lease, so whatever is there now
+
+
+def uninstall(app_id, purge=False, *, appliances=KEEP, expect=EXPECT_ANY, eligible=None):
+    """Remove ``app_id``: its container (and with ``purge`` its data) and its record.
+
+    The appliances it reads lose their connector (``appliances="keep"``: readings, history and mapping
+    stay; a reinstall of the same app from the same publisher connects them again), or with
+    ``appliances="remove"`` are deleted with their history, after the record is gone and retried by the
+    worker until done. ``expect`` is ``appliances.bindings.uninstall_token`` as the form showed it; a
+    different or missing one raises :class:`UninstallStale` before anything is touched.
 
     Holds the app's lease, so it can't run while the app is being installed or
     updated (raises :class:`Busy`), and nothing can update it meanwhile.
     ``eligible(record)`` is called under the lease, with the record as it is
     then (or None), before anything is touched; it raises to refuse.
+
+    The result has ``appliances``: ``{"kept": [...], "removed": [...], "still_removing": [...]}`` (keys).
 
     With ``purge`` the connection report's delete is owed from before the
     uninstall's own transaction (its own commit), so a failure after the app
@@ -1051,23 +1583,64 @@ def uninstall(app_id, purge=False, *, eligible=None):
     against the manager (``egress.jobs.settle_requests``). It is confirmed
     (after that transaction has committed) only once the app is certainly gone.
     """
+    from appliances import remove
+    from appliances.models import Appliance
+
+    if appliances not in (KEEP, REMOVE):
+        raise ServiceError("appliances must be keep or remove")
+    from appliances import bindings
+
     with leases.held(app_id, "uninstall"):
         if purge:
             _owe_report_purge(app_id)
         progress = {"removed": False, "maybe": False}
         try:
-            with leases.fence():
+            settled = None
+            first = AppInstall.objects.filter(app_id=app_id).first()
+            # The exclusive history fence of its appliances, around each transaction that changes them
+            # (taken before the hub transaction, released after it commits).
+            keys = list(bindings.bound_to(first).values_list("key", flat=True)) if first is not None else []
+            with bindings.history_fence(keys), leases.fence():
                 record = AppInstall.objects.filter(app_id=app_id).first()  # read under the lease
                 if eligible is not None:
                     eligible(record)
-                result = _uninstall_app(app_id, record, purge, {"deleted": False, "purged_data": False}, progress)
+                if record is not None:
+                    # Committed before anything is deleted: a failure later leaves exactly these appliances
+                    # with no connector (and those to remove prepared: fenced, but nothing is deleted until
+                    # the supervisor confirmed the app is gone).
+                    settled = _prepare_uninstall(app_id, record, appliances, expect)
+            prepared = list((settled or {}).get("marked", []))
+            for attempt in (0, 1):
+                try:
+                    with bindings.history_fence(keys), leases.fence():
+                        record = AppInstall.objects.filter(app_id=app_id).first()
+                        result = _uninstall(app_id, record, purge, appliances, settled=settled, progress=progress)
+                    break
+                except supervisor.SupervisorError as exc:
+                    outcome = _settle_prepared(app_id, prepared, exc) if prepared and not attempt else None
+                    if outcome == GONE:
+                        continue  # the supervisor no longer knows the app: deleting it again finishes it
+                    # Not uninstalled (or not known to be): its appliances were settled before the delete,
+                    # so they are left with no connector: kept, or (prepared, outcome unknown) waiting for
+                    # the worker to learn whether the app is gone. The page says so (UninstallFailed).
+                    left = list((settled or {}).get("kept", [])) + list((settled or {}).get("removed", []))
+                    left += list(Appliance.objects.filter(pk__in=prepared).values_list("key", flat=True))
+                    if left:
+                        raise UninstallFailed(str(exc), appliances=sorted(set(left)),
+                                              waiting=bool(prepared) and outcome != KEPT) from exc
+                    raise
+            marked = result["appliances"].pop("marked", [])
+            if marked:
+                remove.confirm(marked)  # the app is gone: its removals may delete history now
+                removed, pending = remove.finish_pending(pks=marked, force=True)
+                result["appliances"]["removed"], result["appliances"]["still_removing"] = removed, pending
         except BaseException:
             if purge and not progress["removed"] and not progress["maybe"]:
                 _withdraw_report_purge(app_id)
             raise
         if purge:
             result["report_pending"] = not _clear_report(app_id)
-        return result
+    return result
 
 
 def _owe_report_purge(app_id):
@@ -1117,34 +1690,136 @@ def delete_ambiguous(exc):
     return True
 
 
-def _uninstall_app(app_id, record, purge, result, progress=None):
+GONE, KEPT, WAITING = "gone", "kept", "waiting"
+
+
+def _settle_prepared(app_id, pks, exc):
+    """Deleting the app failed with ``exc`` after its appliances' removal was prepared. Definitely not
+    applied (or no app manager to ask): cancel them, they stay with no connector (KEPT). Otherwise ask
+    the supervisor once: it doesn't know the app (the delete happened): GONE (carry on); it still has
+    it: KEPT; no answer leaves them prepared, WAITING (the worker decides later:
+    ``appliances.remove.resolve_prepared``)."""
     from appliances import remove
 
-    if record is not None:
-        try:  # first: if history can't be cleared, nothing else is touched
-            remove.remove_all(record)
-        except Exception as exc:  # noqa: BLE001 - usually the history database being unreachable
-            raise ServiceError(f"couldn't remove its appliances ({exc}); nothing was uninstalled") from exc
+    if isinstance(exc, (supervisor.NotSent, supervisor.SupervisorDisabled)) or _definite_refusal(exc):
+        remove.cancel_prepared(pks)
+        return KEPT
+    try:
+        supervisor.get_app(app_id)
+    except supervisor.NotFound as again:
+        if again.app_gone(app_id):
+            return GONE
+        # A 404 that doesn't name the app (an older supervisor, a missing route): unconfirmed. Kept.
+        log.warning("%s: uninstall outcome unconfirmed (%s); its appliances are kept", app_id, again)
+        remove.cancel_prepared(pks)
+        return KEPT
+    except supervisor.SupervisorError as again:
+        log.warning("%s: uninstall outcome unknown (%s); its appliance removals wait", app_id, again)
+        return WAITING
+    remove.cancel_prepared(pks)
+    return KEPT
+
+
+def _settle_appliances(app_id, record, appliances, expect):
+    """Before anything is deleted: check the form's token against the appliances ``record`` reads now,
+    and persist what happens to exactly those (Remove: marked for removal, connector ended; Keep:
+    connector ended), in one transaction, locking the install, then the appliances in pk order, then
+    their bindings. Returns ``(summary, marked appliance pks)``."""
+    from appliances import bindings, rules
+    from appliances import remove as appliance_remove
+    from appliances.models import Appliance
+
+    summary = {"kept": [], "removed": [], "still_removing": []}
+    marked = []
+    with rules._lock, transaction.atomic():
+        AppInstall.objects.select_for_update().filter(pk=record.pk).first()
+        ids = list(bindings.Binding.objects.filter(install_id=record.pk, until__isnull=True)
+                   .order_by("appliance_id").values_list("appliance_id", flat=True))
+        list(Appliance.objects.select_for_update().filter(pk__in=ids).order_by("pk").values_list("pk", flat=True))
+        # Every target's binding before any mapping, incident or delivery work (one appliance's
+        # unbind touches those; the next one's binding lock must not come after them).
+        list(bindings.Binding.objects.select_for_update().filter(appliance_id__in=ids, until__isnull=True)
+             .order_by("pk").values_list("pk", flat=True))
+        rows, token = bindings.uninstall_snapshot(record)
+        if expect is not EXPECT_ANY and (not expect or expect != token):
+            raise UninstallStale(f"{app_id}: its appliances changed since the page was shown")
+        if appliances == REMOVE:
+            for pk, key, _name in sorted(rows):
+                a = Appliance.objects.get(pk=pk)
+                # Prepared only: confirmed (history may go) once the app is gone (uninstall()).
+                appliance_remove.mark(a, reason=bindings.Binding.UNINSTALL, confirmed=False)
+                marked.append(pk)
+                summary["removed"].append(key)
+        else:
+            summary["kept"] = [a.key for a in bindings.unbind_all(record, bindings.Binding.UNINSTALL)]
+    return summary, marked
+
+
+def _prepare_uninstall(app_id, record, appliances, expect):
+    from appliances import bindings
+    from appliances import remove as appliance_remove
+
+    if appliances == REMOVE and bindings.bound_to(record).exists():
+        try:  # first: if history can't be cleared, nothing is touched
+            appliance_remove.store.ping()
+        except Exception as exc:  # noqa: BLE001
+            raise HistoryDown(f"{app_id}: the history database didn't answer ({exc})") from exc
+    summary, marked = _settle_appliances(app_id, record, appliances, expect)
+    if marked:
+        summary["marked"] = marked
+        summary["removed"] = []
+    return summary
+
+
+def _uninstall(app_id, record, purge, appliances=KEEP, expect=EXPECT_ANY, settled=None, progress=None):
+    result = {"deleted": False, "purged_data": False}
+    if record is not None and settled is None:
+        settled = _prepare_uninstall(app_id, record, appliances, expect)
+    summary = settled or {"kept": [], "removed": [], "still_removing": []}
     if record is None or record.is_container:
         # With no record it may still be a container the supervisor knows of.
         try:
             result = supervisor.delete_app(app_id, purge_data=purge)
             if progress is not None:
                 progress["removed"] = True  # from here the app is gone, whatever fails next
-        except (supervisor.NotFound, supervisor.SupervisorDisabled):
+        except supervisor.NotFound as exc:
+            # Only the configured supervisor saying it doesn't know THIS app means it is gone; any other
+            # 404 (an older supervisor, a missing route) confirms nothing, so nothing local is deleted.
+            if not exc.app_gone(app_id):
+                raise
             if record is None:
                 raise ServiceError(f"{app_id} isn't installed") from None
+            if progress is not None:
+                progress["removed"] = True  # the supervisor no longer has it
+        except supervisor.SupervisorDisabled:
+            if record is None:
+                raise ServiceError(f"{app_id} isn't installed") from None
+            raise  # no app manager to ask: the container may still run, so nothing local is deleted
         except BaseException as exc:
             if progress is not None and delete_ambiguous(exc):
                 progress["maybe"] = True  # it may have acted: the purge request stays
             raise
     if record is not None:
-        from hub import guest_access
-
-        with transaction.atomic():
-            guest_access.on_uninstall(app_id)
-            record.delete()
+        finish_local_uninstall(record)
+    result = dict(result or {})
+    result["appliances"] = summary
     return result
+
+def finish_local_uninstall(record):
+    """The hub's half of an uninstall, once the app manager confirmed the app is gone (or it never had a
+    container): the install's connections end (a Keep for whatever is left), its guest access and
+    credential reservations go, and its row. One transaction. The caller holds the app's lease, the
+    history fence of its bound appliances and ``leases.fence()``."""
+    from appliances import bindings
+    from hub import guest_access
+
+    with transaction.atomic():
+        # Anything connected meanwhile can't be (adding and connecting take this app's lease); a
+        # Keep for whatever is left is the safe default.
+        bindings.unbind_all(record, bindings.Binding.UNINSTALL)
+        guest_access.on_uninstall(record.app_id)
+        bindings.release(record)
+        record.delete()  # its credential generations stay issued: a reinstall draws a new one
 
 
 TOKEN_RESENDS = 3
@@ -1433,8 +2108,14 @@ def rotate_token(app_id):
     with leases.held(app_id, "token"):
         record = AppInstall.objects.get(app_id=app_id)
         if not record.is_container:
-            record.generation += 1
-            record.save(update_fields=["generation", "updated"])
+            with leases.fence():
+                # The row lock serialises this writer of the row; the draw is recorded as issued. The app's
+                # bindings are locked too: the token is part of its approved identity (lock_identity).
+                record = _lock_identity(record.pk)
+                old, new = tokens.rotate(record)
+                # No container to confirm it. A change already pending stays pending, still accepting the
+                # token the app runs (the previous one); otherwise the new one stands at once.
+                tokens.switch_generation(record, new, pending=record.settings_pending)
             return record
         if record.settings_pending:
             raise TokenChangePending(_token_pending_note(app_id))
@@ -1444,10 +2125,10 @@ def rotate_token(app_id):
                                          "the token wasn't changed")
         if caps != supervisor.NEW:
             raise supervisor.SupervisorUnavailable("the supervisor can't be asked; the token wasn't changed")
-        old = record.generation
-        record.generation, record.settings_pending, record.previous_generation = old + 1, True, old
         with leases.fence():
-            record.save(update_fields=["generation", "settings_pending", "previous_generation", "updated"])
+            record = _lock_identity(record.pk)
+            old, new = tokens.rotate(record)
+            tokens.switch_generation(record, new)
         try:
             _send(record, supervisor.SETTINGS, caps)
         except supervisor.SupervisorError as exc:
@@ -1475,10 +2156,72 @@ def rotate_token(app_id):
 
 
 def _put_back_generation(record, old):
-    """Never applied: the previous token is the token again, the new one retired."""
-    record.generation, record.settings_pending, record.previous_generation = old, False, None
+    """Never applied: the previous token is the token again. The new one was recorded as issued when
+    drawn, so it is never given out again."""
     with leases.fence():
-        record.save(update_fields=["generation", "settings_pending", "previous_generation", "updated"])
+        row = _lock_identity(record.pk)
+        tokens.switch_generation(row, old, pending=False)
+    tokens.copy_generation(record, row)
+
+
+def _mint_for_build(record, image):
+    """Before an update or a rebuild asks the supervisor for build ``image``: the attempt's one token
+    generation, minted for that build and recorded (generation → build) BEFORE the request, so the new
+    container never makes a broker call with a token the hub can't tie to its build. Written through
+    ``settings_pending`` (``tokens.switch_generation``): the token the app runs now stays accepted for
+    calls until it is seen using the new one. Returns what to put back to when the request definitely
+    wasn't taken (:func:`_undo_mint`), or None when nothing was minted (no image named, or the token was
+    minted for that build already: a retry of the same build mints nothing more)."""
+    if not image or not record.is_container:
+        return None
+    with leases.fence():
+        row = _lock_identity(record.pk)
+        if tokens.minted_for(row, row.generation, image):
+            return None
+        before = (row.generation, row.settings_pending, row.previous_generation)
+        tokens.switch_generation(row, tokens.next_generation(row.app_id, row.generation, image=image))
+    tokens.copy_generation(record, row)
+    return before
+
+
+def _undo_mint(record, before):
+    """The request for the new build definitely wasn't taken: back on the token the app runs, exactly as
+    before (an existing generation: nothing minted or overwritten)."""
+    if before is None:
+        return
+    gen, pending, previous = before
+    with leases.fence():
+        row = _lock_identity(record.pk)
+        if pending:
+            tokens.switch_generation(row, gen, previous=previous)
+        else:
+            tokens.switch_generation(row, gen, pending=False)
+    tokens.copy_generation(record, row)
+
+
+def _back_on_old_build(record, before):
+    """The new build failed and the old one runs on: rebind to the generation minted for it (an existing
+    one: nothing minted), through ``settings_pending``, so the settings put back carry its token. The
+    new build's token stays accepted for calls until the old one is seen in use (the supervisor may have
+    handed it over), but no write signed with it commits: it was minted for the build that failed."""
+    if before is None:
+        return
+    gen, _pending, _previous = before
+    with leases.fence():
+        row = _lock_identity(record.pk)
+        tokens.switch_generation(row, gen, previous=row.generation)
+    tokens.copy_generation(record, row)
+
+
+def _lock_identity(pk):
+    """Lock install ``pk``, then its active appliance bindings, before its token changes: the token is part
+    of the identity a connector's answers are committed against (``appliances.bindings.lock_identity``)."""
+    from appliances.bindings import lock_identity
+
+    row = lock_identity(pk)
+    if row is None:
+        raise AppInstall.DoesNotExist(f"install {pk} is gone")
+    return row
 
 
 def set_auto_update(app_id, on, *, by=""):

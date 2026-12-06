@@ -1,9 +1,12 @@
 """Shared fixtures for the broker tests."""
 import copy
+import itertools
+from unittest.mock import patch
 
 from broker import events_bridge, lifecycle, remote, visitor
 from broker.models import AppInstall
 from broker.ratelimit import limiter
+from broker import tokens
 from broker.tokens import token_for
 
 MANIFEST = {
@@ -27,6 +30,19 @@ MANIFEST = {
     "provides": [],
     "permissions": ["ha.read:sensor.*", "ha.call:light.turn_on", "alerts", "events.subscribe:ha/state/sensor/#"],
 }
+
+
+def G(n):
+    """The n-th generation drawn under :func:sequential_generations (1-based)."""
+    return tokens.GENERATION_MIN + n - 1
+
+
+def sequential_generations(test):
+    """Token generations drawn in order (G(1), G(2), ...) instead of at random, for the rest of `test`."""
+    counter = itertools.count()
+    patcher = patch.object(tokens, "randbelow", lambda bound: next(counter))
+    patcher.start()
+    test.addCleanup(patcher.stop)
 
 
 def save_all(install):
@@ -69,6 +85,19 @@ def open_to_guests(test, *app_ids):
 TEST_IMAGE = "img-test"
 
 
+def admit(record, image, **fields):
+    """For suites about something else: the hub admitted ``image`` for ``record`` (with ``fields``), as
+    an install made for that build is: the generations it holds are minted for ``image`` (a token
+    identifies one build, ``tokens.minted_for``). Returns the refreshed row."""
+    from broker.models import AppInstall, IssuedGeneration
+
+    AppInstall.objects.filter(pk=record.pk).update(admitted_image=image, **fields)
+    record.refresh_from_db()
+    for g in {record.generation, record.previous_generation} - {None, 0}:
+        IssuedGeneration.objects.update_or_create(app_id=record.app_id, generation=g, defaults={"image": image})
+    return record
+
+
 def supervisor_runs_installs(test):
     """For suites about something else: the supervisor is up and runs each
     enabled catalog install at its version, from the image its manifest was
@@ -103,6 +132,7 @@ def reset_broker():
 
     supervisor.forget_capabilities()
     remote.installs_changed()
+    remote.forget_retries()
     lifecycle.reset()
     events_bridge.reset()
     limiter.reset()

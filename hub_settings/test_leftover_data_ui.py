@@ -341,7 +341,8 @@ class LeftoverDataUiTest(SeleniumTestCase):
             "return getComputedStyle(arguments[0].querySelector('.lbl')).textAlign", self.button("shuttle")), "center")
 
     def test_no_gap_before_the_full_stop_after_a_link(self):
-        # UX 4: "...check again." - the link has no side padding, so the stop sits against it.
+        # UX 4: "...check again." - the link has no side padding, so the stop sits against it; its touch
+        # target is a 48x48 ::after overlay, which doesn't grow the line.
         self.outcomes = ["unknown"]
         self.open()
         self.hold_through(self.button())
@@ -350,12 +351,38 @@ class LeftoverDataUiTest(SeleniumTestCase):
             const t = a.nextSibling, r = document.createRange();
             r.setStart(t, 0); r.setEnd(t, 1);
             return [t.textContent[0], r.getBoundingClientRect().left - a.getBoundingClientRect().right,
-                    getComputedStyle(a).paddingTop];
+                    getComputedStyle(a, '::after').height, getComputedStyle(a).paddingTop];
         """)
         self.assertEqual(gap[0], ".")
         self.assertLess(abs(gap[1]), 1, gap)
-        self.assertEqual(gap[2], "12px")  # the tall touch target stays
+        self.assertEqual(gap[2], "48px")  # the tall touch target stays
+        self.assertEqual(gap[3], "0px")  # ...without padding that grows the line
 
+    def test_the_link_hit_area_is_48px_and_the_line_is_no_taller(self):
+        # A message link (a.ap-msg-link) is a 48x48 touch target through an ::after overlay, so the
+        # line it sits in is exactly as tall as the same line with plain text in its place.
+        self.outcomes = ["unknown"]
+        self.open()
+        self.hold_through(self.button())
+        got = self.browser.execute_script("""
+            const a = document.querySelector('#ap-leftover-msg a.ap-msg-link');
+            a.scrollIntoView({block: 'center'});
+            const r = a.getBoundingClientRect(), cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+            const w = Math.max(r.width, 48) / 2 - 1, hits = [];
+            for (const [dx, dy] of [[0, -23], [0, 23], [-w, 0], [w, 0]]) {
+                const e = document.elementFromPoint(cx + dx, cy + dy);
+                hits.push(e === a || a.contains(e));
+            }
+            const p = a.parentElement, withLink = p.getBoundingClientRect().height;
+            const s = document.createElement('span');
+            s.textContent = a.textContent;
+            a.replaceWith(s);
+            const plain = p.getBoundingClientRect().height;
+            s.replaceWith(a);
+            return {hits: hits, withLink: withLink, plain: plain};
+        """)
+        self.assertEqual(got["hits"], [True] * 4, got)
+        self.assertEqual(got["withLink"], got["plain"], got)
 
 # How far the page (or the box it scrolls in) is scrolled.
 SCROLLED = "return Math.max(scrollY, ...[...document.querySelectorAll('*')].map(e => e.scrollTop))"

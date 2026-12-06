@@ -239,6 +239,16 @@
         return el.tagName === 'LABEL' && !!el.control && (el.control === hit || el.control.contains(hit));
     }
 
+    // The check reads the page; it never moves it. Every scroll position (the window's and each
+    // scroller's) is the same afterwards, or the check fails: a caller that measured a control
+    // before the check presses it where it was (test_holds_ui).
+    function scrollState() {
+        return [Math.round(scrollX), Math.round(scrollY)].concat(boxes().map(function (e, i) {
+            return Math.round(e.scrollTop) || Math.round(e.scrollLeft) ? i + ':' + Math.round(e.scrollLeft) + ',' + Math.round(e.scrollTop) : '';
+        }).filter(Boolean)).join(' ');
+    }
+    var startState = scrollState();
+
     // 0. What the page must show.
     var missing = (expect || []).filter(function (sel) {
         return !Array.prototype.some.call(document.querySelectorAll(sel), reachable);
@@ -332,6 +342,24 @@
         Array.prototype.forEach.call(el.labels || [], function (l) {
             if (styled(l)) boxes.push(l.getBoundingClientRect());
         });
+        // A ::after hit area (absolutely positioned, as a.ap-msg-link does)
+        // widens the tap box without growing the line. It is measured by
+        // hit-testing, not by reading the CSS: points 23 px above, below,
+        // left and right of the control's centre must all land on it. Measured where it paints
+        // (atReach puts every scroll position back: the check never moves the page).
+        var pa = getComputedStyle(el, '::after');
+        if (!boxes.some(function (b) { return b.width >= MIN - 0.5 && b.height >= MIN - 0.5; })
+                && pa.content && pa.content !== 'none' && pa.position === 'absolute') {
+            var ok = atReach(el, function () {
+                var c = el.getBoundingClientRect(), cx = (c.left + c.right) / 2, cy = (c.top + c.bottom) / 2;
+                var d = MIN / 2 - 1, hw = Math.max(c.width / 2 - 1, d);
+                return [[cx - hw, cy], [cx + hw, cy], [cx, cy - d], [cx, cy + d]].every(function (p) {
+                    var h = document.elementFromPoint(p[0], p[1]);
+                    return !!h && (h === el || el.contains(h));
+                });
+            }, true);
+            if (ok === true) { var c = el.getBoundingClientRect(); boxes.push({ width: Math.max(c.width, MIN), height: MIN }); }
+        }
         if (boxes.some(function (b) { return b.width >= MIN - 0.5 && b.height >= MIN - 0.5; })) return;
         if (el.tagName === 'A' && getComputedStyle(el).display === 'inline' && el.parentElement
             && Array.prototype.some.call(el.parentElement.childNodes, function (c) { return c.nodeType === 3 && /\S/.test(c.nodeValue); })) return;
@@ -340,6 +368,78 @@
 
     // 3. Hold text is never cut: a hold's label and second line wrap, they never
     //    end in "..." or run out of the button.
+    //    Everything in the label is measured where it paints, with one exception: a
+    //    text-free box turning in place. The pending spinner (#528) caught between 0
+    //    and 90 degrees sticks out of the label as a turned box, which counts in
+    //    scrollWidth/scrollHeight and in the label's range rects, though it moves no
+    //    text and paints inside its own circle. holdTurns() holds off the turn
+    //    (inline !important beats a running animation) only for a descendant that
+    //    - has no text: no DOM text and no ::before/::after content, its own or inside;
+    //    - has no translate or scale, and a transform that is a pure 2D rotation
+    //      (no translation, scale, skew, flip or 3D) and/or a plain `rotate` angle;
+    //    - keeps its centre with the turn held off, so it turns about its middle;
+    //    - turns as one piece: nothing inside it has a transform, translate, rotate or
+    //      scale of its own or is positioned, and all of it lies within its own box,
+    //      so the turn can only swing its content within its own circle, never off
+    //      somewhere a child's offset would carry it.
+    //    A moved or scaled icon, generated text, an off-centre turn, a turned box
+    //    whose content is moved or sticks out, and turned text all still count.
+    //    putTurnsBack() restores the inline styles, also when the measuring throws
+    //    (the shared text is also used by test_holds_ui.py).
+    // turns-in-place: start
+    function pseudoText(e) {
+        return [e].concat(Array.prototype.slice.call(e.querySelectorAll('*'))).some(function (n) {
+            return ['::before', '::after'].some(function (p) {
+                return !/^(none|normal|""|'')$/.test(getComputedStyle(n, p).content);
+            });
+        });
+    }
+    function turnsInPlace(e) {
+        var s = getComputedStyle(e), t = null;
+        if ((s.translate && s.translate !== 'none') || (s.scale && s.scale !== 'none')) return false;
+        var turned = s.rotate && s.rotate !== 'none';
+        if (turned && !/^-?[\d.]+(e-?\d+)?deg$/.test(s.rotate)) return false;
+        if (s.transform !== 'none') {
+            var m = /^matrix\(([^)]*)\)$/.exec(s.transform);
+            if (!m) return false;
+            t = m[1].split(',').map(parseFloat);
+            var ok = function (v, want) { return Math.abs(v - want) < 1e-3; };
+            if (!(ok(t[0] * t[0] + t[1] * t[1], 1) && ok(t[2] * t[2] + t[3] * t[3], 1) && ok(t[0] * t[2] + t[1] * t[3], 0)
+                && ok(t[0] * t[3] - t[1] * t[2], 1) && Math.abs(t[4]) < 0.01 && Math.abs(t[5]) < 0.01)) return false;
+        }
+        return !!t || turned;
+    }
+    var TURN = ['transform', 'rotate'], MOVES = ['transform', 'translate', 'rotate', 'scale'];
+    function onePiece(e) {
+        // Measured with e's own turn held off.
+        var box = e.getBoundingClientRect();
+        return Array.prototype.every.call(e.querySelectorAll('*'), function (d) {
+            var s = getComputedStyle(d);
+            if (s.position !== 'static' || MOVES.some(function (p) { return s[p] && s[p] !== 'none'; })) return false;
+            var r = d.getBoundingClientRect();
+            return (!r.width && !r.height) || (r.left >= box.left - 0.5 && r.right <= box.right + 0.5
+                && r.top >= box.top - 0.5 && r.bottom <= box.bottom + 0.5);
+        });
+    }
+    function putTurnsBack(held) {
+        held.forEach(function (h) {
+            h[1].forEach(function (v) { if (v[1]) h[0].style.setProperty(v[0], v[1], v[2]); else h[0].style.removeProperty(v[0]); });
+        });
+        held.length = 0;
+    }
+    function holdTurns(root, held) {
+        Array.prototype.forEach.call(root.querySelectorAll('*'), function (e) {
+            if (/\S/.test(e.textContent) || pseudoText(e) || !turnsInPlace(e)) return;
+            var r1 = e.getBoundingClientRect();
+            held.push([e, TURN.map(function (p) { return [p, e.style.getPropertyValue(p), e.style.getPropertyPriority(p)]; })]);
+            TURN.forEach(function (p) { e.style.setProperty(p, 'none', 'important'); });
+            var r0 = e.getBoundingClientRect();
+            if (Math.abs(r1.left + r1.right - r0.left - r0.right) > 1 || Math.abs(r1.top + r1.bottom - r0.top - r0.bottom) > 1
+                || !onePiece(e))
+                putTurnsBack([held.pop()]);  // turned off its middle, or its content moves on its own: it counts
+        });
+    }
+    // turns-in-place: end
     var holdCut = [];
     Array.prototype.forEach.call(document.querySelectorAll('[data-bdh-hold], .bdh-hold'), function (b) {
         if (!reachable(b)) return;
@@ -349,16 +449,21 @@
             var bb = b.getBoundingClientRect();
             Array.prototype.forEach.call(b.querySelectorAll('.lbl, .sub'), function (s) {
                 if (!/\S/.test(s.textContent) || !now(s)) return;
-                var why = null;
-                if (s.scrollWidth > s.clientWidth + 1 || s.scrollHeight > s.clientHeight + 1) why = 'overflows its box';
-                else {
-                    range.selectNodeContents(s);
-                    var box = cut(paintable(s, false), { left: bb.left, top: bb.top, right: bb.right, bottom: bb.bottom });
-                    Array.prototype.some.call(range.getClientRects(), function (r) {
-                        if (r.width < 1) return false;
-                        if (r.left < box.left - 1 || r.right > box.right + 1 || r.top < box.top - 1 || r.bottom > box.bottom + 1) { why = 'runs out of the button'; return true; }
-                        return false;
-                    });
+                var why = null, held = [];
+                try {
+                    holdTurns(s, held);
+                    if (s.scrollWidth > s.clientWidth + 1 || s.scrollHeight > s.clientHeight + 1) why = 'overflows its box';
+                    else {
+                        range.selectNodeContents(s);
+                        var box = cut(paintable(s, false), { left: bb.left, top: bb.top, right: bb.right, bottom: bb.bottom });
+                        Array.prototype.some.call(range.getClientRects(), function (r) {
+                            if (r.width < 1) return false;
+                            if (r.left < box.left - 1 || r.right > box.right + 1 || r.top < box.top - 1 || r.bottom > box.bottom + 1) { why = 'runs out of the button'; return true; }
+                            return false;
+                        });
+                    }
+                } finally {
+                    putTurnsBack(held);
                 }
                 if (why) holdCut.push(name(b) + ' ' + (s.classList.contains('sub') ? 'second line' : 'label') + ' ' + why);
             });
@@ -368,7 +473,7 @@
     // 4. Each control takes the tap. Pinned ones are tried where they are; the
     //    rest scrolled to the middle of the screen. (Scroll positions are put back.)
     var sx = scrollX, sy = scrollY, inner = [];
-    boxes().forEach(function (e) { if (e.scrollTop) inner.push([e, e.scrollTop]); });
+    boxes().forEach(function (e) { if (e.scrollTop || e.scrollLeft) inner.push([e, e.scrollTop, e.scrollLeft]); });
     function tap(el) {
         var r = el.getBoundingClientRect();
         var x = Math.min(Math.max(r.left + r.width / 2, 1), vw - 1), y = r.top + r.height / 2;
@@ -383,9 +488,11 @@
         el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
         tap(el);
     });
-    boxes().forEach(function (e) { if (e.scrollTop) e.scrollTop = 0; });
-    inner.forEach(function (p) { p[0].scrollTop = p[1]; });
+    boxes().forEach(function (e) { if (e.scrollTop) e.scrollTop = 0; if (e.scrollLeft) e.scrollLeft = 0; });
+    inner.forEach(function (p) { p[0].scrollTop = p[1]; p[0].scrollLeft = p[2]; });
     scrollTo({ left: sx, top: sy, behavior: 'instant' });
 
+    var endState = scrollState();
+    if (endState !== startState) throw new Error('phone_layout moved the page: ' + startState + ' -> ' + endState);
     return { covered: covered, clipped: clipped, hit: hit, missing: missing, cut: holdCut, small: small, controls: all.length };
 }

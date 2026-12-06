@@ -11,12 +11,13 @@ from unittest.mock import patch
 from django.contrib.auth import get_user_model
 from django.test import tag
 from django.urls import reverse
+from selenium.common.exceptions import JavascriptException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
 from broker.models import AppInstall
 from broker.tests.base import make_install, manifest, reset_broker
-from tests.phone_layout import check_layout, check_scrolled, problems, wait_for_scroll_hints
+from tests.phone_layout import JS, check_layout, check_scrolled, problems, wait_for_scroll_hints
 from tests.selenium_helpers import SeleniumTestCase, login_via_browser, wait_for_paint
 
 PHONE = (390, 844)
@@ -538,6 +539,118 @@ class LayoutCheckerTest(SeleniumTestCase):
             " document.querySelector('#wraps .sub').getBoundingClientRect().top -"
             " document.querySelector('#wraps .lbl').getBoundingClientRect().bottom"), -1, "#wraps should wrap")
 
+    HOLD_528 = ('<button id="{id}" class="bdh-hold" data-bdh-hold style="position:absolute;top:{top}px;left:{left}px;'
+                'width:220px;min-height:48px;padding:6px 16px;overflow:hidden;display:flex;align-items:center;'
+                'font-size:17px;line-height:1.2"><span class="lbl" style="display:block;{lbl}">{ico}{text}</span></button>')
+    ICO_528 = ('<svg class="ico" viewBox="0 0 24 24" style="display:inline-block;width:1em;height:1em;'
+               'vertical-align:-.14em;margin-right:.35em;{turn}"><circle cx="12" cy="12" r="9"/></svg>')
+    GEN_528 = ('<style>.gen528::before { content: "Signing in as Stefan"; }</style>')
+    # A wrapper that turns, with an icon inside that may move on its own.
+    NEST_528 = ('<span class="ico" style="display:inline-block;width:1em;height:1em;vertical-align:-.14em;'
+                'margin-right:.35em;{turn}"><svg viewBox="0 0 24 24" style="display:block;width:1em;height:1em;'
+                '{child}"><circle cx="12" cy="12" r="9"/></svg></span>')
+
+    def add_528(self, cases):
+        """Hold buttons, three to a row, from ``(id, icon html, text, label style)``."""
+        for i, (bid, ico, text, lbl) in enumerate(cases):
+            self.add(self.HOLD_528.format(id=bid, top=120 + 110 * (i // 3), left=80 + 400 * (i % 3),
+                                          ico=ico, text=text, lbl=lbl))
+
+    def styles_528(self):
+        return self.browser.execute_script(
+            "return [...document.querySelectorAll('.ico, .gen528')].map(e => e.style.cssText)")
+
+    def test_a_turning_icon_is_not_cut_hold_text(self):
+        # #528: a hold's pending spinner (an inline 1 em icon that turns) caught between 0 and 90
+        # degrees sticks out of its label as a turned box, which read as a cut label. An icon
+        # with no text turning about its middle moves no text, so it is measured as laid out;
+        # text that really is cut, or that is itself moved out of the button, still counts.
+        ell = "overflow:hidden;white-space:nowrap;text-overflow:ellipsis;max-width:100%"
+        self.add_528([
+            ("spins", self.ICO_528.format(turn="transform:rotate(45deg)"), "Signing in…", ""),
+            ("spins-rotate", self.ICO_528.format(turn="rotate:30deg"), "Signing in…", ""),
+            ("spins-dots", self.ICO_528.format(turn="transform:rotate(45deg)"), "Signing in as a very long name", ell),
+            ("spins-moved", self.ICO_528.format(turn="transform:rotate(45deg)"),
+             '<span style="display:inline-block;transform:translateX(200px)">Removing…</span>', ""),
+            ("spins-nested", self.NEST_528.format(turn="transform:rotate(45deg)", child=""), "Signing in…", ""),
+        ])
+        before = self.styles_528()
+        cut = " ".join(check_layout(self.browser)["cut"])
+        self.assertNotIn("button#spins ", cut)
+        self.assertNotIn("button#spins-rotate ", cut)
+        self.assertNotIn("button#spins-nested ", cut)
+        self.assertIn("button#spins-dots", cut)
+        self.assertIn("button#spins-moved", cut)
+        # The icons' own styles are put back as they were.
+        self.assertEqual(self.styles_528(), before)
+        # And the hold check in the holds suite agrees.
+        from .test_holds_ui import HOLD_TEXT_CUT
+
+        for bid, want in (("spins", []), ("spins-rotate", []), ("spins-nested", []), ("spins-dots", ["lbl overflows"]),
+                          ("spins-moved", ["lbl overflows"])):
+            with self.subTest(button=bid):
+                self.assertEqual(self.browser.execute_script(
+                    HOLD_TEXT_CUT, self.browser.find_element(By.ID, bid)), want)
+        self.assertEqual(self.styles_528(), before)
+
+    def test_only_a_text_free_turn_in_place_is_let_off(self):
+        # #528: only a pure turn about the icon's own middle, of an icon that turns as one
+        # piece, is held off while measuring. An icon moved, scaled or turned about a point off
+        # its middle out of the button; a turned wrapper whose icon is moved, offset or sticks
+        # out of it (the turn swings it out of the button); and generated (::before) text moved
+        # or turned, still count as cut hold text, as they did before the turn was let off.
+        self.add(self.GEN_528)
+        gen = '<span class="gen528" style="display:inline-block;{turn}"></span>'
+        turn70 = "transform:rotate(70deg)"
+        cases = [
+            ("ico-out", self.ICO_528.format(turn="transform:translateX(400px)"), "Signing in…", ""),
+            ("ico-turned-out", self.ICO_528.format(turn="transform:rotate(45deg) translateX(400px)"), "Signing in…", ""),
+            ("ico-translate", self.ICO_528.format(turn="rotate:45deg;translate:400px"), "Signing in…", ""),
+            ("ico-scaled", self.ICO_528.format(turn="transform:scale(6)"), "Signing in…", ""),
+            ("ico-off-centre", self.ICO_528.format(turn="transform-origin:-300px 50%;transform:rotate(180deg)"),
+             "Signing in…", ""),
+            ("nest-moved", self.NEST_528.format(turn=turn70, child="transform:translateX(48px)"), "Signing in…", ""),
+            ("nest-offset", self.NEST_528.format(turn=turn70, child="position:relative;left:48px"), "Signing in…", ""),
+            ("nest-sticks-out", self.NEST_528.format(turn=turn70, child="margin-left:48px"), "Signing in…", ""),
+            ("gen-out", gen.format(turn="transform:translateX(400px)"), "Removing…", ""),
+            ("gen-turned", gen.format(turn="transform:rotate(45deg)"), "Removing…", ""),
+        ]
+        self.add_528(cases)
+        before = self.styles_528()
+        cut = " ".join(check_layout(self.browser)["cut"])
+        self.assertEqual(self.styles_528(), before)
+        from .test_holds_ui import HOLD_TEXT_CUT
+
+        for bid, *_ in cases:
+            with self.subTest(button=bid):
+                self.assertIn(f"button#{bid} ", cut)
+                self.assertNotEqual(self.browser.execute_script(
+                    HOLD_TEXT_CUT, self.browser.find_element(By.ID, bid)), [])
+        self.assertEqual(self.styles_528(), before)
+
+    def test_a_held_turn_is_put_back_when_measuring_throws(self):
+        # #528: the checks hold a turning icon still with inline !important styles while they
+        # measure; if measuring throws, those styles must still be put back. The label's
+        # scrollWidth throws only while the icon is held still, so the throw is mid-hold.
+        self.add_528([("spins", self.ICO_528.format(turn="transform:rotate(45deg)"), "Signing in…", "")])
+        before = self.styles_528()
+        self.browser.execute_script("""
+            const lbl = document.querySelector('#spins .lbl'), ico = lbl.querySelector('.ico');
+            const real = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollWidth').get;
+            Object.defineProperty(lbl, 'scrollWidth', {configurable: true, get() {
+                if (ico.style.getPropertyValue('transform') === 'none') throw new Error('boom528 while held');
+                return real.call(this);
+            }});""")
+        from .test_holds_ui import HOLD_TEXT_CUT
+
+        for name, run in (("phone_layout.js", lambda: check_layout(self.browser)),
+                          ("HOLD_TEXT_CUT", lambda: self.browser.execute_script(
+                              HOLD_TEXT_CUT, self.browser.find_element(By.ID, "spins")))):
+            with self.subTest(check=name):
+                with self.assertRaisesRegex(JavascriptException, "boom528 while held"):
+                    run()
+                self.assertEqual(self.styles_528(), before)
+
     def test_an_inner_scroller_inside_a_clipping_panel(self):
         # A list that scrolls inside a card with overflow:hidden (a Settings card): what is
         # below the list's fold is still on the page, since scrolling the list brings it
@@ -625,4 +738,67 @@ class LayoutCheckerTest(SeleniumTestCase):
         self.assertNotIn("in-row", small)
         self.assertNotIn("tall-in", small)
         self.assertNotIn("inline", small)
+
+    def test_small_tap_boxes_count_a_pseudo_hit_area_only_when_it_takes_the_tap(self):
+        # a.ap-msg-link widens its tap box with an absolutely positioned ::after, so the
+        # line doesn't grow. The checker hit-tests it: a 48x48 area passes; a short one,
+        # or one another box sits over, is still small.
+        self.add('<style>.pz{position:relative}.pz::after{content:"";position:absolute;left:50%;top:50%;'
+                 'width:max(100%,48px);height:48px;transform:translate(-50%,-50%)}'
+                 '.pz.short::after{height:30px}</style>'
+                 '<div style="position:absolute;top:400px;left:700px;line-height:18px">'
+                 '<div><a href="#a" id="pz-ok" class="pz">Apps</a></div>'
+                 '<div style="margin-top:60px"><a href="#b" id="pz-short" class="pz short">Apps</a></div>'
+                 '<div style="margin-top:60px;position:relative"><a href="#c" id="pz-hidden" class="pz">Apps</a>'
+                 '<div style="position:absolute;left:0;top:-20px;width:200px;height:12px;z-index:5"></div></div>'
+                 '</div>')
+        small = " ".join(check_layout(self.browser)["small"])
+        self.assertNotIn("pz-ok", small)
+        self.assertIn("a#pz-short", small)
+        self.assertIn("a#pz-hidden", small)
+
+    SCROLL_STATE = """
+    return [scrollX, scrollY].concat([document.documentElement, document.body, ...document.querySelectorAll('body *')]
+        .filter(e => e.scrollTop || e.scrollLeft).map(e => [e.tagName + '#' + e.id, e.scrollLeft, e.scrollTop]));
+    """
+
+    def test_the_check_never_moves_the_page(self):
+        # A caller measures a control, runs the check, then presses where it measured
+        # (test_holds_ui). So nothing the check does to see a control (the ::after hit
+        # test, the taps, reaching into an inner scroller) may leave a scroll position
+        # changed: the window's, or a scroller's on either axis.
+        self.add('<style>.pz{position:relative}.pz::after{content:"";position:absolute;left:50%;top:50%;'
+                 'width:max(100%,48px);height:48px;transform:translate(-50%,-50%)}</style>'
+                 '<div style="height:2400px"></div>'
+                 '<p style="line-height:18px">Far down: <a href="#f" id="pz-far" class="pz">Apps</a></p>'
+                 '<div id="inner" style="width:300px;height:120px;overflow:auto">'
+                 '<div style="width:900px;height:900px;position:relative">'
+                 '<a href="#i" id="pz-inner" class="pz" style="position:absolute;left:700px;top:700px">Apps</a>'
+                 '<button id="deep" style="position:absolute;left:600px;top:500px;width:48px;height:48px">D</button>'
+                 '</div></div><div style="height:2400px"></div>')
+        self.browser.execute_script("const i = document.getElementById('inner'); i.scrollTop = 37; i.scrollLeft = 11;"
+                                    "scrollTo({left: 0, top: 300, behavior: 'instant'}); document.body.scrollTop = 300")
+        before = self.browser.execute_script(self.SCROLL_STATE)
+        self.assertGreater(len(before), 3, f"the page and #inner both start scrolled: {before}")
+        small = " ".join(check_layout(self.browser)["small"])
+        self.assertEqual(self.browser.execute_script(self.SCROLL_STATE), before)
+        # It still measured them where they paint once scrolled to.
+        self.assertNotIn("pz-far", small)
+        self.assertNotIn("pz-inner", small)
+
+    def test_a_check_that_leaves_the_page_moved_fails(self):
+        # Negative control for the guard, with the fault this class of bug had: an earlier
+        # step (the ::after hit test) scrolled the page and left it there, so step 4 saved
+        # and put back the moved position. Injected into a copy of the checker.
+        self.add('<div style="height:2400px"></div><button id="low" style="width:48px;height:48px">L</button>'
+                 '<div style="height:2400px"></div>')
+        mark = "var sx = scrollX, sy = scrollY, inner = [];"
+        self.assertIn(mark, JS)
+        # Whichever of html or body scrolls this page is moved.
+        broken = JS.replace(mark, "[document.documentElement, document.body].forEach(function (e) "
+                                  "{ e.scrollTop += 200; }); " + mark)
+        with self.assertRaisesRegex(Exception, "phone_layout moved the page"):
+            self.browser.execute_script("return (" + broken + ")(arguments[0])", [])
+        # The real checker on the same page passes it.
+        check_layout(self.browser)
 

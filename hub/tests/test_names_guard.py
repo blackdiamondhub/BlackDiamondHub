@@ -332,7 +332,7 @@ class BypassTests(SimpleTestCase):
         self.assertFalse(_py("row = {'label': install.app_id}  # id-ok: the MCP diagnostic"))
 
     def test_t1_template_printing_install_app_id(self):
-        self.assertTrue(scan_template("<p>read by {{ appliance.install.app_id }}.</p>"))
+        self.assertTrue(scan_template("<p>read by {{ binding.install.app_id }}.</p>"))
         self.assertTrue(scan_template("<td>{{ e.app_id }}</td>"))
         self.assertTrue(scan_template("<small>{{ a.id }}</small>"))
         self.assertTrue(scan_template('<img alt="{{ spec.id }}">'))
@@ -340,7 +340,7 @@ class BypassTests(SimpleTestCase):
 
     def test_t1_allowed_uses(self):
         self.assertFalse(scan_template(
-            '<p>read by {{ appliance.install|app_name }}, {{ e.app_id|app_name }}</p>\n'
+            '<p>read by {{ binding.install|app_name }}, {{ e.app_id|app_name }}</p>\n'
             '<div id="app-{{ a.id }}" data-app="{{ a.id }}"><a href="/apps/{{ spec.id }}/">x</a></div>\n'
             "<script>var id = '{{ spec.id|escapejs }}';</script>\n"
             '<small>{{ a.id }}{# id-ok: diagnostic #}</small>'))

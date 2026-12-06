@@ -608,7 +608,7 @@ class FinishTests(GuestTestCase):
                                                              manifest_fetched_at=timezone.now())
         set_shared("cams")
         with mock.patch.object(supervisor, "delete_app", return_value={"deleted": "cams"}), \
-                mock.patch("appliances.remove.remove_all"):
+                mock.patch("appliances.remove.finish_pending"):
             services.uninstall("cams")
         self.assertEqual(guest_access.saved()[0], [])
 

@@ -12,6 +12,8 @@ shown in an iframe by the shell page at ``/apps/<app>/<path>``. Paths an app
 returns (images, card links, alert popups) are rewritten onto the hub:
 ``/apps/<app>/_raw/...`` for media, ``/apps/<app>/...`` for pages.
 """
+import io
+import itertools
 import json
 import logging
 import threading
@@ -38,6 +40,11 @@ HOT_MANIFEST_TIMEOUT = 2.0
 MANIFEST_RETRY = 60.0
 # How often to retry while an app's manifest is missing or an old version's.
 STALE_RETRY = 10.0
+# ... and while that app is stopped (each retry only asks the supervisor; the
+# app is never woken for it). A retry interval, not a detection bound: a start
+# the hub doesn't see is noticed on the first load after it (cached specs add
+# up to STALE_RETRY). Seeing the app up (app_running) retries on the next load.
+STOPPED_RETRY = 60.0
 HOOK_TIMEOUT = (2.0, 5.5)
 REMOTE_HOOKS = ("status", "shortcuts", "run_shortcut", "run_action", "stay", "card", "tools", "run_tool",
                 "occupancy", "occupancy_status")
@@ -68,18 +75,35 @@ class Unverified(RemoteError):
     couldn't say, or the image changed during the fetch); nothing was written."""
 
 
+class Stopped(RemoteError):
+    """The app is stopped and the call may not wake it (from :func:`fetch_manifest`)."""
+
+
+class _NotRunning(requests.ConnectionError):
+    """:func:`_ready`: the supervisor says the app is stopped and it may not wake."""
+
+
 class Held(RemoteError):
     """The app runs an image its stored manifest wasn't verified for (or the
     supervisor can't say which): nothing app-derived is dispatched until the
     new manifest is (#505)."""
 
 
-def live_image(install):
+def live_image(install, fresh=False):
     """The image the supervisor runs for ``install``'s version per its current
     view (cached 2 s): an image, None when it can't say, or "off" when no
-    supervisor is configured."""
+    supervisor is configured. ``fresh`` asks the supervisor now (no cache):
+    what a dispatch that sends app-bound data checks (#505)."""
     from hub import guest_access
 
+    from . import supervisor
+
+    if fresh and supervisor.enabled():
+        try:
+            view = supervisor.get_app(install.app_id)
+        except supervisor.SupervisorError:
+            return None
+        return guest_access.running_image(view, install.version)
     views = guest_access.supervisor_views()
     if views == "off":
         return "off"
@@ -242,25 +266,100 @@ def send_signed(install, send):
     return resp
 
 
-def signed_request(install, method, path, payload=None, timeout=HOOK_TIMEOUT, identity=None, wake=True):
-    """A signed call from the hub to the app's runtime; returns the Response."""
+def signed_request(install, method, path, payload=None, timeout=HOOK_TIMEOUT, identity=None, wake=True,
+                   guard=None, image=None):
+    """A signed call from the hub to the app's runtime; returns the Response.
+
+    ``guard()`` (optional) is asked right before every send (after a wake, and on the token retry
+    too) and again once the answer is in: when it says False nothing more is sent, the answer is
+    dropped and :class:`Held` is raised. Appliance calls pass one that checks the image the work was
+    admitted for still runs (``appliances.connector``).
+
+    ``image`` (a build, by digest) pins every send to it at the app's end too: the supervisor
+    forwards it only while that build runs, holding the lock every container swap takes until the
+    answer is in (:func:`supervisor.dispatch`), so a swap can't slip in between the hub's check and
+    the send. A supervisor that can't do that gets nothing (:class:`Held`), and so does a pinned call
+    with no supervisor configured: a container app is never sent app-bound data directly, past the
+    only component that can say which build runs."""
+    from . import supervisor
+
     body = b"" if payload is None else json.dumps(payload, separators=(",", ":")).encode()
     url = _upstream(install) + path
+    pinned = bool(image)
+    if pinned and not supervisor.enabled():
+        raise Held(f"{install.app_id}: no supervisor to pin the call to its admitted build")
+
+    def check():
+        if guard is not None and not guard():
+            raise Held(f"{install.app_id}: the image it was admitted for no longer runs")
 
     def send(token):
+        check()
         headers = signed_headers(token, method, path, identity=identity, body=body)
         if payload is not None:
             headers["Content-Type"] = "application/json"
+        if pinned:
+            return _dispatch(install, image, method, path, headers, body, timeout)
         return requests.request(method, url, data=body or None, headers=headers, timeout=timeout)
+
+    def accept(resp):
+        try:
+            check()
+        except Held:
+            resp.close()
+            raise
+        return resp
 
     _ready(install, wake)
     try:
-        return send_signed(install, send)
+        return accept(send_signed(install, send))
     except requests.ConnectionError:
         # An on-demand container app may be stopped: start it and try once more.
         if not wake or not _wake(install):
             raise
-    return send_signed(install, send)
+    return accept(send_signed(install, send))
+
+
+def _dispatch(install, image, method, path, headers, body, timeout):
+    """One send through :func:`supervisor.dispatch`, as a ``requests.Response``. A stopped app is a
+    ConnectionError (the caller wakes it and tries once more, pinned again); another build is
+    :class:`Held`; a supervisor that can't pin, or can't be asked, is a RemoteError (nothing sent)."""
+    from broker.services import _same_build
+
+    from . import supervisor
+
+    if isinstance(timeout, tuple):
+        timeout = max(t for t in timeout if t is not None)
+    timeout = max(1.0, min(float(timeout or HOOK_TIMEOUT), 30.0))
+    try:
+        status, content_type, data, served, token_fp = supervisor.dispatch(
+            install.app_id, image, method, path, headers, body, timeout)
+    except supervisor.Conflict as exc:
+        if exc.kind == "not_running":
+            raise requests.ConnectionError(f"{install.app_id} isn't running") from None
+        raise Held(f"{install.app_id}: the supervisor runs another build than the one admitted") from None
+    except supervisor.Unsupported as exc:
+        log.warning("%s: not sent: %s", install.app_id, exc)
+        raise Held(f"{install.app_id}: {exc}") from None
+    except supervisor.SupervisorError as exc:
+        if exc.status == 502:
+            raise requests.ConnectionError(f"{install.app_id} didn't answer") from None
+        raise RemoteError(f"{install.app_id}: the supervisor: {exc}") from None
+    if not _same_build(served, image):
+        raise Held(f"{install.app_id}: answered by another build than the one admitted")
+    resp = requests.Response()
+    resp.status_code = status
+    resp._content = data
+    resp.raw = io.BytesIO(data)  # so close() works on every path, as on a real response
+    resp.encoding = "utf-8"
+    resp.url = path
+    # Who answered, as the supervisor checked it under the app's lock: the build and the fingerprint of
+    # the token its container runs. Appliance results are committed only if both are the approved ones
+    # (``appliances.bindings.identity_ok``).
+    resp.bdh_served = (served, token_fp)
+    if content_type:
+        resp.headers["Content-Type"] = content_type
+    return resp
 
 
 def post_form(app_id, path, data, identity=None, timeout=HOOK_TIMEOUT):
@@ -313,7 +412,7 @@ def _ready(install, wake):
     if running is True:
         lifecycle.seen(install)
     elif running is False and (not wake or not _wake(install)):
-        raise requests.ConnectionError(f"{install.app_id} is stopped")
+        raise _NotRunning(f"{install.app_id} is stopped")
 
 
 def _wake(install):
@@ -389,12 +488,14 @@ def _requested(install, manifest):
     return [p for p in asked if p not in extra]
 
 
-def running_image(install):
+def running_image(install, any_version=False):
     """The image the supervisor runs for ``install``'s version right now: "" for
     a genuinely external app (not a container the supervisor runs), None when
     it can't be told (installing, mid-upgrade, another version, supervisor
     down, or the supervisor off or half-configured for a catalog container:
-    that fails closed rather than passing as unmanaged)."""
+    that fails closed rather than passing as unmanaged). ``any_version``: what
+    runs whatever version the hub's row says (still None mid-upgrade): a token
+    is re-paired with what runs, even when a crash left the row ahead of it."""
     from hub import guest_access
 
     from . import supervisor
@@ -409,7 +510,30 @@ def running_image(install):
     except supervisor.SupervisorError as exc:
         log.info("%s: image not verified: %s", install.app_id, exc)
         return None
-    return guest_access.running_image(view, install.version)
+    return guest_access.running_image(view, None if any_version else install.version)
+
+
+def running_build(install):
+    """``(image, version)`` the supervisor runs for ``install`` right now, whatever version the hub's row
+    says, both read from one view (a re-pair puts the token and the row's version on what runs, hub M2);
+    ``(None, None)`` when that can't be told (as :func:`running_image`), ``("", "")`` for an app the
+    supervisor doesn't run."""
+    from hub import guest_access
+
+    from . import supervisor
+
+    if not getattr(install, "is_container", False):
+        return "", ""
+    if not supervisor.enabled():
+        return None, None
+    try:
+        view = supervisor.get_app(install.app_id)
+    except supervisor.SupervisorError as exc:
+        log.info("%s: build not verified: %s", install.app_id, exc)
+        return None, None
+    image = guest_access.running_image(view, None)
+    version = view.get("installed_version") if image else None
+    return (image, version) if image and version else (None, None)
 
 
 def fetch_manifest(install, timeout=MANIFEST_TIMEOUT, wake=True, attempt=None):
@@ -439,6 +563,8 @@ def fetch_manifest(install, timeout=MANIFEST_TIMEOUT, wake=True, attempt=None):
     before = running_image(install)
     try:
         resp = signed_request(install, "GET", "/_bdh/manifest", timeout=timeout, wake=wake)
+    except _NotRunning as exc:
+        raise Stopped(f"{install.app_id} manifest: {exc}") from exc
     except requests.RequestException as exc:
         raise RemoteError(f"{install.app_id} manifest: {exc}") from exc
     if resp.status_code != 200:
@@ -472,6 +598,12 @@ def fetch_manifest(install, timeout=MANIFEST_TIMEOUT, wake=True, attempt=None):
         fields["memory_mb"] = manifest["memory_mb"]
     # update() skips post_save, so the spec cache isn't thrown away mid-build.
     with transaction.atomic():
+        # A new manifest_image changes the build approved for the app's appliance bindings: lock the
+        # install, then its bindings, first (appliances.bindings.lock_identity), so no commit of an
+        # answer checked against the old one is in flight.
+        from appliances.bindings import lock_identity
+
+        lock_identity(install.pk)
         written = (AppInstall.objects
                    .filter(pk=install.pk, install_attempt=attempt, version=install.version)
                    .filter(Q(manifest_fetched_at__isnull=True) | Q(manifest_fetched_at__lt=started))
@@ -521,6 +653,15 @@ def _verify(app_id):
         if install is not None:
             fetch_manifest(install, wake=False)
             installs_changed()
+            from appliances import bindings
+
+            from . import leases
+
+            try:
+                # A rebuild the supervisor made on its own: the hub admits it, or holds it, now.
+                bindings.admit_running(install)
+            except leases.Busy:
+                pass  # the operation holding the app admits it
     except RemoteError as exc:
         log.info("%s: not verified yet: %s", app_id, exc)
     except Exception:
@@ -871,9 +1012,79 @@ def _gate(specs, installs):
 
 _lock = threading.Lock()
 _specs = None
+# Bumped whenever the cached specs are thrown away: a load that started before
+# serves what it read but doesn't cache it.
+_specs_gen = 0
 _installs = {}
-_last_attempt = {}
 _signature = None
+_gens = itertools.count(1)
+
+
+@dataclass
+class _Retry:
+    """Per app, while its manifest isn't current: when to try again, and
+    whether the last try found it stopped (told once at INFO, then retried
+    quietly every STOPPED_RETRY until it runs, #525). ``gen`` is the newest
+    claim or sighting: only the newest claim's outcome counts, so an older
+    try still in flight never overrides it. Changed only under ``_lock``."""
+    next_at: float = 0.0
+    stopped: bool = False
+    gen: int = 0
+
+
+_retries = {}
+
+
+def forget_retries():
+    """Tests: start every app's retry afresh."""
+    with _lock:
+        _retries.clear()
+
+
+def app_running(app_id):
+    """The hub just saw ``app_id`` up: if its manifest waited for that, fetch
+    it on the next load instead of after :data:`STOPPED_RETRY`."""
+    global _specs, _specs_gen
+    with _lock:
+        state = _retries.get(app_id)
+        if state is None:
+            return
+        state.gen = next(_gens)  # a "stopped" answer still in flight is out of date
+        if state.stopped:
+            state.stopped = False
+            state.next_at = 0.0
+            _specs = None  # reload now, not when the cached specs expire
+            _specs_gen += 1
+
+
+def _reserve(app_id, now):
+    """Claim ``app_id``'s next manifest try if it's due: its gen, or None."""
+    with _lock:
+        state = _retries.setdefault(app_id, _Retry())
+        if now < state.next_at:
+            return None
+        state.next_at = now + (STOPPED_RETRY if state.stopped else STALE_RETRY)
+        state.gen = next(_gens)  # its own: any older try still in flight is out of date
+        return state.gen
+
+
+def _settle(app_id, gen, stopped, now):
+    """Record the outcome of the try claimed at ``now`` unless a newer claim
+    or sighting superseded it; True when this is the try that first found
+    the app stopped (log it)."""
+    with _lock:
+        state = _retries.get(app_id)
+        if state is None or state.gen != gen:
+            return False
+        if not stopped:
+            state.stopped = False
+            state.next_at = now + STALE_RETRY  # back to the normal retry
+            return False
+        if state.stopped:
+            return False
+        state.stopped = True
+        state.next_at = max(state.next_at, now + STOPPED_RETRY)
+        return True
 
 
 def installs_changed(instance=None, signal=None, **_kwargs):
@@ -883,11 +1094,18 @@ def installs_changed(instance=None, signal=None, **_kwargs):
 
     from hub import guest_access
 
-    global _specs
+    global _specs, _specs_gen
     with _lock:
         _specs = None
+        _specs_gen += 1
         _installs.clear()
-        _last_attempt.clear()
+        if instance is not None:
+            _retries.pop(instance.app_id, None)  # that app changed: try (and tell) afresh
+        else:
+            # Not known which: retry running apps at once, but a stopped app
+            # keeps its backoff (nothing says it changed).
+            for app_id in [a for a, s in _retries.items() if not s.stopped]:
+                del _retries[app_id]
     guest_access.invalidate()
     if instance is not None and signal is post_delete:
         events_bridge.forget(instance.app_id)
@@ -917,19 +1135,32 @@ def _load(local_ids):
         installs[install.app_id] = install
         if not install.manifest_current and install.upstream:
             now = time.monotonic()
-            if now - _last_attempt.get(install.app_id, -STALE_RETRY) >= STALE_RETRY:
-                _last_attempt[install.app_id] = now
+            gen = _reserve(install.app_id, now)
+            if gen is not None:
                 try:
                     fetch_manifest(install, timeout=HOT_MANIFEST_TIMEOUT, wake=False)
                 except Stale as exc:
                     # Another fetch won: build from what it wrote, not this copy.
                     log.info("%s", exc)
                     install.refresh_from_db()
+                    _settle(install.app_id, gen, False, now)
+                except Stopped as exc:
+                    # Not woken for it: say so once, then retry quietly until it runs.
+                    if _settle(install.app_id, gen, True, now):
+                        log.info("%s: stopped; its manifest is fetched once it runs again", install.app_id)
+                    else:
+                        log.debug("%s", exc)
                 except RemoteError as exc:
+                    _settle(install.app_id, gen, False, now)
                     log.warning("%s", exc)
+                else:
+                    _settle(install.app_id, gen, False, now)
         manifest = install.manifest
         if not install.manifest_current:
             missing = True
+        else:
+            with _lock:
+                _retries.pop(install.app_id, None)  # a later stale spell starts afresh
         if manifest is None:
             continue
         try:
@@ -954,6 +1185,7 @@ def remote_specs(local_ids=()):
     global _specs, _signature
     with _lock:
         cached = _specs
+        gen = _specs_gen
     # Re-read every minute too: `broker_refresh` runs in another process.
     # Sooner while an app waits for its manifest, so it shows up within seconds.
     if cached is not None and time.monotonic() - cached[3] < (STALE_RETRY if cached[2] else MANIFEST_RETRY):
@@ -966,11 +1198,13 @@ def remote_specs(local_ids=()):
         log.debug("remote specs unavailable: %s", exc)
         return _gate(cached[0], cached[1]) if cached else ()
     with _lock:
-        _specs = (specs, installs, missing, time.monotonic())
-        _signature = signature
-        _installs.clear()
-        _installs.update(installs)
-    return _gate(specs, installs)
+        # Thrown away while this load ran: serve it, but don't cache it.
+        if _specs_gen == gen:
+            _specs = (specs, installs, missing, time.monotonic())
+            _signature = signature
+            _installs.clear()
+            _installs.update(installs)
+    return _gate(specs, installs)  # may ask the supervisor: never under the lock
 
 
 def reload_if_changed():

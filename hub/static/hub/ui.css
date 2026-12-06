@@ -58,19 +58,6 @@ body.theme-night .bdh-sheet p { color: #d8c3a5; }
 body.theme-night .bdh-sheet-btn { color: #f5e6d3; border-color: #4a3826; }
 body.theme-night .bdh-sheet-btn.is-primary { color: #1d1204; background: #f2a65a; border-color: #f2a65a; }
 
-/* Compact holds wrap: when the label and its second line don't fit on one line, the
-   second line goes under the label and the button grows taller; neither is cut with "…".
-   bdh-sdk's hold.css (0.63) keeps compact text on one line and cuts it. This override is
-   hub-side until the SDK's compact hold wraps (the bdh-sdk compact-wrap follow-up); delete
-   this block when the hub pins that SDK. */
-.bdh-hold[data-hold-variant="compact"] { -webkit-flex-wrap: wrap; flex-wrap: wrap; }
-.bdh-hold[data-hold-variant="compact"] .lbl,
-.bdh-hold[data-hold-variant="compact"] .sub {
-    white-space: normal; overflow: visible; text-overflow: clip; word-wrap: break-word; overflow-wrap: break-word;
-}
-.bdh-hold[data-hold-variant="compact"] .lbl { -webkit-flex: 0 1 auto; flex: 0 1 auto; margin: 0 .25em; }
-.bdh-hold[data-hold-variant="compact"] .sub { margin: 0 .25em; }
-
 /* Settings' compact holds: on the wall at the right of their row, never narrower than when
    idle (ui.js holdWidths); on a phone they fill their row in every state. */
 .hst .ap-uninstall .bdh-hold[data-hold-variant="compact"] { -webkit-align-self: flex-end; align-self: flex-end; }

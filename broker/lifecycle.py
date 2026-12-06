@@ -79,6 +79,7 @@ async def _start(app_id):
         if await _probe(app_id):
             _running_until[app_id] = time.monotonic() + RUNNING_TTL
             _last_activity[app_id] = time.monotonic()
+            _verify_later(app_id)  # up all along (or started elsewhere): same as seeing it
             return True
         view = await supervisor.astart(app_id, wait=True)
     except supervisor.SupervisorError as exc:
@@ -102,6 +103,7 @@ def _verify_later(app_id):
     from . import remote
 
     try:
+        remote.app_running(app_id)
         remote.verify_later(app_id)
     except Exception:
         log.exception("%s: couldn't queue the guest check", app_id)

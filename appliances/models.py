@@ -3,6 +3,8 @@ from django.conf import settings
 from django.db import models
 from django.db.models import Q
 
+from broker.models import LockFirstDelete, LockFirstQuerySet
+
 UNKNOWN = "unknown"
 
 OPEN, ACKNOWLEDGED, RESOLVED, SNOOZED = "open", "acknowledged", "resolved", "snoozed"
@@ -10,15 +12,38 @@ INCIDENT_STATES = [(s, s) for s in (OPEN, ACKNOWLEDGED, RESOLVED, SNOOZED)]
 LIVE_STATES = (OPEN, ACKNOWLEDGED, SNOOZED)
 
 PENDING, DELIVERED, FAILED, CANCELLED = "pending", "delivered", "failed", "cancelled"
-DELIVERY_STATES = [(s, s) for s in (PENDING, DELIVERED, FAILED, CANCELLED)]
+# Claimed by one outbox pass and being sent now (outbox.run_due); recovered to pending when its claim expires.
+SENDING = "sending"
+DELIVERY_STATES = [(s, s) for s in (PENDING, SENDING, DELIVERED, FAILED, CANCELLED)]
 
 RECENT_EVENTS = 20
 
 
-class Appliance(models.Model):
+class ApplianceQuerySet(LockFirstQuerySet):
+    def bound(self):
+        from .bindings import ACTIVE
+
+        return self.filter(ACTIVE)
+
+    def unbound(self):
+        from .bindings import ACTIVE
+
+        return self.filter(~ACTIVE)
+
+
+class Appliance(LockFirstDelete):
     key = models.SlugField(max_length=64, unique=True, help_text="Stable id the connector reports under.")
-    # PROTECT: an appliance only goes through appliances.remove (it's the hub's, not the connector's).
-    install = models.ForeignKey("broker.AppInstall", on_delete=models.PROTECT, related_name="appliances")
+    # The connector that serves it is its active Binding (appliances.bindings). This column is a shadow of
+    # that, kept for one stable release so the previous image still runs on this schema; only
+    # appliances.bindings reads or writes it (appliances/tests/test_bindings_guard.py). PROTECT: an
+    # appliance only goes through appliances.remove.
+    legacy_install = models.ForeignKey("broker.AppInstall", on_delete=models.PROTECT, null=True, blank=True,
+                                       db_column="install_id", related_name="+")
+    # Set while a removal is pending or retrying (appliances.remove): silent and fenced meanwhile.
+    remove_requested_at = models.DateTimeField(null=True, blank=True)
+    # Set once the removal may delete history: at once for "Delete appliance"; for an uninstall's
+    # "Remove them", only after the supervisor confirmed the app is gone (appliances.remove).
+    remove_confirmed_at = models.DateTimeField(null=True, blank=True)
     type = models.CharField(max_length=48)
     name = models.CharField(max_length=80)
     created = models.DateTimeField(auto_now_add=True)
@@ -32,14 +57,67 @@ class Appliance(models.Model):
     identity = models.JSONField(default=dict, blank=True)
     identity_staff = models.JSONField(default=dict, blank=True)
 
+    objects = ApplianceQuerySet.as_manager()
+
     class Meta:
         ordering = ["name", "key"]
+
+    @classmethod
+    def lock_children(cls, using, pks):
+        """Binding, mapping, incident, then delivery, each in pk order: the order an apply takes them."""
+        for model, field in ((Binding, "appliance"), (Mapping, "appliance"), (Incident, "appliance"),
+                             (Delivery, "incident__appliance")):
+            list(model._base_manager.using(using).select_for_update(of=("self",))
+                 .filter(**{f"{field}__in": pks}).order_by("pk").values_list("pk", flat=True))
 
     def __str__(self):
         return self.name
 
 
-class Mapping(models.Model):
+class Binding(LockFirstDelete):
+    """Which connector install served an appliance, over which interval. At most one is active (``until``
+    is null). History series don't carry it: a binding is a time interval on the appliance."""
+
+    objects = LockFirstQuerySet.as_manager()
+
+    UNINSTALL, REBIND, REMOVED, PUBLISHER_CHANGED = "uninstall", "rebind", "removed", "publisher_changed"
+    BACKFILL, ADDED, REINSTALL, ADMIN = "backfill", "added", "reinstall", "admin"
+
+    appliance = models.ForeignKey(Appliance, on_delete=models.CASCADE, related_name="bindings")
+    install = models.ForeignKey("broker.AppInstall", on_delete=models.SET_NULL, null=True, blank=True,
+                                related_name="bindings")
+    app_id = models.CharField(max_length=64)  # kept after the install row is gone
+    publisher = models.CharField(max_length=100, blank=True)  # "" = unknown
+    image = models.CharField(max_length=300, blank=True)
+    contract = models.CharField(max_length=48)
+    sources = models.JSONField(default=dict, blank=True)
+    spec_digest = models.CharField(max_length=64, blank=True)
+    since = models.DateTimeField()
+    until = models.DateTimeField(null=True, blank=True)
+    ended = models.CharField(max_length=24, blank=True)
+    approval = models.CharField(max_length=16)
+    approved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
+                                    related_name="+")
+
+    class Meta:
+        ordering = ["-since", "-pk"]
+        constraints = [
+            models.UniqueConstraint(fields=["appliance"], condition=Q(until__isnull=True), name="one_active_binding"),
+            models.CheckConstraint(condition=Q(until__isnull=True) | Q(until__gte=models.F("since")),
+                                   name="binding_interval"),
+            models.CheckConstraint(condition=Q(until__isnull=False) | Q(install__isnull=False),
+                                   name="active_binding_has_install"),
+        ]
+        indexes = [models.Index(fields=["app_id", "until"], name="binding_app_until")]
+
+    @property
+    def active(self):
+        return self.until is None
+
+
+class Mapping(LockFirstDelete):
+    objects = LockFirstQuerySet.as_manager()
+
     appliance = models.OneToOneField(Appliance, on_delete=models.CASCADE, related_name="mapping")
     version = models.PositiveIntegerField(default=0, help_text="Bumped on every approval.")
     esphome_host = models.CharField(max_length=200, blank=True)
@@ -96,7 +174,9 @@ class ActiveSignal(models.Model):
         ordering = ["code"]
 
 
-class Incident(models.Model):
+class Incident(LockFirstDelete):
+    objects = LockFirstQuerySet.as_manager()
+
     # Null for a parent grouping several appliances' incidents.
     appliance = models.ForeignKey(Appliance, null=True, blank=True, on_delete=models.CASCADE,
                                   related_name="incidents")
@@ -127,7 +207,9 @@ class Incident(models.Model):
         return self.state in LIVE_STATES
 
 
-class Delivery(models.Model):
+class Delivery(LockFirstDelete):
+    objects = LockFirstQuerySet.as_manager()
+
     incident = models.ForeignKey(Incident, null=True, blank=True, on_delete=models.CASCADE,
                                  related_name="deliveries")
     channel = models.CharField(max_length=16, default="phone")
@@ -143,6 +225,11 @@ class Delivery(models.Model):
     status = models.CharField(max_length=12, choices=DELIVERY_STATES, default=PENDING)
     delivered_at = models.DateTimeField(null=True, blank=True)
     last_error = models.CharField(max_length=200, blank=True)
+    claim_id = models.UUIDField(null=True, blank=True)
+    claim_until = models.DateTimeField(null=True, blank=True)
+    # Set when a claimed send is handed to the sender: before that the claim is only a reservation,
+    # which recovery returns to pending without counting an attempt.
+    handed_at = models.DateTimeField(null=True, blank=True)
     created = models.DateTimeField(auto_now_add=True)
 
     class Meta:

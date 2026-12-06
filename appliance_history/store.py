@@ -2,9 +2,26 @@
 
 Live health and control never depend on this: :func:`ingest` only appends to an
 in-memory buffer, a background thread flushes it to the history database in
-batches, and while that database is unreachable rows stay buffered (up to
-:data:`MAX_BUFFER`) and :func:`down_since` reports the outage so the rules can
-raise a check-level incident.
+batches, and while that database is unreachable rows stay buffered and
+:func:`down_since` reports the outage so the rules can raise a check-level
+incident.
+
+What a restart can lose (nothing is buffered durably):
+
+- healthy: a flush is due at most :data:`FLUSH_WITHIN` (10 s) after the first
+  unwritten row was buffered, and its write (every statement, lock waits
+  included) finishes within :data:`WRITE_TIMEOUT` (5 s) or is abandoned and its
+  rows put back, so a row is committed at most :data:`COMMIT_WITHIN` (15 s)
+  after it was buffered, and a restart loses at most that window. A connector
+  that sends a reading again after the restart is stored once (``obs`` and
+  ``events`` are unique on their time), in time order.
+- degraded (the history database unreachable, or a write abandoned): retried
+  every :data:`RETRY_EVERY` (30 s). The buffer keeps at most :data:`MAX_BUFFER`
+  rows, counting the ones in a write, and :data:`MAX_BUFFER_AGE` seconds,
+  whichever is smaller, also for rows in a write (one that expires there is
+  dropped, not written late). Older rows are dropped first, counted
+  (:func:`status`, ``/healthz``) and logged at most once every
+  :data:`DROP_LOG_EVERY` seconds. A restart loses at most that cap.
 
 What is stored:
 
@@ -20,9 +37,11 @@ What is stored:
 """
 import logging
 import math
+import sys
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
 
@@ -33,15 +52,20 @@ from .router import ALIAS, configured
 log = logging.getLogger(__name__)
 
 FLUSH_EVERY = 2.0
+FLUSH_WITHIN = 10.0  # healthy: a buffered row is written at most this long after it was buffered
 BATCH_ROWS = 500
-BATCH_AGE = 10.0
-WRITE_ROWS = 5000
+BATCH_AGE = FLUSH_WITHIN - FLUSH_EVERY  # the flusher wakes every FLUSH_EVERY: due by then, written by FLUSH_WITHIN
+WRITE_ROWS = 5000  # a flush writes at most this many rows in all (never more than the cap below)
+WRITE_TIMEOUT = 5.0  # a flush's write, every statement of it, finishes or is abandoned (put back) within this
+COMMIT_WITHIN = FLUSH_WITHIN + WRITE_TIMEOUT  # healthy: a buffered row is committed at most this long after
 HEARTBEAT = 300
 ALIVE_WITHIN = 90
 MAX_HOLD = 900
 WATERMARK = 2 * 3600
 RETENTION = timedelta(days=90)
-MAX_BUFFER = 200_000
+MAX_BUFFER = 5000  # degraded: rows kept in memory at most...
+MAX_BUFFER_AGE = 900.0  # ...and seconds, whichever is smaller (oldest dropped first)
+DROP_LOG_EVERY = 60.0
 DOWN_GRACE = 300
 RETRY_EVERY = 30
 ROLLUP_EVERY = 60
@@ -49,6 +73,11 @@ RETENTION_EVERY = 3600
 DELETE_BATCH = 5000
 MAX_OBS_RANGE = timedelta(days=31)
 STEPS = {"1m": 60, "15m": 900}
+
+
+def _now():
+    """Monotonic seconds (tests replace it)."""
+    return time.monotonic()
 
 
 def _drop_connection():
@@ -88,16 +117,21 @@ class _State:
     def __init__(self):
         self.lock = threading.Lock()
         self.flush_lock = threading.Lock()
-        self.obs = deque()  # (identity, epoch, value, num, source, provenance)
-        self.events = deque()  # (appliance_key, kind, epoch, data, source, provenance)
+        # Each row ends with the ticket it is fenced by and when it was buffered (_now()).
+        self.obs = deque()  # (identity, epoch, value, num, source, provenance, appliance pk, ticket, queued)
+        self.events = deque()  # (key, kind, epoch, data, source, provenance, appliance pk, ticket, queued)
         self.first_at = None
-        self.last = {}  # (appliance_key, sensor) -> (value, epoch, kind)
+        self.last = {}  # (appliance_key, sensor) -> (value, epoch, kind, appliance pk)
+        self.key_pk = {}  # appliance_key -> the appliance pk its cached series ids were made for
         self.series_ids = {}  # identity -> Series.id
         self.dirty = {}  # Series.id -> earliest epoch written since the last rollup
         self.rolled = {}  # (Series.id, step) -> epoch rolled up to
         self.seeded = False
         self.down_since = None
         self.dropped = 0
+        self.dropped_unlogged = 0
+        self.inflight = 0  # rows a flush took out of the queues and hasn't written or put back yet
+        self.last_drop_log = None
         self.started = False
         self.last_rollup = 0.0
         self.last_retention = 0.0
@@ -142,19 +176,54 @@ def _flusher():
 # -- writing --------------------------------------------------------------------------------------
 
 def _append(queue, row):
-    queue.append(row)
+    """Buffer ``row`` (the caller holds ``_state.lock``), stamped with when it was buffered."""
+    now = _now()
+    queue.append(row + (now,))
     if _state.first_at is None:
-        _state.first_at = time.monotonic()
-    while len(_state.obs) + len(_state.events) > MAX_BUFFER:
-        (_state.obs if _state.obs else _state.events).popleft()
+        _state.first_at = now
+    _prune(now)
+
+
+def _prune(now=None):
+    """Enforce the buffer cap (the caller holds ``_state.lock``): at most :data:`MAX_BUFFER` rows, none
+    buffered more than :data:`MAX_BUFFER_AGE` seconds ago. Rows a flush is writing (``inflight``) count
+    toward the row cap: while a write is blocked, new rows displace the oldest waiting ones (a row being
+    written can't be taken out of its write; one that expires in it is dropped there, :func:`flush`).
+    The oldest go first, across both queues; each is counted in ``dropped``, and drops are logged at most
+    once every :data:`DROP_LOG_EVERY`."""
+    now = _now() if now is None else now
+    obs, events = _state.obs, _state.events
+    while obs or events:
+        queue = obs if (obs and (not events or obs[0][-1] <= events[0][-1])) else events
+        if len(obs) + len(events) + _state.inflight <= MAX_BUFFER and now - queue[0][-1] <= MAX_BUFFER_AGE:
+            break
+        queue.popleft()
         _state.dropped += 1
+        _state.dropped_unlogged += 1
+    _log_drops(now)
 
 
-def ingest(appliance_key, values, observed_at, source, units=None, mapping_version=0, provenance="live"):
+def _log_drops(now):
+    if _state.dropped_unlogged and (_state.last_drop_log is None or now - _state.last_drop_log >= DROP_LOG_EVERY):
+        log.warning("history: buffer over its cap (%d rows, %.0f s): dropped the %d oldest (%d since start)",
+                    MAX_BUFFER, MAX_BUFFER_AGE, _state.dropped_unlogged, _state.dropped)
+        _state.dropped_unlogged = 0
+        _state.last_drop_log = now
+
+
+def ingest(appliance_key, values, observed_at, source, units=None, mapping_version=0, provenance="live",
+           appliance_pk=None, ticket=None):
     """Buffer ``values`` (``{sensor: value}``) observed at epoch ``observed_at``.
 
     Unchanged values are skipped until :data:`HEARTBEAT` has passed. ``None``
     (unknown) is recorded under the sensor's last known kind, ending its hold.
+
+    ``appliance_pk`` is the appliance row the values were accepted for: :func:`flush` writes them only
+    while that row still has the key and isn't being removed (checked across processes, see
+    :func:`_fence`). Every caller outside this module's own tests passes it
+    (``appliances/tests/test_bindings_guard.py``). ``ticket`` (``appliances.bindings.Ticket``) is for
+    rows not yet accepted under the appliance's lock (heartbeats): the flush writes them only if the
+    ticket still holds there, under the fence a connector change takes (:func:`exclusive`).
     """
     if not enabled():
         return
@@ -162,6 +231,8 @@ def ingest(appliance_key, values, observed_at, source, units=None, mapping_versi
     with _state.lock:
         for sensor, value in values.items():
             last = _state.last.get((appliance_key, sensor))
+            if last is not None and last[3] != appliance_pk:
+                last = None  # another appliance had this key: nothing of its carries over
             if value is None:
                 if last is None or last[0] is None:
                     continue
@@ -172,17 +243,250 @@ def ingest(appliance_key, values, observed_at, source, units=None, mapping_versi
                 if last[0] == value and observed_at - last[1] < HEARTBEAT:
                     continue
             if last is None or observed_at >= last[1]:
-                _state.last[(appliance_key, sensor)] = (value, observed_at, kind)
+                _state.last[(appliance_key, sensor)] = (value, observed_at, kind, appliance_pk)
             identity = (appliance_key, sensor, kind, units.get(sensor, "") or "", int(mapping_version or 0))
             stored = list(value) if isinstance(value, tuple) else value
-            _append(_state.obs, (identity, observed_at, stored, number(value), source, provenance))
+            _append(_state.obs, (identity, observed_at, stored, number(value), source, provenance, appliance_pk,
+                                 ticket))
 
 
-def ingest_event(appliance_key, kind, observed_at, data, source, provenance="live"):
+def ingest_event(appliance_key, kind, observed_at, data, source, provenance="live", appliance_pk=None, ticket=None):
     if not enabled():
         return
     with _state.lock:
-        _append(_state.events, (appliance_key, kind, observed_at, dict(data or {}), source, provenance))
+        _append(_state.events, (appliance_key, kind, observed_at, dict(data or {}), source, provenance,
+                                appliance_pk, ticket))
+
+
+# -- the fence between history writers and removals, across processes ---------------------------------
+#
+# Every write of an appliance's history (the flusher, a backfill, its statistics) runs in a history
+# transaction holding a SHARED advisory lock on the appliance key and checks, under it, that the
+# appliance row it wrote for still owns the key and isn't being removed. :func:`forget` deletes under
+# the EXCLUSIVE lock. A removal persists its intent (``remove_requested_at``) before it forgets, so a
+# writer either commits before the delete (and its rows are deleted with the rest) or sees the intent
+# and writes nothing. Locks are taken in key order; on a database without advisory locks (none in
+# production) this is a no-op.
+
+FENCE_CLASS = 0x0B0D  # the advisory lock class of appliance history keys
+
+
+# How long a strict exclusive fence (a mapping save) waits for writers holding the shared one.
+FENCE_WAIT = 5.0
+
+
+def _fence(keys, shared=True, wait=None):
+    """Take the advisory lock of each of ``keys`` for the current history transaction, in sorted key order
+    (the order every fence takes them in), as ONE statement: a bound on that statement
+    (``statement_timeout``) bounds the wait for all of them together, not one key at a time. ``wait``
+    (seconds) is that bound when the caller has none of its own (a strict exclusive fence); the caller's
+    own statement bound is put back afterwards."""
+    conn = connections[ALIAS]
+    if conn.vendor != "postgresql" or not keys:
+        return
+    fn = "pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"
+    # unnest() yields the array in order and the function scan calls the lock function row by row in
+    # that order (no sort node above it), so the locks are taken in sorted key order.
+    sql = f"SELECT count({fn}(%s, hashtext(k))) FROM unnest(%s::text[]) AS k"
+    ordered = sorted(set(keys))
+    with conn.cursor() as cursor:
+        if wait is None:
+            cursor.execute(sql, [FENCE_CLASS, ordered])
+            return
+        ms = f"{max(1, int(wait * 1000))}ms"
+        cursor.execute("SELECT current_setting('statement_timeout')")
+        before = cursor.fetchone()[0]
+        cursor.execute("SELECT set_config('lock_timeout', %s, true), set_config('statement_timeout', %s, true)",
+                       [ms, ms])
+        cursor.execute(sql, [FENCE_CLASS, ordered])
+        cursor.execute("SELECT set_config('statement_timeout', %s, true)", [before])
+
+
+def owners(keys):
+    """``{key: appliance pk}`` for the keys whose appliance exists and isn't being removed (hub DB)."""
+    from appliances.models import Appliance
+
+    if not keys:
+        return {}
+    return dict(Appliance.objects.filter(key__in=list(keys), remove_requested_at__isnull=True)
+                .values_list("key", "pk"))
+
+
+def fenced(key, still, write):
+    """Run ``write()`` (direct history writes for ``key``) in a history transaction under the shared
+    fence, only if ``still()`` holds there. Returns whether it wrote."""
+    with transaction.atomic(using=ALIAS):
+        _fence([key])
+        if not still():
+            return False
+        _follow_owners(owners([key]))
+        write()
+        return True
+
+
+class FenceUnavailable(Exception):
+    """The history fence couldn't be taken (history configured but its database didn't answer, or the
+    lock wasn't granted): a change that needs it is refused, nothing changed."""
+
+
+@contextmanager
+def exclusive(keys, strict=False):
+    """Hold the EXCLUSIVE fence of ``keys`` around a change of their appliances' connector or mapping
+    (an unbind, a Keep, a rebind, a mapping save): open it before the hub transaction and leave the
+    block only after that transaction committed. A history writer holding a ticket (a heartbeat in
+    the buffer, a backfill) checks it under the shared fence, so it either committed before the change
+    (accepted before the boundary) or sees the change and writes nothing. Best effort: with history
+    off, or its database unreachable, the change goes ahead without it (nothing could be written
+    there either).
+
+    ``strict``: with history configured, a fence that can't be taken raises :class:`FenceUnavailable`
+    before the block runs (nothing changed). For a change a writer must not race and that can wait: a
+    mapping save. The others (an unbind, Keep, rebind, uninstall, admission) end or narrow what may be
+    written and must not be blocked by a history outage; each writer re-checks its ticket under the
+    shared fence and the hub rows, so a change made without the fence still stops it."""
+    keys = sorted({k for k in keys if k})
+    if not keys or not configured():
+        yield
+        return
+    atomic = transaction.atomic(using=ALIAS)
+    try:
+        atomic.__enter__()
+    except Exception as exc:  # noqa: BLE001 - history down: nothing writes there meanwhile
+        log.info("history: fence not taken (%s)", exc)
+        _drop_connection()
+        if strict:
+            raise FenceUnavailable(str(exc)) from exc
+        atomic = None
+    if atomic is None:
+        yield
+        return
+    try:
+        try:
+            _fence(keys, shared=False, wait=FENCE_WAIT if strict else None)
+        except Exception as exc:  # noqa: BLE001
+            log.info("history: fence not taken (%s)", exc)
+            if strict:
+                raise FenceUnavailable(str(exc)) from exc
+        yield
+    except BaseException:
+        atomic.__exit__(*sys.exc_info())
+        raise
+    else:
+        try:
+            atomic.__exit__(None, None, None)
+        except Exception as exc:  # noqa: BLE001 - the change itself is committed
+            log.info("history: releasing the fence: %s", exc)
+            _drop_connection()
+
+
+def _owned(key, pk, live):
+    return pk is None or live.get(key) == pk
+
+
+def _tickets_hold(tickets):
+    """``{ticket: whether it still holds}`` (``appliances.bindings.still``), checked under the fence."""
+    if not tickets:
+        return {}
+    from appliances import bindings
+
+    return bindings.still_many(tickets)  # one query, however many tickets
+
+
+def _hub_reads(deadline, keys, held):
+    """``(owners(keys), _tickets_hold(held))`` read from the HUB database in one transaction of their
+    own (one query each), every statement bounded by what is left of the flush's ``deadline``
+    (:func:`_limit_hub`), so a hub table locked by something else can't hold a flush (and its rows) past
+    the deadline: it raises, and the flush puts its rows back."""
+    if not keys and not held:
+        return {}, {}
+    with transaction.atomic(using="default"), _limit_hub(connections["default"], deadline):
+        live = owners(keys)
+        tickets = _tickets_hold(held)
+    return live, tickets
+
+
+@contextmanager
+def _limit_hub(conn, deadline):
+    """The hub connection's statements in this block, each bounded by what is left of ``deadline``."""
+    with _within(conn, deadline):
+        yield
+
+
+@contextmanager
+def _within(conn, deadline):
+    """EVERY statement ``conn`` runs in this block (the ORM's included: savepoints, get_or_create's
+    select and insert) is first bounded by what is left of ``deadline``: ``lock_timeout`` and
+    ``statement_timeout`` re-issued from the time remaining just before it (for the transaction only),
+    and none starts once it has passed (:class:`WriteTimeout`). So the statements together, lock waits
+    included, end by the deadline, however many there are.
+
+    The COMMIT is inside the deadline too. Constraints are checked as each statement runs (``SET
+    CONSTRAINTS ALL IMMEDIATE``), so a deferred foreign-key check can't wait at COMMIT outside every
+    bound. When the block's transaction is the outermost one (it commits when the block ends), the
+    bound is re-issued from the time left at the block's end, and NOT taken back: ``SET LOCAL``
+    settings end with the transaction, so they govern the COMMIT. Only when a caller's transaction
+    outlives the block (the block is nested; nothing commits at its end) are the settings in force
+    before it put back.
+
+    Must be entered inside the ``transaction.atomic`` it bounds."""
+    if conn.vendor != "postgresql":
+        if deadline - time.monotonic() <= 0:
+            raise WriteTimeout(f"the write took more than {WRITE_TIMEOUT:.0f} s")
+        yield
+        return
+    nested = len(getattr(conn, "atomic_blocks", ())) > 1  # a caller's transaction outlives this block
+    state = {}
+
+    def left_ms():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise WriteTimeout(f"the write took more than {WRITE_TIMEOUT:.0f} s")
+        return f"{max(1, int(left * 1000))}ms"
+
+    def arm(raw):
+        ms = left_ms()
+        if "before" not in state:
+            raw.execute("SELECT current_setting('lock_timeout'), current_setting('statement_timeout')")
+            state["before"] = raw.fetchone()
+            raw.execute("SET CONSTRAINTS ALL IMMEDIATE")
+        raw.execute("SELECT set_config('lock_timeout', %s, true), set_config('statement_timeout', %s, true)",
+                    [ms, ms])
+
+    def bound(execute, sql, params, many, context):
+        arm(context["cursor"].cursor)  # the driver's cursor: not through this wrapper again
+        return execute(sql, params, many, context)
+
+    try:
+        with conn.execute_wrapper(bound):
+            yield
+        if "before" in state and not nested:
+            with conn.cursor() as cursor:
+                arm(cursor.cursor)  # the COMMIT that follows: bounded by what is left
+    finally:
+        if "before" in state and nested:
+            _unlimit(conn, state["before"])
+
+
+def _unlimit(conn, before):
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT set_config('lock_timeout', %s, true), set_config('statement_timeout', %s, true)",
+                           list(before))
+            cursor.execute("SET CONSTRAINTS ALL DEFERRED")  # Django's foreign keys: INITIALLY DEFERRED
+    except Exception:  # noqa: BLE001 - the transaction failed (or ended): its settings end with it
+        pass
+
+
+def ping():
+    """Raise unless the history database answers (nothing to do when it isn't configured)."""
+    if not configured():
+        return
+    try:
+        with connections[ALIAS].cursor() as cursor:
+            cursor.execute("SELECT 1")
+    except Exception:
+        _drop_connection()
+        raise
 
 
 def _series_id(identity):
@@ -205,24 +509,49 @@ def flush(force=False):
         return 0
     with _state.flush_lock:
         with _state.lock:
+            now = _now()
+            _prune(now)  # the age cap holds while nothing new arrives too
             pending = len(_state.obs) + len(_state.events)
             if not pending:
                 return 0
             due = (pending >= BATCH_ROWS or _state.first_at is None
-                   or time.monotonic() - _state.first_at >= BATCH_AGE)
+                   or now - _state.first_at >= BATCH_AGE)
             if not (force or due):
                 return 0
-            if _state.down_since is not None and time.monotonic() - _state.last_attempt < RETRY_EVERY:
+            if _state.down_since is not None and now - _state.last_attempt < RETRY_EVERY:
                 return 0
-            _state.last_attempt = time.monotonic()
-            obs = [_state.obs.popleft() for _ in range(min(WRITE_ROWS, len(_state.obs)))]
-            events = [_state.events.popleft() for _ in range(min(WRITE_ROWS, len(_state.events)))]
+            _state.last_attempt = now
+            take = min(WRITE_ROWS, MAX_BUFFER)
+            obs = [_state.obs.popleft() for _ in range(min(take, len(_state.obs)))]
+            events = [_state.events.popleft() for _ in range(min(take - len(obs), len(_state.events)))]
             _state.first_at = None if not (_state.obs or _state.events) else 0.0
+            _state.inflight = len(obs) + len(events)
         try:
             dirty = {}
-            with transaction.atomic(using=ALIAS):
+            # ONE deadline for the whole write: the fence, the hub reads and every history statement.
+            deadline = time.monotonic() + WRITE_TIMEOUT
+            # Every statement of it, on both databases, re-bounded from the time left just before it.
+            with transaction.atomic(using=ALIAS), _within(connections[ALIAS], deadline):
+                keys = {r[0][0] for r in obs} | {e[0] for e in events}
+                _fence(keys)
+                checked = {r[0][0] for r in obs if r[6] is not None} | {e[0] for e in events if e[6] is not None}
+                # The hub reads (who owns each key, whether each ticket holds) run under the shared fence
+                # (an exclusive change can't commit between them and the write), in their own hub-database
+                # transaction bounded by what is left of the deadline (lock waits included).
+                live, tickets = _hub_reads(deadline, checked,
+                                           {r[7] for r in obs if r[7] is not None}
+                                           | {e[7] for e in events if e[7] is not None})
+                _follow_owners(live)
+                # Expiry applies to rows in the write too: one buffered more than MAX_BUFFER_AGE ago (the
+                # write was blocked that long) is dropped, counted, never written late.
+                expired = _now() - MAX_BUFFER_AGE
+                late = sum(1 for r in obs if r[-1] < expired) + sum(1 for e in events if e[-1] < expired)
                 rows = []
-                for identity, epoch, value, num, source, provenance in obs:
+                for identity, epoch, value, num, source, provenance, pk, held, queued in obs:
+                    if queued < expired:
+                        continue
+                    if not _owned(identity[0], pk, live) or not tickets.get(held, True):
+                        continue  # removed, the key belongs to another appliance now, or its connector changed
                     sid = _series_id(identity)
                     dirty[sid] = min(dirty.get(sid, epoch), epoch)
                     rows.append(Obs(series_id=sid, observed_at=_dt(epoch), value=value, num=num, source=source,
@@ -230,13 +559,19 @@ def flush(force=False):
                 Obs.objects.bulk_create(rows, ignore_conflicts=True, batch_size=1000)
                 Event.objects.bulk_create(
                     [Event(appliance_key=k, kind=kind, observed_at=_dt(epoch), data=data, source=source,
-                           provenance=provenance) for k, kind, epoch, data, source, provenance in events],
+                           provenance=provenance)
+                     for k, kind, epoch, data, source, provenance, pk, held, queued in events
+                     if queued >= expired and _owned(k, pk, live) and tickets.get(held, True)],
                     ignore_conflicts=True, batch_size=1000)
+                if deadline - time.monotonic() <= 0:
+                    raise WriteTimeout(f"the write took more than {WRITE_TIMEOUT:.0f} s")
         except Exception as exc:  # noqa: BLE001 - keep the rows and try again later
             with _state.lock:
                 _state.obs.extendleft(reversed(obs))
                 _state.events.extendleft(reversed(events))
+                _state.inflight = 0
                 _state.first_at = 0.0
+                _prune()
                 was_up = _state.down_since is None
                 if was_up:
                     _state.down_since = time.time()
@@ -249,33 +584,93 @@ def flush(force=False):
             if _state.down_since is not None:
                 log.info("history: database reachable again after %.0f s", time.time() - _state.down_since)
             _state.down_since = None
+            _state.inflight = 0
+            if late:
+                _state.dropped += late
+                _state.dropped_unlogged += late
+                _log_drops(_now())
             for sid, epoch in dirty.items():
                 _state.dirty[sid] = min(_state.dirty.get(sid, epoch), epoch)
-        return len(obs) + len(events)
+        return len(obs) + len(events) - late
 
 
-def forget(appliance_key):
-    """Delete all of ``appliance_key``'s history, stored and buffered. Raises if the database is unreachable."""
+class WriteTimeout(Exception):
+    """A flush's write ran past :data:`WRITE_TIMEOUT`: abandoned (rolled back), its rows put back."""
+
+
+def _drop_key_cache(key):
+    """Forget the cached series ids (and their rollup state) of ``key``; the caller holds ``_state.lock``."""
+    gone = set()
+    for identity in [i for i in _state.series_ids if i[0] == key]:
+        gone.add(_state.series_ids.pop(identity))
+    for sid in gone:
+        _state.dirty.pop(sid, None)
+    for k in [k for k in _state.rolled if k[0] in gone]:
+        del _state.rolled[k]
+
+
+def _follow_owners(live):
+    """Another process may have removed an appliance and a new one taken its key: series ids cached
+    for the old appliance are dropped once the key's owner changes."""
+    with _state.lock:
+        for key, pk in live.items():
+            prev = _state.key_pk.get(key)
+            if prev is not None and prev != pk:
+                _drop_key_cache(key)
+            _state.key_pk[key] = pk
+
+
+def _in_transaction():
+    """Whether a history transaction is open here (not counting a test case's own)."""
+    conn = connections[ALIAS]
+    return any(not getattr(a, "_from_testcase", False) for a in conn.atomic_blocks)
+
+
+def forget(appliance_key, still=None, appliance_pk=None):
+    """Delete all of ``appliance_key``'s history, stored and buffered. Raises if the database is unreachable.
+
+    The database goes first, under the key's exclusive fence (:func:`_fence`): a writer in any process
+    either committed before (its rows go too) or runs after and sees the removal. When the database
+    can't be reached nothing is purged. The caller has persisted the removal (``appliances.remove``).
+
+    ``still()`` is checked INSIDE the exclusive fence, before anything is deleted: the key-scoped purge
+    runs only while the removal it was started for still holds (the same appliance row, still marked).
+    A finisher that read the key before another finisher removed the row, and a replacement took the
+    key and wrote history, sees ``still()`` False here and deletes nothing (the replacement's writers
+    take the shared fence, so none of its history can be in flight past this check). Returns whether
+    it purged. ``appliance_pk`` scopes the in-memory buffer drop to that appliance's rows.
+
+    Its own history transaction, committed before it returns (a failure to commit raises): never inside
+    another one, whose commit could fail after the caller went on (:func:`exclusive` only logs that),
+    so it refuses to run in one. Locks: the flush lock, then the key's fence, the order :func:`flush`
+    takes them in."""
     from .models import Event, Series
 
+    if configured() and _in_transaction():
+        raise RuntimeError("history: forget() must commit on its own, not inside another transaction")
     with _state.flush_lock:
+        if configured():
+            with transaction.atomic(using=ALIAS):
+                _fence([appliance_key], shared=False)
+                if still is not None and not still():
+                    return False
+                Series.objects.filter(appliance_key=appliance_key).delete()
+                Event.objects.filter(appliance_key=appliance_key).delete()
+        elif still is not None and not still():
+            return False
+
+        def mine(key, pk):
+            return key == appliance_key and (appliance_pk is None or pk is None or pk == appliance_pk)
+
         with _state.lock:
-            _state.obs = deque(row for row in _state.obs if row[0][0] != appliance_key)
-            _state.events = deque(row for row in _state.events if row[0] != appliance_key)
-            for key in [k for k in _state.last if k[0] == appliance_key]:
+            _state.obs = deque(row for row in _state.obs if not mine(row[0][0], row[6]))
+            _state.events = deque(row for row in _state.events if not mine(row[0], row[6]))
+            for key in [k for k, v in _state.last.items() if mine(k[0], v[3])]:
                 del _state.last[key]
-            gone = set()
-            for identity in [i for i in _state.series_ids if i[0] == appliance_key]:
-                gone.add(_state.series_ids.pop(identity))
-            for sid in gone:
-                _state.dirty.pop(sid, None)
-            for key in [k for k in _state.rolled if k[0] in gone]:
-                del _state.rolled[key]
-        if not configured():
-            return
-        with transaction.atomic(using=ALIAS):
-            Series.objects.filter(appliance_key=appliance_key).delete()
-            Event.objects.filter(appliance_key=appliance_key).delete()
+            if appliance_pk is None or _state.key_pk.get(appliance_key) in (None, appliance_pk):
+                _drop_key_cache(appliance_key)
+                _state.key_pk.pop(appliance_key, None)
+        return True
 
 
 def down_since(now=None):
@@ -289,7 +684,11 @@ def down_since(now=None):
 
 
 def status():
-    return {"enabled": enabled(), "buffered": len(_state.obs) + len(_state.events), "dropped": _state.dropped,
+    """The buffer: rows not yet written (waiting, or in a write that may still fail and put them back),
+    rows dropped over the cap since the hub started, and the outage."""
+    with _state.lock:
+        buffered = len(_state.obs) + len(_state.events) + _state.inflight
+    return {"enabled": enabled(), "buffered": buffered, "dropped": _state.dropped,
             "down_since": _dt(_state.down_since) if _state.down_since else None}
 
 
@@ -387,23 +786,42 @@ def retention(now=None):
 
 
 def heartbeats(now=None):
-    """Re-record unchanged current values of appliances whose source is alive, every :data:`HEARTBEAT`."""
-    from appliances.models import CurrentValue, Mapping
+    """Re-record unchanged current values of appliances whose source is alive, every :data:`HEARTBEAT`.
+
+    Only appliances with a connector. Liveness, source, mapping version and the appliance's ticket
+    (binding, install, image and mapping version) come from ONE query, so a heartbeat never pairs one
+    connector's liveness with another's ticket. The ticket isn't checked here: :func:`flush` writes the
+    row only if it still holds under the fence a connector or mapping change takes (:func:`exclusive`)."""
+    from appliances import bindings
+    from appliances.models import CurrentValue
 
     now = now or time.time()
-    alive = {m.appliance_id: m for m in Mapping.objects.filter(approved_at__isnull=False, version__gt=0,
-                                                               alive_at__gte=now - ALIVE_WITHIN)
-             .exclude(source="").select_related("appliance")}
+    rows = (bindings._tickets("appliance__key", "appliance__type", "appliance__mapping__source")
+            .filter(appliance__mapping__approved_at__isnull=False, appliance__mapping__version__gt=0,
+                    appliance__mapping__alive_at__gte=now - ALIVE_WITHIN)
+            .exclude(appliance__mapping__source=""))
+    alive = {}
+    for row in rows:
+        held = bindings._to_ticket(row)
+        key, type_id, source = row[8:11]
+        if held.binding is None or held.image is None:
+            continue
+        alive[held.appliance] = (key, type_id, source, held)
     by_appliance = {}
     for cv in CurrentValue.objects.filter(appliance_id__in=list(alive)):
         by_appliance.setdefault(cv.appliance_id, {})[cv.sensor] = cv.value
     for pk, values in by_appliance.items():
-        m = alive[pk]
-        due = {s: v for s, v in values.items()
-               if now - (_state.last.get((m.appliance.key, s)) or (None, 0.0))[1] >= HEARTBEAT}
-        if due:
-            ingest(m.appliance.key, due, now, m.source, units=units_for(m.appliance.type),
-                   mapping_version=m.version)
+        key, type_id, source, held = alive[pk]
+        due = {}
+        for s, v in values.items():
+            last = _state.last.get((key, s))
+            at = last[1] if last is not None and last[3] == pk else 0.0
+            if now - at >= HEARTBEAT:
+                due[s] = v
+        if not due:
+            continue
+        ingest(key, due, now, source, units=units_for(type_id), mapping_version=held.version,
+               appliance_pk=pk, ticket=held)
 
 
 def units_for(type_id):

@@ -10,7 +10,7 @@ from appliances import apply, identity, views, worker
 from appliances.models import Appliance, Incident, Mapping
 from hub_settings import vault
 
-from .base import SPEC, appliance, approved_mapping, connector_install
+from .base import SPEC, appliance, approved_mapping, connector_install, mapping_stamp
 
 KEY = vault.new_key()
 REGISTRY = {
@@ -26,6 +26,8 @@ REGISTRY = {
 
 
 class PagesTests(TestCase):
+    databases = {"default", "history"}  # a mapping save takes the history fence; no fence, no save
+
     def setUp(self):
         vault.set_provider(vault.StaticKeyProvider(("k1", KEY)))
         self.addCleanup(vault.set_provider, None)
@@ -76,7 +78,7 @@ class PagesTests(TestCase):
         self.assertContains(page, "Not encrypted")
         r = self.client.post(reverse("appliances_mapping", args=["water-heater"]), {
             "ha_instance": "ha", "ha_device": "dev1", "esphome_host": "192.168.10.28", "esphome_port": "6053",
-            "esphome_key": "c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0MTI=",
+            "esphome_key": "c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0MTI=", "stamp": mapping_stamp("water-heater"),
         })
         self.assertEqual(r.status_code, 302)
         m = Appliance.objects.get(key="water-heater").mapping
@@ -91,9 +93,99 @@ class PagesTests(TestCase):
     def test_approve_needs_the_required_roles(self):
         appliance(self.install)
         r = self.client.post(reverse("appliances_mapping", args=["heater"]), {
-            "ha_instance": "ha", "ha_device": "dev1", "role_upper_temp": "", "esphome_host": ""})
+            "ha_instance": "ha", "ha_device": "dev1", "role_upper_temp": "", "esphome_host": "",
+            "stamp": mapping_stamp("heater")})
         self.assertEqual(r.status_code, 400)
         self.assertFalse(Mapping.objects.filter(appliance__key="heater", approved_at__isnull=False).exists())
+
+    def test_add_while_the_connector_is_updating_changes_nothing(self):
+        from broker import leases
+
+        lease = leases.acquire("econet", "update")  # another process is updating it
+        try:
+            r = self.client.post(reverse("appliances_new", args=["econet"]),
+                                 {"name": "Water heater", "type": "water_heater/1"})
+        finally:
+            lease.release()
+        self.assertContains(r, "EcoNet is updating. Nothing has changed. Try again in a minute.", status_code=409)
+        # Nothing changed: the neutral note, not a warning (UX spec I).
+        self.assertContains(r, '<div class="hst-note info" role="status"><i class="fas fa-circle-info" '
+                               'aria-hidden="true"></i> EcoNet is updating.', status_code=409)
+        self.assertFalse(Appliance.objects.exists())
+
+    def test_add_after_the_connector_was_uninstalled_meanwhile_changes_nothing(self):
+        from appliances import bindings
+        from broker.models import AppInstall
+
+        real = bindings.check_key
+
+        def uninstalled_meanwhile(key):
+            real(key)
+            AppInstall.objects.filter(app_id="econet").delete()
+
+        with mock.patch.object(bindings, "check_key", uninstalled_meanwhile):
+            r = self.client.post(reverse("appliances_new", args=["econet"]),
+                                 {"name": "Water heater", "type": "water_heater/1"})
+        self.assertRedirects(r, reverse("appliances_connectors"), fetch_redirect_response=False)
+        self.assertFalse(Appliance.objects.exists())
+        self.assertContains(self.client.get(reverse("appliances_connectors")),
+                            "EcoNet isn't installed any more. Nothing has changed.")
+
+    def test_add_after_an_update_dropped_the_type_changes_nothing(self):
+        from appliances import bindings
+        from broker.models import AppInstall
+
+        real = bindings.check_key
+
+        def updated_meanwhile(key):
+            real(key)
+            row = AppInstall.objects.get(app_id="econet")
+            row.manifest = dict(row.manifest, appliance_types=[])
+            row.save(update_fields=["manifest"])
+
+        with mock.patch.object(bindings, "check_key", updated_meanwhile):
+            r = self.client.post(reverse("appliances_new", args=["econet"]),
+                                 {"name": "Water heater", "type": "water_heater/1"})
+        self.assertContains(r, "Nothing has changed.", status_code=409)
+        self.assertContains(r, '<div class="hst-note info" role="status"><i class="fas fa-circle-info" '
+                               'aria-hidden="true"></i> EcoNet can', status_code=409)
+        self.assertFalse(Appliance.objects.exists())
+
+    def test_a_stale_add_page_after_an_uninstall_or_an_update_says_why(self):
+        """The page was shown, then the connector was uninstalled or lost the type: the answer says so
+        (not a 404, nor an error on a type picker the page no longer shows), and nothing is added."""
+        from broker.models import AppInstall
+
+        form = {"name": "Water heater", "type": "water_heater/1"}
+        row = AppInstall.objects.get(app_id="econet")
+        row.manifest = dict(row.manifest, appliance_types=[])
+        row.save(update_fields=["manifest"])
+        r = self.client.post(reverse("appliances_new", args=["econet"]), form)
+        self.assertContains(r, "EcoNet can&#x27;t read a water heater now. Nothing has changed.", status_code=400)
+        self.assertNotContains(r, "Pick a type this connector reads.", status_code=400)
+        AppInstall.objects.filter(app_id="econet").delete()
+        with mock.patch("broker.catalog.snapshot", return_value={"apps": {"econet": {"name": "EcoNet"}}}):
+            r = self.client.post(reverse("appliances_new", args=["econet"]), form)
+            self.assertRedirects(r, reverse("appliances_connectors"), fetch_redirect_response=False)
+            self.assertContains(self.client.get(reverse("appliances_connectors")),
+                                "EcoNet isn't installed any more. Nothing has changed.")
+        # An id the hub doesn't know: its text from the URL is never shown.
+        r = self.client.post(reverse("appliances_new", args=["Injected_Text"]), form)
+        self.assertRedirects(r, reverse("appliances_connectors"), fetch_redirect_response=False)
+        page = self.client.get(reverse("appliances_connectors"))
+        self.assertContains(page, "That connector isn't installed any more. Nothing has changed.")
+        self.assertNotContains(page, "Injected")
+        self.assertFalse(Appliance.objects.exists())
+
+    def test_create_appliance_needs_a_real_connector(self):
+        from appliances import bindings
+
+        from broker.tests.base import make_install
+
+        plain = make_install("plain")
+        with self.assertRaises(bindings.BindError):
+            bindings.create_appliance("lamp", plain, "water_heater/1", "Lamp")
+        self.assertFalse(Appliance.objects.exists())
 
     def test_bad_appliance_id_is_refused(self):
         r = self.client.post(reverse("appliances_new", args=["econet"]),

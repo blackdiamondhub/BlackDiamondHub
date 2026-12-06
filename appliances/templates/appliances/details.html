@@ -13,14 +13,21 @@
     .ap-det a.back { color: var(--mut); text-decoration: none; font-size: 14px; }
 </style>
 <div class="ap-det">
-    <p><a class="back" href="{% url 'appliances' %}#appliance-{{ appliance.key }}"><i class="fas fa-arrow-left" aria-hidden="true"></i> Appliances</a></p>
+    <p><a class="back" href="{% url 'appliances' %}#appliance-{{ appliance.key }}"><i class="fas fa-chevron-left" aria-hidden="true"></i> Appliances</a></p>
     <div class="hst-head">
         <div>
             <h2>{{ appliance.name }}</h2>
-            <p>{{ type_title }}, read by {{ appliance.install|app_name }}. What the device reports fills in on its own; anything you enter here wins. Staff only: guests never see these.</p>
+            <p>{{ type_title }}. What the device reports fills in on its own; anything you enter here wins. Admin only: guests never see these.</p>
         </div>
     </div>
     {% if saved %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Saved.</div>{% endif %}
+    <section class="hst-card" id="ap-connector">
+        <h3>Connector</h3>
+        <div class="hst-row"><div class="lbl"><b>Read by: {{ read_by }}</b></div></div>
+        {% if connector_history %}
+        <div class="hst-row"><div class="lbl"><b>Connector history</b>{% for line in connector_history %}<small>{{ line }}</small>{% endfor %}</div></div>
+        {% endif %}
+    </section>
     <form method="post" autocomplete="off">
         {% csrf_token %}
         <section class="hst-card">

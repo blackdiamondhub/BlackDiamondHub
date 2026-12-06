@@ -524,6 +524,36 @@ or asking Stefan about VM RAM.
   identity, so rebinding doesn't fork series.
 - **Delete appliance** is explicit (hold to confirm) and removes its history.
 
+### 12.3 As built (milestone 2)
+
+- `appliances.Binding` (`appliances/models.py`) records each interval: `app_id`, the
+  `publisher` the hub verified, the image, contract, sources, the mapping spec digest, `since`,
+  `until`, why it ended and who approved it. A partial unique index allows one active binding
+  per appliance; the install foreign key is `SET_NULL`, so ended bindings outlive the install.
+- `appliances/bindings.py` is the only code that asks "which connector reads this appliance"
+  (`active`, `connector_of`, `bound_to`, `ACTIVE`). `appliances/tests/test_bindings_guard.py`
+  fails on any other Python or template that reads the old column or relation.
+- The old `install_id` column stays as a shadow (`Appliance.legacy_install`, nullable) written by
+  `bindings` only, so the previous image still runs on this schema. `manage.py
+  appliance_bindings --check` / `--reconcile` repair rows the previous image wrote. A later
+  release drops the column.
+- Every write from a connector, the source worker, heartbeats and backfills carries a ticket
+  (appliance, binding, mapping version) and is dropped once the ticket is stale. History is
+  buffered only after the hub's transaction commits. Locks are taken in one order: lease,
+  fence, `rules._lock`, then rows (install, appliances, binding, mapping, incident, delivery).
+- Uninstall offers Keep (default) or Remove for the connector's appliances; the form carries a
+  token of what it listed and a changed list is refused. Kept appliances show "No connector",
+  open nothing and send nothing; the weekly summary has one line each.
+- A reinstall or update of the same app id from the same verified publisher (the catalog repo's account,
+  checked against the image the manifest was verified on) reconnects; a publisher change ends
+  the bindings before the new image is asked for. Anything else is Settings → Connectors →
+  Connect, which shows the comparison and refuses a page that is out of date.
+- Outbox pushes are claimed (`sending`, with an expiry) before the send and rechecked at claim:
+  a hub that dies mid-send may send a duplicate, never a push for an appliance with no connector.
+- Each install gets a fresh random credential generation, never one used before by that app id.
+- Seams for later milestones: `appliances.register` (5) creates through `bindings.check_key`
+  and `create_appliance`; the history grant for a new connector (3) goes on `Binding`.
+
 ## 13. Changes to appliances-design.md (v3)
 
 | v3 section | Change |
@@ -541,8 +571,11 @@ or asking Stefan about VM RAM.
 ## 14. Milestones (in value order)
 
 1. **`PROTECT` on `Appliance.install`, full removal** (shipped; §12.2).
-2. **Bindings:** additive `Binding`, unbound state, admin rebinding, explicit delete.
-   *Planning (2026-12-05).*
+2. **Bindings:** additive `Binding`, unbound state, admin rebinding, explicit delete
+   (§12.3). Release A (this one) writes the binding and the old column, so milestone 1 is still a
+   rollback target. Release B, after A is stable at both sites, stops writing the column and
+   clears it (milestone 1 is no longer a rollback target). Release C, after B has soaked at Sun
+   Peaks, drops it.
 3. **Control for Rheem** (with v3 Beta 2): command pipeline over a **transport interface**
    with an in-hub adapter (so bridge dispatch isn't written twice), principal tickets, consumer
    broker ops and grants, per-contract rate limits, external-change classification.

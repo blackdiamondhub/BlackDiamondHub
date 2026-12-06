@@ -23,4 +23,21 @@ class HealthCheckMiddleware:
                 cursor.execute('SELECT 1')
         except Exception as exc:  # noqa: BLE001 - any DB failure means unhealthy
             return JsonResponse({'status': 'error', 'db': str(exc)[:200]}, status=503)
-        return JsonResponse({'status': 'ok'})
+        body = {'status': 'ok'}
+        history = _history()
+        if history is not None:
+            body['history'] = history
+        return JsonResponse(body)
+
+
+def _history():
+    """The appliance-history buffer (rows waiting, rows dropped over its cap since the hub started), when
+    history is on in this process; None otherwise."""
+    try:
+        from appliance_history import store
+    except Exception:  # noqa: BLE001 - never fail a health probe on it
+        return None
+    if not store.enabled():
+        return None
+    s = store.status()
+    return {'buffered': s['buffered'], 'dropped': s['dropped'], 'down': s['down_since'] is not None}

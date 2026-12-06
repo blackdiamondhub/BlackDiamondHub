@@ -356,6 +356,7 @@ class ManagerTests(TestCase):
         class Fake:
             def __init__(self, m):
                 self.version, self.stopped = m.version, False
+                self.binding_id = m.binding_id
                 made.append(self)
 
             def start(self):
@@ -375,6 +376,12 @@ class ManagerTests(TestCase):
         mapping.save()
         manager.sync()
         self.assertTrue(made[0].stopped)
+        self.assertEqual(len(made), 2)
+        # None once it has no connector.
+        from appliances import bindings
+        bindings.end(heater, bindings.Binding.UNINSTALL)
+        manager.sync()
+        self.assertTrue(made[1].stopped)
         self.assertEqual(len(made), 2)
 
     def test_restarts_a_stuck_runner(self):

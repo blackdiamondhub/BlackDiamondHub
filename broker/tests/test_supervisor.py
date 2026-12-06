@@ -17,7 +17,7 @@ from broker import catalog, lifecycle, proxy, remote, services, supervisor
 from broker.models import AppInstall
 from broker.tokens import token_for
 
-from .base import make_install, reset_broker
+from .base import G, make_install, reset_broker, sequential_generations
 from .test_proxy import FakeUpstream, ProxyTestCase, response, run, scope
 from broker.tests.base import save_all
 
@@ -74,7 +74,7 @@ class FakeSupervisor:
             self.apps[app_id] = body
             return httpx.Response(202, json=self.view(app_id))
         if app_id not in self.apps:
-            return httpx.Response(404, json={"detail": f"unknown app {app_id}"})
+            return httpx.Response(404, json={"error": "app_not_found", "app": app_id, "detail": f"unknown app {app_id}"})
         if method == "DELETE":
             del self.apps[app_id]
             return httpx.Response(200, json={"deleted": app_id,
@@ -299,6 +299,7 @@ class ServiceTests(SupervisorMixin, CatalogTestCase, TestCase):
         super().setUp()
         reset_broker()
         self.addCleanup(reset_broker)
+        sequential_generations(self)
         patcher = patch.object(services, "sleep", lambda s: None)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -434,14 +435,15 @@ class ServiceTests(SupervisorMixin, CatalogTestCase, TestCase):
         with self.assertRaises(supervisor.Unsupported):
             services.rotate_token("hello")
         record.refresh_from_db()
-        self.assertEqual((record.generation, record.settings_pending), (1, False))
+        self.assertEqual((record.generation, record.settings_pending), (G(1), False))
         self.assertEqual(self.sup.apps["hello"]["token"], old)
         self.assertEqual(len([r for r in self.sup.requests if r.method == "PUT"]), puts)
 
     def test_uninstall(self):
         self.install()
-        self.assertEqual(services.uninstall("hello", purge=True), {"deleted": "hello", "purged_data": True,
-                                                                             "report_pending": False})
+        self.assertEqual(services.uninstall("hello", purge=True),
+                         {"deleted": "hello", "purged_data": True, "report_pending": False,
+                          "appliances": {"kept": [], "removed": [], "still_removing": []}})
         self.assertFalse(AppInstall.objects.exists())
         self.assertEqual(self.sup.apps, {})
         with self.assertRaisesMessage(services.ServiceError, "isn't installed"):

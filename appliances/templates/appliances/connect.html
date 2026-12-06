@@ -1,0 +1,101 @@
+{% extends 'hub_settings/_layout.html' %}
+
+{% block section %}
+<style>
+    .ap-cn a.back { display: inline-flex; align-items: center; gap: 6px; min-height: 48px; color: var(--mut); text-decoration: none; font-size: 14px; }
+    .ap-cn .pick { display: flex; flex-direction: column; gap: 0; }
+    .ap-cn .pick a { display: flex; align-items: center; gap: 12px; min-height: 56px; padding: 0 22px; color: inherit; text-decoration: none; border-top: 1px solid var(--line); }
+    .ap-cn .pick a:first-of-type { border-top: 0; }
+    .ap-cn .pick .dot { width: 20px; height: 20px; border-radius: 50%; border: 2px solid var(--mut); flex: none; display: inline-flex; align-items: center; justify-content: center; }
+    .ap-cn .pick a[aria-checked="true"] .dot { border-color: var(--acc); }
+    .ap-cn .pick a[aria-checked="true"] .dot::after { content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--acc); }
+    .ap-cn table.cmp { width: 100%; border-collapse: collapse; font-size: 14.5px; }
+    .ap-cn table.cmp th, .ap-cn table.cmp td { text-align: left; vertical-align: top; padding: 12px 22px; border-top: 1px solid var(--line); }
+    .ap-cn table.cmp thead th { border-top: 0; color: var(--mut); font-weight: 600; font-size: 13px; }
+    .ap-cn table.cmp tbody th { color: var(--mut); font-weight: 600; width: 16%; white-space: nowrap; }
+    .ap-cn table.cmp td { width: 42%; overflow-wrap: anywhere; }
+    .ap-cn .flag { color: #fb923c; display: block; }
+    .ap-cn .after-line { display: block; }
+    .ap-cn .flag i { margin-right: 4px; }
+    .ap-cn .acts { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 18px; }
+    .ap-cn .acts .hst-btn { min-height: 48px; display: inline-flex; align-items: center; justify-content: center; text-decoration: none; padding: 0 20px; }
+    .ap-cn .hst-note + .hst-note { margin-top: -6px; }
+    .ap-cn #ap-cn-go:disabled { background: transparent; border: 1px solid var(--line); color: var(--mut); opacity: 1; cursor: default; }
+    @media (max-width: 760px) {
+        .ap-cn table.cmp thead { display: none; }
+        .ap-cn table.cmp, .ap-cn table.cmp tbody, .ap-cn table.cmp tr, .ap-cn table.cmp th, .ap-cn table.cmp td { display: block; width: auto; }
+        .ap-cn table.cmp tr { border-top: 1px solid var(--line); padding: 10px 0; }
+        .ap-cn table.cmp tr:first-child { border-top: 0; }
+        .ap-cn table.cmp th, .ap-cn table.cmp td { border-top: 0; padding: 2px 18px; }
+        .ap-cn table.cmp td::before { content: attr(data-col) ": "; color: var(--mut); }
+        .ap-cn .acts .hst-btn { flex: 1 0 100%; }
+    }
+</style>
+<div class="ap-cn">
+    <p><a class="back" href="{{ back }}"><i class="fas fa-chevron-left" aria-hidden="true"></i> Connectors</a></p>
+    <div class="hst-head">
+        <div>
+            <h2>Connect {{ appliance.name }}</h2>
+            <p>Check what changes, then connect. Its readings, history and mapping are kept.</p>
+        </div>
+    </div>
+    {% if stale %}
+    <div class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ stale }} Check the comparison below, then connect.</div>
+    {% endif %}
+    {% if error %}{% if retry %}<div class="hst-note bad" role="alert"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> {{ error }} <a class="ap-msg-link" href="?to={{ target.app_id|urlencode }}">Try again</a></div>{% else %}<div class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ error }}</div>{% endif %}{% endif %}
+
+    {% if candidates|length > 1 %}
+    <section class="hst-card">
+        <h3 id="ap-cn-pick">Connector</h3>
+        <div class="pick" role="radiogroup" aria-labelledby="ap-cn-pick">
+            {% for c in candidates %}
+            <a href="?to={{ c.app_id|urlencode }}" role="radio" aria-checked="{% if target and c.app_id == target.app_id %}true{% else %}false{% endif %}" data-keep-scroll>
+                <span class="dot" aria-hidden="true"></span> {{ c.name }}
+            </a>
+            {% endfor %}
+        </div>
+    </section>
+    {% endif %}
+
+    {% if compare %}
+    <section class="hst-card">
+        <table class="cmp">
+            <thead><tr><th scope="col"><span class="visually-hidden">What</span></th><th scope="col">Now</th><th scope="col">After</th></tr></thead>
+            <tbody>
+                {% for r in compare.rows %}
+                <tr>
+                    <th scope="row">{{ r.label }}</th>
+                    <td data-col="Now">{{ r.now }}</td>
+                    <td data-col="After">{% for a in r.after %}{% if a.flag == "warn" %}<span class="flag"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i>{{ a.text }}</span>{% elif a.flag %}<span class="flag"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i>{% if a.text %}{{ a.text }} · {% endif %}{{ a.flag }}</span>{% else %}<span class="after-line">{{ a.text }}</span>{% endif %}{% endfor %}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </section>
+    {% endif %}
+
+    <form method="post" class="acts" id="ap-cn-form">
+        {% csrf_token %}
+        <input type="hidden" name="to" value="{{ target.app_id }}">
+        <input type="hidden" name="token" value="{{ token }}">
+        <button type="submit" class="hst-btn" id="ap-cn-go"{% if not compare or error %} disabled{% endif %}>{% if compare and not compare.kept %}Connect and review mapping{% else %}Connect to {{ target_name|default:"a connector" }}{% endif %}</button>
+        <a class="hst-btn ghost" href="{{ back }}">Cancel</a>
+    </form>
+</div>
+<script>
+    document.addEventListener('DOMContentLoaded', function () {
+        var form = document.getElementById('ap-cn-form');
+        if (form) form.addEventListener('submit', function () {
+            var btn = document.getElementById('ap-cn-go');
+            btn.textContent = 'Connecting…';
+            setTimeout(function () { btn.disabled = true; }, 0);
+        });
+        // Choosing another connector reloads the comparison; keep the scroll position.
+        var y = sessionStorage.getItem('ap-cn-scroll');
+        if (y !== null) { window.scrollTo(0, parseInt(y, 10) || 0); sessionStorage.removeItem('ap-cn-scroll'); }
+        document.querySelectorAll('[data-keep-scroll]').forEach(function (a) {
+            a.addEventListener('click', function () { sessionStorage.setItem('ap-cn-scroll', String(window.scrollY)); });
+        });
+    });
+</script>
+{% endblock %}

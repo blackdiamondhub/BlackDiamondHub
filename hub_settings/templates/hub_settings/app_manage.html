@@ -22,6 +22,7 @@
 {% if job and job.state == 'failed' %}<div class="hst-note bad">{{ job.label }} failed: {{ job.error }}</div>{% endif %}
 {% if note %}<div class="hst-note{% if note_bad %} bad{% elif note_warn %} warn{% endif %}" role="status" id="ap-note"><i class="fas {% if note_bad or note_warn %}fa-circle-exclamation{% else %}fa-circle-info{% endif %}" aria-hidden="true"></i> {{ note }}</div>{% endif %}
 {% if error %}<div class="hst-note bad">{{ error }}</div>{% endif %}
+{% if publisher_note %}<div class="hst-note warn" role="status" id="ap-publisher-note"><i class="fas fa-circle-exclamation" aria-hidden="true"></i> {{ publisher_note.text }} <a class="ap-msg-link" href="{{ publisher_note.link }}">{{ publisher_note.link_text }}</a></div>{% endif %}
 <div id="tt-check-slot">{% if talks.check_note %}<div class="hst-note warn" id="tt-check" role="status"><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> <span id="tt-check-text">{{ talks.check_note }}</span> <a class="ap-msg-link tt-check-link" href="#talks-to" id="tt-check-link">{% if talks.check == 1 %}Check it{% else %}Check them{% endif %} ›</a></div>{% endif %}</div>
 {% if app.busy and job.label == 'Updating' and job.info.kind == 'new_build' %}
 <section class="hst-card" id="updating">
@@ -137,7 +138,18 @@
 </section>
 <form method="post" action="{% url 'hub_settings_app_uninstall' app.id %}" id="ap-uninstall" class="ap-uninstall">{% csrf_token %}
     {% for r in read_by %}<p class="ap-sub ap-uninstall-readers">{{ r.text }}</p>{% endfor %}
-    {% if appliances %}<p class="ap-sub">Uninstalling also removes {{ appliances|join:", " }} with {% if appliances|length > 1 %}their{% else %}its{% endif %} readings, incidents and history.</p>{% endif %}
+    <input type="hidden" name="appliances_token" value="{{ uninstall.appliances_token }}">
+    <div id="ap-uninstall-appl"{% if not uninstall.appliances %} hidden{% endif %}>
+        <fieldset class="ap-appl">
+            <legend class="ap-sub">Its appliances: <span data-appl-names>{{ uninstall.appliances|join:", " }}</span></legend>
+            <label class="ap-choice"><input type="radio" name="appliances" value="keep" checked>
+                <span><b>Keep them, with no connector</b>
+                <small>Their readings, history and mapping stay. They show "No connector" and send no alerts until you connect them again. <span data-reconnect-yes{% if not uninstall.reconnects %} hidden{% endif %}>Reinstalling {{ app.label }} reconnects them.</span><span data-reconnect-no{% if uninstall.reconnects %} hidden{% endif %}>After a reinstall, connect them in Settings → Connectors.</span></small></span></label>
+            <label class="ap-choice"><input type="radio" name="appliances" value="remove">
+                <span><b>Remove them and their history</b>
+                <small>Deletes their readings, incidents and history. This can't be undone.</small></span></label>
+        </fieldset>
+    </div>
     <label class="ap-sub ap-purge"><input type="checkbox" name="purge"> Also delete its data</label>
     <p class="hst-note bad" id="ap-uninstall-err" role="alert" hidden></p>
     <button type="button" id="ap-uninstall-btn" data-bdh-hold data-hold-variant="compact" data-hold-tone="danger" data-hold-pending="Uninstalling…"
@@ -194,8 +206,39 @@ document.addEventListener('DOMContentLoaded', function () {
         err.textContent = text;
         err.hidden = !text;
         err.className = 'hst-note ' + (tone || 'bad');
-        err.setAttribute('role', tone === 'warn' ? 'status' : 'alert');
+        err.setAttribute('role', tone === 'warn' || tone === 'info' ? 'status' : 'alert');
+        if ((tone === 'info' || tone === 'warn') && text) {
+            var i = document.createElement('i');
+            i.className = 'fas ' + (tone === 'info' ? 'fa-circle-info' : 'fa-circle-exclamation'); i.setAttribute('aria-hidden', 'true');
+            err.insertBefore(document.createTextNode(' '), err.firstChild);
+            err.insertBefore(i, err.firstChild);
+        }
     }
+    // Keep or remove the connector's appliances (UX spec D): the hold's sub-line says what Remove does.
+    var applBox = document.getElementById('ap-uninstall-appl');
+    function radios() { return form.querySelectorAll('input[name="appliances"]'); }
+    function applCount() {
+        var names = applBox.querySelector('[data-appl-names]').textContent.trim();
+        return names ? names.split(', ') : [];
+    }
+    function syncSub() {
+        if (btn.disabled) return;
+        var remove = !applBox.hidden && form.elements.appliances && form.elements.appliances.value === 'remove';
+        var names = applCount(), sub = null;
+        if (remove && names.length) sub = names.length === 1 ? 'and remove ' + names[0] : 'and remove ' + names.length + ' appliances';
+        window.bdh.hold.label(btn, 'Uninstall ' + NAME, sub);
+    }
+    function lockChoice(on) { radios().forEach(function (r) { r.disabled = on; }); }
+    function reloadChoice(d) {
+        form.elements.appliances_token.value = d.appliances_token || '';
+        applBox.querySelector('[data-appl-names]').textContent = (d.appliances || []).join(', ');
+        applBox.hidden = !(d.appliances && d.appliances.length);
+        applBox.querySelector('[data-reconnect-yes]').hidden = !d.reconnects;
+        applBox.querySelector('[data-reconnect-no]').hidden = !!d.reconnects;
+        radios().forEach(function (r) { r.checked = r.value === 'keep'; });
+        syncSub();
+    }
+    radios().forEach(function (r) { r.addEventListener('change', syncSub); });
     function noReply() {
         note('No reply from the hub. Go back to Apps to see whether ' + NAME + ' is still installed.', 'warn');
         return unsure;
@@ -204,6 +247,7 @@ document.addEventListener('DOMContentLoaded', function () {
         note('');
         var box = form.elements.purge, purge = box && box.checked, body = new FormData(form);
         if (box) box.disabled = true;  // from pending on, the choice is made
+        lockChoice(true);
         return timed(form.action, { method: 'POST', body: body, headers: { 'Accept': 'application/json' } }, Number(form.dataset.waitMs) || 180000)
             .then(function (res) { return res.d; }, function () { return null; })
             .then(function (d) {
@@ -219,9 +263,23 @@ document.addEventListener('DOMContentLoaded', function () {
                     }
                     return go(d.next);
                 }
+                if (d && d.ok === false && (d.stale || d.info)) {
+                    // Refused before anything changed: a neutral note, and the button back to idle.
+                    note(d.error || '', 'info');
+                    if (d.stale) reloadChoice(d);
+                    if (box) box.disabled = false;
+                    lockChoice(false);
+                    return 'idle';
+                }
                 if (d && d.ok === false) {  // the hub said no: the box is back with the button
-                    note(d.error || '');
-                    if (box) setTimeout(function () { box.disabled = false; }, failed.reset);
+                    note(d.error || '', d.tone === 'warn' ? 'warn' : 'bad');
+                    if (d.link && d.error) {  // its appliances have no connector now: where to connect them
+                        var a = document.createElement('a');
+                        a.className = 'ap-msg-link'; a.href = d.link; a.textContent = d.link_text || 'Connectors';
+                        err.appendChild(document.createTextNode(' '));
+                        err.appendChild(a);
+                    }
+                    setTimeout(function () { if (box) box.disabled = false; lockChoice(false); }, failed.reset);
                     return failed;
                 }
                 // No reply we can read: is the app still installed?
