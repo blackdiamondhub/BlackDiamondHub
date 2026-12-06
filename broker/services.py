@@ -158,19 +158,17 @@ def hub_builds(install):
 def rollback_paired(install, view):
     """Whether a rollback of ``install`` changes a hub-paired build at EITHER end (hub M2), so it goes only
     with an operation id to a supervisor that keeps outcomes (``supervisor._with_op``): the build that
-    runs (:func:`hub_builds`), or the one it restores (``view``'s ``previous_image``), classified by its
-    own catalog listing (by digest, else its version's entry): one that asks ``appliances.report`` is a
-    connector. A build the catalog can't classify counts as hub-paired (fail closed). An update's or a
+    runs (:func:`hub_builds`), or the one it restores (``view``'s ``previous_image``), classified only by
+    the catalog entry of that exact digest (``catalog.by_image``): one that asks ``appliances.report`` is
+    a connector. Never by its version: another build of the same version says nothing about this one. A
+    build no entry lists by digest counts as hub-paired (fail closed). An update's or a
     rebuild's both ends are in :func:`hub_builds` already (the row asks for the target's permissions
     before its request; a rebuild keeps the version)."""
     if hub_builds(install):
         return True
     prev = (view or {}).get("previous_image") or ""
-    prev_version = (view or {}).get("previous_version") or ""
     try:
         entry = catalog.by_image(install.app_id, prev) if prev else None
-        if entry is None and prev_version:
-            entry = catalog.find(install.app_id, prev_version)
     except catalog.CatalogError:
         entry = None
     if entry is None:
@@ -717,22 +715,38 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
             record.save(update_fields=fields)
             _put(record, expect_image=build, op=op)
     except supervisor.SupervisorError as exc:
-        if _not_taken(exc, op, record.app_id):
+        source = _source_stays(exc, op, record.app_id)
+        if source:
             _undo_mint(record, minted)
         _catalog_moved(record.app_id, exc)
-        _restore(record, before, reput=False)
+        if source:
+            _restore(record, before, reput=False)
         raise
     # Applied, not followed yet: off the journal once the update is followed (``_finish``).
     if wait:
         try:
             _finish(record, timeout)
-        except InstallFailed:
+        except InstallFailed as exc:
             # The supervisor kept (and restarts) the old version; say so, or
             # the app would look current and never be offered the update again.
-            _back_on_old_build(record, minted)
-            _restore(record, before, reput=True)
+            if _source_stays(exc, op, record.app_id):
+                _back_on_old_build(record, minted)
+                _restore(record, before, reput=True)
             raise
     return record
+
+
+def _source_stays(exc, op, app_id):
+    """THE decision whether a failed update puts its source back (:func:`_restore`, the only caller is
+    :func:`upgrade`): only on a definite non-application of the new version. A request that raised:
+    :func:`_not_taken` (never sent, a definite refusal, or the supervisor's record of ``op`` says
+    ``refused`` or ``dead``). The wait after an applied request: :class:`InstallFailed`, the supervisor's
+    own state (``failed``: it kept the old version and runs it). ``applied`` (``close_applied`` already
+    put the row on what is installed) or an unknown outcome restores nothing: the row stays as it is and
+    the operation stays on the journal, whose settle puts the row on what runs."""
+    if isinstance(exc, InstallFailed):
+        return True
+    return _not_taken(exc, op, app_id)
 
 
 def _not_taken(exc, op, app_id):

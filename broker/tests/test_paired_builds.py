@@ -16,7 +16,7 @@ from appliances import bindings
 from django.core.management import call_command
 from django.db import transaction
 
-from broker import catalog, leases, oplog, remote, services, supervisor, tokens
+from broker import catalog, grants, leases, oplog, remote, services, supervisor, tokens
 from broker.models import AdmittedBuild, AppInstall, AppLease, AuditEntry, IssuedGeneration, PendingOp
 
 from .base import G, make_install, manifest
@@ -1451,6 +1451,84 @@ class AppliedCloseTests(PairedTestCase):
         self.assertIsNone(bindings.admitted_now(self.row()))
 
 
+class AppliedUpdateNotRestoredTests(PairedTestCase):
+    """A failed update puts its source back only on a definite non-application (``services._source_stays``):
+    an update the supervisor finished, whose reply was lost and which settles as ``applied``, has its row on
+    the new version already (``close_applied``); putting the old one back would name a build that doesn't run."""
+
+    verified_fetch = AppliedRollbackFollowedTests.verified_fetch
+
+    def updated_reply_lost(self):
+        self.publish(version("1.0.0", image=IMG_A), version("1.1.0", image=IMG_B))
+        self.connector(version_="1.0.0", image=IMG_A)
+        self.sup.catalog = {"1.1.0": IMG_B}
+        real = self.sup._put
+
+        def finished_reply_lost(request):
+            resp = real(request)
+            if json.loads(request.content).get("mode", "install") == "install" and resp.status_code < 300:
+                raise httpx.ReadTimeout("reply lost", request=request)
+            return resp
+
+        self.sup._put = finished_reply_lost
+        with self.assertRaises(Exception):
+            services.update_to("hello", "1.1.0")
+        self.sup._put = real
+        self.assertEqual(list(self.sup.ops.values()), ["applied"])
+        self.assertEqual((self.sup.state["hello"]["image"], self.sup.apps["hello"]["version"]), (IMG_B, "1.1.0"))
+
+    def back_to_1_0_0(self):
+        return [b for b in self.sup.puts() if b.get("mode", "install") == "install" and b.get("version") == "1.0.0"]
+
+    def test_an_update_applied_with_its_reply_lost_stays_on_the_new_version(self):
+        self.updated_reply_lost()
+        self.assertEqual(self.row().version, "1.1.0")
+        self.assertEqual(self.back_to_1_0_0(), [])  # no restore sent
+        self.assertFalse(PendingOp.objects.exists())  # followed: off the journal with the row on 1.1.0
+        # The request's own row write rolled back with it (the fence); the reconcile put the row on 1.1.0.
+        self.assertEqual(list(AuditEntry.objects.filter(app_id="hello", op="apps.version").values_list("detail", flat=True)),
+                         ["version 1.0.0 → 1.1.0: the version that runs"])
+        AppLease.objects.all().delete()
+        self.verified_fetch()
+        bindings.admit_running(self.row())
+        tokens.authenticate(tokens.token_for(self.row()))
+        self.assertEqual(bindings.admitted_now(self.row()), IMG_B)
+        status, _, _, image, _ = supervisor.dispatch("hello", IMG_B, "GET", "/_bdh/manifest", {}, b"", 5)
+        self.assertEqual((status, image), (200, IMG_B))
+
+    def test_an_update_refused_after_a_lost_reply_is_still_restored(self):
+        """The other side of the one decision: the supervisor's record says the request was refused."""
+        self.publish(version("1.0.0", image=IMG_A), version("1.1.0", image=IMG_B))
+        self.connector(version_="1.0.0", image=IMG_A)
+        self.sup.catalog = {"1.1.0": IMG_B}
+        real = self.sup._put
+
+        def refused_reply_lost(request):
+            if json.loads(request.content).get("mode", "install") == "install":
+                self.sup.ops[json.loads(request.content)["op"]] = "refused"
+                raise httpx.ReadTimeout("reply lost before it was taken", request=request)
+            return real(request)
+
+        self.sup._put = refused_reply_lost
+        with self.assertRaises(Exception):
+            services.update_to("hello", "1.1.0")
+        self.assertEqual(self.row().version, "1.0.0")
+        self.assertEqual(self.state(), (G(1), None, False))  # the mint put back
+        self.assertFalse(PendingOp.objects.exists())
+
+    def test_negative_control_restoring_whatever_the_outcome(self):
+        """The old order: the source put back on every request error, applied or not."""
+        with patch.object(services, "_source_stays",
+                          lambda exc, op, app_id: services._not_taken(exc, op, app_id) or True), \
+                patch.object(services, "_undo_mint", lambda record, before: None):
+            self.updated_reply_lost()
+        self.assertEqual(self.row().version, "1.0.0")  # the bug: the row names A while B runs
+        AppLease.objects.all().delete()
+        with self.assertRaises(remote.Unverified):
+            self.verified_fetch()
+        self.assertIsNone(bindings.admitted_now(self.row()))
+
+
 class OpHeldTests(PairedTestCase):
     """A hub-paired app's image change (a connector's rollback, update or rebuild) goes only to a
     supervisor that keeps operation outcomes (``paired_builds`` >= 3): with no operation id a lost reply
@@ -1550,6 +1628,40 @@ class OpHeldTests(PairedTestCase):
     def test_a_rollback_target_the_catalog_cant_classify_counts_as_a_connector(self):
         self.ordinary_now(previous=None)  # A isn't listed: fail closed
         self.held_with_nothing_sent(1)
+
+    def same_version_other_digest(self):
+        """The catalog lists an ORDINARY build at the target's version (1.0.0), but with another digest
+        (IMG_C); the build the rollback restores (IMG_A) is listed by no digest."""
+        self.ordinary_now(previous=None)
+        self.publish_from("acme", version("1.0.0", image=IMG_C, permissions=["alerts"]))
+        self.sup.state["hello"]["previous_version"] = "1.0.0"
+        self.assertIsNone(catalog.by_image("hello", IMG_A))
+
+    def test_a_rollback_target_listed_only_by_its_version_is_held_at_level_1(self):
+        self.same_version_other_digest()
+        self.held_with_nothing_sent(1)
+
+    def test_a_rollback_target_listed_only_by_its_version_is_held_at_level_2(self):
+        self.same_version_other_digest()
+        self.held_with_nothing_sent(2)
+
+    def test_negative_control_classifying_the_target_by_version(self):
+        self.same_version_other_digest()
+        self.at(1)
+        real = services.rollback_paired
+
+        def by_version_too(install, view):
+            if services.hub_builds(install):
+                return True
+            if catalog.by_image(install.app_id, view.get("previous_image") or "") is None:
+                entry = catalog.find(install.app_id, view.get("previous_version"))
+                return grants.APPLIANCES_REPORT in services.requested(entry)["permissions"]
+            return real(install, view)
+
+        with patch.object(services, "rollback_paired", by_version_too):
+            services.rollback("hello")
+        self.assertEqual(len(self.rollbacks()), 1)  # the bug: an unclassified build restored with no op
+        self.assertNotIn("op", json.loads(self.rollbacks()[0].content))
 
     def leaving_a_connector(self, level):
         """The reverse direction: a connector runs now; the build it goes back to is listed as ordinary."""
