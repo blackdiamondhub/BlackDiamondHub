@@ -29,6 +29,7 @@ log = logging.getLogger(__name__)
 NETWORKS = ("none", "outbound", "lan")  # least to most privileged
 INSTALL_TIMEOUT = 900.0
 POLL = 2.0
+UNKNOWN_BACKOFF = (0.5, 8.0)  # first and longest wait after a 503 app_state_unknown (wait_installed)
 MANIFEST_TRIES = 30
 TZ_RE = re.compile(r"^[A-Za-z0-9_+\-/]{1,64}$")
 BRAND_KEYS = ("name", "subtitle")
@@ -368,10 +369,30 @@ def wait_installed(app_id, timeout=INSTALL_TIMEOUT, target=None):
 
     With ``target`` (an admitted new build), only that image counts: the app
     installed on another one (the build failed, or was replaced) raises
-    :class:`InstallFailed`."""
+    :class:`InstallFailed`.
+
+    A supervisor that can't tell the app's state right now (503 ``app_state_unknown``, e.g. its Docker
+    inspections are backed up) is asked again with backoff until the deadline: only a definitive
+    answer (failed, another build) or the deadline ends the wait. Any other error is raised at once."""
     deadline = time.monotonic() + timeout
+    backoff = UNKNOWN_BACKOFF[0]
     while True:
-        view = supervisor.get_app(app_id)
+        try:
+            view = supervisor.get_app(app_id)
+        except supervisor.SupervisorError as exc:
+            if not supervisor.state_unknown(exc):
+                raise
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise ServiceError(f"{app_id}: the supervisor couldn't say how the install went "
+                                   f"within {int(timeout)}s: {exc}") from exc
+            log.info("%s: install state unknown for now (%s); asking again in %.1fs", app_id, exc,
+                     min(backoff, left))
+            leases.beat()
+            sleep(min(backoff, left))
+            backoff = min(backoff * 2, UNKNOWN_BACKOFF[1])
+            continue
+        backoff = UNKNOWN_BACKOFF[0]
         if view.get("status") == "installed":
             if target is None or view.get("image") == target:
                 return view

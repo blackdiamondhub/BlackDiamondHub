@@ -99,6 +99,15 @@ def app_gone(exc, app_id):
     return isinstance(exc, NotFound) and exc.app_gone(app_id)
 
 
+def state_unknown(exc):
+    """``exc`` (any exception) is the supervisor's 503 ``app_state_unknown``: it can't tell what the app
+    is doing right now (its Docker inspections are busy or backed up, Docker didn't answer). Says nothing
+    about the app, so it is never a failure of an install or update; ask again."""
+    body = getattr(exc, "body", None)
+    return (isinstance(exc, SupervisorError) and exc.status == 503 and isinstance(body, dict)
+            and body.get("error") == "app_state_unknown")
+
+
 class Conflict(SupervisorError):
     pass
 
