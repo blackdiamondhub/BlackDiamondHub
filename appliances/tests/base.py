@@ -90,6 +90,11 @@ def supervisor_runs_admitted(test, spec=SPEC, answer_mapping=True):
     patcher = mock.patch.object(remote, "live_image", side_effect=live)
     patcher.start()
     test.addCleanup(patcher.stop)
+    # A manifest this test stores as verified (`manifest_image`) was verified against the build that runs.
+    patcher = mock.patch.object(remote, "running_image", side_effect=lambda install: (
+        (AppInstall.objects.get(pk=install.pk).manifest_image or None) if install.is_container else ""))
+    patcher.start()
+    test.addCleanup(patcher.stop)
     if not answer_mapping:
         return None
     patcher = mock.patch("appliances.connector.mapping", side_effect=answer)

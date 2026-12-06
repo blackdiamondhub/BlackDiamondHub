@@ -580,3 +580,105 @@ class WriteTimeoutTests(TransactionTestCase):
         with connections[store.ALIAS].cursor() as cursor:
             cursor.execute("SHOW statement_timeout")
             self.assertEqual(cursor.fetchone()[0], "0")
+
+
+class HubReadBoundTests(TransactionTestCase):
+    """The flush's hub-database reads (who owns each key, whether each ticket holds) are bounded by the
+    same deadline as its write: a hub table held under an exclusive lock by another connection makes
+    the flush give up by its deadline, its rows go back to the buffer, and nothing is lost beyond the
+    caps; once the lock is gone the next flush writes them."""
+
+    databases = {"default", "history"}
+
+    def setUp(self):
+        started()
+        from appliances.models import Appliance
+
+        self.install = connector_install()
+        self.heater = appliance(self.install)
+        self.table = Appliance._meta.db_table
+
+    def tearDown(self):
+        store.reset()
+
+    @contextlib.contextmanager
+    def locked(self, release_after=None):
+        """Another hub connection holds ACCESS EXCLUSIVE on the appliance table (released on exit, or
+        after ``release_after`` seconds by a timer)."""
+        from django.db import connections
+
+        other = connections.create_connection("default")
+        other.connect()
+        other.set_autocommit(False)
+        with other.cursor() as cursor:
+            cursor.execute(f'LOCK TABLE "{self.table}" IN ACCESS EXCLUSIVE MODE')
+        timer = None
+        if release_after is not None:
+            # The raw driver connection (Django's wrapper refuses use from another thread).
+            raw = other.connection
+            timer = threading.Timer(release_after, raw.rollback)
+            timer.start()
+        try:
+            yield
+        finally:
+            if timer is not None:
+                timer.join()
+            else:
+                other.rollback()
+            other.close()
+
+    def _buffer(self, n=3):
+        for i in range(n):
+            store.ingest("heater", {"temp": float(i)}, T0 + i, "esphome", appliance_pk=self.heater.pk)
+
+    def test_a_locked_hub_table_gives_up_by_the_deadline_and_keeps_the_rows(self):
+        self._buffer()
+        with mock.patch.object(store, "WRITE_TIMEOUT", 0.5), self.locked(), \
+                self.assertLogs("appliance_history.store", "WARNING"):
+            began = time.monotonic()
+            self.assertEqual(store.flush(force=True), 0)
+            took = time.monotonic() - began
+        self.assertLess(took, 1.5)
+        self.assertEqual([r[2] for r in store._state.obs], [0.0, 1.0, 2.0])  # back, in order
+        self.assertEqual(store._state.inflight, 0)
+        self.assertEqual(store.status()["dropped"], 0)
+        self.assertFalse(Obs.objects.exists())
+        # The lock is gone: the next attempt writes them, once, in order.
+        store._state.last_attempt = -1e9
+        self.assertEqual(store.flush(force=True), 3)
+        self.assertEqual(list(Obs.objects.order_by("observed_at").values_list("num", flat=True)), [0.0, 1.0, 2.0])
+
+    def test_at_production_timing(self):
+        """The real WRITE_TIMEOUT (5 s): the flush gives up within it (plus slack), never waits for the lock."""
+        self._buffer()
+        with self.locked(), self.assertLogs("appliance_history.store", "WARNING"):
+            began = time.monotonic()
+            self.assertEqual(store.flush(force=True), 0)
+            took = time.monotonic() - began
+        self.assertLess(took, store.WRITE_TIMEOUT + 1.0)
+        self.assertGreaterEqual(took, store.WRITE_TIMEOUT - 0.5)
+        self.assertEqual(len(store._state.obs), 3)
+
+    def test_the_hub_bound_doesnt_outlive_the_reads(self):
+        self._buffer(1)
+        self.assertEqual(store.flush(force=True), 1)
+        from django.db import connections
+
+        with connections["default"].cursor() as cursor:
+            cursor.execute("SHOW lock_timeout")
+            lock = cursor.fetchone()[0]
+            cursor.execute("SHOW statement_timeout")
+            statement = cursor.fetchone()[0]
+        self.assertEqual((lock, statement), ("0", "0"))
+
+    def test_negative_control_unbounded_reads_wait_for_the_lock(self):
+        """Without the bound on the hub connection the flush waits as long as the lock is held (here a
+        timer releases it after 2 s): that is what the bound prevents."""
+        self._buffer()
+        with mock.patch.object(store, "WRITE_TIMEOUT", 0.5), \
+                mock.patch.object(store, "_limit_hub", lambda conn, deadline: None), \
+                self.locked(release_after=2.0):
+            began = time.monotonic()
+            store.flush(force=True)
+            took = time.monotonic() - began
+        self.assertGreaterEqual(took, 1.8)

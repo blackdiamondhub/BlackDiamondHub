@@ -12,6 +12,7 @@ from broker import catalog, remote, services, supervisor
 from broker.models import AppInstall, AuditEntry
 
 from .base import admit, auth, make_install, manifest
+from .test_paired_builds import PairedSupervisor
 from .test_rebuilds import IMG_A, IMG_B, IMG_C, RebuildTestCase
 from .test_supervisor import SUPERVISOR, catalog_data, version
 
@@ -20,6 +21,9 @@ TYPE = "water_heater/1"
 
 @override_settings(**SUPERVISOR)
 class AdmitPathTests(RebuildTestCase):
+    # A connector's builds are paired with its token (hub M2): only a supervisor that pairs gets them.
+    supervisor_class = PairedSupervisor
+
     def make(self, version_="1.0.0", live=None, publisher="x", **kw):
         m = manifest(id="hello", version=version_, kind="connector", appliance_types=[TYPE], tiles=[], hooks=[],
                      settings=[], settings_pages=[], permissions=["appliances.report"])
@@ -41,6 +45,7 @@ class AdmitPathTests(RebuildTestCase):
         data = catalog_data(*versions)
         data["apps"]["hello"]["repo"] = repo
         self.served = data
+        self.sup.catalog = {v["version"]: v["image"] for v in versions}  # the supervisor's catalog agrees
         catalog.refresh(force=True)
 
     def watch_puts(self):
@@ -187,6 +192,7 @@ class AdmitPathTests(RebuildTestCase):
             AppInstall.objects.filter(pk=install.pk).update(manifest_image=image)
             install.manifest_image = image
 
+        self.sup.state["hello"]["image"] = image  # the supervisor runs it now
         catalog._by_image_forced.clear()
         with patch.object(guest_access, "needs_verify", return_value={"hello"}), \
                 patch.object(remote, "fetch_manifest", side_effect=fetched), \
@@ -222,11 +228,13 @@ class AdmitPathTests(RebuildTestCase):
     def test_a_held_image_is_audited_once_per_image_not_on_every_pass(self):
         self.publish_from("x/y", version("1.0.0", image=IMG_A))
         record = self.make()
+        self.sup.state["hello"]["image"] = IMG_C
         AppInstall.objects.filter(pk=record.pk).update(manifest_image=IMG_C)
         for _ in range(3):  # the worker's housekeeping tries again on every pass
             self.assertEqual(bindings.admit_running(AppInstall.objects.get(pk=record.pk)), bindings.HELD)
         held = AuditEntry.objects.filter(app_id="hello", op="apps.admit", allowed=False)
         self.assertEqual(held.count(), 1)
+        self.sup.state["hello"]["image"] = IMG_B
         AppInstall.objects.filter(pk=record.pk).update(manifest_image=IMG_B)  # another unlisted image
         bindings.admit_running(AppInstall.objects.get(pk=record.pk))
         bindings.admit_running(AppInstall.objects.get(pk=record.pk))

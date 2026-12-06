@@ -18,7 +18,7 @@ from django.db import transaction
 from django.utils import timezone
 from packaging.version import InvalidVersion, Version
 
-from . import catalog, contracts, leases, names, remote, supervisor, tokens
+from . import catalog, contracts, grants, leases, names, remote, supervisor, tokens
 from .errors import ServiceError
 from .leases import Busy
 from .models import AppInstall, is_reserved
@@ -129,28 +129,51 @@ def _local_ids():
     return {spec.id for spec in getattr(settings, "HUB_PLUGINS", ())}
 
 
-def _put(install, opt_in=False):
+def _put(install, opt_in=False, expect_image=None):
     """Send ``install`` to the supervisor as a new install attempt: a finish or a
     manifest fetch still running for an earlier attempt then writes nothing.
 
     The install screen's "show to guests" (``opt_in``) is written in the same
     update as the new attempt, bound to it (R-5); any new attempt drops an
-    earlier attempt's opt-in."""
+    earlier attempt's opt-in. ``expect_image``: the build the install's token
+    was minted for (the supervisor installs exactly it, or refuses)."""
     install.install_attempt = uuid.uuid4()
     install.guest_opt_in = bool(opt_in)
     install.guest_opt_in_attempt = install.install_attempt if opt_in else None
     AppInstall.objects.filter(pk=install.pk).update(
         install_attempt=install.install_attempt, guest_opt_in=install.guest_opt_in,
         guest_opt_in_attempt=install.guest_opt_in_attempt)
-    return _send(install, supervisor.INSTALL)
+    return _send(install, supervisor.INSTALL, expect_image=expect_image)
 
 
-def _send(install, mode, caps=None):
+def hub_builds(install):
+    """Whether the hub drives ``install``'s builds (hub M2): an appliance connector, whose token is paired
+    with one build, so every build change is the hub's (minted first, then asked for by digest) and the
+    supervisor never swaps its build by itself. Every connector, bound or not yet: a binding made between
+    a nightly swap's check and the swap must not find a build the hub never minted for."""
+    return ((install.manifest or {}).get("kind") == "connector"
+            or grants.APPLIANCES_REPORT in (install.requested_permissions or ()))
+
+
+def _catalog_moved(app_id, exc):
+    """The supervisor refused a build because its catalog names another one than the hub checked
+    (``image_mismatch``; ``digest_changed`` from one before hub M2): read the catalog again, so the next
+    attempt asks for (and mints for) the build listed now. Nothing was installed or started."""
+    if getattr(exc, "kind", "") not in ("image_mismatch", "digest_changed"):
+        return
+    try:
+        catalog.refresh(force=True)
+    except Exception as err:  # noqa: BLE001 - the next page load tries again
+        log.info("%s: catalog not refreshed after %s: %s", app_id, exc.kind, err)
+
+
+def _send(install, mode, caps=None, expect_image=None):
     return supervisor.put_app(
         install.app_id, version=install.version, token=token_for(install), slot=install.slot,
         network=install.approved_network or "none", allow_lan=install.allow_lan,
         time_zone=time_zone(strict=True), legacy_time_zone=time_zone(), hub_brand=hub_brand(),
-        mode=mode, auto_update=install.auto_update, caps=caps)
+        mode=mode, auto_update=install.auto_update, caps=caps, expect_image=expect_image or None,
+        generation=install.generation, hub_builds=hub_builds(install))
 
 
 def put_settings(install):
@@ -364,8 +387,11 @@ def _install_new(app_id, version, network, allow_lan, permissions, show_to_guest
     # The delete runs outside the failed block: inside it, the raise would roll it back.
     try:
         with leases.fence():
-            _put(record, opt_in=show_to_guests)
-    except supervisor.SupervisorError:
+            # Its first generation was minted for pending_image (AppInstall.save): the supervisor
+            # installs exactly that build, or refuses before it creates anything.
+            _put(record, opt_in=show_to_guests, expect_image=record.pending_image)
+    except supervisor.SupervisorError as exc:
+        _catalog_moved(app_id, exc)
         with leases.fence():
             record.delete()
         raise
@@ -489,8 +515,11 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
     from appliances import bindings
 
     bindings.stage_image(record, entry)
-    # The attempt's one token generation, minted for the build asked for and recorded before the request.
-    minted = _mint_for_build(record, entry.get("image") or "")
+    # The build this attempt runs: a new version's catalog build, or for the same version the build that
+    # runs now (an install never pulls a new build of the version it runs: the supervisor checks it is the
+    # running one). The attempt's one token generation is minted for it, recorded before the request.
+    build = (entry.get("image") or "") if changed else (tokens.build_of(record) or entry.get("image") or "")
+    minted = _mint_for_build(record, build)
     try:
         with leases.fence():
             # Only the fields an update owns: a stale copy mustn't write back
@@ -503,10 +532,11 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
                 if stored is not None:
                     record.auto_update = stored
             record.save(update_fields=fields)
-            _put(record)
+            _put(record, expect_image=build)
     except supervisor.SupervisorError as exc:
         if _definitely_not_taken(exc):
             _undo_mint(record, minted)
+        _catalog_moved(record.app_id, exc)
         _restore(record, before, reput=False)
         raise
     if wait:
@@ -660,7 +690,7 @@ def _newer(a, b):
         return a != b
 
 
-def pending_updates(data=None, *, only_auto=False, views=None, builds=True, only=None):
+def pending_updates(data=None, *, only_auto=False, views=None, builds=True, only=None, hub_driven=False):
     """``[(record, entry, kind)]`` for installed container apps with an update.
 
     ``kind`` is ``new_version`` (a newer usable version) or, given the
@@ -668,7 +698,13 @@ def pending_updates(data=None, *, only_auto=False, views=None, builds=True, only
     the version it runs, see :func:`rebuild_offer`). New builds are the
     supervisor's to apply in its nightly window, so ``only_auto`` (the hub's
     own nightly pass) never lists them; an admin's "Update all" does,
-    whatever the app's auto-update setting. `builds=False` leaves them out
+    whatever the app's auto-update setting. The exception (``hub_driven``, the
+    nightly pass): an app whose builds the hub drives (:func:`hub_builds`, and
+    its supervisor says so) is never swapped by the supervisor on its own, so
+    the nightly pass lists its new build when the nightly window would have
+    taken it (not ``manual``, not the build that failed before), and
+    :func:`update_build` mints its token before the container starts.
+    `builds=False` leaves them out
     (the `views` then only say which apps are pinned): given ``views``, an
     app without one is left out (whether it is pinned can't be told).
     ``only`` limits it to those app ids."""
@@ -693,21 +729,42 @@ def pending_updates(data=None, *, only_auto=False, views=None, builds=True, only
             offer = rebuild_offer(record, views.get(record.app_id), data)
             if offer is not None:
                 out.append((record, offer["entry"], NEW_BUILD))
+        elif views is not None and hub_driven and (nightly := _nightly_build(record, view, data)):
+            out.append((record, nightly, NEW_BUILD))
     return out
 
 
-def update_all(*, only_auto=False, timeout=INSTALL_TIMEOUT, views=None, by="", builds=True, only=None):
+def _nightly_build(record, view, data):
+    """The catalog entry of the new build the nightly pass installs for an app whose builds the hub
+    drives, or None: the supervisor says it drives them no more (``hub_builds``), the app is one
+    (:func:`hub_builds`), and the build is one its own nightly window would have taken (offered, not
+    ``manual``, not the build that failed last time)."""
+    if not (isinstance(view, dict) and view.get("hub_builds") and hub_builds(record)):
+        return None
+    offer = rebuild_offer(record, view, data)
+    if offer is None or offer["manual"]:
+        return None
+    failed = (view.get("rebuild_failed") or {}).get("image") or ""
+    if failed and _same_build(failed, offer["entry"].get("image")):
+        return None
+    return offer["entry"]
+
+
+def update_all(*, only_auto=False, timeout=INSTALL_TIMEOUT, views=None, by="", builds=True, only=None,
+               hub_driven=False):
     """Update every app with a newer version (or, with ``views``, a new build)
     that needs no new approval. ``by`` is the admin who asked (audited);
     ``only`` limits it to those app ids (the ones the admin was shown).
-    ``views`` come from :func:`bulk_views`.
+    ``views`` come from :func:`bulk_views`. ``hub_driven`` (the nightly pass): also the new builds
+    of apps whose builds the hub drives (:func:`pending_updates`).
 
     Returns ``{app_id: "updated <v>" | "updated <v> (new build)" | "needs approval"
     | "busy" | "failed: ..."}``; an app that is being installed, updated or
     uninstalled elsewhere is "busy".
     """
     results = {}
-    for record, entry, kind in pending_updates(only_auto=only_auto, views=views, builds=builds, only=only):
+    for record, entry, kind in pending_updates(only_auto=only_auto, views=views, builds=builds, only=only,
+                                               hub_driven=hub_driven):
         try:
             if kind == NEW_BUILD:
                 update_build(record.app_id, timeout=timeout, by=by)
@@ -884,7 +941,7 @@ def update_build(app_id, *, timeout=INSTALL_TIMEOUT, by="", on_attempt=None):
                     network=record.approved_network or "none", allow_lan=record.allow_lan,
                     time_zone=time_zone(strict=True), legacy_time_zone=time_zone(), hub_brand=hub_brand(),
                     mode=supervisor.REBUILD, auto_update=record.auto_update, caps=caps,
-                    expect_image=want or None)
+                    expect_image=want or None, generation=record.generation, hub_builds=hub_builds(record))
         except supervisor.SupervisorError as exc:
             if _definitely_not_taken(exc):
                 _undo_mint(record, minted)
@@ -950,14 +1007,103 @@ def _refused_build(app_id, exc, live, view, want, audit):
     audit(False, f"{live}: {kind} {exc}")
     if kind == "needs_approval":
         cache.set(ASKS_MORE_KEY.format(app_id), view.get("catalog_image") or want, ASKS_MORE_TTL)
-    elif kind == "digest_changed":
+    elif kind in ("image_mismatch", "digest_changed"):
         # Not retried: the admin reloads, and the page then offers the
         # newer build (the hub's catalog copy is read again now).
-        try:
-            catalog.refresh(force=True)
-        except Exception as err:  # noqa: BLE001 - the next page load tries again
-            log.info("%s: catalog not refreshed after digest_changed: %s", app_id, err)
+        _catalog_moved(app_id, exc)
     raise RebuildRefused(str(exc), kind) from exc
+
+
+def rollback(app_id, *, by=""):
+    """Back to ``app_id``'s previous build (and the data snapshot the supervisor took before the update),
+    with the token generation minted for THAT build: a rollback goes back to an existing generation
+    (nothing minted or overwritten; a new one is drawn only when the hub never recorded one for the
+    build, e.g. it was installed by an older hub image). The generation is written through
+    ``settings_pending`` before the request (so generation → build is on record before the restored
+    container's first broker call), and the supervisor switches the token in the same write as the image,
+    or refuses (``image_mismatch``) when its previous build isn't the one the hub paired. A definite
+    refusal puts the generation back. Raises :class:`supervisor.Unsupported` from a supervisor that can't
+    pair, :class:`RebuildRefused` (``kind``: ``no_previous`` or the supervisor's) or
+    :class:`OutcomeUnknown` (the reply was lost)."""
+    from .models import AuditEntry
+
+    who = f" by {by}" if by else ""
+    if not supervisor.can_pair():
+        raise supervisor.Unsupported("the supervisor can't pair a rollback's build with its token")
+    with leases.held(app_id, "update"):
+        record = AppInstall.objects.get(app_id=app_id)
+        if not record.is_container:
+            raise ServiceError(f"{app_id} isn't a container app")
+        view = supervisor.get_app(app_id)
+        prev = view.get("previous_image") or ""
+        if not prev or not view.get("rollback_available"):
+            raise RebuildRefused(f"{app_id} has no previous build to go back to", "no_previous")
+        gen = tokens.generation_for(record, prev)
+        # A build this install ran before (the hub minted for it) is staged for admission with the
+        # rollback, as a fresh install's build is: the catalog may list only the newer build by now, and
+        # the restored build must not be held as unknown. A build the hub never paired is admitted only
+        # if the catalog lists it (bindings.admit_running).
+        publisher = _ran_before_publisher(record, prev) if gen is not None else None
+        with leases.fence():
+            row = _lock_identity(record.pk)
+            before = (row.generation, row.settings_pending, row.previous_generation)
+            staged = None
+            if publisher is not None and not _same_build(row.admitted_image, prev):
+                staged = (row.pending_image, row.pending_publisher)
+                row.pending_image, row.pending_publisher = prev, publisher
+                row.save(update_fields=["pending_image", "pending_publisher", "updated"])
+            if gen is None:
+                gen = tokens.next_generation(row.app_id, row.generation, image=prev)
+            if row.generation != gen:
+                tokens.switch_generation(row, gen, previous=row.generation)
+            else:
+                before = None
+        tokens.copy_generation(record, row)
+        record.pending_image, record.pending_publisher = row.pending_image, row.pending_publisher
+        try:
+            with leases.fence():
+                done = supervisor.rollback(app_id, expect_image=prev, token=token_for(record), generation=gen)
+        except supervisor.SupervisorError as exc:
+            kind = getattr(exc, "kind", "") or type(exc).__name__
+            if _definitely_not_taken(exc):
+                _undo_mint(record, before)
+                _unstage(record, prev, staged)
+                AuditEntry.record(app_id, "apps.rollback", False, f"{prev}: {kind}{who}")
+                if isinstance(exc, supervisor.Conflict):
+                    raise RebuildRefused(str(exc), kind) from exc
+                raise
+            AuditEntry.record(app_id, "apps.rollback", False, f"{prev}: outcome unknown{who}")
+            raise OutcomeUnknown(str(exc)) from exc
+        AuditEntry.record(app_id, "apps.rollback", True, f"to {prev} (generation {gen}){who}")
+        _follow_live(record, done)
+        attempt = record.install_attempt
+        if _apply_view(record, done, attempt):
+            _load_manifest(record, attempt=attempt)
+        return record
+
+
+def _ran_before_publisher(record, image):
+    """The publisher to admit ``image`` with when a rollback restores it: the catalog's listing when it
+    still has one, else the publisher the install has now (the same app id; a different publisher would
+    have ended its bindings when the newer build was admitted, and does so again on the way back)."""
+    try:
+        listed = catalog.by_image(record.app_id, image)
+    except catalog.CatalogError:
+        listed = None
+    return (listed.publisher if listed is not None else record.publisher) or ""
+
+
+def _unstage(record, image, staged):
+    """A refused rollback: the build it staged for admission is unstaged (only if it is still the one
+    staged)."""
+    if staged is None:
+        return
+    with leases.fence():
+        row = _lock_identity(record.pk)
+        if row is not None and _same_build(row.pending_image, image):
+            row.pending_image, row.pending_publisher = staged
+            row.save(update_fields=["pending_image", "pending_publisher", "updated"])
+            record.pending_image, record.pending_publisher = staged
 
 
 def _build_asks_more(record, live, data):
@@ -1051,13 +1197,17 @@ def backfill_auto_update(views=None):
     if views is None:
         return []
     zone = time_zone(strict=True)
+    pairs = supervisor.can_pair()
     synced = []
     for record in AppInstall.objects.filter(runtime=AppInstall.CONTAINER).order_by("app_id"):
         view = views.get(record.app_id)
         if not view or not view.get("installed_version"):
             continue
+        # A supervisor that pairs builds learns which apps' builds the hub drives (hub M2) here too:
+        # until then it may still swap a connector on its own (admission re-mints for that swap).
+        flag_ok = not pairs or bool(view.get("hub_builds")) == hub_builds(record)
         if view.get("auto_update") is record.auto_update and (view.get("time_zone") or "") == zone \
-                and not record.settings_pending:
+                and not record.settings_pending and flag_ok:
             continue
         try:
             with leases.held(record.app_id, "update"):

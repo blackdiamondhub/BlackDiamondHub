@@ -746,6 +746,7 @@ BUILD_UNREACHABLE = "Not updated: the hub can't reach its app manager right now.
 BUILD_ASKS_MORE = "Not updated: this build asks for more access. {app} stays on its current build."
 BUILD_DOWNLOAD = "Update failed: the download didn't finish. {app} is still on its previous build."
 BUILD_VERIFY = "Update failed: the new build couldn't be verified. {app} is still on its previous build."
+BUILD_LATER_TEXT = "Not updated. Try again later."
 BUILD_REFUSED = {
     "needs_approval": BUILD_ASKS_MORE,
     "current": "Already up to date.",
@@ -755,8 +756,11 @@ BUILD_REFUSED = {
     # the reloaded page offers the newer one.
     "digest_changed": ("Not updated: a newer build of {app} just came out. {app} is unchanged. "
                        "Update again to get it."),
+    "image_mismatch": ("Not updated: a newer build of {app} just came out. {app} is unchanged. "
+                       "Update again to get it."),
+    "expect_image_required": BUILD_LATER_TEXT,
 }
-BUILD_LATER = "Not updated. Try again later."
+BUILD_LATER = BUILD_LATER_TEXT
 BUILD_UNCONFIRMED = ("{app} may not have updated: the hub's app manager didn't reply. "
                      "Reload this page in a few minutes to check.")
 

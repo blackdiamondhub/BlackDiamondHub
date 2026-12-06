@@ -261,8 +261,17 @@ def list_apps():
 INSTALL, SETTINGS, REBUILD = "install", "settings", "rebuild"
 
 
+def can_pair():
+    """Whether the supervisor pairs a build with its token (``paired_builds``): it takes ``expect_image``
+    and ``generation`` on an install, a rebuild and a rollback, and refuses a build other than the one
+    named before it creates or starts anything; it takes ``hub_builds`` (no nightly swap of its own)."""
+    flag = health_info().get("paired_builds")
+    return isinstance(flag, int) and not isinstance(flag, bool) and flag >= 1
+
+
 def put_app(app_id, *, version, token, slot, network, allow_lan=False, time_zone="UTC", hub_brand=None,
-            mode=INSTALL, auto_update=None, legacy_time_zone="UTC", caps=None, expect_image=None):
+            mode=INSTALL, auto_update=None, legacy_time_zone="UTC", caps=None, expect_image=None,
+            generation=None, hub_builds=None):
     """Tell the supervisor what to run for ``app_id``.
 
     ``mode`` (install, settings or rebuild), ``auto_update`` and an empty
@@ -273,8 +282,12 @@ def put_app(app_id, *, version, token, slot, network, allow_lan=False, time_zone
     fails, and a rebuild to an OLD one raises :class:`Unsupported`. A 422
     naming a field it doesn't know (a stale cached flag) re-probes: only a
     confirmed OLD supervisor gets the legacy retry, and never for a rebuild.
-    ``expect_image`` (rebuild only) is the build the hub checked: the
-    supervisor refuses ``409 digest_changed`` if its catalog now names another.
+    ``expect_image`` (an install or a rebuild) is the build the hub checked and minted ``token``
+    (``generation``) for: the supervisor refuses ``409 image_mismatch`` (``digest_changed`` from one
+    before hub M2) if it would install or run another, before it changes anything. ``hub_builds``: the
+    hub drives the app's builds (a connector); the supervisor's nightly pass then only reports a new
+    build. Both, and ``generation``, go only to a supervisor that pairs builds (:func:`can_pair`); a
+    build change of a hub-driven app on one that doesn't raises :class:`Unsupported` (nothing sent).
     """
     caps = caps or capabilities()
     if caps == UNKNOWN and mode != INSTALL:
@@ -292,8 +305,20 @@ def put_app(app_id, *, version, token, slot, network, allow_lan=False, time_zone
     body = {**legacy, "time_zone": time_zone, "mode": mode}
     if auto_update is not None:
         body["auto_update"] = bool(auto_update)
-    if mode == REBUILD and expect_image:
-        body["expect_image"] = expect_image
+    if can_pair():
+        if mode in (INSTALL, REBUILD) and expect_image:
+            body["expect_image"] = expect_image
+        if generation:
+            body["generation"] = int(generation)
+        if hub_builds is not None:
+            body["hub_builds"] = bool(hub_builds)
+    else:
+        if hub_builds and mode in (INSTALL, REBUILD):
+            # It would install the build without checking it is the one the token was minted for, and
+            # might swap it on its own at night: never for a connector (bdh-supervisor needs updating).
+            raise Unsupported("the supervisor can't pair a connector's build with its token")
+        if mode == REBUILD and expect_image:
+            body["expect_image"] = expect_image
     try:
         return request("PUT", f"/apps/{app_id}", json=body,
                        timeout=START_TIMEOUT if mode == REBUILD else TIMEOUT)
@@ -341,6 +366,17 @@ def dispatch(app_id, image, method, path, headers, body, timeout):
                 str(out.get("token_fp") or ""))
     except (KeyError, TypeError, ValueError) as exc:
         raise SupervisorError(f"bad dispatch reply: {exc}") from exc
+
+
+def rollback(app_id, *, expect_image, token, generation):
+    """Back to the previous build, with ``token`` (``generation``, minted for it): the supervisor
+    refuses ``409 image_mismatch`` unless ``expect_image`` is the previous build, and switches the
+    token in the same write as the image. Raises :class:`Unsupported` from one that can't pair."""
+    if not can_pair():
+        raise Unsupported("the supervisor can't pair a rollback's build with its token")
+    return request("POST", f"/apps/{app_id}/rollback",
+                   json={"expect_image": expect_image, "token": token, "generation": int(generation)},
+                   timeout=START_TIMEOUT)
 
 
 def refresh_catalog():

@@ -34,9 +34,12 @@ def next_generation(app_id, current=None, *, image):
     for the callers' common signature; a draw never depends on it.
 
     A generation identifies ONE build: ``image`` is the image digest the token is minted for (""
-    when there is none yet). Any image change on a connector mints a new one
-    (``appliances.bindings.admit_running``), and a connector's own write commits only if its token's
-    generation was minted for the image approved now (:func:`still_current`).
+    when there is none yet). Any image change on a connector mints a new one, once per attempt, before
+    the supervisor is asked for the build (``broker.services._mint_for_build``: update and rebuild; a
+    rollback goes back to the generation minted for the build it restores); a swap the hub didn't drive
+    (an older supervisor) is re-minted on admission (``appliances.bindings.admit_running``). A
+    connector's own write commits only if its token's generation was minted for the image approved now
+    (:func:`still_current`).
 
     One rule for every path that makes a token (a new install row, a rotation by the services or the
     CLI, with or without a change pending): the draw is inserted into ``IssuedGeneration``, whose
@@ -71,6 +74,26 @@ def build_of(install):
     """The build a new generation for ``install`` (same build: a rotation) is minted for: the admitted
     image, else the one staged for its first admission."""
     return install.admitted_image or install.pending_image or ""
+
+
+def generation_for(install, image):
+    """The newest generation THIS install row was given for build ``image`` (a rollback goes back to the
+    token minted for the build it restores: nothing minted or overwritten), or None. Only this row's:
+    from its first generation on (drawn just before the row was created, :meth:`AppInstall.save`), never
+    one an earlier install of the app id had (a generation is never given to the app id again)."""
+    from .services import _same_build
+
+    if not image:
+        return None
+    issued = IssuedGeneration.objects.filter(app_id=install.app_id)
+    first = (issued.filter(issued_at__lte=install.created).order_by("-pk").values_list("pk", flat=True).first()
+             if install.created else None)
+    if first is not None:
+        issued = issued.filter(pk__gte=first)
+    for gen, built in issued.exclude(image="").order_by("-pk").values_list("generation", "image"):
+        if _same_build(built, image):
+            return gen
+    return None
 
 
 def record(app_id, *generations):

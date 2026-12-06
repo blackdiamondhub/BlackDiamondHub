@@ -953,6 +953,27 @@ def _send_token(row):
         log.warning("%s: new token for its build not sent: %s; resent later", row.app_id, exc)
 
 
+def _still_running(row, image):
+    """Whether ``image`` (the build ``row``'s stored manifest was verified against) is the one the
+    supervisor runs now. After a hub-driven build change (an update, a rebuild, a rollback) the stored
+    one is the build before it until a fetch verifies the new one; admitting or re-tokening on it then
+    would hand the old build's token to the new container (its writes attributed to the old build). Not
+    known (the supervisor can't say, or isn't configured for a container): held, as any unverified
+    image is; the next verified fetch admits. No build change can land between this check and the
+    commit: each one is the hub's and holds the app's update lease, which excludes this admission's."""
+    from broker import remote
+    from broker.services import _same_build
+
+    live = remote.running_image(row)
+    if live == "":
+        return True  # not a container the supervisor runs
+    if live is None or not _same_build(live, image):
+        log.info("%s: stored manifest image %s isn't verified as the one running (%s); not admitted yet",
+                 row.app_id, (image or "")[-19:], (live or "unknown")[-19:])
+        return False
+    return True
+
+
 def admit_running(install):
     """After a manifest was verified against the running image (committed): admit that image.
 
@@ -980,9 +1001,13 @@ def admit_running(install):
             return "unchanged"
         image = row.manifest_image
         new = row.publisher
-        if _same_build(image, row.admitted_image):
-            if not _needs_token(row, image):
-                return "unchanged"
+        already = _same_build(image, row.admitted_image)
+        if already and not _needs_token(row, image):
+            return "unchanged"
+        if not _still_running(row, image):
+            return HELD
+        if already:
+            pass  # only its token is minted
         elif row.pending_image and _same_build(image, row.pending_image):
             new = row.pending_publisher
         else:

@@ -379,6 +379,54 @@ def _tickets_hold(tickets):
     return {t: bindings.still(t) for t in tickets}
 
 
+def _hub_reads(deadline, keys, held):
+    """``(owners(keys), _tickets_hold(held))`` read from the HUB database in one transaction of their
+    own, every statement bounded by what is left of the flush's ``deadline`` (``lock_timeout`` and
+    ``statement_timeout``, for that transaction only), so a hub table locked by something else can't hold
+    a flush (and its rows) past the deadline: it raises, and the flush puts its rows back. Nothing is
+    read once the deadline has passed (:class:`WriteTimeout`)."""
+    if not keys and not held:
+        return {}, {}
+    conn = connections["default"]
+    with transaction.atomic(using="default"):
+        restore = _limit_hub(conn, deadline)
+        try:
+            live = owners(keys)
+            if held:
+                _limit_hub(conn, deadline)
+            tickets = _tickets_hold(held)
+        finally:
+            if restore is not None:
+                _unlimit_hub(conn, restore)
+    return live, tickets
+
+
+def _limit_hub(conn, deadline):
+    """Bound the hub connection's next statements by the time left; returns the settings to put back when
+    a caller's transaction outlives this one (tests), or None off Postgres."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise WriteTimeout(f"the write took more than {WRITE_TIMEOUT:.0f} s")
+    if conn.vendor != "postgresql":
+        return None
+    ms = f"{max(1, int(left * 1000))}ms"
+    with conn.cursor() as cursor:
+        cursor.execute("SELECT current_setting('lock_timeout'), current_setting('statement_timeout')")
+        before = cursor.fetchone()
+        cursor.execute("SELECT set_config('lock_timeout', %s, true), set_config('statement_timeout', %s, true)",
+                       [ms, ms])
+    return before
+
+
+def _unlimit_hub(conn, before):
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT set_config('lock_timeout', %s, true), set_config('statement_timeout', %s, true)",
+                           list(before))
+    except Exception:  # noqa: BLE001 - the transaction failed: its settings end with it
+        pass
+
+
 def ping():
     """Raise unless the history database answers (nothing to do when it isn't configured)."""
     if not configured():
@@ -430,16 +478,20 @@ def flush(force=False):
             _state.inflight = len(obs) + len(events)
         try:
             dirty = {}
+            # ONE deadline for the whole write: the fence, the hub reads and every history statement.
             deadline = time.monotonic() + WRITE_TIMEOUT
             with transaction.atomic(using=ALIAS):
                 keys = {r[0][0] for r in obs} | {e[0] for e in events}
                 _bound(deadline)
                 _fence(keys)
                 checked = {r[0][0] for r in obs if r[6] is not None} | {e[0] for e in events if e[6] is not None}
-                live = owners(checked)
+                # The hub reads (who owns each key, whether each ticket holds) run under the shared fence
+                # (an exclusive change can't commit between them and the write), in their own hub-database
+                # transaction bounded by what is left of the deadline (lock waits included).
+                live, tickets = _hub_reads(deadline, checked,
+                                           {r[7] for r in obs if r[7] is not None}
+                                           | {e[7] for e in events if e[7] is not None})
                 _follow_owners(live)
-                tickets = _tickets_hold({r[7] for r in obs if r[7] is not None}
-                                        | {e[7] for e in events if e[7] is not None})
                 # Expiry applies to rows in the write too: one buffered more than MAX_BUFFER_AGE ago (the
                 # write was blocked that long) is dropped, counted, never written late.
                 expired = _now() - MAX_BUFFER_AGE

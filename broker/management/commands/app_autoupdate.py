@@ -68,7 +68,10 @@ class Command(BaseCommand):
         except services.ViewsUnavailable as exc:
             self.stderr.write(f"skipped: {exc}")
             return
-        results = services.update_all(only_auto=nightly or not all, timeout=timeout, views=views, builds=False)
+        # New builds stay the supervisor's to apply in its own window, except for apps whose builds the
+        # hub drives (connectors: their token is paired with their build), which only this pass moves.
+        results = services.update_all(only_auto=nightly or not all, timeout=timeout, views=views, builds=False,
+                                      hub_driven=nightly, by="nightly" if nightly else "")
         for app_id, outcome in results.items():
             self.stdout.write(f"{app_id}: {outcome}")
         if not results and not nightly:
