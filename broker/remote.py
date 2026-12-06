@@ -74,12 +74,21 @@ class Held(RemoteError):
     new manifest is (#505)."""
 
 
-def live_image(install):
+def live_image(install, fresh=False):
     """The image the supervisor runs for ``install``'s version per its current
     view (cached 2 s): an image, None when it can't say, or "off" when no
-    supervisor is configured."""
+    supervisor is configured. ``fresh`` asks the supervisor now (no cache):
+    what a dispatch that sends app-bound data checks (#505)."""
     from hub import guest_access
 
+    from . import supervisor
+
+    if fresh and supervisor.enabled():
+        try:
+            view = supervisor.get_app(install.app_id)
+        except supervisor.SupervisorError:
+            return None
+        return guest_access.running_image(view, install.version)
     views = guest_access.supervisor_views()
     if views == "off":
         return "off"
@@ -242,25 +251,44 @@ def send_signed(install, send):
     return resp
 
 
-def signed_request(install, method, path, payload=None, timeout=HOOK_TIMEOUT, identity=None, wake=True):
-    """A signed call from the hub to the app's runtime; returns the Response."""
+def signed_request(install, method, path, payload=None, timeout=HOOK_TIMEOUT, identity=None, wake=True,
+                   guard=None):
+    """A signed call from the hub to the app's runtime; returns the Response.
+
+    ``guard()`` (optional) is asked right before every send (after a wake, and on the token retry
+    too) and again once the answer is in: when it says False nothing more is sent, the answer is
+    dropped and :class:`Held` is raised. Appliance calls pass one that checks the image the work was
+    admitted for still runs (``appliances.connector``)."""
     body = b"" if payload is None else json.dumps(payload, separators=(",", ":")).encode()
     url = _upstream(install) + path
 
+    def check():
+        if guard is not None and not guard():
+            raise Held(f"{install.app_id}: the image it was admitted for no longer runs")
+
     def send(token):
+        check()
         headers = signed_headers(token, method, path, identity=identity, body=body)
         if payload is not None:
             headers["Content-Type"] = "application/json"
         return requests.request(method, url, data=body or None, headers=headers, timeout=timeout)
 
+    def accept(resp):
+        try:
+            check()
+        except Held:
+            resp.close()
+            raise
+        return resp
+
     _ready(install, wake)
     try:
-        return send_signed(install, send)
+        return accept(send_signed(install, send))
     except requests.ConnectionError:
         # An on-demand container app may be stopped: start it and try once more.
         if not wake or not _wake(install):
             raise
-    return send_signed(install, send)
+    return accept(send_signed(install, send))
 
 
 def post_form(app_id, path, data, identity=None, timeout=HOOK_TIMEOUT):

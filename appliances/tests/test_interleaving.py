@@ -25,43 +25,141 @@ _FROM = re.compile(r'FROM "(\w+)"')
 WAIT = 10
 
 
+# Writes lock too: an UPDATE or DELETE locks its rows like FOR UPDATE, and an INSERT, or an UPDATE that
+# sets a foreign key to a new non-null value, takes a KEY SHARE lock on the parent row, which waits for
+# a FOR UPDATE on it. The rows an UPDATE/DELETE touches aren't parsed here, so it counts as a lock on
+# the table unless the transaction already locked one of its rows.
+_WRITE = re.compile(r'^\s*(UPDATE|DELETE FROM|INSERT INTO) "(\w+)"')
+_BY_PK = re.compile(r'^\s*UPDATE "(\w+)" SET (.*) WHERE "\1"\."id" = %s$', re.S)
+PARENTS = {  # child table: {foreign key column: parent table}
+    "appliances_binding": {"install_id": "broker_appinstall", "appliance_id": "appliances_appliance"},
+    "appliances_appliance": {"install_id": "broker_appinstall"},
+    "appliances_mapping": {"appliance_id": "appliances_appliance"},
+    "appliances_currentvalue": {"appliance_id": "appliances_appliance"},
+    "appliances_activesignal": {"appliance_id": "appliances_appliance"},
+    "appliances_incident": {"appliance_id": "appliances_appliance"},
+    "appliances_delivery": {"incident_id": "appliances_incident"},
+}
+# Rows of these tables belong to one appliance and are only locked while that appliance's row is held,
+# so going back from one to another (the next appliance's mapping after this one's incident) is fine.
+CHILDREN = {"appliances_mapping", "appliances_incident", "appliances_delivery"}
+TOP = [t for t in ORDER if t not in CHILDREN]
+
+
+def _set_param(set_clause, column):
+    """The index (among the SET clause's params) of ``"column" = %s``, or None."""
+    m = re.search(rf'"{column}" = %s', set_clause)
+    return set_clause[:m.start()].count("%s") if m else None
+
+
 class LockRecorder:
-    """Records the tables each transaction locks (``SELECT … FOR UPDATE``), in order, and whether the
-    fence was ever taken while ``rules._lock`` was held."""
+    """Records the rows each transaction locks, in order: ``SELECT … FOR UPDATE`` (with the pks, so
+    several rows of install, appliance or binding must come in pk order), UPDATE/DELETE (the table) and
+    the KEY SHARE lock a write takes on a parent row. Also whether the fence was ever taken while
+    ``rules._lock`` was held."""
 
     def __init__(self):
         self.by_txn = {}
+        self.pks = {}
         self.held = {}
         self.depth = 0
         self.inverted = []
         self.op = ""
 
+    def _txid(self, context):
+        with context["connection"].connection.cursor() as raw:
+            raw.execute("SELECT txid_current()")
+            return raw.fetchone()[0]
+
+    def _take(self, txid, table, rows):
+        held = self.held.setdefault(txid, set())
+        if rows is None:  # a write: the table, unless this transaction holds rows of it already
+            if any(t == table for t, _pk in held):
+                return
+            rows = [(table, "*")]
+        new = [r for r in rows if r not in held]
+        if not new:
+            return
+        self.by_txn.setdefault((self.op, txid), []).append(table)
+        self.pks.setdefault((self.op, txid, table), []).extend(pk for _t, pk in new if pk != "*")
+        held |= set(new)
+
+    def _key_shares(self, context, kind, table, sql, params):
+        """The parent tables a write to ``table`` takes KEY SHARE locks in."""
+        fks = PARENTS.get(table, {})
+        if not fks or kind == "DELETE FROM":
+            return []
+        params = list(params or [])
+        out = []
+        if kind == "INSERT INTO":
+            cols = re.findall(r'"(\w+)"', sql[sql.index("(") + 1:sql.index(")")])
+            width = len(cols)
+            for col, parent in fks.items():
+                if col in cols:
+                    i = cols.index(col)
+                    if any(params[j] is not None for j in range(i, len(params), width)):
+                        out.append(parent)
+            return out
+        by_pk = _BY_PK.match(sql)
+        set_clause = by_pk.group(2) if by_pk else sql.split(" SET ", 1)[1].split(" WHERE ", 1)[0]
+        for col, parent in fks.items():
+            i = _set_param(set_clause, col)
+            if i is None or params[i] is None:
+                continue  # not set, or set to NULL: no lock on a parent
+            if by_pk:  # unchanged keys aren't checked again
+                with context["connection"].connection.cursor() as raw:
+                    raw.execute(f'SELECT "{col}" FROM "{table}" WHERE id = %s', [params[-1]])
+                    row = raw.fetchone()
+                if row is not None and row[0] == params[i]:
+                    continue
+            out.append(parent)
+        return out
+
     def __call__(self, execute, sql, params, many, context):
+        if not connection.atomic_blocks or many:
+            return execute(sql, params, many, context)
+        write = _WRITE.match(sql)
+        if write:
+            kind, table = write.group(1), write.group(2)
+            parents = self._key_shares(context, kind, table, sql, params)
+            if parents or (table in ORDER and kind != "INSERT INTO"):
+                txid = self._txid(context)
+                for parent in parents:
+                    if parent in ORDER:
+                        self._take(txid, parent, None)
+                if table in ORDER and kind != "INSERT INTO":
+                    self._take(txid, table, None)
+            return execute(sql, params, many, context)
         out = execute(sql, params, many, context)
-        if "FOR UPDATE" in sql and connection.atomic_blocks:
+        if "FOR UPDATE" in sql:
             m = _FROM.search(sql)
             if m and m.group(1) in ORDER:
                 # The database's own transaction id: a decorator's Atomic object is reused across calls.
                 table = m.group(1)
+                txid = self._txid(context)
                 with context["connection"].connection.cursor() as raw:
-                    raw.execute("SELECT txid_current()")
-                    txid = raw.fetchone()[0]
-                    # The rows it locked (already ours, so this can't wait). Taking a row this
-                    # transaction already holds again can't deadlock; only new rows count.
-                    raw.execute(sql, params)
-                    rows = {(table, r[0]) for r in raw.fetchall()}
-                held = self.held.setdefault(txid, set())
-                if rows - held:
-                    self.by_txn.setdefault((self.op, txid), []).append(table)
-                held |= rows
+                    # The rows it locked (already ours, so this can't wait), in the order it locked them.
+                    # Its pks, whatever it selects (.exists() selects a constant, values_list() a column).
+                    head = re.match(r'^\s*SELECT .*? FROM ', sql, re.S).group(0)
+                    raw.execute(f'SELECT "{table}"."id" FROM ' + sql[len(head):],
+                                list(params or [])[head.count('%s'):])  # (.exists() selects %s AS "a")
+                    rows = [(table, r[0]) for r in raw.fetchall()]
+                self._take(txid, table, rows)
         return out
 
     def violations(self):
         out = []
         for (op, _txid), tables in self.by_txn.items():
-            ranks = [ORDER.index(t) for t in tables]
-            if ranks != sorted(ranks):
-                out.append([op] + tables)
+            max_rank = -1
+            for t in tables:
+                rank = ORDER.index(t)
+                if rank < max_rank and not (t in CHILDREN and ORDER[max_rank] in CHILDREN):
+                    out.append([op] + tables)
+                    break
+                max_rank = max(max_rank, rank)
+        for (op, _txid, table), pks in self.pks.items():
+            if table in TOP and pks != sorted(pks):
+                out.append([op, table, "pk order"] + pks)
         return out + self.inverted
 
 
@@ -125,7 +223,15 @@ class LockOrderTests(_Fixture, TransactionTestCase):
         self.setup()
 
     def test_every_path_takes_locks_in_the_one_order(self):
+        boiler = appliance(self.install, key="boiler", name="Boiler")
+        approved_mapping(boiler)
+        attic = appliance(self.install, key="attic", name="Attic")
+        approved_mapping(attic)
         with recording(self) as rec:
+            rec.op = "create_appliance"
+            bindings.create_appliance("cellar", self.install, "water_heater/1", "Cellar")
+            rec.op = "reconcile"
+            bindings.reconcile()
             rec.op = "apply"
             apply.apply(self.heater, self.decoded(), "esphome")
             rec.op = "write_status"
@@ -149,8 +255,34 @@ class LockOrderTests(_Fixture, TransactionTestCase):
             bindings.reconnect_after_install(self.install)
             rec.op = "remove.mark"
             remove.mark(Appliance.objects.get(pk=self.heater.pk))
+            rec.op = "uninstall"
+            from broker import services
+
+            services.uninstall("econet", appliances=services.KEEP)
         self.assertTrue(rec.by_txn, "nothing was recorded")
-        self.assertEqual(rec.violations(), [], f"global order: fence, rules._lock, then {ORDER}")
+        bad = rec.violations()
+        self.assertEqual(bad, [], f"global order: fence, rules._lock, then {ORDER}:\n" + "\n".join(map(str, bad)))
+
+    def test_the_recorder_sees_a_write_and_a_foreign_key_inversion(self):
+        boiler = appliance(self.install, key="boiler", name="Boiler")
+        T = timezone.now()
+        with recording(self) as rec:
+            with transaction.atomic():
+                rec.op = "fk"
+                list(Appliance.objects.select_for_update().filter(pk=self.heater.pk))
+                # A binding insert takes KEY SHARE on the install row, after an appliance: inverted.
+                Binding.objects.create(appliance=boiler, install=self.install, app_id="econet",
+                                       contract="water_heater/1", since=T, until=T, approval="admin")
+            with transaction.atomic():
+                rec.op = "pk"
+                list(Appliance.objects.select_for_update().filter(pk=boiler.pk))
+                list(Appliance.objects.select_for_update().filter(pk=self.heater.pk))
+            with transaction.atomic():
+                rec.op = "update"
+                list(Binding.objects.select_for_update().filter(appliance=self.heater))
+                Appliance.objects.filter(pk=boiler.pk).update(name="Boiler 2")
+        found = {v[0] for v in rec.violations()}
+        self.assertEqual(found, {"fk", "pk", "update"}, rec.violations())
 
     def test_the_recorder_sees_an_inversion(self):
         with recording(self) as rec:
@@ -511,3 +643,151 @@ class UninstallRaceTests(ThreadTests):
         self.assertEqual(Appliance.objects.count(), 2, "Keep never removes an appliance")
         if "uninstalling" in done:
             self.assertFalse(Binding.objects.filter(install_id=self.install.pk, until__isnull=True).exists())
+
+
+class HistoryBoundaryTests(ThreadTests):
+    """Background history writes (heartbeats through the flusher, a direct backfill) hold a ticket and
+    check it under the shared history fence; a Keep or a rebind takes the exclusive fence around its hub
+    transaction. A write that passed its check commits before the change (accepted before the
+    boundary); one that hadn't writes nothing."""
+
+    databases = {"default", "history"}
+
+    def obs(self):
+        from appliance_history.models import Obs
+
+        return Obs.objects.filter(series__appliance_key="heater").count()
+
+    def keep(self):
+        return bindings.end(Appliance.objects.get(pk=self.heater.pk), Binding.UNINSTALL)
+
+    def rebind(self):
+        FenceTests.rebind(self)
+
+    def heartbeat_rows(self):
+        apply.apply(self.heater, self.decoded(), "esphome", evaluate=False)
+        store.flush(force=True)
+        written = self.obs()
+        store._state.last.clear()
+        store.heartbeats(now=timezone.now().timestamp())
+        self.assertGreater(self.buffered(), 0)
+        return written
+
+    def test_a_flush_paused_after_its_check_finishes_before_a_keep(self):
+        self._paused(self.keep)
+
+    def test_a_flush_paused_after_its_check_finishes_before_a_rebind(self):
+        self._paused(self.rebind)
+
+    def _paused(self, change):
+        written = self.heartbeat_rows()
+        held = bindings.ticket(self.heater)
+        paused, go = threading.Event(), threading.Event()
+        real = store._tickets_hold
+
+        def checked_then_paused(tickets):
+            out = real(tickets)
+            paused.set()
+            go.wait(WAIT)
+            return out
+
+        def flushing():
+            with mock.patch.object(store, "_tickets_hold", checked_then_paused):
+                return store.flush(force=True)
+
+        def changing():
+            return change()
+
+        threads, errors, _done = self.run_threads(flushing)
+        self.assertTrue(paused.wait(WAIT))
+        more, errors2, _ = self.run_threads(changing)
+        more[0].join(1.0)
+        self.assertTrue(more[0].is_alive(), "the change waits for the write that passed its check")
+        go.set()
+        for t in threads + more:
+            t.join(WAIT)
+        self.assertEqual(errors + errors2, [])
+        self.assertGreater(self.obs(), written, "accepted before the boundary: kept")
+        # A row still buffered with the old ticket (another heartbeat, or a flush that hadn't checked
+        # yet) is never written after the change.
+        before = self.obs()
+        store.ingest("heater", {"upper_tank_temp": 1.0}, timezone.now().timestamp() + 999, "esphome",
+                     mapping_version=held.version, appliance_pk=self.heater.pk, ticket=held)
+        store.flush(force=True)
+        self.assertEqual(self.obs(), before)
+
+    def test_a_backfill_paused_after_its_check_finishes_before_a_keep(self):
+        self._backfill(self.keep)
+
+    def test_a_backfill_paused_after_its_check_finishes_before_a_rebind(self):
+        self._backfill(self.rebind)
+
+    def _backfill(self, change):
+        from appliance_history.models import Event
+
+        held = bindings.ticket(self.heater)
+        paused, go = threading.Event(), threading.Event()
+
+        def still():
+            ok = bindings.still(held)
+            paused.set()
+            go.wait(WAIT)
+            return ok
+
+        def write(tag):
+            return lambda: Event.objects.create(appliance_key="heater", kind=tag, observed_at=timezone.now(),
+                                                data={}, source="backfill", provenance="backfill")
+
+        def backfilling():
+            return store.fenced("heater", still, write("before"))
+
+        threads, errors, done = self.run_threads(backfilling)
+        self.assertTrue(paused.wait(WAIT))
+        more, errors2, _ = self.run_threads(change)
+        more[0].join(1.0)
+        self.assertTrue(more[0].is_alive(), "the change waits for the backfill that passed its check")
+        go.set()
+        for t in threads + more:
+            t.join(WAIT)
+        self.assertEqual(errors + errors2, [])
+        self.assertEqual(dict(done)["backfilling"], True)
+        # Started under the old connector, checked after the change: writes nothing.
+        self.assertFalse(store.fenced("heater", lambda: bindings.still(held), write("after")))
+        self.assertEqual(sorted(Event.objects.filter(appliance_key="heater", source="backfill")
+                                .values_list("kind", flat=True)), ["before"])
+
+
+from .test_bindings import legacy_appliance  # noqa: E402 - the column's own tests own the helper
+
+
+class ReconcileRaceTests(ThreadTests):
+    """reconcile() takes install, then appliance, then binding locks, like an uninstall: run together
+    they never deadlock, and nothing ends up connected to a removed install."""
+
+    def test_reconcile_against_an_uninstall_never_deadlocks(self):
+        from broker import services
+
+        for round_ in range(3):
+            install = connector_install(f"legacy{round_}")
+            for n in range(3):
+                # Written by the previous image: a shadow column and no binding rows.
+                legacy_appliance(install, f"old{round_}-{n}", f"Old {n}")
+            start = threading.Barrier(2)
+
+            def reconciling():
+                start.wait(WAIT)
+                return bindings.reconcile()
+
+            def uninstalling(app_id=install.app_id):
+                start.wait(WAIT)
+                return services.uninstall(app_id, appliances=services.KEEP)
+
+            threads, errors, done = self.run_threads(reconciling, uninstalling)
+            for t in threads:
+                t.join(WAIT * 2)
+            self.assertFalse(any(t.is_alive() for t in threads))
+            self.assertEqual([e for e in errors if not isinstance(e[1], (leases.Busy,))], [])
+            self.assertFalse(Binding.objects.filter(until__isnull=True, install__isnull=True).exists())
+            self.assertFalse(Binding.objects.filter(until__isnull=True, app_id=install.app_id).exists()
+                             and not type(install).objects.filter(pk=install.pk).exists())
+

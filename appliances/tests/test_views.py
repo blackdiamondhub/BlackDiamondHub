@@ -96,6 +96,64 @@ class PagesTests(TestCase):
         self.assertEqual(r.status_code, 400)
         self.assertFalse(Mapping.objects.filter(appliance__key="heater", approved_at__isnull=False).exists())
 
+    def test_add_while_the_connector_is_updating_changes_nothing(self):
+        from broker import leases
+
+        lease = leases.acquire("econet", "update")  # another process is updating it
+        try:
+            r = self.client.post(reverse("appliances_new", args=["econet"]),
+                                 {"name": "Water heater", "type": "water_heater/1"})
+        finally:
+            lease.release()
+        self.assertContains(r, "EcoNet is updating. Nothing has changed. Try again in a minute.", status_code=409)
+        self.assertFalse(Appliance.objects.exists())
+
+    def test_add_after_the_connector_was_uninstalled_meanwhile_changes_nothing(self):
+        from appliances import bindings
+        from broker.models import AppInstall
+
+        real = bindings.check_key
+
+        def uninstalled_meanwhile(key):
+            real(key)
+            AppInstall.objects.filter(app_id="econet").delete()
+
+        with mock.patch.object(bindings, "check_key", uninstalled_meanwhile):
+            r = self.client.post(reverse("appliances_new", args=["econet"]),
+                                 {"name": "Water heater", "type": "water_heater/1"})
+        self.assertRedirects(r, reverse("appliances_connectors"), fetch_redirect_response=False)
+        self.assertFalse(Appliance.objects.exists())
+        self.assertContains(self.client.get(reverse("appliances_connectors")),
+                            "EcoNet isn't installed any more. Nothing has changed.")
+
+    def test_add_after_an_update_dropped_the_type_changes_nothing(self):
+        from appliances import bindings
+        from broker.models import AppInstall
+
+        real = bindings.check_key
+
+        def updated_meanwhile(key):
+            real(key)
+            row = AppInstall.objects.get(app_id="econet")
+            row.manifest = dict(row.manifest, appliance_types=[])
+            row.save(update_fields=["manifest"])
+
+        with mock.patch.object(bindings, "check_key", updated_meanwhile):
+            r = self.client.post(reverse("appliances_new", args=["econet"]),
+                                 {"name": "Water heater", "type": "water_heater/1"})
+        self.assertContains(r, "Nothing has changed.", status_code=409)
+        self.assertFalse(Appliance.objects.exists())
+
+    def test_create_appliance_needs_a_real_connector(self):
+        from appliances import bindings
+
+        from broker.tests.base import make_install
+
+        plain = make_install("plain")
+        with self.assertRaises(bindings.BindError):
+            bindings.create_appliance("lamp", plain, "water_heater/1", "Lamp")
+        self.assertFalse(Appliance.objects.exists())
+
     def test_bad_appliance_id_is_refused(self):
         r = self.client.post(reverse("appliances_new", args=["econet"]),
                              {"name": "Heater", "key": "Bad Key!", "type": "water_heater/1"})

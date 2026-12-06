@@ -20,9 +20,11 @@ What is stored:
 """
 import logging
 import math
+import sys
 import threading
 import time
 from collections import deque
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
 
@@ -152,7 +154,7 @@ def _append(queue, row):
 
 
 def ingest(appliance_key, values, observed_at, source, units=None, mapping_version=0, provenance="live",
-           appliance_pk=None):
+           appliance_pk=None, ticket=None):
     """Buffer ``values`` (``{sensor: value}``) observed at epoch ``observed_at``.
 
     Unchanged values are skipped until :data:`HEARTBEAT` has passed. ``None``
@@ -161,7 +163,9 @@ def ingest(appliance_key, values, observed_at, source, units=None, mapping_versi
     ``appliance_pk`` is the appliance row the values were accepted for: :func:`flush` writes them only
     while that row still has the key and isn't being removed (checked across processes, see
     :func:`_fence`). Every caller outside this module's own tests passes it
-    (``appliances/tests/test_bindings_guard.py``).
+    (``appliances/tests/test_bindings_guard.py``). ``ticket`` (``appliances.bindings.Ticket``) is for
+    rows not yet accepted under the appliance's lock (heartbeats): the flush writes them only if the
+    ticket still holds there, under the fence a connector change takes (:func:`exclusive`).
     """
     if not enabled():
         return
@@ -184,15 +188,16 @@ def ingest(appliance_key, values, observed_at, source, units=None, mapping_versi
                 _state.last[(appliance_key, sensor)] = (value, observed_at, kind, appliance_pk)
             identity = (appliance_key, sensor, kind, units.get(sensor, "") or "", int(mapping_version or 0))
             stored = list(value) if isinstance(value, tuple) else value
-            _append(_state.obs, (identity, observed_at, stored, number(value), source, provenance, appliance_pk))
+            _append(_state.obs, (identity, observed_at, stored, number(value), source, provenance, appliance_pk,
+                                 ticket))
 
 
-def ingest_event(appliance_key, kind, observed_at, data, source, provenance="live", appliance_pk=None):
+def ingest_event(appliance_key, kind, observed_at, data, source, provenance="live", appliance_pk=None, ticket=None):
     if not enabled():
         return
     with _state.lock:
         _append(_state.events, (appliance_key, kind, observed_at, dict(data or {}), source, provenance,
-                                appliance_pk))
+                                appliance_pk, ticket))
 
 
 # -- the fence between history writers and removals, across processes ---------------------------------
@@ -241,8 +246,57 @@ def fenced(key, still, write):
         return True
 
 
+@contextmanager
+def exclusive(keys):
+    """Hold the EXCLUSIVE fence of ``keys`` around a change of their appliances' connector or mapping
+    (an unbind, a Keep, a rebind, a mapping save): open it before the hub transaction and leave the
+    block only after that transaction committed. A history writer holding a ticket (a heartbeat in
+    the buffer, a backfill) checks it under the shared fence, so it either committed before the change
+    (accepted before the boundary) or sees the change and writes nothing. Best effort: with history
+    off, or its database unreachable, the change goes ahead without it (nothing could be written
+    there either)."""
+    keys = sorted({k for k in keys if k})
+    if not keys or not configured():
+        yield
+        return
+    atomic = transaction.atomic(using=ALIAS)
+    try:
+        atomic.__enter__()
+    except Exception as exc:  # noqa: BLE001 - history down: nothing writes there meanwhile
+        log.info("history: fence not taken (%s)", exc)
+        _drop_connection()
+        atomic = None
+    if atomic is None:
+        yield
+        return
+    try:
+        try:
+            _fence(keys, shared=False)
+        except Exception as exc:  # noqa: BLE001
+            log.info("history: fence not taken (%s)", exc)
+        yield
+    except BaseException:
+        atomic.__exit__(*sys.exc_info())
+        raise
+    else:
+        try:
+            atomic.__exit__(None, None, None)
+        except Exception as exc:  # noqa: BLE001 - the change itself is committed
+            log.info("history: releasing the fence: %s", exc)
+            _drop_connection()
+
+
 def _owned(key, pk, live):
     return pk is None or live.get(key) == pk
+
+
+def _tickets_hold(tickets):
+    """``{ticket: whether it still holds}`` (``appliances.bindings.still``), checked under the fence."""
+    if not tickets:
+        return {}
+    from appliances import bindings
+
+    return {t: bindings.still(t) for t in tickets}
 
 
 def ping():
@@ -298,10 +352,12 @@ def flush(force=False):
                 checked = {r[0][0] for r in obs if r[6] is not None} | {e[0] for e in events if e[6] is not None}
                 live = owners(checked)
                 _follow_owners(live)
+                tickets = _tickets_hold({r[7] for r in obs if r[7] is not None}
+                                        | {e[7] for e in events if e[7] is not None})
                 rows = []
-                for identity, epoch, value, num, source, provenance, pk in obs:
-                    if not _owned(identity[0], pk, live):
-                        continue  # removed, or the key belongs to another appliance now
+                for identity, epoch, value, num, source, provenance, pk, held in obs:
+                    if not _owned(identity[0], pk, live) or not tickets.get(held, True):
+                        continue  # removed, the key belongs to another appliance now, or its connector changed
                     sid = _series_id(identity)
                     dirty[sid] = min(dirty.get(sid, epoch), epoch)
                     rows.append(Obs(series_id=sid, observed_at=_dt(epoch), value=value, num=num, source=source,
@@ -309,8 +365,8 @@ def flush(force=False):
                 Obs.objects.bulk_create(rows, ignore_conflicts=True, batch_size=1000)
                 Event.objects.bulk_create(
                     [Event(appliance_key=k, kind=kind, observed_at=_dt(epoch), data=data, source=source,
-                           provenance=provenance) for k, kind, epoch, data, source, provenance, pk in events
-                     if _owned(k, pk, live)],
+                           provenance=provenance) for k, kind, epoch, data, source, provenance, pk, held in events
+                     if _owned(k, pk, live) and tickets.get(held, True)],
                     ignore_conflicts=True, batch_size=1000)
         except Exception as exc:  # noqa: BLE001 - keep the rows and try again later
             with _state.lock:
@@ -490,22 +546,18 @@ def retention(now=None):
 def heartbeats(now=None):
     """Re-record unchanged current values of appliances whose source is alive, every :data:`HEARTBEAT`.
 
-    Only appliances with a connector: the ticket comes from the same query as the liveness, is checked
-    again just before buffering, and the rows carry the appliance pk the flush checks."""
-    from django.db.models import IntegerField, OuterRef, Subquery
-
+    Only appliances with a connector. Each row carries the appliance's ticket (binding, install, image
+    and mapping version, one snapshot) and isn't checked here: :func:`flush` writes it only if that
+    ticket still holds under the fence a connector or mapping change takes (:func:`exclusive`)."""
     from appliances import bindings
-    from appliances.models import Binding, CurrentValue, Mapping
+    from appliances.models import CurrentValue, Mapping
 
     now = now or time.time()
-    active = Binding.objects.filter(appliance=OuterRef("appliance_id"), until__isnull=True)
     alive = {m.appliance_id: m for m in Mapping.objects.filter(bindings.active_for("appliance_id"),
                                                                approved_at__isnull=False, version__gt=0,
                                                                alive_at__gte=now - ALIVE_WITHIN,
                                                                appliance__remove_requested_at__isnull=True)
              .exclude(source="")
-             .annotate(b=Subquery(active.values("pk")[:1], output_field=IntegerField()),
-                       i=Subquery(active.values("install_id")[:1], output_field=IntegerField()))
              .select_related("appliance")}
     by_appliance = {}
     for cv in CurrentValue.objects.filter(appliance_id__in=list(alive)):
@@ -519,13 +571,13 @@ def heartbeats(now=None):
             at = last[1] if last is not None and last[3] == pk else 0.0
             if now - at >= HEARTBEAT:
                 due[s] = v
-        if not due or m.b is None:
+        if not due:
             continue
-        held = bindings.Ticket(pk, m.b, m.i, m.version)
-        if not bindings.still(held):
+        held = bindings.ticket(pk)
+        if held.binding is None or held.image is None or held.version != m.version:
             continue
         ingest(key, due, now, m.source, units=units_for(m.appliance.type), mapping_version=m.version,
-               appliance_pk=pk)
+               appliance_pk=pk, ticket=held)
 
 
 def units_for(type_id):

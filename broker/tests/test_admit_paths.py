@@ -221,6 +221,19 @@ class AdmitPathTests(RebuildTestCase):
             self.assertEqual(self.report(record).status_code, 404)
         self.assertIsNotNone(bindings.active(self.heater))
 
+    def test_a_held_image_is_audited_once_per_image_not_on_every_pass(self):
+        self.publish_from("x/y", version("1.0.0", image=IMG_A))
+        record = self.make()
+        AppInstall.objects.filter(pk=record.pk).update(manifest_image=IMG_C)
+        for _ in range(3):  # the worker's housekeeping tries again on every pass
+            self.assertEqual(bindings.admit_running(AppInstall.objects.get(pk=record.pk)), bindings.HELD)
+        held = AuditEntry.objects.filter(app_id="hello", op="apps.admit", allowed=False)
+        self.assertEqual(held.count(), 1)
+        AppInstall.objects.filter(pk=record.pk).update(manifest_image=IMG_B)  # another unlisted image
+        bindings.admit_running(AppInstall.objects.get(pk=record.pk))
+        bindings.admit_running(AppInstall.objects.get(pk=record.pk))
+        self.assertEqual(held.count(), 2)
+
     def test_a_failed_upgrade_keeps_the_old_admission_then_a_retry_admits(self):
         self.publish_from("x/y", version("1.0.0", image=IMG_B))
         record = self.make()

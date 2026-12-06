@@ -21,6 +21,7 @@ binding changed.
 import hashlib
 import json
 import logging
+from collections import namedtuple
 
 from django.db import transaction
 from django.db.models import Exists, OuterRef
@@ -75,50 +76,82 @@ def bound_to(install):
 
 
 class Ticket(tuple):
-    """``(appliance pk, binding pk, install pk, mapping version)``: who work in flight was started for.
-    Compares equal to the plain tuple."""
+    """``(appliance pk, binding pk, install pk, mapping version, image)``: who work in flight was
+    started for, including the admitted image of the connector (None when it has none now: no work
+    may start). Compares equal to the plain tuple."""
 
     __slots__ = ()
 
-    def __new__(cls, appliance, binding, install, version):
-        return super().__new__(cls, (appliance, binding, install, int(version or 0)))
+    def __new__(cls, appliance, binding, install, version, image=None):
+        return super().__new__(cls, (appliance, binding, install, int(version or 0), image))
 
     appliance = property(lambda self: self[0])
     binding = property(lambda self: self[1])
     install = property(lambda self: self[2])
     version = property(lambda self: self[3])
+    image = property(lambda self: self[4])
+
+
+def _ticket_image(runtime, enabled, manifest_image, admitted_image):
+    """The image work for a binding is pinned to, from the install row alone: "" for an app the hub
+    doesn't run in a container, its verified image when that is the admitted one, else None (held)."""
+    from broker.models import AppInstall
+    from broker.services import _same_build
+
+    if runtime is None or not enabled:
+        return None
+    if runtime != AppInstall.CONTAINER:
+        return ""
+    if manifest_image and _same_build(manifest_image, admitted_image):
+        return manifest_image
+    return None
 
 
 def _tickets():
-    """Active bindings of appliances not being removed, each with its mapping version, as one query."""
+    """Active bindings of appliances not being removed, each with its mapping version and the install's
+    image fields, as one query."""
     from django.db.models import IntegerField, Subquery, Value
     from django.db.models.functions import Coalesce
 
     version = Mapping.objects.filter(appliance=OuterRef("appliance_id")).values("version")[:1]
     return (Binding.objects.filter(until__isnull=True, appliance__remove_requested_at__isnull=True)
             .annotate(v=Coalesce(Subquery(version, output_field=IntegerField()), Value(0)))
-            .values_list("appliance_id", "pk", "install_id", "v"))
+            .values_list("appliance_id", "pk", "install_id", "v", "install__runtime", "install__enabled",
+                         "install__manifest_image", "install__admitted_image"))
+
+
+def _to_ticket(row):
+    a, b, i, v, runtime, enabled, manifest_image, admitted_image = row
+    return Ticket(a, b, i, v, _ticket_image(runtime, enabled, manifest_image, admitted_image) if i else None)
 
 
 def ticket(appliance):
-    """``appliance``'s :class:`Ticket` now, read in one query (binding, install and mapping version
-    from one snapshot). With no connector (or while being removed) the binding and install are None."""
+    """``appliance``'s :class:`Ticket` now, read in one query (binding, install, image and mapping
+    version from one snapshot). With no connector (or while being removed) the binding and install
+    are None."""
     pk = getattr(appliance, "pk", appliance)
     row = _tickets().filter(appliance_id=pk).first()
-    return Ticket(*row) if row else Ticket(pk, None, None, 0)
+    return _to_ticket(row) if row else Ticket(pk, None, None, 0, None)
 
 
 def capture(install, key):
-    """The ticket for appliance ``key`` if ``install`` is its connector now (one snapshot), else None:
+    """The ticket for appliance ``key`` if ``install`` is its connector now and runs the image the
+    ticket is pinned to (one snapshot, then the supervisor asked: :func:`admitted_now`), else None:
     what a broker write from ``install`` is fenced by."""
     row = _tickets().filter(install_id=getattr(install, "pk", install), appliance__key=key).first()
-    return Ticket(*row) if row else None
+    if not row:
+        return None
+    t = _to_ticket(row)
+    if t.image is None or admitted_now(t.install) != t.image:
+        return None
+    return t
 
 
 def still(ticket_):
-    """Whether work holding ``ticket_`` may still write: the same binding, install and mapping version
-    are current, in one snapshot."""
-    return ticket_ is not None and ticket_[1] is not None and ticket(ticket_[0]) == tuple(ticket_)
+    """Whether work holding ``ticket_`` may still write: the same binding, install, mapping version and
+    admitted image are current, in one snapshot (database only: callers run it under locks)."""
+    return (ticket_ is not None and ticket_[1] is not None and len(ticket_) == 5 and ticket_[4] is not None
+            and ticket(ticket_[0]) == tuple(ticket_))
 
 
 def history(appliance):
@@ -260,10 +293,9 @@ def role_labels(spec, ids):
 
 # -- the freshness token of the review page --------------------------------------------------------------
 
-def pinned_spec(install, fetch=None, raw=False):
-    """``install``'s mapping spec (a dict; the SDK object with ``raw``) and the image it came from: asked
-    of an admitted image, and only if the same admitted image (and install attempt) is there before and
-    after the call. Raises ``connector.ConnectorError``."""
+def _pinned(install, fetch=None):
+    """``(spec object, image, install attempt)``: asked of an admitted image, and only if the same image
+    and install attempt are there before and after the call. Raises ``connector.ConnectorError``."""
     from broker.models import AppInstall
 
     from . import connector
@@ -277,24 +309,60 @@ def pinned_spec(install, fetch=None, raw=False):
     spec = (fetch or connector.mapping)(install)
     if where() != before or not admitted(install):
         raise connector.ConnectorError(f"{install.app_id}: changed while it was asked")
+    return spec, before[0] or "", str(before[1])
+
+
+def pinned_spec(install, fetch=None, raw=False):
+    """``install``'s mapping spec (a dict; the SDK object with ``raw``) and the image it came from (see
+    :func:`_pinned`). Raises ``connector.ConnectorError``."""
+    spec, image, _attempt = _pinned(install, fetch)
     if raw:
-        return spec, before[0] or ""
-    return (spec.to_dict() if hasattr(spec, "to_dict") else dict(spec)), before[0] or ""
+        return spec, image
+    return (spec.to_dict() if hasattr(spec, "to_dict") else dict(spec)), image
 
 
-def mapping_stamp(appliance, spec=None):
-    """What the mapping form was opened against: the connector (binding, install attempt and image),
-    the connector's spec as fetched for the page, and the approved mapping version. Saving against a
-    different one is refused (UX spec E3)."""
+Pin = namedtuple("Pin", "binding install attempt image")
+
+
+def pinned_mapping_spec(appliance, fetch=None):
+    """For the mapping page: ``(spec object, Pin)``, the spec of the connector reading ``appliance`` and
+    exactly which connection it came from (binding, install, install attempt, image), the same binding
+    before and after the call. The page's stamp is built from this pin, never from a fresh read, so a
+    connector change between the fetch and the stamp makes the save stale. Raises
+    ``connector.ConnectorError``."""
+    from . import connector
+
     b = active(appliance)
+    if b is None or b.install is None:
+        raise connector.ConnectorError(f"{appliance.key}: no connector")
+    spec, image, attempt = _pinned(b.install, fetch)
+    now = Binding.objects.filter(appliance_id=appliance.pk, until__isnull=True).values_list("pk", "install_id").first()
+    if now != (b.pk, b.install_id):
+        raise connector.ConnectorError(f"{appliance.key}: its connector changed while it was asked")
+    return spec, Pin(b.pk, b.install_id, attempt, image)
+
+
+def current_pin(appliance):
+    """The Pin of ``appliance``'s connection as it is now (call under the install, appliance and binding
+    locks to compare with a page's), or None with no connector."""
+    b = active(appliance)
+    if b is None or b.install is None:
+        return None
+    return Pin(b.pk, b.install_id, str(b.install.install_attempt), b.install.manifest_image or "")
+
+
+def mapping_stamp(appliance, spec=None, pin=None):
+    """What the mapping form was opened against: the connector (binding, install attempt and image: the
+    ``pin`` the spec came with, or the connection now), the connector's spec as fetched for the page, and
+    the approved mapping version. Saving against a different one is refused (UX spec E3)."""
     version = Mapping.objects.filter(appliance=appliance).values_list("version", flat=True).first() or 0
-    if b is None:
+    if pin is None:
+        pin = current_pin(appliance)
+    if pin is None:
         return f"none:{version}"
-    attempt = b.install.install_attempt if b.install is not None else ""
-    image = (b.install.manifest_image or "") if b.install is not None else ""
     digest = spec_digest(spec) if spec is not None else ""
-    raw = f"{b.pk}:{attempt}:{image}:{digest}:{version}"
-    return f"{b.pk}:{version}:" + hashlib.sha256(raw.encode()).hexdigest()[:32]
+    raw = f"{pin.binding}:{pin.attempt}:{pin.image}:{digest}:{version}"
+    return f"{pin.binding}:{version}:" + hashlib.sha256(raw.encode()).hexdigest()[:32]
 
 
 def preview_token(appliance, install, new_spec):
@@ -343,10 +411,20 @@ def create_appliance(key, install, type_id, name, by=None):
     from . import rules
 
     with leases.held(install.app_id, "add"):
+        # Checked again under the lease (an update or an uninstall of it can't run meanwhile): the form
+        # was built from a page that may be old.
+        fresh = AppInstall.objects.filter(pk=install.pk).first()
+        if fresh is None:
+            raise BindError("gone_install")
+        if not serves(fresh, type_id):
+            raise BindError("not_a_connector")
         with rules._lock, transaction.atomic():
             install = AppInstall.objects.select_for_update().filter(pk=install.pk).first()
             if install is None:
                 raise BindError("gone_install")
+            if (install.manifest_image, install.install_attempt, install.enabled) != (
+                    fresh.manifest_image, fresh.install_attempt, fresh.enabled):
+                raise BindError("not_a_connector")
             check_key(key)
             appliance = Appliance.objects.create(key=key, type=type_id, name=name, legacy_install=install)
             _new_binding(appliance, install, Binding.ADDED, by, timezone.now())
@@ -423,12 +501,25 @@ def end(appliance, reason, now=None):
     from . import rules
 
     now = now or timezone.now()
-    with rules._lock, transaction.atomic():
+    with history_fence([appliance.key]), rules._lock, transaction.atomic():
         appliance = Appliance.objects.select_for_update().get(pk=appliance.pk)
         b = _end_locked(appliance, reason, now)
         if b is not None:
             rules.evaluate(appliance, now)
     return b
+
+
+def history_fence(keys):
+    """The exclusive history fence of ``keys`` (``appliance_history.store.exclusive``), held around a
+    change of their connector or mapping: taken before ``rules._lock`` and released after the
+    transaction commits."""
+    from appliance_history import store
+
+    return store.exclusive(keys)
+
+
+def _bound_keys(install):
+    return list(bound_to(install).values_list("key", flat=True))
 
 
 def release(install):
@@ -445,11 +536,15 @@ def unbind_all(install, reason, now=None):
     from . import rules
 
     now = now or timezone.now()
-    with rules._lock, transaction.atomic():
+    with history_fence(_bound_keys(install)), rules._lock, transaction.atomic():
         AppInstall.objects.select_for_update().filter(pk=install.pk).exists()
         out = []
-        for appliance in Appliance.objects.select_for_update().filter(
-                pk__in=list(bound_to(install).values_list("pk", flat=True))).order_by("pk"):
+        appliances = list(Appliance.objects.select_for_update().filter(
+            pk__in=list(bound_to(install).values_list("pk", flat=True))).order_by("pk"))
+        # Every binding before anything below it (mappings, incidents): install → appliance → binding.
+        list(Binding.objects.select_for_update().filter(appliance__in=[a.pk for a in appliances],
+                                                        until__isnull=True).order_by("pk").values_list("pk", flat=True))
+        for appliance in appliances:
             if _end_locked(appliance, reason, now) is not None:
                 rules.evaluate(appliance, now)
                 out.append(appliance)
@@ -485,6 +580,7 @@ def bind(appliance_key, app_id, *, by, token, approval=Binding.ADMIN, fetch=None
         if target is None:
             raise BindError("gone_install")
         spec, image = pinned_spec(target, fetch)
+        stack.enter_context(history_fence([appliance_key]))
         with rules._lock, transaction.atomic():
             current_install = (Binding.objects.filter(appliance__key=appliance_key, until__isnull=True)
                                .values_list("install_id", flat=True).first())
@@ -552,7 +648,10 @@ def reconnect_after_install(install, fetch=None):
         except connector.ConnectorError as exc:
             log.info("%s: not reconnected yet: %s", fresh.app_id, exc)
             return []
-        with rules._lock, transaction.atomic():
+        waiting = list(Appliance.objects.filter(
+            pk__in=Binding.objects.filter(app_id=fresh.app_id, ended=Binding.UNINSTALL).values("appliance_id"))
+            .values_list("key", flat=True))
+        with history_fence(waiting), rules._lock, transaction.atomic():
             install = AppInstall.objects.select_for_update().filter(pk=install.pk).first()
             if install is None or not install.enabled or (install.manifest_image or "") != image:
                 return []
@@ -639,22 +738,36 @@ def _publisher_changed(old, new):
     return bool(old) and old != (new or "")
 
 
-def admitted(install):
-    """Whether the hub may talk to ``install`` for appliances now: not a container, or its live image
-    is the one its manifest was verified against (``remote.dispatchable``) and that image is the
-    admitted one. Reads the install row fresh."""
+def admitted_now(install):
+    """The admitted image ``install`` runs right now, asked of the supervisor (not its cached view):
+    "" for an app the hub doesn't run in a container, the image when the live one is the verified and
+    admitted one, else None (held: nothing app-bound is sent, no answer accepted). Reads the install
+    row fresh."""
     from broker import remote
     from broker.models import AppInstall
-    from broker.services import _same_build
 
     if install is None:
-        return False
-    row = AppInstall.objects.filter(pk=install.pk).first()
-    if row is None or not row.enabled:
-        return False
-    if not row.is_container:
-        return True
-    return _same_build(row.manifest_image, row.admitted_image) and remote.dispatchable(row)
+        return None
+    pk = getattr(install, "pk", install)
+    row = AppInstall.objects.filter(pk=pk).first()
+    if row is None:
+        return None
+    image = _ticket_image(row.runtime, row.enabled, row.manifest_image, row.admitted_image)
+    if not image:
+        return image
+    live = remote.live_image(row, fresh=True)
+    if live == "off":
+        return image
+    from broker.services import _same_build
+
+    if live and _same_build(live, image):
+        return image
+    return None
+
+
+def admitted(install):
+    """Whether the hub may talk to ``install`` for appliances now (:func:`admitted_now`)."""
+    return admitted_now(install) is not None
 
 
 def stage_image(record, entry):
@@ -668,7 +781,7 @@ def stage_image(record, entry):
 
     new = catalog.publisher_of(entry)
     image = (entry or {}).get("image") or ""
-    with leases.fence(), rules._lock:
+    with history_fence(_bound_keys(record)), leases.fence(), rules._lock:
         row = AppInstall.objects.select_for_update().get(pk=record.pk)
         old = row.publisher or ""
         ended = []
@@ -717,10 +830,14 @@ def admit_running(install):
                 return HELD
             if listed is None:
                 log.warning("%s: running image %s isn't in the catalog; not admitted", row.app_id, image)
-                AuditEntry.record(row.app_id, "apps.admit", False, f"{image[-19:]}: not in the catalog")
+                detail = f"{image[-19:]}: not in the catalog"
+                last_denial = (AuditEntry.objects.filter(app_id=row.app_id, op="apps.admit").order_by("-pk")
+                               .values_list("allowed", "detail").first())
+                if last_denial != (False, detail):  # once per image held, not on every pass
+                    AuditEntry.record(row.app_id, "apps.admit", False, detail)
                 return HELD
             new = listed.publisher
-        with leases.fence(), rules._lock:
+        with history_fence(_bound_keys(row)), leases.fence(), rules._lock:
             locked = AppInstall.objects.select_for_update().get(pk=row.pk)
             if not _same_build(locked.manifest_image, image):
                 return HELD  # another fetch replaced it meanwhile; that one admits
@@ -774,36 +891,64 @@ def publisher_lost(install):
             out.append(a)
     return out
 
+class _Moved(Exception):
+    pass
+
+
 def reconcile():
     """Make the shadow column agree with the bindings; give an appliance written by the previous image
     (a shadow and no binding rows at all) its binding. Never ends a binding or brings an ended one
-    back, and reads no catalog. Returns a list of what it did."""
+    back, and reads no catalog. Locks in the hub's order: the installs named (pk order), then the
+    appliances (pk order), then their bindings. Returns a list of what it did."""
     from broker.models import AppInstall
 
+    for _attempt in range(5):
+        try:
+            with transaction.atomic():
+                return _reconcile_locked(AppInstall)
+        except _Moved:
+            continue
+    log.warning("appliances: reconcile: connectors kept changing; tried again next start")
+    return []
+
+
+def _named_installs(AppInstall):
+    ids = set(Appliance.objects.exclude(legacy_install_id=None).values_list("legacy_install_id", flat=True))
+    ids |= set(Binding.objects.filter(until__isnull=True).values_list("install_id", flat=True))
+    return {i for i in ids if i is not None}
+
+
+def _reconcile_locked(AppInstall):
     did = []
-    with transaction.atomic():
-        for a in Appliance.objects.select_for_update().order_by("pk"):
-            b = Binding.objects.filter(appliance=a, until__isnull=True).first()
-            if b is None and a.legacy_install_id is not None:
-                if not Binding.objects.filter(appliance=a).exists():
-                    install = AppInstall.objects.filter(pk=a.legacy_install_id).first()
-                    if install is not None:
-                        m = Mapping.objects.filter(appliance=a).first()
-                        Binding.objects.create(
-                            appliance=a, install=install, app_id=install.app_id, publisher="", image="",
-                            contract=a.type, sources=sources_of(m), spec_digest="",
-                            since=a.created, approval=Binding.BACKFILL,
-                            approved_by=m.approved_by if m is not None else None)
-                        did.append(f"{a.key}: connected to {install.app_id} (written by the previous version)")
-                        log.warning("appliances: %s", did[-1])
-                        continue
-                Appliance.objects.filter(pk=a.pk).update(legacy_install=None)
-                did.append(f"{a.key}: cleared a stale connector column")
-                log.warning("appliances: %s", did[-1])
-            elif b is not None and a.legacy_install_id != b.install_id:
-                Appliance.objects.filter(pk=a.pk).update(legacy_install=b.install_id)
-                did.append(f"{a.key}: connector column set from its connector")
-                log.warning("appliances: %s", did[-1])
+    ids = _named_installs(AppInstall)
+    list(AppInstall.objects.select_for_update().filter(pk__in=ids).order_by("pk").values_list("pk", flat=True))
+    appliances = list(Appliance.objects.select_for_update().order_by("pk"))
+    active_rows = {b.appliance_id: b for b in Binding.objects.select_for_update()
+                   .filter(appliance_id__in=[a.pk for a in appliances], until__isnull=True).order_by("appliance_id")}
+    if not _named_installs(AppInstall) <= ids:
+        raise _Moved()  # a connector came in before the locks: take them again, in order
+    for a in appliances:
+        b = active_rows.get(a.pk)
+        if b is None and a.legacy_install_id is not None:
+            if not Binding.objects.filter(appliance=a).exists():
+                install = AppInstall.objects.filter(pk=a.legacy_install_id).first()
+                if install is not None:
+                    m = Mapping.objects.filter(appliance=a).first()
+                    Binding.objects.create(
+                        appliance=a, install=install, app_id=install.app_id, publisher="", image="",
+                        contract=a.type, sources=sources_of(m), spec_digest="",
+                        since=a.created, approval=Binding.BACKFILL,
+                        approved_by=m.approved_by if m is not None else None)
+                    did.append(f"{a.key}: connected to {install.app_id} (written by the previous version)")
+                    log.warning("appliances: %s", did[-1])
+                    continue
+            Appliance.objects.filter(pk=a.pk).update(legacy_install=None)
+            did.append(f"{a.key}: cleared a stale connector column")
+            log.warning("appliances: %s", did[-1])
+        elif b is not None and a.legacy_install_id != b.install_id:
+            Appliance.objects.filter(pk=a.pk).update(legacy_install=b.install_id)
+            did.append(f"{a.key}: connector column set from its connector")
+            log.warning("appliances: %s", did[-1])
     return did
 
 
@@ -828,6 +973,6 @@ def check():
 
 __all__ = ["ACTIVE", "BindError", "KeyTaken", "Stale", "Ticket", "active", "active_for", "admit_due", "admit_running",
            "admitted", "bind", "bound_to", "candidates", "capture", "check", "check_key", "connector_of",
-           "create_appliance", "end", "mapping_stamp", "pinned_spec", "reconcile", "reconnect_after_install",
+           "create_appliance", "current_pin", "end", "mapping_stamp", "Pin", "pinned_mapping_spec", "pinned_spec", "reconcile", "reconnect_after_install",
            "reconnect_due", "stage_image", "still", "ticket", "trusted_publisher", "unbind_all", "uninstall_snapshot",
            "uninstall_token", "PENDING", "CANCELLED"]

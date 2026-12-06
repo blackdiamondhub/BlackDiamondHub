@@ -63,9 +63,12 @@ def _replay_key(appliance, tag):
 
 
 def _decode(appliance, snapshot, tag):
-    # Pinned to the connector the run started with (run() sets it), never whatever reads it later.
+    # Pinned to the connector (and the image) the run started with (run() sets them), never whatever
+    # reads it later.
+    held = getattr(appliance, "_backfill_ticket", None)
     return connector.decode(appliance, snapshot, key=_replay_key(appliance, tag),
-                            install=getattr(appliance, "_backfill_install", None))
+                            install=getattr(appliance, "_backfill_install", None),
+                            image=held.image if held is not None else connector.ANY)
 
 
 def _fenced(appliance, write):
@@ -339,10 +342,12 @@ def run(appliance, days=DEFAULT_DAYS, stats=True, now=None, log_line=None):
         raise BackfillError(f"{appliance.key} is being removed")
     from broker.models import AppInstall
 
-    held = bindings.ticket(appliance)  # one snapshot: binding, install and mapping version
+    held = bindings.ticket(appliance)  # one snapshot: binding, install, image and mapping version
     install = AppInstall.objects.filter(pk=held.install).first() if held.binding is not None else None
     if install is None:
         raise BackfillError(f"{appliance.key}: No connector: connect it first")
+    if held.image is None:
+        raise BackfillError(f"{appliance.key}: its connector's running image isn't admitted yet; try again later")
     appliance._backfill_install, appliance._backfill_ticket = install, held
     mapping = Mapping.objects.filter(appliance_id=appliance.pk).first()
     if mapping is None or mapping.approved_at is None or not mapping.version:

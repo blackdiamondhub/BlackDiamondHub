@@ -324,12 +324,12 @@ def _notes(request):
     an appliance that is still being removed; the URL carries only a reason key and an appliance key."""
     q = request.GET
     flash = request.session.pop(FLASH, None) or {}
-    out = {"removed": flash.get("removed", ""), "connected": flash.get("connected", ""),
+    out = {"removed": flash.get("removed", ""), "connected": flash.get("connected", ""), "gone": flash.get("gone", ""),
            "connected_to": flash.get("to", ""), "remove_failed": q.get("remove_failed") == "1",
            "remove_partial": "", "retry_failed": "", "retry_reason": ""}
-    key = q.get("key", "")
-    removing = (Appliance.objects.filter(key=key, remove_requested_at__isnull=False).values_list("name", flat=True)
-                .first() if key else None)
+    key, ident = q.get("key", ""), q.get("id", "")
+    removing = (Appliance.objects.filter(key=key, pk=int(ident), remove_requested_at__isnull=False)
+                .values_list("name", flat=True).first() if key and ident.isdigit() else None)
     if removing:
         if q.get("partial") == "1":
             out["remove_partial"] = removing
@@ -391,17 +391,42 @@ def appliance_new(request, app_id):
             errors["key"] = str(exc)
     if type_id not in _types(install):
         errors["type"] = "Pick a type this connector reads."
+    status = 400
     if not errors:
+        from broker import leases
+
         try:
             bindings.create_appliance(key, install, type_id, name, by=request.user)
         except bindings.KeyTaken as exc:  # added meanwhile
             errors["key"] = str(exc)
         except IntegrityError:
             errors["key"] = bindings.KeyTaken("Another appliance has this id.").args[0]
+        except leases.Busy:
+            # An update, an uninstall or another change of it is running: nothing was added.
+            errors["form"] = f"{_install_name(install)} is updating. Nothing has changed. Try again in a minute."
+            status = 409
+        except bindings.BindError as exc:
+            if str(exc) == "gone_install" or not AppInstall.objects.filter(pk=install.pk).exists():
+                _flash(request, gone=_install_name(install))
+                return redirect(reverse("appliances_connectors"))
+            # Above the form: an update that dropped the type also hides the form's type picker.
+            errors["form"] = (f"{_install_name(install)} can't read a {_type_title(type_id).lower()} now. "
+                              "Nothing has changed.")
+            status = 409
     if errors:
         return connectors(request, errors={app_id: errors},
-                          form={"app_id": app_id, "name": name, "key": key, "type": type_id}, status=400)
+                          form={"app_id": app_id, "name": name, "key": key, "type": type_id}, status=status)
     return redirect(reverse("appliances_mapping", args=[key]))
+
+
+def _posted_appliance(request, key):
+    """The appliance a Remove or Retry form was rendered for: its pk (a hidden field) AND its key, so a
+    stale page never acts on another appliance that reuses the key. None when that one is gone."""
+    try:
+        pk = int(request.POST.get("pk", ""))
+    except ValueError:
+        return None
+    return Appliance.objects.filter(pk=pk, key=key).first()
 
 
 @staff_page
@@ -409,7 +434,9 @@ def appliance_new(request, app_id):
 def appliance_delete(request, key):
     from . import remove
 
-    appliance = get_object_or_404(Appliance, key=key)
+    appliance = _posted_appliance(request, key)
+    if appliance is None:  # gone already (removed meanwhile), or the key is another appliance's now
+        return redirect(reverse("appliances_connectors"))
     name = appliance.name
     try:
         remove.remove(appliance)
@@ -420,7 +447,8 @@ def appliance_delete(request, key):
             return redirect(reverse("appliances_connectors") + "?remove_failed=1")
         if remove.last_failure(appliance) == remove.HISTORY_FAILED:
             return redirect(reverse("appliances_connectors"))  # its row says it's still being removed
-        return redirect(reverse("appliances_connectors") + "?" + urlencode({"partial": "1", "key": key}))
+        return redirect(reverse("appliances_connectors") + "?" + urlencode({"partial": "1", "key": key,
+                                                                             "id": appliance.pk}))
     # The banner names what went ("Water heater removed.").
     _flash(request, removed=name)
     return redirect(reverse("appliances_connectors") + "?done=removed")
@@ -429,19 +457,27 @@ def appliance_delete(request, key):
 @staff_page
 @require_POST
 def appliance_retry_remove(request, key):
-    """"Retry now" on an appliance still being removed (the removal was already confirmed)."""
+    """"Retry now" on an appliance still being removed: a removal an uninstall prepared is decided first
+    (``remove.resolve_prepared``), then a confirmed one is finished."""
     from . import remove
 
-    appliance = Appliance.objects.filter(key=key).first()
-    if appliance is None:
+    appliance = _posted_appliance(request, key)
+    if appliance is None or appliance.remove_requested_at is None:
         return redirect(reverse("appliances_connectors"))
-    if appliance.remove_requested_at is None:
-        return redirect(reverse("appliances_connectors"))
+    if appliance.remove_confirmed_at is None:
+        remove.resolve_prepared(pks=[appliance.pk])
+        appliance = Appliance.objects.filter(pk=appliance.pk).first()
+        if appliance is None or appliance.remove_requested_at is None:
+            return redirect(reverse("appliances_connectors"))
+        if appliance.remove_confirmed_at is None:
+            return redirect(reverse("appliances_connectors") + "?" + urlencode(
+                {"retry": "other", "key": appliance.key, "id": appliance.pk}))
     try:
         remove.finish(appliance.pk, appliance.key)
     except remove.NotRemoved as exc:
         step = exc.step if exc.step in RETRY_REASONS else "other"
-        return redirect(reverse("appliances_connectors") + "?" + urlencode({"retry": step, "key": appliance.key}))
+        return redirect(reverse("appliances_connectors") + "?" + urlencode(
+            {"retry": step, "key": appliance.key, "id": appliance.pk}))
     _flash(request, removed=appliance.name)
     return redirect(reverse("appliances_connectors") + "?done=removed")
 
@@ -511,7 +547,10 @@ def _compare(appliance, target, spec_dict, now):
             {"label": "Connector", "now": now_connector, "after": [{"text": target_name, "flag": ""}]},
             {"label": "Publisher", "now": now_pub or "Unknown",
              "after": [_publisher_cell(now_pub, bindings.trusted_publisher(target))]},
-            {"label": "Reads from", "now": _sources_text(mapping), "after": [{"text": "Same", "flag": ""}]},
+            # The sources come from the mapping: when its approval is cleared, nothing is read until it
+            # is reviewed, so "Same" would be wrong.
+            {"label": "Reads from", "now": _sources_text(mapping),
+             "after": [{"text": "Same", "flag": ""} if review["kept"] else {"text": "Mapping needs review", "flag": "warn"}]},
             {"label": "Mapping", "now": _mapped_text(mapping), "after": after_mapping},
             {"label": "History", "now": "Kept", "after": [{"text": "Continues. Nothing is lost.", "flag": ""}]},
         ],
@@ -758,12 +797,12 @@ def connector_history(appliance, now=None):
     return out
 
 
-def _mapping_stamp(appliance, spec=None):
-    """``bindings.mapping_stamp``: the connector (binding, install attempt, image), the spec the page
-    was built from and the approved mapping version."""
+def _mapping_stamp(appliance, spec=None, pin=None):
+    """``bindings.mapping_stamp``: the connector (binding, install attempt, image: the ``pin`` the spec
+    came with), the spec the page was built from and the approved mapping version."""
     from . import bindings
 
-    return bindings.mapping_stamp(appliance, spec.to_dict() if hasattr(spec, "to_dict") else spec)
+    return bindings.mapping_stamp(appliance, spec.to_dict() if hasattr(spec, "to_dict") else spec, pin=pin)
 
 
 @staff_page
@@ -780,13 +819,15 @@ def mapping_page(request, key):
     errors = {}
     current = bindings.connector_of(appliance)
     removing = appliance.remove_requested_at is not None
-    spec, spec_error = None, ""
+    spec, spec_error, pin = None, "", None
     if current is not None and not removing:
         try:
-            spec, _image = bindings.pinned_spec(current, raw=True)
+            # The spec and exactly the connection it came from (binding, attempt, image): the stamp is
+            # built from that pin, never from a later read.
+            spec, pin = bindings.pinned_mapping_spec(appliance)
         except connector.ConnectorError as exc:
             spec_error = str(exc)
-    stamp = _mapping_stamp(appliance, spec)
+    stamp = _mapping_stamp(appliance, spec, pin) if pin is not None else _mapping_stamp(appliance, None)
     stale = request.method == "POST" and request.POST.get("stamp", "") != stamp
     cands = bindings.candidates(appliance) if current is None and not removing else []
 
@@ -851,7 +892,7 @@ def mapping_page(request, key):
         if not errors:
             try:
                 key_set = _save_mapping(request, appliance, stamp, data, secret, key_set, host, port, instance,
-                                        device_id, roles, spec)
+                                        device_id, roles, spec, pin)
             except bindings.Stale:
                 stale = True
             else:
@@ -872,12 +913,13 @@ def mapping_page(request, key):
                    type_title=_type_title(appliance.type), status=409 if stale else (400 if errors else 200),
                    now=time.time(), read_by=_install_name(current) if current is not None else "",
                    no_connector=current is None, removing=removing, connect_url=connect_url, stale=stale,
-                   stamp=_mapping_stamp(appliance, spec),
+                   stamp=stamp,
                    connected=(_install_name(current) if request.GET.get("connected") == "1" and current is not None
                               else ""))
 
 
-def _save_mapping(request, appliance, stamp, data, secret, key_set, host, port, instance, device_id, roles, spec):
+def _save_mapping(request, appliance, stamp, data, secret, key_set, host, port, instance, device_id, roles, spec,
+                  pin):
     """Approve the mapping, only while the connector (and its image), the spec and the mapping version
     the form was opened against are still the ones in place (checked under the install, appliance and
     binding locks, in that order). The connection's recorded spec and sources follow the approved
@@ -893,8 +935,10 @@ def _save_mapping(request, appliance, stamp, data, secret, key_set, host, port, 
             AppInstall.objects.select_for_update().filter(pk=install_id).first()
         locked = Appliance.objects.select_for_update().get(pk=appliance.pk)
         binding = bindings.Binding.objects.select_for_update().filter(appliance=locked, until__isnull=True).first()
+        # The connection the spec was fetched from (the pin) must be the one in place now, under the locks.
         if (locked.remove_requested_at is not None or binding is None or binding.install_id != install_id
-                or _mapping_stamp(locked, spec) != stamp or not bindings.admitted(binding.install)):
+                or pin is None or bindings.current_pin(locked) != pin
+                or _mapping_stamp(locked, spec, pin) != stamp or not bindings.admitted(binding.install)):
             raise bindings.Stale()
         mapping = Mapping.objects.select_for_update().filter(appliance=locked).first() or Mapping(appliance=locked)
         if data.get("clear_key"):

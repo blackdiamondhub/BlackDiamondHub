@@ -155,7 +155,7 @@ class ClaimTests(_Fixture, TestCase):
     def test_a_record_needs_the_hand_off(self):
         d = self.queued()
         claim = outbox._claim(d.pk, self.now)
-        self.assertFalse(outbox._record(claim, True, "HTTP 200", self.now))
+        self.assertFalse(outbox._record(claim, True, "HTTP 200", lambda: self.now))
 
     def test_a_recovered_claim_after_the_unbind_is_cancelled(self):
         d = self.queued()
@@ -174,7 +174,7 @@ class ClaimTests(_Fixture, TestCase):
         outbox.recover(later)
         second = outbox._claim(d.pk, later)
         self.assertNotEqual(first.claim_id, second.claim_id)
-        self.assertFalse(outbox._record(first, True, "HTTP 200", later))
+        self.assertFalse(outbox._record(first, True, "HTTP 200", lambda: later))
         d.refresh_from_db()
         self.assertEqual((d.status, d.claim_id), (SENDING, second.claim_id))
 
@@ -205,6 +205,83 @@ class ClaimTests(_Fixture, TestCase):
             call_command("appliance_bindings", "--check", stdout=mock.Mock(), stderr=mock.Mock())
 
 
+class LiveClockTests(_Fixture, TestCase):
+    """Through ``tick()``: every claim, hand-off and result takes the time it happens at, and a failed
+    send is settled under the same locks as the claim (never revived after an unbind or an ack)."""
+
+    def setUp(self):
+        self.setup()
+        patcher = mock.patch.object(outbox, "weekly_summary", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_slow_send_does_not_age_the_next_claim_or_the_results(self):
+        import time
+
+        first = self.queued()
+        pump = appliance(self.install, key="hp1", name="Heat pump")
+        second = outbox.on_open(Incident.objects.create(appliance=pump, family=ap.VENDOR_ALARM, severity=ap.CRITICAL,
+                                                        headline="Fault.", opened_at=self.now), self.now)
+        ends = []
+
+        def slow(*args):
+            time.sleep(1.2)
+            ends.append(timezone.now())
+            return OK
+
+        with mock.patch.object(outbox, "CLAIM_TTL", timedelta(seconds=1)):
+            outbox.tick(sender=slow)
+        a, b = Delivery.objects.get(pk=first.pk), Delivery.objects.get(pk=second.pk)
+        self.assertEqual((a.status, b.status), (DELIVERED, DELIVERED))
+        self.assertEqual((a.attempts, b.attempts), (1, 1))
+        done_first, done_second = sorted([a.delivered_at, b.delivered_at])
+        self.assertGreaterEqual(done_first, ends[0], "the result's time is when it finished")
+        self.assertGreaterEqual(done_second, ends[1])
+
+    def test_a_failed_send_after_its_appliance_lost_its_connector_is_cancelled(self):
+        d = self.queued()
+
+        def sender(*args):
+            bindings.end(Appliance.objects.get(pk=self.heater.pk), Binding.UNINSTALL)
+            return False, "HTTP 500"
+
+        outbox.tick(sender=sender)
+        d.refresh_from_db()
+        self.assertEqual((d.status, d.attempts), (CANCELLED, 1))
+        outbox.tick(sender=mock.Mock(return_value=OK))
+        self.assertEqual(Delivery.objects.get(pk=d.pk).status, CANCELLED)
+
+    def test_a_failed_send_acknowledged_meanwhile_is_cancelled(self):
+        d = self.queued()
+
+        def sender(*args):
+            outbox.acknowledge(d.incident)
+            return False, "HTTP 500"
+
+        outbox.tick(sender=sender)
+        d.refresh_from_db()
+        self.assertEqual(d.status, CANCELLED)
+
+    def test_a_failed_send_still_wanted_is_tried_again(self):
+        d = self.queued()
+        outbox.tick(sender=mock.Mock(return_value=(False, "HTTP 500")))
+        d.refresh_from_db()
+        self.assertEqual((d.status, d.attempts), (PENDING, 1))
+        self.assertGreater(d.due_at, timezone.now())
+
+    def test_a_result_for_a_claim_taken_back_is_not_written(self):
+        d = self.queued()
+
+        def sender(*args):
+            # Recovery (another process) took the claim back meanwhile.
+            Delivery.objects.filter(pk=d.pk).update(status=PENDING, claim_id=None, claim_until=None, handed_at=None)
+            return False, "HTTP 500"
+
+        outbox.tick(sender=sender)
+        d.refresh_from_db()
+        self.assertEqual((d.status, d.attempts), (PENDING, 0))
+
+
 class SummaryTests(_Fixture, TestCase):
     def setUp(self):
         self.setup()
@@ -223,6 +300,18 @@ class SummaryTests(_Fixture, TestCase):
         bindings.end(pump, Binding.UNINSTALL)
         _, text = self.message()
         self.assertEqual(text.splitlines(), ["All 1 appliance good.", "Heat pump has no connector."])
+
+    def test_a_mixed_summary_leaves_out_everything_about_an_appliance_with_no_connector(self):
+        pump = appliance(self.install, key="hp1", name="Heat pump")
+        Appliance.objects.filter(pk=pump.pk).update(verdict="offline", headline="Offline")
+        Incident.objects.create(appliance=pump, family=ap.MAINTENANCE, severity=ap.MAINTENANCE,
+                                headline="Filter due.", opened_at=self.now)
+        bindings.end(pump, Binding.UNINSTALL)
+        _, text = self.message()
+        self.assertNotIn("Offline", text)
+        self.assertNotIn("Filter due.", text)
+        self.assertNotIn("2 appliances", text)
+        self.assertEqual([ln for ln in text.splitlines() if "Heat pump" in ln], ["Heat pump has no connector."])
 
     def test_appliances_being_removed_are_left_out(self):
         pump = appliance(self.install, key="hp1", name="Heat pump")

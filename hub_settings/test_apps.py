@@ -449,7 +449,8 @@ class AppsPageTests(SupervisorMixin, CatalogTestCase, TestCase):
         page = self.client.get(reverse("hub_settings_app_manage", args=["hello"]))
         self.assertContains(page, 'id="ap-uninstall-appl" hidden')
         record = AppInstall.objects.get(app_id="hello")
-        bindings.create_appliance("heater", record, "water_heater/1", "Water heater")
+        with patch("appliances.bindings.serves", return_value=True):  # hello stands in for a connector
+            bindings.create_appliance("heater", record, "water_heater/1", "Water heater")
         page = self.client.get(reverse("hub_settings_app_manage", args=["hello"]))
         self.assertNotContains(page, 'id="ap-uninstall-appl" hidden')
         self.assertContains(page, "Its appliances: <span data-appl-names>Water heater</span>")

@@ -95,7 +95,7 @@ class RemoveTests(TestCase):
     def test_remove_on_the_connectors_page_deletes_history_too(self):
         staff = get_user_model().objects.create_user("staff", password="pw", is_staff=True)
         self.client.force_login(staff)
-        response = self.client.post(reverse("appliances_delete", args=["heater"]))
+        response = self.client.post(reverse("appliances_delete", args=["heater"]), {"pk": self.heater.pk})
         self.assertRedirects(response, reverse("appliances_connectors") + "?done=removed",
                              fetch_redirect_response=False)
         self.gone()
@@ -110,7 +110,7 @@ class RemoveTests(TestCase):
         staff = get_user_model().objects.create_user("staff", password="pw", is_staff=True)
         self.client.force_login(staff)
         with mock.patch.object(store, "ping", side_effect=OperationalError("down")):
-            response = self.client.post(reverse("appliances_delete", args=["heater"]))
+            response = self.client.post(reverse("appliances_delete", args=["heater"]), {"pk": self.heater.pk})
         self.assertRedirects(response, reverse("appliances_connectors") + "?remove_failed=1",
                              fetch_redirect_response=False)
         self.kept()
@@ -122,7 +122,7 @@ class RemoveTests(TestCase):
         staff = get_user_model().objects.create_user("staff", password="pw", is_staff=True)
         self.client.force_login(staff)
         with mock.patch.object(store, "forget", side_effect=OperationalError("down")):
-            response = self.client.post(reverse("appliances_delete", args=["heater"]))
+            response = self.client.post(reverse("appliances_delete", args=["heater"]), {"pk": self.heater.pk})
         self.assertRedirects(response, reverse("appliances_connectors"), fetch_redirect_response=False)
         self.assertIsNotNone(Appliance.objects.get().remove_requested_at)
         self.assertIsNone(bindings.active(self.heater))
@@ -199,9 +199,64 @@ class ConcurrentRemoveTests(TransactionTestCase):
         appliance(self.install)
         staff = get_user_model().objects.create_user("staff", password="pw", is_staff=True)
         self.client.force_login(staff)
-        response = self.client.post(reverse("appliances_delete_retry", args=["heater"]))
+        response = self.client.post(reverse("appliances_delete_retry", args=["heater"]), {"pk": self.heater.pk})
         self.assertEqual(response.status_code, 302)
         self.assertIsNone(Appliance.objects.get().remove_requested_at)
+
+    # -- the forms name the appliance they were rendered for, not a reusable key ----------------------
+
+    def staff(self):
+        user = get_user_model().objects.create_user("staff", password="pw", is_staff=True)
+        self.client.force_login(user)
+
+    def test_a_stale_remove_page_never_deletes_a_replacement_with_the_key(self):
+        remove.remove(self.heater)
+        new = appliance(self.install)
+        store.ingest("heater", {"temp": 40.0}, T0 + 60, "esphome", appliance_pk=new.pk)
+        store.flush(force=True)
+        self.staff()
+        response = self.client.post(reverse("appliances_delete", args=["heater"]), {"pk": self.heater.pk})
+        self.assertRedirects(response, reverse("appliances_connectors"), fetch_redirect_response=False)
+        new.refresh_from_db()
+        self.assertIsNone(new.remove_requested_at)
+        self.assertIsNotNone(bindings.active(new))
+        self.assertEqual(list(Obs.objects.values_list("num", flat=True)), [40.0])
+
+    def test_a_remove_without_the_appliance_identity_does_nothing(self):
+        self.staff()
+        for data in ({}, {"pk": ""}, {"pk": "x"}, {"pk": self.heater.pk + 1000}):
+            self.client.post(reverse("appliances_delete", args=["heater"]), data)
+        self.heater.refresh_from_db()
+        self.assertIsNone(self.heater.remove_requested_at)
+        self.assertTrue(Series.objects.exists())
+
+    def test_a_stale_retry_never_finishes_a_replacement_that_is_itself_being_removed(self):
+        remove.remove(self.heater)
+        new = appliance(self.install)
+        store.ingest("heater", {"temp": 40.0}, T0 + 60, "esphome", appliance_pk=new.pk)
+        store.flush(force=True)
+        with mock.patch.object(store, "forget", side_effect=OperationalError("down")):
+            with self.assertRaises(remove.NotRemoved):
+                remove.remove(new)
+        self.staff()
+        self.client.post(reverse("appliances_delete_retry", args=["heater"]), {"pk": self.heater.pk})
+        self.client.post(reverse("appliances_delete", args=["heater"]), {"pk": self.heater.pk})
+        self.assertTrue(Appliance.objects.filter(pk=new.pk).exists(), "the old page acted on the new one")
+        self.assertTrue(Obs.objects.exists())
+        # Its own page (its pk) finishes it.
+        self.client.post(reverse("appliances_delete_retry", args=["heater"]), {"pk": new.pk})
+        self.assertFalse(Appliance.objects.exists())
+        self.assertFalse(Obs.objects.exists())
+
+    def test_the_partial_note_names_only_the_appliance_it_was_for(self):
+        remove.remove(self.heater)
+        new = appliance(self.install)
+        remove.mark(new)
+        self.staff()
+        page = self.client.get(reverse("appliances_connectors") + f"?partial=1&key=heater&id={self.heater.pk}")
+        self.assertNotContains(page, "history is deleted")
+        page = self.client.get(reverse("appliances_connectors") + f"?partial=1&key=heater&id={new.pk}")
+        self.assertContains(page, "history is deleted")
 
     def test_a_history_writer_waits_for_the_removal_then_writes_nothing(self):
         """The exclusive fence: a flush in another process that starts while history is being deleted
@@ -247,3 +302,156 @@ class ConcurrentRemoveTests(TransactionTestCase):
         self.assertEqual(wrote, [False], "after the removal the writer sees it and writes nothing")
         self.assertFalse(Series.objects.exists())
         self.assertFalse(Obs.objects.exists())
+
+class UninstallOutcomeTests(TransactionTestCase):
+    """An uninstall's "Remove them and their history": the targets are prepared (fenced, silent) first,
+    but history is deleted only once the supervisor confirmed the app is gone. A refusal keeps them
+    (with no connector); an unknown outcome leaves them prepared for the worker to decide."""
+
+    databases = {"default", "history"}
+
+    def setUp(self):
+        from broker import supervisor
+
+        vault.set_provider(vault.StaticKeyProvider(("k1", vault.new_key())))
+        self.addCleanup(vault.set_provider, None)
+        patcher = mock.patch("appliances.worker.nudge")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        store.reset()
+        store._state.started = True
+        self.addCleanup(store.reset)
+        self.install = connector_install()
+        self.heater = appliance(self.install)
+        approved_mapping(self.heater)
+        store.ingest("heater", {"temp": 50.0}, T0, "esphome", appliance_pk=self.heater.pk)
+        store.flush(force=True)
+        AppInstall.objects.filter(pk=self.install.pk).update(runtime=AppInstall.CONTAINER)
+        self.sup = supervisor
+        self.deletes, self.gets = [], []
+        self.delete_effects, self.get_effects = [], []
+        for name, fn in (("delete_app", self._delete), ("get_app", self._get), ("enabled", lambda: True)):
+            patcher = mock.patch.object(supervisor, name, side_effect=fn)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _delete(self, app_id, purge_data=False):
+        self.deletes.append(app_id)
+        effect = self.delete_effects.pop(0) if self.delete_effects else None
+        if callable(effect):
+            effect = effect()
+        if isinstance(effect, Exception):
+            raise effect
+        return {"deleted": True, "purged_data": purge_data}
+
+    def _get(self, app_id):
+        self.gets.append(app_id)
+        effect = self.get_effects.pop(0) if self.get_effects else {"id": app_id, "status": "running"}
+        if isinstance(effect, Exception):
+            raise effect
+        return effect
+
+    def kept_with_no_connector(self):
+        a = Appliance.objects.get(pk=self.heater.pk)
+        self.assertIsNone(a.remove_requested_at)
+        self.assertIsNone(a.remove_confirmed_at)
+        self.assertIsNone(bindings.active(a))
+        self.assertTrue(Series.objects.exists())
+        self.assertTrue(Obs.objects.exists())
+
+    def gone(self):
+        self.assertFalse(Appliance.objects.exists())
+        self.assertFalse(Series.objects.exists())
+        self.assertFalse(AppInstall.objects.exists())
+
+    def uninstall(self):
+        return services.uninstall("econet", appliances=services.REMOVE)
+
+    def housekeeping(self):
+        with mock.patch("django.db.close_old_connections"):
+            remove.resolve_prepared()
+            remove.finish_pending(force=True)
+
+    def test_the_supervisor_deleting_it_removes_them(self):
+        result = self.uninstall()
+        self.assertEqual(result["appliances"]["removed"], ["heater"])
+        self.gone()
+
+    def test_a_definite_refusal_keeps_them_and_their_history(self):
+        self.delete_effects = [self.sup.Conflict("busy", status=409, body={"kind": "installing"})]
+        with self.assertRaises(self.sup.Conflict):
+            self.uninstall()
+        self.kept_with_no_connector()
+        self.assertTrue(AppInstall.objects.exists())
+        self.housekeeping()
+        self.kept_with_no_connector()
+
+    def test_not_sent_keeps_them(self):
+        self.delete_effects = [self.sup.NotSent("refused")]
+        with self.assertRaises(self.sup.NotSent):
+            self.uninstall()
+        self.kept_with_no_connector()
+
+    def test_a_lost_answer_with_the_app_gone_finishes_the_uninstall(self):
+        self.delete_effects = [self.sup.SupervisorNoReply("timeout"), self.sup.NotFound("gone", status=404)]
+        self.get_effects = [self.sup.NotFound("gone", status=404)]
+        result = self.uninstall()
+        self.assertEqual(result["appliances"]["removed"], ["heater"])
+        self.gone()
+
+    def test_a_lost_answer_with_the_app_still_there_keeps_them(self):
+        self.delete_effects = [self.sup.SupervisorNoReply("timeout")]
+        with self.assertRaises(self.sup.SupervisorNoReply):
+            self.uninstall()
+        self.kept_with_no_connector()
+
+    def test_no_answer_at_all_leaves_them_prepared_until_the_supervisor_says(self):
+        self.delete_effects = [self.sup.SupervisorNoReply("timeout")]
+        # Asked once to settle it, once more when the lease is left (busy: it stays held to go stale).
+        self.get_effects = [self.sup.SupervisorNoReply("still no answer"), self.sup.SupervisorNoReply("no")]
+        with self.assertRaises(self.sup.SupervisorNoReply):
+            self.uninstall()
+        a = Appliance.objects.get(pk=self.heater.pk)
+        self.assertIsNotNone(a.remove_requested_at)
+        self.assertIsNone(a.remove_confirmed_at)
+        self.housekeeping()  # the uninstall's lease is still held: skipped
+        self.assertTrue(Obs.objects.exists())
+        from broker.models import AppLease
+
+        AppLease.objects.all().delete()  # the lease went stale and the supervisor is idle: taken over
+        self.get_effects = [self.sup.SupervisorNoReply("no")]
+        self.housekeeping()  # the supervisor still doesn't answer: nothing is decided, nothing deleted
+        self.assertTrue(Obs.objects.exists())
+        self.assertIsNone(Appliance.objects.get(pk=self.heater.pk).remove_confirmed_at)
+        self.get_effects = [self.sup.NotFound("gone", status=404)]
+        self.housekeeping()  # now it says the app is gone
+        self.assertFalse(Appliance.objects.exists())
+        self.assertFalse(Series.objects.exists())
+
+    def test_housekeeping_during_the_request_deletes_nothing(self):
+        from django.db import connections
+
+        seen, errors = [], []
+
+        def during():
+            def other_process():
+                try:
+                    remove.resolve_prepared()
+                    remove.finish_pending(force=True)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+                finally:
+                    connections.close_all()
+
+            t = threading.Thread(target=other_process)
+            t.start()
+            t.join(3)  # it may wait for the uninstall's locks: it must not delete anything meanwhile
+            seen.append((Series.objects.exists(), Appliance.objects.filter(pk=self.heater.pk).exists()))
+            self.addCleanup(t.join, 20)
+            return None
+
+        self.delete_effects = [during]
+        self.uninstall()
+        self.assertEqual(seen, [(True, True)])
+        self.assertEqual(errors, [])
+        self.gone()

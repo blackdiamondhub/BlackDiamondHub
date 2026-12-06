@@ -1107,24 +1107,62 @@ def uninstall(app_id, purge=False, *, appliances=KEEP, expect=EXPECT_ANY, eligib
 
     if appliances not in (KEEP, REMOVE):
         raise ServiceError("appliances must be keep or remove")
+    from appliances import bindings
+
     with leases.held(app_id, "uninstall"):
         settled = None
-        with leases.fence():
+        first = AppInstall.objects.filter(app_id=app_id).first()
+        # The exclusive history fence of its appliances, around each transaction that changes them
+        # (taken before the hub transaction, released after it commits).
+        keys = list(bindings.bound_to(first).values_list("key", flat=True)) if first is not None else []
+        with bindings.history_fence(keys), leases.fence():
             record = AppInstall.objects.filter(app_id=app_id).first()  # read under the lease
             if eligible is not None:
                 eligible(record)
             if record is not None:
                 # Committed before anything is deleted: a failure later leaves exactly these appliances
-                # with no connector (and those to remove marked, finished by the worker).
+                # with no connector (and those to remove prepared: fenced, but nothing is deleted until
+                # the supervisor confirmed the app is gone).
                 settled = _prepare_uninstall(app_id, record, appliances, expect)
-        with leases.fence():
-            record = AppInstall.objects.filter(app_id=app_id).first()
-            result = _uninstall(app_id, record, purge, appliances, settled=settled)
+        prepared = list((settled or {}).get("marked", []))
+        for attempt in (0, 1):
+            try:
+                with bindings.history_fence(keys), leases.fence():
+                    record = AppInstall.objects.filter(app_id=app_id).first()
+                    result = _uninstall(app_id, record, purge, appliances, settled=settled)
+                break
+            except supervisor.SupervisorError as exc:
+                if not prepared or attempt or not _settle_prepared(app_id, prepared, exc):
+                    raise
+                # The supervisor no longer knows the app: deleting it again finishes the uninstall.
         marked = result["appliances"].pop("marked", [])
         if marked:
+            remove.confirm(marked)  # the app is gone: its removals may delete history now
             removed, pending = remove.finish_pending(pks=marked, force=True)
             result["appliances"]["removed"], result["appliances"]["still_removing"] = removed, pending
     return result
+
+
+def _settle_prepared(app_id, pks, exc):
+    """Deleting the app failed with ``exc`` after its appliances' removal was prepared. Definitely not
+    applied: cancel them (they stay, with no connector). Otherwise ask the supervisor once: it doesn't
+    know the app (the delete happened) returns True (carry on); it still has it cancels them; no
+    answer leaves them prepared (the worker decides later: ``appliances.remove.resolve_prepared``).
+    Returns whether to carry on."""
+    from appliances import remove
+
+    if isinstance(exc, supervisor.NotSent) or _definite_refusal(exc):
+        remove.cancel_prepared(pks)
+        return False
+    try:
+        supervisor.get_app(app_id)
+    except supervisor.NotFound:
+        return True
+    except supervisor.SupervisorError as again:
+        log.warning("%s: uninstall outcome unknown (%s); its appliance removals wait", app_id, again)
+        return False
+    remove.cancel_prepared(pks)
+    return False
 
 
 def _settle_appliances(app_id, record, appliances, expect):
@@ -1149,7 +1187,8 @@ def _settle_appliances(app_id, record, appliances, expect):
         if appliances == REMOVE:
             for pk, key, _name in sorted(rows):
                 a = Appliance.objects.get(pk=pk)
-                appliance_remove.mark(a)
+                # Prepared only: confirmed (history may go) once the app is gone (uninstall()).
+                appliance_remove.mark(a, reason=bindings.Binding.UNINSTALL, confirmed=False)
                 marked.append(pk)
                 summary["removed"].append(key)
         else:

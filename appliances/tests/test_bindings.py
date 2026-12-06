@@ -36,6 +36,11 @@ def uninstall_row(install):
     install.delete()
 
 
+def legacy_appliance(install, key, name):
+    """An appliance the previous image wrote: the shadow column set, no binding rows."""
+    return Appliance.objects.create(key=key, name=name, type=TYPE, legacy_install=install)
+
+
 def admitted(publisher, image=DIGEST_B):
     entry = catalog.Admitted({"version": "2.0.0", "image": image})
     entry.publisher = publisher
@@ -340,6 +345,16 @@ class BindTests(TestCase):
         _, review = bindings.bind("heater", "rheem", by=self.admin, token=self.token(spec), spec=spec)
         self.assertFalse(review["kept"])
         self.assertIsNone(Mapping.objects.get().approved_at)
+
+    def test_the_review_never_says_the_sources_stay_the_same_when_the_mapping_needs_review(self):
+        from appliances.views import _compare
+
+        heater = Appliance.objects.get(pk=self.heater.pk)
+        same = {r["label"]: r["after"] for r in _compare(heater, self.new, SPEC, timezone.now())["rows"]}
+        self.assertEqual(same["Reads from"], [{"text": "Same", "flag": ""}])
+        spec = dict(SPEC, roles=dict(SPEC["roles"], upper_temp=dict(SPEC["roles"]["upper_temp"], match="other")))
+        changed = {r["label"]: r["after"] for r in _compare(heater, self.new, spec, timezone.now())["rows"]}
+        self.assertEqual(changed["Reads from"], [{"text": "Mapping needs review", "flag": "warn"}])
 
     def test_a_newly_required_role_that_isnt_mapped_needs_review(self):
         spec = dict(SPEC, roles=dict(SPEC["roles"], lower_temp={"domain": "sensor", "match": "lower",

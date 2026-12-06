@@ -40,6 +40,8 @@ def _lock(appliance_id, ticket):
     now = bindings.ticket(locked)
     if now[1] is None or locked.remove_requested_at is not None:
         raise Stale(f"{locked.key} has no connector")
+    if now[4] is None:
+        raise Stale(f"{locked.key}: its connector's running image isn't admitted")
     if ticket is not None and tuple(ticket) != tuple(now):
         raise Stale(f"{locked.key}: its connector or mapping changed")
     return locked, now

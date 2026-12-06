@@ -306,18 +306,17 @@ def _appliance(install, grants, payload):
     from appliances import bindings
     from appliances.models import Appliance
 
-    from . import remote
-
     _require(grants, g.APPLIANCES_REPORT)
     key = payload.get("key")
     try:
         ap._name("appliance key", key, ap._KEY_RE)
     except ValueError as exc:
         raise invalid(str(exc)) from None
-    # One snapshot: this install's active binding of the key, with the mapping version, is the ticket
-    # the write is checked against under the appliance's row lock (apply._lock).
+    # One snapshot: this install's active binding of the key, with the mapping version and the image
+    # it is pinned to, is the ticket the write is checked against under the appliance's row lock
+    # (apply._lock); capture also asks the supervisor (not its cached view) that this image runs now.
     held = bindings.capture(install, key)
-    if held is None or not remote.dispatchable(install) or not bindings.admitted(install):
+    if held is None:
         raise OpError("not_found", f"no appliance {key!r} for this app")
     appliance = Appliance.objects.filter(pk=held.appliance).first()
     if appliance is None:

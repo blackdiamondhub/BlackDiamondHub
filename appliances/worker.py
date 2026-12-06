@@ -216,9 +216,13 @@ class Runner:
         # decoding goes to this install only.
         self.binding_id = getattr(mapping, "binding_id", None)
         self.install_id = getattr(mapping, "binding_install_id", None)
-        from .bindings import Ticket
+        from .bindings import Ticket, _ticket_image
 
-        self.ticket = Ticket(self.appliance_id, self.binding_id, self.install_id, self.version)
+        # The image the connector was admitted with when the runner started: decodes go to it only.
+        self.image = _ticket_image(getattr(mapping, "binding_runtime", None), getattr(mapping, "binding_enabled", None),
+                                   getattr(mapping, "binding_manifest_image", None),
+                                   getattr(mapping, "binding_admitted_image", None))
+        self.ticket = Ticket(self.appliance_id, self.binding_id, self.install_id, self.version, self.image)
         self.host = (mapping.esphome_host or "").strip()
         self.port = mapping.esphome_port or 6053
         self.key_secret = mapping.esphome_key_secret
@@ -567,7 +571,7 @@ class Runner:
             install = AppInstall.objects.filter(pk=self.install_id).first() if self.install_id else None
             if install is None:
                 raise apply.Stale(f"{self.appliance_key}: its connector is gone")
-            decoded = connector.decode(appliance, snapshot, install=install)
+            decoded = connector.decode(appliance, snapshot, install=install, image=self.ticket.image)
             apply.apply(appliance, decoded, source, ticket=self.ticket)
             if self.error.startswith("connector"):
                 self.error = ""
@@ -654,6 +658,14 @@ class Runner:
 
 # -- the manager ------------------------------------------------------------------------------------------
 
+def _image_of(mapping):
+    from .bindings import _ticket_image
+
+    return _ticket_image(getattr(mapping, "binding_runtime", None), getattr(mapping, "binding_enabled", None),
+                         getattr(mapping, "binding_manifest_image", None),
+                         getattr(mapping, "binding_admitted_image", None))
+
+
 class Manager:
     def __init__(self, runner=Runner):
         self.runner = runner
@@ -673,7 +685,10 @@ class Manager:
                                        appliance__remove_requested_at__isnull=True)
                 .annotate(binding_id=Subquery(active.values("pk")[:1]),
                           binding_install_id=Subquery(active.values("install_id")[:1]),
-                          binding_enabled=Subquery(active.values("install__enabled")[:1]))
+                          binding_enabled=Subquery(active.values("install__enabled")[:1]),
+                          binding_runtime=Subquery(active.values("install__runtime")[:1]),
+                          binding_manifest_image=Subquery(active.values("install__manifest_image")[:1]),
+                          binding_admitted_image=Subquery(active.values("install__admitted_image")[:1]))
                 .filter(binding_id__isnull=False, binding_enabled=True)
                 .select_related("appliance"))
         return {m.pk: m for m in rows}
@@ -683,7 +698,8 @@ class Manager:
         for pk, runner in list(self.runners.items()):
             mapping = wanted.get(pk)
             if (mapping is None or mapping.version != runner.version
-                    or getattr(mapping, "binding_id", None) != getattr(runner, "binding_id", None)):
+                    or getattr(mapping, "binding_id", None) != getattr(runner, "binding_id", None)
+                    or _image_of(mapping) != getattr(runner, "image", _image_of(mapping))):
                 runner.stop()
                 del self.runners[pk]
             elif runner.stuck():
@@ -707,7 +723,7 @@ class Manager:
         from . import bindings, remove
 
         for name, job in (("admit", bindings.admit_due), ("reconnect", bindings.reconnect_due),
-                          ("removals", remove.finish_pending)):
+                          ("prepared removals", remove.resolve_prepared), ("removals", remove.finish_pending)):
             try:
                 job()
             except Exception:  # noqa: BLE001

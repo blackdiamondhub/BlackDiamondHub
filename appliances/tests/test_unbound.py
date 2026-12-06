@@ -157,6 +157,35 @@ class StaleRefusalTests(_Admin, TestCase):
         page = self.client.post(reverse("appliances_mapping", args=["heater"]), {"stamp": stamp})
         self.assertEqual(page.status_code, 409)
 
+    def test_a_connector_change_between_the_spec_fetch_and_the_save_is_refused(self):
+        """The save validates the connection the spec came from (the pin), under the locks."""
+        import uuid
+
+        real = bindings.pinned_mapping_spec
+        for change in ("rebuild", "reconnect", "image"):  # "image" last: it leaves the image not admitted
+            with self.subTest(change):
+                stamp = mapping_stamp("heater")
+                version = Mapping.objects.get().version
+
+                def racing(appliance, fetch=None, change=change):
+                    out = real(appliance, fetch)
+                    if change == "rebuild":  # a same-attempt race: the install was redone meanwhile
+                        AppInstall.objects.filter(pk=self.install.pk).update(install_attempt=uuid.uuid4())
+                    elif change == "image":
+                        AppInstall.objects.filter(pk=self.install.pk).update(manifest_image="ghcr.io/x@sha256:" + "e" * 64)
+                    else:
+                        bindings.end(Appliance.objects.get(), Binding.UNINSTALL)
+                        bindings._new_binding(Appliance.objects.get(), self.install, Binding.ADMIN, None,
+                                              bindings.timezone.now())
+                    return out
+
+                with mock.patch.object(bindings, "pinned_mapping_spec", racing):
+                    page = self.client.post(reverse("appliances_mapping", args=["heater"]),
+                                            {"stamp": stamp, "esphome_host": "10.0.0.9", "ha_device": "dev1"})
+                self.assertEqual(page.status_code, 409)
+                self.assertEqual(Mapping.objects.get().version, version)
+                self.assertEqual(Mapping.objects.get().esphome_host, "192.168.10.28")
+
     def test_a_mapping_post_without_its_stamp_is_refused(self):
         page = self.client.post(reverse("appliances_mapping", args=["heater"]), {"esphome_host": "10.0.0.9"})
         self.assertEqual(page.status_code, 409)
@@ -350,11 +379,15 @@ class InjectedNoteTests(_Admin, TestCase):
 
     def test_a_reason_key_shows_only_while_that_appliance_is_being_removed(self):
         url = reverse("appliances_connectors")
-        self.assertNotContains(self.client.get(url, {"retry": "history", "key": "heater"}),
+        pk = str(Appliance.objects.get(key="heater").pk)
+        self.assertNotContains(self.client.get(url, {"retry": "history", "key": "heater", "id": pk}),
                                "the history database didn")
         Appliance.objects.update(remove_requested_at=bindings.timezone.now())
-        self.assertContains(self.client.get(url, {"retry": "history", "key": "heater"}),
+        self.assertContains(self.client.get(url, {"retry": "history", "key": "heater", "id": pk}),
                             "the history database didn")
+        # The key alone, or the key with another appliance's id (a reused key), shows nothing.
+        for q in ({"retry": "history", "key": "heater"}, {"retry": "history", "key": "heater", "id": pk + "0"}):
+            self.assertNotContains(self.client.get(url, q), "the history database didn")
 
 
 class ManageSnapshotTests(_Admin, TestCase):

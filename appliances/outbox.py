@@ -306,20 +306,43 @@ def _hand_off(d, clock):
         return row
 
 
-def _record(d, ok, detail, now):
-    """Write the send's result, only if the claim is still ours."""
-    attempts = d.attempts + 1
-    fields = {"attempts": attempts, "claim_id": None, "claim_until": None, "handed_at": None}
-    if ok:
-        fields.update(status=DELIVERED, delivered_at=now, last_error="")
-    else:
-        fields["last_error"] = str(detail or "failed")[:200]
-        if attempts >= MAX_ATTEMPTS:
-            fields["status"] = FAILED
+def _still_wanted(d, inc):
+    """Is a failed send of ``d`` worth trying again? Not when its incident went away, was
+    acknowledged or its appliance lost its connector, nor a summary with nothing left to say."""
+    if d.incident_id is not None:
+        return inc is not None and inc.live and _deliverable(inc) and inc.state != ACKNOWLEDGED
+    if d.reason == "summary":
+        return summary_text(summary_appliances()) is not None
+    return True
+
+
+def _record(d, ok, detail, clock):
+    """Write the send's result, only if the claim is still ours, under the same locks as the claim and
+    the hand-off (appliance, incident, delivery) with a fresh time. A failure is put back to pending only
+    when it is still worth sending; otherwise it is cancelled (an unbind or an acknowledgement while it
+    was being sent never revives it)."""
+    from . import rules
+
+    with rules._lock, transaction.atomic():
+        now = clock()
+        row, inc = _locked(d.pk, status=SENDING, claim_id=d.claim_id, handed_at__isnull=False)
+        if row is None:
+            return False
+        row.attempts += 1
+        row.claim_id, row.claim_until, row.handed_at = None, None, None
+        if ok:
+            row.status, row.delivered_at, row.last_error = DELIVERED, now, ""
         else:
-            fields.update(status=PENDING, due_at=now + _backoff(attempts))
-    return bool(Delivery.objects.filter(pk=d.pk, status=SENDING, claim_id=d.claim_id,
-                                        handed_at__isnull=False).update(**fields))
+            row.last_error = str(detail or "failed")[:200]
+            if row.attempts >= MAX_ATTEMPTS:
+                row.status = FAILED
+            elif not _still_wanted(row, inc):
+                row.status = CANCELLED
+            else:
+                row.status, row.due_at = PENDING, now + _backoff(row.attempts)
+        row.save(update_fields=["attempts", "claim_id", "claim_until", "handed_at", "status", "delivered_at",
+                                "last_error", "due_at"])
+        return True
 
 
 def run_due(now=None, sender=None, clock=None):
@@ -347,17 +370,19 @@ def run_due(now=None, sender=None, clock=None):
             ok, detail = sender(d.title, d.message, d.priority, _click())
         except Exception as exc:  # noqa: BLE001 - a broken sender is a failed attempt
             ok, detail = False, type(exc).__name__
-        if _record(d, ok, detail, clock()) and ok:
+        if _record(d, ok, detail, clock) and ok:
             sent += 1
     return sent
 
 
-def tick(now=None):
-    """Reminders, the weekly summary and due sends; never raises."""
-    now = now or timezone.now()
-    for step in (reminders, weekly_summary, run_due):
+def tick(now=None, sender=None):
+    """Reminders, the weekly summary and due sends; never raises. Sends use a live clock: each claim,
+    hand-off and result gets the time it happens at (a slow send must not make the next claim's
+    expiry, or a result's time, stale)."""
+    when = now or timezone.now()
+    for name, step in (("reminders", lambda: reminders(when)), ("weekly_summary", lambda: weekly_summary(when)),
+                       ("run_due", lambda: run_due(sender=sender, clock=timezone.now))):
         try:
-            step(now)
+            step()
         except Exception:  # noqa: BLE001
-            log.exception("appliances: outbox %s failed", step.__name__)
-
+            log.exception("appliances: outbox %s failed", name)

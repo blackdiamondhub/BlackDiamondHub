@@ -1,4 +1,4 @@
-"""Migrations 0004/0005 and rollback compatibility (plan §2.3, §2.5, §12.4).
+"""Migrations 0004-0006 and rollback compatibility (plan §2.3, §2.5, §12.4).
 
 Release A keeps the previous image (milestone 1) working on its schema: that image still writes
 ``appliances_appliance.install_id`` and deletes rows without knowing ``appliances_binding``. These tests
@@ -10,7 +10,7 @@ from django.test import TransactionTestCase
 from django.utils import timezone
 
 BEFORE = [("appliances", "0003_install_protect"), ("broker", "0009_settings_pending")]
-AFTER = [("appliances", "0005_backfill_bindings"), ("broker", "0010_provenance_generations")]
+AFTER = [("appliances", "0006_remove_confirmed"), ("broker", "0010_provenance_generations")]
 
 
 def _migrate(targets):

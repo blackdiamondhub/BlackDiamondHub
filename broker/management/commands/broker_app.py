@@ -1,8 +1,7 @@
 """Add, change or remove a container app's install record and print its token."""
 from django.core.management.base import BaseCommand, CommandError
-from django.db import transaction
 
-from broker import leases, remote, tokens
+from broker import leases, remote
 from broker.models import AppInstall
 from broker.tokens import token_for
 
@@ -61,12 +60,22 @@ class Command(BaseCommand):
         if opts["disable"]:
             install.enabled = False
         if opts["rotate"] and install.pk is not None:
-            # A new generation under the row's lock, recorded as issued when drawn. With a change pending,
-            # previous_generation (the one the app runs) stays; the one replaced is never issued again.
-            with transaction.atomic():
-                locked = AppInstall.objects.select_for_update().get(pk=install.pk)
-                _old, install.generation = tokens.rotate(locked)
-                AppInstall.objects.filter(pk=install.pk).update(generation=install.generation)
+            # Through the same service as Settings → Apps → Manage: under the app's lease, and for a
+            # container the new token stands only once the supervisor was sent it (it recreates the
+            # container with it). Refused (nothing changed) when that can't be done now.
+            from broker import services, supervisor
+
+            try:
+                rotated = services.rotate_token(app_id)
+            except services.OutcomeUnknown as exc:
+                raise CommandError(f"{app_id}: the new token was sent but not confirmed ({exc}); the hub sends it "
+                                   "again. Check Settings → Apps → Manage.") from exc
+            except (services.ServiceError, supervisor.SupervisorError, leases.LeaseError) as exc:
+                raise CommandError(f"{app_id}: the token wasn't changed: {exc}. Change it on Settings → Apps → "
+                                   "Manage.") from exc
+            install.generation = rotated.generation
+            install.previous_generation = rotated.previous_generation
+            install.settings_pending = rotated.settings_pending
         try:
             install.full_clean(exclude=["port"])
         except Exception as exc:
@@ -99,7 +108,8 @@ class Command(BaseCommand):
 
         app_id = install.app_id
         with leases.held(app_id, "uninstall"):
-            with leases.fence():
+            keys = list(bindings.bound_to(install).values_list("key", flat=True))
+            with bindings.history_fence(keys), leases.fence():
                 install = AppInstall.objects.filter(pk=install.pk).first()
                 if install is None:
                     raise CommandError(f"no app {app_id}")
@@ -111,12 +121,15 @@ class Command(BaseCommand):
                 summary, marked = services._settle_appliances(
                     app_id, install, services.REMOVE if remove_appliances else services.KEEP, services.EXPECT_ANY)
                 kept = summary["kept"]
-            with leases.fence():
+            with bindings.history_fence(keys), leases.fence():
                 install = AppInstall.objects.filter(pk=install.pk).first()
                 if install is not None:
                     bindings.unbind_all(install, Binding.UNINSTALL)
                     bindings.release(install)
                     install.delete()
+            # The record is gone (this command has no container to delete): the prepared removals may
+            # delete history now.
+            remove.confirm(marked)
         if marked:
             removed, pending = remove.finish_pending(pks=marked, force=True)
             self.stdout.write(f"appliances removed: {', '.join(removed) or '-'}; still removing: {', '.join(pending) or '-'}")

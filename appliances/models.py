@@ -39,6 +39,9 @@ class Appliance(models.Model):
                                        db_column="install_id", related_name="+")
     # Set while a removal is pending or retrying (appliances.remove): silent and fenced meanwhile.
     remove_requested_at = models.DateTimeField(null=True, blank=True)
+    # Set once the removal may delete history: at once for "Delete appliance"; for an uninstall's
+    # "Remove them", only after the supervisor confirmed the app is gone (appliances.remove).
+    remove_confirmed_at = models.DateTimeField(null=True, blank=True)
     type = models.CharField(max_length=48)
     name = models.CharField(max_length=80)
     created = models.DateTimeField(auto_now_add=True)
