@@ -12,7 +12,7 @@ WEIGHTS = {
     "hub.tests.test_holds_ui": 110,
     "hub.tests.test_guest_selenium": 65,
     "display.tests": 45,
-    "hub.tests.test_scrollhint": 30,
+    "hub.tests.test_scrollhint": 90,  # 30 before #105's snow-page sweeps
     "hub.tests.test_shared_ui_ui": 27,
     "hub.tests.test_alerts": 22,
     "BlackDiamondHub.tests": 20,

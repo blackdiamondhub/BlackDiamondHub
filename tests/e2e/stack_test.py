@@ -39,6 +39,50 @@ CAM_SIZE = (64, 36)
 CAM_RGB = (30, 90, 160)
 # Hub requests that refresh (or bypass) the trust window for the app.
 APP_TRAFFIC = re.compile(rf"/_broker/|/apps/{APP_ID}[/?]|supervisor/apps/{APP_ID}/")
+# The egress gateway's own reports use the broker's gateway.* ops with the
+# gateway's credential, never an app token. The hub never counts them as an
+# app's activity (egress/tests/test_channel.py NotAppActivityTests; a hub
+# without the endpoint refuses them before any app is looked up), and they
+# arrive on their own schedule, so they aren't app traffic here. Every other
+# broker call still is.
+GATEWAY_OP = re.compile(r"/_broker/rpc/gateway\.[A-Za-z0-9_]+")
+# The logged request path: an access-log request line ("POST /p?q HTTP/1.1") or
+# Django's "Forbidden: /p" style warning. Only the path, never the query string.
+LOGGED_PATH = re.compile(r'"[A-Z]+ ([^\s"?]+)|\b(?:Forbidden|Not Found|Bad Request|Unauthorized): ([^\s?]+)')
+
+
+def app_traffic(log):
+    """The hub log lines that refresh (or bypass) the app's trust window."""
+    return [line for line in log.splitlines() if APP_TRAFFIC.search(line) and not _gateway_op(line)]
+
+
+def _gateway_op(line):
+    """True only when the line's logged request path is exactly a gateway.* op.
+    A line whose path can't be read still counts as app traffic."""
+    m = LOGGED_PATH.search(line)
+    path = m and (m.group(1) or m.group(2))
+    return bool(path and GATEWAY_OP.fullmatch(path))
+
+
+def test_app_traffic_ignores_only_the_gateway_reports():
+    # Real lines from a run where a gateway report landed in the quiet spell (a hub without the endpoint).
+    gateway = ("2026-12-06 10:19:13,448 WARNING  Forbidden: /_broker/rpc/gateway.egress_report\n"
+               '10.213.255.254:36230 - - [06/Dec/2026:10:19:13] "POST /_broker/rpc/gateway.egress_report" 403 89\n'
+               '10.213.255.254:36231 - - [06/Dec/2026:10:19:14] "POST /_broker/rpc/gateway.egress_report" 200 31\n')
+    assert app_traffic(gateway) == []
+    # Negative controls: the app's own broker calls and page loads still count, from any address,
+    # and so does anything only resembling a gateway op.
+    app = ('10.213.7.2:40112 - - [06/Dec/2026:10:19:15] "POST /_broker/rpc/events.subscribe" 200 12\n'
+           '10.213.255.254:36232 - - [06/Dec/2026:10:19:15] "POST /_broker/rpc/state.keys" 403 70\n'
+           f'127.0.0.1:5000 - - [06/Dec/2026:10:19:16] "GET /apps/{APP_ID}/ HTTP/1.1" 200 900\n'
+           "2026-12-06 10:19:17,001 WARNING  Forbidden: /_broker/rpc/gateway_egress_report\n"
+           '10.213.7.2:40113 - - [06/Dec/2026:10:19:18] "POST /_broker/rpc/gateway.egress_report.x/y" 404 9\n'
+           # The gateway op named only in an app request's query string is still app traffic.
+           '10.213.7.2:40114 - - [06/Dec/2026:10:19:19] "POST /_broker/rpc/state.keys?x=/_broker/rpc/gateway.egress_report" 200 12\n'
+           f'127.0.0.1:5000 - - [06/Dec/2026:10:19:20] "GET /apps/{APP_ID}/?next=/_broker/rpc/gateway.egress_report HTTP/1.1" 200 900\n'
+           '2026-12-06 10:19:21,001 WARNING  Forbidden: /_broker/rpc/state.keys?u=/_broker/rpc/gateway.egress_report\n')
+    assert len(app_traffic(app)) == 8
+    assert len(app_traffic(gateway + app)) == 8
 
 # The suite browses as a signed-in admin (run_stack.sh makes the session):
 # guests only get the apps an admin shared with them (#469), and the fixture
@@ -422,7 +466,7 @@ def test_reopen_after_trust_window_keeps_container():
     while time.time() - quiet_from < TRUST_WINDOW:
         assert container() == before, "app container changed while idle"
         time.sleep(5)
-    traffic = [line for line in hub_log(since=quiet_from).splitlines() if APP_TRAFFIC.search(line)]
+    traffic = app_traffic(hub_log(since=quiet_from))
     assert not traffic, "app traffic during the quiet spell refreshed the trust window:\n" + "\n".join(traffic)
     open_app()
     after = settled()
