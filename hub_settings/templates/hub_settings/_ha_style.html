@@ -1,0 +1,30 @@
+{# Styles for the Home Assistant card and lines (Manage, install, update review, Settings). #}
+<style>
+    .ha-card .ha-line { align-items: flex-start; }
+    .ha-card .ha-line > i:first-child { width: 22px; text-align: center; color: var(--acc2); font-size: 18px; margin-top: 3px; }
+    .ha-card .lbl small { white-space: normal; overflow-wrap: break-word; }
+    .ha-card .ha-names { color: var(--fg); font-size: 15px; line-height: 1.5; margin-top: 4px; }
+    .ha-card .ha-names .sep { color: var(--dim); }
+    .ha-card .ha-warn { display: block; color: #fcd34d; font-size: 13.5px; margin-top: 6px; line-height: 1.4; }
+    .ha-card .ha-info { display: block; color: var(--mut); font-size: 13.5px; margin-top: 6px; line-height: 1.4; }
+    .ha-card .ha-when { display: block; color: var(--dim); font-size: 13px; margin-top: 6px; }
+    .ha-card .ha-choose { display: inline-flex; align-items: center; gap: 6px; text-decoration: none; white-space: nowrap; }
+    .ha-card .ha-scenes { margin: 8px 0 0; border: 1px solid var(--line); border-radius: 14px; }
+    .ha-card .ha-scene { display: flex; gap: 14px; align-items: flex-start; padding: 10px 14px; border-bottom: 1px solid rgba(255,255,255,.05); }
+    .ha-card .ha-scene:last-child { border-bottom: 0; }
+    .ha-card .ha-scene .lbl b { font-size: 16px; font-weight: 500; }
+    .ha-card .ha-new { color: #ffc94d; font-size: 11.5px; font-weight: 700; letter-spacing: .04em; margin-left: 4px; }
+    .ha-card .ha-top { margin: 14px 22px 0; }
+    .ha-card .ha-muted { opacity: .55; }
+    .ha-card details > summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 12px; min-height: 48px; }
+    .ha-card details > summary::-webkit-details-marker { display: none; }
+    .ha-card .ha-support { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12.5px; color: var(--dim); overflow-wrap: anywhere; white-space: normal; }
+    .ha-card .ha-find { display: block; font-size: 14px; color: var(--mut); margin: 6px 0; line-height: 1.45; }
+    .ha-card .ha-foot { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+    .ha-card .ha-foot .lbl { flex: 1; min-width: 200px; }
+    @media (max-width: 760px) {
+        .ha-card .ha-line { flex-wrap: wrap; }
+        .ha-card .ha-line .ha-choose { flex-basis: 100%; justify-content: center; }
+        .ha-card .ha-foot .hst-btn { width: 100%; }
+    }
+</style>

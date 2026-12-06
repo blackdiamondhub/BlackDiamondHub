@@ -1,0 +1,116 @@
+{# Settings → Home Assistant: what older apps may do (UX §6), the evidence before Block (§6.1), Off and the rollback guidance (§6.2). #}
+{% include 'hub_settings/_ha_style.html' %}
+<style>
+    #ha-mode .hm-choice { display: flex; align-items: center; gap: 12px; min-height: 56px; padding: 6px 22px; cursor: pointer; }
+    #ha-mode .hm-choice input { width: 22px; height: 22px; flex: none; accent-color: var(--acc, #60a5fa); }
+    #ha-mode .hm-choice.off { cursor: default; opacity: .55; }
+    #ha-mode .hm-sub { color: var(--mut); font-size: 14px; padding: 0 22px 10px; }
+    #ha-mode .hm-warn { color: #fcd34d; font-size: 14px; padding: 0 22px 10px; }
+    #ha-mode .hm-save { display: flex; align-items: center; gap: 12px; padding: 8px 22px 16px; flex-wrap: wrap; }
+    #ha-mode .hm-gate { padding: 12px 22px 4px; font-size: 15px; }
+    #ha-mode .hm-gate b { margin-right: 6px; }
+    #ha-mode .hm-app { display: flex; align-items: center; gap: 12px; min-height: 56px; padding: 6px 22px; border-top: 1px solid var(--line, rgba(255,255,255,.06)); }
+    #ha-mode .hm-app img { width: 32px; height: 32px; border-radius: 8px; flex: none; }
+    #ha-mode .hm-app .lbl { flex: 1; min-width: 0; }
+    #ha-mode .hm-app .lbl small { display: block; color: var(--mut); overflow-wrap: anywhere; }
+    #ha-mode .hm-app .mark { flex: none; display: inline-flex; align-items: center; gap: 6px; font-size: 14px; }
+    #ha-mode .hm-app .mark.ok { color: var(--ok); }
+    #ha-mode .hm-app .mark.warn { color: #fcd34d; }
+    #ha-mode .hm-app form { margin: 0; flex: none; }
+    #ha-mode .hm-app .hst-btn { height: 48px; min-width: 48px; padding: 0 14px; font-size: 14px; }
+    #ha-mode .hm-app a.go { min-width: 48px; min-height: 48px; display: inline-flex; align-items: center; justify-content: center; color: var(--mut); }
+    #ha-mode .hm-foot { color: var(--mut); font-size: 13px; padding: 8px 22px 16px; }
+    #ha-mode details { border-top: 1px solid var(--line, rgba(255,255,255,.06)); }
+    #ha-mode summary { min-height: 48px; display: flex; align-items: center; padding: 0 22px; cursor: pointer; color: var(--mut); }
+    #ha-mode details .in { padding: 4px 22px 16px; }
+    #ha-mode details ol { margin: 0; padding-left: 20px; color: var(--mut); }
+    #ha-mode details li { margin: 4px 0; }
+    #ha-mode .bdh-hold { width: auto; max-width: 100%; }
+    @media (max-width: 600px) {
+        #ha-mode .hm-app { flex-wrap: wrap; }
+        #ha-mode .hm-app .lbl { flex-basis: calc(100% - 44px); }
+    }
+</style>
+<section class="hst-card" id="ha-mode">
+    <h3>What apps can control</h3>
+    {% for m in messages %}{% if 'ha-mode' in m.tags %}<div class="hst-note {% if m.level_tag == 'error' %}bad{% else %}ok{% endif %}" role="status">{{ m }}</div>{% endif %}{% endfor %}
+    {% if hm.mode == 'off' %}<div class="hst-note warn" role="status"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Limits on what apps control in Home Assistant are off. Choose Allow or Block and save to turn them back on.</div>{% endif %}
+    <form method="post" action="{% url 'hub_settings_ha_mode' %}" id="hm-form">{% csrf_token %}
+        <input type="hidden" name="action" value="mode">
+        <div class="hst-row"><div class="lbl"><b>Apps that aren't limited yet</b>
+            <small>Apps that list what they control are always limited. This is for older apps that can still control anything.</small></div></div>
+        <label class="hm-choice"><input type="radio" name="mode" value="log"{% if hm.mode == 'log' %} checked{% endif %}> Allow, and record what they do</label>
+        <label class="hm-choice{% if not hm.ready and hm.mode != 'enforce' %} off{% endif %}"><input type="radio" name="mode" value="enforce"{% if hm.mode == 'enforce' %} checked{% endif %}{% if not hm.ready and hm.mode != 'enforce' %} disabled aria-describedby="hm-gate"{% endif %}> Block</label>
+        {% if hm.mode == 'log' and not hm.ready %}<p class="hm-sub">Block can be chosen once the hub is ready (below).</p>{% endif %}
+        {% if hm.unlimited_note %}<p class="hm-warn" data-on-block hidden>{{ hm.unlimited_note }}</p>{% endif %}
+        {% if hm.would_note %}<p class="hm-warn" data-on-block hidden>{{ hm.would_note }}</p>{% endif %}
+        <div class="hm-save"><button class="hst-btn" type="submit" data-save disabled>Save</button></div>
+    </form>
+    {% if hm.mode == 'log' %}
+    <div class="hm-gate" id="hm-gate" role="status"><b>Ready to block?</b>{{ hm.gate_text }}</div>
+    {% for r in hm.rows %}
+    <div class="hm-app" data-app="{{ r.app_id }}">
+        {% if r.icon %}<img src="{{ r.icon }}" alt="">{% endif %}
+        <div class="lbl"><b>{{ r.name }}</b><small>{% if r.legacy %}Can still control anything. {% endif %}{{ r.text }}</small></div>
+        {% if r.ok %}<span class="mark ok"><i class="fas fa-check" aria-hidden="true"></i> Ready</span>
+        {% elif r.refused or r.legacy %}<span class="mark warn"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Not ready</span>{% endif %}
+        {% if r.waive %}<form method="post" action="{% url 'hub_settings_ha_mode' %}">{% csrf_token %}<input type="hidden" name="action" value="waive"><input type="hidden" name="app" value="{{ r.app_id }}"><button class="hst-btn ghost" type="submit">Block anyway</button></form>
+        {% elif r.unwaive %}<form method="post" action="{% url 'hub_settings_ha_mode' %}">{% csrf_token %}<input type="hidden" name="action" value="unwaive"><input type="hidden" name="app" value="{{ r.app_id }}"><button class="hst-btn ghost" type="submit">Undo</button></form>{% endif %}
+        {% if r.refused %}<a class="go" href="{{ r.url }}" aria-label="What {{ r.name }} would have been blocked from"><i class="fas fa-chevron-right" aria-hidden="true"></i></a>{% endif %}
+    </div>
+    {% empty %}
+    <div class="hm-sub">No app controls Home Assistant.</div>
+    {% endfor %}
+    {% if hm.since %}<div class="hm-foot">{{ hm.since }} {{ hm.tz_note }}</div>{% endif %}
+    {% endif %}
+    {% if hm.mode != 'off' %}
+    <details id="hm-off">
+        <summary>Turn off all limits (only to undo a problem)</summary>
+        <div class="in">
+            <form method="post" action="{% url 'hub_settings_ha_mode' %}" id="hm-off-form">{% csrf_token %}
+                <input type="hidden" name="action" value="mode"><input type="hidden" name="mode" value="off">
+                <button type="button" id="hm-off-btn" data-bdh-hold data-hold-variant="compact" data-hold-tone="danger"
+                        aria-label="Press and hold to turn off limits for all apps"><span class="lbl">Turn off limits for all apps</span></button>
+            </form>
+        </div>
+    </details>
+    {% endif %}
+    <details id="hm-rollback">
+        <summary>Before rolling the hub back to an older version</summary>
+        <div class="in"><ol>
+            <li>Set this to Allow, and record first.</li>
+            <li>An older hub doesn't understand these limits: apps that list what they control can't control Home Assistant there, and their access shows as unknown.</li>
+            <li>Update the hub again to get them back.</li>
+        </ol></div>
+    </details>
+</section>
+<script>
+(function () {
+    var form = document.getElementById('hm-form');
+    if (!form) return;
+    var start = (form.querySelector('input[name=mode]:checked') || {}).value || '';
+    var save = form.querySelector('[data-save]');
+    function sync() {
+        var now = (form.querySelector('input[name=mode]:checked') || {}).value || '';
+        var changed = now && now !== start;
+        save.disabled = !changed;
+        if (changed) form.setAttribute('data-dirty', ''); else form.removeAttribute('data-dirty');
+        form.querySelectorAll('[data-on-block]').forEach(function (el) { el.hidden = now !== 'enforce' || !changed; });
+    }
+    form.addEventListener('change', sync);
+    sync();
+    document.addEventListener('DOMContentLoaded', function () {
+        var btn = document.getElementById('hm-off-btn'), off = document.getElementById('hm-off-form');
+        if (!btn || !window.bdh || !bdh.hold) return;
+        bdh.hold(btn, function () {
+            return fetch(off.action, { method: 'POST', body: new FormData(off), credentials: 'same-origin',
+                                       headers: { 'Accept': 'application/json' } })
+                .then(function (r) {
+                    if (!r.ok) return { state: 'err', label: 'Not turned off', sub: 'Try again in a minute.', reset: 5000 };
+                    setTimeout(function () { location.reload(); }, 600);
+                    return 'ok';
+                });
+        });
+    });
+})();
+</script>

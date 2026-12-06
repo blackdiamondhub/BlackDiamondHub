@@ -53,6 +53,13 @@
     </a>
     {% endif %}
 </section>
+{% if ha %}
+{% include 'hub_settings/_ha_style.html' %}
+<section class="hst-card ha-card" id="ap-ha">
+    <h3>What it can control in Home Assistant</h3>
+    {% include 'hub_settings/_ha_lines.html' with desc=ha.desc mode='install' %}
+</section>
+{% endif %}
 {% if readers %}
 <section class="hst-card" id="ap-readers">
     <h3>Apps that read from it</h3>
@@ -79,9 +86,13 @@
     {% endif %}
 </section>
 {% if changelog %}<section class="hst-card"><h3>What's new</h3><div class="hst-row"><div class="lbl"><small>{{ changelog|linebreaksbr }}</small></div></div></section>{% endif %}
+{% if refusal %}
+<div class="hst-note" role="status" id="ap-refusal"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ refusal }}</div>
+{% else %}
 <div style="display:flex;align-items:center;gap:16px">
     <button class="hst-btn" type="submit"{% if not enabled or not fits or no_ha %} disabled{% endif %}><i class="fas fa-download" aria-hidden="true"></i> Install</button>
     <span class="ap-sub">Turning a permission off may limit features.</span>
 </div>
+{% endif %}
 </form>
 {% endblock %}

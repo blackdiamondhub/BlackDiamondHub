@@ -1,0 +1,20 @@
+{# Home Assistant lines on the install screen (mode='install': toggles) and the update review (NEW tags). #}
+{% for ln in desc.lines %}{% include 'hub_settings/_ha_line_ro.html' %}{% endfor %}
+{% for block in desc.scenes %}
+<div class="hst-row ap-perm ha-line"><i class="fa-solid {{ block.icon }}" aria-hidden="true"></i>
+    <div class="lbl"><b>{{ block.phrase }}{% if block.where %} · {{ block.where }}{% endif %}</b>
+        <div class="ha-scenes">
+        {% for r in block.rows %}
+            <label class="ha-scene">
+                <div class="lbl"><b>{{ r.name }}{% if mode == 'review' %} <span class="ha-new">NEW</span>{% endif %}</b>
+                {% if r.unknown %}<small class="ha-info"><i class="fas fa-circle-info" aria-hidden="true"></i> Home Assistant doesn't say what this scene changes, so it can't be allowed.</small>
+                {% elif r.members %}<small>Also changes: {{ r.members|join:", " }}</small>{% endif %}</div>
+                {% if mode == 'install' and r.perm %}<span class="hst-tog"><input type="checkbox" name="haline" value="{{ r.perm }}"{% if not r.unknown %} checked{% else %} disabled{% endif %} aria-label="Allow {{ r.name }}"><span></span></span>{% endif %}
+            </label>
+        {% endfor %}
+        </div>
+        <small class="ha-info">A scene can change any device it includes.</small>
+    </div>
+</div>
+{% endfor %}
+{% for ln in desc.after %}{% include 'hub_settings/_ha_line_ro.html' %}{% endfor %}

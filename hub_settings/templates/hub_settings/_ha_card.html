@@ -1,0 +1,93 @@
+{# Manage: "What it can control in Home Assistant" (UX spec rev 2 §2.5-§2.10, §3, §5). #}
+{% include 'hub_settings/_ha_style.html' %}
+{% with c=ha_card %}
+<section class="hst-card ha-card" id="ha">
+    <h3>What it can control in Home Assistant{% if c.changed %} · {{ c.changed }} scene{{ c.changed|pluralize }} need{{ c.changed|pluralize:"s," }} a check{% endif %}</h3>
+    {% if c.status %}<div class="hst-note ha-top" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ c.status.text }}</div>{% endif %}
+
+    {% if c.state == 'unlimited' %}
+    <div class="hst-row ha-line"><i class="fas fa-triangle-exclamation" style="color:#fcd34d" aria-hidden="true"></i>
+        <div class="lbl">
+            {% if c.refused %}<b>This version of {{ c.name }} asks to control anything in Home Assistant, so it can't control anything right now.</b>
+            {% elif c.off %}<b>It can't control Home Assistant: that permission is off.</b>
+            {% else %}<b>Can control anything in Home Assistant.</b>{% endif %}
+            <small>{% if c.update %}Update it to limit what it can control.{% else %}A version that limits this isn't out yet.{% endif %}</small>
+        </div>
+    </div>
+    {% include 'hub_settings/_ha_used.html' with used=c.used %}
+
+    {% elif c.state == 'rollback' %}
+    <div class="hst-row ha-line"><i class="fas fa-triangle-exclamation" style="color:#fcd34d" aria-hidden="true"></i>
+        <div class="lbl">
+            {% if c.still_can %}<b>This version of {{ c.name }} asks to control anything in Home Assistant. It still can while the hub is only recording; once limits are on, it can't control anything.</b>
+            {% else %}<b>This version of {{ c.name }} asks to control anything in Home Assistant, so it can't control anything right now. Your choices are kept for when it updates.</b>{% endif %}
+            {% if c.update %}<small>Update it to use your choices again.</small>{% endif %}
+        </div>
+    </div>
+    {% if c.kept %}
+    <div class="hst-row ha-muted"><div class="lbl"><b>Kept for a newer version</b>
+        {% for k in c.kept %}<small class="ha-names">{{ k.count }} {{ k.noun }}: {% for n in k.names %}{{ n }}{% if not forloop.last %}&nbsp;<span class="sep">·</span> {% endif %}{% endfor %}</small>{% endfor %}
+    </div></div>
+    {% endif %}
+    {% include 'hub_settings/_ha_used.html' with used=c.used %}
+
+    {% else %}
+    <form method="post" action="{% url 'hub_settings_app_ha_access' app.id %}"{% if c.needs_save %} data-dirty{% endif %} data-saved-text="Saved">{% csrf_token %}
+    {% if c.state == 'waiting' %}
+    <div class="hst-note ha-top" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> Waiting for you. Until you tap Save, {{ c.name }} can still control anything in Home Assistant. Saving limits it to what's listed here.</div>
+    {% endif %}
+    {% for ln in c.choose_first %}
+    <div class="hst-note ha-top" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> <a href="{{ ln.url }}" style="color:var(--acc2)">Choose which {{ ln.noun }} {{ c.name }} can use.</a></div>
+    {% endfor %}
+    {% for ln in c.desc.lines %}{% include 'hub_settings/_ha_line.html' %}{% endfor %}
+    {% for block in c.desc.scenes %}
+    <div class="hst-row ha-line"><i class="fas {{ block.icon }}" aria-hidden="true"></i>
+        <div class="lbl"><b>{{ block.phrase }}{% if block.where %} · {{ block.where }}{% endif %}</b>
+            <div class="ha-scenes">
+            {% for r in block.rows %}
+                <div class="ha-scene">
+                    <div class="lbl">
+                        {% if r.changed is not None and not r.unknown %}
+                        <b><i class="fas fa-triangle-exclamation" style="color:#fcd34d" aria-hidden="true"></i> {{ r.name }} has changed since you allowed it.</b>
+                        <small>Now also changes: {% for n in r.changed.new %}{{ n }} <span class="ha-new">NEW</span>{% if not forloop.last %}, {% endif %}{% empty %}nothing new{% endfor %}.{% if r.changed.gone %} No longer: {{ r.changed.gone|join:", " }}.{% endif %}</small>
+                        <small>Until you save, {{ c.name }} can't run {{ r.name }}.</small>
+                        {% else %}
+                        <b>{{ r.name }}</b>
+                        {% if r.unknown %}<small class="ha-info"><i class="fas fa-circle-info" aria-hidden="true"></i> Home Assistant doesn't say what this scene changes, so it can't be allowed.</small>
+                        {% elif r.members %}<small>Also changes: {{ r.members|join:", " }}</small>{% endif %}
+                        {% endif %}
+                    </div>
+                    <span class="hst-tog"><input type="checkbox" name="scene" value="{{ r.key }}"{% if r.on and not r.unknown %} checked{% endif %}{% if r.unknown %} disabled{% endif %} aria-label="Allow {{ r.name }}"><span></span></span>
+                </div>
+            {% endfor %}
+            </div>
+            <small class="ha-info">A scene can change any device it includes.</small>
+            <small class="ha-when">{{ block.used }}</small>
+        </div>
+    </div>
+    {% endfor %}
+    {% for ln in c.desc.after %}{% include 'hub_settings/_ha_line.html' %}{% endfor %}
+    {% if c.unused %}
+    <details class="hst-row" style="display:block"><summary><div class="lbl"><b>Not used by this version: {% for u in c.unused %}{{ u.text }}{% if not forloop.last %}, {% endif %}{% endfor %}</b></div><i class="fas fa-chevron-down" style="color:var(--dim)" aria-hidden="true"></i></summary>
+        {% for u in c.unused %}<small class="ha-find">{{ u.names|join:", " }}</small>{% endfor %}
+    </details>
+    {% endif %}
+    {% include 'hub_settings/_ha_findings.html' %}
+    <details class="hst-row" style="display:block"><summary><div class="lbl"><b style="font-size:14.5px;color:var(--mut)">Details for support</b></div><i class="fas fa-chevron-down" style="color:var(--dim)" aria-hidden="true"></i></summary>
+        <p class="ha-support">{% for p in c.support %}{{ p }}<br>{% endfor %}</p>
+    </details>
+    <div class="hst-row ha-foot"><div class="lbl"><small>{{ c.tz_note }}</small></div>
+        <button class="hst-btn" type="submit" data-save>{% if c.state == 'waiting' %}Save and limit {{ c.name }}{% else %}Save{% endif %}</button>
+    </div>
+    </form>
+    {% endif %}
+
+    {% if c.state == 'unlimited' or c.state == 'rollback' %}
+    {% include 'hub_settings/_ha_findings.html' %}
+    <details class="hst-row" style="display:block"><summary><div class="lbl"><b style="font-size:14.5px;color:var(--mut)">Details for support</b></div><i class="fas fa-chevron-down" style="color:var(--dim)" aria-hidden="true"></i></summary>
+        <p class="ha-support">{% for p in c.support %}{{ p }}<br>{% endfor %}</p>
+    </details>
+    <div class="hst-row"><div class="lbl"><small>{{ c.tz_note }}</small></div></div>
+    {% endif %}
+</section>
+{% endwith %}

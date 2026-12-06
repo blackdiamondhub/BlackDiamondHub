@@ -92,6 +92,7 @@
         </div>
     </section>
 </form>
+{% if ha_mode %}{% include 'hub_settings/_ha_mode.html' with hm=ha_mode %}{% endif %}
 <script>
     document.addEventListener('DOMContentLoaded', function () {
         var form = document.getElementById('hst-ha');

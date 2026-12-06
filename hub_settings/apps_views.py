@@ -67,6 +67,12 @@ def describe(permission, reads=None):
     and ``grantable``."""
     if contracts.is_read(permission):
         return _describe_read(permission, reads or {})
+    if permission.startswith("ha.call:"):
+        from bdh_sdk import ha_scope
+
+        if ha_scope.is_legacy_call(permission):
+            return {"icon": "fa-sliders", "title": "Control anything in Home Assistant", "detail": ""}
+        return {"icon": "fa-sliders", "title": "Control Home Assistant", "detail": "only what's listed"}
     for prefix, icon, title, detail in PERMISSIONS:
         if permission == prefix or (prefix.endswith(":") and permission.startswith(prefix)):
             if detail is None:
@@ -132,12 +138,17 @@ def _readers_of_provider(app_id):
     return out
 
 
-def _short(permissions):
-    """One line summarising granted permissions."""
+def _short(permissions, ha_count=None):
+    """One line summarising granted permissions; limited Home Assistant
+    control as "Controls 47 things in Home Assistant" (``ha_count``)."""
     seen = []
     for p in permissions:
         d = describe(p)
-        text = d["title"] + (f" ({d['detail']})" if d["detail"] else "")
+        if p.startswith("ha.call:") and d["title"] == "Control Home Assistant":
+            text = (f"Controls {ha_count} thing{'s' if ha_count != 1 else ''} in Home Assistant"
+                    if ha_count is not None else "Controls things in Home Assistant")
+        else:
+            text = d["title"] + (f" ({d['detail']})" if d["detail"] else "")
         if text not in seen:
             seen.append(text)
     return " · ".join(seen) or "None"
@@ -258,7 +269,27 @@ def _row(record, data, view=None, listed=True):
         "pinned": pinned,
         "updated": _recently_updated(record),
         "manage_url": reverse("hub_settings_app_manage", args=[record.app_id]),
+        "ha_flag": _ha_flag(record),
     }
+
+
+def _ha_limits_off():
+    from broker import ha_policy
+
+    try:
+        return ha_policy.mode() == "off"
+    except Exception:
+        return False
+
+
+def _ha_flag(record):
+    from . import ha_access
+
+    try:
+        return ha_access.list_flag(record)
+    except Exception:
+        log.exception("Home Assistant flag for %s", record.app_id)
+        return ""
 
 
 def _asks(extra):
@@ -342,7 +373,8 @@ def installed(request):
                                and ((r["update"] and not r["approval"]) or (r["build"] and not r["update"]))),
                    busy=any(r["busy"] for r in rows) or jobs.running("*"),
                    enabled=supervisor.enabled(), catalog_ok=data is not None,
-                   data_unconfirmed=request.GET.get("data_unconfirmed", "")[:80])
+                   data_unconfirmed=request.GET.get("data_unconfirmed", "")[:80],
+                   ha_limits_off=_ha_limits_off())
 
 
 @staff_page
@@ -425,13 +457,25 @@ def store_app(request, app_id):
         raise Http404("no such app")
     if AppInstall.objects.filter(app_id=app_id).exists():
         return redirect("hub_settings_app_manage", app_id)
+    refusal = ""
     try:
         entry = services._entry(app_id, None)
     except (catalog.CatalogError, services.ServiceError) as exc:
-        messages.error(request, str(exc))
-        return redirect("hub_settings_store")
+        entry = _needs_newer_hub(app_id, data)
+        if entry is None:
+            messages.error(request, str(exc))
+            return redirect("hub_settings_store")
+        name = names.app_name(app_id)
+        refusal = (f"This version of {name} needs a newer hub. The hub updates itself; "
+                   f"{name} can be updated after that.")
+    if not refusal and services._unlimited_refused(entry):
+        refusal = (f"Not installed: this version of {names.app_name(app_id)} can control anything in "
+                   f"Home Assistant, which this hub no longer allows, so it can't be installed.")
     want = services.requested(entry)
     no_ha = _missing_ha(want["permissions"])
+    if request.method == "POST" and refusal:
+        messages.error(request, refusal)
+        return redirect("hub_settings_store_app", app_id)
     if request.method == "POST":
         if not supervisor.enabled():
             messages.error(request, "App containers aren't set up on this hub.")
@@ -443,6 +487,8 @@ def store_app(request, app_id):
             messages.error(request, NO_HA)
             return redirect("hub_settings_store_app", app_id)
         chosen = [p for p in request.POST.getlist("perm") if p in want["permissions"] and contracts.grantable(p)]
+        # Home Assistant lines: one toggle per fixed line, chosen lines always (§2.7).
+        chosen += _ha_install_perms(want["permissions"], request.POST.getlist("haline"))
         try:
             # The sheet shows local network as required, so installing is the admin's LAN grant.
             record = services.install(app_id, entry["version"], permissions=chosen,
@@ -457,10 +503,12 @@ def store_app(request, app_id):
                    lease_token=getattr(record, "lease_token", None))
         return redirect("hub_settings_app_manage", app_id)
     meta = _meta(app_id, data)
+    ha_lines = _ha_install_lines(want["permissions"])
     return _render(request, "hub_settings/store_app.html", "apps", app=meta, app_id=app_id,
                    version=entry["version"], beta=catalog.is_beta(entry),
-                   changelog=entry.get("changelog") or "",
-                   perms=_perm_rows(want["permissions"], _reads_of(entry=entry)),
+                   changelog=entry.get("changelog") or "", refusal=refusal, ha=ha_lines,
+                   perms=_perm_rows([p for p in want["permissions"] if not _scoped_call(p)],
+                                    _reads_of(entry=entry)),
                    readers=_readers_of_provider(app_id),
                    network=NETWORK_INFO.get(want["network"]), lan=want["network"] == "lan",
                    companions=want["companions"], fits=_fits(entry), no_room=NO_ROOM,
@@ -468,6 +516,43 @@ def store_app(request, app_id):
                    allocation=resources.snapshot(_container_records())["allocation"],
                    no_ha=no_ha, no_ha_text=NO_HA, enabled=supervisor.enabled(),
                    connector=_is_connector(catalog.app(app_id, data)))
+
+
+def _needs_newer_hub(app_id, data):
+    """The newest version of ``app_id`` that only needs a newer hub, or None."""
+    for v in (catalog.app(app_id, data) or {}).get("versions") or ():
+        if isinstance(v, dict) and catalog.compatible(v)[1] == catalog.NEEDS_HUB:
+            return v
+    return None
+
+
+def _ha_install_lines(permissions):
+    from . import ha_access
+
+    if not any(_scoped_call(p) for p in permissions):
+        return None
+    try:
+        return ha_access.install_lines(permissions)
+    except Exception:
+        log.exception("Home Assistant lines for the install screen")
+        return None
+
+
+def _ha_install_perms(permissions, lines):
+    """The limited ha.call strings an install grants: the fixed lines (and
+    scenes) the admin left on, each posted as its strings joined by spaces,
+    and every chosen list (chosen after installing, §2.7)."""
+    from bdh_sdk import ha_scope
+
+    asked = {p for p in permissions if _scoped_call(p)}
+    out = set()
+    for value in lines:
+        out |= {p for p in str(value).split() if p in asked}
+    for p in asked:
+        g = ha_scope.parse_call_grant(p)
+        if g is not None and g.kind in ("pick", "approve"):
+            out.add(p)
+    return sorted(out)
 
 
 def _is_connector(entry):
@@ -529,20 +614,47 @@ def manage(request, app_id):
         else:
             note, note_warn = BUILD_UNCONFIRMED.format(app=_app_name(record)), True
     note_bad = bool(note and build and (job.get("info") or {}).get("outcome") == "failed")
-    return _render(request, "hub_settings/app_manage.html", "apps", app=row, record=record,
+    ha_card = _ha_card(record, row)
+    on_card = {p for p in record.requested_permissions or () if _scoped_call(p)}
+    return _render(request, "hub_settings/app_manage.html", "apps", app=row, record=record, ha_card=ha_card,
                    appliances=[a.name for a in record.appliances.order_by("name")],
                    job=job, note=note, note_bad=note_bad, note_warn=note_warn, guests=_guests_row(record),
                    error=(live.get("error") if live.get("status") == "failed" and not live.get("rebuild_failed")
                           else ""),
                    logs=logs, settings_url=settings_url,
-                   perms=_perm_rows(record.requested_permissions or (), reads, on=lambda p: p in granted),
+                   perms=_perm_rows([p for p in record.requested_permissions or () if p not in on_card], reads,
+                                    on=lambda p: p in granted),
                    granted=sorted(granted & set(record.requested_permissions or ())),
                    reads_lines=_reads_lines(record, granted), read_by=_read_by(record),
-                   summary=_short([p for p in record.requested_permissions or () if p in granted]),
+                   summary=_short([p for p in record.requested_permissions or () if p in granted],
+                                  ha_count=(ha_card or {}).get("count")),
                    network=NETWORK_INFO.get(record.approved_network),
                    changelog=_changelog(record, data),
                    sharing=_sharing(record), receives=_receives(record),
                    review=_review(record, data, row["version"]), done=_done(record, job, settings_url))
+
+
+def _scoped_call(p):
+    from bdh_sdk import ha_scope
+
+    return isinstance(p, str) and p.startswith("ha.call:") and not ha_scope.is_legacy_call(p)
+
+
+def _ha_card(record, row):
+    """The Home Assistant card (hub_settings.ha_access), or None. A failure
+    to build it (Home Assistant down is handled inside) hides only the card."""
+    from . import ha_access
+
+    try:
+        data = _catalog()
+        update = services.update_available(record, data, version=row.get("version")) if data else None
+        limiting = bool(update) and not any(
+            isinstance(p, str) and p.startswith("ha.call:") and not _scoped_call(p)
+            for p in update.get("permissions") or ())
+        return ha_access.card(record, limiting_update=limiting)
+    except Exception:
+        log.exception("Home Assistant card for %s", record.app_id)
+        return None
 
 
 def _settle_build(info, view):
@@ -617,7 +729,17 @@ def _review(record, data, version=None):
         return None
     want = services.requested(entry)
     items = [{**row, "new": True, "read": contracts.is_read(row["value"])}
-             for row in _perm_rows(extra.get("permissions", ()), _reads_of(record, entry))]
+             for row in _perm_rows([p for p in extra.get("permissions", ()) if not _scoped_call(p)],
+                                   _reads_of(record, entry))]
+    ha = None
+    if any(isinstance(p, str) and p.startswith("ha.call:") for p in want["permissions"]):
+        from . import ha_access
+
+        try:
+            ha = ha_access.update_lines(record, entry,
+                                        new=[p for p in extra.get("permissions", ()) if _scoped_call(p)])
+        except Exception:
+            log.exception("Home Assistant lines for %s's update review", record.app_id)
     net = NETWORK_INFO.get(want["network"])
     if "network" in extra and net:
         items.append({"icon": net[0], "title": net[1], "detail": net[2], "new": True})
@@ -629,7 +751,7 @@ def _review(record, data, version=None):
     items += [{"icon": "fa-cubes", "title": f"Helper service: {c}", "detail": "", "new": True}
               for c in extra.get("companions", ())]
     return {"version": entry["version"], "beta": catalog.is_beta(entry), "changelog": _notes(entry),
-            "items": items}
+            "items": items, "ha": ha}
 
 
 def _done(record, job, settings_url):
@@ -909,8 +1031,10 @@ def manage_auto_update(request, app_id):
 @require_POST
 def manage_permissions(request, app_id):
     record = _record(app_id)
+    # Limited Home Assistant control isn't on this form (it's the card's).
     services.set_permissions(app_id, [p for p in request.POST.getlist("perm")
-                                      if p in (record.requested_permissions or ())])
+                                      if p in (record.requested_permissions or ()) and not _scoped_call(p)],
+                             keep_scoped_ha=True)
     messages.success(request, "Permissions saved.")
     return saved_redirect(request, reverse("hub_settings_app_manage", args=[app_id]))
 

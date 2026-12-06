@@ -29,6 +29,7 @@
     history.replaceState(history.state, '', location.pathname + (q ? '?' + q : '') + location.hash);
 })();
 </script>{% endif %}
+{% if ha_limits_off %}<a class="hst-note warn" id="ap-ha-off" href="{% url 'hub_settings_ha' %}#ha-mode"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Limits on what apps control in Home Assistant are off.</a>{% endif %}
 {% include 'hub_settings/_app_resources.html' %}
 {% if not catalog_ok and rows %}<div class="hst-note bad">The app catalog can't be reached; updates aren't shown.</div>{% endif %}
 {% if approval %}
@@ -54,7 +55,7 @@
         {% include 'hub_settings/_app_icon.html' with src=a.img %}
         <a class="lbl ap-go" href="{{ a.manage_url }}{% if a.updated and not a.update %}#whats-new{% endif %}">
             <b>{{ a.label }}{% if a.updated and not a.update %}<span class="ap-pill new">Updated</span>{% endif %}</b>
-            <small>v{{ a.version }}{% if a.beta %}<span class="ap-pill beta">Beta</span>{% endif %}{% if a.lifecycle %} · {{ a.lifecycle }}{% endif %}{% if a.lan %} · <span style="color:#ffd36b">local network</span>{% endif %}{% if a.update_failed and not a.update %}<span class="ap-upsep"> · </span><span class="ap-upfail">Update failed</span>{% endif %}</small>
+            <small>v{{ a.version }}{% if a.beta %}<span class="ap-pill beta">Beta</span>{% endif %}{% if a.lifecycle %} · {{ a.lifecycle }}{% endif %}{% if a.lan %} · <span style="color:#ffd36b">local network</span>{% endif %}{% if a.update_failed and not a.update %}<span class="ap-upsep"> · </span><span class="ap-upfail">Update failed</span>{% endif %}{% if a.ha_flag %}<span class="ap-upsep"> · </span><span class="ap-haflag{% if a.ha_flag|first == '⚠' %} warn{% endif %}">{{ a.ha_flag }}</span>{% endif %}</small>
         </a>
         {# While an update runs the row shows its status only, no button (#505 UX 4). #}
         {% if a.busy %}

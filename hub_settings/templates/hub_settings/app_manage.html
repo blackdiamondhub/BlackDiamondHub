@@ -34,11 +34,14 @@
 </section>
 {% elif review and not app.busy %}
 <form method="post" action="{% url 'hub_settings_app_update' app.id %}">{% csrf_token %}<input type="hidden" name="approve" value="1">
-<section class="hst-card appr" id="review">
+{% if review.ha %}{% include 'hub_settings/_ha_style.html' %}{% endif %}
+<section class="hst-card appr ha-card" id="review">
     <h3><i class="fas fa-shield-alt" aria-hidden="true"></i> Review update to v{{ review.version }}{% if review.beta %} · Beta{% endif %}</h3>
     {% if review.changelog %}<div class="hst-row"><div class="lbl"><b>What's new</b><small style="white-space:normal;line-height:1.5">{{ review.changelog|linebreaksbr }}</small></div></div>{% endif %}
     <div class="hst-row"><div class="lbl"><b>Access changes</b></div></div>
     {% for p in review.items %}{% if p.read %}<label class="hst-row ap-perm"><i class="fa-solid {{ p.icon }}" aria-hidden="true"></i><div class="lbl"><b>{{ p.title }}<span class="new">NEW</span></b>{% if p.detail %}<small>{{ p.detail }}</small>{% endif %}{% include 'hub_settings/_perm_read.html' %}</div><span class="hst-tog"><input type="checkbox" name="perm" value="{{ p.value }}"{% if p.on %} checked{% endif %}{% if p.grantable == False %} disabled{% endif %} aria-label="{{ p.title }}"><span></span></span></label>{% else %}<div class="hst-row ap-perm"><i class="fa-solid {{ p.icon }}" aria-hidden="true"></i><div class="lbl"><b>{{ p.title }}{% if p.new %}<span class="new">NEW</span>{% elif p.less %}<span class="less">LESS</span>{% endif %}</b>{% if p.detail %}<small>{{ p.detail }}</small>{% endif %}</div></div>{% endif %}{% endfor %}
+    {% if review.ha.desc %}{% include 'hub_settings/_ha_lines.html' with desc=review.ha.desc mode='review' %}{% endif %}
+    {% if review.ha.lost %}<div class="hst-row ap-perm"><i class="fa-solid fa-triangle-exclamation" style="color:#fcd34d" aria-hidden="true"></i><div class="lbl"><b style="color:#fcd34d">Used lately, not in this version: {{ review.ha.lost|join:", " }}.</b><small>It won't be able to control these after the update.</small></div></div>{% endif %}
     <div class="hst-row"><div class="lbl"><small>Until you approve, it stays on v{{ app.version }} and won't auto-update.</small></div>
         <a class="hst-btn ghost" href="{% url 'hub_settings_apps' %}">Not now</a>
         <button class="hst-btn amber" type="submit">Approve and update</button>
@@ -50,7 +53,7 @@
 {% if done.build %}
 <div class="hst-note ok" id="updated"><i class="fas fa-circle-check" aria-hidden="true"></i> Updated to the latest build of v{{ done.version }}.</div>
 {% else %}
-<div class="hst-note ok" id="updated"><i class="fas fa-circle-check" aria-hidden="true"></i> Updated to v{{ done.version }}.{% if done.added %} {{ done.added|join:", " }} {{ done.added|length|pluralize:"is,are" }} on.{% endif %}</div>
+<div class="hst-note ok" id="updated"><i class="fas fa-circle-check" aria-hidden="true"></i> Updated to v{{ done.version }}.{% if done.added %} {{ done.added|join:", " }} {{ done.added|length|pluralize:"is,are" }} on.{% endif %}{% if ha_card.state == 'waiting' %} Check what it can control in Home Assistant, then tap Save. <a href="#ha" class="ha-jump" style="color:var(--acc2);display:inline-flex;align-items:center;min-height:48px">Check it</a>{% endif %}</div>
 {% endif %}
 {% if done.settings_url %}
 <section class="hst-card">
@@ -64,6 +67,7 @@
     <div class="hst-row"><div class="lbl"><small style="white-space:normal;line-height:1.5">{{ changelog|linebreaksbr }}</small></div></div>
 </section>
 {% endif %}
+{% if ha_card %}{% include 'hub_settings/_ha_card.html' %}{% endif %}
 <section class="hst-card">
     <h3>Details</h3>
     {% if app.build and app.update %}

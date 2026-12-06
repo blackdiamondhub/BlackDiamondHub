@@ -545,8 +545,13 @@ def _restore(record, before, *, reput):
     remote.installs_changed()
 
 
-def set_permissions(app_id, permissions):
-    """Grant ``app_id`` exactly ``permissions`` (only ones it asks for)."""
+def set_permissions(app_id, permissions, *, keep_scoped_ha=False):
+    """Grant ``app_id`` exactly ``permissions`` (only ones it asks for).
+
+    ``keep_scoped_ha``: the caller's list leaves out the limited ``ha.call``
+    strings (Manage's Permissions form: they're on the Home Assistant card,
+    saved by :func:`save_ha_access`), so the ones granted now stay granted
+    and nothing is recorded as declined."""
     from . import shares
 
     with leases.held(app_id, "access"), transaction.atomic():
@@ -554,10 +559,14 @@ def set_permissions(app_id, permissions):
         _refuse_mid_swap(record)
         before = contracts.readable(record)
         holdings = _ha_holdings(record)
+        if keep_scoped_ha:
+            permissions = [p for p in _strings(permissions) if not (_is_call(p) and not _is_legacy_call(p))]
+            permissions += [p for p in record.granted_permissions or () if _is_call(p) and not _is_legacy_call(p)]
         record.granted_permissions = _grantable(_narrow(record.requested_permissions or [], permissions))
         apply_access(record, holdings)
         record.save(update_fields=["granted_permissions", "ha_held", "updated"])
-        _note_ha_declines(record, permissions)
+        if not keep_scoped_ha:
+            _note_ha_declines(record, permissions)
     remote.installs_changed()
     transaction.on_commit(lambda: _reads_changed(shares, app_id, before))
     return record
@@ -2370,6 +2379,22 @@ def _save_ha_access(app_id, *, picks, permissions, reapprove, by, reader_for):
             {"granted": limited, "dropped": dropped, "by": by})[:500])
     remote.installs_changed()
     return record
+
+
+def save_ha_picks(app_id, instance, cap, targets, *, by=""):
+    """The Choose page's Save: ``targets`` become the app's list for ``cap``
+    on ``instance``, confirmed. Only that list: the app's other access, and
+    an upgrade still waiting for the card's Save, stay as they are (UX §2.9).
+    Refused while an update swaps the app's access (AccessChangePending)."""
+    with leases.held(app_id, "access"), transaction.atomic():
+        record = AppInstall.objects.select_for_update().get(app_id=app_id)
+        _refuse_mid_swap(record)
+        if (instance, cap) not in ha_policy.caps(ha_policy.scoped(record.requested_permissions)):
+            raise ServiceError("this version doesn't ask for that list")
+        ha_policy.save_picks(record, cap, targets, instance=instance, by=by)  # audited there
+        after = ha_policy.picks(record).get((instance, cap), set())
+    remote.installs_changed()
+    return after
 
 
 def seed_ha_picks(record):
