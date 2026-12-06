@@ -28,6 +28,12 @@ ALLOWED_TEXT = ("Tip: keep holding a tile to start moving tiles.",)
 COMMENTS = re.compile(r"/\*.*?\*/|<!--.*?-->|(?<![:'\"\\])//[^\n]*", re.S)
 # Hand-rolled holds the shared one replaced.
 BANNED_CODE = re.compile(r"\bap-hold\b|\bnv-hold\b|\bBDHHold\b|hub/hold\.js")
+# Hold text styles: innermost "selector { body }" rules (so rules inside @media count too),
+# ways of cutting text to one line, and the visually-hidden pattern that may use nowrap.
+CSS_COMMENT = re.compile(r"/\*.*?\*/", re.S)
+CSS_RULE = re.compile(r"([^{}]+)\{([^{}]*)\}")
+CUTS_TEXT = re.compile(r"text-overflow\s*:\s*ellipsis|white-space\s*:\s*(?:nowrap|pre)(?![-\w])|line-clamp", re.I)
+SR_ONLY = re.compile(r"\bclip\s*:\s*rect\(|clip-path\s*:\s*inset\(\s*50%", re.I)
 ARIA_LABEL = re.compile(r"""aria-label\s*=\s*("[^"]*"|'[^']*')|setAttribute\(\s*['"]aria-label['"]\s*,\s*("[^"]*"|'[^']*')""")
 
 
@@ -44,6 +50,28 @@ def ui_files():
         if SKIP_DIRS & set(rel.parts[:-1]) or path.name.endswith(".min.js") or not path.is_file():
             continue
         yield rel.as_posix(), path.read_text(encoding="utf-8", errors="replace")
+
+
+STYLE_BLOCK = re.compile(r"<style\b[^>]*>(.*?)</style>", re.S | re.I)
+
+
+def hold_style_files():
+    """Hub stylesheets and template <style> blocks (tracked files) that mention a hold."""
+    try:
+        out = subprocess.run(["git", "ls-files", "*.css", "*.html"], cwd=ROOT, capture_output=True,
+                             text=True, check=True).stdout.split()
+        paths = [ROOT / p for p in out]
+    except (OSError, subprocess.CalledProcessError):
+        paths = [p for ext in ("*.css", "*.html") for p in ROOT.rglob(ext)]
+    for path in paths:
+        rel = path.relative_to(ROOT)
+        if SKIP_DIRS & set(rel.parts[:-1]) or path.name.endswith(".min.css") or not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if path.suffix == ".html":
+            text = "\n".join(STYLE_BLOCK.findall(text))
+        if "bdh-hold" in text:
+            yield rel.as_posix(), text
 
 
 def _rgb(text):
@@ -79,6 +107,38 @@ class SharedHoldStaticTests(SimpleTestCase):
                 path = finders.find(name)
                 self.assertTrue(path, f"{name} isn't found; is bdh-sdk >= 0.63 installed?")
                 self.assertIn("bdh_sdk", Path(path).as_posix())
+
+    def test_no_hold_text_style_cuts_text(self):
+        # Hold text wraps, never "…" or one-line clipping (UX, #503). The compact hold used
+        # to cut in the SDK's hold.css, and the hub carried an override until it pinned a
+        # fixed SDK. Checks every hold rule the hub serves: the pinned SDK's hold.css and
+        # any hub stylesheet or template style that targets a hold.
+        sources = {"sdk/bdh/hold.css": Path(finders.find("sdk/bdh/hold.css")).read_text(encoding="utf-8")}
+        for rel, text in hold_style_files():
+            sources[rel] = text
+        bad = []
+        for rel, text in sources.items():
+            css = CSS_COMMENT.sub("", text)
+            for selector, body in CSS_RULE.findall(css):
+                if rel != "sdk/bdh/hold.css" and "bdh-hold" not in selector:
+                    continue
+                if SR_ONLY.search(body):
+                    continue  # visually hidden text (screen readers), not shown text
+                if CUTS_TEXT.search(body):
+                    bad.append(f"{rel}: {' '.join(selector.split())[:100]} {{{' '.join(body.split())[:120]}}}")
+        self.assertEqual(bad, [], "hold text must wrap, not be cut")
+
+    def test_the_cut_text_guard_sees_each_way_of_cutting(self):
+        for body in ("text-overflow: ellipsis", "white-space:nowrap", "-webkit-line-clamp: 1",
+                     "white-space: pre"):
+            with self.subTest(body=body):
+                self.assertTrue(CUTS_TEXT.search(body))
+        for body in ("white-space: normal; text-overflow: clip", "white-space: pre-wrap", "white-space: pre-line"):
+            with self.subTest(body=body):
+                self.assertFalse(CUTS_TEXT.search(body))
+        self.assertTrue(SR_ONLY.search("position:absolute; clip: rect(0 0 0 0); white-space: nowrap"))
+        rules = CSS_RULE.findall("@media (max-width: 600px) { .bdh-hold .sub { white-space: nowrap } }")
+        self.assertEqual([s.strip() for s, _ in rules], [".bdh-hold .sub"])
 
     def test_settings_danger_hold_keeps_contrast_on_its_cards(self):
         css = LAYOUT.read_text(encoding="utf-8")
