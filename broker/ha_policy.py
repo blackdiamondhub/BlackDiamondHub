@@ -896,6 +896,13 @@ def _paths(install):
     return [p for p in paths or () if isinstance(p, str)]
 
 
+def _shadow_rows(since_day, now_day):
+    from .models import HaShadowCount
+
+    return list(HaShadowCount.objects.filter(policy_version=POLICY_VERSION, day__gte=since_day,
+                                             day__lte=now_day))
+
+
 def gate(day=None):
     """Whether this hub may be set to Block.
 
@@ -916,19 +923,25 @@ def gate(day=None):
     * No app still on a legacy grant.
 
     Returns ``{"ok", "days", "log_since", "clean_since", "problems", "apps"}``."""
-    from .models import HaGateWaiver, HaShadowCount
+    from .models import HaGateWaiver
 
     now_day = day or today()
     end = now_day - datetime.timedelta(days=1)
     problems = []
+    # The markers first, then the counts. A write's count is committed
+    # before its marker goes (record), so a call that finishes while this
+    # runs is either still marked here (in_flight) or already in the counts
+    # read below; never neither, as when the counts were read first and a
+    # refusal committed and dropped its marker in between.
+    running = in_flight()
+    gaps = pending_gaps()
     since = log_since()
     if since is None:
         problems.append({"kind": "not_logging"})
         since_day = now_day
     else:
         since_day = _local_day(since)
-    rows = list(HaShadowCount.objects.filter(policy_version=POLICY_VERSION, day__gte=since_day,
-                                             day__lte=now_day))
+    rows = _shadow_rows(since_day, now_day)
     bad_days = sorted({r.day for r in rows if (r.would_refuse or r.eval_errors or r.telemetry_gaps)
                        and not r.kind.startswith("path:") and r.kind != "migration"})
     clean_start = since_day + datetime.timedelta(days=1)
@@ -940,10 +953,8 @@ def gate(day=None):
             # wait; once GATE_DAYS clean days follow it, it no longer counts.
             problems.append({"kind": "refusals", "last": bad_days[-1].isoformat()})
         problems.append({"kind": "too_new", "since": clean_start.isoformat()})
-    gaps = pending_gaps()
     if gaps:
         problems.append({"kind": "telemetry_gap", "apps": sorted(gaps)})
-    running = in_flight()
     if running:
         problems.append({"kind": "in_flight", "apps": sorted(running)})
     waivers = {}

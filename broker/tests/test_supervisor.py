@@ -102,15 +102,22 @@ class FakeSupervisor:
                 "lifecycle": self.lifecycle, "memory_mb": 128, "upstream": f"http://10.213.{rec['slot']}.2:8000",
                 "image": image}
 
+    def list_view(self, app_id):
+        return {k: v for k, v in self.view(app_id).items() if k not in LIST_OMITS}
+
     def __call__(self, request):
         self.requests.append(request)
         if request.headers.get("authorization") != "Bearer " + "t" * 64:
             return httpx.Response(401, json={"detail": "bad token"})
         path, method = request.url.path, request.method
         if path == "/healthz":
-            return httpx.Response(200, json={"ok": True, "prepared": True, "hub_api": 2, "apps": len(self.apps)})
+            body = {"ok": True, "prepared": True, "hub_api": 2, "apps": len(self.apps)}
+            if self.evidence:
+                body["container_evidence"] = True
+            return httpx.Response(200, json=body)
         if path == "/apps":
-            return httpx.Response(200, json={"apps": [self.view(a) for a in self.apps]})
+            # Like the real one: the list inspects no container.
+            return httpx.Response(200, json={"apps": [self.list_view(a) for a in self.apps]})
         if self.hang and method == "GET" and path.startswith("/apps/"):
             self.release.wait(10)
         parts = path.strip("/").split("/")
@@ -158,6 +165,10 @@ class FakeSupervisor:
             self.leftovers.remove(row)
             return httpx.Response(200, json={"deleted": [v["name"] for v in row["volumes"]]})
         return httpx.Response(405, json={"detail": "Method Not Allowed"})
+
+
+# What GET /apps leaves out of each app (no container is inspected for it).
+LIST_OMITS = frozenset({"running", "container_image", "container_token_id", "container_status"})
 
 
 def leftover(app_id="hello", generation="a" * 32, state="not_installed", snapshot=True):

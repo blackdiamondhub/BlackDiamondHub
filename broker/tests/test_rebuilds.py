@@ -100,6 +100,8 @@ class NewSupervisor(FakeSupervisor):
             body = {"ok": True, "prepared": True, "hub_api": 2, "apps": len(self.apps)}
             if self.flag:
                 body["rebuild_window"] = self.flag
+            if self.evidence:
+                body["container_evidence"] = True
             return httpx.Response(200, json=body)
         if self.down_after_put and any(r.method == "PUT" for r in self.requests):
             raise httpx.ConnectError("down")

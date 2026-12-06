@@ -1051,9 +1051,13 @@ def backfill_auto_update(views=None):
         if not view or not view.get("installed_version"):
             continue
         if record.pending_access:
+            # Settled on the app's own status (its container inspected now),
+            # never on the list's view, which carries no container evidence.
             try:
                 with leases.held(record.app_id, "update"):
-                    settle_ha_access(AppInstall.objects.get(pk=record.pk), view)
+                    now = _view_now(record.app_id)
+                    if now is not None:
+                        settle_ha_access(AppInstall.objects.get(pk=record.pk), now)
             except (Busy, AppInstall.DoesNotExist):
                 pass
         if view.get("auto_update") is record.auto_update and (view.get("time_zone") or "") == zone \
@@ -1784,6 +1788,11 @@ def settle_ha_access(record, view):
     else waits: the old token keeps the old access, the new one has none."""
     if not record.pending_access:
         return
+    if "container_image" not in view and supervisor.inspects_containers() is not False:
+        # A view without the container's own evidence (the /apps list, or
+        # one taken when the supervisor couldn't say what it can do) settles
+        # nothing unless the supervisor is known to be too old to inspect.
+        return
     with transaction.atomic():
         row = AppInstall.objects.select_for_update().filter(pk=record.pk).first()
         pending = row.pending_access if row else None
@@ -1877,16 +1886,23 @@ def _discard_pending(record, pending, bind, *, rolled_back=False):
     log.info("%s: update didn't take; Home Assistant access is as before (token %s)", record.app_id, bind)
 
 
-def settle_on_use(install):
+def settle_on_use(install, deadline=None):
     """The new container presented its token on a Home Assistant call while
-    its access is pending: settle now against a fresh supervisor view, unless
-    an update (or an admin change) holds the app. Returns the row as it is
-    afterwards, or None when it couldn't be settled now."""
+    its access is pending: settle now against a fresh supervisor view (read
+    by ``deadline``), unless an update (or an admin change) holds the app.
+    Returns the row as it is afterwards, or None when it couldn't be settled
+    now."""
     try:
         with leases.held(install.app_id, "update"):
             fresh = AppInstall.objects.get(pk=install.pk)
             if fresh.pending_access:
-                settle_ha_access(fresh, supervisor.get_app_bounded(install.app_id))
+                # A failed ask is caught inside the lease: a block that fails
+                # makes the lease ask the supervisor (unbounded) whether it
+                # is still busy, which a hung supervisor would hold up.
+                view = _view_now(install.app_id, deadline)
+                if view is None:
+                    return None
+                settle_ha_access(fresh, view)
             return AppInstall.objects.get(pk=install.pk)
     except (Busy, AppInstall.DoesNotExist, supervisor.SupervisorError):
         return None
@@ -1918,16 +1934,24 @@ def settle_presented(install):
     was handed it: the new container is up and presents that token, so
     settle the swap now. If an update or an admin change holds the app (or
     the supervisor can't be asked), settle it in the background as soon as
-    the lease is free (bounded). Returns the row to serve the request with."""
+    the lease is free (bounded). Returns the row to serve the request with.
+
+    It tries once per RPC, and the RPC's one fence deadline starts here
+    (``fence_deadline``): the HA check that follows (ha_access_now) doesn't
+    settle again and shares what is left of it, so the supervisor holds an
+    RPC up at most FENCE_DEADLINE in all."""
     pending = install.pending_access
     generation = getattr(install, "auth_generation", None)
     if not pending or generation is None or generation != pending.get("generation"):
         return install
-    fresh = settle_on_use(install)
+    deadline = time.monotonic() + supervisor.FENCE_DEADLINE
+    install.fence_deadline, install.settle_tried = deadline, True
+    fresh = settle_on_use(install, deadline)
     if fresh is None:
         _queue_settle(install.app_id, install.pk, generation)
         return install
     fresh.auth_generation = generation
+    fresh.fence_deadline, fresh.settle_tried = deadline, True
     return fresh
 
 
@@ -2134,21 +2158,23 @@ def ha_access_now(install, generation):
     (``not_ready``), never legacy ones while the hub records."""
     if not install.is_container or not supervisor.enabled():
         return install
+    # One FENCE_DEADLINE per RPC, shared by every supervisor ask (started
+    # by settle_presented when it tried first): a hung supervisor (or Docker
+    # behind it) never holds a write up longer. During an outage the last
+    # good view stands in (VIEW_STALE): a legacy grant keeps working through it.
+    deadline = getattr(install, "fence_deadline", None) or time.monotonic() + supervisor.FENCE_DEADLINE
     pending = install.pending_access
     if pending:
-        if generation is not None and generation == pending.get("generation"):
-            fresh = settle_on_use(install)
+        if generation is not None and generation == pending.get("generation") \
+                and not getattr(install, "settle_tried", False):
+            fresh = settle_on_use(install, deadline)
             if fresh is not None:
                 fresh.auth_generation = generation
+                fresh.fence_deadline, fresh.settle_tried = deadline, True
                 return fresh
         return install
     if not ha_policy.current_grants(install):
         return install  # nothing to reconcile: it has no HA writes
-    # Every supervisor ask below shares one FENCE_DEADLINE: a hung
-    # supervisor (or Docker behind it) never holds a write up longer. During
-    # an outage the last good view stands in (VIEW_STALE): a legacy grant
-    # keeps working through it.
-    deadline = time.monotonic() + supervisor.FENCE_DEADLINE
     view = supervisor.running_view(install.app_id, deadline=deadline)
     if view is None:
         install.running_unconfirmed = True

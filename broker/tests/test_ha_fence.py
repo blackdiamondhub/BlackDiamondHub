@@ -15,12 +15,12 @@ from unittest import mock
 from django.db import connection
 from django.test import TestCase, TransactionTestCase
 
-from broker import ha_policy, services, supervisor
+from broker import ha_policy, services, supervisor, tokens
 from broker.models import AuditEntry, HaPolicyState, HaShadowCount
 from broker.tokens import token_for
 
 from .base import make_install, start_logging
-from .test_ha_access import KITCHEN, LEGACY, v
+from .test_ha_access import HALL, KITCHEN, LEGACY, v
 from .test_ha_bound import NEW_BUILD, OLD_BUILD, BoundBase
 from .test_supervisor import supervisor_down_for, version
 
@@ -121,6 +121,140 @@ class ContainerEvidenceTests(BoundBase):
         self.assertGreater(gets(self.sup), before)
         self.assert_no_writes(token, "light.kitchen")
 
+
+
+class SettleEvidenceTests(BoundBase):
+    """A swap settles only on the app's own status (its container inspected),
+    never on the /apps list, which inspects nothing."""
+
+    def swap(self):
+        self.publish(v("1.0.0", KITCHEN))
+        services.install("hello")
+        self.publish(v("2.0.0", HALL), v("1.0.0", KITCHEN))
+        services.update_to("hello", approve=True)
+        self.new = token_for(self.record())
+        self.assertIsNotNone(tokens.authenticate(self.new))  # the container presented it
+        self.assertTrue(self.record().pending_access["seen"])
+
+    def backfill(self):
+        with mock.patch.object(supervisor, "capabilities", return_value=supervisor.NEW):
+            services.backfill_auto_update()
+
+    def list_view(self):
+        view = next(a for a in supervisor.list_apps() if a["app_id"] == "hello")
+        self.assertNotIn("container_image", view)
+        return view
+
+    def test_a_matching_list_view_with_a_stopped_container_settles_nothing(self):
+        self.swap()
+        self.sup.running = False
+        services.settle_ha_access(self.record(), self.list_view())  # the list alone: nothing
+        self.assertIsNotNone(self.record().pending_access)
+        self.backfill()
+        self.assertIsNotNone(self.record().pending_access)
+        self.sup.running = True
+        self.backfill()
+        self.assertIsNone(self.record().pending_access)
+        self.assertEqual(self.access(), [HALL])
+
+    def test_a_matching_list_view_with_another_inspected_token_settles_nothing(self):
+        self.swap()
+        self.sup.container_token = "y" * 64
+        services.settle_ha_access(self.record(), self.list_view())
+        self.assertIsNotNone(self.record().pending_access)
+        self.backfill()
+        pending = self.record().pending_access
+        self.assertIsNotNone(pending)  # neither promoted nor put back on a guess
+        self.assertEqual(self.record().version, "2.0.0")
+
+    def test_the_backfill_reads_the_apps_own_status(self):
+        self.swap()
+        before = gets(self.sup)
+        self.backfill()
+        self.assertGreater(gets(self.sup), before)
+        self.assertIsNone(self.record().pending_access)
+
+    def test_a_list_view_settles_nothing_when_the_supervisor_cant_say_what_it_can_do(self):
+        self.swap()
+        view = self.list_view()
+        with mock.patch.object(supervisor, "inspects_containers", return_value=None):
+            services.settle_ha_access(self.record(), view)
+        self.assertIsNotNone(self.record().pending_access)
+
+    def test_an_old_supervisor_still_settles_from_its_view(self):
+        self.sup.evidence = False  # no inspection to ask for: the old path stands
+        supervisor.forget_capabilities()
+        self.swap()
+        services.settle_ha_access(self.record(), self.list_view())
+        self.assertIsNone(self.record().pending_access)
+
+
+class PendingSwapDeadlineTests(BoundBase):
+    """An HA call on the pending token settles at most once, inside the
+    RPC's one fence deadline."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(self.sup.release.set)
+        self.queued = []
+        later = mock.patch.object(services, "_run_later", self.queued.append)
+        later.start()
+        self.addCleanup(later.stop)
+        self.addCleanup(services._settling.discard, "hello")
+
+    def swap(self):
+        self.publish(v("1.0.0", KITCHEN))
+        services.install("hello")
+        self.publish(v("2.0.0", HALL), v("1.0.0", KITCHEN))
+        services.update_to("hello", approve=True)
+        self.new = token_for(self.record())
+        self.assertIsNotNone(self.record().pending_access)
+
+    def asks(self):
+        real, calls = supervisor.get_app_bounded, []
+
+        def timed(app_id, deadline=None):
+            t0 = time.monotonic()
+            try:
+                return real(app_id, deadline)
+            finally:
+                calls.append((deadline, time.monotonic() - t0))
+
+        return mock.patch.object(supervisor, "get_app_bounded", side_effect=timed), calls
+
+    def test_a_hung_supervisor_holds_a_pending_swap_call_at_most_the_deadline(self):
+        self.swap()
+        self.sup.hang = True
+        patch, calls = self.asks()
+        unbounded = []
+
+        def unbounded_ask(app_id, *a, **kw):
+            unbounded.append(app_id)
+            raise supervisor.SupervisorUnavailable("an unbounded ask on the write path")
+
+        with patch, mock.patch.object(supervisor, "get_app", side_effect=unbounded_ask):
+            for _ in range(5):
+                t0 = time.monotonic()
+                resp = self.light(self.new, "light.hall")
+                took = time.monotonic() - t0
+                self.assertNotEqual(resp.status_code, 200)  # no access before it settles
+                self.assertLess(took, 0.5 + 0.25, took)
+        self.assertEqual(len(calls), 5)  # one ask per RPC: no second settlement, no unbounded lease check
+        self.assertLessEqual(max(d for _, d in calls), 0.5)
+        self.assertEqual(unbounded, [])
+        self.assertIsNotNone(self.record().pending_access)
+        self.assertEqual(len(self.queued), 1)  # settled later, once
+
+    def test_after_settling_the_fence_shares_the_same_deadline(self):
+        self.swap()
+        patch, calls = self.asks()
+        with patch:
+            resp = self.light(self.new, "light.hall")
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertIsNone(self.record().pending_access)
+        self.assertGreaterEqual(len(calls), 2)  # the settlement, then the running check
+        self.assertEqual(len({d for d, _ in calls}), 1)  # one deadline for the RPC
+        self.assertLessEqual(sum(d for _, d in calls), supervisor.FENCE_DEADLINE + 0.05)
 
 
 # --- 4. every lookup on the write path is bounded -----------------------------------------
@@ -305,6 +439,38 @@ class GateRecoveryTests(TestCase):
         self.assertEqual(self.kinds(), ["refusals", "too_new"])
         HaShadowCount.objects.filter(eval_errors__gt=0).update(eval_errors=0, telemetry_gaps=1)
         self.assertEqual(self.kinds(), ["refusals", "too_new"])
+
+    def test_a_refusal_committing_during_the_gate_check_is_never_missed(self):
+        for n in range(14, 0, -1):
+            self.write(n)
+        self.assertTrue(ha_policy.gate(self.today)["ok"])
+        # A refusal is in flight as the check starts; it commits its count
+        # and drops its marker at each point of the check in turn.
+        for name in ("in_flight", "pending_gaps", "_shadow_rows"):
+            for when in ("before", "after"):
+                with self.subTest(at=name, when=when):
+                    HaShadowCount.objects.filter(day=self.today).delete()
+                    marker = ha_policy.begin(self.app)
+                    real = getattr(ha_policy, name)
+
+                    def refusal_commits():
+                        ha_policy.record(self.app, kind="scoped", instance="ha", domain="switch",
+                                         service="turn_on", targets=("switch.b",), would_refuse=True,
+                                         reason="not_granted", ok=False, marker=marker)
+
+                    def hooked(*a, _real=real, _when=when, **kw):
+                        if _when == "before":
+                            refusal_commits()
+                        out = _real(*a, **kw)
+                        if _when == "after":
+                            refusal_commits()
+                        return out
+
+                    with mock.patch.object(ha_policy, name, side_effect=hooked):
+                        g = ha_policy.gate(self.today)
+                    self.assertFalse(g["ok"], g)
+                    self.assertTrue({"refusals", "in_flight"} & {p["kind"] for p in g["problems"]}, g)
+                    self.assertFalse(marker.path.exists())  # it did commit and drop its marker
 
     def test_a_build_change_before_the_manifest_refresh_resets_the_evidence(self):
         self.write(9)

@@ -239,6 +239,17 @@ def _probe(fresh):
     return state, body
 
 
+def inspects_containers():
+    """True when the supervisor reports container evidence (``running``,
+    ``container_image``, ``container_token_id`` from one inspection) on
+    GET /apps/<id>; False when it answered without the flag (too old); None
+    when it can't be asked."""
+    state, body = _probe(False)
+    if state == UNKNOWN or not isinstance(body, dict):
+        return None
+    return body.get("container_evidence") is True
+
+
 def forget_capabilities():
     global _caps
     with _caps_lock:
