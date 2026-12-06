@@ -233,6 +233,33 @@ class TemplateClassTests(HaScreens):
                 bad += [f"{f.name}: {c}" for c in plain.split() if c in utility]
         self.assertEqual(bad, [])
 
+    def test_a_padded_block_class_on_an_inline_tag_is_made_a_block(self):
+        # The Apps page's "Limits ... are off" note is an <a class="hst-note">: inline,
+        # so its padding overlapped the next card and its margin did nothing. Any
+        # shared class with vertical padding and no display rule, used on <a> or
+        # <span>, needs an "a.<class>"/"span.<class>" rule that sets display.
+        import pathlib
+
+        root = pathlib.Path(__file__).parent / "templates" / "hub_settings"
+        css = "\n".join(f.read_text(encoding="utf-8") for f in root.glob("*.html"))
+        padded = set()
+        for m in re.finditer(r"(?m)^\s*\.([a-z][\w-]*)\s*\{([^}]*)\}", css):
+            if "padding" in m.group(2) and "display" not in m.group(2):
+                padded.add(m.group(1))
+        self.assertIn("hst-note", padded)
+        bad = []
+        for f in sorted(root.glob("*.html")):
+            for m in re.finditer(r'<(a|span)\b([^>]*)>', f.read_text(encoding="utf-8")):
+                tag, attrs = m.group(1), m.group(2)
+                cls = re.search(r'\bclass="([^"]*)"', attrs)
+                if not cls or re.search(r'style="[^"]*display', attrs):
+                    continue
+                plain = re.sub(r"\{%.*?%\}|\{\{.*?\}\}", " ", cls.group(1)).split()
+                for c in plain:
+                    if c in padded and not re.search(rf"{tag}\.{re.escape(c)}(?![\w-])[^{{]*\{{[^}}]*display", css):
+                        bad.append(f"{f.name}: <{tag} class={c}>")
+        self.assertEqual(sorted(set(bad)), [])
+
 class AppsListTests(HaScreens):
     def apps(self):
         return self.client.get(reverse("hub_settings_apps")).content.decode()
@@ -323,3 +350,11 @@ class DescribeTests(HaScreens):
     def test_phrase_and_nouns(self):
         self.assertEqual(ha_access.phrase("switch", {"turn_on", "turn_off"}), "Can turn on and off")
         self.assertEqual(ha_access.noun("switch"), "switches")
+
+    def test_the_permissions_summary_never_says_zero_things(self):
+        from .apps_views import _short
+
+        self.assertEqual(_short([KITCHEN], ha_count=0), "Controls nothing in Home Assistant yet")
+        self.assertEqual(_short([KITCHEN], ha_count=1), "Controls 1 thing in Home Assistant")
+        self.assertEqual(_short([KITCHEN], ha_count=3), "Controls 3 things in Home Assistant")
+        self.assertEqual(_short([KITCHEN]), "Controls things in Home Assistant")

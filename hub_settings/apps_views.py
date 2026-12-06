@@ -145,7 +145,8 @@ def _short(permissions, ha_count=None):
     for p in permissions:
         d = describe(p)
         if p.startswith("ha.call:") and d["title"] == "Control Home Assistant":
-            text = (f"Controls {ha_count} thing{'s' if ha_count != 1 else ''} in Home Assistant"
+            text = ("Controls nothing in Home Assistant yet" if ha_count == 0
+                    else f"Controls {ha_count} thing{'s' if ha_count != 1 else ''} in Home Assistant"
                     if ha_count is not None else "Controls things in Home Assistant")
         else:
             text = d["title"] + (f" ({d['detail']})" if d["detail"] else "")

@@ -108,6 +108,9 @@
     }
     .hst-reset:hover { color: var(--acc2); }
     .hst-note { padding: 12px 18px; border-radius: 14px; margin-bottom: 16px; font-size: 14.5px; }
+/* A note can be a link (e.g. "Limits ... are off" on Apps): as an inline <a>
+   its padding overlapped the next card and its margin did nothing. */
+a.hst-note { display: block; text-decoration: none; }
     .hst-note.ok { background: rgba(127,216,164,.10); color: var(--ok); }
     .hst-note.bad { background: rgba(255,154,154,.10); color: var(--red); }
     /* Done, but not all of it, or not known: amber. Red is only for "not done". */
