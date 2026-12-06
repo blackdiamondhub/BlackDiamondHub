@@ -418,8 +418,14 @@ def put_app(app_id, *, version, token, slot, network, allow_lan=False, time_zone
         return request("PUT", f"/apps/{app_id}", json=legacy)
 
 
-def get_app(app_id):
-    return request("GET", f"/apps/{app_id}")
+def get_app(app_id, timeout=TIMEOUT):
+    return request("GET", f"/apps/{app_id}", timeout=timeout)
+
+
+def within(seconds):
+    """:data:`TIMEOUT`, cut down so a request gives up within ``seconds`` (a wait's time left)."""
+    seconds = max(0.001, float(seconds))
+    return httpx.Timeout(min(TIMEOUT.read, seconds), connect=min(TIMEOUT.connect, seconds))
 
 
 # --- hub operations: what became of a request whose reply was lost (hub M2) -----

@@ -384,25 +384,47 @@ def wait_installed(app_id, timeout=INSTALL_TIMEOUT, target=None):
     A supervisor that can't tell the app's state right now (503 ``app_state_unknown``, e.g. its Docker
     inspections are backed up) or can't be reached (restarting: not sent, no reply) is asked again with
     backoff until the deadline (:func:`_wait_transient`): only a definitive answer (failed, another
-    build) or the deadline ends the wait. Any other error is raised at once."""
+    build) or the deadline ends the wait. Any other error is raised at once.
+
+    The deadline bounds the whole wait: no request starts after it, each request's timeout and each
+    sleep are cut to the time left, and an answer that arrives after it is not taken (not even
+    "installed")."""
     deadline = time.monotonic() + timeout
     backoff = UNKNOWN_BACKOFF[0]
+    last = None  # the last thing the supervisor said: a view, or a transient error
+
+    def expired():
+        if isinstance(last, supervisor.SupervisorError):
+            return ServiceError(f"{app_id}: the supervisor couldn't say how the install went "
+                                f"within {int(timeout)}s: {last}")
+        if last is not None:
+            return ServiceError(f"{app_id} is still {last.get('status')} after {int(timeout)}s")
+        return ServiceError(f"{app_id}: no answer from the supervisor within {int(timeout)}s")
+
     while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise expired()
         try:
-            view = supervisor.get_app(app_id)
+            view = supervisor.get_app(app_id, timeout=supervisor.within(left))
         except supervisor.SupervisorError as exc:
             if not _wait_transient(exc):
                 raise
+            last = exc
             left = deadline - time.monotonic()
             if left <= 0:
-                raise ServiceError(f"{app_id}: the supervisor couldn't say how the install went "
-                                   f"within {int(timeout)}s: {exc}") from exc
+                raise expired() from exc
             log.info("%s: install state unknown for now (%s); asking again in %.1fs", app_id, exc,
                      min(backoff, left))
             leases.beat()
             sleep(min(backoff, left))
             backoff = min(backoff * 2, UNKNOWN_BACKOFF[1])
             continue
+        if time.monotonic() > deadline:
+            # Too late to count, whatever it says: the caller's budget is spent.
+            raise ServiceError(f"{app_id}: the supervisor's answer ({view.get('status')}) came after "
+                               f"the {int(timeout)}s deadline")
+        last = view
         backoff = UNKNOWN_BACKOFF[0]
         if view.get("status") == "installed":
             if target is None or view.get("image") == target:
@@ -413,10 +435,11 @@ def wait_installed(app_id, timeout=INSTALL_TIMEOUT, target=None):
             if target is not None:
                 raise _build_failed(app_id, view, target)
             raise InstallFailed(f"{app_id} install failed: {view.get('error') or 'unknown error'}")
-        if time.monotonic() >= deadline:
-            raise ServiceError(f"{app_id} is still {view.get('status')} after {int(timeout)}s")
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise expired()
         leases.beat()
-        sleep(POLL)
+        sleep(min(POLL, left))
 
 
 def _build_failed(app_id, view, target):
