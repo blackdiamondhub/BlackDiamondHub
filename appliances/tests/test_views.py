@@ -144,6 +144,32 @@ class PagesTests(TestCase):
         self.assertContains(r, "Nothing has changed.", status_code=409)
         self.assertFalse(Appliance.objects.exists())
 
+    def test_a_stale_add_page_after_an_uninstall_or_an_update_says_why(self):
+        """The page was shown, then the connector was uninstalled or lost the type: the answer says so
+        (not a 404, nor an error on a type picker the page no longer shows), and nothing is added."""
+        from broker.models import AppInstall
+
+        form = {"name": "Water heater", "type": "water_heater/1"}
+        row = AppInstall.objects.get(app_id="econet")
+        row.manifest = dict(row.manifest, appliance_types=[])
+        row.save(update_fields=["manifest"])
+        r = self.client.post(reverse("appliances_new", args=["econet"]), form)
+        self.assertContains(r, "EcoNet can&#x27;t read a water heater now. Nothing has changed.", status_code=400)
+        self.assertNotContains(r, "Pick a type this connector reads.", status_code=400)
+        AppInstall.objects.filter(app_id="econet").delete()
+        with mock.patch("broker.catalog.snapshot", return_value={"apps": {"econet": {"name": "EcoNet"}}}):
+            r = self.client.post(reverse("appliances_new", args=["econet"]), form)
+            self.assertRedirects(r, reverse("appliances_connectors"), fetch_redirect_response=False)
+            self.assertContains(self.client.get(reverse("appliances_connectors")),
+                                "EcoNet isn't installed any more. Nothing has changed.")
+        # An id the hub doesn't know: its text from the URL is never shown.
+        r = self.client.post(reverse("appliances_new", args=["Injected_Text"]), form)
+        self.assertRedirects(r, reverse("appliances_connectors"), fetch_redirect_response=False)
+        page = self.client.get(reverse("appliances_connectors"))
+        self.assertContains(page, "That connector isn't installed any more. Nothing has changed.")
+        self.assertNotContains(page, "Injected")
+        self.assertFalse(Appliance.objects.exists())
+
     def test_create_appliance_needs_a_real_connector(self):
         from appliances import bindings
 

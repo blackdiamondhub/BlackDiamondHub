@@ -248,6 +248,14 @@ def _types(install):
     return [t for t in (install.manifest or {}).get("appliance_types") or () if isinstance(t, str)]
 
 
+def _known_type(type_id):
+    try:
+        ap.get_type(type_id)
+    except ValueError:
+        return False
+    return True
+
+
 def _type_title(type_id):
     try:
         return ap.get_type(type_id).title
@@ -371,7 +379,13 @@ def _key_from(name):
 def appliance_new(request, app_id):
     from . import bindings
 
-    install = get_object_or_404(AppInstall, app_id=app_id)
+    install = AppInstall.objects.filter(app_id=app_id).first()
+    if install is None:  # uninstalled since the page was shown: a note, not a 404
+        from broker import names
+
+        # Only a name the hub knows (its catalog), never text from the URL.
+        _flash(request, gone=names._clean(names._catalog_app(app_id, None).get("name")) or "That connector")
+        return redirect(reverse("appliances_connectors"))
     if (install.manifest or {}).get("kind") != "connector":
         raise Http404("not a connector")
     name = request.POST.get("name", "").strip()
@@ -390,7 +404,13 @@ def appliance_new(request, app_id):
         except bindings.KeyTaken as exc:
             errors["key"] = str(exc)
     if type_id not in _types(install):
-        errors["type"] = "Pick a type this connector reads."
+        if type_id and _known_type(type_id):
+            # A type it read when the page was shown: an update dropped it, and with it maybe the
+            # picker, so the note goes above the form.
+            errors["form"] = (f"{_install_name(install)} can't read a {_type_title(type_id).lower()} now. "
+                              "Nothing has changed.")
+        else:
+            errors["type"] = "Pick a type this connector reads."
     status = 400
     if not errors:
         from broker import leases
