@@ -421,7 +421,8 @@ class DisplaysStatusTests(RpcTestCase):
         self.app.granted_permissions = self.app.requested_permissions = [g.DISPLAYS_READ]
         save_all(self.app)
         result = self.ok("displays.status")
-        self.assertEqual(set(result), {"ready_since", "now", "clients"})
+        self.assertEqual(set(result), {"ready_since", "now", "clients", "screens"})
+        self.assertEqual(result["screens"], [])
         [client] = result["clients"]
         self.assertEqual(set(client), {"ip", "last_seen", "age_seconds"})
         self.assertEqual(client["ip"], "192.168.1.99")
@@ -429,6 +430,37 @@ class DisplaysStatusTests(RpcTestCase):
         self.assertNotIn("secret", json.dumps(result))
         self.assertNotIn("Mozilla", json.dumps(result))
         self.assertLessEqual(result["ready_since"], result["now"])
+
+    def test_screens_carry_only_signed_samples_by_screen_id(self):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from wallscreens import render
+        from wallscreens.models import RenderSample, WallScreen
+        from wallscreens.tests.test_render import sample
+
+        quiet = WallScreen.objects.create(name="Hall", secret_hash="0" * 64, last_ip="192.168.1.98")
+        wall = WallScreen.objects.create(name="Kitchen", secret_hash="0" * 64, last_ip="192.168.1.99")
+        now = timezone.now()
+        for seq in (1, 2):
+            RenderSample.objects.create(screen=wall, boot_id=sample()["boot_id"], seq=seq, received_at=now,
+                                        observed_at=now - timedelta(seconds=seq),
+                                        data=sample(seq=seq, fault_lines=seq))
+        self.app.granted_permissions = self.app.requested_permissions = [g.DISPLAYS_READ]
+        save_all(self.app)
+        result = self.ok("displays.status")
+        by_name = {s["name"]: s for s in result["screens"]}
+        self.assertEqual(set(by_name), {"Hall", "Kitchen"})
+        self.assertIsNone(by_name["Hall"]["render"])
+        self.assertEqual(by_name["Hall"]["id"], quiet.public_id)
+        kitchen = by_name["Kitchen"]
+        self.assertEqual(kitchen["id"], wall.public_id)
+        self.assertEqual(set(kitchen), {"id", "name", "render"})  # no IP: apps bind by screen id
+        self.assertEqual(set(kitchen["render"]), {"observed_at", "received_at", "data"})
+        self.assertEqual(set(kitchen["render"]["data"]), set(render.SCHEMA))
+        self.assertEqual(kitchen["render"]["data"]["seq"], 2)
+        self.assertNotIn("192.168.1.99", json.dumps(result["screens"]))
 
 
 class StaysCurrentTests(RpcTestCase):

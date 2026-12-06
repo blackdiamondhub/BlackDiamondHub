@@ -739,15 +739,27 @@ def hub_brand(install, grants, payload):
 
 
 def displays_status(install, grants, payload):
-    """Last heartbeat per client IP. Only IPs and times: no paths or user agents."""
+    """Last heartbeat per client IP, and each wall screen's newest signed render
+    sample (keyed by screen id, never joined by IP). Only IPs, times and the
+    v1 render fields: no paths or user agents."""
     from django.utils import timezone
 
     from display.apps import DisplayConfig
     from display.models import Heartbeat
+    from wallscreens import render
+    from wallscreens.models import WallScreen
 
     _require(grants, g.DISPLAYS_READ)
     now = timezone.now()
     ready = DisplayConfig.ready_since or now
+    newest = render.latest()
+
+    def sample(row):
+        if row is None:
+            return None
+        return {"observed_at": row.observed_at.isoformat(), "received_at": row.received_at.isoformat(),
+                "data": {k: row.data.get(k) for k in render.SCHEMA}}
+
     return {
         "ready_since": ready.isoformat(),
         "now": now.isoformat(),
@@ -755,6 +767,10 @@ def displays_status(install, grants, payload):
             {"ip": ip, "last_seen": seen.isoformat(),
              "age_seconds": max(0, int((now - seen).total_seconds()))}
             for ip, seen in Heartbeat.objects.order_by("ip").values_list("ip", "last_seen")
+        ],
+        "screens": [
+            {"id": public_id, "name": name, "render": sample(newest.get(pk))}
+            for pk, public_id, name in WallScreen.objects.order_by("name", "id").values_list("pk", "public_id", "name")
         ],
     }
 
