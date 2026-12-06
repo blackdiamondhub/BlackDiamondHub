@@ -1,9 +1,11 @@
-"""The Talks to card, the Apps-list marker, Looks fine / Undo, the MCP switch and the waker jobs."""
+"""The Talks to card, the Apps-list marker, Looks fine / Undo, the reports switch, the MCP report and
+the waker jobs."""
 import re
 from datetime import timedelta
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
+from django.db import DatabaseError
 from django.core.cache import cache
 from django.test import TestCase, override_settings
 from django.urls import reverse
@@ -15,7 +17,8 @@ from broker.tests.base import reset_broker
 from broker.tests.test_supervisor import SUPERVISOR, CatalogTestCase, SupervisorMixin, catalog_data, version
 from egress import baseline, ingest, jobs, notices, report
 from egress.models import (
-    NEW, REVIEWED, EgressCount, EgressDomain, EgressHost, EgressMismatchClear, EgressNotice, EgressState,
+    NEW, REVIEWED, EgressCount, EgressDomain, EgressHost, EgressMismatchClear, EgressNotice, EgressPurge,
+    EgressState,
     GatewayReport,
 )
 from hub_mcp.tests.base import McpTestCase
@@ -186,10 +189,88 @@ class CardTests(CardTestCase):
         self.assertContains(page, "Connection reports are turned off on this hub")
         self.assertPlain(page)
 
-    def test_unsupported_app_manager(self):
-        with gateway(answer=None) as fetch:
-            fetch.side_effect = lambda: None
+    def test_unsupported_only_when_the_app_manager_says_so(self):
+        from broker import supervisor
+
+        with gateway(error=supervisor.NotFound("no /gateway")):
             self.assertEqual(self.card()["state"], "unsupported")
+            self.assertContains(self.manage(), "listed on this hub yet.")
+        for error in (supervisor.SupervisorUnavailable("asleep"), supervisor.SupervisorNoReply("slow"),
+                      supervisor.Invalid("odd")):
+            with self.subTest(error=type(error).__name__), gateway(error=error):
+                self.assertEqual(self.card()["state"], "unavailable")
+                self.assertContains(self.manage(), "listed right now.")
+        with gateway() as fetch:
+            fetch.side_effect = lambda: None  # an answer that isn't a gateway description
+            self.assertEqual(self.card()["state"], "unavailable")
+        with gateway():
+            self.assertEqual(self.card()["state"], "outbound")
+
+    def test_the_card_uses_the_network_the_app_runs_with(self):
+        record = AppInstall.objects.get(app_id="hello")
+        for net, approved, allow_lan, want in (("", "outbound", False, "outbound"),
+                                               ("", "lan", False, "outbound"),
+                                               ("", "lan", True, "lan"),
+                                               ("none", "outbound", False, "none"),
+                                               ("lan", "outbound", False, "lan")):
+            with self.subTest(net=net, approved=approved, allow_lan=allow_lan):
+                record.network, record.approved_network, record.allow_lan = net, approved, allow_lan
+                record.manifest = {**(record.manifest or {}), "network": "lan"}
+                record.save(update_fields=["network", "approved_network", "allow_lan", "manifest"])
+                self.assertEqual(report.effective_network(record), want)
+                self.assertEqual(self.manage().context["talks"]["network"], want)
+
+    def _queries(self, **kw):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        with CaptureQueriesContext(connection) as q:
+            out = self.card(**kw)
+        return len(q.captured_queries), out
+
+    def test_reads_are_bounded(self):
+        # The same number of queries for 5 domains or 105: rows are grouped
+        # in the database, never all loaded into Python.
+        self.report(*({"host": f"h{j}.d{i}.example", "sni": f"h{j}.d{i}.example"} for i in range(5)
+                      for j in range(2)))
+        few, _ = self._queries()
+        self.report(*({"host": f"h{j}.e{i}.example", "sni": f"h{j}.e{i}.example"} for i in range(100)
+                      for j in range(2)))
+        many, c = self._queries()
+        self.assertEqual(many, few)
+        self.assertEqual((len(c["rows"]), c["total"]), (report.PAGE, 105))
+        every, c = self._queries(show_all=True)
+        self.assertEqual(every, few)
+        self.assertEqual(len(c["rows"]), 105)
+        with patch.object(report, "DOMAINS_MAX", 50):
+            c = self.card(show_all=True)
+        self.assertEqual((len(c["rows"]), c["more"], c["capped"]), (50, 55, True))
+
+    def test_names_are_capped_per_domain(self):
+        now = int(timezone.now().timestamp())
+        self.report(*({"host": f"n{i:02d}.bigcdn.net", "sni": f"n{i:02d}.bigcdn.net", "first": now - 200,
+                       "last": now - 100 + i} for i in range(60)))
+        r = self.card()["rows"][0]
+        self.assertEqual(len(r["names"]), report.NAMES_SHOWN)
+        self.assertEqual((len(r["rest"]), r["more"], r["hidden"]), (47, 47, 10))
+        page = self.manage().content.decode()
+        self.assertIn('aria-label="Show 47 more names for bigcdn.net"', page)
+        self.assertIn('data-open-label="Show fewer names for bigcdn.net"', page)
+        self.assertIn(">+ 47 more</button>", page)
+
+    def test_times_use_the_hub_zone(self):
+        from zoneinfo import ZoneInfo
+
+        when = timezone.now().replace(month=12, day=6, hour=19, minute=40, second=0, microsecond=0)
+        for tz, note, clock in ((ZoneInfo("America/Los_Angeles"), "Times are PST (UTC-8).", "11:40 AM"),
+                                (ZoneInfo("Etc/GMT+7"), "Times are UTC-7.", "12:40 PM"),
+                                (ZoneInfo("America/Phoenix"), "Times are MST (UTC-7).", "12:40 PM")):
+            with self.subTest(tz=str(tz)):
+                self.assertEqual(report.tz_note(when, tz), note)
+                self.assertEqual(report.when(when, when, tz), "Today, " + clock)
+                self.assertEqual(report.when(when - timedelta(days=1), when, tz), "Yesterday, " + clock)
+                self.assertEqual(report.since_when(when - timedelta(days=1), when, tz), "Yesterday, " + clock)
+                self.assertEqual(report.since_when(when, when, tz), clock)
 
     def test_word_scan_on_every_state(self):
         baseline.apply({"hello": frozenset({"openweathermap.org"})})
@@ -323,15 +404,23 @@ class JobTests(TestCase):
         self.assertTrue(EgressMismatchClear.objects.exists())
         self.assertFalse(EgressCount.objects.filter(scope__startswith="app:").exists())
 
-    def test_dns_verdict_moves_the_notice(self):
-        with gateway(answer=info(dns_isolation={"state": "ok", "effective": "leak", "layers": {"x": "leak"}})):
+    def test_dns_verdict_reads_state_only(self):
+        # The S2 shape: ``state`` is the verdict; ``effective`` lists the
+        # layers apps run with, and ``layers`` are diagnostics.
+        def iso(state, layers):
+            return info(dns_isolation={"state": state, "detail": "", "effective": ["hardened"],
+                                       "layers": layers, "subjects": ["none"], "checked": 1, "seconds": 2})
+
+        with gateway(answer=iso("leak", {"hardened": "leak", "docker": "ok"})):
             self.assertEqual(jobs.check_dns(), "leak")
         self.assertTrue(EgressNotice.objects.filter(kind="dns_leak", acked_at__isnull=True).exists())
-        with gateway(answer=info(dns_isolation={"state": "ok", "effective": "ok"})):
+        # A diagnostic layer leaking doesn't decide it: apps don't run with it.
+        with gateway(answer=iso("ok", {"hardened": "ok", "docker": "leak"})):
             self.assertEqual(jobs.check_dns(), "ok")
         self.assertFalse(EgressNotice.objects.filter(kind="dns_leak", acked_at__isnull=True).exists())
-        with gateway(answer=info(dns_isolation={"effective": "weird"})):
-            self.assertEqual(jobs.check_dns(), "unknown")
+        for odd in ({"effective": "leak"}, {"state": "weird"}, {"state": ["leak"]}, "leak", None):
+            with self.subTest(odd=odd), gateway(answer=info(dns_isolation=odd)):
+                self.assertEqual(jobs.check_dns(), "unknown")
         self.assertEqual(jobs.dns_verdict(None), "unknown")
 
     def test_no_answer_keeps_the_last_state(self):
@@ -354,27 +443,137 @@ class JobTests(TestCase):
         reset_broker()
         self.addCleanup(reset_broker)
         ingest.ingest(envelope([row()]))
-        with patch("egress.jobs.purge_app") as purge, \
-                patch("broker.supervisor.delete_app", return_value={"deleted": True, "purged_data": True}):
-            services._uninstall("weather", None, True)
+        with patch("broker.supervisor.delete_app", return_value={"deleted": True, "purged_data": True}):
             services._uninstall("weather", None, False)
-        purge.assert_called_once_with("weather")
+            self.assertTrue(EgressHost.objects.exists())
+            services._uninstall("weather", None, True)
+        self.assertFalse(EgressHost.objects.exists())
+        self.assertTrue(EgressPurge.objects.get(app_id="weather").done)
+
+    def test_a_failed_purge_is_retried_and_late_rows_stay_out(self):
+        reset_broker()
+        self.addCleanup(reset_broker)
+        ingest.ingest(envelope([row()]))
+        with patch("broker.supervisor.delete_app", return_value={"deleted": True, "purged_data": True}), \
+                patch.object(jobs, "_purge_rows", side_effect=DatabaseError("down")):
+            services._uninstall("weather", None, True)
+        purge = EgressPurge.objects.get(app_id="weather")
+        self.assertEqual((purge.done, purge.attempts), (False, 1))
+        self.assertTrue(EgressHost.objects.exists())  # not gone yet...
+        # ...and a resend from before the delete is dropped all the same.
+        ingest.ingest(envelope([row(host="late.example.org", sni="late.example.org")]))
+        self.assertFalse(EgressHost.objects.filter(host="late.example.org").exists())
+        self.assertEqual(jobs.tick()["purge"], 1)
+        self.assertFalse(EgressHost.objects.exists())
+        self.assertTrue(EgressPurge.objects.get(app_id="weather").done)
+        # Rows after the delete are the app's new life.
+        later = int((timezone.now() + timedelta(seconds=2)).timestamp())
+        ingest.ingest(envelope([row(host="new.example.org", sni="new.example.org", first=later, last=later)]))
+        self.assertTrue(EgressHost.objects.filter(host="new.example.org").exists())
+        # The tombstone is kept 90 days, then pruned.
+        EgressPurge.objects.update(purged_at=timezone.now() - timedelta(days=91))
+        jobs.prune()
+        self.assertFalse(EgressPurge.objects.exists())
+
+    def test_an_uninstall_that_fails_owes_no_delete(self):
+        reset_broker()
+        self.addCleanup(reset_broker)
+        ingest.ingest(envelope([row()]))
+        with patch("broker.supervisor.delete_app", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                services._uninstall("weather", None, True)
+        self.assertFalse(EgressPurge.objects.exists())
+        self.assertTrue(EgressHost.objects.exists())
+
+    def test_no_tombstone_means_nothing_is_uninstalled(self):
+        reset_broker()
+        self.addCleanup(reset_broker)
+        with patch("egress.jobs.mark_purge", side_effect=DatabaseError("db")), \
+                patch("broker.supervisor.delete_app") as delete:
+            with self.assertRaises(services.ServiceError):
+                services._uninstall("weather", None, True)
+        delete.assert_not_called()
 
 
-class McpSwitchTests(McpTestCase):
-    def test_read_and_switch(self):
-        payload, is_error = self.tool("connection_reports", token=self.admin_token)
+class McpReportTests(McpTestCase):
+    def test_read_only_report_under_the_read_scope(self):
+        ingest.ingest(envelope([row(app="hello", host="api.openweathermap.org", sni="api.openweathermap.org")]))
+        payload, is_error = self.tool("connection_report", {"days": 7})
         self.assertFalse(is_error, payload)
-        self.assertEqual(payload["reporting"], "on")
-        payload, is_error = self.tool("connection_reports", {"set": "off"}, token=self.admin_token)
-        self.assertFalse(is_error, payload)
-        st = EgressState.get()
-        self.assertEqual((st.reporting, st.reporting_by), (False, "(mcp)"))
-        payload, _ = self.tool("connection_reports", {"set": "on"}, token=self.admin_token)
-        self.assertEqual(payload["reporting"], "on")
+        self.assertEqual((payload["reporting"], payload["days"]), ("on", 7))
 
-    def test_read_token_cannot_switch(self):
-        resp = self.call(__import__("hub_mcp.tests.base", fromlist=["rpc"]).rpc(
-            "tools/call", {"name": "connection_reports", "arguments": {"set": "off"}}))
+    def test_no_switch_over_mcp(self):
+        from hub_mcp import registry, tokens
+
+        self.assertIsNone(registry.get("connection_reports"))
+        tool = registry.get("connection_report")
+        self.assertTrue(tool.read_only)
+        self.assertEqual(tool.scope, tokens.SUPPORT_READ)
+        self.tool("connection_report", {"set": "off"}, token=self.admin_token)
         self.assertTrue(EgressState.get().reporting)
-        self.assertIn(resp.status, (200, 403))
+
+
+@override_settings(**SUPERVISOR)
+class SwitchTests(CardMixin, TestCase):
+    def switch(self, on, json=False):
+        headers = {"HTTP_ACCEPT": "application/json"} if json else {}
+        return self.client.post(reverse("hub_settings_egress_reporting"), {"on": "1" if on else "0"}, **headers)
+
+    def test_admin_turns_reports_off_and_on_in_settings(self):
+        page = self.client.get(reverse("hub_settings_apps"))
+        self.assertContains(page, 'id="connection-reports"')
+        self.assertContains(page, "Keep connection reports")
+        resp = self.switch(False)
+        self.assertRedirects(resp, reverse("hub_settings_apps") + "#connection-reports",
+                             fetch_redirect_response=False)
+        st = EgressState.get()
+        self.assertEqual((st.reporting, st.reporting_by), (False, "stefan"))
+        page = self.client.get(reverse("hub_settings_apps"))
+        self.assertContains(page, "Connection reports are off.")
+        self.assertNotContains(page, 'id="ap-reports" checked')
+        self.assertEqual(ingest.ingest(envelope([row(app="hello")]))["pause"], ingest.PAUSE)
+        self.assertFalse(EgressHost.objects.exists())
+        self.assertTrue(self.switch(True, json=True).json()["on"])
+        self.assertTrue(EgressState.get().reporting)
+
+    def test_guests_cannot_switch(self):
+        guest = get_user_model().objects.create_user("guest", password="pw")
+        self.client.force_login(guest)
+        self.assertNotEqual(self.switch(False).status_code, 200)
+        self.assertTrue(EgressState.get().reporting)
+        self.client.force_login(self.admin)
+        self.assertNotEqual(self.client.get(reverse("hub_settings_egress_reporting")).status_code, 200)
+
+    def test_the_marks_clear_at_once(self):
+        baseline.apply({"hello": frozenset({"openweathermap.org"})})
+        self.report({"host": "tracker.example.net", "sni": "tracker.example.net"})
+        self.assertContains(self.client.get(reverse("hub_settings_apps")), "Check what it talks to")
+        self.switch(False)
+        self.assertNotContains(self.client.get(reverse("hub_settings_apps")), "Check what it talks to")
+
+
+class CheckNoteTests(CardTestCase):
+    def setUp(self):
+        super().setUp()
+        baseline.apply({"hello": frozenset({"openweathermap.org"})})
+        self.report({"host": "tracker.example.net", "sni": "tracker.example.net"},
+                    {"host": "ads.example.org", "sni": "ads.example.org"})
+
+    def fine(self, domain):
+        return self.client.post(reverse("hub_settings_app_egress_fine", args=["hello"]), {"domain": domain},
+                                HTTP_ACCEPT="application/json").json()
+
+    def test_the_count_comes_back_with_each_action(self):
+        page = self.manage().content.decode()
+        self.assertIn("Hello has 2 things to check in Talks to.", page)
+        self.assertIn("Check them \u203a</a>", page)
+        first = self.fine("example.net")
+        self.assertEqual(first["check"], 1)
+        self.assertIn("Hello contacted example.org for the first time", first["check_note"])
+        self.assertIn("Check it \u203a</a>", self.manage().content.decode())
+        last = self.fine("example.org")
+        self.assertEqual((last["check"], last["check_note"]), (0, ""))
+        self.assertNotIn('id="tt-check"', self.manage().content.decode())
+        undone = self.client.post(reverse("hub_settings_app_egress_undo", args=["hello"]), {"undo": last["undo"]},
+                                  HTTP_ACCEPT="application/json").json()
+        self.assertEqual(undone["check"], 1)

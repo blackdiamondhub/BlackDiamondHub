@@ -2,7 +2,15 @@
 <style>
 #talks-to { scroll-margin-top: 80px; }
 .tt-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 0 22px 8px; }
-.tt-top .ap-tabs { margin: 0; flex-wrap: wrap; }
+/* Three equal chips; they share the band evenly and never wrap one chip onto its own line. */
+.tt-top .ap-tabs { margin: 0; flex: 1 1 300px; max-width: 372px; flex-wrap: nowrap; }
+.tt-top .ap-tabs a { flex: 1 1 0; min-width: 0; justify-content: center; text-align: center; padding: 0 8px; white-space: nowrap; }
+/* A neutral note: slate tint, normal text colour (rule 40). */
+.hst-note.tt-info { background: rgba(71,85,105,.30); color: var(--fg); }
+.hst-note.tt-info > i { color: var(--mut); margin-right: 4px; }
+/* The top-of-page note's link: accent, no underline, 48 px tall. */
+.hst-note a.tt-check-link { display: inline-flex; align-items: center; min-height: 48px; margin: -14px 0; padding: 0 4px; color: var(--acc2); text-decoration: none; white-space: nowrap; }
+.hst-note a.tt-check-link:hover { text-decoration: none; color: var(--fg); }
 .tt-fresh { margin-left: auto; color: var(--mut); font-size: 14px; white-space: nowrap; }
 .tt-fresh.stale { color: #fcd34d; }
 .tt-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 16px; padding: 14px 22px; border-top: 1px solid var(--line); align-items: start; }
@@ -17,6 +25,7 @@
 .tt-line { color: var(--fg); font-size: 14px; line-height: 1.45; margin-top: 4px; }
 .tt-facts { color: var(--mut); font-size: 13.5px; line-height: 1.45; margin-top: 4px; }
 .tt-facts span { white-space: nowrap; }
+.tt-facts .fact { display: inline-block; }
 .tt-act { grid-column: 2; grid-row: 1 / span 3; align-self: center; }
 .tt-act .hst-btn { min-height: 48px; white-space: nowrap; }
 .tt-act .hst-btn.done { visibility: hidden; }
@@ -32,7 +41,7 @@
 .tt-dc { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) auto; gap: 4px 16px; padding: 10px 22px 10px 46px; border-top: 1px solid var(--line); font-size: 14px; }
 .tt-dc .why { color: var(--fg); }
 .tt-dc .n { color: var(--mut); white-space: nowrap; }
-.tt-empty { padding: 6px 22px 14px; color: var(--mut); font-size: 14.5px; }
+.tt-empty { margin: 4px 22px 12px; }
 .tt-card-note { margin: 4px 22px 12px; }
 .tt-foot { padding: 12px 22px 4px; border-top: 1px solid var(--line); color: var(--mut); font-size: 13.5px; line-height: 1.5; }
 .tt-foot p { margin: 0 0 4px; }
@@ -46,8 +55,7 @@
     .tt-row .l1 { flex-direction: column; align-items: flex-start; }
     .tt-act { grid-column: 1; grid-row: auto; order: 99; margin-top: 8px; }
   .tt-act:has(.done) { display: none; }
-    .tt-top .ap-tabs { flex-wrap: nowrap; width: 100%; }
-    .tt-top .ap-tabs a { flex: 1 1 0; min-width: 0; padding-left: 8px; padding-right: 8px; justify-content: center; text-align: center; white-space: nowrap; }
+    .tt-top .ap-tabs { flex-basis: 100%; max-width: none; }
     .tt-act .hst-btn { width: 100%; }
     .tt-facts .sep1 { display: block; height: 0; overflow: hidden; }
     .tt-dc { grid-template-columns: minmax(0, 1fr); padding-left: 22px; }
@@ -58,20 +66,22 @@
     {% if talks.state == 'error' %}
     <div class="hst-note bad tt-card-note" role="status">Couldn't load connections. Reload the page to try again.</div>
     {% elif talks.state == 'lan' %}
-    <p class="tt-empty">Not listed. {{ talks.app }} has local network access, so its connections go straight out and the hub can't list them.</p>
+    <div class="hst-note tt-info tt-empty" role="note"><i class="fas fa-circle-info" aria-hidden="true"></i> Not listed. {{ talks.app }} has local network access, so its connections go straight out and the hub can't list them.</div>
+    {% elif talks.state == 'unavailable' %}
+    <div class="hst-note tt-info tt-empty" role="note"><i class="fas fa-circle-info" aria-hidden="true"></i> Connections can't be listed right now. Reload the page in a few minutes.</div>
     {% elif talks.state == 'unsupported' %}
-    <p class="tt-empty">Connections can't be listed on this hub yet.</p>
+    <div class="hst-note tt-info tt-empty" role="note"><i class="fas fa-circle-info" aria-hidden="true"></i> Connections can't be listed on this hub yet.</div>
     {% else %}
-    {% if not talks.reporting %}<div class="hst-note tt-card-note" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> Connection reports are turned off on this hub. What's below is from before.</div>{% endif %}
-    {% if talks.state == 'none' %}<p class="tt-empty">{{ talks.app }} has no internet access.</p>
+    {% if not talks.reporting %}<div class="hst-note tt-info tt-card-note" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> Connection reports are turned off on this hub. What's below is from before.</div>{% endif %}
+    {% if talks.state == 'none' %}<div class="hst-note tt-info tt-empty" role="note"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ talks.app }} has no internet access.</div>
     {% else %}
     <div class="tt-top">
         <nav class="ap-tabs" aria-label="Time range">{% for r in talks.ranges %}<a href="?range={{ r }}&amp;show=talks-to#talks-to"{% if r == talks.range %} class="on" aria-current="page"{% endif %}>{{ r }} days</a>{% endfor %}</nav>
         {% if talks.reporting and talks.updated %}{% if talks.stale %}<span class="tt-fresh stale"><i class="fa-regular fa-clock" role="img" aria-label="Not updated recently"></i> Not updated since {{ talks.stale_since }}</span>{% else %}<span class="tt-fresh">Updated {{ talks.updated }}</span>{% endif %}{% endif %}
     </div>
-    {% if not talks.seeded and talks.reporting %}<div class="hst-note tt-card-note" role="note"><i class="fas fa-circle-info" aria-hidden="true"></i> The hub has no list of what {{ talks.app }} normally talks to yet, so it won't tell you about new names. It still tells you about connections that don't match.</div>{% endif %}
-    {% if not talks.ever %}<p class="tt-empty">No connections yet. They show here about a minute after the app connects.</p>
-    {% elif not talks.rows %}<p class="tt-empty">No connections in the last {{ talks.range }} days.</p>{% endif %}
+    {% if not talks.seeded and talks.reporting %}<div class="hst-note tt-info tt-card-note" role="note"><i class="fas fa-circle-info" aria-hidden="true"></i> The hub has no list of what {{ talks.app }} normally talks to yet, so it won't tell you about new names. It still tells you about connections that don't match.</div>{% endif %}
+    {% if not talks.ever %}<div class="hst-note tt-info tt-empty" role="note"><i class="fas fa-circle-info" aria-hidden="true"></i> No connections yet. They show here about a minute after the app connects.</div>
+    {% elif not talks.rows %}<div class="hst-note tt-info tt-empty" role="note"><i class="fas fa-circle-info" aria-hidden="true"></i> No connections in the last {{ talks.range }} days.</div>{% endif %}
     {% for row in talks.rows %}
     <div class="tt-row" data-domain="{{ row.key }}">
         <div class="l1">
@@ -82,15 +92,15 @@
         <form class="tt-act" method="post" action="{% url 'hub_settings_app_egress_fine' app.id %}">{% csrf_token %}<input type="hidden" name="domain" value="{{ row.key }}"><button class="hst-btn ghost tt-fine" type="submit" aria-label="Looks fine: {{ row.domain }}">Looks fine</button></form>
         {% endif %}
         {% if row.ip %}<div class="tt-line">No name, address only</div>
-        {% elif row.names %}<div class="tt-line">{% for n in row.names %}<span class="tt-name tt-host">{{ n }}{% if not forloop.last %},{% endif %}</span>{% if not forloop.last %} {% endif %}{% endfor %}{% if row.more %}<div class="tt-rest" id="tt-rest-{{ forloop.counter }}" hidden>{% for n in row.rest %}<span class="tt-name tt-host">{{ n }}{% if not forloop.last %},{% endif %}</span>{% if not forloop.last %} {% endif %}{% endfor %}{% if row.hidden %} …and {{ row.hidden }} more not shown{% endif %}</div><button type="button" class="hst-btn ghost tt-more" aria-expanded="false" aria-controls="tt-rest-{{ forloop.counter }}">+ {{ row.more }} more</button>{% endif %}</div>{% endif %}
+        {% elif row.names %}<div class="tt-line">{% for n in row.names %}<span class="tt-name tt-host">{{ n }}{% if not forloop.last %},{% endif %}</span>{% if not forloop.last %} {% endif %}{% endfor %}{% if row.more %}<div class="tt-rest" id="tt-rest-{{ forloop.counter }}" hidden>{% for n in row.rest %}<span class="tt-name tt-host">{{ n }}{% if not forloop.last %},{% endif %}</span>{% if not forloop.last %} {% endif %}{% endfor %}{% if row.hidden %} …and {{ row.hidden }} more not shown{% endif %}</div><button type="button" class="hst-btn ghost tt-more" aria-expanded="false" aria-controls="tt-rest-{{ forloop.counter }}" aria-label="Show {{ row.more }} more names for {{ row.domain }}" data-closed="+ {{ row.more }} more" data-closed-label="Show {{ row.more }} more names for {{ row.domain }}" data-open-label="Show fewer names for {{ row.domain }}">+ {{ row.more }} more</button>{% endif %}</div>{% endif %}
         {% for p in row.pairs %}<div class="tt-line">Asked for <span class="tt-name">{{ p.host }}</span>, but the connection was for <span class="tt-name">{{ p.sni }}</span> ({{ p.at }}). Often harmless: some services share servers.</div>{% endfor %}
         {% if row.ech %}<div class="tt-line">The app used a privacy feature that shows the provider's name instead of the real one.</div>{% endif %}
-        <div class="tt-facts"><span>{{ row.seen }}</span><span class="sep1"> · </span>{% for f in row.facts %}<span>{{ f }}</span>{% if not forloop.last %} · {% endif %}{% endfor %}</div>
+        <div class="tt-facts"><span>{{ row.seen }}</span><span class="sep1"> · </span>{% for f in row.facts %}<span class="fact">{% if not forloop.first %}· {% endif %}{{ f }}</span>{% if not forloop.last %} {% endif %}{% endfor %}</div>
         {% if row.reviewed and not row.badge %}<div class="tt-facts">{{ row.reviewed }}</div>{% endif %}
         <div class="tt-err" role="status" hidden></div>
     </div>
     {% endfor %}
-    {% if talks.more %}<a class="hst-btn ghost tt-all" href="?range={{ talks.range }}&amp;all=1&amp;show=talks-to#talks-to">Show all {{ talks.total }}</a>{% endif %}
+    {% if talks.capped %}<div class="hst-note tt-info tt-empty" role="note"><i class="fas fa-circle-info" aria-hidden="true"></i> Showing the {{ talks.rows|length }} most recent.</div>{% elif talks.more %}<a class="hst-btn ghost tt-all" href="?range={{ talks.range }}&amp;all=1&amp;show=talks-to#talks-to">Show all {{ talks.total }}</a>{% endif %}
     {% endif %}
     {% if talks.didnt %}
     <details class="tt-didnt"{% if talks.state == 'none' %} id="tt-didnt"{% endif %}>
@@ -118,8 +128,30 @@
             var open = b.getAttribute('aria-expanded') === 'true';
             rest.hidden = open;
             b.setAttribute('aria-expanded', open ? 'false' : 'true');
+            b.textContent = open ? b.dataset.closed : 'Show fewer';
+            b.setAttribute('aria-label', open ? b.dataset.closedLabel : b.dataset.openLabel);
+            if (open) {
+                // Closing: keep the row's domain on screen, never jump past the row.
+                var row = b.closest('.tt-row'), top = row.querySelector('.tt-dom').getBoundingClientRect().top;
+                if (top < 70 || top > window.innerHeight - 40) row.scrollIntoView({ block: 'start' });
+            }
         });
     });
+    // The top-of-page note follows the server's count after Looks fine / Undo.
+    function setCheck(d) {
+        var slot = document.getElementById('tt-check-slot');
+        if (!d || typeof d.check !== 'number' || !slot) return;
+        var note = document.getElementById('tt-check');
+        if (d.check < 1 || !d.check_note) { if (note) note.remove(); return; }
+        if (!note) {
+            note = document.createElement('div');
+            note.className = 'hst-note warn'; note.id = 'tt-check'; note.setAttribute('role', 'status');
+            note.innerHTML = '<i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> <span id="tt-check-text"></span> <a class="ap-msg-link tt-check-link" href="#talks-to" id="tt-check-link"></a>';
+            slot.appendChild(note);
+        }
+        document.getElementById('tt-check-text').textContent = d.check_note;
+        document.getElementById('tt-check-link').textContent = (d.check === 1 ? 'Check it' : 'Check them') + ' \u203a';
+    }
     var snack = document.getElementById('tt-snack'), snackText = document.getElementById('tt-snack-text');
     var undoForm = document.getElementById('tt-undo'), timer = null, last = null;
     function post(form) {
@@ -140,9 +172,9 @@
                     var was = badge ? badge.innerHTML : '';
                     if (badge) { badge.classList.add('ok'); badge.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5l3 3 7-7" fill="none" stroke="currentColor" stroke-width="2.2"/></svg> OK'; }
                     btn.classList.add('done');
-                    var top = document.getElementById('tt-check');
-                    if (top && !card.querySelector('.tt-badge:not(.ok)')) top.remove();
-                    last = { row: row, btn: btn, badge: badge, was: was, top: top };
+                    setCheck(d);
+                    last = { row: row, btn: btn, badge: badge, was: was };
+
                     undoForm.elements.undo.value = d.undo;
                     snackText.textContent = domain + ' marked as fine.';
                     snack.hidden = false;
@@ -169,7 +201,7 @@
             if (d && d.ok) {
                 if (it.badge) { it.badge.classList.remove('ok'); it.badge.innerHTML = it.was; }
                 it.btn.classList.remove('done'); it.btn.disabled = false;
-                if (it.top && !document.getElementById('tt-check')) document.querySelector('#tt-check-slot')?.appendChild(it.top);
+                setCheck(d);
             } else {
                 var err = it.row.querySelector('.tt-err');
                 err.textContent = (d && d.message) || 'It may not have saved. Reload the page to check.';

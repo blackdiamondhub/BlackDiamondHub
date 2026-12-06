@@ -42,6 +42,7 @@ urlpatterns = [
     path("apps/<str:app_id>/share-grant/", apps_views.manage_share_grant, name="hub_settings_app_share_grant"),
     path("apps/<str:app_id>/manage/talks-to/fine/", egress_views.fine, name="hub_settings_app_egress_fine"),
     path("apps/<str:app_id>/manage/talks-to/undo/", egress_views.undo, name="hub_settings_app_egress_undo"),
+    path("apps/connection-reports/", egress_views.reporting, name="hub_settings_egress_reporting"),
     path("apps/<str:app_id>/uninstall/", apps_views.manage_uninstall, name="hub_settings_app_uninstall"),
     path("app/<str:app_id>/", views.app_settings, name="hub_settings_app"),
     path("push/", views.push_stats, name="hub_settings_push"),

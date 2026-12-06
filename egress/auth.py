@@ -28,15 +28,34 @@ MAX_AGE = 60.0
 RETRY_AFTER = 30
 
 _lock = threading.Lock()
-_cache = {"at": None, "info": None}
+_cache = {"at": None, "info": None, "missing_at": None}
 
 # Outcomes of check().
 OK, NO_TOKEN, FORBIDDEN, UNAVAILABLE = "ok", "no_token", "forbidden", "unavailable"
+# Outcomes of status().
+SUPPORTED, UNSUPPORTED = "supported", "unsupported"
 
 
 def _fetch():
     info = supervisor.request("GET", "/gateway", timeout=supervisor.QUICK_TIMEOUT)
     return info if isinstance(info, dict) else None
+
+
+def _refresh(now):
+    """Fetch now: the answer (None if none), recording a positive 404."""
+    try:
+        fresh = _fetch()
+    except (supervisor.NotFound, supervisor.SupervisorDisabled):
+        with _lock:
+            _cache["missing_at"] = now
+        return None
+    except supervisor.SupervisorError as exc:
+        log.info("gateway verifier not refreshed: %s", type(exc).__name__)
+        return None
+    if fresh is not None:
+        with _lock:
+            _cache["at"], _cache["info"], _cache["missing_at"] = now, fresh, None
+    return fresh
 
 
 def gateway_info(now=None):
@@ -45,26 +64,34 @@ def gateway_info(now=None):
     nothing fresh enough (or the supervisor is too old to have a gateway)."""
     now = time.monotonic() if now is None else now
     with _lock:
-        at, info = _cache["at"], _cache["info"]
+        at, info, missing = _cache["at"], _cache["info"], _cache["missing_at"]
     if at is not None and now - at < REFRESH:
         return info
-    try:
-        fresh = _fetch()
-    except supervisor.SupervisorError as exc:
-        log.info("gateway verifier not refreshed: %s", type(exc).__name__)
-        fresh = None
+    if missing is not None and now - missing < REFRESH:
+        return None
+    fresh = _refresh(now)
     if fresh is not None:
-        with _lock:
-            _cache["at"], _cache["info"] = now, fresh
         return fresh
     if at is not None and now - at < MAX_AGE:
         return info
     return None
 
 
+def status(now=None):
+    """SUPPORTED when the app manager answers ``GET /gateway``, UNSUPPORTED
+    only when it positively has no such endpoint (404: an older app manager),
+    else UNAVAILABLE (asleep, restarting, unreachable: not known either way)."""
+    now = time.monotonic() if now is None else now
+    if gateway_info(now) is not None:
+        return SUPPORTED
+    with _lock:
+        missing = _cache["missing_at"]
+    return UNSUPPORTED if missing is not None and now - missing < MAX_AGE else UNAVAILABLE
+
+
 def forget():
     with _lock:
-        _cache["at"] = _cache["info"] = None
+        _cache["at"] = _cache["info"] = _cache["missing_at"] = None
 
 
 def check(remote_addr, token, now=None):

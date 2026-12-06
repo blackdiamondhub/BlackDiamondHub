@@ -96,6 +96,7 @@ def dispatch(request, op, token, audit):
     except Duplicate:
         return _error("duplicate", "already stored", 409)
     except Exception as exc:
-        log.exception("connection report not stored")
+        # The type only: a database error's message can quote the row (names).
+        log.error("connection report not stored: %s", type(exc).__name__)
         return _error("error", type(exc).__name__, 500)
     return JsonResponse({"ok": True, "result": result})

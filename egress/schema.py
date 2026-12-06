@@ -57,33 +57,41 @@ def _addr(value):
     return True
 
 
+def _str(value, check):
+    """``check(value)`` for a string only: anything else (a list, a dict, a
+    number) is invalid, never a TypeError out of a set lookup."""
+    return type(value) is str and bool(check(value))
+
+
 def row(r, now):
+    """Raise Invalid unless ``r`` is a well-formed row. Its age is not checked
+    here: see ``in_window`` (a row out of the window is dropped on its own,
+    counted as lost, and doesn't sink the rest of its chunk)."""
     if not isinstance(r, dict) or set(r) != ROW:
         raise Invalid("row keys")
     hour = r["hour"]
-    if not _int(hour) or not (now - ROW_PAST) // HOUR <= hour <= (now + HOUR) // HOUR:
+    if not _int(hour):
         raise Invalid("row hour")
-    if not N.valid_app(r["app"]):
+    if not _str(r["app"], N.valid_app):
         raise Invalid("row app")
     for key, pattern in (("install", INSTALL), ("digest", DIGEST), ("version", VERSION)):
-        if not isinstance(r[key], str) or not pattern.match(r[key]):
+        if not _str(r[key], pattern.match):
             raise Invalid(f"row {key}")
-    if r["kind"] not in KINDS:
+    if not _str(r["kind"], KINDS.__contains__):
         raise Invalid("row kind")
-    if r["outcome"] not in OUTCOMES:
+    if not _str(r["outcome"], OUTCOMES.__contains__):
         raise Invalid("row outcome")
     for key in ("host", "sni"):
-        if not isinstance(r[key], str) or not N.valid_recorded(r[key]):
+        if not _str(r[key], N.valid_recorded):
             raise Invalid(f"row {key}")
     port = r["port"]
     if not _int(port, 0, 65536):
         raise Invalid("row port")
     # Port 0 only where no destination was read: an (other) row (a cap's
-    # fold, or a connection slowed down before its request was read).
-    if port == 0 and r["host"] != N.OTHER:
+    # fold, or a connection slowed down before its request was read) or an
+    # (invalid) one (a request whose target didn't parse).
+    if port == 0 and r["host"] not in (N.OTHER, N.INVALID):
         raise Invalid("row port")
-    if r["outcome"] == THROTTLED and (r["host"] != N.OTHER or port != 0):
-        raise Invalid("row throttled")
     addrs = r["addrs"]
     if not isinstance(addrs, list) or len(addrs) > 8 or not all(_addr(a) for a in addrs):
         raise Invalid("row addrs")
@@ -97,6 +105,18 @@ def row(r, now):
     for key in ("mismatch", "ech"):
         if type(r[key]) is not bool:
             raise Invalid(f"row {key}")
+    if r["outcome"] == THROTTLED:
+        # Count-only: a slowed-down connection never got as far as a name,
+        # an address or a byte.
+        if (r["kind"] != "proxy" or r["host"] != N.OTHER or r["sni"] != N.OTHER or port != 0 or addrs
+                or r["up"] or r["down"] or r["mismatch"] or r["ech"]):
+            raise Invalid("row throttled")
+
+
+def in_window(r, now):
+    """The 8-day rule, per row: an hour this old (or this far ahead) isn't
+    stored. Kept apart from ``row`` so one stale row costs only itself."""
+    return (now - ROW_PAST) // HOUR <= r["hour"] <= (now + HOUR) // HOUR
 
 
 def envelope(env, now):
@@ -105,23 +125,26 @@ def envelope(env, now):
         raise Invalid("envelope keys")
     if env["v"] != 1 or type(env["v"]) is not int:
         raise Invalid("v")
-    if not isinstance(env["boot"], str) or not BOOT.match(env["boot"]):
+    if not _str(env["boot"], BOOT.match):
         raise Invalid("boot")
     if not _int(env["seq"]):
         raise Invalid("seq")
     if not _int(env["sealed_at"]) or not now - CHUNK_PAST <= env["sealed_at"] <= now + FUTURE:
         raise Invalid("sealed_at")
-    if not isinstance(env["rev"], str) or not REV.match(env["rev"]):
+    if not _str(env["rev"], REV.match):
         raise Invalid("rev")
     if not _int(env["overflow"], 0, 10 ** 9 + 1):
         raise Invalid("overflow")
-    _counts(env["spill"], SPILL, "spill")
+    # The gateway sends the spill totals once, on the chunk that carries
+    # them; every other chunk has ``{}``.
+    if env["spill"] != {}:
+        _counts(env["spill"], SPILL, "spill")
     lost = env["lost"]
     if not isinstance(lost, list) or len(lost) > MAX_LOST:
         raise Invalid("lost")
     for entry in lost:
         _counts(entry, LOST, "lost")
-        if entry["from"] > entry["to"] or entry["to"] - entry["from"] > ROW_PAST:
+        if entry["from"] > entry["to"]:
             raise Invalid("lost")
     stats = env["stats"]
     if not isinstance(stats, dict) or len(stats) > 32 or not all(

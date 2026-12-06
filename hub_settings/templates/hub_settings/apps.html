@@ -87,7 +87,33 @@
     {% endfor %}
 </section>
 {% endif %}
-{% comment %}Leftover data: what a delete said, then the card. The anchor is both, so arriving after a
+{% if show_reports and egress_reporting is not None %}
+<section class="hst-card" id="connection-reports" aria-labelledby="ap-reports-h">
+    <h3 id="ap-reports-h">Connection reports</h3>
+    {% for m in messages %}{% if 'reports' in m.tags %}<div class="hst-note ok ap-reports-msg" role="status">{{ m }}</div>{% endif %}{% endfor %}
+    <form method="post" action="{% url 'hub_settings_egress_reporting' %}" id="ap-reports-form">{% csrf_token %}
+        <input type="hidden" name="on" value="{% if egress_reporting %}0{% else %}1{% endif %}">
+        <label class="hst-row" for="ap-reports">
+            <span class="lbl">
+                <b>Keep connection reports</b>
+                <small>Each app's page lists what it talks to on the internet under Talks to. Off stops new reports, the marks on this list and the daily phone notice. What was kept stays for 90 days.</small>
+            </span>
+            <span class="ctl"><span class="hst-tog"><input type="checkbox" role="switch" id="ap-reports"{% if egress_reporting %} checked{% endif %}><span></span></span></span>
+        </label>
+        <noscript><div class="hst-row" style="justify-content:flex-end"><button type="submit" class="hst-btn">{% if egress_reporting %}Turn off{% else %}Turn on{% endif %}</button></div></noscript>
+    </form>
+    <script>
+        (function () {
+            var form = document.getElementById('ap-reports-form'), box = document.getElementById('ap-reports');
+            box.addEventListener('change', function () {
+                form.elements.on.value = box.checked ? '1' : '0';
+                box.disabled = true;
+                form.submit();
+            });
+        })();
+    </script>
+</section>
+{% endif %}{% comment %}Leftover data: what a delete said, then the card. The anchor is both, so arriving after a
 delete shows the outcome with the card under it, even when no rows are left.{% endcomment %}
 <div id="leftover-data" class="ap-left-wrap">
     <div id="ap-leftover-msg">{% for m in messages %}{% if 'leftover' in m.tags %}<div class="hst-note {% if m.level_tag == 'error' %}bad{% elif m.level_tag == 'warning' %}warn{% else %}ok{% endif %}" role="status">{{ m }}</div>{% endif %}{% endfor %}</div>

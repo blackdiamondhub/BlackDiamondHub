@@ -9,27 +9,31 @@
 import logging
 from datetime import timedelta
 
+from django.db import DatabaseError, transaction
 from django.db.models import F
 from django.utils import timezone
 
 from . import auth, baseline, notices, push
 from .models import (
-    CATALOG, NEW, REVIEWED, UNSEEDED, EgressCount, EgressDomain, EgressHost, EgressMismatchClear, EgressNotice,
-    EgressPushBatch, GatewayGap, GatewayReport,
+    CATALOG, NEW, REVIEWED, UNSEEDED, EgressAction, EgressCount, EgressDomain, EgressHost, EgressMismatchClear,
+    EgressNotice, EgressPurge, EgressPushBatch, GatewayGap, GatewayReport,
 )
 
 log = logging.getLogger(__name__)
 
 KEEP = timedelta(days=90)
 KEEP_REPORTS = timedelta(days=7)
+KEEP_ACTIONS = timedelta(days=1)
 BATCH = 5000
 DNS_STATES = ("ok", "leak", "unknown")
 
 
 def dns_verdict(info):
-    """The effective verdict (``effective``, which drives the notice), else "unknown"."""
+    """The verdict that drives the notice: the supervisor's ``state`` (worked
+    out for the layers apps actually run with). ``layers`` and ``effective``
+    (which layers those are) are diagnostics and never decide it."""
     iso = (info or {}).get("dns_isolation") or {}
-    state = iso.get("effective") or iso.get("state")
+    state = iso.get("state") if isinstance(iso, dict) else None
     return state if state in DNS_STATES else "unknown"
 
 
@@ -63,6 +67,9 @@ def prune(now=None):
         "counts": _delete(EgressCount.objects.filter(day__lt=day).exclude(scope__startswith="domains:")),
         "acked": _delete(EgressNotice.objects.filter(acked_at__lt=cut)),
         "batches": _delete(EgressPushBatch.objects.filter(opened_at__lt=cut).exclude(state="gathering")),
+        "actions": _delete(EgressAction.objects.filter(created__lt=now - KEEP_ACTIONS)),
+        # A tombstone outlives anything it could still have to drop (rows are at most 8 days old).
+        "purges": _delete(EgressPurge.objects.filter(done=True, purged_at__lt=cut)),
     }
     notices.expire(now)
     # New / not-yet-listed domains not seen for 90 days are forgotten; a hub
@@ -87,18 +94,57 @@ def _forget_decisions(now):
     return _delete(gone) + _delete(clears)
 
 
-def purge_app(app_id):
-    """Uninstall with "delete data": the app's rows and notices go now; the
-    hub's decisions (Looks fine, cleared pairs) stay and age out later."""
-    _delete(EgressHost.objects.filter(app_id=app_id))
-    _delete(EgressNotice.objects.filter(app_id=app_id))
-    _delete(EgressDomain.objects.filter(app_id=app_id).exclude(status=REVIEWED))
-    EgressCount.objects.filter(scope__in=(f"app:{app_id}", f"domains:{app_id}")).delete()
+def mark_purge(app_id, now=None):
+    """The tombstone for an uninstall with "delete data" (see ``purge_app``)."""
+    EgressPurge.objects.update_or_create(app_id=app_id, defaults={"purged_at": now or timezone.now(),
+                                                                  "done": False})
+
+
+def unmark_purge(app_id):
+    """The uninstall didn't happen after all: no delete is owed."""
+    EgressPurge.objects.filter(app_id=app_id, done=False).delete()
+
+
+def purge_app(app_id, now=None):
+    """Uninstall with "delete data". The tombstone is written first, in its
+    own transaction, so even if the delete fails (the waker retries it) rows
+    from before now that arrive later (still in the gateway's buffer, or
+    resent) are dropped. The app's rows and notices go; the hub's decisions
+    (Looks fine, cleared pairs) stay and age out 90 days later."""
+    mark_purge(app_id, now)
+    return run_purge(app_id)
+
+
+def _purge_rows(app_id):
+    EgressHost.objects.filter(app_id=app_id).delete()
+    EgressNotice.objects.filter(app_id=app_id).delete()
+    EgressDomain.objects.filter(app_id=app_id).exclude(status=REVIEWED).delete()
+    EgressCount.objects.filter(scope__in=(f"app:{app_id}", f"domains:{app_id}", f"fold:{app_id}",
+                                          f"notices:{app_id}")).delete()
+
+
+def run_purge(app_id):
+    """The delete itself; True once it has gone through (then ``done``)."""
+    try:
+        with transaction.atomic():
+            _purge_rows(app_id)
+            EgressPurge.objects.filter(app_id=app_id).update(done=True)
+    except DatabaseError as exc:
+        EgressPurge.objects.filter(app_id=app_id).update(attempts=F("attempts") + 1)
+        log.warning("couldn't clear an app's connection report yet: %s", type(exc).__name__)
+        return False
+    return True
+
+
+def retry_purges():
+    """Finish any "delete data" that failed (each waker tick)."""
+    return sum(run_purge(app_id) for app_id in
+               EgressPurge.objects.filter(done=False).values_list("app_id", flat=True)[:20])
 
 
 def tick(now=None):
     """Everything above, each step on its own (one failing doesn't stop the rest)."""
-    steps = (("dns", lambda: check_dns(now)), ("baseline", lambda: baseline.refresh(now=now)),
+    steps = (("purge", retry_purges), ("dns", lambda: check_dns(now)), ("baseline", lambda: baseline.refresh(now=now)),
              ("push", lambda: push.tick(now)), ("prune", lambda: prune(now)))
     out = {}
     for name, step in steps:

@@ -19,7 +19,7 @@ CATALOG, REVIEWED, NEW, UNSEEDED = "catalog", "reviewed", "new", "unseeded"
 STATUSES = (CATALOG, REVIEWED, NEW, UNSEEDED)
 
 # EgressNotice.kind
-NEW_DOMAIN, MISMATCH, DNS_LEAK = "new_domain", "mismatch", "dns_leak"
+NEW_DOMAIN, MISMATCH, DNS_LEAK, LOCAL_NAME = "new_domain", "mismatch", "dns_leak", "local_name"
 
 # EgressPushBatch.state
 GATHERING, SENDING, SENT, FAILED, AMBIGUOUS = "gathering", "sending", "sent", "failed", "ambiguous"
@@ -88,6 +88,7 @@ class EgressHost(models.Model):
             fields=["app_id", "install", "version", "digest", "day", "kind", "host", "sni", "port", "outcome"],
             name="egress_host_key")]
         indexes = [models.Index(fields=["app_id", "day"], name="egress_host_app_day"),
+                   models.Index(fields=["app_id", "domain"], name="egress_host_app_domain"),
                    models.Index(fields=["day"], name="egress_host_day")]
 
 
@@ -184,3 +185,35 @@ class EgressState(models.Model):
     def get(cls):
         obj, _ = cls.objects.get_or_create(pk=1)
         return obj
+
+    @classmethod
+    def locked(cls):
+        """The row, locked for this transaction (ingest and the on/off switch
+        both take it, so a switch never lands half-way through a chunk)."""
+        cls.get()
+        return cls.objects.select_for_update().get(pk=1)
+
+
+class EgressPurge(models.Model):
+    """An uninstall with "delete data": the app's report goes, and rows from
+    before ``purged_at`` that arrive later (still in the gateway's buffer, or
+    resent) are dropped. ``done`` once the delete has gone through; the waker
+    retries it until then. Kept 90 days."""
+
+    app_id = models.CharField(max_length=64, unique=True)
+    purged_at = models.DateTimeField()
+    done = models.BooleanField(default=False)
+    attempts = models.IntegerField(default=0)
+
+
+class EgressAction(models.Model):
+    """One Looks fine, so its Undo reverses exactly that and only once.
+    ``undo`` holds what it changed (ids and the values before); names stay
+    in the report tables. Kept a day."""
+
+    nonce = models.CharField(max_length=32, unique=True)
+    app_id = models.CharField(max_length=64)
+    created = models.DateTimeField(db_index=True)
+    by = models.CharField(max_length=150, blank=True)
+    undo = models.JSONField(default=dict)
+    undone = models.DateTimeField(null=True, blank=True)

@@ -22,7 +22,7 @@
 {% if job and job.state == 'failed' %}<div class="hst-note bad">{{ job.label }} failed: {{ job.error }}</div>{% endif %}
 {% if note %}<div class="hst-note{% if note_bad %} bad{% elif note_warn %} warn{% endif %}" role="status" id="ap-note"><i class="fas {% if note_bad or note_warn %}fa-circle-exclamation{% else %}fa-circle-info{% endif %}" aria-hidden="true"></i> {{ note }}</div>{% endif %}
 {% if error %}<div class="hst-note bad">{{ error }}</div>{% endif %}
-<div id="tt-check-slot">{% if talks.check_note %}<div class="hst-note warn" id="tt-check" role="status"><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> {{ talks.check_note }} <a class="ap-msg-link" href="#talks-to">{% if talks.check == 1 %}Check it{% else %}Check them{% endif %} ›</a></div>{% endif %}</div>
+<div id="tt-check-slot">{% if talks.check_note %}<div class="hst-note warn" id="tt-check" role="status"><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> <span id="tt-check-text">{{ talks.check_note }}</span> <a class="ap-msg-link tt-check-link" href="#talks-to" id="tt-check-link">{% if talks.check == 1 %}Check it{% else %}Check them{% endif %} ›</a></div>{% endif %}</div>
 {% if app.busy and job.label == 'Updating' and job.info.kind == 'new_build' %}
 <section class="hst-card" id="updating">
     <h3>Updating…</h3>

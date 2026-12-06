@@ -183,7 +183,7 @@ class QuietHoursTests(PushTestCase):
 
 class FailureTests(PushTestCase):
     def test_definite_failure_retries_on_the_same_day(self):
-        self.answer = (False, "HTTP 502")
+        self.answer = (False, "HTTP 429")
         self.new("weather", at(3, 12))
         self.assertEqual(push.tick(at(3, 12, 16)), "retry")
         self.assertEqual(push.tick(at(3, 12, 20)), "idle")
@@ -202,7 +202,7 @@ class FailureTests(PushTestCase):
         self.assertEqual(EgressPushBatch.objects.get().state, FAILED)
 
     def test_a_retry_rechecks_quiet_hours(self):
-        self.answer = (False, "HTTP 503")
+        self.answer = (False, "ConnectionError")
         self.new("weather", at(3, 21, 30))
         self.assertEqual(push.tick(at(3, 21, 46)), "failed")  # retry at 22:01 would fall in the night
         self.assertEqual(EgressNotice.objects.get().batch_id, None)  # back to wait
@@ -213,7 +213,7 @@ class FailureTests(PushTestCase):
 
     def test_a_retry_due_inside_the_night_is_held_through_held_until(self):
         # A retry scheduled before the night changed (the display moved its night window).
-        self.answer = (False, "HTTP 503")
+        self.answer = (False, "ConnectionError")
         self.new("weather", at(3, 12))
         push.tick(at(3, 12, 16))
         with mock.patch("hub.quiet_hours.night_window", return_value=(12 * 60, 13 * 60)):
@@ -221,6 +221,58 @@ class FailureTests(PushTestCase):
         self.assertEqual(EgressPushBatch.objects.get().due_at, at(3, 13))
         self.answer = (True, "HTTP 200")
         self.assertEqual(push.tick(at(3, 13)), "sent")
+
+    def test_a_server_error_may_have_delivered_so_it_is_never_resent(self):
+        # A 5xx (or a read timeout) can come after ntfy accepted the message.
+        for detail in ("HTTP 500", "HTTP 502", "ReadTimeout", "RemoteProtocolError"):
+            with self.subTest(detail=detail):
+                EgressNotice.objects.all().delete()
+                EgressPushBatch.objects.all().delete()
+                self.sent.clear()
+                self.answer = (False, detail)
+                self.new("weather", at(3, 12))
+                self.assertEqual(push.tick(at(3, 12, 16)), "ambiguous")
+                self.assertEqual(push.tick(at(3, 12, 40)), "idle")
+                self.assertEqual(len(self.sent), 1)
+                b = EgressPushBatch.objects.get()
+                self.assertEqual((b.state, b.send_date.day), (AMBIGUOUS, 3))  # the date stays used
+
+    def test_a_retry_whose_date_passed_carries_over(self):
+        # The retry was due on the 3rd but the waker only ran after midnight.
+        self.answer = (False, "ConnectionError")
+        self.new("weather", at(3, 12))
+        self.assertEqual(push.tick(at(3, 12, 16)), "retry")
+        self.answer = (True, "HTTP 200")
+        self.assertEqual(push.tick(at(4, 8)), "carried")
+        self.assertEqual(len(self.sent), 1)  # not resent on the 4th under the 3rd's slot
+        self.assertIsNone(EgressNotice.objects.get().batch_id)
+        self.assertEqual(push.tick(at(4, 8, 1)), "sent")  # the 4th's own push
+        self.assertEqual(sorted(b.send_date.day for b in EgressPushBatch.objects.filter(state=SENT)), [4])
+
+    def test_a_claim_whose_date_changed_before_sending_carries_over(self):
+        self.new("weather", at(3, 23, 50))
+        batch = EgressPushBatch.objects.get()
+        EgressPushBatch.objects.filter(pk=batch.pk).update(due_at=at(3, 23, 55))
+        calls = []
+
+        def local_date(now):
+            # The claim reads the 3rd; midnight passes before the send re-reads it.
+            calls.append(now)
+            return at(3, 23).date() if len(calls) == 1 else at(4, 0).date()
+
+        with mock.patch("hub.quiet_hours.night_window", return_value=(0, 0)), \
+                mock.patch("egress.push.local_date", side_effect=local_date):
+            self.assertEqual(push.tick(at(3, 23, 59)), "carried")
+        self.assertEqual(self.sent, [])
+        self.assertEqual(EgressPushBatch.objects.get(pk=batch.pk).send_date, None)  # never attempted: freed
+
+    def test_turning_reports_off_stops_a_retry(self):
+        self.answer = (False, "ConnectionError")
+        self.new("weather", at(3, 12))
+        push.tick(at(3, 12, 16))
+        EgressState.objects.update_or_create(pk=1, defaults={"reporting": False})
+        self.assertEqual(push.tick(at(3, 12, 31)), "off")
+        self.assertEqual(len(self.sent), 1)
 
     def test_unknown_outcome_is_never_resent(self):
         self.answer = TimeoutError("late")

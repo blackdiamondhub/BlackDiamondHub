@@ -1,0 +1,55 @@
+# Monthly refresh of the vendored Public Suffix List (egress/data). Opens a PR
+# with the new list, its provenance (publicsuffix/list commit, version line,
+# sha256) and a regrouping preview against the catalog's egress-baseline.json.
+# The hub never fetches the list at runtime. PRs opened with GITHUB_TOKEN don't
+# trigger workflows: close and reopen the PR to run CI.
+name: psl-update
+
+on:
+  schedule:
+  - cron: "23 9 3 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v7
+
+    - uses: actions/setup-python@v6
+      with:
+        python-version: "3.12"
+
+    - name: Fetch the list (runs upstream's vectors before writing anything)
+      id: fetch
+      run: |
+        set +e
+        python -m egress.psl_update --preview "$RUNNER_TEMP/preview.md"
+        rc=$?
+        set -e
+        if [ "$rc" = 3 ]; then echo "changed=no" >> "$GITHUB_OUTPUT"; exit 0; fi
+        if [ "$rc" != 0 ]; then exit "$rc"; fi
+        echo "changed=yes" >> "$GITHUB_OUTPUT"
+
+    - name: Open a PR
+      if: steps.fetch.outputs.changed == 'yes'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        branch=ci/psl-$(date -u +%Y%m%d)
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git switch -c "$branch"
+        git add egress/data/public_suffix_list.dat egress/data/test_psl.txt egress/data/psl.json
+        git commit -m "Update the Public Suffix List"
+        git push origin "$branch"
+        {
+          cat "$RUNNER_TEMP/preview.md"
+          echo
+          echo "Opened by the psl-update workflow: close and reopen this PR to run CI."
+        } > "$RUNNER_TEMP/body.md"
+        gh pr create --base "$GITHUB_REF_NAME" --head "$branch" --title "Update the Public Suffix List" --body-file "$RUNNER_TEMP/body.md"

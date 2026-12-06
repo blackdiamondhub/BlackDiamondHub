@@ -75,8 +75,35 @@ class SchemaTests(TestCase):
         env = envelope([row()])
         env["rows"][0]["last"] = env["rows"][0]["first"] - 1
         self.bad(env, "row first/last")
-        old = envelope([row(hour=(envelope()["sealed_at"] - schema.ROW_PAST - 7200) // 3600)])
-        self.bad(old, "row hour")
+        # An hour out of the 8-day window is well formed: ingest drops that row alone.
+        old = envelope()["sealed_at"] - schema.ROW_PAST - 7200
+        self.ok(envelope([row(hour=old // 3600, first=old, last=old + 5)]))
+
+    def test_every_s2_row_shape(self):
+        # The shapes the gateway really sends (bdh-supervisor gateway.py).
+        self.ok(envelope([row(host=N.INVALID, sni="", port=0, kind="http", outcome="bad_request", addrs=[],
+                              up=0, down=0)]))
+        self.ok(envelope([row(host=N.INVALID, sni="", port=0, kind="connect", outcome="refused_none", addrs=[],
+                              up=0, down=0)]))
+        self.ok(envelope([row(kind="proxy", host=N.OTHER, sni=N.OTHER, port=0, outcome="throttled", addrs=[],
+                              up=0, down=0)]))
+        self.ok(envelope([row()], spill={}))  # a later chunk of the same seal
+        self.bad(envelope([row()], spill={"conns": 1}), "spill")
+
+    def test_wrong_types_are_invalid_not_errors(self):
+        for field in ("app", "install", "version", "digest", "kind", "outcome", "host", "sni"):
+            for value in (7, None, ["weather"], {"a": 1}):
+                with self.subTest(field=field, value=value):
+                    self.bad(envelope([row(**{field: value})]), "row")
+        self.bad(envelope([], boot=7), "boot")
+        self.bad(envelope([], rev=["x"]), "rev")
+
+    def test_throttled_rows_carry_nothing_else(self):
+        base = dict(kind="proxy", host=N.OTHER, sni=N.OTHER, port=0, outcome="throttled", addrs=[], up=0, down=0)
+        for over in ({"addrs": ["203.0.113.7"]}, {"up": 1}, {"down": 1}, {"port": 443}, {"kind": "connect"},
+                     {"sni": "api.example.net"}, {"mismatch": True}, {"ech": True}):
+            with self.subTest(over=over):
+                self.bad(envelope([row(**{**base, **over})]), "row")
 
     def test_too_many_rows(self):
         self.bad(envelope([row()] * (schema.MAX_ROWS + 1)), "rows")
@@ -119,12 +146,79 @@ class IngestTests(TestCase):
         with mock.patch.object(ingest, "APP_KEYS", 3):
             ingest.ingest(envelope([row(host=f"h{i}.example{i}.net", sni=f"h{i}.example{i}.net") for i in range(5)]))
         hosts = list(EgressHost.objects.values_list("host", flat=True))
-        self.assertEqual(len(hosts), 3)
-        self.assertIn(N.OTHER, hosts)
+        self.assertEqual(len(hosts), 4)  # three named, then one (other)
         other = EgressHost.objects.get(host=N.OTHER)
-        self.assertEqual((other.conns, other.port, other.domain), (9, 0, N.OTHER))
+        self.assertEqual((other.conns, other.port, other.domain), (6, 0, N.OTHER))
         # Folded hosts never get a domain status or a notice.
-        self.assertEqual(EgressDomain.objects.count(), 2)
+        self.assertEqual(EgressDomain.objects.count(), 3)
+
+    def test_fallback_rows_have_caps_too(self):
+        # (other) keys are capped per app and per hub; past them a row is only a count.
+        outcomes = ("ok", "connect_failed", "unresolved", "blocked_port")
+        with mock.patch.object(ingest, "APP_KEYS", 0), mock.patch.object(ingest, "APP_FOLDS", 2):
+            ingest.ingest(envelope([row(host=f"h{i}.example.net", sni=f"h{i}.example.net", outcome=o, conns=1)
+                                    for i, o in enumerate(outcomes)]))
+        self.assertEqual(EgressHost.objects.count(), 2)
+        self.assertEqual(set(EgressHost.objects.values_list("host", flat=True)), {N.OTHER})
+        self.assertEqual(GatewayGap.objects.get(kind=GAP_OVERFLOW).conns, 2)
+        with mock.patch.object(ingest, "HUB_FOLDS", 2):
+            ingest.ingest(envelope([row(host=N.OTHER, sni=N.OTHER, port=0, app="frame", outcome="unresolved")]))
+        self.assertFalse(EgressHost.objects.filter(app_id="frame").exists())
+        self.assertFalse(EgressDomain.objects.exists())
+        self.assertFalse(EgressNotice.objects.exists())
+
+    def test_sentinel_rows_are_capped_and_raise_nothing(self):
+        with mock.patch.object(ingest, "APP_KEYS", 1):
+            ingest.ingest(envelope([row(host=N.INVALID, sni="", port=0, kind="http", outcome="bad_request",
+                                        addrs=[], up=0, down=0, version=f"1.0.{i}") for i in range(3)]))
+        self.assertEqual(EgressHost.objects.filter(host=N.INVALID).count(), 1)
+        # Each build has its own (other) row.
+        self.assertEqual(EgressHost.objects.filter(host=N.OTHER).count(), 2)
+        self.assertFalse(EgressNotice.objects.exists())
+
+    def test_a_stale_row_costs_only_itself(self):
+        now = envelope()["sealed_at"]
+        old_hour = (now - schema.ROW_PAST - 7200) // 3600
+        ingest.ingest(envelope([row(hour=old_hour, first=now - 9 * 86400, last=now - 9 * 86400 + 5, conns=4),
+                                row(host="fresh.example.org", sni="fresh.example.org")]))
+        self.assertEqual(list(EgressHost.objects.values_list("host", flat=True)), ["fresh.example.org"])
+        gap = GatewayGap.objects.get(kind=GAP_LOST)
+        self.assertEqual(gap.conns, 4)
+        self.assertGreaterEqual(gap.start, timezone.now() - timedelta(seconds=schema.ROW_PAST + 60))
+
+    def test_lost_times_are_clamped(self):
+        now = envelope()["sealed_at"]
+        ingest.ingest(envelope([], lost=[{"from": 0, "to": now + 10 ** 6, "rows": 1, "conns": 2}]))
+        gap = GatewayGap.objects.get(kind=GAP_LOST)
+        self.assertGreaterEqual(gap.start, timezone.now() - timedelta(seconds=schema.ROW_PAST + 60))
+        self.assertLessEqual(gap.end, timezone.now() + timedelta(seconds=60))
+
+    def test_spill_only_on_the_first_chunk(self):
+        ingest.ingest(envelope([], seq=101, spill={"conns": 5, "up": 1, "down": 2}))
+        ingest.ingest(envelope([row()], seq=102, spill={}))
+        self.assertEqual(GatewayGap.objects.get(kind=GAP_OVERFLOW).conns, 5)
+        self.assertEqual(EgressHost.objects.count(), 1)
+
+    def test_rows_from_before_a_purge_are_dropped(self):
+        from egress.models import EgressPurge
+
+        now = envelope()["sealed_at"]
+        EgressPurge.objects.create(app_id="weather", purged_at=ingest._at(now - 10), done=True)
+        ingest.ingest(envelope([row(first=now - 60, last=now - 30),
+                                row(host="after.example.org", sni="after.example.org", first=now - 5, last=now)]))
+        self.assertEqual(list(EgressHost.objects.values_list("host", flat=True)), ["after.example.org"])
+
+    def test_a_name_that_led_to_a_local_address_is_flagged(self):
+        from egress.models import LOCAL_NAME
+
+        ingest.ingest(envelope([row(host="nas.example.net", sni="", outcome="private_addr", addrs=[], up=0,
+                                    down=0),
+                                row(host="10.0.0.5", sni="", outcome="private_addr", addrs=[], up=0, down=0)]))
+        n = EgressNotice.objects.get()
+        self.assertEqual((n.kind, n.host, n.pushable), (LOCAL_NAME, "nas.example.net", False))
+        ingest.ingest(envelope([row(host="nas.example.net", sni="", outcome="private_addr", addrs=[], up=0,
+                                    down=0)]))
+        self.assertEqual(EgressNotice.objects.count(), 1)  # once per app and name
 
     def test_hub_cap(self):
         with mock.patch.object(ingest, "HUB_KEYS", 1):
@@ -256,7 +350,7 @@ class MismatchTests(TestCase):
         self.addCleanup(p.stop)
 
     def mismatch(self, **over):
-        return row(host="api.example.net", sni="cdn.other.org", mismatch=True, **over)
+        return row(**{"host": "api.example.net", "sni": "cdn.other.org", "mismatch": True, **over})
 
     def test_raised_once_even_without_a_baseline_but_not_pushed(self):
         ingest.ingest(envelope([self.mismatch()]))
@@ -294,6 +388,28 @@ class MismatchTests(TestCase):
 
     def test_looks_fine_with_nothing_to_clear(self):
         self.assertIsNone(notices.looks_fine("weather", "example.net", None))
+
+    def test_notices_per_day_cap(self):
+        with mock.patch.object(notices, "NOTICES_DAY", 3), mock.patch.object(notices, "MAX_OPEN", 100):
+            for i in range(6):
+                notices.raise_new_domain("weather", f"d{i}.example", pushable=False)
+        self.assertEqual(EgressNotice.objects.count(), 3)
+        self.assertEqual(sum(EgressNotice.objects.values_list("count", flat=True)), 6)
+
+    def test_undo_is_one_use_and_reverses_only_its_own_action(self):
+        baseline.apply({"weather": frozenset({"example.net"})})
+        ingest.ingest(envelope([self.mismatch()]))
+        token = notices.looks_fine("weather", "example.net", mock.Mock(first_name="Stefan"))
+        # Someone acts again on the same domain after the first press.
+        ingest.ingest(envelope([self.mismatch(host="www.example.net", sni="cdn.third.org")]))
+        later = notices.looks_fine("weather", "example.net", mock.Mock(first_name="Ana"))
+        self.assertTrue(later)
+        self.assertTrue(notices.undo("weather", token))
+        # The first undo didn't reopen what the second press cleared.
+        self.assertEqual(EgressMismatchClear.objects.filter(host="www.example.net").count(), 1)
+        self.assertFalse(notices.undo("weather", token))  # one use
+        self.assertTrue(notices.undo("weather", later))
+        self.assertEqual(EgressMismatchClear.objects.count(), 0)
 
     def test_open_notices_cap(self):
         with mock.patch.object(notices, "MAX_OPEN", 2):

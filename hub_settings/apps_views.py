@@ -338,6 +338,16 @@ def _connection_marks():
         return set(), False
 
 
+def _reporting_on():
+    try:
+        from egress.models import EgressState
+
+        return EgressState.get().reporting
+    except Exception:  # noqa: BLE001 - the Apps list still works
+        log.exception("connection report switch unavailable")
+        return None
+
+
 @staff_page
 def installed(request):
     data = _catalog()
@@ -358,7 +368,8 @@ def installed(request):
                                and ((r["update"] and not r["approval"]) or (r["build"] and not r["update"]))),
                    busy=any(r["busy"] for r in rows) or jobs.running("*"),
                    enabled=supervisor.enabled(), catalog_ok=data is not None,
-                   data_unconfirmed=request.GET.get("data_unconfirmed", "")[:80], dns_leak=dns_leak)
+                   data_unconfirmed=request.GET.get("data_unconfirmed", "")[:80], dns_leak=dns_leak,
+                   egress_reporting=_reporting_on(), show_reports=bool(records))
 
 
 @staff_page
@@ -571,7 +582,7 @@ def _talks_to(request, record):
     except ValueError:
         days = report.DEFAULT_RANGE
     try:
-        return report.card(record.app_id, _app_name(record), record.approved_network, days=days,
+        return report.card(record.app_id, _app_name(record), report.effective_network(record), days=days,
                            show_all=request.GET.get("all") == "1")
     except Exception:  # noqa: BLE001 - the rest of the page still works
         log.exception("Talks to card failed for %s", record.app_id)

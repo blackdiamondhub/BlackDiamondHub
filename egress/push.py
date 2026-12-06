@@ -142,6 +142,31 @@ def _deliver(title, body, click):
     return phone.deliver(title, body, priority="default", click_path=click, who="connections")
 
 
+
+
+def _definite(detail):
+    """True when ntfy surely didn't take the message: it was never reached, or
+    it refused it (4xx). A 5xx, a read timeout or anything else may have been
+    delivered, so it is never resent."""
+    return detail in DEFINITE or (detail.startswith("HTTP 4") and len(detail) == 8)
+
+
+def _carry_over(pk, now, detail):
+    """The batch can't go out on its date: its notices wait for the next push.
+    The date stays used once a delivery was attempted (one may have counted);
+    with none attempted it is freed."""
+    batch = EgressPushBatch.objects.get(pk=pk)
+    fields = {"state": FAILED, "attempts": MAX_ATTEMPTS, "detail": detail[:64]}
+    if batch.attempts == 0:
+        fields["send_date"] = None
+    EgressPushBatch.objects.filter(pk=pk).update(**fields)
+    EgressNotice.objects.filter(batch_id=pk).update(batch=None)
+    gather(now)
+    used = batch.attempts > 0 and local_date(now) == batch.send_date
+    EgressPushBatch.objects.filter(state=GATHERING).update(due_at=_next_day(now) if used else _held(now))
+    return "carried"
+
+
 def tick(now=None):
     """One pass: settle a stuck send, retry a failed one, send a due batch.
     Returns what it did (for tests and logs; never names)."""
@@ -163,6 +188,9 @@ def tick(now=None):
     today = local_date(now)
     try:
         with transaction.atomic():
+            # Under the switch's lock: a push never starts after reports were turned off.
+            if not EgressState.locked().reporting:
+                return "off"
             claimed = EgressPushBatch.objects.filter(pk=batch.pk, state=GATHERING).update(
                 state=SENDING, send_date=today, claimed_at=now, claimed_by=f"{os.getpid()}:{uuid.uuid4().hex[:8]}")
     except IntegrityError:
@@ -173,7 +201,7 @@ def tick(now=None):
         return "raced"
     pending = list(_pending(now))
     if not pending:
-        # Nothing left (all acknowledged): free the date for a later notice today.
+        # Nothing left (all acknowledged) and nothing attempted: free the date for a later notice today.
         EgressPushBatch.objects.filter(pk=batch.pk).update(state=SENT, send_date=None, detail="empty")
         return "empty"
     EgressNotice.objects.filter(pk__in=[n.pk for n in pending]).update(batch=batch)
@@ -181,15 +209,21 @@ def tick(now=None):
 
 
 def _send(pk, notices, now):
+    batch = EgressPushBatch.objects.get(pk=pk)
+    if local_date(now) != batch.send_date:
+        return _carry_over(pk, now, "date")  # the push counts against the day it is actually sent
     message = compose(notices)
     if message is None:
-        EgressPushBatch.objects.filter(pk=pk).update(state=SENT, detail="empty")
+        fields = {"state": SENT, "detail": "empty"}
+        if batch.attempts == 0:
+            fields["send_date"] = None  # nothing was ever attempted: the date is still free
+        EgressPushBatch.objects.filter(pk=pk).update(**fields)
         return "empty"
     EgressPushBatch.objects.filter(pk=pk).update(attempts=F("attempts") + 1)
     try:
         ok, detail = _deliver(*message)
     except Exception as exc:  # noqa: BLE001 - unknown whether it went
-        ok, detail = False, type(exc).__name__
+        detail = type(exc).__name__
         log.warning("connection push outcome unknown: %s", detail)
         EgressPushBatch.objects.filter(pk=pk).update(state=AMBIGUOUS, detail=detail[:64])
         return "ambiguous"
@@ -199,39 +233,38 @@ def _send(pk, notices, now):
     if detail == "no_topic":
         EgressPushBatch.objects.filter(pk=pk).update(state=FAILED, attempts=MAX_ATTEMPTS, detail=detail)
         return "no_topic"
-    if detail.startswith("HTTP ") or detail in DEFINITE:
-        batch = EgressPushBatch.objects.get(pk=pk)
-        at = _held(now + RETRY)
-        if batch.attempts >= MAX_ATTEMPTS:
-            EgressPushBatch.objects.filter(pk=pk).update(state=FAILED, detail=detail[:64])
-            return "failed"
-        if local_date(at) != batch.send_date:
-            # The retry would land on another day: give the date's slot up; the
-            # notices go back to wait for the next push.
-            EgressPushBatch.objects.filter(pk=pk).update(state=FAILED, attempts=MAX_ATTEMPTS, detail=detail[:64])
-            EgressNotice.objects.filter(batch_id=pk).update(batch=None)
-            gather(now)
-            EgressPushBatch.objects.filter(state=GATHERING).update(due_at=_next_day(now))
-            return "failed"
-        EgressPushBatch.objects.filter(pk=pk).update(state=FAILED, due_at=at, detail=detail[:64])
-        return "retry"
-    log.warning("connection push outcome unknown: %s", detail)
-    EgressPushBatch.objects.filter(pk=pk).update(state=AMBIGUOUS, detail=detail[:64])
-    return "ambiguous"
+    if not _definite(detail):
+        log.warning("connection push outcome unknown: %s", detail)
+        EgressPushBatch.objects.filter(pk=pk).update(state=AMBIGUOUS, detail=detail[:64])
+        return "ambiguous"
+    batch.refresh_from_db()
+    if batch.attempts >= MAX_ATTEMPTS:
+        EgressPushBatch.objects.filter(pk=pk).update(state=FAILED, detail=detail[:64])
+        return "failed"
+    at = _held(now + RETRY)
+    if local_date(at) != batch.send_date:
+        # The retry would land on another day: the notices wait for the next push.
+        _carry_over(pk, now, detail)
+        return "failed"
+    EgressPushBatch.objects.filter(pk=pk).update(state=FAILED, due_at=at, detail=detail[:64])
+    return "retry"
 
 
 def _retry(batch, now):
+    """A failed send's next try: only on its own date, outside quiet hours,
+    and while reports are on (all checked again here, not just when it failed)."""
+    if local_date(now) != batch.send_date:
+        return _carry_over(batch.pk, now, batch.detail)
     held = quiet_hours.held_until(now, ap.CHECK)
     if held:
         if local_date(held) != batch.send_date:
-            EgressPushBatch.objects.filter(pk=batch.pk).update(attempts=MAX_ATTEMPTS)
-            EgressNotice.objects.filter(batch_id=batch.pk).update(batch=None)
-            gather(now)
-            EgressPushBatch.objects.filter(state=GATHERING).update(due_at=_next_day(now))
-            return "failed"
+            return _carry_over(batch.pk, now, batch.detail)
         EgressPushBatch.objects.filter(pk=batch.pk).update(due_at=held)
         return "held"
-    claimed = EgressPushBatch.objects.filter(pk=batch.pk, state=FAILED).update(state=SENDING, claimed_at=now)
+    with transaction.atomic():
+        if not EgressState.locked().reporting:
+            return "off"
+        claimed = EgressPushBatch.objects.filter(pk=batch.pk, state=FAILED).update(state=SENDING, claimed_at=now)
     if not claimed:
         return "raced"
     notices = list(EgressNotice.objects.filter(batch_id=batch.pk, acked_at__isnull=True).order_by("created", "pk"))

@@ -8,7 +8,8 @@ from django.template.loader import get_template
 from django.test import SimpleTestCase
 
 _REFERENCE = re.compile(r"""{%\s*(?:extends|include)\s+["']([^"']+)["']""")
-CORE_TEMPLATES = {"base.html", "hub_settings/_layout.html"}
+# Core templates any plugin may include (the egress app is core: always installed).
+CORE_TEMPLATES = {"base.html", "hub_settings/_layout.html", "egress/_talks_to.html"}
 
 
 def _plugin_apps():

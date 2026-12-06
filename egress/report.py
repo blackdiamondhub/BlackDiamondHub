@@ -8,7 +8,8 @@ times in the hub's zone. ``api.report`` hands the same data to later readers
 from collections import defaultdict
 from datetime import timedelta
 
-from django.db.models import Max, Q, Sum
+from django.db.models import Case, Count, F, IntegerField, Max, Q, Sum, Value, When, Window
+from django.db.models.functions import RowNumber
 from django.utils import timezone
 
 from hub import quiet_hours
@@ -26,6 +27,9 @@ PAGE = 20
 NAMES_SHOWN = 3
 NAMES_MAX = 50
 DIDNT_MAX = 100
+DOMAINS_MAX = 500  # "Show all" stops here (a hub-wide day caps an app's keys anyway)
+NOTICES_MAX = 200
+PAIRS_MAX = 200
 STALE = timedelta(minutes=15)
 
 REASONS = {
@@ -85,6 +89,15 @@ def when(dt, now=None, tz=None):
     return text
 
 
+def since_when(dt, now=None, tz=None):
+    """The stale line's time: "2:34 PM" today, else rule 16's "Yesterday, 11:40 PM"."""
+    tz = tz or quiet_hours.site_tz()
+    now = now or timezone.now()
+    if dt.astimezone(tz).date() == now.astimezone(tz).date():
+        return clock(dt.astimezone(tz))
+    return when(dt, now, tz)
+
+
 def tz_note(now=None, tz=None):
     from wallscreens.views import tz_note as note
 
@@ -108,19 +121,78 @@ def freshness(now):
     return {"at": last, "stale": last is None or now - last > STALE, "ever": last is not None}
 
 
-def _no_gateway():
+def _manager(fresh, app_id):
+    """None when the card can show rows; else "unsupported" (the app manager
+    positively has no connection reports) or "unavailable" (it couldn't be
+    asked just now)."""
     from . import auth
 
-    return auth.gateway_info() is None
+    if fresh["ever"] or EgressHost.objects.filter(app_id=app_id).exists():
+        return None
+    status = auth.status()
+    if status == auth.SUPPORTED:
+        return None
+    return status
 
 
-def _rows(app_id, since_day):
-    qs = EgressHost.objects.filter(app_id=app_id, outcome=OK)
-    return qs if since_day is None else qs.filter(day__gte=since_day)
+def effective_network(record):
+    """What the app actually runs with: the app manager's own answer when the
+    hub has it, else the lesser of what was asked for and what was approved
+    (``lan`` needs its own approval and is ``outbound`` without it)."""
+    if record.network in NETWORKS:
+        return record.network
+    requested = ((record.manifest or {}).get("network") or "none") if isinstance(record.manifest, dict) else "none"
+    approved = record.approved_network or "none"
+    if requested not in NETWORKS:
+        requested = "none"
+    if approved not in NETWORKS:
+        approved = "none"
+    net = min(requested, approved, key=NETWORKS.index)
+    if net == "lan" and not record.allow_lan:
+        net = "outbound"
+    return net
+
+
+NETWORKS = ("none", "outbound", "lan")
+
+
+def _names(rows, shown):
+    """``{domain: (names newest first, how many)}`` for the shown domains
+    only, at most NAMES_MAX names each, in two bounded queries."""
+    named = rows.filter(domain__in=shown).exclude(host__in=N.SENTINELS)
+    counts = dict(named.values("domain").annotate(n=Count("host", distinct=True)).values_list("domain", "n"))
+    per = (named.values("domain", "host").annotate(last=Max("last_seen"))
+           .annotate(rn=Window(RowNumber(), partition_by=[F("domain")], order_by=[F("last").desc(), F("host").asc()]))
+           .filter(rn__lte=NAMES_MAX).order_by("domain", "rn"))
+    out = defaultdict(list)
+    for r in per:
+        out[r["domain"]].append(r["host"])
+    return {d: (out.get(d, []), counts.get(d, 0)) for d in shown}
+
+
+def _pairs(rows, shown, open_pairs, cleared):
+    """``{domain: [(host, sni, last, ech)]}``: the open Doesn't match pairs of
+    the shown domains (open notices are capped, so this is too)."""
+    if not open_pairs:
+        return {}
+    qs = (rows.filter(domain__in=shown, mismatch=True)
+          .values("domain", "host", "sni")
+          .annotate(last=Max("last_seen"), ech=Count("id", filter=Q(ech=True)))
+          .order_by("-last")[:PAIRS_MAX])
+    out = defaultdict(list)
+    for r in qs:
+        pair = (r["host"], r["sni"])
+        if pair in open_pairs and pair not in cleared and r["sni"] not in N.SENTINELS:
+            out[r["domain"]].append((r["host"], r["sni"], r["last"], r["ech"] > 0))
+    return out
 
 
 def card(app_id, app_name, network, days=DEFAULT_RANGE, show_all=False, now=None):
-    """Everything the Talks to card needs, as display-ready values."""
+    """Everything the Talks to card needs, as display-ready values.
+
+    Every read is a bounded query: rows are grouped by domain in the
+    database, at most PAGE (or DOMAINS_MAX with "Show all") domains come
+    back, and names and pairs are fetched for the shown domains only."""
     now = now or timezone.now()
     tz = quiet_hours.site_tz()
     days = days if days in RANGES else DEFAULT_RANGE
@@ -131,79 +203,65 @@ def card(app_id, app_name, network, days=DEFAULT_RANGE, show_all=False, now=None
         out["state"] = "lan"
         return out
     fresh = freshness(now)
-    if not fresh["ever"] and not EgressHost.objects.filter(app_id=app_id).exists() and _no_gateway():
-        out["state"] = "unsupported"  # an app manager with no connection reports (404)
+    manager = _manager(fresh, app_id)
+    if manager is not None:
+        out["state"] = manager
         return out
     out["state"] = network if network in ("none", "outbound") else "outbound"
     out["updated"] = when(fresh["at"], now, tz) if fresh["at"] else ""
     out["stale"] = fresh["stale"] and state.reporting
-    out["stale_since"] = clock(fresh["at"].astimezone(tz)) if fresh["at"] else ""
+    out["stale_since"] = since_when(fresh["at"], now, tz) if fresh["at"] else ""
     out["seeded"] = app_id in baseline.current()
     since = (now - timedelta(days=days - 1)).astimezone(tz).date()
 
-    domains = {d.domain: d for d in EgressDomain.objects.filter(app_id=app_id)}
-    open_notices = list(EgressNotice.objects.filter(app_id=app_id, acked_at__isnull=True))
+    open_notices = list(EgressNotice.objects.filter(app_id=app_id, acked_at__isnull=True)
+                        .order_by("-created")[:NOTICES_MAX])
     open_new = {n.domain for n in open_notices if n.kind == NEW_DOMAIN}
     open_pairs = {(n.host, n.sni) for n in open_notices if n.kind == MISMATCH}
-    cleared = set(EgressMismatchClear.objects.filter(app_id=app_id).values_list("host", "sni"))
+    cleared = set(EgressMismatchClear.objects.filter(app_id=app_id, host__in={h for h, _ in open_pairs})
+                  .values_list("host", "sni"))
+    flagged = set(open_new) | {psl.domain_of(h) for h, _ in open_pairs}
 
-    flagged = {d for d, rec in domains.items() if rec.status == NEW and d in open_new}
-    flagged |= {psl.domain_of(h) for h, _ in open_pairs}
-    agg = defaultdict(lambda: {"conns": 0, "up": 0, "down": 0, "last": None, "names": {}, "pairs": {},
-                               "ech": False})
-    in_range = _rows(app_id, since)
-    always = _rows(app_id, None).filter(domain__in=flagged)  # flagged rows show whatever the range
-    seen_ids = set()
-    for qs in (in_range, always):
-        for h in qs.only("id", "host", "sni", "domain", "conns", "up", "down", "last_seen", "mismatch", "ech"):
-            if h.id in seen_ids:
-                continue
-            seen_ids.add(h.id)
-            key = h.host if h.host == N.OTHER else h.domain
-            a = agg[key]
-            a["conns"] += h.conns
-            a["up"] += h.up
-            a["down"] += h.down
-            a["last"] = h.last_seen if a["last"] is None else max(a["last"], h.last_seen)
-            if h.host != N.OTHER:
-                a["names"][h.host] = max(a["names"].get(h.host, h.last_seen), h.last_seen)
-            if h.mismatch and (h.host, h.sni) not in cleared and h.sni not in N.SENTINELS:
-                pair = a["pairs"].setdefault((h.host, h.sni), h.last_seen)
-                a["pairs"][(h.host, h.sni)] = max(pair, h.last_seen)
-                a["ech"] = a["ech"] or h.ech
+    rows = EgressHost.objects.filter(app_id=app_id, outcome=OK).filter(Q(day__gte=since) | Q(domain__in=flagged))
+    grouped = (rows.values("domain")
+               .annotate(conns=Sum("conns"), up=Sum("up"), down=Sum("down"), last=Max("last_seen"),
+                         flag=Case(When(domain__in=flagged, then=Value(0)), default=Value(1),
+                                   output_field=IntegerField())))
+    total = rows.values("domain").distinct().count()
+    limit = DOMAINS_MAX if show_all else PAGE
+    top = list(grouped.order_by("flag", "-last", "domain")[:limit])
+    shown = [g["domain"] for g in top]
+    statuses = {d.domain: d for d in EgressDomain.objects.filter(app_id=app_id, domain__in=shown)}
+    names = _names(rows, shown)
+    pairs = _pairs(rows, shown, open_pairs, cleared)
 
-    rows = []
-    for dom, a in agg.items():
-        rec = domains.get(dom)
+    for g in top:
+        dom = g["domain"]
+        rec = statuses.get(dom)
         new = bool(out["seeded"] and rec is not None and rec.status == NEW and dom in open_new)
-        mism = any(p in open_pairs for p in a["pairs"])
-        names = sorted(a["names"], key=lambda n: a["names"][n], reverse=True)
-        if names == [dom]:
-            names = []
-        ip = N.is_ip(dom)
+        dom_pairs = pairs.get(dom, [])
+        listed, n_names = names.get(dom, ([], 0))
+        if listed == [dom] and n_names == 1:
+            listed, n_names = [], 0
         row = {
-            "domain": label(dom), "key": dom, "ip": ip, "other": dom == N.OTHER,
-            "badge": "new" if new else ("mismatch" if mism else ""),
-            "names": names[:NAMES_SHOWN], "rest": names[NAMES_SHOWN:NAMES_MAX],
-            "hidden": max(0, len(names) - NAMES_MAX), "more": max(0, min(len(names), NAMES_MAX) - NAMES_SHOWN),
-            "seen": f"Last {when(a['last'], now, tz)}",
-            "facts": [count(a["conns"], "connection", "connections"), f"Sent {size(a['up'])}",
-                      f"Received {size(a['down'])}"],
-            "pairs": [{"host": h, "sni": s, "at": when(t, now, tz)}
-                      for (h, s), t in sorted(a["pairs"].items(), key=lambda kv: kv[1], reverse=True)
-                      if (h, s) in open_pairs][:NAMES_MAX],
-            "ech": a["ech"] and mism,
-            "last": a["last"],
+            "domain": label(dom), "key": dom, "ip": N.is_ip(dom), "other": dom == N.OTHER,
+            "badge": "new" if new else ("mismatch" if dom_pairs else ""),
+            "names": listed[:NAMES_SHOWN], "rest": listed[NAMES_SHOWN:NAMES_MAX],
+            "hidden": max(0, n_names - NAMES_MAX), "more": max(0, min(n_names, NAMES_MAX) - NAMES_SHOWN),
+            "seen": f"Last {when(g['last'], now, tz)}",
+            "facts": [count(g["conns"] or 0, "connection", "connections"), f"Sent {size(g['up'])}",
+                      f"Received {size(g['down'])}"],
+            "pairs": [{"host": h, "sni": s, "at": when(t, now, tz)} for h, s, t, _ in dom_pairs],
+            "ech": any(e for *_, e in dom_pairs),
             "reviewed": "",
         }
         if rec is not None and rec.status == REVIEWED and rec.reviewed_at:
             who = rec.reviewed_by or "an admin"
             row["reviewed"] = f"Marked fine by {who}, {when(rec.reviewed_at, now, tz)}"
-        rows.append(row)
-    rows.sort(key=lambda r: (0 if r["badge"] else 1, -r["last"].timestamp()))
-    out["total"] = len(rows)
-    out["rows"] = rows if show_all else rows[:PAGE]
-    out["more"] = 0 if show_all else max(0, len(rows) - PAGE)
+        out["rows"].append(row)
+    out["total"] = total
+    out["more"] = max(0, total - len(out["rows"]))
+    out["capped"] = show_all and total > DOMAINS_MAX
     out["ever"] = EgressHost.objects.filter(app_id=app_id).exists()
 
     didnt = (EgressHost.objects.filter(app_id=app_id, outcome__in=DIDNT, day__gte=since)
@@ -218,12 +276,25 @@ def card(app_id, app_name, network, days=DEFAULT_RANGE, show_all=False, now=None
     out["overflow"] = gaps.filter(kind="overflow").exists()
     restart = gaps.exclude(kind="overflow").order_by("-end").first()
     out["gap_at"] = when(restart.start, now, tz) if restart else ""
+    out.update(check_summary(app_id, app_name, open_notices, state.reporting, now, tz))
+    return out
+
+
+def check_summary(app_id, app_name, open_notices=None, reporting=None, now=None, tz=None):
+    """The top-of-page note: ``{"check": n, "check_note": text}``."""
+    now = now or timezone.now()
+    tz = tz or quiet_hours.site_tz()
+    if reporting is None:
+        reporting = EgressState.get().reporting
+    if open_notices is None:
+        open_notices = list(EgressNotice.objects.filter(app_id=app_id, acked_at__isnull=True)
+                            .order_by("-created")[:NOTICES_MAX])
     items = [n for n in open_notices if n.kind in (NEW_DOMAIN, MISMATCH)]
-    out["check"] = len(items) if state.reporting else 0
-    if len(items) == 1 and items[0].kind == NEW_DOMAIN:
+    n = len(items) if reporting else 0
+    out = {"check": n, "check_note": ""}
+    if n == 1 and items[0].kind == NEW_DOMAIN:
         out["check_note"] = (f"{app_name} contacted {items[0].domain} for the first time "
                              f"({when(items[0].created, now, tz)}).")
-    elif items:
-        n = len(items)
+    elif n:
         out["check_note"] = f"{app_name} has {n} {'thing' if n == 1 else 'things'} to check in Talks to."
     return out

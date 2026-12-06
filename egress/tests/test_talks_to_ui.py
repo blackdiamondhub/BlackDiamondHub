@@ -84,6 +84,13 @@ SHORT = ".tt-facts span, .tt-fine, .tt-fresh, .ap-tabs a, .tt-badge, .tt-dc .n, 
 class TalksToBrowserCase(CardMixin, SeleniumTestCase):
     def setUp(self):
         super().setUp()
+        # The shots use Mercer Island's zone (UX: times and the footer in the hub's zone).
+        from unittest.mock import patch
+        from zoneinfo import ZoneInfo
+
+        p = patch("hub.quiet_hours.site_tz", return_value=ZoneInfo("America/Los_Angeles"))
+        p.start()
+        self.addCleanup(p.stop)
         login_via_browser(self.browser, self.live_server_url, "stefan", "pw")
         self.addCleanup(self.browser.execute_cdp_cmd, "Emulation.clearDeviceMetricsOverride", {})
 
@@ -194,7 +201,22 @@ class TalksToBrowserTests(TalksToBrowserCase):
                     "return [!!(r.compareDocumentPosition(b)&Node.DOCUMENT_POSITION_FOLLOWING), bad];")
                 self.assertTrue(lone[0], "button should follow the expanded names")
                 self.assertEqual(lone[1], [])
+                more = self.browser.find_element(By.CSS_SELECTOR, ".tt-more")
+                self.assertEqual(more.text, "Show fewer")
+                self.assertEqual(more.get_attribute("aria-label"), "Show fewer names for bigcdn.net")
                 self.shot("more-expanded", size, at=".tt-more")
+                # Closing keeps the domain in view and puts the closed label back.
+                self.browser.execute_script("window.scrollBy(0, 400)")
+                self.click(".tt-more")
+                self.assertEqual(more.text, "+ 37 more")
+                self.assertEqual(more.get_attribute("aria-label"), "Show 37 more names for bigcdn.net")
+                top = self.browser.execute_script(
+                    "var r=document.querySelector('.tt-more').closest('.tt-row').getBoundingClientRect();"
+                    "return [r.top, r.bottom, innerHeight];")
+                self.assertGreaterEqual(top[0], 60, "the domain is under the navbar")
+                self.assertLess(top[0], top[2], "the domain is off the bottom")
+                self.shot("more-closed", size)
+                self.click(".tt-more")
                 self.click(".tt-didnt summary")
                 time.sleep(0.3)  # let the chevron finish turning
                 self.shot("didnt-open", size, at=".tt-didnt")
@@ -224,6 +246,91 @@ class TalksToBrowserTests(TalksToBrowserCase):
                     EC.invisibility_of_element_located((By.CSS_SELECTOR, "#tt-snack")))
                 WebDriverWait(self.browser, 10).until(
                     lambda b: not b.find_elements(By.CSS_SELECTOR, ".tt-badge.ok"))
+
+    def test_top_note_counts_down_and_back(self):
+        self.full()
+        for s in SHOT_SIZES[1:]:
+            self.open(s, query="")
+            self.shot("top-note", s, at="#tt-check")
+        size = SHOT_SIZES[0]
+        self.open(size, query="")
+        self.shot("top-note", size, at="#tt-check")
+        link = self.browser.find_element(By.CSS_SELECTOR, "#tt-check-link")
+        self.assertEqual(link.text, "Check them \u203a")
+        self.assertGreaterEqual(link.size["height"], TOUCH_PX)
+        style = self.browser.execute_script(
+            "var s=getComputedStyle(arguments[0]);return [s.textDecorationLine, s.color];", link)
+        self.assertEqual(style[0], "none")
+        fine = ".tt-row .tt-fine:not(.done)"
+
+        def mark_one():
+            before = len(self.browser.find_elements(By.CSS_SELECTOR, fine))
+            self.click(fine)
+            WebDriverWait(self.browser, 10).until(
+                lambda b: len(b.find_elements(By.CSS_SELECTOR, fine)) == before - 1)
+            WebDriverWait(self.browser, 10).until(
+                EC.visibility_of_element_located((By.CSS_SELECTOR, "#tt-snack")))
+
+        # Mark rows fine until one thing is left: the note counts down in place.
+        while self.browser.find_element(By.CSS_SELECTOR, "#tt-check-link").text != "Check it \u203a":
+            self.assertEqual(self.browser.find_element(By.CSS_SELECTOR, "#tt-check-link").text,
+                             "Check them \u203a")
+            mark_one()
+        self.shot("top-note-one", size, at="#tt-check")
+        mark_one()
+        WebDriverWait(self.browser, 10).until(lambda b: not b.find_elements(By.CSS_SELECTOR, "#tt-check"))
+        self.click("#tt-undo button")
+        WebDriverWait(self.browser, 10).until(
+            lambda b: b.find_elements(By.CSS_SELECTOR, "#tt-check-link")
+            and b.find_element(By.CSS_SELECTOR, "#tt-check-link").text == "Check it \u203a")
+
+    def test_range_chips_are_centred(self):
+        self.full()
+        for width in WIDTHS:
+            with self.subTest(width=width):
+                self.open((width, 900))
+                gaps = self.browser.execute_script(
+                    "var n=document.querySelector('#talks-to .ap-tabs'),r=n.getBoundingClientRect();"
+                    "var c=[].map.call(n.querySelectorAll('a'),function(a){return a.getBoundingClientRect()});"
+                    "var s=getComputedStyle(n);var l=r.left+parseFloat(s.paddingLeft),rt=r.right-parseFloat(s.paddingRight);"
+                    "return [c[0].left-l, rt-c[c.length-1].right, c[1].left-c[0].right, c[2].left-c[1].right,"
+                    " c[0].width, c[1].width, c[2].width];")
+                self.assertAlmostEqual(gaps[0], gaps[1], delta=2, msg=f"centred in the band: {gaps}")
+                self.assertAlmostEqual(gaps[2], gaps[3], delta=1, msg=f"even spacing: {gaps}")
+                self.assertAlmostEqual(gaps[4], gaps[6], delta=1, msg=f"equal chips: {gaps}")
+        for size in SHOT_SIZES:
+            self.open(size)
+            self.shot("range-chips", size, at="#talks-to .ap-tabs")
+
+    def test_reports_switch(self):
+        self.full()
+        for size in SHOT_SIZES:
+            with self.subTest(size=size):
+                self.open(size, "hub_settings_apps", (), "", "#connection-reports")
+                self.check("#connection-reports", targets="button:not([hidden]), .hst-tog", short="h3")
+                self.shot("reports-switch-on", size, at="#connection-reports")
+        self.open(SHOT_SIZES[0], "hub_settings_apps", (), "", "#connection-reports")
+        self.click("#connection-reports .hst-tog")
+        WebDriverWait(self.browser, 10).until(
+            EC.visibility_of_element_located((By.CSS_SELECTOR, "#connection-reports .ap-reports-msg")))
+        self.assertFalse(EgressState.get().reporting)
+        self.assertFalse(self.browser.find_element(By.CSS_SELECTOR, "#ap-reports").is_selected())
+        for size in SHOT_SIZES:
+            self.open(size, "hub_settings_apps", (), "", "#connection-reports")
+            self.shot("reports-switch-off", size, at="#connection-reports")
+
+    def test_unavailable_state(self):
+        from broker import supervisor
+
+        from .base import gateway
+
+        with gateway(error=supervisor.SupervisorUnavailable("asleep")):
+            for size in SHOT_SIZES:
+                with self.subTest(size=size):
+                    self.open(size)
+                    self.check()
+                    self.assertIn("listed right now", self.browser.find_element(By.CSS_SELECTOR, "#talks-to").text)
+                    self.shot("state-unavailable", size, at="#talks-to-h", card=True)
 
     def test_states(self):
         cases = (

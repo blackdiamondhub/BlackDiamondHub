@@ -16,7 +16,8 @@ DIGEST = "sha256:" + "d" * 64
 def info(**over):
     data = {"verifier": VERIFIER, "epoch": 1, "address": GW_ADDR, "digest": DIGEST, "rev": "abc",
             "state": "running", "running_verifier_matches": True,
-            "dns_isolation": {"state": "ok", "effective": "ok", "layers": {}, "subjects": [], "checked": 0}}
+            "dns_isolation": {"state": "ok", "detail": "", "effective": ["hardened"], "layers": {"hardened": "ok"},
+                              "subjects": ["none"], "checked": 1, "seconds": 2}}
     data.update(over)
     return data
 

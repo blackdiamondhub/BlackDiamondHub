@@ -1050,9 +1050,29 @@ def uninstall(app_id, purge=False, *, eligible=None):
 
 
 def _uninstall(app_id, record, purge):
+    result = {"deleted": False, "purged_data": False}
+    if purge:
+        from egress import jobs as egress_jobs
+
+        try:  # the tombstone first: once it's written, the report's delete is retried until done
+            egress_jobs.mark_purge(app_id)
+        except Exception as exc:  # noqa: BLE001 - the database being unreachable
+            raise ServiceError(f"couldn't clear its connection report ({type(exc).__name__}); "
+                               "nothing was uninstalled") from exc
+    try:
+        result = _uninstall_app(app_id, record, purge, result)
+    except BaseException:
+        if purge:  # not uninstalled: its report stays as it was
+            egress_jobs.unmark_purge(app_id)
+        raise
+    if purge:
+        egress_jobs.run_purge(app_id)  # a failure is retried by the waker (the tombstone stays)
+    return result
+
+
+def _uninstall_app(app_id, record, purge, result):
     from appliances import remove
 
-    result = {"deleted": False, "purged_data": False}
     if record is not None:
         try:  # first: if history can't be cleared, nothing else is touched
             remove.remove_all(record)
@@ -1071,13 +1091,6 @@ def _uninstall(app_id, record, purge):
         with transaction.atomic():
             guest_access.on_uninstall(app_id)
             record.delete()
-    if purge:
-        try:
-            from egress.jobs import purge_app
-
-            purge_app(app_id)
-        except Exception:  # noqa: BLE001 - the report ages out by itself anyway
-            log.exception("couldn't clear %s's connection report", app_id)
     return result
 
 

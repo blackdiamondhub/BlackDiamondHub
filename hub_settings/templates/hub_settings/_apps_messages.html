@@ -1,3 +1,3 @@
-{% for m in messages %}{% if 'leftover' not in m.tags %}
+{% for m in messages %}{% if 'leftover' not in m.tags and 'reports' not in m.tags %}
 {% if 'neutral' in m.extra_tags %}<div class="hst-note" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ m }}</div>{% else %}<div class="hst-note {% if m.level_tag == 'error' %}bad{% elif m.level_tag == 'warning' %}warn{% else %}ok{% endif %}" role="status">{{ m }}</div>{% endif %}
 {% endif %}{% endfor %}
