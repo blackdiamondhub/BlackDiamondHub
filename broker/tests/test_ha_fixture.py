@@ -233,12 +233,13 @@ class RealHATests(TestCase):
         self.assertEqual(resp.status_code, 400, resp.content)
 
     def test_get_static_is_an_unauthenticated_get_on_the_real_transport(self):
-        # SDK get_static sends no token: HA's own-media URLs need auth, so
-        # the hub's allowlist entry for them fetches nothing (recorded in the
-        # plan); a speaker's art URL carries its own token and works.
+        # SDK get_static sends no token, so HA's media files (even the app's
+        # own uploads) can't be fetched with it: the hub refuses them; a
+        # speaker's art URL carries its own token and works.
         self.grant("media", "ha.read:media_player.*")
-        resp = self.rpc("ha.get_static", {"path": "/media/local/bdh/apps/hello/snaps/a.jpg"})
-        self.assertNotEqual(resp.status_code, 200)
+        self.assert_refused(self.rpc("ha.get_static", {"path": "/media/local/bdh/apps/hello/snaps/a.jpg"}))
+        self.assertEqual(requests.get(URL + "/media/local/bdh/apps/hello/snaps/a.jpg", timeout=10).status_code,
+                         401)
         pic = state("media_player.walkman")["attributes"].get("entity_picture")
         self.assertTrue(pic and pic.startswith("/api/media_player_proxy/media_player.walkman?"), pic)
         resp = self.rpc("ha.get_static", {"path": pic})

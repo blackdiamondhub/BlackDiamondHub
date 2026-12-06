@@ -1564,7 +1564,12 @@ def apply_access(record, holdings):
 
 
 def _unlimited_refused(entry):
-    return not ha_policy.legacy_accept() and any(
+    # Allowed during the transition (log mode, the hub still accepting such
+    # versions: every catalog app asks for unlimited access today); refused
+    # once this hub blocks or no longer accepts them.
+    if ha_policy.legacy_accept() and ha_policy.mode() != "enforce":
+        return False
+    return any(
         _is_legacy_call(p) for p in requested(entry)["permissions"])
 
 

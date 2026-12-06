@@ -265,15 +265,18 @@ class HomeAssistantTests(RpcTestCase):
                                          "data": base64.b64encode(b"x").decode(), "content_type": "image/jpeg"})
         self.refused("ha.get_static", {"path": "/local/x.png"})
         self.refused("ha.get_tts", {"engine_id": "tts.x", "message": "hi"})
-        self.app.granted_permissions = self.app.requested_permissions = ["media"]
+        self.app.granted_permissions = self.app.requested_permissions = ["media", "ha.read:camera.door"]
         save_all(self.app)
-        own = "/media/local/bdh/apps/cams/x.png"
+        own = "/api/image_proxy/camera.door?token=abc"
         with mock.patch("bdh_sdk.ha.get_static", return_value=b"png") as static:
             self.assertEqual(self.ok("ha.get_static", {"path": own}), base64.b64encode(b"png").decode())
             self.refused("ha.get_static", {"path": "http://evil/"}, code="forbidden", status=403)
             # Not this app's own media folder (or a proxy for an entity it reads).
+            # Only pictures of entities it reads: no media files (not even its
+            # own: HA needs a token for those), no TTS cache, nothing else.
             for path in ("/local/x.png", "/media/local/bdh/apps/other/x.png", "/api/tts_proxy/abc.mp3",
-                         "/media/local/bdh/apps/cams/../other/x.png", own + "?x=1"):
+                         "/media/local/bdh/apps/cams/x.png", "/media/local/bdh/apps/cams/../other/x.png",
+                         "/api/image_proxy/camera.garage?token=abc", "/api/image_proxy/camera.door/../x"):
                 self.refused("ha.get_static", {"path": path}, code="forbidden", status=403)
             self.refused("ha.get_static", {"path": own, "instance": "other"}, code="invalid", status=400)
         static.assert_called_once()

@@ -80,6 +80,16 @@ class AccessTests(SupervisorMixin, CatalogTestCase, TestCase):
         self.assertFalse(AppInstall.objects.exists())
         self.assertFalse(any(r.method == "PUT" for r in self.sup.requests))
 
+    def test_a_fresh_legacy_install_is_refused_once_this_hub_blocks(self):
+        ha_policy.set_mode("enforce")
+        self.publish(v("1.0.0", LEGACY))
+        with self.assertRaisesMessage(services.UnlimitedRefused, "so it can't be installed"):
+            services.install("hello")
+        self.assertFalse(AppInstall.objects.exists())
+        ha_policy.set_mode("log")
+        services.install("hello")
+        self.assertEqual(self.access(), [LEGACY])
+
     def test_a_scoped_install_gets_exactly_its_grant(self):
         self.publish(v("1.0.0", KITCHEN))
         services.install("hello")

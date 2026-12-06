@@ -775,8 +775,9 @@ _PROXY_RE = re.compile(r"/api/(?:media_player_proxy|image_proxy)/([a-z0-9_]+\.[a
 
 def static_allowed(install, grants, path):
     """Whether ``ha.get_static`` may fetch ``path``: a speaker's or camera's
-    picture (the app must be able to read that entity) or a file under the
-    app's own media folder. Nothing else (no TTS cache, no other app's files)."""
+    picture (the app must be able to read that entity). Nothing else: no TTS
+    cache, no media files (get_static sends no token, and HA serves those
+    only with one, so allowing them would be surface with no use)."""
     import posixpath
     from urllib.parse import unquote
 
@@ -788,10 +789,7 @@ def static_allowed(install, grants, path):
     if posixpath.normpath(route) != route:
         return False
     m = _PROXY_RE.fullmatch(route)
-    if m:
-        return g.can_read(grants, m.group(1))
-    own = f"/media/local/{MEDIA_NAMESPACE}{install.app_id}/"
-    return route.startswith(own) and "?" not in path
+    return bool(m) and g.can_read(grants, m.group(1))
 
 
 def ha_get_static(install, grants, payload):

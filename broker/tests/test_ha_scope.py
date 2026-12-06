@@ -5,6 +5,7 @@ gate to Block; seeds; Save; min_hub."""
 import copy
 import datetime
 import json
+import tempfile
 from unittest import mock
 
 from bdh_sdk import ha, ha_scope
@@ -543,6 +544,36 @@ class GateTests(TestCase):
         self.assertEqual(apps[0]["missing_paths"], ["on_tap"])
         self.count(4, kind="path:on_tap")
         self.assertTrue(self.gate()["ok"])
+
+    def test_a_restart_is_not_a_gap_but_a_lost_write_is(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.enterContext(self.settings(BDH_CATALOG_CACHE_DIR=tmp.name))
+        ha_policy._gaps.clear()
+
+        def restart():  # what a deploy does: the exit hook, then a fresh process
+            ha_policy._save_gaps_at_exit()
+            ha_policy._gaps.clear()
+
+        def write(n):
+            with mock.patch.object(ha_policy, "today", return_value=self.day(n)):
+                ha_policy.record("frame", kind="scoped", instance="ha", domain="switch",
+                                 service="turn_on", targets=("switch.a",))
+
+        for n in range(9, 0, -1):
+            write(n)
+            restart()  # a deploy every day
+        self.assertTrue(self.gate()["ok"], self.gate())
+        # A write whose telemetry is lost, then a restart before the next one:
+        # the gap survives the restart and resets the window.
+        with mock.patch.object(ha_policy, "_count", side_effect=RuntimeError("db down")):
+            write(3)
+        restart()
+        write(2)
+        g = self.gate()
+        self.assertFalse(g["ok"])
+        self.assertEqual(g["clean_since"], self.day(1))
+        self.assertEqual(HaShadowCount.objects.get(day=self.day(2), kind="scoped").telemetry_gaps, 1)
 
     def test_an_app_on_a_legacy_grant_blocks(self):
         for n in range(1, 9):
