@@ -67,27 +67,28 @@ class PurgeIntentTests(TransactionTestCase):
         purge = EgressPurge.objects.get(app_id="weather")
         self.assertIsNotNone(purge.requested)
         self.assertTrue(jobs.pending("weather"))  # the page says pending, not done
-        # The waker can't call it either way yet (a record, but the app manager has no app): it keeps it.
+        # The app manager has no such app (the record is one the failure left behind): the waker purges.
         with gone():
-            self.assertEqual(jobs.retry_purges(), 0)
-        self.assertTrue(EgressPurge.objects.filter(app_id="weather", requested__isnull=False).exists())
-        self.assertTrue(EgressHost.objects.exists())
-        # The admin runs the uninstall again: it goes through, and the report is cleared.
+            self.assertEqual(jobs.retry_purges(), 1)
+        self.assertFalse(EgressHost.objects.exists())
+        self.assertTrue(EgressPurge.objects.get(app_id="weather").done)
+        # The admin runs the uninstall again to finish the hub's side: nothing more is owed.
         with removed(), gone(), mock.patch("appliances.remove.remove_all"):
             result = services.uninstall("weather", purge=True)
         self.assertFalse(result["report_pending"])
-        self.assertFalse(EgressHost.objects.exists())
-        self.assertTrue(EgressPurge.objects.get(app_id="weather").done)
+        self.assertFalse(AppInstall.objects.filter(app_id="weather").exists())
 
-    def test_still_installed_is_settled_only_on_the_managers_word(self):
-        jobs.mark_purge("weather")  # an uninstall asked, then failed before the app manager acted
+    def test_the_waker_settles_only_on_the_app_being_gone(self):
+        jobs.mark_purge("weather")  # an uninstall asked, and its delete gave no clear answer
         with mock.patch("broker.supervisor.get_app", side_effect=RuntimeError("down")):
             self.assertEqual(jobs.retry_purges(), 0)
-        self.assertTrue(EgressPurge.objects.filter(requested__isnull=False).exists())  # can't say: kept
         with mock.patch("broker.supervisor.get_app", return_value={"id": "weather"}):
-            self.assertEqual(jobs.settle_requests(), 1)
-        self.assertFalse(EgressPurge.objects.exists())  # certainly still installed: withdrawn
+            self.assertEqual(jobs.settle_requests(), 0)  # it still has the app: kept, not withdrawn
+        self.assertTrue(EgressPurge.objects.filter(requested__isnull=False).exists())
         self.assertTrue(EgressHost.objects.exists())
+        with gone():
+            self.assertEqual(jobs.retry_purges(), 1)
+        self.assertFalse(EgressHost.objects.exists())
 
     def test_a_failure_before_removal_withdraws_it(self):
         # A definite refusal (409): the app manager didn't act. (An ambiguous one keeps it: test_review_r9.)
@@ -110,11 +111,14 @@ class PurgeIntentTests(TransactionTestCase):
         # After a cleanup failure that followed the removal (record rolled back, app gone) it drops the request.
         jobs.mark_purge("weather")
 
-        def old_gone(r):
-            return False if AppInstall.objects.filter(app_id=r.app_id).exists() else jobs.GONE
+        def old_settle(now=None):
+            for r in list(EgressPurge.objects.filter(requested__isnull=False)):
+                if AppInstall.objects.filter(app_id=r.app_id).exists():
+                    jobs.unmark_purge(r.app_id)  # "still installed": withdrawn
+            return 1
 
-        with gone(), mock.patch.object(jobs, "_gone", old_gone):
-            self.assertEqual(jobs.settle_requests(), 1)
+        with gone(), mock.patch.object(jobs, "settle_requests", old_settle):
+            jobs.retry_purges()
         self.assertFalse(EgressPurge.objects.exists())  # the request is lost
         self.assertTrue(EgressHost.objects.exists())  # and the data stays forever
 

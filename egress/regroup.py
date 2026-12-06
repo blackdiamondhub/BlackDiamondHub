@@ -4,10 +4,14 @@ The vendored list changes with a hub release (the monthly update PR). The
 regroup then runs in bounded batches (``BATCH`` distinct names each, in
 (app, host) order), each one its own transaction under the ``EgressState``
 lock, which is released between batches so ingest is never held up for long.
-``EgressState.regroup_sha`` and the (``regroup_app``, ``regroup_host``)
-cursor make it resumable: a crash or a deadline loses at most the batch in
-flight (rolled back), and redoing a batch changes nothing (a name already in
-its new group isn't moved). The waker runs batches for up to ``TICK_BUDGET``
+It makes two passes: names whose new group the catalog lists first, then the
+rest, so at the domain cap a listed name always takes a slot ahead of an
+unlisted one. Within a batch names are taken one at a time in that order, so
+the batch size decides only where transactions end, never who gets a slot.
+``EgressState.regroup_sha``, ``regroup_pass`` and the (``regroup_app``,
+``regroup_host``) cursor make it resumable: a crash or a deadline loses at
+most the batch in flight (rolled back), and redoing a batch changes nothing
+(a name already in its new group isn't moved). The waker runs batches for up to ``TICK_BUDGET``
 seconds a tick. Ingest regroups only its own chunk's names first, so a name
 seen mid-regroup lands where it belongs without waiting for the rest. Per name:
 
@@ -21,7 +25,12 @@ seen mid-regroup lands where it belongs without waiting for the rest. Per name:
 4. open notices follow their names; a New notice whose domain is now listed
    is settled;
 5. a group that splits off takes a slot under the app's domain cap, the
-   same way ingest does; past the cap its names fold into `(other)`.
+   same way ingest does; past the cap its names fold into `(other)`. A
+   group the regroup will empty (not one with a Looks fine) gives its slot up
+   the first time one of its names moves, so a listed name in pass 1 can have
+   it; the group itself stays (``slot_freed``) until its last name leaves, for
+   the rest to inherit from. Any still marked at the end (ingest gave it a
+   name meanwhile) or when a regroup starts over takes its slot back.
 
 ``EgressState.psl_sha`` records the list it was done with; until it equals
 the list in use, the catalog refresh waits (``baseline.refresh``).
@@ -82,17 +91,30 @@ def prepare(state):
         state.baseline = {**raw, "apps": group_baseline(raw), "psl": sha}
     # psl_sha is cleared until the pass ends: a list that changes back
     # mid-way still gets a full pass (some names already moved).
+    _take_back_freed()
     state.psl_sha, state.regroup_sha, state.regroup_app, state.regroup_host = "", sha, "", ""
-    state.save(update_fields=["baseline", "psl_sha", "regroup_sha", "regroup_app", "regroup_host"])
+    state.regroup_pass = 1
+    state.save(update_fields=["baseline", "psl_sha", "regroup_sha", "regroup_app", "regroup_host", "regroup_pass"])
+
+
+def _take_back_freed():
+    """A group whose slot was given up but which still has names counts again
+    (over the cap if need be: the counter follows the rows)."""
+    from . import ingest
+
+    for app_id in EgressDomain.objects.filter(slot_freed=True).values_list("app_id", flat=True):
+        ingest._reserve(f"domains:{app_id}", ingest.DOMAIN_DAY, 1 << 30)
+    EgressDomain.objects.filter(slot_freed=True).update(slot_freed=False)
 
 
 def chunk(state, pairs, now=None):
     """Inside ingest's lock, mid-regroup: regroup just the chunk's own
-    (app, host) names before it is stored. Bounded by the chunk."""
+    (app, host) names before it is stored, listed or not (so nothing it
+    stores looks new). Bounded by the chunk."""
     if state.psl_sha == list_sha():
         return
     prepare(state)
-    _apply(_moves(pairs), _base(state), now or timezone.now())
+    _apply(sorted(set(pairs)), _base(state), now or timezone.now())
 
 
 def ensure(budget=None, batch=None):
@@ -131,13 +153,18 @@ def _step(batch):
                      .exclude(host__in=N.SENTINELS)
                      .order_by("app_id", "host").values_list("app_id", "host").distinct()[:batch])
         if pairs:
-            _apply(_moves(pairs), _base(state), now)
+            _apply(pairs, _base(state), now, listed_only=state.regroup_pass == 1)
             state.regroup_app, state.regroup_host = pairs[-1]
             state.save(update_fields=["regroup_app", "regroup_host"])
             return False
+        if state.regroup_pass == 1:  # the listed names are done: now the rest, from the start
+            state.regroup_pass, state.regroup_app, state.regroup_host = 2, "", ""
+            state.save(update_fields=["regroup_pass", "regroup_app", "regroup_host"])
+            return False
         _settle_listed(_base(state), now)
-        state.psl_sha, state.regroup_app, state.regroup_host = sha, "", ""
-        state.save(update_fields=["psl_sha", "regroup_app", "regroup_host"])
+        _take_back_freed()
+        state.psl_sha, state.regroup_app, state.regroup_host, state.regroup_pass = sha, "", "", 1
+        state.save(update_fields=["psl_sha", "regroup_app", "regroup_host", "regroup_pass"])
         log.info("regrouped the stored domains for a new Public Suffix List")
         return True
 
@@ -146,64 +173,68 @@ def _base(state):
     return {app: set(d) for app, d in ((state.baseline or {}).get("apps") or {}).items()}
 
 
-def _moves(pairs):
-    """(app, old domain) -> {new domain: {hosts}} for the rows of ``pairs``
-    whose stored domain isn't the one this list gives."""
-    by_app = {}
+def _apply(pairs, base, now, listed_only=False):
+    """Move the stored rows of each (app, host) in ``pairs``, one name at a
+    time in the order given, to the group this list gives it. With
+    ``listed_only``, only names whose new group the catalog lists for the app."""
     for app_id, host in pairs:
-        if host not in N.SENTINELS:
-            by_app.setdefault(app_id, set()).add(host)
-    moves = {}
-    for app_id, hosts in by_app.items():
-        rows = (EgressHost.objects.filter(app_id=app_id, host__in=hosts)
-                .values_list("host", "domain").distinct())
-        for host, old in rows:
-            new = psl.domain_of(host)
-            if new != old:
-                moves.setdefault((app_id, old), {}).setdefault(new, set()).add(host)
-    return moves
+        if host in N.SENTINELS:
+            continue
+        new = psl.domain_of(host)
+        if listed_only and new not in base.get(app_id, ()):
+            continue
+        olds = (EgressHost.objects.filter(app_id=app_id, host=host).exclude(domain=new)
+                .values_list("domain", flat=True).distinct())
+        for old in sorted(olds):
+            _move(app_id, host, old, new, base, now)
 
 
-def _apply(moves, base, now):
+def _emptied(app_id, old):
+    """True when this list takes every name of the group elsewhere."""
+    hosts = EgressHost.objects.filter(app_id=app_id, domain=old).values_list("host", flat=True).distinct()
+    return all(h not in N.SENTINELS and psl.domain_of(h) != old for h in hosts.iterator())
+
+
+def _move(app_id, host, old, new, base, now):
     from . import ingest  # ingest imports this module
 
     day = ingest.DOMAIN_DAY
-    for (app_id, old), news in moves.items():
-        moving = set().union(*news.values())
-        src = EgressDomain.objects.select_for_update().filter(app_id=app_id, domain=old).first()
-        still = EgressHost.objects.filter(app_id=app_id, domain=old).exclude(host__in=moving).exists()
-        gone = src is not None and not still and src.status != REVIEWED
-        if gone:
-            # Its slot is free for what it splits into (a decision, Looks fine, stays).
-            src.delete()
+    src = EgressDomain.objects.select_for_update().filter(app_id=app_id, domain=old).first()
+    if src is not None and src.status != REVIEWED and not src.slot_freed and _emptied(app_id, old):
+        # The group will be empty when the regroup is done: its slot is free now
+        # (a decision, Looks fine, stays), the row stays for the rest to inherit from.
+        ingest._release(f"domains:{app_id}", day)
+        EgressDomain.objects.filter(pk=src.pk).update(slot_freed=True)
+        src.slot_freed = True
+    # A new group takes a slot through the same cap as ingest; past the cap the
+    # name folds into (other), as ingest folds it.
+    if _inherit(app_id, new, src, base, now):
+        EgressHost.objects.filter(app_id=app_id, domain=old, host=host).update(domain=new)
+        target = new
+    else:
+        _fold_hosts(app_id, old, [host])
+        target = N.OTHER
+    # Open notices follow their name (a mismatch keeps its host).
+    for n in EgressNotice.objects.filter(app_id=app_id, domain=old, host=host, acked_at__isnull=True):
+        _retarget(n, app_id, target)
+    if src is None or EgressHost.objects.filter(app_id=app_id, domain=old).exists():
+        return
+    # Its last name left: what it still has goes with that name, and it goes
+    # (a Looks fine stays, with its slot).
+    for n in EgressNotice.objects.filter(app_id=app_id, domain=old, acked_at__isnull=True):
+        _retarget(n, app_id, target)
+    if src.status != REVIEWED:
+        if not src.slot_freed:
             ingest._release(f"domains:{app_id}", day)
-        placed = {}
-        for new in sorted(news):
-            # A new group takes a slot through the same cap as ingest; past the
-            # cap its names fold into (other), as ingest folds them.
-            if _inherit(app_id, new, src, base, now):
-                EgressHost.objects.filter(app_id=app_id, domain=old, host__in=news[new]).update(domain=new)
-                placed[new] = True
-            else:
-                _fold_hosts(app_id, old, news[new])
-                placed[new] = False
-        if src is not None:
-            first = next((d for d in sorted(news) if placed[d]), N.OTHER)
-            # Open notices follow their names (a mismatch keeps its host); a
-            # name folded into (other) takes its notice there.
-            for n in EgressNotice.objects.filter(app_id=app_id, domain=old, acked_at__isnull=True):
-                target = psl.domain_of(n.host) if n.host and n.host not in N.SENTINELS else first
-                if target in placed and not placed[target]:
-                    target = N.OTHER
-                elif target not in placed and gone:
-                    target = first
-                elif target not in placed:
-                    continue  # still a name of the old group
-                if n.kind == NEW_DOMAIN and EgressNotice.objects.filter(
-                        app_id=app_id, kind=NEW_DOMAIN, domain=target, acked_at__isnull=True).exclude(pk=n.pk).exists():
-                    n.delete()  # the new group already has one
-                    continue
-                EgressNotice.objects.filter(pk=n.pk).update(domain=target)
+        src.delete()
+
+
+def _retarget(n, app_id, target):
+    if n.kind == NEW_DOMAIN and EgressNotice.objects.filter(
+            app_id=app_id, kind=NEW_DOMAIN, domain=target, acked_at__isnull=True).exclude(pk=n.pk).exists():
+        n.delete()  # the new group already has one
+        return
+    EgressNotice.objects.filter(pk=n.pk).update(domain=target)
 
 
 def _settle_listed(base, now):

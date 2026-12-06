@@ -201,11 +201,14 @@ def confirm_if_gone(app_id, now=None):
 
 
 def _gone(row):
-    """What became of the install a request was about: GONE when it is certainly
-    uninstalled (the same evidence as Leftover data: no record, no lease, and
-    the app manager says it has no such app); REINSTALLED when the record is a
-    newer one (so the old one was removed); False when the same install is
-    certainly still there; None when nobody can say yet."""
+    """What became of the install a request was about: GONE when the app
+    manager says it has no such app (no lease running; a record the uninstall
+    left behind doesn't count against it); REINSTALLED when the record is a
+    newer one (so the old one was removed); None otherwise, and the request
+    stays. Its answer that it still has the app never withdraws a request: it
+    can't say whether a delete is still running (its GET doesn't wait for the
+    delete's lock), so a delete that timed out may yet go through. The admin
+    can run the uninstall again; nothing is deleted until the app is gone."""
     from broker import leases
     from broker.models import AppInstall
 
@@ -216,18 +219,14 @@ def _gone(row):
     if current is not None:
         if row.install_pk is not None and current != row.install_pk:
             return REINSTALLED
-        # The same record: still installed only if the app manager still has
-        # it. A record left behind by an uninstall whose last step failed
-        # (the app itself removed) keeps the request until it is finished.
-        return False if _manager(app_id) == "has" else None
-    # No record: gone only if the app manager says so (else an uninstall half done, or no answer).
+    # The same record or none: gone only on the app manager's word that it has no such app.
     return GONE if _manager_has_none(app_id) else None
 
 
 def settle_requests(now=None):
-    """Purges an uninstall asked for but never confirmed (it crashed, or the
-    confirm's write failed): confirmed once the app is certainly gone, dropped
-    once it is certainly still installed, otherwise left for the next tick."""
+    """Purges an uninstall asked for but never confirmed (it crashed, its
+    delete gave no clear answer, or the confirm's write failed): confirmed once
+    the app is certainly gone, otherwise left for the next tick (see _gone)."""
     now = now or timezone.now()
     settled = 0
     for row in list(EgressPurge.objects.filter(requested__isnull=False)[:20]):
@@ -238,9 +237,6 @@ def settle_requests(now=None):
             # Removed, then installed again before anyone confirmed: the cutoff
             # is the request, so the new install's rows (all after it) stay.
             settled += confirm_purge(row.app_id, cutoff=row.requested)
-        elif gone is False:
-            unmark_purge(row.app_id)
-            settled += 1
     return settled
 
 

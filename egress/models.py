@@ -122,6 +122,9 @@ class EgressDomain(models.Model):
     domain = models.CharField(max_length=253)
     status = models.CharField(max_length=16)
     from_seed = models.BooleanField(default=False)
+    # A regroup gave this domain's slot to a listed name it splits into, ahead
+    # of its own last name leaving (it stays for the rest to inherit from).
+    slot_freed = models.BooleanField(default=False)
     first_seen = models.DateTimeField()
     last_seen = models.DateTimeField()
     reviewed_by = models.CharField(max_length=150, blank=True)
@@ -201,6 +204,7 @@ class EgressState(models.Model):
     regroup_sha = models.CharField(max_length=64, blank=True)
     regroup_app = models.CharField(max_length=64, blank=True)
     regroup_host = models.CharField(max_length=253, blank=True)
+    regroup_pass = models.PositiveSmallIntegerField(default=1)  # 1: listed names, 2: the rest
 
     @classmethod
     def get(cls):

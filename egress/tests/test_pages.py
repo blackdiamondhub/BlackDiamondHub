@@ -583,18 +583,21 @@ class JobTests(TestCase):
             self.assertEqual(jobs.retry_purges(), 0)
         self.assertTrue(EgressHost.objects.exists())
 
-    def test_a_withdraw_that_fails_is_settled_from_the_install(self):
-        # The uninstall failed and couldn't withdraw its request: the same install
-        # is still there (the app manager still has it), so the waker drops the request without deleting.
+    def test_a_request_with_the_app_still_there_waits_until_it_is_gone(self):
+        # The uninstall couldn't settle its request: while the app manager still
+        # has the app (a delete may be running) nothing is deleted and nothing withdrawn.
         from broker.models import AppInstall
 
         AppInstall.objects.create(app_id="weather", runtime="container", port=9301)
         ingest.ingest(envelope([row()]))
         jobs.mark_purge("weather")
         with patch("broker.supervisor.get_app", return_value={"id": "weather"}):
-            self.assertEqual(jobs.retry_purges(), 0)  # nothing deleted
-        self.assertFalse(EgressPurge.objects.exists())
+            self.assertEqual(jobs.retry_purges(), 0)
+        self.assertTrue(jobs.pending("weather"))
         self.assertTrue(EgressHost.objects.exists())
+        with self.gone():
+            self.assertEqual(jobs.retry_purges(), 1)
+        self.assertFalse(EgressHost.objects.exists())
 
     def test_a_reinstall_before_the_retry_keeps_the_new_rows(self):
         from broker.models import AppInstall

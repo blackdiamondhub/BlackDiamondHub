@@ -118,20 +118,48 @@ class AmbiguousDeleteTests(TransactionTestCase):
                 self.assertEqual(self.kept(), keep)
                 jobs.unmark_purge("weather")
 
-    def test_the_waker_withdraws_it_on_the_managers_word_that_it_is_still_there(self):
-        self.uninstall_failing(supervisor.SupervisorNoReply("no reply"))
-        with mock.patch("broker.supervisor.get_app", side_effect=RuntimeError("down")):
-            self.assertEqual(jobs.settle_requests(), 0)  # can't say yet: kept
-        self.assertTrue(self.kept())
-        with mock.patch("broker.supervisor.get_app", return_value={"id": "weather"}):
-            self.assertEqual(jobs.settle_requests(), 1)
-        self.assertFalse(EgressPurge.objects.exists())  # it didn't act: withdrawn
-        self.assertTrue(EgressHost.objects.exists())
+    def delete_still_running(self):
+        """The hub's DELETE timed out; the app manager is still deleting. Its
+        GET doesn't wait for the delete, so it still shows the app."""
+        self.uninstall_failing(supervisor.SupervisorNoReply("timed out"))
+        return mock.patch("broker.supervisor.get_app", return_value={"id": "weather", "running": False})
 
-    def test_when_it_did_act_the_request_waits_and_a_second_uninstall_finishes_it(self):
-        self.uninstall_failing(supervisor.SupervisorNoReply("no reply"))  # it removed the app, but no reply came
+    def test_a_get_that_sees_the_app_mid_delete_keeps_it_and_the_app_gone_purges(self):
+        with self.delete_still_running():
+            for _ in range(3):
+                self.assertEqual(jobs.retry_purges(), 0)
+        self.assertTrue(self.kept())
+        self.assertTrue(jobs.pending("weather"))
+        self.assertTrue(EgressHost.objects.exists())
+        with gone():  # the delete went through: app_not_found
+            self.assertEqual(jobs.retry_purges(), 1)
+        self.assertFalse(EgressHost.objects.exists())
+        self.assertTrue(EgressPurge.objects.get(app_id="weather").done)
+        self.assertFalse(jobs.pending("weather"))
+
+    def test_negative_control_withdrawing_on_the_get_loses_the_purge(self):
+        real = jobs._gone
+
+        def old_gone(r):  # the rule before: the same record and the app manager has it means "still there"
+            if AppInstall.objects.filter(pk=r.install_pk).exists() and jobs._manager(r.app_id) == "has":
+                return False
+            return real(r)
+
+        def old_settle(now=None):
+            for r in list(EgressPurge.objects.filter(requested__isnull=False)):
+                if old_gone(r) is False:
+                    jobs.unmark_purge(r.app_id)
+            return 0
+
+        with self.delete_still_running(), mock.patch.object(jobs, "settle_requests", old_settle):
+            jobs.retry_purges()
+        self.assertFalse(self.kept())  # withdrawn mid-delete
         with gone():
-            self.assertEqual(jobs.retry_purges(), 0)  # the record is still there: not confirmed, not dropped
+            jobs.retry_purges()
+        self.assertTrue(EgressHost.objects.exists())  # the app is gone and its report stays
+
+    def test_a_second_uninstall_finishes_it(self):
+        self.uninstall_failing(supervisor.SupervisorNoReply("no reply"))  # it removed the app, but no reply came
         self.assertTrue(self.kept())
         self.assertTrue(EgressHost.objects.exists())
         # The admin runs the uninstall again; the manager has no such app now.
@@ -304,31 +332,32 @@ class BatchedRegroupTests(Lists, TestCase):
                 state = EgressState.get()
                 self.assertEqual((state.regroup_app, state.regroup_host), ("frame", "x0.shared.com"))
                 self.assertFalse(regroup.done())
-        self.assertEqual(calls, self.PAIRS + 1)  # one name a batch, then the empty batch that finishes
+        # One name a batch in each pass (listed names, then the rest), and the empty batch ending each.
+        self.assertEqual(calls, 2 * (self.PAIRS + 1))
         self.check_final()
 
     def test_each_batch_reads_at_most_its_size(self):
         self.write(NEW_LIST)
-        sizes, real = [], regroup._moves
+        sizes, real = [], regroup._apply
 
-        def spy(pairs):
+        def spy(pairs, *args, **kwargs):
             sizes.append(len(pairs))
-            return real(pairs)
+            return real(pairs, *args, **kwargs)
 
-        with mock.patch.object(regroup, "_moves", side_effect=spy):
+        with mock.patch.object(regroup, "_apply", side_effect=spy):
             regroup.ensure(batch=4)
-        self.assertEqual(sizes, [4, 4, 1])
+        self.assertEqual(sizes, [4, 4, 1, 4, 4, 1])  # two passes
         self.check_final()
 
     def test_a_crash_mid_batch_rolls_back_and_resumes(self):
         self.write(NEW_LIST)
         calls, real = [0], regroup._apply
 
-        def crash(*args):
+        def crash(*args, **kwargs):
             calls[0] += 1
             if calls[0] == 3:
                 raise RuntimeError("crash")
-            return real(*args)
+            return real(*args, **kwargs)
 
         with mock.patch.object(regroup, "_apply", side_effect=crash), self.assertRaises(RuntimeError):
             regroup.ensure(batch=1)
@@ -343,7 +372,7 @@ class BatchedRegroupTests(Lists, TestCase):
         regroup.ensure()
         self.check_final()
         before = self.snapshot()
-        EgressState.objects.update(psl_sha="", regroup_sha="", regroup_app="", regroup_host="")
+        EgressState.objects.update(psl_sha="", regroup_sha="", regroup_app="", regroup_host="", regroup_pass=1)
         self.assertTrue(regroup.ensure(batch=2))
         self.assertEqual(self.snapshot(), before)
 
@@ -386,6 +415,100 @@ class BatchedRegroupTests(Lists, TestCase):
         self.assertEqual(EgressState.get().baseline["etag"], '"v2"')
         self.assertEqual(baseline.current()["weather"], {"a.shared.com", "b.shared.com"})
         self.assertTrue(regroup.done())
+
+
+class RegroupAtTheCapTests(Lists, TestCase):
+    """At the domain cap, which split-off group keeps a slot doesn't depend on
+    the batch size, and a listed one always beats an unlisted sibling.
+
+    weather keeps one domain (the cap is 1): shared.com, with a, m and z. The
+    new list splits it into a.shared.com, m.shared.com and z.shared.com, and
+    the catalog lists m.shared.com. Taken in name order one at a time, a and z
+    would each meet the cap on either side of m."""
+
+    def setUp(self):
+        utc(self)
+        self.lists()
+        cap = mock.patch.object(ingest, "APP_DOMAINS", 1)
+        cap.start()
+        self.addCleanup(cap.stop)
+        baseline.apply({"weather": frozenset({"shared.com"})}, etag='"v1"',
+                       hosts={"weather": frozenset({"m.shared.com"})})
+        ingest.ingest(envelope([row(host=f"{h}.shared.com", sni=f"{h}.shared.com") for h in "amz"]))
+        regroup.ensure()
+        self.assertEqual(list(EgressDomain.objects.values_list("domain", flat=True)), ["shared.com"])
+
+    def outcome(self):
+        return (sorted(EgressHost.objects.values_list("host", "domain")),
+                sorted(EgressDomain.objects.values_list("domain", "status", "slot_freed")),
+                EgressCount.objects.get(scope="domains:weather").keys,
+                sorted(EgressNotice.objects.filter(acked_at__isnull=True).values_list("kind", "domain")))
+
+    def run_with(self, batch):
+        self.write(NEW_LIST)
+        while regroup.ensure(budget=0, batch=batch):
+            pass
+        self.assertTrue(regroup.done())
+        return self.outcome()
+
+    def expected(self):
+        hosts, domains, keys, open_notices = self.outcome()
+        self.assertEqual(domains, [("m.shared.com", CATALOG, False)])  # the listed one has the slot
+        self.assertEqual(keys, 1)  # the cap holds, and the counter is the rows
+        self.assertEqual(dict(hosts)["m.shared.com"], "m.shared.com")
+        self.assertNotIn("a.shared.com", dict(hosts))  # a and z folded into (other)
+        self.assertNotIn("z.shared.com", dict(hosts))
+        self.assertEqual(open_notices, [])  # nothing new was seen
+
+    def test_the_same_result_whatever_the_batch_size(self):
+        results = []
+        for batch in (1, 2, 1000):
+            with self.subTest(batch=batch):
+                sid = transaction.savepoint()
+                results.append(self.run_with(batch))
+                self.expected()
+                transaction.savepoint_rollback(sid)
+                self.write(OLD_LIST)
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(results[0], results[2])
+
+    def test_regrouping_again_changes_nothing(self):
+        first = self.run_with(1)
+        for batch in (1, 1000):
+            EgressState.objects.update(psl_sha="", regroup_sha="", regroup_app="", regroup_host="", regroup_pass=1)
+            regroup.ensure(budget=1e9, batch=batch)
+            self.assertEqual(self.outcome(), first)
+
+    def test_a_list_change_mid_way_gives_a_freed_slot_back(self):
+        self.write(NEW_LIST)
+        regroup.ensure(budget=0, batch=1)  # pass 1 reached m: shared.com gave m its slot
+        while EgressState.get().regroup_pass == 1:
+            regroup.ensure(budget=0, batch=1)
+        self.assertTrue(EgressDomain.objects.get(domain="shared.com").slot_freed)
+        self.write(OLD_LIST)  # back again: m returns to shared.com, which counts once more
+        regroup.ensure(budget=1e9)
+        self.assertEqual(list(EgressDomain.objects.values_list("domain", "slot_freed")), [("shared.com", False)])
+        self.assertEqual(EgressCount.objects.get(scope="domains:weather").keys, 1)
+
+    def test_a_group_ingest_refills_mid_way_counts_again(self):
+        self.write(NEW_LIST)
+        while EgressState.get().regroup_pass == 1 or not EgressDomain.objects.filter(slot_freed=True).exists():
+            regroup.ensure(budget=0, batch=1)
+        ingest.ingest(envelope([row(host="shared.com", sni="shared.com")]))  # a name that stays in shared.com
+        regroup.ensure(budget=1e9)
+        self.assertEqual(EgressCount.objects.get(scope="domains:weather").keys,
+                         EgressDomain.objects.filter(app_id="weather").count())  # over the cap, but counted
+        self.assertFalse(EgressDomain.objects.filter(slot_freed=True).exists())
+
+    def test_negative_control_one_pass_gives_the_slot_to_an_unlisted_name(self):
+        real = regroup._apply
+
+        def one_pass(pairs, base, now, listed_only=False):
+            return real(pairs, base, now, listed_only=False)
+
+        with mock.patch.object(regroup, "_apply", side_effect=one_pass):
+            self.run_with(1000)
+        self.assertEqual(list(EgressDomain.objects.values_list("domain", flat=True)), ["a.shared.com"])
 
 
 @skipUnless(connection.vendor == "postgresql", "row locks need Postgres")
