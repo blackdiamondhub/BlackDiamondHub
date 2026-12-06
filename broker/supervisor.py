@@ -99,6 +99,15 @@ def app_gone(exc, app_id):
     return isinstance(exc, NotFound) and exc.app_gone(app_id)
 
 
+def state_unknown(exc):
+    """``exc`` (any exception) is the supervisor's 503 ``app_state_unknown``: it can't tell what the app
+    is doing right now (its Docker inspections are busy or backed up, Docker didn't answer). Says nothing
+    about the app, so it is never a failure of an install or update; ask again."""
+    body = getattr(exc, "body", None)
+    return (isinstance(exc, SupervisorError) and exc.status == 503 and isinstance(body, dict)
+            and body.get("error") == "app_state_unknown")
+
+
 class Conflict(SupervisorError):
     pass
 
@@ -409,8 +418,14 @@ def put_app(app_id, *, version, token, slot, network, allow_lan=False, time_zone
         return request("PUT", f"/apps/{app_id}", json=legacy)
 
 
-def get_app(app_id):
-    return request("GET", f"/apps/{app_id}")
+def get_app(app_id, timeout=TIMEOUT):
+    return request("GET", f"/apps/{app_id}", timeout=timeout)
+
+
+def within(seconds):
+    """:data:`TIMEOUT`, cut down so a request gives up within ``seconds`` (a wait's time left)."""
+    seconds = max(0.001, float(seconds))
+    return httpx.Timeout(min(TIMEOUT.read, seconds), connect=min(TIMEOUT.connect, seconds))
 
 
 # --- hub operations: what became of a request whose reply was lost (hub M2) -----

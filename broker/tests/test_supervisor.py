@@ -17,7 +17,7 @@ from broker import catalog, lifecycle, proxy, remote, services, supervisor
 from broker.models import AppInstall
 from broker.tokens import token_for
 
-from .base import G, make_install, reset_broker, sequential_generations
+from .base import G, make_install, reset_broker, sequential_generations, skip_sleep
 from .test_proxy import FakeUpstream, ProxyTestCase, response, run, scope
 from broker.tests.base import save_all
 
@@ -300,9 +300,7 @@ class ServiceTests(SupervisorMixin, CatalogTestCase, TestCase):
         reset_broker()
         self.addCleanup(reset_broker)
         sequential_generations(self)
-        patcher = patch.object(services, "sleep", lambda s: None)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        skip_sleep(self)
         self.manifests = []
         patcher = patch("broker.remote.fetch_manifest", side_effect=lambda install, **kw: self.manifests.append(install))
         patcher.start()

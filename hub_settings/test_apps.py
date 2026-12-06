@@ -10,7 +10,7 @@ from django.utils import timezone
 
 from broker import catalog, jobs, remote, services
 from broker.models import AppInstall
-from broker.tests.base import reset_broker
+from broker.tests.base import reset_broker, skip_sleep
 from broker.tests.test_supervisor import SUPERVISOR, CatalogTestCase, SupervisorMixin, catalog_data, version
 
 from . import resources, store
@@ -32,9 +32,7 @@ class AppsPageTests(SupervisorMixin, CatalogTestCase, TestCase):
         super().setUp()
         reset_broker()
         self.addCleanup(reset_broker)
-        patcher = patch.object(services, "sleep", lambda s: None)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        skip_sleep(self)
         patcher = patch("broker.remote.fetch_manifest", return_value=None)
         patcher.start()
         self.addCleanup(patcher.stop)

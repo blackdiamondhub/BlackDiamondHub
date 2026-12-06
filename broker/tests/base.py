@@ -45,6 +45,27 @@ def sequential_generations(test):
     test.addCleanup(patcher.stop)
 
 
+def skip_sleep(test):
+    """``broker.services`` waits without sleeping for the rest of ``test``, but its clock moves on by
+    each wait: a wait bounded by a deadline (``wait_installed`` riding out a supervisor that stays
+    down) still ends at its deadline, at once, instead of spinning for the real timeout."""
+    import time as real_time
+    import types
+
+    from broker import services
+
+    offset = [0.0]
+
+    def sleep(seconds):
+        offset[0] += max(0.0, seconds)
+
+    clock = types.SimpleNamespace(monotonic=lambda: real_time.monotonic() + offset[0], sleep=sleep)
+    for name, value in (("sleep", sleep), ("time", clock)):
+        patcher = patch.object(services, name, value)
+        patcher.start()
+        test.addCleanup(patcher.stop)
+
+
 def save_all(install):
     """Save every field of an existing ``install``: tests set up rows this way;
     the hub itself never does (``AppInstall.save`` needs ``update_fields``)."""

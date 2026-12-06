@@ -16,7 +16,7 @@ from django.utils import timezone
 from broker import catalog, leases, services
 from broker.models import AppInstall, AppLease
 
-from .base import reset_broker
+from .base import reset_broker, skip_sleep
 from .test_supervisor import SUPERVISOR, CatalogTestCase, SupervisorMixin, catalog_data, version
 
 
@@ -26,9 +26,7 @@ class LeaseTests(SupervisorMixin, CatalogTestCase, TestCase):
         super().setUp()
         reset_broker()
         self.addCleanup(reset_broker)
-        patcher = patch.object(services, "sleep", lambda s: None)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        skip_sleep(self)
         patcher = patch("broker.remote.fetch_manifest")
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -555,9 +553,7 @@ class LeaseBeatTests(SupervisorMixin, CatalogTestCase, TransactionTestCase):
             patcher = patch.object(target, *value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        patcher = patch.object(services, "sleep", lambda s: None)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        skip_sleep(self)
         patcher = patch("broker.remote.fetch_manifest")
         patcher.start()
         self.addCleanup(patcher.stop)
