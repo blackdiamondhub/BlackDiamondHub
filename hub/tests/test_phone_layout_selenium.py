@@ -16,7 +16,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 from broker.models import AppInstall
 from broker.tests.base import make_install, manifest, reset_broker
-from tests.phone_layout import check_layout, check_scrolled, problems, wait_for_scroll_hints
+from tests.phone_layout import JS, check_layout, check_scrolled, problems, wait_for_scroll_hints
 from tests.selenium_helpers import SeleniumTestCase, login_via_browser, wait_for_paint
 
 PHONE = (390, 844)
@@ -643,4 +643,49 @@ class LayoutCheckerTest(SeleniumTestCase):
         self.assertNotIn("pz-ok", small)
         self.assertIn("a#pz-short", small)
         self.assertIn("a#pz-hidden", small)
+
+    SCROLL_STATE = """
+    return [scrollX, scrollY].concat([document.documentElement, document.body, ...document.querySelectorAll('body *')]
+        .filter(e => e.scrollTop || e.scrollLeft).map(e => [e.tagName + '#' + e.id, e.scrollLeft, e.scrollTop]));
+    """
+
+    def test_the_check_never_moves_the_page(self):
+        # A caller measures a control, runs the check, then presses where it measured
+        # (test_holds_ui). So nothing the check does to see a control (the ::after hit
+        # test, the taps, reaching into an inner scroller) may leave a scroll position
+        # changed: the window's, or a scroller's on either axis.
+        self.add('<style>.pz{position:relative}.pz::after{content:"";position:absolute;left:50%;top:50%;'
+                 'width:max(100%,48px);height:48px;transform:translate(-50%,-50%)}</style>'
+                 '<div style="height:2400px"></div>'
+                 '<p style="line-height:18px">Far down: <a href="#f" id="pz-far" class="pz">Apps</a></p>'
+                 '<div id="inner" style="width:300px;height:120px;overflow:auto">'
+                 '<div style="width:900px;height:900px;position:relative">'
+                 '<a href="#i" id="pz-inner" class="pz" style="position:absolute;left:700px;top:700px">Apps</a>'
+                 '<button id="deep" style="position:absolute;left:600px;top:500px;width:48px;height:48px">D</button>'
+                 '</div></div><div style="height:2400px"></div>')
+        self.browser.execute_script("const i = document.getElementById('inner'); i.scrollTop = 37; i.scrollLeft = 11;"
+                                    "scrollTo({left: 0, top: 300, behavior: 'instant'}); document.body.scrollTop = 300")
+        before = self.browser.execute_script(self.SCROLL_STATE)
+        self.assertGreater(len(before), 3, f"the page and #inner both start scrolled: {before}")
+        small = " ".join(check_layout(self.browser)["small"])
+        self.assertEqual(self.browser.execute_script(self.SCROLL_STATE), before)
+        # It still measured them where they paint once scrolled to.
+        self.assertNotIn("pz-far", small)
+        self.assertNotIn("pz-inner", small)
+
+    def test_a_check_that_leaves_the_page_moved_fails(self):
+        # Negative control for the guard, with the fault this class of bug had: an earlier
+        # step (the ::after hit test) scrolled the page and left it there, so step 4 saved
+        # and put back the moved position. Injected into a copy of the checker.
+        self.add('<div style="height:2400px"></div><button id="low" style="width:48px;height:48px">L</button>'
+                 '<div style="height:2400px"></div>')
+        mark = "var sx = scrollX, sy = scrollY, inner = [];"
+        self.assertIn(mark, JS)
+        # Whichever of html or body scrolls this page is moved.
+        broken = JS.replace(mark, "[document.documentElement, document.body].forEach(function (e) "
+                                  "{ e.scrollTop += 200; }); " + mark)
+        with self.assertRaisesRegex(Exception, "phone_layout moved the page"):
+            self.browser.execute_script("return (" + broken + ")(arguments[0])", [])
+        # The real checker on the same page passes it.
+        check_layout(self.browser)
 

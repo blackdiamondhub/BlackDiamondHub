@@ -239,6 +239,16 @@
         return el.tagName === 'LABEL' && !!el.control && (el.control === hit || el.control.contains(hit));
     }
 
+    // The check reads the page; it never moves it. Every scroll position (the window's and each
+    // scroller's) is the same afterwards, or the check fails: a caller that measured a control
+    // before the check presses it where it was (test_holds_ui).
+    function scrollState() {
+        return [Math.round(scrollX), Math.round(scrollY)].concat(boxes().map(function (e, i) {
+            return Math.round(e.scrollTop) || Math.round(e.scrollLeft) ? i + ':' + Math.round(e.scrollLeft) + ',' + Math.round(e.scrollTop) : '';
+        }).filter(Boolean)).join(' ');
+    }
+    var startState = scrollState();
+
     // 0. What the page must show.
     var missing = (expect || []).filter(function (sel) {
         return !Array.prototype.some.call(document.querySelectorAll(sel), reachable);
@@ -335,17 +345,20 @@
         // A ::after hit area (absolutely positioned, as a.ap-msg-link does)
         // widens the tap box without growing the line. It is measured by
         // hit-testing, not by reading the CSS: points 23 px above, below,
-        // left and right of the control's centre must all land on it.
+        // left and right of the control's centre must all land on it. Measured where it paints
+        // (atReach puts every scroll position back: the check never moves the page).
         var pa = getComputedStyle(el, '::after');
-        if (pa.content && pa.content !== 'none' && pa.position === 'absolute') {
-            el.scrollIntoView({ block: 'center', inline: 'center' });
-            var c = el.getBoundingClientRect(), cx = (c.left + c.right) / 2, cy = (c.top + c.bottom) / 2;
-            var d = MIN / 2 - 1, hw = Math.max(c.width / 2 - 1, d);
-            var ok = [[cx - hw, cy], [cx + hw, cy], [cx, cy - d], [cx, cy + d]].every(function (p) {
-                var h = document.elementFromPoint(p[0], p[1]);
-                return h && (h === el || el.contains(h));
-            });
-            if (ok) boxes.push({ width: Math.max(c.width, MIN), height: MIN });
+        if (!boxes.some(function (b) { return b.width >= MIN - 0.5 && b.height >= MIN - 0.5; })
+                && pa.content && pa.content !== 'none' && pa.position === 'absolute') {
+            var ok = atReach(el, function () {
+                var c = el.getBoundingClientRect(), cx = (c.left + c.right) / 2, cy = (c.top + c.bottom) / 2;
+                var d = MIN / 2 - 1, hw = Math.max(c.width / 2 - 1, d);
+                return [[cx - hw, cy], [cx + hw, cy], [cx, cy - d], [cx, cy + d]].every(function (p) {
+                    var h = document.elementFromPoint(p[0], p[1]);
+                    return !!h && (h === el || el.contains(h));
+                });
+            }, true);
+            if (ok === true) { var c = el.getBoundingClientRect(); boxes.push({ width: Math.max(c.width, MIN), height: MIN }); }
         }
         if (boxes.some(function (b) { return b.width >= MIN - 0.5 && b.height >= MIN - 0.5; })) return;
         if (el.tagName === 'A' && getComputedStyle(el).display === 'inline' && el.parentElement
@@ -383,7 +396,7 @@
     // 4. Each control takes the tap. Pinned ones are tried where they are; the
     //    rest scrolled to the middle of the screen. (Scroll positions are put back.)
     var sx = scrollX, sy = scrollY, inner = [];
-    boxes().forEach(function (e) { if (e.scrollTop) inner.push([e, e.scrollTop]); });
+    boxes().forEach(function (e) { if (e.scrollTop || e.scrollLeft) inner.push([e, e.scrollTop, e.scrollLeft]); });
     function tap(el) {
         var r = el.getBoundingClientRect();
         var x = Math.min(Math.max(r.left + r.width / 2, 1), vw - 1), y = r.top + r.height / 2;
@@ -398,9 +411,11 @@
         el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
         tap(el);
     });
-    boxes().forEach(function (e) { if (e.scrollTop) e.scrollTop = 0; });
-    inner.forEach(function (p) { p[0].scrollTop = p[1]; });
+    boxes().forEach(function (e) { if (e.scrollTop) e.scrollTop = 0; if (e.scrollLeft) e.scrollLeft = 0; });
+    inner.forEach(function (p) { p[0].scrollTop = p[1]; p[0].scrollLeft = p[2]; });
     scrollTo({ left: sx, top: sy, behavior: 'instant' });
 
+    var endState = scrollState();
+    if (endState !== startState) throw new Error('phone_layout moved the page: ' + startState + ' -> ' + endState);
     return { covered: covered, clipped: clipped, hit: hit, missing: missing, cut: holdCut, small: small, controls: all.length };
 }
