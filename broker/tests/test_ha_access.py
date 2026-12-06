@@ -236,7 +236,7 @@ class AccessTests(AccessBase):
     # --- seeds ------------------------------------------------------------------
 
     def test_seeds_pick_only_what_exists_and_wait_for_save(self):
-        with mock.patch.dict(ha_policy.SEEDS, {"hello": {"pick:light.*": ("light.kitchen", "light.gone")}}):
+        with mock.patch.dict(ha_policy.SEEDS_BY_SITE, {ha_policy.site(): {"hello": {"pick:light.*": ("light.kitchen", "light.gone")}}}):
             self.publish(v("1.0.0", PICK))
             services.install("hello")
         record = self.record()
@@ -252,7 +252,7 @@ class AccessTests(AccessBase):
 
     def test_no_seeds_while_home_assistant_cant_be_read(self):
         self.ha.states.clear()
-        with mock.patch.dict(ha_policy.SEEDS, {"hello": {"pick:light.*": ("light.kitchen",)}}):
+        with mock.patch.dict(ha_policy.SEEDS_BY_SITE, {ha_policy.site(): {"hello": {"pick:light.*": ("light.kitchen",)}}}):
             self.publish(v("1.0.0", PICK))
             services.install("hello")
             self.assertFalse(HaPickState.objects.exists())

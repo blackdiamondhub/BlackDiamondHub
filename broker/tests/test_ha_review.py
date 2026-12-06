@@ -81,7 +81,7 @@ class ProposalTests(CallMixin, AccessBase):
     def test_a_proposal_never_authorizes_until_save_on_a_named_instance(self):
         other_pick = "ha.call:light.turn_on@other:pick:light.*"
         with mock.patch("hub_settings.ha.exists", lambda i: i in ("ha", "other")), \
-                mock.patch.dict(ha_policy.SEEDS, {"hello": {"pick:light.*": ("light.kitchen",)}}):
+                mock.patch.dict(ha_policy.SEEDS_BY_SITE, {ha_policy.site(): {"hello": {"pick:light.*": ("light.kitchen",)}}}):
             self.publish(v("1.0.0", other_pick))
             services.install("hello")
             token = token_for(self.record())
@@ -133,8 +133,8 @@ class ProposalTests(CallMixin, AccessBase):
     def test_notify_seeds_are_looked_up_as_services(self):
         grant = "ha.call:notify.*@pick:notify.*"
         self.ha.services = {"notify": {"mobile_app_stefan": {}, "mobile_app_guest": {}}}
-        with mock.patch.dict(ha_policy.SEEDS, {"hello": {"pick:notify.*": ("notify.mobile_app_stefan",
-                                                                           "notify.mobile_app_gone")}}):
+        with mock.patch.dict(ha_policy.SEEDS_BY_SITE, {ha_policy.site(): {"hello": {"pick:notify.*": ("notify.mobile_app_stefan",
+                                                                           "notify.mobile_app_gone")}}}):
             self.publish(v("1.0.0", grant))
             services.install("hello")
         st = HaPickState.objects.get()
@@ -148,7 +148,7 @@ class ProposalTests(CallMixin, AccessBase):
 
     def test_notify_seeds_wait_while_services_cant_be_read(self):
         self.ha.services = {}
-        with mock.patch.dict(ha_policy.SEEDS, {"hello": {"pick:notify.*": ("notify.mobile_app_stefan",)}}):
+        with mock.patch.dict(ha_policy.SEEDS_BY_SITE, {ha_policy.site(): {"hello": {"pick:notify.*": ("notify.mobile_app_stefan",)}}}):
             self.publish(v("1.0.0", "ha.call:notify.*@pick:notify.*"))
             services.install("hello")
         self.assertFalse(HaPickState.objects.exists())

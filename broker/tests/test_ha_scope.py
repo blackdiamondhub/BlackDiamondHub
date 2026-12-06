@@ -451,23 +451,107 @@ class GrantGrammarParityTests(TestCase):
 
 
 class SeedTests(TestCase):
+    """Seeds are per site: each hub sees only its own site's table."""
+
+    SERVICE = {"switch": "turn_on", "light": "turn_on", "cover": "open_cover", "notify": "*"}
+
+    @staticmethod
+    def all_seeds():
+        """Every (site, app, cap, target) in every site's table."""
+        return [(slug, app, cap, t) for slug, table in ha_policy.SEEDS_BY_SITE.items()
+                for app, caps in table.items() for cap, targets in caps.items() for t in targets]
+
+    def grant_for(self, cap):
+        if cap == "approve:scene":
+            return "ha.call:scene.turn_on@approve:scene"
+        domain = cap[5:].split(".", 1)[0]
+        return f"ha.call:{domain}.{self.SERVICE[domain]}@{cap}"
+
+    def proposed_at(self, slug, app, cap):
+        """What apply_seeds offers ``app``'s ``cap`` on a hub at ``slug``, and
+        what it asked Home Assistant about (everything asked about exists)."""
+        asked = []
+
+        def exists(cap_, targets, inst):
+            asked.extend(targets)
+            return set(targets)
+
+        install = make_install(app_id=app, requested=[self.grant_for(cap)], grants=[])
+        try:
+            with override_settings(HUB_SITE=slug), mock.patch("hub_settings.ha.default_id", lambda: "ha"):
+                ha_policy.apply_seeds(install, exists)
+                st = HaPickState.objects.get(install=install, cap=cap)  # the cap was seen
+                return list(st.proposed), asked
+        finally:
+            install.delete()
+
+    def test_every_table_belongs_to_a_real_site(self):
+        from hub.site import SITES_DIR
+
+        for slug in ha_policy.SEEDS_BY_SITE:
+            self.assertTrue((SITES_DIR / slug / "site.toml").is_file(), slug)
+
+    def test_the_site_is_read_when_seeding_not_at_import(self):
+        for slug in ha_policy.SEEDS_BY_SITE:
+            with override_settings(HUB_SITE=slug):
+                self.assertEqual(ha_policy.site(), slug)
+                self.assertIs(ha_policy.site_seeds(), ha_policy.SEEDS_BY_SITE[slug])
+
     def test_seeds_never_include_the_hot_tub(self):
-        for app, caps in ha_policy.SEEDS.items():
-            for cap, targets in caps.items():
-                self.assertFalse(set(targets) & ha_policy.NEVER_SEED, (app, cap))
-                self.assertFalse(set(ha_policy.seed_for(app, cap)) & ha_policy.NEVER_SEED)
-        with mock.patch.dict(ha_policy.SEEDS, {"x": {"pick:switch.*": ("switch.smart_outlet_2_socket_2",)}}):
-            self.assertEqual(ha_policy.seed_for("x", "pick:switch.*"), ())
+        for slug, app, cap, t in self.all_seeds():
+            self.assertNotIn(t, ha_policy.NEVER_SEED, (slug, app, cap))
+            self.assertFalse(set(ha_policy.seed_for(app, cap, slug)) & ha_policy.NEVER_SEED, (slug, app, cap))
+        with mock.patch.dict(ha_policy.SEEDS_BY_SITE,
+                             {"sunpeaks": {"x": {"pick:switch.*": ("switch.smart_outlet_2_socket_2",)}}}):
+            self.assertEqual(ha_policy.seed_for("x", "pick:switch.*", "sunpeaks"), ())
 
     def test_seeds_are_valid_and_fit_their_cap(self):
         from fnmatch import fnmatchcase
 
-        for app, caps in ha_policy.SEEDS.items():
-            for cap, targets in caps.items():
-                pattern = cap[5:] if cap.startswith("pick:") else "scene.*"
-                for t in targets:
-                    self.assertTrue(ha_scope._ENTITY_RE.fullmatch(t) and fnmatchcase(t, pattern), (app, t))
+        for slug, app, cap, t in self.all_seeds():
+            pattern = cap[5:] if cap.startswith("pick:") else "scene.*"
+            self.assertTrue(ha_scope._ENTITY_RE.fullmatch(t) and fnmatchcase(t, pattern), (slug, app, t))
 
+    def test_each_site_seeds_from_its_own_table(self):
+        """Every seed of every site is offered there, checked against that
+        site's own table, and nothing else is."""
+        pairs = {(app, cap) for _, app, cap, _ in self.all_seeds()}
+        for slug, table in ha_policy.SEEDS_BY_SITE.items():
+            for app, cap in sorted(pairs):
+                own = [t for t in table.get(app, {}).get(cap, ()) if t not in ha_policy.NEVER_SEED]
+                with override_settings(HUB_SITE=slug):
+                    self.assertEqual(list(ha_policy.seed_for(app, cap)), own, (slug, app, cap))
+                proposed, asked = self.proposed_at(slug, app, cap)
+                self.assertEqual((proposed, asked), (own, own), (slug, app, cap))
+
+    def test_no_seed_reaches_a_site_it_isnt_listed_for(self):
+        sites = list(ha_policy.SEEDS_BY_SITE)
+        self.assertGreater(len(sites), 1)
+        for slug, app, cap, t in self.all_seeds():
+            for other in sites:
+                if t in ha_policy.SEEDS_BY_SITE[other].get(app, {}).get(cap, ()):
+                    continue
+                self.assertNotIn(t, ha_policy.seed_for(app, cap, other), (slug, other, app, t))
+                proposed, asked = self.proposed_at(other, app, cap)
+                self.assertNotIn(t, proposed + asked, (slug, other, app, t))
+
+    def test_mercer_island_seeds_only_the_screens_phone(self):
+        mi = ha_policy.SEEDS_BY_SITE["mercerisland"]
+        self.assertEqual(mi, {"unifi_screens": {"pick:notify.*": ("notify.mobile_app_stefan",)}})
+        for app in ("device_control", "frame", "sentinel"):
+            for cap in ha_policy.SEEDS_BY_SITE["sunpeaks"][app]:
+                self.assertEqual(self.proposed_at("mercerisland", app, cap), ([], []), (app, cap))
+
+    def test_an_unknown_site_gets_no_seeds(self):
+        pairs = {(app, cap) for _, app, cap, _ in self.all_seeds()}
+        for slug in ("nowhere", "", "SunPeaks", "sunpeaks "):
+            self.assertEqual(ha_policy.site_seeds(slug), {}, repr(slug))
+            for app, cap in sorted(pairs):
+                self.assertEqual(ha_policy.seed_for(app, cap, slug), (), (slug, app, cap))
+                proposed, asked = self.proposed_at(slug, app, cap)
+                self.assertEqual((proposed, asked), ([], []), (slug, app, cap))
+
+    @override_settings(HUB_SITE="sunpeaks")
     def test_seeds_apply_once_and_only_what_exists(self):
         install = make_install(app_id="frame", requested=["ha.call:switch.turn_on@pick:switch.*"], grants=[])
         calls = []
@@ -478,7 +562,8 @@ class SeedTests(TestCase):
 
         with mock.patch("hub_settings.ha.default_id", lambda: "ha"):
             ha_policy.apply_seeds(install, exists)
-            want = [t for t in ha_policy.SEEDS["frame"]["pick:switch.*"] if t != "switch.office_tv_socket_1"]
+            want = [t for t in ha_policy.SEEDS_BY_SITE["sunpeaks"]["frame"]["pick:switch.*"]
+                    if t != "switch.office_tv_socket_1"]
             st = HaPickState.objects.get(install=install)
             self.assertEqual((st.proposed, st.missing, st.confirmed_at),
                              (want, ["switch.office_tv_socket_1"], None))

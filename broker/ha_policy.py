@@ -63,10 +63,14 @@ HEAT_RISK = frozenset({
     "switch.smart_outlet_2_socket_2",
 })
 
-# The reviewed per-app seeds (plan §6.2), keyed by app and cap. Applied once
-# per (install, cap), only for entities that exist on the hub's default
-# instance; the admin confirms them on Manage. Never from traffic.
-SEEDS = {
+# The reviewed per-app seeds (plan §6.2), keyed by site (the site.toml slug,
+# settings.HUB_SITE), then app and cap. Each site has its own table: entity
+# ids are per Home Assistant, and an id that also exists at another site
+# (same name, different device) must never be pre-ticked there. A site
+# without a table gets no seeds. Applied once per (install, cap), only for
+# entities that exist on the hub's default instance; the admin confirms them
+# on Manage. Never from traffic.
+_SUNPEAKS_SEEDS = {
     "device_control": {
         "pick:switch.*": (
             "switch.basement_master_ensuite_bathroom_exhaust_fan", "switch.basement_master_tv_socket_1",
@@ -135,6 +139,27 @@ SEEDS = {
     "sentinel": {"pick:notify.*": ("notify.mobile_app_stefan",)},
     "unifi_screens": {"pick:notify.*": ("notify.mobile_app_stefan",)},
 }
+SEEDS_BY_SITE = {
+    "sunpeaks": _SUNPEAKS_SEEDS,
+    # Checked against Mercer Island's Home Assistant: only this one is used
+    # there today; the Sun Peaks ids that also exist at MI are other devices.
+    "mercerisland": {
+        "unifi_screens": {"pick:notify.*": ("notify.mobile_app_stefan",)},
+    },
+}
+
+
+def site():
+    """The slug of the site this hub serves (``settings.HUB_SITE``), read at call time."""
+    from django.conf import settings
+
+    return getattr(settings, "HUB_SITE", "") or ""
+
+
+def site_seeds(slug=None):
+    """``{app_id: {cap: (target, ...)}}`` for ``slug`` (default: this hub's
+    site); ``{}`` for a site without a table."""
+    return SEEDS_BY_SITE.get(site() if slug is None else slug, {})
 
 
 # --- the hub's mode -------------------------------------------------------------
@@ -1023,8 +1048,10 @@ def unwaive(app_id, *, by=""):
 
 # --- seeds, picks and approvals ---------------------------------------------------
 
-def seed_for(app_id, cap):
-    return tuple(t for t in SEEDS.get(app_id, {}).get(cap, ()) if t not in NEVER_SEED)
+def seed_for(app_id, cap, slug=None):
+    """The seeds of ``cap`` for ``app_id`` at ``slug`` (default: this hub's
+    site), from that site's table only."""
+    return tuple(t for t in site_seeds(slug).get(app_id, {}).get(cap, ()) if t not in NEVER_SEED)
 
 
 def caps(perms):
