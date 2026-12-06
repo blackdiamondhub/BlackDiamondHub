@@ -474,12 +474,14 @@ def _requested(install, manifest):
     return [p for p in asked if p not in extra]
 
 
-def running_image(install):
+def running_image(install, any_version=False):
     """The image the supervisor runs for ``install``'s version right now: "" for
     a genuinely external app (not a container the supervisor runs), None when
     it can't be told (installing, mid-upgrade, another version, supervisor
     down, or the supervisor off or half-configured for a catalog container:
-    that fails closed rather than passing as unmanaged)."""
+    that fails closed rather than passing as unmanaged). ``any_version``: what
+    runs whatever version the hub's row says (still None mid-upgrade): a token
+    is re-paired with what runs, even when a crash left the row ahead of it."""
     from hub import guest_access
 
     from . import supervisor
@@ -494,7 +496,7 @@ def running_image(install):
     except supervisor.SupervisorError as exc:
         log.info("%s: image not verified: %s", install.app_id, exc)
         return None
-    return guest_access.running_image(view, install.version)
+    return guest_access.running_image(view, None if any_version else install.version)
 
 
 def fetch_manifest(install, timeout=MANIFEST_TIMEOUT, wake=True, attempt=None):

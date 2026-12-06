@@ -418,33 +418,52 @@ def _within(conn, deadline):
     select and insert) is first bounded by what is left of ``deadline``: ``lock_timeout`` and
     ``statement_timeout`` re-issued from the time remaining just before it (for the transaction only),
     and none starts once it has passed (:class:`WriteTimeout`). So the statements together, lock waits
-    included, end by the deadline, however many there are. The settings in force before the block are
-    put back after it (a caller's transaction may outlive the block)."""
+    included, end by the deadline, however many there are.
+
+    The COMMIT is inside the deadline too. Constraints are checked as each statement runs (``SET
+    CONSTRAINTS ALL IMMEDIATE``), so a deferred foreign-key check can't wait at COMMIT outside every
+    bound. When the block's transaction is the outermost one (it commits when the block ends), the
+    bound is re-issued from the time left at the block's end, and NOT taken back: ``SET LOCAL``
+    settings end with the transaction, so they govern the COMMIT. Only when a caller's transaction
+    outlives the block (the block is nested; nothing commits at its end) are the settings in force
+    before it put back.
+
+    Must be entered inside the ``transaction.atomic`` it bounds."""
     if conn.vendor != "postgresql":
         if deadline - time.monotonic() <= 0:
             raise WriteTimeout(f"the write took more than {WRITE_TIMEOUT:.0f} s")
         yield
         return
+    nested = len(getattr(conn, "atomic_blocks", ())) > 1  # a caller's transaction outlives this block
     state = {}
 
-    def bound(execute, sql, params, many, context):
+    def left_ms():
         left = deadline - time.monotonic()
         if left <= 0:
             raise WriteTimeout(f"the write took more than {WRITE_TIMEOUT:.0f} s")
-        ms = f"{max(1, int(left * 1000))}ms"
-        raw = context["cursor"].cursor  # the driver's cursor: not through this wrapper again
+        return f"{max(1, int(left * 1000))}ms"
+
+    def arm(raw):
+        ms = left_ms()
         if "before" not in state:
             raw.execute("SELECT current_setting('lock_timeout'), current_setting('statement_timeout')")
             state["before"] = raw.fetchone()
+            raw.execute("SET CONSTRAINTS ALL IMMEDIATE")
         raw.execute("SELECT set_config('lock_timeout', %s, true), set_config('statement_timeout', %s, true)",
                     [ms, ms])
+
+    def bound(execute, sql, params, many, context):
+        arm(context["cursor"].cursor)  # the driver's cursor: not through this wrapper again
         return execute(sql, params, many, context)
 
     try:
         with conn.execute_wrapper(bound):
             yield
+        if "before" in state and not nested:
+            with conn.cursor() as cursor:
+                arm(cursor.cursor)  # the COMMIT that follows: bounded by what is left
     finally:
-        if "before" in state:
+        if "before" in state and nested:
             _unlimit(conn, state["before"])
 
 
@@ -453,6 +472,7 @@ def _unlimit(conn, before):
         with conn.cursor() as cursor:
             cursor.execute("SELECT set_config('lock_timeout', %s, true), set_config('statement_timeout', %s, true)",
                            list(before))
+            cursor.execute("SET CONSTRAINTS ALL DEFERRED")  # Django's foreign keys: INITIALLY DEFERRED
     except Exception:  # noqa: BLE001 - the transaction failed (or ended): its settings end with it
         pass
 

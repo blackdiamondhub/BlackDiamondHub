@@ -850,3 +850,129 @@ class CumulativeDeadlineTests(TransactionTestCase):
             _written, took = self._timed_flush()
         self.assertIsNotNone(real)
         self.assertGreater(took, store.WRITE_TIMEOUT + 1.0)
+
+class CommitWithinDeadlineTests(TransactionTestCase):
+    """The deadline includes the COMMIT. A foreign key checked at COMMIT (Obs.series is DEFERRABLE
+    INITIALLY DEFERRED) used to wait there with the old timeouts back in force: unbounded. Now the
+    bounded transaction checks constraints as each statement runs (under its bound) and keeps the bound
+    through COMMIT, so a Series row held by another transaction makes the flush give up by its deadline,
+    with its rows put back."""
+
+    databases = {"default", "history"}
+
+    def setUp(self):
+        started()
+        self.appliance = appliance(connector_install(), key="wh", name="Heater")
+
+    def tearDown(self):
+        store.reset()
+
+    def _ingest(self, value, at):
+        from appliances import bindings
+
+        store.ingest(self.appliance.key, {"temp": value}, at, "esphome", appliance_pk=self.appliance.pk,
+                     ticket=bindings.ticket(self.appliance))
+
+    @contextlib.contextmanager
+    def series_held(self, sid, seconds):
+        """Another history transaction holds the Series row FOR UPDATE (which blocks the foreign-key
+        check's FOR KEY SHARE) for ``seconds``."""
+        from django.db import connections
+
+        other = connections.create_connection(store.ALIAS)
+        other.connect()
+        raw = other.connection
+        raw.autocommit = False
+        with raw.cursor() as cursor:
+            cursor.execute(f'SELECT id FROM "{Series._meta.db_table}" WHERE id = %s FOR UPDATE', [sid])
+        stop = threading.Event()
+
+        def release():
+            stop.wait(seconds)
+            raw.rollback()
+
+        t = threading.Thread(target=release, daemon=True)
+        t.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            t.join(10)
+            other.close()
+
+    def _prime(self):
+        """A first flush creates the series and caches its id, so the next one inserts Obs only."""
+        self._ingest(1.0, T0)
+        self.assertEqual(store.flush(force=True), 1)
+        (sid,) = set(store._state.series_ids.values())
+        self._ingest(2.0, T0 + 60)
+        return sid
+
+    def _timed_flush(self):
+        began = time.monotonic()
+        written = store.flush(force=True)
+        return written, time.monotonic() - began
+
+    def test_a_foreign_key_wait_ends_by_the_deadline(self):
+        sid = self._prime()
+        with self.series_held(sid, store.WRITE_TIMEOUT + 4), \
+                self.assertLogs("appliance_history.store", "WARNING"):
+            written, took = self._timed_flush()
+        self.assertEqual(written, 0)
+        self.assertLess(took, store.WRITE_TIMEOUT + 1.0)
+        self.assertEqual([r[2] for r in store._state.obs], [2.0])  # put back
+        self.assertEqual(Obs.objects.count(), 1)
+        store._state.last_attempt = -1e9
+        self.assertEqual(store.flush(force=True), 1)  # released: written once
+        self.assertEqual(sorted(Obs.objects.values_list("value", flat=True)), [1.0, 2.0])
+
+    def test_the_bound_covers_the_commit(self):
+        """Inside the bounded transaction constraints are IMMEDIATE and the timeouts are still set when
+        the block ends (they govern the COMMIT); nothing is left behind after it."""
+        from django.db import connections, transaction
+
+        conn = connections[store.ALIAS]
+        seen = {}
+        with transaction.atomic(using=store.ALIAS):
+            with store._within(conn, time.monotonic() + store.WRITE_TIMEOUT):
+                Series.objects.exists()
+            with conn.cursor() as cursor:
+                cursor.execute("SELECT current_setting('statement_timeout'), current_setting('lock_timeout')")
+                seen["at_commit"] = cursor.fetchone()
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT current_setting('statement_timeout'), current_setting('lock_timeout')")
+            seen["after"] = cursor.fetchone()
+        self.assertNotIn("0", seen["at_commit"], seen)
+        self.assertEqual(seen["after"], ("0", "0"), seen)
+
+    def test_negative_control_restored_timeouts_wait_at_commit(self):
+        """The old bound (constraints left DEFERRED, timeouts put back before COMMIT) waits at COMMIT
+        until the other transaction lets go, past the deadline."""
+
+        @contextlib.contextmanager
+        def old_within(conn, deadline):
+            state = {}
+
+            def bound(execute, sql, params, many, context):
+                ms = f"{max(1, int((deadline - time.monotonic()) * 1000))}ms"
+                raw = context["cursor"].cursor
+                if "before" not in state:
+                    raw.execute("SELECT current_setting('lock_timeout'), current_setting('statement_timeout')")
+                    state["before"] = raw.fetchone()
+                raw.execute("SELECT set_config('lock_timeout', %s, true), set_config('statement_timeout', %s, true)",
+                            [ms, ms])
+                return execute(sql, params, many, context)
+
+            try:
+                with conn.execute_wrapper(bound):
+                    yield
+            finally:
+                if "before" in state:
+                    with conn.cursor() as cursor:
+                        cursor.execute("SELECT set_config('lock_timeout', %s, true), "
+                                       "set_config('statement_timeout', %s, true)", list(state["before"]))
+
+        sid = self._prime()
+        with self.series_held(sid, store.WRITE_TIMEOUT + 4), mock.patch.object(store, "_within", old_within):
+            _written, took = self._timed_flush()
+        self.assertGreater(took, store.WRITE_TIMEOUT + 1.0)

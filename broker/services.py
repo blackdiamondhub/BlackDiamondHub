@@ -129,7 +129,7 @@ def _local_ids():
     return {spec.id for spec in getattr(settings, "HUB_PLUGINS", ())}
 
 
-def _put(install, opt_in=False, expect_image=None):
+def _put(install, opt_in=False, expect_image=None, op=None):
     """Send ``install`` to the supervisor as a new install attempt: a finish or a
     manifest fetch still running for an earlier attempt then writes nothing.
 
@@ -143,7 +143,7 @@ def _put(install, opt_in=False, expect_image=None):
     AppInstall.objects.filter(pk=install.pk).update(
         install_attempt=install.install_attempt, guest_opt_in=install.guest_opt_in,
         guest_opt_in_attempt=install.guest_opt_in_attempt)
-    return _send(install, supervisor.INSTALL, expect_image=expect_image)
+    return _send(install, supervisor.INSTALL, expect_image=expect_image, op=op)
 
 
 def hub_builds(install):
@@ -167,7 +167,7 @@ def _catalog_moved(app_id, exc):
         log.info("%s: catalog not refreshed after %s: %s", app_id, exc.kind, err)
 
 
-def _send(install, mode, caps=None, expect_image=None, rebase=True):
+def _send(install, mode, caps=None, expect_image=None, rebase=True, op=None):
     """``install``'s settings (``mode``) to the supervisor. A connector's write always names the build its
     token was minted for (hub M2: ``tokens.image_of`` of its generation, unless the caller names it), so
     the supervisor applies a token only with the build it is for. A connector's token write the supervisor
@@ -183,7 +183,7 @@ def _send(install, mode, caps=None, expect_image=None, rebase=True):
             network=install.approved_network or "none", allow_lan=install.allow_lan,
             time_zone=time_zone(strict=True), legacy_time_zone=time_zone(), hub_brand=hub_brand(),
             mode=mode, auto_update=install.auto_update, caps=caps, expect_image=expect_image or None,
-            generation=install.generation, hub_builds=driven)
+            generation=install.generation, hub_builds=driven, op=op or supervisor.new_op())
     except supervisor.Unpaired as exc:
         _note_pairing(install, str(exc))
         raise
@@ -216,7 +216,9 @@ def _rebase_token(install):
     the generation minted for it when that is the one the pending change replaces (nothing minted), else
     one minted for it now, through ``settings_pending``. False (nothing changed: held) when what runs
     can't be told, or the token is already for it."""
-    live = remote.running_image(install)
+    # Whatever version the hub's row says: a crash after the row took a new version but before its PUT
+    # leaves the row ahead of what runs, and the token must be paired with what runs.
+    live = remote.running_image(install, any_version=True)
     if not live:
         return False
     with leases.fence():
@@ -579,6 +581,7 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
     # running one). The attempt's one token generation is minted for it, recorded before the request.
     build = (entry.get("image") or "") if changed else (tokens.build_of(record) or entry.get("image") or "")
     minted = _mint_for_build(record, build)
+    op = supervisor.new_op()
     try:
         with leases.fence():
             # Only the fields an update owns: a stale copy mustn't write back
@@ -591,9 +594,9 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
                 if stored is not None:
                     record.auto_update = stored
             record.save(update_fields=fields)
-            _put(record, expect_image=build)
+            _put(record, expect_image=build, op=op)
     except supervisor.SupervisorError as exc:
-        if _definitely_not_taken(exc):
+        if _not_taken(exc, op, record.app_id):
             _undo_mint(record, minted)
         _catalog_moved(record.app_id, exc)
         _restore(record, before, reput=False)
@@ -608,6 +611,16 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
             _restore(record, before, reput=True)
             raise
     return record
+
+
+def _not_taken(exc, op, app_id):
+    """Whether request ``op`` (which raised ``exc``) certainly changed nothing, so what it staged may be
+    undone: :func:`_definitely_not_taken`, or, for an ambiguous answer, the supervisor's own record of the
+    operation says ``refused``, or ``dead`` (never seen, and marked so it never takes effect if it arrives
+    late). ``applied``, ``unknown`` or no record (an older supervisor) is never "not taken"."""
+    if _definitely_not_taken(exc):
+        return True
+    return supervisor.settle_op(op, app_id) in ("refused", "dead")
 
 
 def _definitely_not_taken(exc):
@@ -995,6 +1008,7 @@ def update_build(app_id, *, timeout=INSTALL_TIMEOUT, by="", on_attempt=None):
         bindings.stage_image(record, offer["entry"])
         # The attempt's one token generation, minted for the build asked for and recorded before the request.
         minted = _mint_for_build(record, want)
+        op = supervisor.new_op()
         try:
             with leases.fence():
                 staged = supervisor.put_app(
@@ -1002,10 +1016,15 @@ def update_build(app_id, *, timeout=INSTALL_TIMEOUT, by="", on_attempt=None):
                     network=record.approved_network or "none", allow_lan=record.allow_lan,
                     time_zone=time_zone(strict=True), legacy_time_zone=time_zone(), hub_brand=hub_brand(),
                     mode=supervisor.REBUILD, auto_update=record.auto_update, caps=caps,
-                    expect_image=want or None, generation=record.generation, hub_builds=hub_builds(record))
+                    expect_image=want or None, generation=record.generation, hub_builds=hub_builds(record),
+                    op=op)
         except supervisor.SupervisorError as exc:
-            if _definitely_not_taken(exc):
+            if _not_taken(exc, op, app_id):
                 _undo_mint(record, minted)
+                if not _definitely_not_taken(exc):
+                    audit(False, f"{live}: not taken ({getattr(exc, 'kind', '') or type(exc).__name__}); "
+                                 f"stays on {from_image}")
+                    raise
             if isinstance(exc, supervisor.Conflict):
                 _refused_build(app_id, exc, live, view, want, audit)
             if isinstance(exc, supervisor.NotSent):
@@ -1085,9 +1104,9 @@ def rollback(app_id, *, by=""):
     ``settings_pending`` before the request (so generation → build is on record before the restored
     container's first broker call), and the supervisor switches the token in the same write as the image,
     or refuses (``image_mismatch``) when its previous build isn't the one the hub paired. A definite
-    refusal puts the generation back; an ambiguous answer puts nothing back until the supervisor's
-    settled view (:func:`supervisor.settled_app`) shows the build it ran still running with the rollback
-    on offer, or finishes the rollback when it shows the restored build. Raises
+    refusal puts the generation back; an ambiguous answer puts it back only when the supervisor's record
+    of the operation (:func:`supervisor.settle_op`) says ``refused`` or ``dead`` (never seen, and refused
+    if it arrives late), finishes on ``applied``, and keeps the pairing otherwise. Raises
     :class:`supervisor.Unsupported` from a supervisor that can't pair, :class:`RebuildRefused` (``kind``:
     ``no_previous`` or the supervisor's) or :class:`OutcomeUnknown` (still not known)."""
     from .models import AdmittedBuild, AuditEntry
@@ -1130,9 +1149,11 @@ def rollback(app_id, *, by=""):
         from_image = view.get("image") or ""
         tokens.copy_generation(record, row)
         record.pending_image, record.pending_publisher = row.pending_image, row.pending_publisher
+        op = supervisor.new_op()
         try:
             with leases.fence():
-                done = supervisor.rollback(app_id, expect_image=prev, token=token_for(record), generation=gen)
+                done = supervisor.rollback(app_id, expect_image=prev, token=token_for(record), generation=gen,
+                                           op=op)
         except supervisor.SupervisorError as exc:
             kind = getattr(exc, "kind", "") or type(exc).__name__
             if _definitely_not_taken(exc):
@@ -1142,19 +1163,24 @@ def rollback(app_id, *, by=""):
                 if isinstance(exc, supervisor.Conflict):
                     raise RebuildRefused(str(exc), kind) from exc
                 raise
-            # An ambiguous answer (a lost reply, a 5xx, a malformed body): nothing is undone until the
-            # supervisor says, once the app is settled, what runs and what is staged.
-            done = supervisor.settled_app(app_id)
-            if done is not None and _same_build(done.get("image"), prev):
-                pass  # it was taken: finished below
-            elif (done is not None and from_image and _same_build(done.get("image"), from_image)
-                  and _same_build(done.get("previous_image"), prev) and done.get("rollback_available")):
-                _undo_mint(record, before)  # settled on the build it ran, with the rollback still on offer
+            # An ambiguous answer (a lost reply, a 5xx, a malformed body): only the supervisor's record of
+            # THIS operation decides. ``refused``, or ``dead`` (never seen, now refused if it arrives late),
+            # undoes; ``applied`` finishes; anything else keeps the pairing (reconciled later). A read of
+            # what runs proves nothing: a delayed request can still land after it.
+            outcome = supervisor.settle_op(op, app_id)
+            if outcome in ("refused", "dead"):
+                _undo_mint(record, before)
                 _unstage(record, prev, staged)
-                AuditEntry.record(app_id, "apps.rollback", False, f"{prev}: {kind}, not taken{who}")
+                AuditEntry.record(app_id, "apps.rollback", False, f"{prev}: {kind}, {outcome}: not taken{who}")
                 raise
-            else:
-                AuditEntry.record(app_id, "apps.rollback", False, f"{prev}: outcome unknown{who}")
+            done = None
+            if outcome == "applied":
+                try:
+                    done = supervisor.get_app(app_id)
+                except supervisor.SupervisorError:
+                    done = None
+            if done is None:
+                AuditEntry.record(app_id, "apps.rollback", False, f"{prev}: outcome {outcome}{who}")
                 raise OutcomeUnknown(str(exc)) from exc
         unconfirmed = "" if proof is not None else (
             "; can't confirm the earlier build: held until the catalog lists it")
@@ -1279,6 +1305,9 @@ def backfill_auto_update(views=None):
         # A supervisor that pairs builds learns which apps' builds the hub drives (hub M2) here too:
         # until then it may still swap a connector on its own (admission re-mints for that swap).
         flag_ok = not pairs or bool(view.get("hub_builds")) == hub_builds(record)
+        # A connector the supervisor holds unpaired (its start gate refused it) is re-paired by this sync.
+        if pairs and hub_builds(record) and view.get("paired") is False:
+            flag_ok = False
         if view.get("auto_update") is record.auto_update and (view.get("time_zone") or "") == zone \
                 and not record.settings_pending and flag_ok:
             continue
