@@ -25,7 +25,17 @@ def level(request):
         return JsonResponse({"error": "GET only"}, status=405)
     from .catalog import HUB_LEVEL
 
-    resp = JsonResponse({"hub_level": HUB_LEVEL})
+    body = {"hub_level": HUB_LEVEL}
+    try:
+        from .ha_policy import accepts_legacy
+
+        # Whether a version asking for unlimited HA access may run (the
+        # supervisor checks before its own rollback restores one). Left out
+        # when the hub can't tell: the supervisor then treats it as no.
+        body["legacy_ha"] = bool(accepts_legacy())
+    except Exception:
+        pass
+    resp = JsonResponse(body)
     resp["Cache-Control"] = "no-store"
     return resp
 

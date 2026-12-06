@@ -532,7 +532,8 @@ def _scope_error(exc, instance=None, install=None):
     if (install is not None and instance is not None and isinstance(entity, str)
             and ha_scope._ENTITY_RE.fullmatch(entity)):  # never a malformed id
         try:
-            if ha_policy.controls(install, entity, instance, getattr(install, "auth_generation", None)):
+            if ha_policy.controls(install, entity, instance, getattr(install, "auth_generation", None),
+                                  running=not getattr(install, "running_unconfirmed", False)):
                 name = _friendly(entity, instance)
         except Exception:
             name = None
@@ -679,11 +680,16 @@ def ha_targets(install, grants, payload):
     friendly names. ``None`` for a call only a legacy grant names."""
     from bdh_sdk import ha
 
-    from . import ha_policy
+    from . import ha_policy, services
 
     domain, service = _str(payload, "domain"), _str(payload, "service")
     instance = _resolved_instance(payload)
-    ids = ha_policy.allowed_targets(install, domain, service, instance)
+    # The same fence as a write: the token's own generation, and the build
+    # the supervisor runs checked against the one the access is bound to.
+    generation = getattr(install, "auth_generation", None)
+    install = services.ha_access_now(install, generation)
+    ids = ha_policy.allowed_targets(install, domain, service, instance, generation=generation,
+                                    running=not getattr(install, "running_unconfirmed", False))
     if ids is None:
         return None
     states = {}
@@ -958,9 +964,13 @@ def speakers_tts(install, grants, payload):
 # --- hub ------------------------------------------------------------------------
 
 def hub_brand(install, grants, payload):
+    """The hub's name and subtitle. (Not the monogram file paths: they mean
+    nothing inside an app's container and aren't JSON.) The SDK's startup
+    announce reads it, so it must always answer."""
     from bdh_sdk import branding
 
-    return branding.brand()
+    brand = branding.brand()
+    return {"name": str(brand.get("name") or ""), "subtitle": str(brand.get("subtitle") or "")}
 
 
 def displays_status(install, grants, payload):

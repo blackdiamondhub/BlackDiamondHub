@@ -18,7 +18,7 @@ from broker.models import (AppInstall, AuditEntry, HaDeclinedGrant, HaPickState,
 from broker.ratelimit import limiter
 from broker.tokens import previous_token, token_for
 
-from .base import make_install, save_all
+from .base import make_install, save_all, start_logging
 from .test_ha_access import HALL, KITCHEN, LEGACY, AccessBase, v
 from .test_ha_scope import HATestCase
 
@@ -126,7 +126,7 @@ class ProposalTests(CallMixin, AccessBase):
         self.assertEqual(HaSceneApproval.objects.get().members_hash, first)
         self.assertEqual(ha_policy.changed_scenes(self.record()), [("ha", "scene.movie")])
         self.assertEqual(self.reason(self.ha_call(token, "scene", "turn_on", "scene.movie")), "changed")
-        services.save_ha_access("hello", picks={"approve:scene": ["scene.movie"]}, reapprove=["scene.movie"])
+        services.save_ha_access("hello", picks={"approve:scene": ["scene.movie"]}, reapprove=[("ha", "scene.movie")])
         self.assertNotEqual(HaSceneApproval.objects.get().members_hash, first)
         self.assertEqual(self.ha_call(token, "scene", "turn_on", "scene.movie").status_code, 200)
 
@@ -438,6 +438,7 @@ class GateReviewTests(TestCase):
         ha_policy._gaps.clear()
         self.addCleanup(ha_policy._gaps.clear)
         self.today = datetime.date(2026, 12, 20)
+        start_logging(self.day(10))
         self.app = make_install(app_id="frame", requested=["ha.call:switch.turn_on@switch.a"],
                                 grants=["ha.call:switch.turn_on@switch.a"])
 

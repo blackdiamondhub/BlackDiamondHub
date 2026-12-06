@@ -20,8 +20,9 @@ from broker.models import (AppGenerationMark, AppInstall, AuditEntry, HaDeclined
                            HaShadowCount, HaTargetPick)
 from broker.tokens import app_token, token_for
 
-from .base import make_install, save_all
+from .base import make_install, save_all, start_logging
 from .test_ha_access import HALL, KITCHEN, LEGACY, PICK, AccessBase, v
+from .test_supervisor import version
 from .test_ha_review import CallMixin
 from .test_ha_scope import HATestCase
 
@@ -251,10 +252,13 @@ class ActivationTests(CallMixin, AccessBase):
         with mock.patch.object(services.leases, "held", side_effect=services.Busy("hello", "update")):
             self.assertEqual(self.ha_call(token, "light", "turn_on", "light.kitchen").status_code, 200)
             self.assertEqual(services.reconcile_all(), [])
-        # It finished: a view cached while it ran is not taken for a rollback.
+        # It finished: a view cached while it ran is not taken for a rollback,
+        # and the catalog's build of 1.1.0 (as the supervisor reports it) is adopted.
+        self.sup.catalog_image_for = lambda app_id, ver: version(ver)["image"]
         supervisor.running_view("hello")  # caches 1.0.0
         self.sup.apps["hello"]["version"] = "1.1.0"
-        self.assertEqual(self.ha_call(token, "light", "turn_on", "light.kitchen").status_code, 200)
+        resp = self.ha_call(token, "light", "turn_on", "light.kitchen")
+        self.assertEqual(resp.status_code, 200, resp.content)
         self.assertEqual(self.record().granted_permissions[-1], KITCHEN)
         self.assertFalse(AuditEntry.objects.filter(op="ha.reconciled").exists())
 
@@ -333,7 +337,7 @@ class LevelRouteTests(TestCase):
     def test_the_broker_port_serves_the_level(self):
         resp = self.client.get("/_broker/level", SERVER_PORT="8099")
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.json(), {"hub_level": HUB_LEVEL})
+        self.assertEqual(resp.json(), {"hub_level": HUB_LEVEL, "legacy_ha": True})
         self.assertGreaterEqual(HUB_LEVEL, 1)
         self.assertEqual(resp["Cache-Control"], "no-store")
         self.assertEqual(self.client.head("/_broker/level", SERVER_PORT="8099").status_code, 200)
@@ -403,6 +407,7 @@ class EvidenceTests(TestCase):
         ha_policy._gaps.clear()
         self.addCleanup(ha_policy._gaps.clear)
         self.today = datetime.date(2026, 12, 20)
+        start_logging(self.day(10))
         self.app = make_install(app_id="frame", requested=["ha.call:switch.turn_on@switch.a"],
                                 grants=["ha.call:switch.turn_on@switch.a"],
                                 manifest={"id": "frame", "ha_paths": ["scheduled:nightly"]})
@@ -457,6 +462,7 @@ class EvidenceTests(TestCase):
         self.week()
         ha_policy._store_mode("enforce")
         ha_policy._store_mode("log")
+        start_logging(self.day(11))  # the new window (an earlier day keeps the dates simple)
         self.assertIn({"kind": "unexercised", "app_id": "frame"}, self.gate()["problems"])
         self.week()
         self.assertTrue(self.gate()["ok"])
@@ -466,7 +472,8 @@ class EvidenceTests(TestCase):
     def test_a_call_cut_off_by_a_crash_blocks_even_if_the_app_never_calls_again(self):
         self.week()
         marker = ha_policy.begin(self.app)  # ... and the process dies here
-        self.assertTrue(self.gate()["ok"])  # a call still running is not a gap
+        g = self.gate()  # a call still running is not a gap, but it holds the gate
+        self.assertEqual([p["kind"] for p in g["problems"]], ["in_flight"])
         old = time.time() - ha_policy.MARKER_STALE_S - 5
         os.utime(marker.path, (old, old))
         ha_policy._gaps.clear()  # the restart

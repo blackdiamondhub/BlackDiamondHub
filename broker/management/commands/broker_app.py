@@ -1,7 +1,7 @@
 """Add, change or remove a container app's install record and print its token."""
 from django.core.management.base import BaseCommand, CommandError
 
-from broker import remote, services
+from broker import remote, services, supervisor
 from broker.models import AppInstall
 from broker.tokens import token_for
 
@@ -72,8 +72,6 @@ class Command(BaseCommand):
             install.enabled = True
         if opts["disable"]:
             install.enabled = False
-        if opts["rotate"]:
-            install.generation += 1
         try:
             install.full_clean(exclude=["port"])
         except Exception as exc:
@@ -84,7 +82,15 @@ class Command(BaseCommand):
             # Only what this command sets: never the manifest another process wrote.
             install.save(update_fields=[
                 "upstream", "version", "requested_permissions", "granted_permissions", "ha_held",
-                "enabled", "generation", "updated"])
+                "enabled", "updated"])
+        if opts["rotate"]:
+            # The one rotation path: a generation never issued before (the
+            # high-water mark, so an abandoned swap's token stays dead) and,
+            # for a container, a supervisor that confirms the new token.
+            try:
+                install = services.rotate_token(install.app_id)
+            except (services.ServiceError, supervisor.SupervisorError) as exc:
+                raise CommandError(f"token not rotated: {exc}")
         if opts["refresh"]:
             try:
                 remote.fetch_manifest(install)

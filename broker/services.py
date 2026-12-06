@@ -9,6 +9,7 @@ asks for more than was approved (permissions, network, companions) raises
 import json
 import logging
 import re
+import threading
 import time
 import uuid
 
@@ -392,6 +393,7 @@ def _finish(record, timeout, attempt=None):
     if not _apply_view(record, view, attempt):
         return SUPERSEDED, None
     settle_ha_access(record, view)
+    _bind_installed_build(record, view)
     seed_ha_picks(record)
     record.guest_result = None
     state = _load_manifest(record, attempt=attempt)
@@ -1570,14 +1572,15 @@ def _ha_declined(record):
 def _note_ha_declines(record, chosen=None):
     """Remember which limited ha.call strings the admin left off, from the
     admin's own selection ``chosen`` (the install screen's or Manage's list;
-    None: no explicit choice), taken as given: before any of it is held back
-    to wait for Save (a waiting string the admin ticked isn't declined, one
-    the admin unticked is). Ticking or granting a string removes its row."""
+    None: no explicit choice), taken exactly as submitted: before any of it
+    is held back to wait for Save. A string the admin unticked is declined,
+    whether it was waiting or already granted; one the admin ticked isn't.
+    With no explicit choice, granting a string removes its row."""
     from .models import HaDeclinedGrant
 
     if not record.pk:
         return
-    keep = set(record.granted_permissions or ()) | (set(_strings(chosen)) if chosen is not None else set())
+    keep = set(_strings(chosen)) if chosen is not None else set(record.granted_permissions or ())
     HaDeclinedGrant.objects.filter(install=record, permission__in=keep).delete()
     if chosen is None:
         return
@@ -1796,7 +1799,7 @@ def settle_ha_access(record, view):
             gen_ok = bool(pending.get("seen")) and running in (None, pending.get("generation"))
             if not (pending.get("attempt") and image_ok and gen_ok):
                 return
-            _promote(row, pending)
+            _promote(row, pending, view.get("image") or "")
         elif installed or view.get("status") == "failed":
             if isinstance(running, int):
                 bind = running
@@ -1812,11 +1815,12 @@ def settle_ha_access(record, view):
         else:
             return
     for name in ("pending_access", "ha_generation", "settings_pending", "previous_generation",
-                 "granted_permissions", "ha_held", "requested_permissions", "version", "generation"):
+                 "granted_permissions", "ha_held", "requested_permissions", "version", "generation",
+                 "ha_image"):
         setattr(record, name, getattr(row, name))
 
 
-def _promote(row, pending):
+def _promote(row, pending, running_image=""):
     new = pending.get("new") or {}
     if new and row.version != new.get("version"):
         # The row was put back after a lost answer, but the new version runs.
@@ -1826,10 +1830,13 @@ def _promote(row, pending):
         row.ha_held = new.get("ha_held") or []
     row.pending_access, row.ha_generation = None, pending.get("generation")
     row.settings_pending, row.previous_generation = False, None
+    # Bound to the build the supervisor shows running (checked against the
+    # catalog image above), else the one the hub checked.
+    row.ha_image = running_image or pending.get("image") or row.ha_image
     with leases.fence():
         row.save(update_fields=["pending_access", "ha_generation", "settings_pending", "previous_generation",
                                 "version", "requested_permissions", "granted_permissions", "ha_held",
-                                "updated"])
+                                "ha_image", "updated"])
     log.info("%s: Home Assistant access moved to the new version", row.app_id)
 
 
@@ -1879,18 +1886,87 @@ def settle_on_use(install):
         return None
 
 
+# Settling a swap the new container announced while the lease was held
+# (the update that installed it still finishing): retried in the background.
+SETTLE_RETRY_S = 2
+SETTLE_RETRY_FOR = 900
+_settling = set()
+_settling_lock = threading.Lock()
+
+
+def _run_later(fn):
+    def run():
+        from django.db import close_old_connections
+
+        try:
+            fn()
+        finally:
+            close_old_connections()  # this thread's own connection
+
+    threading.Thread(target=run, name="bdh-settle", daemon=True).start()
+
+
+def settle_presented(install):
+    """Any broker RPC (the SDK's startup hub.brand included) authenticated
+    with the pending generation's token, by an app that has run since it
+    was handed it: the new container is up and presents that token, so
+    settle the swap now. If an update or an admin change holds the app (or
+    the supervisor can't be asked), settle it in the background as soon as
+    the lease is free (bounded). Returns the row to serve the request with."""
+    pending = install.pending_access
+    generation = getattr(install, "auth_generation", None)
+    if not pending or generation is None or generation != pending.get("generation"):
+        return install
+    fresh = settle_on_use(install)
+    if fresh is None:
+        _queue_settle(install.app_id, install.pk, generation)
+        return install
+    fresh.auth_generation = generation
+    return fresh
+
+
+def _queue_settle(app_id, pk, generation):
+    with _settling_lock:
+        if app_id in _settling:
+            return
+        _settling.add(app_id)
+
+    def work():
+        try:
+            deadline = time.monotonic() + SETTLE_RETRY_FOR
+            while time.monotonic() < deadline:
+                row = AppInstall.objects.filter(pk=pk).first()
+                if row is None or not row.pending_access or row.pending_access.get("generation") != generation:
+                    return
+                done = settle_on_use(row)
+                if done is not None and not done.pending_access:
+                    return
+                sleep(SETTLE_RETRY_S)
+            log.warning("%s: its new container presented its token, but the swap couldn't be settled "
+                        "within %d s", app_id, SETTLE_RETRY_FOR)
+        except Exception:
+            log.exception("%s: settling its access swap failed", app_id)
+        finally:
+            with _settling_lock:
+                _settling.discard(app_id)
+
+    _run_later(work)
+
+
 def _ha_strings(perms):
     return sorted(p for p in perms or () if _is_call(p))
 
 
-def reconcile_running(record, view):
-    """Make ``record`` follow the version the supervisor really runs, when it
-    isn't the one the hub's HA access was approved for (the supervisor's own
-    rollback after an update was promoted, or any other change the hub
-    didn't make). The running version gets no Home Assistant writes: every
-    ha.call grant and held string is dropped (whatever the version asks
-    for, the admin approves it again on Manage). Audited. Returns True when
-    it changed anything."""
+def reconcile_running(record, view, *, build=False):
+    """Make ``record`` follow the version (or, ``build``, the build) the
+    supervisor really runs, when it isn't the one the hub's HA access was
+    approved for: the supervisor's own rollback after an update was
+    promoted (to an older version, or to an older build of the same one),
+    or any other change the hub didn't make. The running version gets no
+    Home Assistant writes: every ha.call grant and held string is dropped
+    (whatever the version asks for, the admin approves it again on Manage),
+    and the access is bound to the build that runs from now on. Audited.
+    Returns True when it changed anything."""
     from .models import AuditEntry
 
     if not isinstance(view, dict) or record.pending_access:
@@ -1898,9 +1974,13 @@ def reconcile_running(record, view):
     live = view.get("installed_version") or ""
     if not live or view.get("status") != "installed":
         return False
+    image = view.get("image") or ""
     with transaction.atomic():
         row = AppInstall.objects.select_for_update().filter(pk=record.pk).first()
-        if row is None or row.pending_access or row.version == live:
+        if row is None or row.pending_access:
+            return False
+        if row.version == live and not (build and image and not (row.ha_image
+                                                             and _same_build(image, row.ha_image))):
             return False
         had = _ha_strings(row.granted_permissions) + _ha_strings(row.ha_held)
         manifest = view.get("manifest") if isinstance(view.get("manifest"), dict) else None
@@ -1908,27 +1988,122 @@ def reconcile_running(record, view):
             row.requested_permissions = [p for p in manifest["permissions"] if isinstance(p, str)]
         asked = set(row.requested_permissions or ())
         row.granted_permissions = [p for p in row.granted_permissions or () if not _is_call(p) and p in asked]
-        old_version, row.version, row.ha_held = row.version, live, []
+        old_version, old_image = row.version, row.ha_image
+        row.version, row.ha_held, row.ha_image = live, [], image or None
         with leases.fence():
             row.save(update_fields=["version", "requested_permissions", "granted_permissions", "ha_held",
-                                    "updated"])
+                                    "ha_image", "updated"])
         AuditEntry.record(row.app_id, "ha.reconciled", True, json.dumps(
-            {"from": old_version, "to": live, "dropped": had})[:500])
-    log.warning("%s: the supervisor runs %s, not %s; its Home Assistant writes are off until the admin "
-                "approves them again", row.app_id, live, old_version)
-    for name in ("version", "requested_permissions", "granted_permissions", "ha_held"):
+            {"from": old_version, "to": live, "build": bool(build and old_version == live),
+             "from_image": _digest(old_image), "to_image": _digest(image), "dropped": had})[:500])
+    log.warning("%s: the supervisor runs %s (%s), not the build its Home Assistant access was approved "
+                "for; its writes are off until the admin approves them again", row.app_id, live,
+                _digest(image))
+    for name in ("version", "requested_permissions", "granted_permissions", "ha_held", "ha_image"):
         setattr(record, name, getattr(row, name))
     return True
 
 
+def _digest(image):
+    return str(image or "").rsplit("@", 1)[-1][:19]
+
+
+# What ha_access_now finds about the container that runs.
+BOUND, ADOPT, UNCONFIRMED, MISMATCH = "bound", "adopt", "unconfirmed", "mismatch"
+
+
+def _binding(install, view, generation):
+    """How the container the supervisor runs (``view``) relates to the
+    build and token ``install``'s HA access is bound to:
+
+    * BOUND: the approved version and build, running the caller's token.
+    * ADOPT: the approved version on a build the hub can tie to the
+      catalog (the supervisor's ``catalog_image`` for that version: its own
+      same-version rebuild), or the first build seen since the binding
+      began (``ha_image`` not set yet).
+    * MISMATCH: another version, or another build of it that isn't the
+      catalog's (an older build: the supervisor's own rollback).
+    * UNCONFIRMED: the hub can't tell (no image or token in the view, the
+      catalog build unknown, the caller's token isn't the one it runs)."""
+    tid = view.get("token_id")
+    if isinstance(tid, str) and tid and generation is not None and not install.settings_pending:
+        if tokens.token_id(install.app_id, generation) != tid:
+            return UNCONFIRMED  # some other process presents this token
+    image = view.get("image") or ""
+    if (view.get("installed_version") or "") != install.version:
+        # The very build the access is bound to still runs: an update that
+        # kept the access as it was (no fence) has written the new version
+        # but not swapped yet. Anything else on another version is not it.
+        if image and install.ha_image and _same_build(image, install.ha_image):
+            return BOUND
+        return MISMATCH
+    if not image:
+        return UNCONFIRMED
+    catalog_image = view.get("catalog_image") or ""
+    if not install.ha_image:
+        # First sight. A supervisor that names the catalog's build must be
+        # running it; one too old to send the field at all is adopted as is
+        # (an accepted residual, see the plan).
+        if "catalog_image" not in view:
+            return ADOPT
+        if not catalog_image:
+            return UNCONFIRMED
+        return ADOPT if _same_build(image, catalog_image) else MISMATCH
+    if _same_build(image, install.ha_image):
+        return BOUND
+    if not catalog_image:
+        return UNCONFIRMED
+    return ADOPT if _same_build(image, catalog_image) else MISMATCH
+
+
+def _bind_installed_build(record, view):
+    """The hub's own install or update of ``record`` (no access swap in
+    flight) finished: bind its HA access to the build the supervisor shows
+    for that attempt, when that is the catalog's build (or the supervisor is
+    too old to say which the catalog's is)."""
+    if record.pending_access or not isinstance(view, dict) or view.get("status") != "installed":
+        return
+    image = view.get("image") or ""
+    if not image or (view.get("installed_version") or "") != record.version:
+        return
+    if "catalog_image" in view and not _same_build(image, view.get("catalog_image") or ""):
+        return
+    if record.ha_image and _same_build(image, record.ha_image):
+        return
+    with leases.fence():
+        AppInstall.objects.filter(pk=record.pk, version=record.version, pending_access__isnull=True) \
+            .update(ha_image=image)
+    record.ha_image = image
+
+
+def _adopt_build(install, image):
+    """Bind ``install``'s HA access to ``image`` (the build that runs)."""
+    from .models import AuditEntry
+
+    before = install.ha_image
+    with leases.fence():
+        AppInstall.objects.filter(pk=install.pk, ha_image=before).update(ha_image=image)
+    install.ha_image = image
+    if before:
+        AuditEntry.record(install.app_id, "ha.build_adopted", True, json.dumps(
+            {"version": install.version, "from_image": _digest(before), "to_image": _digest(image)}))
+
+
 def ha_access_now(install, generation):
-    """Before a Home Assistant write by ``install`` (authenticated with
-    ``generation``'s token): the row as it stands once the running container
-    is checked. A pending swap is settled when the new container presents
-    its token; otherwise the version the supervisor runs must be the one the
-    access was approved for (reconcile_running). When the supervisor can't
-    say what runs, the row comes back marked ``running_unconfirmed``: the
-    caller refuses scoped calls (``not_ready``), never legacy ones."""
+    """Before a Home Assistant write (or ``ha.targets``) by ``install``,
+    authenticated with ``generation``'s token: the row as it stands once
+    the container that runs is checked. Read fresh from the supervisor on
+    every call (never a cached view that may predate its own rollback).
+
+    A pending swap is settled when the new container presents its token.
+    Otherwise the access is bound to a version, a build (``ha_image``) and
+    a token generation: a container on another version, or on a build the
+    hub can't tie to the catalog (an older build of the same version), has
+    its HA writes dropped (reconcile_running). When the hub can't confirm
+    what runs (the supervisor down past its grace, no image, the caller's
+    token not the one it runs, an update holding the app) the row comes
+    back marked ``running_unconfirmed``: the caller refuses scoped calls
+    (``not_ready``), never legacy ones while the hub records."""
     if not install.is_container or not supervisor.enabled():
         return install
     pending = install.pending_access
@@ -1941,25 +2116,44 @@ def ha_access_now(install, generation):
         return install
     if not ha_policy.current_grants(install):
         return install  # nothing to reconcile: it has no HA writes
-    view = supervisor.running_view(install.app_id)
+    # Fresh, but a cached one (VIEW_STALE) still stands in while the
+    # supervisor restarts: a legacy grant keeps working through it.
+    view = supervisor.running_view(install.app_id, fresh=True)
     if view is None:
-        # The supervisor can't say what runs (down, restarting under
-        # Watchtower). The caller refuses a scoped call (not_ready); a call
-        # only a legacy grant covers runs as today while the hub records.
         install.running_unconfirmed = True
         return install
-    if (view.get("installed_version") or "") == install.version:
+    how = _binding(install, view, generation)
+    if how == BOUND:
+        return install
+    if how == ADOPT:
+        _adopt_build(install, view.get("image"))
+        return install
+    if how == UNCONFIRMED:
+        install.running_unconfirmed = True
         return install
     try:
         # Not while the hub itself changes the app (its update writes the
         # new version before the supervisor runs it), and only on a view
-        # read now, under the lease: a cached one may predate an update
-        # that has finished since.
+        # read now, under the lease.
         with leases.held(install.app_id, "update"):
             supervisor.forget_view(install.app_id)
-            reconcile_running(install, _view_now(install.app_id))
+            now = _view_now(install.app_id)
+            if now is None:
+                install.running_unconfirmed = True
+                return install
+            fresh = AppInstall.objects.get(pk=install.pk)
+            again = _binding(fresh, now, generation)
+            if again == MISMATCH:
+                if not reconcile_running(install, now, build=True):
+                    install.running_unconfirmed = True  # it couldn't be settled now
+            elif again == ADOPT:
+                _adopt_build(install, now.get("image"))
+            elif again == UNCONFIRMED:
+                install.running_unconfirmed = True
     except Busy:
-        pass
+        install.running_unconfirmed = True
+    except AppInstall.DoesNotExist:
+        install.running_unconfirmed = True
     return install
 
 
@@ -1988,10 +2182,14 @@ def reconcile_all():
         try:
             with leases.held(record.app_id, "update"):
                 fresh = AppInstall.objects.get(pk=record.pk)
-                if (views[record.app_id].get("installed_version") or "") == fresh.version:
+                if _binding(fresh, views[record.app_id], None) in (BOUND, UNCONFIRMED):
                     continue
                 # The list may predate an update that finished since: read it again.
-                if reconcile_running(fresh, _view_now(record.app_id)):
+                now = _view_now(record.app_id)
+                how = _binding(fresh, now, None) if now else UNCONFIRMED
+                if how == ADOPT:
+                    _adopt_build(fresh, now.get("image"))
+                elif how == MISMATCH and reconcile_running(fresh, now, build=True):
                     supervisor.forget_view(record.app_id)
                     done.append(record.app_id)
         except (Busy, AppInstall.DoesNotExist):

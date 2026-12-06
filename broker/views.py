@@ -19,7 +19,7 @@ from django.utils.cache import patch_vary_headers
 from django.utils.encoding import escape_uri_path, iri_to_uri
 from django.views.decorators.csrf import csrf_exempt
 
-from . import lifecycle, names, remote, rpc as ops, starting, visitor
+from . import lifecycle, names, remote, rpc as ops, services, starting, visitor
 from .models import AppInstall, AuditEntry
 from .ratelimit import limiter
 from .tokens import authenticate, bearer
@@ -71,6 +71,14 @@ def rpc(request, op):
     fn = ops.OPS.get(op)
     if fn is None:
         return _error("unknown_op", f"no op {op!r}", 404)
+    if install.pending_access:
+        # The new container presents the pending token (on any call: the
+        # SDK's startup hub.brand comes first): settle the swap now, or once
+        # the lease is free. Never fails the call itself.
+        try:
+            install = services.settle_presented(install)
+        except Exception:
+            log.exception("settling %s's access swap failed", install.app_id)
     limit = ops.max_body(op)
     try:
         declared = int(request.META.get("CONTENT_LENGTH") or 0)

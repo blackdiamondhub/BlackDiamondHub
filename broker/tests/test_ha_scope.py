@@ -17,7 +17,7 @@ from broker.models import (AppInstall, AuditEntry, HaGateWaiver, HaPickState, Ha
                            HaShadowCount, HaTargetPick, HaTargetUse)
 from broker.tokens import token_for
 
-from .base import make_install, reset_broker, save_all
+from .base import make_install, reset_broker, save_all, start_logging
 
 
 class FakeHA:
@@ -494,6 +494,7 @@ class SeedTests(TestCase):
 class GateTests(TestCase):
     def setUp(self):
         self.today = datetime.date(2026, 12, 20)
+        start_logging(self.today - datetime.timedelta(days=10))
         self.app = make_install(app_id="frame", requested=["ha.call:switch.turn_on@pick:switch.*"],
                                 grants=["ha.call:switch.turn_on@pick:switch.*"])
 
@@ -516,10 +517,12 @@ class GateTests(TestCase):
         self.assertTrue(self.gate()["ok"], self.gate())
 
     def test_too_new_and_resets(self):
+        start_logging(self.day(4))  # three complete days since entering log mode
         for n in range(1, 4):
             self.count(n)
         self.assertEqual([p["kind"] for p in self.gate()["problems"]], ["too_new"])
-        for n in range(4, 9):
+        start_logging(self.day(10))
+        for n in range(1, 9):
             self.count(n)
         for field in ("would_refuse", "eval_errors", "telemetry_gaps"):
             with self.subTest(field):

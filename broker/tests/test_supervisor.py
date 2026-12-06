@@ -1,6 +1,7 @@
 """Container apps: the supervisor client, the catalog, install/upgrade/uninstall
 and keeping apps running from the proxy."""
 import asyncio
+import hashlib
 import io
 import json
 import os
@@ -25,7 +26,9 @@ SUPERVISOR = {"BDH_SUPERVISOR_SOCKET": "/run/test.sock", "BDH_SUPERVISOR_TOKEN":
 
 
 def version(v="1.0.0", **kw):
-    out = {"version": v, "kind": "image", "image": f"ghcr.io/blackdiamondhub/bdh-app-hello@sha256:{'0' * 64}",
+    # Each version is its own build (as in the real catalog): its own digest.
+    digest = hashlib.sha256(v.encode()).hexdigest()
+    out = {"version": v, "kind": "image", "image": f"ghcr.io/blackdiamondhub/bdh-app-hello@sha256:{digest}",
            "wheel_url": f"https://x/app-{v}.whl", "sha256": "0" * 64, "hub_api": 2, "requires_sdk": "", "permissions": ["alerts"], "network": "none", "lifecycle": "on_demand",
            "memory_mb": 128, "companions": [], "provides": [], "changelog": ""}
     out.update(kw)
@@ -52,6 +55,9 @@ class FakeSupervisor:
         # the image it runs per version (None: a digest made from the version).
         self.token_ids = False
         self.image_for = None
+        # The catalog's current image for the installed version (None: not
+        # reported, as an older supervisor).
+        self.catalog_image_for = None
         # Lifecycle every view reports, the holds set (app_id, key) -> body,
         # and a hook run on POST /apps/{id}/start (a container starting).
         self.lifecycle = "on_demand"
@@ -67,6 +73,8 @@ class FakeSupervisor:
             extra["token_id"] = hashlib.sha256(rec["token"].encode()).hexdigest()[:16]
         image = (self.image_for(app_id, rec["version"]) if self.image_for
                  else f"ghcr.io/blackdiamondhub/bdh-app-{app_id}@sha256:{rec['version']}")
+        if self.catalog_image_for is not None:
+            extra["catalog_image"] = self.catalog_image_for(app_id, rec["version"]) or ""
         return {**extra, "app_id": app_id, "status": self.status, "desired": "running", "installed_version": rec["version"],
                 "error": "boom" if self.status == "failed" else "", "network": rec["network"],
                 "lifecycle": self.lifecycle, "memory_mb": 128, "upstream": f"http://10.213.{rec['slot']}.2:8000",

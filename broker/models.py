@@ -89,6 +89,12 @@ class AppInstall(models.Model):
     pending_access = models.JSONField(null=True, blank=True)
     # The token generation the current HA access belongs to (None: any).
     ha_generation = models.PositiveIntegerField(null=True, blank=True)
+    # The build (image digest) the app's Home Assistant access is bound to:
+    # a container running another build (the supervisor's own rollback to an
+    # older one) gets no writes until the hub adopts it (a catalog build of
+    # the same version) or the admin approves again (services.ha_access_now).
+    # Nullable, so an older hub image can still insert rows.
+    ha_image = models.CharField(max_length=300, null=True, blank=True)
     created = models.DateTimeField(auto_now_add=True)
     updated = models.DateTimeField(auto_now=True)
 
@@ -328,6 +334,9 @@ class HaPolicyState(models.Model):
     legacy_accept = models.BooleanField(default=True)
     changed_by = models.CharField(max_length=150, blank=True)
     changed_at = models.DateTimeField(null=True, blank=True)
+    # When the hub last entered log mode: the gate's 7 days count from here
+    # (any other setting change doesn't move it).
+    log_since = models.DateTimeField(null=True, blank=True)
 
 
 class HaTargetPick(models.Model):
@@ -477,9 +486,18 @@ class HaDeclinedGrant(models.Model):
 
 
 class HaGateWaiver(models.Model):
-    """The admin's "Block anyway" for an app the gate hasn't seen call HA
-    (one per app; Undo deletes it)."""
+    """The admin's "Block anyway" for one piece of coverage evidence the gate
+    hasn't seen: ``path`` "" for an app not seen calling at all, else one
+    declared path not seen. Bound to the app's evidence ``revision``
+    (ha_policy.revision): a new version, build or approval needs a new one.
+    It never covers refusals, gaps or a legacy grant. Undo deletes it."""
 
-    app_id = models.CharField(max_length=64, unique=True)
+    app_id = models.CharField(max_length=64)
+    path = models.CharField(max_length=64, blank=True, default="", db_default="")
+    revision = models.CharField(max_length=32, blank=True, default="", db_default="")
     by = models.CharField(max_length=150, blank=True)
     at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["app_id", "path", "revision"],
+                                               name="broker_hagatewaiver_unique")]
