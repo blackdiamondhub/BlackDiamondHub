@@ -12,4 +12,6 @@ urlpatterns = [
     path("<slug:key>/mapping/", views.mapping_page, name="appliances_mapping"),
     path("<slug:key>/details/", views.details_page, name="appliances_details"),
     path("<slug:key>/delete/", views.appliance_delete, name="appliances_delete"),
+    path("<slug:key>/delete/retry/", views.appliance_retry_remove, name="appliances_delete_retry"),
+    path("<slug:key>/connect/", views.connect_page, name="appliances_connect"),
 ]

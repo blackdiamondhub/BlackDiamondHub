@@ -269,6 +269,9 @@ DATABASES = {
     }
 }
 
+# The test runner adds a suite-wide check of the appliance lock order (hub/test_runner.py).
+TEST_RUNNER = 'hub.test_runner.Runner'
+
 # Appliance history (appliance_history/): its own database and role, so the hub's
 # live state never depends on it. Off unless HISTORY_DB_NAME is set; test runs
 # always get one so the history tests have somewhere to write.

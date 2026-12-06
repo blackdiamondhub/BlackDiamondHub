@@ -8,9 +8,11 @@ what the admin approved; the supervisor owns everything Docker.
 Unset either setting and :func:`enabled` is False: the hub then runs without
 container apps (and :class:`SupervisorDisabled` is raised if one is asked for).
 """
+import base64
 import logging
 import threading
 import time
+import uuid
 
 import httpx
 from django.conf import settings
@@ -77,8 +79,24 @@ class SupervisorNoReply(SupervisorUnavailable):
     (a read timeout, a dropped connection): whether it acted isn't known."""
 
 
+class OpReplayed(SupervisorNoReply):
+    """409 ``op_replayed``: the supervisor received this operation before. Never a refusal: what became of
+    it is the ORIGINAL request's outcome, looked up with :func:`settle_op` (so, like a lost reply, it may
+    have been taken)."""
+
+
 class NotFound(SupervisorError):
-    pass
+    def app_gone(self, app_id):
+        """Whether this 404 is the supervisor saying it doesn't know ``app_id``: only the explicit body
+        ``{"error": "app_not_found", "app": app_id}`` says that. Any other 404 (a route an older
+        supervisor doesn't have, a proxy, another app named) confirms nothing."""
+        body = self.body if isinstance(self.body, dict) else {}
+        return self.status == 404 and body.get("error") == "app_not_found" and body.get("app") == app_id
+
+
+def app_gone(exc, app_id):
+    """``exc`` (any exception) is the supervisor's explicit "I don't know ``app_id``"."""
+    return isinstance(exc, NotFound) and exc.app_gone(app_id)
 
 
 class Conflict(SupervisorError):
@@ -91,6 +109,25 @@ class Invalid(SupervisorError):
 
 class Unsupported(SupervisorError):
     """The supervisor is too old for this request (it has no capability flag); nothing was sent."""
+
+
+class Unpaired(Unsupported, NotSent):
+    """A connector's image or token write the hub refuses to send (hub M2, fail closed): the supervisor
+    can't be shown to pair a build with its token (older, unknown, or a stale capability that a fresh
+    probe doesn't confirm), or the hub can't name the build the token is for. Nothing was sent: no
+    legacy body is ever sent instead. ``kind`` ``pairing_unavailable``; shown to the admin."""
+
+    def __init__(self, detail):
+        super().__init__(detail, None, {"kind": "pairing_unavailable", "detail": detail})
+
+
+class OpHeld(Unpaired):
+    """An image-changing request of a hub-paired app (a connector: its install, update, rebuild or
+    rollback) that the hub refuses to send because the supervisor keeps no operation outcomes
+    (``paired_builds`` below :data:`PAIRED_CONNECTORS`): with no operation id, a lost reply could never be
+    settled. Nothing was sent, but its operation STAYS on the hub's journal (``broker.oplog``) until a
+    supervisor that keeps outcomes settles it (marked dead) or the hub discards it: the caller never
+    finishes it (``broker.services._off_journal``)."""
 
 
 def socket_path():
@@ -145,7 +182,10 @@ def _result(resp, text=False):
         raise SupervisorError(f"supervisor refused the token (HTTP {resp.status_code})", resp.status_code,
                               _body(resp))
     cls = {404: NotFound, 409: Conflict, 422: Invalid}.get(resp.status_code, SupervisorError)
-    raise cls(_detail(resp), resp.status_code, _body(resp))
+    body = _body(resp)
+    if resp.status_code == 409 and isinstance(body, dict) and body.get("kind") == "op_replayed":
+        cls = OpReplayed
+    raise cls(_detail(resp), resp.status_code, body)
 
 
 def _sync_client(timeout):
@@ -250,8 +290,40 @@ def list_apps():
 INSTALL, SETTINGS, REBUILD = "install", "settings", "rebuild"
 
 
+# ``paired_builds`` a connector's writes need: 2 = token writes (settings) name their build too, and the
+# supervisor refuses any unpinned image or token write for a connector; 3 = it starts a connector only
+# with its build paired (one gate), refuses to replace a pending stage (409 ``stage_pending``) and keeps
+# each hub operation's outcome (``op``, ``GET /ops/<op>``, ``POST /ops/<op>/dead``).
+PAIRED_CONNECTORS = 3
+
+
+def can_pair(level=1, fresh=False):
+    """Whether the supervisor pairs a build with its token (``paired_builds`` >= ``level``): it takes
+    ``expect_image`` and ``generation`` on an install, a rebuild and a rollback, and refuses a build other
+    than the one named before it creates or starts anything; it takes ``hub_builds`` (no nightly swap of
+    its own). Level :data:`PAIRED_CONNECTORS` also checks settings (token) writes."""
+    flag = health_info(fresh).get("paired_builds")
+    return isinstance(flag, int) and not isinstance(flag, bool) and flag >= level
+
+
+def require_pairing(caps=None):
+    """For a connector's write: the supervisor is confirmed (by a fresh probe when the cached answer
+    isn't) to pair builds at :data:`PAIRED_CONNECTORS`. Raises :class:`Unpaired` otherwise: never a
+    legacy fallback, whatever the probe says (OLD, UNKNOWN, a stale flag)."""
+    if (caps or capabilities()) == NEW and can_pair(PAIRED_CONNECTORS):
+        return
+    forget_capabilities()
+    caps = capabilities(fresh=True)
+    if caps == NEW and can_pair(PAIRED_CONNECTORS):
+        return
+    raise Unpaired("the supervisor can't be shown to pair a connector's build with its token "
+                   f"({'it is too old' if caps == OLD else 'it can not be asked' if caps == UNKNOWN else 'bdh-supervisor needs updating'}); "
+                   "nothing was sent")
+
+
 def put_app(app_id, *, version, token, slot, network, allow_lan=False, time_zone="UTC", hub_brand=None,
-            mode=INSTALL, auto_update=None, legacy_time_zone="UTC", caps=None, expect_image=None):
+            mode=INSTALL, auto_update=None, legacy_time_zone="UTC", caps=None, expect_image=None,
+            generation=None, hub_builds=None, op=None):
     """Tell the supervisor what to run for ``app_id``.
 
     ``mode`` (install, settings or rebuild), ``auto_update`` and an empty
@@ -262,9 +334,39 @@ def put_app(app_id, *, version, token, slot, network, allow_lan=False, time_zone
     fails, and a rebuild to an OLD one raises :class:`Unsupported`. A 422
     naming a field it doesn't know (a stale cached flag) re-probes: only a
     confirmed OLD supervisor gets the legacy retry, and never for a rebuild.
-    ``expect_image`` (rebuild only) is the build the hub checked: the
-    supervisor refuses ``409 digest_changed`` if its catalog now names another.
+    ``expect_image`` (an install or a rebuild) is the build the hub checked and minted ``token``
+    (``generation``) for: the supervisor refuses ``409 image_mismatch`` (``digest_changed`` from one
+    before hub M2) if it would install or run another, before it changes anything. ``hub_builds``: the
+    hub drives the app's builds (a connector); the supervisor's nightly pass then only reports a new
+    build. Both, and ``generation``, go only to a supervisor that pairs builds (:func:`can_pair`).
+    A connector (``hub_builds``) is different (hub M2, fail closed): EVERY write, settings included,
+    names ``expect_image`` and ``generation``, only to a supervisor a fresh probe confirms pairs
+    connectors (:func:`require_pairing`), with no legacy body and no retry; otherwise :class:`Unpaired`.
+    ``op``: the hub's operation id (:func:`new_op`), sent only to a supervisor that keeps outcomes; a lost
+    reply is then settled by asking it (:func:`settle_op`).
     """
+    if hub_builds:
+        # A connector (hub M2): every write names the build and the generation minted for it, to a
+        # supervisor that checks both. No legacy body, no unpinned retry, ever. An image-changing one goes
+        # only with an operation id the supervisor keeps (:func:`_with_op` decides, first).
+        sent_op = {}
+        _with_op(sent_op, op, mode != SETTINGS, app_id, paired=True, caps=caps)
+        require_pairing(caps)
+        if not expect_image or not generation:
+            raise Unpaired(f"{app_id}: no build is recorded for its token generation; nothing was sent")
+        body = {"version": version, "token": token, "slot": slot, "network": network,
+                "allow_lan": bool(allow_lan), "time_zone": time_zone, "hub_brand": hub_brand or {},
+                "mode": mode, "expect_image": expect_image, "generation": int(generation), "hub_builds": True,
+                **sent_op}
+        if auto_update is not None:
+            body["auto_update"] = bool(auto_update)
+        try:
+            return request("PUT", f"/apps/{app_id}", json=body,
+                           timeout=START_TIMEOUT if mode == REBUILD else TIMEOUT)
+        except Invalid as exc:
+            if getattr(exc, "kind", "") == "extra_forbidden":
+                forget_capabilities()  # its flag was stale; the next write re-probes (and is refused)
+            raise
     caps = caps or capabilities()
     if caps == UNKNOWN and mode != INSTALL:
         caps = capabilities(fresh=True)
@@ -277,12 +379,22 @@ def put_app(app_id, *, version, token, slot, network, allow_lan=False, time_zone
         # to either supervisor (mode install, auto_update kept as stored).
         if mode == REBUILD:
             raise Unsupported("the supervisor is too old for this")
+        _unsent(op)
         return request("PUT", f"/apps/{app_id}", json=legacy)
     body = {**legacy, "time_zone": time_zone, "mode": mode}
     if auto_update is not None:
         body["auto_update"] = bool(auto_update)
-    if mode == REBUILD and expect_image:
-        body["expect_image"] = expect_image
+    if can_pair():
+        if mode in (INSTALL, REBUILD) and expect_image:
+            body["expect_image"] = expect_image
+        if generation:
+            body["generation"] = int(generation)
+        if hub_builds is not None:
+            body["hub_builds"] = bool(hub_builds)
+    else:
+        if mode == REBUILD and expect_image:
+            body["expect_image"] = expect_image
+    _with_op(body, op, mode != SETTINGS, app_id)
     try:
         return request("PUT", f"/apps/{app_id}", json=body,
                        timeout=START_TIMEOUT if mode == REBUILD else TIMEOUT)
@@ -293,11 +405,139 @@ def put_app(app_id, *, version, token, slot, network, allow_lan=False, time_zone
         if mode == REBUILD or capabilities(fresh=True) != OLD:
             raise
         log.info("%s: the supervisor is older than the hub thought; sending a plain PUT", app_id)
+        _unsent(op)  # refused (422) before anything ran; the plain PUT carries none
         return request("PUT", f"/apps/{app_id}", json=legacy)
 
 
 def get_app(app_id):
     return request("GET", f"/apps/{app_id}")
+
+
+# --- hub operations: what became of a request whose reply was lost (hub M2) -----
+#
+# Every image-changing request carries an operation id; the supervisor keeps its outcome (at least 24 h)
+# and refuses a request whose id the hub marked dead first. So "not seen, then marked dead" is as final as
+# a refusal: a late arrival can't take effect after the hub undid what it staged.
+
+OP_OUTCOMES = ("applied", "refused", "unknown", "pending", "dead")
+OP_TRIES = 6  # a pending operation is asked about again (POLL apart) before it counts as unknown
+OP_POLL = 2.0
+
+
+def new_op():
+    return uuid.uuid4().hex
+
+
+def _unsent(op):
+    """``op`` goes with no request (an older supervisor gets a body without one): off the journal."""
+    from . import oplog
+
+    oplog.finish(op)
+
+
+def _with_op(body, op, image_changing, app_id, paired=False, caps=None):
+    """Put operation ``op`` in a request ``body`` for a supervisor that keeps outcomes. THE enforcement
+    point of the journal (``broker.oplog``): an image-changing request is sent with an operation the hub
+    has on record (committed before the send, so a restarted hub can settle it), or not at all
+    (:class:`NotSent`). ``paired`` (a hub-paired app: a connector): an image-changing request goes only to
+    a supervisor that keeps outcomes (``paired_builds`` >= :data:`PAIRED_CONNECTORS`, a fresh probe when
+    the cached answer says less), else :class:`OpHeld` and its operation stays on the journal. For any
+    other app, an operation a supervisor that keeps no outcomes is never sent has nothing to settle: it
+    comes off the journal."""
+    from . import oplog
+
+    if not image_changing:
+        if op and can_pair(PAIRED_CONNECTORS):
+            body["op"] = op
+        return
+    if paired:
+        try:
+            require_pairing(caps)
+        except Unpaired as exc:
+            raise OpHeld(f"{app_id}: the supervisor keeps no operation outcomes, so a lost reply to an "
+                         f"image-changing request could never be settled; nothing was sent ({exc})") from exc
+    if not can_pair(PAIRED_CONNECTORS):
+        oplog.finish(op)
+        return
+    if not oplog.journaled(op):
+        raise NotSent(f"{app_id}: an image-changing request goes only with an operation on the hub's "
+                      f"journal; nothing was sent")
+    body["op"] = op
+
+
+def _op_outcome(reply, op):
+    if not isinstance(reply, dict) or reply.get("op") != op:
+        return "unknown"
+    outcome = reply.get("outcome")
+    return outcome if outcome in OP_OUTCOMES or outcome == "not_seen" else "unknown"
+
+
+def settle_op(op, app_id=None):
+    """What became of operation ``op`` (its reply was lost or ambiguous): ``applied``, ``refused`` (nothing
+    changed), ``dead`` (never seen, and now never will be: the hub marked it dead, so a late arrival is
+    refused), or ``unknown`` (it may have taken effect: an older supervisor, no answer, cut off, still
+    running). Only ``refused`` and ``dead`` let the caller undo what it staged. Never raises."""
+    if not op or not can_pair(PAIRED_CONNECTORS):
+        return "unknown"  # never sent an operation id: nothing to ask
+    for attempt in range(OP_TRIES):
+        try:
+            outcome = _op_outcome(request("GET", f"/ops/{op}"), op)
+            if outcome == "not_seen":
+                outcome = _op_outcome(request("POST", f"/ops/{op}/dead"), op)
+        except SupervisorError as exc:
+            log.info("operation %s (%s): outcome not known: %s", op, app_id or "?", exc)
+            return "unknown"
+        if outcome != "pending":
+            return "unknown" if outcome == "not_seen" else outcome
+        if attempt + 1 < OP_TRIES:
+            time.sleep(OP_POLL)
+    return "unknown"
+
+
+def can_dispatch():
+    """Whether the supervisor forwards a hub → app call only to a named build (``dispatch``)."""
+    flag = health_info().get("dispatch")
+    return isinstance(flag, int) and not isinstance(flag, bool) and flag >= 1
+
+
+def dispatch(app_id, image, method, path, headers, body, timeout):
+    """One signed hub → app call, forwarded by the supervisor only while the app runs ``image`` (by
+    digest), under the lock every container change of the app takes, so no swap can happen between
+    its check and the answer. Returns ``(status, content type, body bytes, image that answered, token
+    fingerprint of the container that answered)``.
+
+    Raises :class:`Conflict` (``kind`` ``image_mismatch``: another build runs, nothing was sent;
+    ``not_running``), :class:`SupervisorError` with status 502 (the app didn't answer) and
+    :class:`Unsupported` from a supervisor without the route (nothing sent: the caller fails closed).
+    """
+    if not can_dispatch():
+        raise Unsupported("the supervisor can't pin a call to a build (bdh-supervisor needs updating)")
+    out = request("POST", f"/apps/{app_id}/dispatch",
+                  json={"image": image, "method": method, "path": path, "headers": dict(headers),
+                        "body": base64.b64encode(body or b"").decode("ascii"), "timeout": float(timeout)},
+                  timeout=httpx.Timeout(float(timeout) + 5.0, connect=2.0))
+    try:
+        data = base64.b64decode(out.get("body") or "", validate=True)
+        # ``token_fp``: the fingerprint of the token the container that answered runs (a supervisor
+        # from before it sends none: "", which no approval matches, so its answers are never committed).
+        return (int(out["status"]), str(out.get("content_type") or ""), data, str(out.get("image") or ""),
+                str(out.get("token_fp") or ""))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise SupervisorError(f"bad dispatch reply: {exc}") from exc
+
+
+def rollback(app_id, *, expect_image, token, generation, op=None, hub_builds=False):
+    """Back to the previous build, with ``token`` (``generation``, minted for it): the supervisor
+    refuses ``409 image_mismatch`` unless ``expect_image`` is the previous build, and switches the
+    token in the same write as the image. Raises :class:`Unsupported` from one that can't pair, and
+    :class:`OpHeld` for a hub-paired app (``hub_builds``) from one that keeps no operation outcomes."""
+    if not can_pair():
+        raise Unsupported("the supervisor can't pair a rollback's build with its token")
+    if not generation:
+        raise Unpaired(f"{app_id}: no generation for the build it goes back to; nothing was sent")
+    body = {"expect_image": expect_image, "token": token, "generation": int(generation)}
+    _with_op(body, op, True, app_id, paired=hub_builds)
+    return request("POST", f"/apps/{app_id}/rollback", json=body, timeout=START_TIMEOUT)
 
 
 def refresh_catalog():

@@ -99,8 +99,10 @@ def _supervisor_busy(app_id):
 
     try:
         view = supervisor.get_app(app_id) or {}
-    except (supervisor.NotFound, supervisor.SupervisorDisabled):
+    except supervisor.SupervisorDisabled:
         return False
+    except supervisor.NotFound as exc:
+        return not exc.app_gone(app_id)  # only the explicit "unknown app" says it isn't installing
     except supervisor.SupervisorError:
         return True
     return view.get("status") == "installing" or bool(view.get("upgrade"))

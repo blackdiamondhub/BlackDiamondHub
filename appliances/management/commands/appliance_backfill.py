@@ -15,7 +15,7 @@ class Command(BaseCommand):
         parser.add_argument("--no-stats", action="store_true", help="skip HA's hourly long-term statistics")
 
     def handle(self, key, days, no_stats, **_):
-        appliance = Appliance.objects.select_related("install", "mapping").filter(key=key).first()
+        appliance = Appliance.objects.select_related("mapping").filter(key=key).first()
         if appliance is None:
             raise CommandError(f"no appliance {key!r}")
         try:

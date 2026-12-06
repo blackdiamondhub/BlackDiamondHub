@@ -22,7 +22,52 @@ def is_reserved(app_id):
     return str(app_id or "").strip().lower().replace("-", "_") in RESERVED_APP_IDS
 
 
-class AppInstall(models.Model):
+class LockFirstQuerySet(models.QuerySet):
+    """A delete that locks the rows it deletes first, in pk order, before its cascade touches any child
+    row: the order every other path takes (install, then appliance, then binding, mapping, incident and
+    delivery; appliances/bindings.py). Without it Django updates and deletes the children first and the
+    parent last, the reverse, and can deadlock with a live apply (appliances/tests/lockorder.py)."""
+
+    def delete(self):
+        """Deletes exactly the rows it locked that still match: the pks the predicate selects now are
+        locked, the predicate is read again under the locks (a row changed meanwhile so that it no longer
+        matches is left alone), and only that locked set is deleted, so a row inserted, or changed to
+        match, after the lock is never deleted unlocked."""
+        with transaction.atomic(using=self.db):
+            base = self.model._base_manager.using(self.db)
+            pks = list(base.select_for_update().filter(pk__in=list(self.values_list("pk", flat=True)))
+                       .order_by("pk").values_list("pk", flat=True))
+            locked = sorted(self.filter(pk__in=pks).values_list("pk", flat=True)) if pks else []
+            self.model.lock_children(self.db, locked)
+            return models.QuerySet.delete(base.filter(pk__in=locked))
+
+    delete.alters_data = True
+    delete.queryset_only = True
+
+
+class LockFirstDelete(models.Model):
+    """Same for ``instance.delete()``."""
+
+    class Meta:
+        abstract = True
+
+    @classmethod
+    def lock_children(cls, using, pks):
+        """Lock the rows the cascade will write, in the lock order, once ``pks`` are locked: Django
+        deletes grandchildren before children (a delivery before its binding)."""
+
+    def delete(self, using=None, keep_parents=False):
+        using = using or self._state.db or "default"
+        with transaction.atomic(using=using):
+            pks = list(type(self)._base_manager.using(using).select_for_update().filter(pk=self.pk)
+                       .values_list("pk", flat=True))
+            type(self).lock_children(using, pks)
+            return super().delete(using=using, keep_parents=keep_parents)
+
+    delete.alters_data = True
+
+
+class AppInstall(LockFirstDelete):
     """One container app. Its token is derived from SECRET_KEY, ``app_id`` and
     ``generation``; bump the generation to rotate it.
 
@@ -36,7 +81,11 @@ class AppInstall(models.Model):
 
     app_id = models.SlugField(max_length=64, unique=True)
     runtime = models.CharField(max_length=16, choices=RUNTIMES, default=EXTERNAL)
+
+    objects = LockFirstQuerySet.as_manager()
     version = models.CharField(max_length=64, blank=True)
+    # The token's generation. Drawn by tokens.next_generation when the row is created or the token
+    # rotated, and recorded then (IssuedGeneration): never given to this app id twice.
     generation = models.PositiveIntegerField(default=1)
     port = models.PositiveIntegerField(unique=True, help_text="Public port the hub proxies to this app.")
     upstream = models.CharField(max_length=200, blank=True,
@@ -75,6 +124,16 @@ class AppInstall(models.Model):
     previous_generation = models.PositiveIntegerField(
         null=True, blank=True,
         help_text="While a token change is pending, the generation it replaces (still accepted).")
+    # Provenance (appliances.bindings, admission): the GitHub account of the app's repo per the catalog
+    # read that admitted the image it RUNS, "" when unknown (installed before this was kept), and that
+    # image. An update stages its admission in pending_* and it is promoted only once the manifest is
+    # verified against that very image (remote.fetch_manifest), so a failed or ambiguous update leaves
+    # the running image's admission in place. DB defaults, so an older image's INSERT (which omits them)
+    # works.
+    publisher = models.CharField(max_length=100, blank=True, default="", db_default="")
+    admitted_image = models.CharField(max_length=300, blank=True, default="", db_default="")
+    pending_publisher = models.CharField(max_length=100, blank=True, default="", db_default="")
+    pending_image = models.CharField(max_length=300, blank=True, default="", db_default="")
     created = models.DateTimeField(auto_now_add=True)
     updated = models.DateTimeField(auto_now=True)
 
@@ -150,6 +209,13 @@ class AppInstall(models.Model):
             self.port = self.free_port()
         # Positional arguments too (Django's order): save(False, False) is a full save.
         given = {**dict(zip(("force_insert", "force_update", "using", "update_fields"), args)), **kwargs}
+        if self._state.adding and not getattr(self, "_generation_reserved", False):
+            # A new row never starts on a generation this app id had before (a reinstall's token
+            # would otherwise be the uninstalled one's). Minted for the build it is installed with.
+            from .tokens import build_of, next_generation
+
+            self.generation = next_generation(self.app_id, image=build_of(self))
+            self._generation_reserved = True
         if not self._state.adding and given.get("update_fields") is None and not given.get("force_insert"):
             # An existing row is only ever saved field by field (#505): a full
             # save of a loaded copy would write back a manifest (or a token
@@ -158,6 +224,87 @@ class AppInstall(models.Model):
         super().save(*args, **kwargs)
 
     MANIFEST_FIELDS = ("manifest", "manifest_image", "manifest_fetched_at")
+
+
+class IssuedGeneration(models.Model):
+    """A token generation an app id was given (recorded when drawn, by tokens.next_generation): it is
+    never given to that app id again, so a reinstall or a rotation always gets a fresh token. ``image``
+    is the build it was minted for: a generation identifies one build ("" when an older image made it).
+    A DB default, so an older image's INSERT (which omits it) works."""
+
+    app_id = models.CharField(max_length=64)
+    generation = models.PositiveIntegerField()
+    image = models.CharField(max_length=300, blank=True, default="", db_default="")
+    issued_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["app_id", "generation"], name="issued_generation_once")]
+
+
+class AdmittedBuild(models.Model):
+    """Proof of admission (append-only): ``install`` admitted build ``image`` from ``publisher`` and ran it
+    with the token of ``generation`` (minted for that build; None when the hub never recorded one). Written
+    only where admission succeeds (``appliances.bindings.admit_running``) and where the admitted build is
+    seen using a new token of its own (``broker.tokens.confirm_token``: a rotation), never for an attempt
+    the supervisor refused. A rollback restores a build's generation and publisher from here
+    (``broker.services.rollback``); with no record it substitutes nothing and the restored build is
+    admitted only through the catalog.
+
+    ``install`` has no database constraint, so the previous hub image, which doesn't know this table, can
+    still delete an install after an image rollback (its rows then point at an id never used again)."""
+
+    install = models.ForeignKey("AppInstall", on_delete=models.CASCADE, db_constraint=False,
+                                related_name="admitted_builds")
+    app_id = models.CharField(max_length=64)
+    image = models.CharField(max_length=300)
+    publisher = models.CharField(max_length=100, blank=True, default="")
+    generation = models.PositiveIntegerField(null=True, blank=True)
+    admitted_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["install", "-id"], name="admitted_build_newest")]
+
+    def save(self, *args, **kwargs):
+        if self.pk is not None:
+            raise ValueError("an admission record is never changed")
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def note(cls, install, image, publisher, generation):
+        """Append a record unless the newest one for this build says the same already."""
+        newest = cls.latest(install, image)
+        if newest is not None and (newest.publisher, newest.generation) == (publisher or "", generation):
+            return newest
+        return cls.objects.create(install_id=install.pk, app_id=install.app_id, image=image,
+                                  publisher=publisher or "", generation=generation)
+
+    @classmethod
+    def latest(cls, install, image):
+        """The newest record of ``install`` admitting ``image`` (by digest), or None."""
+        from .services import _same_build
+
+        for row in cls.objects.filter(install_id=install.pk).order_by("-id"):
+            if _same_build(row.image, image):
+                return row
+        return None
+
+
+class PendingOp(models.Model):
+    """The hub's journal of image-changing supervisor requests whose outcome isn't final yet (hub M2).
+
+    Written and committed BEFORE the request is sent (``broker.oplog.begin``, never inside a transaction),
+    so it survives a hub restart; deleted once the outcome is final: the reply came, or the supervisor's
+    record of the operation says ``applied``, ``refused`` or ``dead``. Anything that re-pairs an app's token
+    or rolls it back first settles every row of that app (``broker.oplog.settle``) and holds while one
+    can't be settled: a request still on its way could otherwise land after the hub re-paired. No foreign
+    key: the previous hub image, which doesn't know this table, runs unchanged on this schema."""
+
+    app_id = models.CharField(max_length=64, db_index=True)
+    op = models.CharField(max_length=64, unique=True)
+    kind = models.CharField(max_length=16)
+    image = models.CharField(max_length=300, blank=True, default="")
+    generation = models.PositiveIntegerField(null=True, blank=True)
+    created = models.DateTimeField(auto_now_add=True)
 
 
 class AppSubscription(models.Model):
