@@ -12,8 +12,9 @@ the batch size decides only where transactions end, never who gets a slot.
 ``regroup_host``) cursor make it resumable: a crash or a deadline loses at
 most the batch in flight (rolled back), and redoing a batch changes nothing
 (a name already in its new group isn't moved). The waker runs batches for up to ``TICK_BUDGET``
-seconds a tick. Ingest regroups only its own chunk's names first, so a name
-seen mid-regroup lands where it belongs without waiting for the rest. Per name:
+seconds a tick. Mid-regroup, ingest stores a name it already has under the
+group it is stored in, and the regroup moves it in its turn: ingest never
+takes a slot ahead of the regroup's order. Per name:
 
 1. the baseline's own names (kept raw in ``baseline["hosts"]``) are grouped
    again, so a 304 from the catalog still leaves the right groups;
@@ -26,11 +27,13 @@ seen mid-regroup lands where it belongs without waiting for the rest. Per name:
    is settled;
 5. a group that splits off takes a slot under the app's domain cap, the
    same way ingest does; past the cap its names fold into `(other)`. A
-   group the regroup will empty (not one with a Looks fine) gives its slot up
-   the first time one of its names moves, so a listed name in pass 1 can have
-   it; the group itself stays (``slot_freed``) until its last name leaves, for
-   the rest to inherit from. Any still marked at the end (ingest gave it a
-   name meanwhile) or when a regroup starts over takes its slot back.
+   group the regroup will empty (not one with a Looks fine) offers its slot
+   the first time one of its names moves (``slot`` "offered": still counted,
+   so ingest can't take it), and the first new group of that app that needs
+   a slot is handed it (the source becomes "given" and stays, for the rest of
+   its names to inherit from, until they have moved). At the end, or when a
+   regroup starts over, a given row that still has names takes a slot again
+   and an offer not taken is withdrawn (``slots``).
 
 ``EgressState.psl_sha`` records the list it was done with; until it equals
 the list in use, the catalog refresh waits (``baseline.refresh``).
@@ -43,9 +46,17 @@ from django.db import transaction
 from django.utils import timezone
 
 from . import names as N
-from . import psl
+from . import psl, slots
 from .models import (
-    CATALOG, NEW, NEW_DOMAIN, REVIEWED, UNSEEDED, EgressDomain, EgressHost, EgressNotice, EgressState,
+    CATALOG,
+    NEW,
+    NEW_DOMAIN,
+    REVIEWED,
+    UNSEEDED,
+    EgressDomain,
+    EgressHost,
+    EgressNotice,
+    EgressState,
 )
 
 log = logging.getLogger(__name__)
@@ -91,30 +102,46 @@ def prepare(state):
         state.baseline = {**raw, "apps": group_baseline(raw), "psl": sha}
     # psl_sha is cleared until the pass ends: a list that changes back
     # mid-way still gets a full pass (some names already moved).
-    _take_back_freed()
+    _settle_slots()
     state.psl_sha, state.regroup_sha, state.regroup_app, state.regroup_host = "", sha, "", ""
     state.regroup_pass = 1
     state.save(update_fields=["baseline", "psl_sha", "regroup_sha", "regroup_app", "regroup_host", "regroup_pass"])
 
 
-def _take_back_freed():
-    """A group whose slot was given up but which still has names counts again
-    (over the cap if need be: the counter follows the rows)."""
+def _settle_slots():
+    """Between regroups every row owns its slot: a given row that still has
+    names (ingest gave it one meanwhile) takes one again, over the cap if need
+    be (the counter follows the rows); an offer nobody took is withdrawn."""
     from . import ingest
 
-    for app_id in EgressDomain.objects.filter(slot_freed=True).values_list("app_id", flat=True):
-        ingest._reserve(f"domains:{app_id}", ingest.DOMAIN_DAY, 1 << 30)
-    EgressDomain.objects.filter(slot_freed=True).update(slot_freed=False)
+    for app_id in EgressDomain.objects.filter(slot=slots.GIVEN).values_list("app_id", flat=True):
+        ingest._reserve(slots.scope(app_id), slots.DAY, 1 << 30)
+    EgressDomain.objects.exclude(slot=slots.OWNED).update(slot=slots.OWNED)
 
 
-def chunk(state, pairs, now=None):
-    """Inside ingest's lock, mid-regroup: regroup just the chunk's own
-    (app, host) names before it is stored, listed or not (so nothing it
-    stores looks new). Bounded by the chunk."""
+def stored_groups(state, pairs):
+    """Inside ingest's lock: ``{(app, host): domain}`` for the chunk's names
+    that are still stored under another group while a regroup is under way.
+    Ingest stores them there (no new group, no slot, nothing new), and the
+    regroup moves them in its turn. Empty when no regroup is under way."""
     if state.psl_sha == list_sha():
-        return
+        return {}
     prepare(state)
-    _apply(sorted(set(pairs)), _base(state), now or timezone.now())
+    pairs = {(a, h) for a, h in pairs if h not in N.SENTINELS}
+    if not pairs:
+        return {}
+    found = {}
+    rows = (EgressHost.objects.filter(app_id__in={a for a, _ in pairs}, host__in={h for _, h in pairs})
+            .values_list("app_id", "host", "domain").distinct())
+    for app_id, host, domain in rows:
+        if (app_id, host) in pairs:
+            found.setdefault((app_id, host), set()).add(domain)
+    out = {}
+    for (app_id, host), domains in found.items():
+        new = psl.domain_of(host)
+        if new not in domains:
+            out[(app_id, host)] = min(domains)
+    return out
 
 
 def ensure(budget=None, batch=None):
@@ -162,7 +189,7 @@ def _step(batch):
             state.save(update_fields=["regroup_pass", "regroup_app", "regroup_host"])
             return False
         _settle_listed(_base(state), now)
-        _take_back_freed()
+        _settle_slots()
         state.psl_sha, state.regroup_app, state.regroup_host, state.regroup_pass = sha, "", "", 1
         state.save(update_fields=["psl_sha", "regroup_app", "regroup_host", "regroup_pass"])
         log.info("regrouped the stored domains for a new Public Suffix List")
@@ -196,16 +223,12 @@ def _emptied(app_id, old):
 
 
 def _move(app_id, host, old, new, base, now):
-    from . import ingest  # ingest imports this module
-
-    day = ingest.DOMAIN_DAY
     src = EgressDomain.objects.select_for_update().filter(app_id=app_id, domain=old).first()
-    if src is not None and src.status != REVIEWED and not src.slot_freed and _emptied(app_id, old):
-        # The group will be empty when the regroup is done: its slot is free now
-        # (a decision, Looks fine, stays), the row stays for the rest to inherit from.
-        ingest._release(f"domains:{app_id}", day)
-        EgressDomain.objects.filter(pk=src.pk).update(slot_freed=True)
-        src.slot_freed = True
+    if src is not None and src.status != REVIEWED and src.slot == slots.OWNED and _emptied(app_id, old):
+        # The group will be empty when the regroup is done (a decision, Looks
+        # fine, stays): its slot is offered to what it splits into, still counted.
+        EgressDomain.objects.filter(pk=src.pk).update(slot=slots.OFFERED)
+        src.slot = slots.OFFERED
     # A new group takes a slot through the same cap as ingest; past the cap the
     # name folds into (other), as ingest folds it.
     if _inherit(app_id, new, src, base, now):
@@ -224,9 +247,7 @@ def _move(app_id, host, old, new, base, now):
     for n in EgressNotice.objects.filter(app_id=app_id, domain=old, acked_at__isnull=True):
         _retarget(n, app_id, target)
     if src.status != REVIEWED:
-        if not src.slot_freed:
-            ingest._release(f"domains:{app_id}", day)
-        src.delete()
+        slots.delete_domains(EgressDomain.objects.filter(pk=src.pk))  # its slot goes back if it still has it
 
 
 def _retarget(n, app_id, target):
@@ -262,7 +283,13 @@ def _inherit(app_id, domain, src, base, now):
         fields.update(reviewed_by=src.reviewed_by, reviewed_at=src.reviewed_at, review_rev=src.review_rev)
     dom = EgressDomain.objects.filter(app_id=app_id, domain=domain).first()
     if dom is None:
-        if not ingest._reserve(f"domains:{app_id}", ingest.DOMAIN_DAY, ingest.APP_DOMAINS):
+        donor = (EgressDomain.objects.select_for_update().filter(app_id=app_id, slot=slots.OFFERED)
+                 .order_by("pk").first())
+        if donor is not None:  # a group this regroup empties hands its slot over
+            EgressDomain.objects.filter(pk=donor.pk).update(slot=slots.GIVEN)
+            if src is not None and donor.pk == src.pk:
+                src.slot = slots.GIVEN
+        elif not ingest._reserve(slots.scope(app_id), slots.DAY, ingest.APP_DOMAINS):
             return False
         EgressDomain.objects.create(app_id=app_id, domain=domain, **fields)
         return True

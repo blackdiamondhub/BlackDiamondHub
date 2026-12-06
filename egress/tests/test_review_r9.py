@@ -19,13 +19,13 @@ from django.utils import timezone
 from broker import services, supervisor
 from broker.models import AppInstall
 from broker.tests.base import reset_broker
-from egress import baseline, ingest, jobs, notices, psl, regroup
+from egress import baseline, ingest, jobs, notices, psl, regroup, slots
 from egress.models import (
     CATALOG, NEW, REVIEWED, UNSEEDED, EgressCount, EgressDomain, EgressHost, EgressNotice, EgressPurge, EgressState,
 )
 
 from .base import envelope, row
-from .test_review_r8 import NEW_LIST, OLD_LIST, gone, removed, utc
+from .test_review_r8 import NEW_LIST, OLD_LIST, gone, utc
 
 # --- 1. an ambiguous delete keeps the request ---------------------------------------------
 
@@ -244,7 +244,7 @@ class ExpiryReleasesTheSlotTests(TestCase):
                 raise RuntimeError("crash")
             return Counter(items)
 
-        with mock.patch.object(jobs, "BATCH", 1), mock.patch.object(jobs, "Counter", side_effect=failing):
+        with mock.patch.object(jobs, "BATCH", 1), mock.patch.object(slots, "Counter", side_effect=failing):
             with self.assertRaises(RuntimeError):
                 jobs.prune()
         self.assertEqual(EgressDomain.objects.count(), 2)  # the first batch went, the second rolled back
@@ -389,15 +389,16 @@ class BatchedRegroupTests(Lists, TestCase):
         regroup.ensure(budget=0, batch=1)  # only frame's x0 so far
         ingest.ingest(envelope([row(host="h5.shared.com", sni="h5.shared.com")]))
         self.assertFalse(EgressNotice.objects.exists())
-        self.assertEqual(EgressDomain.objects.get(app_id="weather", domain="h5.shared.com").status, CATALOG)
-        self.assertFalse(EgressHost.objects.filter(host="h5.shared.com", domain="shared.com").exists())
+        # Stored in the group it has, for the regroup to move in its turn.
+        self.assertFalse(EgressHost.objects.filter(host="h5.shared.com").exclude(domain="shared.com").exists())
+        self.assertFalse(EgressDomain.objects.filter(domain="h5.shared.com").exists())
         regroup.ensure()
         self.check_final()
 
-    def test_negative_control_ingest_without_its_own_names_first_raises_a_false_notice(self):
+    def test_negative_control_ingest_grouping_with_the_new_list_raises_a_false_notice(self):
         self.write(NEW_LIST)
         regroup.ensure(budget=0, batch=1)
-        with mock.patch.object(regroup, "chunk"):
+        with mock.patch.object(regroup, "stored_groups", return_value={}):
             ingest.ingest(envelope([row(host="h5.shared.com", sni="h5.shared.com")]))
         self.assertEqual(EgressDomain.objects.get(app_id="weather", domain="h5.shared.com").status, NEW)
         self.assertTrue(EgressNotice.objects.filter(domain="h5.shared.com", acked_at__isnull=True).exists())
@@ -440,7 +441,7 @@ class RegroupAtTheCapTests(Lists, TestCase):
 
     def outcome(self):
         return (sorted(EgressHost.objects.values_list("host", "domain")),
-                sorted(EgressDomain.objects.values_list("domain", "status", "slot_freed")),
+                sorted(EgressDomain.objects.values_list("domain", "status", "slot")),
                 EgressCount.objects.get(scope="domains:weather").keys,
                 sorted(EgressNotice.objects.filter(acked_at__isnull=True).values_list("kind", "domain")))
 
@@ -453,7 +454,7 @@ class RegroupAtTheCapTests(Lists, TestCase):
 
     def expected(self):
         hosts, domains, keys, open_notices = self.outcome()
-        self.assertEqual(domains, [("m.shared.com", CATALOG, False)])  # the listed one has the slot
+        self.assertEqual(domains, [("m.shared.com", CATALOG, slots.OWNED)])  # the listed one has the slot
         self.assertEqual(keys, 1)  # the cap holds, and the counter is the rows
         self.assertEqual(dict(hosts)["m.shared.com"], "m.shared.com")
         self.assertNotIn("a.shared.com", dict(hosts))  # a and z folded into (other)
@@ -479,26 +480,26 @@ class RegroupAtTheCapTests(Lists, TestCase):
             regroup.ensure(budget=1e9, batch=batch)
             self.assertEqual(self.outcome(), first)
 
-    def test_a_list_change_mid_way_gives_a_freed_slot_back(self):
+    def test_a_list_change_mid_way_gives_a_given_slot_back(self):
         self.write(NEW_LIST)
         regroup.ensure(budget=0, batch=1)  # pass 1 reached m: shared.com gave m its slot
         while EgressState.get().regroup_pass == 1:
             regroup.ensure(budget=0, batch=1)
-        self.assertTrue(EgressDomain.objects.get(domain="shared.com").slot_freed)
+        self.assertEqual(EgressDomain.objects.get(domain="shared.com").slot, slots.GIVEN)
         self.write(OLD_LIST)  # back again: m returns to shared.com, which counts once more
         regroup.ensure(budget=1e9)
-        self.assertEqual(list(EgressDomain.objects.values_list("domain", "slot_freed")), [("shared.com", False)])
+        self.assertEqual(list(EgressDomain.objects.values_list("domain", "slot")), [("shared.com", slots.OWNED)])
         self.assertEqual(EgressCount.objects.get(scope="domains:weather").keys, 1)
 
     def test_a_group_ingest_refills_mid_way_counts_again(self):
         self.write(NEW_LIST)
-        while EgressState.get().regroup_pass == 1 or not EgressDomain.objects.filter(slot_freed=True).exists():
+        while EgressState.get().regroup_pass == 1 or not EgressDomain.objects.filter(slot=slots.GIVEN).exists():
             regroup.ensure(budget=0, batch=1)
         ingest.ingest(envelope([row(host="shared.com", sni="shared.com")]))  # a name that stays in shared.com
         regroup.ensure(budget=1e9)
         self.assertEqual(EgressCount.objects.get(scope="domains:weather").keys,
                          EgressDomain.objects.filter(app_id="weather").count())  # over the cap, but counted
-        self.assertFalse(EgressDomain.objects.filter(slot_freed=True).exists())
+        self.assertFalse(EgressDomain.objects.exclude(slot=slots.OWNED).exists())
 
     def test_negative_control_one_pass_gives_the_slot_to_an_unlisted_name(self):
         real = regroup._apply

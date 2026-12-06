@@ -52,6 +52,7 @@ class Migration(migrations.Migration):
                 ('regroup_app', models.CharField(blank=True, max_length=64)),
                 ('regroup_host', models.CharField(blank=True, max_length=253)),
                 ('regroup_pass', models.PositiveSmallIntegerField(default=1)),
+                ('settle_after', models.BigIntegerField(default=0)),
             ],
         ),
         migrations.CreateModel(
@@ -86,7 +87,7 @@ class Migration(migrations.Migration):
                 ('domain', models.CharField(max_length=253)),
                 ('status', models.CharField(max_length=16)),
                 ('from_seed', models.BooleanField(default=False)),
-                ('slot_freed', models.BooleanField(default=False)),
+                ('slot', models.CharField(blank=True, default='', max_length=8)),
                 ('first_seen', models.DateTimeField()),
                 ('last_seen', models.DateTimeField()),
                 ('reviewed_by', models.CharField(blank=True, max_length=150)),

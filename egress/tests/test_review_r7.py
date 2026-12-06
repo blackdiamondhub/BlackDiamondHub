@@ -178,6 +178,7 @@ class PslRegroupTests(TestCase):
         self.new_list()
         ingest.ingest(envelope([row(host="b.shared.com", sni="b.shared.com")], seq=2))
         self.assertFalse(EgressNotice.objects.exists())
+        regroup.ensure()  # mid-regroup the name stays in its group; the regroup moves it
         self.assertEqual(EgressHost.objects.get().domain, "b.shared.com")
         self.assertEqual(EgressDomain.objects.get(domain="b.shared.com").status, CATALOG)
         self.assertFalse(EgressDomain.objects.filter(domain="shared.com").exists())
@@ -205,7 +206,7 @@ class PslRegroupTests(TestCase):
 
     def test_negative_control_without_the_regroup_a_false_notice_appears(self):
         self.new_list()
-        with mock.patch.object(regroup, "chunk"):
+        with mock.patch.object(regroup, "stored_groups", return_value={}):  # grouped with the new list at once
             ingest.ingest(envelope([row(host="b.shared.com", sni="b.shared.com")], seq=5))
         self.assertEqual(EgressDomain.objects.get(domain="b.shared.com").status, NEW)
         self.assertTrue(EgressNotice.objects.filter(kind=NEW_DOMAIN, domain="b.shared.com").exists())

@@ -7,15 +7,13 @@
 - retention, in short batches.
 """
 import logging
-from collections import Counter
 from datetime import timedelta
 
 from django.db import DatabaseError, transaction
 from django.db.models import F, Q
-from django.db.models.functions import Greatest
 from django.utils import timezone
 
-from . import auth, baseline, notices, push, regroup
+from . import auth, baseline, notices, push, regroup, slots
 from .models import (
     CATALOG, NEW, REVIEWED, UNSEEDED, EgressAction, EgressCount, EgressDomain, EgressHost, EgressMismatchClear,
     EgressNotice, EgressPurge, EgressPushBatch, EgressState, GatewayGap, GatewayReport,
@@ -63,18 +61,15 @@ def _delete_domains(qs):
     transaction with the release of their apps' ``domains:`` slots, under the
     reporting lock (serial with ingest, which takes and fills slots under it).
     A failure or crash leaves both or neither, so the counter always equals
-    the rows. Returns rows deleted."""
+    the rows that own a slot (``slots``). Returns rows deleted."""
     total = 0
     while True:
         with transaction.atomic():
             EgressState.locked()
-            rows = list(qs.order_by("pk").values_list("pk", "app_id")[:BATCH])
-            if not rows:
+            pks = list(qs.order_by("pk").values_list("pk", flat=True)[:BATCH])
+            if not pks:
                 return total
-            EgressDomain.objects.filter(pk__in=[pk for pk, _ in rows]).delete()
-            for app_id, n in Counter(app for _, app in rows).items():
-                EgressCount.objects.filter(scope=f"domains:{app_id}").update(keys=Greatest(F("keys") - n, 0))
-            total += len(rows)
+            total += slots.delete_domains(EgressDomain.objects.filter(pk__in=pks))
 
 
 def prune(now=None):
@@ -223,13 +218,32 @@ def _gone(row):
     return GONE if _manager_has_none(app_id) else None
 
 
+SETTLE_BATCH = 20  # purge requests checked a tick
+
+
+def _next_requests(n):
+    """Up to ``n`` open requests in id order after the last one checked, then
+    from the start again (a keyset cursor kept on EgressState), so a request
+    past the first ``n`` is still checked within a few ticks."""
+    after = EgressState.objects.values_list("settle_after", flat=True).first() or 0
+    open_ = EgressPurge.objects.filter(requested__isnull=False).order_by("pk")
+    rows = list(open_.filter(pk__gt=after)[:n])
+    if len(rows) < n:  # wrap around
+        seen = {r.pk for r in rows}
+        rows += [r for r in open_.filter(pk__lte=after)[:n - len(rows)] if r.pk not in seen]
+    last = rows[-1].pk if rows else 0
+    EgressState.get()  # the row exists
+    EgressState.objects.update(settle_after=last)
+    return rows
+
+
 def settle_requests(now=None):
     """Purges an uninstall asked for but never confirmed (it crashed, its
     delete gave no clear answer, or the confirm's write failed): confirmed once
     the app is certainly gone, otherwise left for the next tick (see _gone)."""
     now = now or timezone.now()
     settled = 0
-    for row in list(EgressPurge.objects.filter(requested__isnull=False)[:20]):
+    for row in _next_requests(SETTLE_BATCH):
         gone = _gone(row)
         if gone == GONE:
             settled += confirm_purge(row.app_id, now)
@@ -252,9 +266,7 @@ def _purge_rows(app_id, cutoff):
     the domain count, which drops by the domains deleted."""
     EgressHost.objects.filter(app_id=app_id, first_seen__lt=cutoff).delete()
     EgressNotice.objects.filter(app_id=app_id, created__lt=cutoff).delete()
-    n = EgressDomain.objects.filter(app_id=app_id, last_seen__lt=cutoff).exclude(status=REVIEWED).delete()[0]
-    if n:
-        EgressCount.objects.filter(scope=f"domains:{app_id}").update(keys=Greatest(F("keys") - n, 0))
+    slots.delete_domains(EgressDomain.objects.filter(app_id=app_id, last_seen__lt=cutoff).exclude(status=REVIEWED))
 
 
 def run_purge(app_id):
@@ -284,8 +296,15 @@ def pending(app_id):
 def retry_purges(now=None):
     """Settle unconfirmed requests, then finish any confirmed delete that failed (each waker tick)."""
     settle_requests(now)
-    return sum(run_purge(app_id) for app_id in
-               EgressPurge.objects.filter(done=False, purged_at__isnull=False).values_list("app_id", flat=True)[:20])
+    return sum(run_purge(app_id) for app_id in _owed(SETTLE_BATCH))
+
+
+def _owed(n):
+    """Up to ``n`` confirmed purges still to delete, the least tried first: a
+    failed delete counts an attempt, so ones that keep failing can't hold the
+    rest back (the same class as the settle cursor)."""
+    return list(EgressPurge.objects.filter(done=False, purged_at__isnull=False)
+                .order_by("attempts", "pk").values_list("app_id", flat=True)[:n])
 
 
 def tick(now=None):

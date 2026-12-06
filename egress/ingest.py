@@ -167,11 +167,13 @@ def _trusted(r):
     return all(public_address(a) for a in r["addrs"])
 
 
-def _domain(app_id, domain, first, last, base, now):
+def _domain(app_id, domain, first, last, base, now, create=True):
     dom = EgressDomain.objects.select_for_update().filter(app_id=app_id, domain=domain).first()
     if dom is not None:
         if last > dom.last_seen:
             EgressDomain.objects.filter(pk=dom.pk).update(last_seen=last)
+        return
+    if not create:
         return
     if not _reserve(f"domains:{app_id}", DOMAIN_DAY, APP_DOMAINS):
         return  # past the cap: the rows still show (as their hosts), with no status or notice
@@ -208,10 +210,12 @@ def _gaps(env, fresh_boot, epoch_now):
         GatewayGap.objects.create(kind=GAP_RESTART, start=fresh_boot, end=_at(env["sealed_at"]))
 
 
-def _flag(app, host, r, domain, base, first, last, now):
-    """What one stored (not folded) named row raises."""
+def _flag(app, host, r, domain, base, first, last, now, pending=False):
+    """What one stored (not folded) named row raises. ``pending``: stored
+    under the group it had, which a regroup under way will move it out of; it
+    takes no slot (the regroup gives it its group in its turn)."""
     if r["outcome"] == OK:
-        _domain(app, domain, first, last, base, now)
+        _domain(app, domain, first, last, base, now, create=not pending)
     if r["mismatch"] and r["sni"] not in N.SENTINELS:
         notices.raise_mismatch(app, domain, host, r["sni"], pushable=app in base, now=now)
     if r["outcome"] == PRIVATE and not N.is_ip(host):
@@ -245,8 +249,10 @@ def ingest(env, now=None, counts=None):
         if not state.reporting:
             return {"ack": env["seq"], "pause": PAUSE}
         _gaps(env, previous.received if previous is not None and previous.boot != env["boot"] else None, epoch_now)
-        # Mid-regroup (a new Public Suffix List), this chunk's own names first.
-        regroup.chunk(state, [(r["app"], r["host"]) for r in env["rows"]], now)
+        # Mid-regroup (a new Public Suffix List), a name already stored stays
+        # in its group until the regroup moves it: ingest takes no slot ahead
+        # of the regroup's order (listed names first).
+        pending = regroup.stored_groups(state, [(r["app"], r["host"]) for r in env["rows"]])
         base = baseline.current()
         # Only a confirmed purge drops rows: one still being asked for may not happen.
         purged = dict(EgressPurge.objects.filter(purged_at__isnull=False).values_list("app_id", "purged_at"))
@@ -264,7 +270,7 @@ def ingest(env, now=None, counts=None):
             if app in purged and first < purged[app]:
                 continue  # from before the admin deleted the app's data
             day = _at(r["hour"] * 3600).astimezone(tz).date()
-            domain = psl.domain_of(host) if host not in N.SENTINELS else host
+            domain = pending.get((app, host)) or (psl.domain_of(host) if host not in N.SENTINELS else host)
             key = {"app_id": app, "install": r["install"], "version": r["version"], "digest": r["digest"],
                    "day": day, "kind": r["kind"], "host": host, "sni": r["sni"], "port": r["port"],
                    "outcome": r["outcome"]}
@@ -277,7 +283,7 @@ def ingest(env, now=None, counts=None):
             # Folded rows and the gateway's own placeholders raise nothing: a
             # cap must also bound the notices.
             if stored is key and app not in N.APP_SENTINELS and host not in N.SENTINELS:
-                _flag(app, host, r, domain, base, first, last, now)
+                _flag(app, host, r, domain, base, first, last, now, pending=(app, host) in pending)
         at = _at(env["sealed_at"])
         for kind, per_app in ((GAP_FOLDED, folded), (GAP_DROPPED, dropped)):
             for app, conns in per_app.items():
