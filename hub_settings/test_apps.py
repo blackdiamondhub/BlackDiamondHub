@@ -160,7 +160,8 @@ class AppsPageTests(SupervisorMixin, CatalogTestCase, TestCase):
         self.assertEqual(failed.json()["error"], "Couldn't uninstall: supervisor is down")
         self.assertTrue(AppInstall.objects.exists())
         done = self.client.post(url, HTTP_ACCEPT="application/json")
-        self.assertEqual(done.json(), {"ok": True, "purged_data": False, "next": reverse("hub_settings_apps")})
+        self.assertEqual(done.json(), {"ok": True, "purged_data": False, "report_pending": False,
+                                       "next": reverse("hub_settings_apps")})
         self.assertFalse(AppInstall.objects.exists())
         self.assertContains(self.client.get(reverse("hub_settings_apps")), "Uninstalled.")
 

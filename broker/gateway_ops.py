@@ -26,11 +26,20 @@ RATE = (0.5, 30.0)  # reports per second, burst: the gateway sends about one a m
 AUDIT_NAME = "(gateway)"
 
 
+def _sized(resp):
+    """Every gateway answer carries Content-Length. Daphne otherwise sends a
+    chunked body, and the gateway reads exactly Content-Length bytes of a
+    200 for its ``{"result": {"ack": <seq>}}``: without it, no answer is an
+    ACK and each report is accepted, then resent and answered 409."""
+    resp["Content-Length"] = str(len(resp.content))
+    return resp
+
+
 def _error(code, message, status, retry_after=None):
     resp = JsonResponse({"ok": False, "error": {"code": code, "message": message}}, status=status)
     if retry_after is not None:
         resp["Retry-After"] = str(retry_after)
-    return resp
+    return _sized(resp)
 
 
 class _Bucket:
@@ -110,4 +119,4 @@ def dispatch(request, op, token, audit):
         # The type only: a database error's message can quote the row (names).
         log.error("connection report not stored: %s", type(exc).__name__)
         return _error("error", type(exc).__name__, 500)
-    return JsonResponse({"ok": True, "result": result})
+    return _sized(JsonResponse({"ok": True, "result": result}))

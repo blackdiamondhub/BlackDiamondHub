@@ -85,3 +85,75 @@ class RealGatewayTests(TestCase):
         sent = sum(r["conns"] for b in {(b["boot"], b["seq"]): b for b in bodies}.values() for r in b["rows"])
         self.assertEqual(stored, sent)  # nothing dropped, folded or counted as lost
         self.assertGreater(rows, 0)
+
+MAX_ANSWER = 4096  # bdh-supervisor egress.MAX_ANSWER
+
+
+def gateway_reads(resp):
+    """What bdh-supervisor's ``egress.http_post`` takes from an answer: the
+    ``result`` of a 200, read as exactly Content-Length bytes (no length, no
+    result: the report is not acknowledged and gets resent)."""
+    length = resp.get("Content-Length") or ""
+    if resp.status_code != 200 or not (length.isascii() and length.isdigit()) or int(length) > MAX_ANSWER:
+        return None
+    answer = json.loads(resp.content[:int(length)])
+    return answer.get("result") if isinstance(answer, dict) else None
+
+
+class AnswerFramingTests(TestCase):
+    """The broker port is served by Daphne, which sends a chunked body unless
+    the response carries Content-Length. The builder rehearsal with the real
+    S2 gateway caught every 200 going unacknowledged (accepted, resent, 409).
+    Every answer of the gateway op must be sized, on every path."""
+
+    def setUp(self):
+        import time
+
+        reset_broker()
+        self.addCleanup(reset_broker)
+        gateway_ops.bucket.tokens, gateway_ops.bucket.last = 10 ** 6, None
+        gateway_ops.bucket.burst = 10 ** 6
+        self.addCleanup(setattr, gateway_ops.bucket, "burst", gateway_ops.RATE[1])
+        bodies = [b for b in json.loads((DATA / "s2_posts.json").read_text()) if "rows" in b]
+        self.body = next(b for b in shifted(bodies, int(time.time())) if b["rows"])
+
+    def post(self, body, op=OP, addr=GW_ADDR, token=GW_TOKEN, method="post"):
+        raw = body if isinstance(body, (bytes, str)) else json.dumps(body)
+        auth = {"HTTP_AUTHORIZATION": f"Bearer {token}"} if token else {}
+        if method == "get":
+            return self.client.get(f"/_broker/rpc/{op}", SERVER_PORT="8099", REMOTE_ADDR=addr, **auth)
+        return self.client.post(f"/_broker/rpc/{op}", raw, content_type="application/json",
+                                SERVER_PORT="8099", REMOTE_ADDR=addr, **auth)
+
+    def assert_sized(self, resp):
+        self.assertEqual(resp.get("Content-Length"), str(len(resp.content)), resp.status_code)
+
+    def test_every_answer_carries_content_length(self):
+        statuses = {}
+        with gateway():
+            first = self.post(self.body)
+            statuses[first.status_code] = first
+            self.assertEqual(gateway_reads(first), {"ack": self.body["seq"]})
+            statuses[409] = self.post(self.body)  # the same chunk again
+            statuses[401] = self.post(self.body, token="")
+            statuses[403] = self.post(self.body, addr="10.213.0.9")
+            statuses[404] = self.post(self.body, op="gateway.other_op")
+            statuses[405] = self.post(self.body, method="get")
+            statuses[413] = self.post(b"x" * (gateway_ops.MAX_BODY + 1))
+            statuses[400] = self.post(b"not json")
+            statuses[422] = self.post(dict(self.body, seq=-1))
+            gateway_ops.bucket.tokens, gateway_ops.bucket.burst = 0, 0
+            statuses[429] = self.post(dict(self.body, seq=self.body["seq"] + 1))
+        for code, resp in statuses.items():
+            self.assertEqual(resp.status_code, code, resp.content)
+            self.assert_sized(resp)
+        self.assertEqual(gateway_reads(statuses[409]), None)  # 409 is "delivered" by its status alone
+
+    def test_negative_control_an_unsized_200_is_no_ack(self):
+        from unittest import mock
+
+        with gateway(), mock.patch.object(gateway_ops, "_sized", lambda resp: resp):
+            resp = self.post(self.body)
+        self.assertEqual(resp.status_code, 200)
+        self.assertIsNone(resp.get("Content-Length"))
+        self.assertIsNone(gateway_reads(resp))  # what the rehearsal saw: stored, but never acknowledged
