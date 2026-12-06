@@ -834,6 +834,7 @@ class OwnedSettingsTests(RebuildTestCase):
             services.rotate_token("hello")
         self.assertEqual(str(ctx.exception), asleep)
         self.sup.state["hello"].pop("running")  # no state in the reply: unknown
+        self.sup.evidence = False
         with self.assertRaises(services.TokenChangePending) as ctx:
             services.rotate_token("hello")
         self.assertEqual(str(ctx.exception), asleep)

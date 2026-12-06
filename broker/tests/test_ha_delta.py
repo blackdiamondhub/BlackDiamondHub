@@ -22,7 +22,7 @@ from broker.tokens import app_token, token_for
 
 from .base import make_install, save_all, start_logging
 from .test_ha_access import HALL, KITCHEN, LEGACY, PICK, AccessBase, v
-from .test_supervisor import version
+from .test_supervisor import supervisor_down_for, version
 from .test_ha_review import CallMixin
 from .test_ha_scope import HATestCase
 
@@ -197,11 +197,7 @@ class ActivationTests(CallMixin, AccessBase):
     def supervisor_down_for(self, app_id, seconds):
         """The supervisor stops answering (a Watchtower restart, a crash) and
         the hub's last view of ``app_id`` is ``seconds`` old."""
-        supervisor.running_view(app_id, fresh=True)
-        with supervisor._caps_lock:
-            when, view = supervisor._views[app_id]
-            supervisor._views[app_id] = (when - seconds, view)
-        return mock.patch.object(supervisor, "get_app", side_effect=supervisor.SupervisorUnavailable("down"))
+        return supervisor_down_for(app_id, seconds)
 
     def test_a_legacy_grant_in_log_mode_writes_while_the_supervisor_is_down(self):
         self.publish(v("1.0.0", LEGACY))
@@ -255,7 +251,7 @@ class ActivationTests(CallMixin, AccessBase):
         # It finished: a view cached while it ran is not taken for a rollback,
         # and the catalog's build of 1.1.0 (as the supervisor reports it) is adopted.
         self.sup.catalog_image_for = lambda app_id, ver: version(ver)["image"]
-        supervisor.running_view("hello")  # caches 1.0.0
+        supervisor.running_view("hello")  # a last good view of 1.0.0
         self.sup.apps["hello"]["version"] = "1.1.0"
         resp = self.ha_call(token, "light", "turn_on", "light.kitchen")
         self.assertEqual(resp.status_code, 200, resp.content)

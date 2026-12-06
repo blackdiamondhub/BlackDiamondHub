@@ -1755,10 +1755,12 @@ def _bind_attempt(record):
 
 
 def _running_generation(record, view, pending):
-    """The token generation the supervisor says the app's container runs
-    (its ``token_id``), or None when it doesn't say (an older supervisor);
-    "unknown" when it names neither side of the swap."""
-    tid = view.get("token_id")
+    """The token generation the app's container runs (the fingerprint from
+    the supervisor's inspection of the container; the record's ``token_id``
+    only when no container exists or the supervisor is too old to inspect),
+    or None when it doesn't say; "unknown" when it names neither side of
+    the swap."""
+    tid = view.get("container_token_id") or view.get("token_id")
     if not isinstance(tid, str) or not tid:
         return None
     for gen in (pending.get("generation"), pending.get("old_generation")):
@@ -1794,12 +1796,16 @@ def settle_ha_access(record, view):
         live = view.get("installed_version") or (view.get("version") if installed else "")
         running = _running_generation(row, view, pending)
         if installed and live == pending.get("version"):
-            image_ok = not pending.get("image") or _same_build(view.get("image"), pending["image"]) \
-                or view.get("image") == pending["image"]
+            # The container's own image (and it must be running) when the
+            # supervisor inspects it; its record otherwise.
+            image = running_image(view)
+            evidence = "container_image" not in view or view.get("running") is True
+            image_ok = evidence and (not pending.get("image") or _same_build(image, pending["image"])
+                                     or image == pending["image"])
             gen_ok = bool(pending.get("seen")) and running in (None, pending.get("generation"))
             if not (pending.get("attempt") and image_ok and gen_ok):
                 return
-            _promote(row, pending, view.get("image") or "")
+            _promote(row, pending, image or "")
         elif installed or view.get("status") == "failed":
             if isinstance(running, int):
                 bind = running
@@ -1880,7 +1886,7 @@ def settle_on_use(install):
         with leases.held(install.app_id, "update"):
             fresh = AppInstall.objects.get(pk=install.pk)
             if fresh.pending_access:
-                settle_ha_access(fresh, supervisor.get_app(install.app_id))
+                settle_ha_access(fresh, supervisor.get_app_bounded(install.app_id))
             return AppInstall.objects.get(pk=install.pk)
     except (Busy, AppInstall.DoesNotExist, supervisor.SupervisorError):
         return None
@@ -1974,7 +1980,7 @@ def reconcile_running(record, view, *, build=False):
     live = view.get("installed_version") or ""
     if not live or view.get("status") != "installed":
         return False
-    image = view.get("image") or ""
+    image = running_image(view) or view.get("image") or ""
     with transaction.atomic():
         row = AppInstall.objects.select_for_update().filter(pk=record.pk).first()
         if row is None or row.pending_access:
@@ -2012,24 +2018,49 @@ def _digest(image):
 BOUND, ADOPT, UNCONFIRMED, MISMATCH = "bound", "adopt", "unconfirmed", "mismatch"
 
 
+def running_image(view):
+    """The image the app container really runs (the supervisor's inspection
+    of it), else, from a supervisor too old to say, the one its record names."""
+    if "container_image" in view:
+        return view.get("container_image") or ""
+    return view.get("image") or ""
+
+
 def _binding(install, view, generation):
     """How the container the supervisor runs (``view``) relates to the
-    build and token ``install``'s HA access is bound to:
+    build and token ``install``'s HA access is bound to. Judged on the
+    container's own evidence (``running``, ``container_image`` and
+    ``container_token_id``, from one inspection), never on what the
+    supervisor's record says should run:
 
     * BOUND: the approved version and build, running the caller's token.
     * ADOPT: the approved version on a build the hub can tie to the
       catalog (the supervisor's ``catalog_image`` for that version: its own
-      same-version rebuild), or the first build seen since the binding
-      began (``ha_image`` not set yet).
-    * MISMATCH: another version, or another build of it that isn't the
-      catalog's (an older build: the supervisor's own rollback).
-    * UNCONFIRMED: the hub can't tell (no image or token in the view, the
-      catalog build unknown, the caller's token isn't the one it runs)."""
-    tid = view.get("token_id")
-    if isinstance(tid, str) and tid and generation is not None and not install.settings_pending:
+      admitted same-version rebuild), or the first build seen since the
+      binding began (``ha_image`` not set yet). Never while the supervisor
+      holds a rollback pin: a rolled-back build that later becomes the
+      catalog's head is still a rollback.
+    * MISMATCH: another version, or another build of it the hub didn't
+      admit (an older build: the supervisor's own rollback).
+    * UNCONFIRMED: the hub can't tell (the container isn't running, no
+      image or token fingerprint, the catalog build unknown, the caller's
+      token isn't the one the container runs). A supervisor too old to
+      report the container's evidence never gets BOUND or ADOPT."""
+    if "container_image" not in view:
+        how = _binding_on(install, view, generation, view.get("image") or "", view.get("token_id"))
+        return MISMATCH if how == MISMATCH else UNCONFIRMED
+    if view.get("running") is not True:
+        return UNCONFIRMED
+    image, tid = view.get("container_image") or "", view.get("container_token_id")
+    if not image or not isinstance(tid, str) or not tid:
+        return UNCONFIRMED
+    return _binding_on(install, view, generation, image, tid)
+
+
+def _binding_on(install, view, generation, image, tid):
+    if isinstance(tid, str) and tid and generation is not None:
         if tokens.token_id(install.app_id, generation) != tid:
             return UNCONFIRMED  # some other process presents this token
-    image = view.get("image") or ""
     if (view.get("installed_version") or "") != install.version:
         # The very build the access is bound to still runs: an update that
         # kept the access as it was (no fence) has written the new version
@@ -2040,17 +2071,14 @@ def _binding(install, view, generation):
     if not image:
         return UNCONFIRMED
     catalog_image = view.get("catalog_image") or ""
-    if not install.ha_image:
-        # First sight. A supervisor that names the catalog's build must be
-        # running it; one too old to send the field at all is adopted as is
-        # (an accepted residual, see the plan).
-        if "catalog_image" not in view:
-            return ADOPT
-        if not catalog_image:
-            return UNCONFIRMED
-        return ADOPT if _same_build(image, catalog_image) else MISMATCH
-    if _same_build(image, install.ha_image):
+    if install.ha_image and _same_build(image, install.ha_image):
         return BOUND
+    if view.get("pinned"):
+        # The supervisor rolled it back and the hub hasn't moved it since:
+        # whatever build that is, it isn't one the hub admitted.
+        return MISMATCH
+    if not install.ha_image and "catalog_image" not in view:
+        return ADOPT  # first sight on a supervisor too old to name the catalog's build
     if not catalog_image:
         return UNCONFIRMED
     return ADOPT if _same_build(image, catalog_image) else MISMATCH
@@ -2064,7 +2092,7 @@ def _bind_installed_build(record, view):
     if record.pending_access or not isinstance(view, dict) or view.get("status") != "installed":
         return
     image = view.get("image") or ""
-    if not image or (view.get("installed_version") or "") != record.version:
+    if not image or (view.get("installed_version") or "") != record.version or view.get("pinned"):
         return
     if "catalog_image" in view and not _same_build(image, view.get("catalog_image") or ""):
         return
@@ -2116,9 +2144,12 @@ def ha_access_now(install, generation):
         return install
     if not ha_policy.current_grants(install):
         return install  # nothing to reconcile: it has no HA writes
-    # Fresh, but a cached one (VIEW_STALE) still stands in while the
-    # supervisor restarts: a legacy grant keeps working through it.
-    view = supervisor.running_view(install.app_id, fresh=True)
+    # Every supervisor ask below shares one FENCE_DEADLINE: a hung
+    # supervisor (or Docker behind it) never holds a write up longer. During
+    # an outage the last good view stands in (VIEW_STALE): a legacy grant
+    # keeps working through it.
+    deadline = time.monotonic() + supervisor.FENCE_DEADLINE
+    view = supervisor.running_view(install.app_id, deadline=deadline)
     if view is None:
         install.running_unconfirmed = True
         return install
@@ -2126,7 +2157,7 @@ def ha_access_now(install, generation):
     if how == BOUND:
         return install
     if how == ADOPT:
-        _adopt_build(install, view.get("image"))
+        _adopt_build(install, running_image(view))
         return install
     if how == UNCONFIRMED:
         install.running_unconfirmed = True
@@ -2137,7 +2168,7 @@ def ha_access_now(install, generation):
         # read now, under the lease.
         with leases.held(install.app_id, "update"):
             supervisor.forget_view(install.app_id)
-            now = _view_now(install.app_id)
+            now = _view_now(install.app_id, deadline)
             if now is None:
                 install.running_unconfirmed = True
                 return install
@@ -2147,7 +2178,7 @@ def ha_access_now(install, generation):
                 if not reconcile_running(install, now, build=True):
                     install.running_unconfirmed = True  # it couldn't be settled now
             elif again == ADOPT:
-                _adopt_build(install, now.get("image"))
+                _adopt_build(install, running_image(now))
             elif again == UNCONFIRMED:
                 install.running_unconfirmed = True
     except Busy:
@@ -2157,11 +2188,11 @@ def ha_access_now(install, generation):
     return install
 
 
-def _view_now(app_id):
+def _view_now(app_id, deadline=None):
     """The supervisor's view of ``app_id`` read now (never a cached or stale
-    one), or None."""
+    one; by ``deadline``, FENCE_DEADLINE from now by default), or None."""
     try:
-        view = supervisor.get_app(app_id)
+        view = supervisor.get_app_bounded(app_id, deadline)
     except supervisor.SupervisorError:
         return None
     return view if isinstance(view, dict) else None
@@ -2182,13 +2213,12 @@ def reconcile_all():
         try:
             with leases.held(record.app_id, "update"):
                 fresh = AppInstall.objects.get(pk=record.pk)
-                if _binding(fresh, views[record.app_id], None) in (BOUND, UNCONFIRMED):
-                    continue
-                # The list may predate an update that finished since: read it again.
+                # The list carries no container evidence (and may predate an
+                # update that finished since): each app is read now.
                 now = _view_now(record.app_id)
                 how = _binding(fresh, now, None) if now else UNCONFIRMED
                 if how == ADOPT:
-                    _adopt_build(fresh, now.get("image"))
+                    _adopt_build(fresh, running_image(now))
                 elif how == MISMATCH and reconcile_running(fresh, now, build=True):
                     supervisor.forget_view(record.app_id)
                     done.append(record.app_id)

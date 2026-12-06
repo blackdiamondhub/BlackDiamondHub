@@ -11,6 +11,8 @@ container apps (and :class:`SupervisorDisabled` is raised if one is asked for).
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 
 import httpx
 from django.conf import settings
@@ -241,42 +243,152 @@ def forget_capabilities():
     global _caps
     with _caps_lock:
         _caps = None
-        _views.clear()
+    forget_views()
 
 
-# What runs, for the broker's HA checks: a view is reused for VIEW_TTL
-# seconds; while the supervisor can't be asked, the last one for at most
-# VIEW_STALE seconds, then None (the caller refuses).
-VIEW_TTL = 10.0
+# What runs, for the broker's HA checks. Every check asks the supervisor
+# (no positive cache: a cached view could predate its own rollback), through
+# one pooled connection, bounded by FENCE_DEADLINE (a hung Docker daemon
+# behind the supervisor never holds a write up longer; the rest of the 500 ms
+# fence budget is the hub's own work). A failed ask starts an OUTAGE_BACKOFF
+# during which nobody asks again, and after it one probe asks while the
+# others don't; meanwhile, and while it stays down, the last good view
+# stands in for at most VIEW_STALE seconds (outages only), then None (the
+# caller refuses scoped calls). Nobody ever shares another caller's answer:
+# an ask sent before a rollback could vouch for the build it replaced.
+FENCE_DEADLINE = 0.45
+OUTAGE_BACKOFF = 1.0
 VIEW_STALE = 120.0
-_views = {}  # app_id -> (monotonic, view)
+FENCE_WORKERS = 8
+MAX_VIEW_BYTES = 256 * 1024
+_views = {}  # app_id -> (monotonic, view): the last good one, for outages only
+_outage_until = 0.0  # 0: no outage; else no ask before this (monotonic)
+_probing = False  # after the backoff, one caller probes; the others stand in
+_fence_lock = threading.Lock()
+_fence = None  # ((socket or transport, token), httpx.Client, ThreadPoolExecutor)
 
 
-def running_view(app_id, fresh=False):
-    """The supervisor's view of ``app_id`` (cached briefly), or None when it
-    can't be had (no supervisor, unreachable past VIEW_STALE, unknown app)."""
-    now = time.monotonic()
-    with _caps_lock:
-        hit = _views.get(app_id)
-    if hit is not None and not fresh and now - hit[0] < VIEW_TTL:
-        return hit[1]
+def _fence_parts():
+    """The pooled client and its workers (made again when the socket or
+    the test transport changes)."""
+    global _fence
+    key = (id(transport) if transport is not None else socket_path(), _token())
+    with _fence_lock:
+        if _fence is None or _fence[0] != key:
+            tr = transport or httpx.HTTPTransport(uds=socket_path())
+            client = httpx.Client(transport=tr, base_url=BASE_URL, headers=_headers(),
+                                  timeout=httpx.Timeout(FENCE_DEADLINE),
+                                  limits=httpx.Limits(max_connections=FENCE_WORKERS,
+                                                      max_keepalive_connections=FENCE_WORKERS))
+            _fence = (key, client, ThreadPoolExecutor(FENCE_WORKERS, thread_name_prefix="bdh-fence"))
+        return _fence[1], _fence[2]
+
+
+def _fetch(client, path, deadline):
+    with client.stream("GET", path) as resp:
+        body = bytearray()
+        for chunk in resp.iter_bytes():
+            body += chunk
+            if len(body) > MAX_VIEW_BYTES:
+                raise SupervisorError("supervisor reply too big")
+            if time.monotonic() > deadline:
+                raise SupervisorNoReply("no reply from the supervisor in time")
+    return _result(httpx.Response(resp.status_code, headers=resp.headers, content=bytes(body)))
+
+
+def get_app_bounded(app_id, deadline=None):
+    """GET /apps/<id>, answered by ``deadline`` (monotonic; default
+    FENCE_DEADLINE from now) or raising :class:`SupervisorUnavailable`.
+    The caller never waits past the deadline: the request runs on a pooled
+    worker and is abandoned (it ends by its own timeout) when it's late."""
+    _check()
+    deadline = deadline if deadline is not None else time.monotonic() + FENCE_DEADLINE
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise SupervisorNoReply("no time left to ask the supervisor")
+    client, pool = _fence_parts()
+    future = pool.submit(_fetch, client, f"/apps/{app_id}", deadline)
     try:
-        view = get_app(app_id)
-    except SupervisorError as exc:
-        log.info("%s: supervisor view unavailable: %s", app_id, exc)
-        if hit is not None and now - hit[0] < VIEW_STALE and not isinstance(exc, NotFound):
-            return hit[1]
-        return None
-    if not isinstance(view, dict):
-        return None
-    with _caps_lock:
-        _views[app_id] = (now, view)
-    return view
+        return future.result(timeout=left)
+    except FutureTimeout as exc:
+        future.cancel()
+        raise SupervisorNoReply("no reply from the supervisor in time") from exc
+    except (httpx.ConnectError, httpx.ConnectTimeout, FileNotFoundError, ConnectionRefusedError) as exc:
+        raise NotSent(f"supervisor unreachable: {exc}") from exc
+    except (httpx.TimeoutException, httpx.ReadError, httpx.RemoteProtocolError) as exc:
+        raise SupervisorNoReply(f"no reply from the supervisor: {exc}") from exc
+    except (httpx.TransportError, OSError) as exc:
+        raise SupervisorUnavailable(f"supervisor unreachable: {exc}") from exc
+
+
+def _outage(exc):
+    """Whether ``exc`` means the supervisor can't answer (not a definite reply)."""
+    status = getattr(exc, "status", None)
+    return isinstance(exc, SupervisorUnavailable) or not status or status >= 500
+
+
+def running_view(app_id, fresh=True, deadline=None):
+    """The supervisor's view of ``app_id``, asked now (bounded), or during
+    an outage the last good one up to VIEW_STALE old; None when neither can
+    be had (no supervisor, unknown app, down past VIEW_STALE). Every view is
+    asked fresh (``fresh`` is kept for callers)."""
+    global _outage_until, _probing
+    with _fence_lock:
+        hit = _views.get(app_id)
+        probe = False
+        if not _outage_until:
+            ask = True
+        elif time.monotonic() < _outage_until or _probing:
+            ask = False
+        else:
+            ask = probe = _probing = True
+    if ask:
+        try:
+            view = get_app_bounded(app_id, deadline)
+        except NotFound:
+            _answered()
+            forget_view(app_id)
+            return None
+        except SupervisorError as exc:
+            log.info("%s: supervisor view unavailable: %s", app_id, exc)
+            if not _outage(exc):
+                _answered()
+                return None  # a definite refusal is no outage: nothing stands in
+            with _fence_lock:
+                _outage_until = time.monotonic() + OUTAGE_BACKOFF
+        else:
+            _answered()
+            if not isinstance(view, dict):
+                return None
+            with _fence_lock:
+                _views[app_id] = (time.monotonic(), view)
+            return view
+        finally:
+            if probe:
+                with _fence_lock:
+                    _probing = False
+    if hit is not None and time.monotonic() - hit[0] < VIEW_STALE:
+        return hit[1]
+    return None
+
+
+def _answered():
+    """The supervisor answered: the outage (if any) is over."""
+    global _outage_until
+    with _fence_lock:
+        _outage_until = 0.0
 
 
 def forget_view(app_id):
-    with _caps_lock:
+    with _fence_lock:
         _views.pop(app_id, None)
+
+
+def forget_views():
+    global _outage_until, _probing
+    with _fence_lock:
+        _views.clear()
+        _outage_until, _probing = 0.0, False
 
 
 def list_apps():

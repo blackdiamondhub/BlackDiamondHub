@@ -171,14 +171,47 @@ class GateClosed(ValueError):
 
 def set_mode(value, *, by=""):
     """Set the hub's mode. ``enforce`` only once :func:`gate` is open (checked
-    here, whatever page or command asks): raises :class:`GateClosed`."""
+    here, whatever page or command asks): raises :class:`GateClosed`.
+
+    The gate check and the store are one transaction holding the mode row
+    locked: a write that starts meanwhile either left its marker before the
+    check (``in_flight`` holds the gate) or reads its mode
+    (:func:`write_policy`) only after the store, so it sees Block. No write
+    runs under the old mode unaccounted for."""
+    from .models import HaPolicyState
+
     if value not in MODES:
         raise ValueError(f"mode must be one of {', '.join(MODES)}")
-    if value == "enforce" and mode() != "enforce":
-        result = gate()
-        if not result["ok"]:
-            raise GateClosed(result)
-    return _store_mode(value, by=by)
+    HaPolicyState.objects.get_or_create(pk=1)
+    with transaction.atomic():
+        row = HaPolicyState.objects.select_for_update().get(pk=1)
+        if value == "enforce" and row.mode != "enforce":
+            result = gate()
+            if not result["ok"]:
+                raise GateClosed(result)
+        return _store_mode(value, by=by)
+
+
+def write_policy():
+    """``(mode, legacy_accept)`` for one HA write, read after its marker is
+    durable and under a shared lock on the mode row: it waits for a
+    :func:`set_mode` in progress, so it never acts on a mode that changed
+    between the gate's check and the store."""
+    from django.db import connection
+
+    from .models import HaPolicyState
+
+    HaPolicyState.objects.get_or_create(pk=1)
+    if connection.vendor != "postgresql":
+        row = state()
+    else:
+        with transaction.atomic(), connection.cursor() as cur:
+            cur.execute(f"SELECT mode, legacy_accept FROM {HaPolicyState._meta.db_table} "
+                        "WHERE id = 1 FOR SHARE")
+            got = cur.fetchone()
+        row = HaPolicyState(pk=1, mode=got[0], legacy_accept=got[1]) if got else state()
+    value = row.mode if row.mode in MODES else DEFAULT_MODE
+    return value, bool(row.legacy_accept)
 
 
 def _store_mode(value, *, by=""):
@@ -719,8 +752,13 @@ def revision(install):
     picks_ = sorted(HaTargetPick.objects.filter(install=install).values_list("instance", "cap", "target"))
     scenes = sorted(HaSceneApproval.objects.filter(install=install).values_list("instance", "scene",
                                                                                 "members_hash"))
+    # Both builds: the one the HA access is bound to (``ha_image``: it moves
+    # as soon as the hub adopts a rebuild) and the one the manifest was
+    # fetched from (``manifest_image``: it moves only on the next refresh).
+    # Either changing is new code: earlier coverage doesn't speak for it.
     raw = json.dumps([install.pk, str(getattr(install, "install_attempt", "") or ""),
-                      getattr(install, "manifest_image", "") or "", install.version or "",
+                      getattr(install, "manifest_image", "") or "", getattr(install, "ha_image", "") or "",
+                      install.version or "",
                       current_grants(install), picks_, scenes, log_window()], default=list)
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
@@ -863,9 +901,11 @@ def gate(day=None):
 
     * The hub is in log mode, and :data:`GATE_DAYS` complete local days have
       passed since it entered it (the day it entered doesn't count) and
-      since the last day with a would-be refusal or evaluation error under
-      the current policy version (today included: a refusal today restarts
-      the count from tomorrow).
+      since the last day with a would-be refusal, evaluation error or
+      telemetry gap under the current policy version (today included: a
+      refusal today restarts the count from tomorrow). A bad day only
+      restarts the clock: seven clean days after it open the gate again,
+      however long its row is kept.
     * No write is unaccounted for: no telemetry gap (stored, in memory,
       saved at an exit, or a durable marker left by a lost call) and no
       call running now (a marker younger than :data:`MARKER_STALE_S`).
@@ -891,12 +931,14 @@ def gate(day=None):
                                              day__lte=now_day))
     bad_days = sorted({r.day for r in rows if (r.would_refuse or r.eval_errors or r.telemetry_gaps)
                        and not r.kind.startswith("path:") and r.kind != "migration"})
-    if bad_days:
-        problems.append({"kind": "refusals", "last": bad_days[-1].isoformat()})
     clean_start = since_day + datetime.timedelta(days=1)
     if bad_days:
         clean_start = max(clean_start, bad_days[-1] + datetime.timedelta(days=1))
     if since is not None and (end - clean_start).days + 1 < GATE_DAYS:
+        if bad_days:
+            # The clock restarted after a bad day that is still inside the
+            # wait; once GATE_DAYS clean days follow it, it no longer counts.
+            problems.append({"kind": "refusals", "last": bad_days[-1].isoformat()})
         problems.append({"kind": "too_new", "since": clean_start.isoformat()})
     gaps = pending_gaps()
     if gaps:
@@ -933,7 +975,7 @@ def gate(day=None):
             problems.append({"kind": "legacy", "app_id": install.app_id})
     clean_since = None if (gaps or since is None) else clean_start
     return {"ok": not problems, "days": GATE_DAYS, "log_since": since, "clean_since": clean_since,
-            "problems": problems, "apps": apps}
+            "last_bad_day": bad_days[-1] if bad_days else None, "problems": problems, "apps": apps}
 
 
 def waive(app_id, *, by="", paths=None):

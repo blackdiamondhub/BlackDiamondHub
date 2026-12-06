@@ -27,6 +27,7 @@ from .base import make_install, save_all, start_logging
 from .test_ha_access import HALL, KITCHEN, LEGACY, AccessBase, v, version
 from .test_ha_delta import token_of
 from .test_ha_review import CallMixin
+from .test_supervisor import supervisor_down_for
 
 OLD_BUILD = "ghcr.io/blackdiamondhub/bdh-app-hello@sha256:" + "d" * 64
 NEW_BUILD = "ghcr.io/blackdiamondhub/bdh-app-hello@sha256:" + "e" * 64
@@ -167,18 +168,10 @@ class RunningBuildTests(BoundBase):
         services.install("hello")
         token = token_for(self.record())
         self.assertEqual(self.light(token).status_code, 200)
-        supervisor.running_view("hello", fresh=True)
-        with supervisor._caps_lock:
-            when, view = supervisor._views["hello"]
-            supervisor._views["hello"] = (when - 300, view)
-        with mock.patch.object(supervisor, "get_app", side_effect=supervisor.SupervisorUnavailable("down")):
+        with supervisor_down_for("hello", 300):
             self.assertEqual(self.reason(self.light(token)), "not_ready")
-        supervisor.forget_view("hello")
         self.assertEqual(self.light(token).status_code, 200)
-        with supervisor._caps_lock:
-            when, view = supervisor._views["hello"]
-            supervisor._views["hello"] = (when - 60, view)  # inside the grace
-        with mock.patch.object(supervisor, "get_app", side_effect=supervisor.SupervisorUnavailable("down")):
+        with supervisor_down_for("hello", 60):  # inside the grace
             self.assertEqual(self.light(token).status_code, 200)
 
 

@@ -605,7 +605,9 @@ def _call_service(install, payload, domain, service, instance, marker):
     entity_id = payload.get("entity_id")
     path = payload.get("path") if isinstance(payload.get("path"), str) else None
     generation = getattr(install, "auth_generation", None)
-    mode = ha_policy.mode()
+    # Read after the marker is durable and never while set_mode() is between
+    # its gate check and its store (see write_policy).
+    mode, legacy_ok = ha_policy.write_policy()
     try:
         # What really runs first: a swap settles on the new container's own
         # token, and a version the supervisor rolled back to loses its writes.
@@ -623,7 +625,7 @@ def _call_service(install, payload, domain, service, instance, marker):
         _note_scoped(install, instance, domain, service, exc, path, marker)
         raise _scope_error(exc, instance, install) from None
     if how == "legacy":
-        if mode == "enforce" or not ha_policy.legacy_accept():
+        if mode == "enforce" or not legacy_ok:
             exc = ScopeError("legacy_grant", f"{install.app_id}'s permission to call {domain}.{service} "
                              "isn't limited to chosen devices, and this hub now requires that")
             _note_scoped(install, instance, domain, service, exc, path, marker)

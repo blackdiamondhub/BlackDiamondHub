@@ -1,11 +1,13 @@
 """Container apps: the supervisor client, the catalog, install/upgrade/uninstall
 and keeping apps running from the proxy."""
 import asyncio
+import contextlib
 import hashlib
 import io
 import json
 import os
 import tempfile
+import threading
 import time
 from unittest.mock import patch
 
@@ -63,6 +65,18 @@ class FakeSupervisor:
         self.lifecycle = "on_demand"
         self.holds = {}
         self.on_start = None
+        # The container's own evidence (one inspection): whether it runs,
+        # the image it runs and the fingerprint of the token in its env.
+        # ``evidence`` False: a supervisor too old to report it.
+        self.evidence = True
+        self.running = True
+        self.container_image_for = None  # None: the image the record names
+        self.container_token = None      # None: the token the record names
+        self.pinned = False
+        # A supervisor (or the Docker daemon behind it) that hangs: GET
+        # /apps/{id} waits on ``release`` while ``hang`` is set.
+        self.hang = False
+        self.release = threading.Event()
 
     def view(self, app_id):
         rec = self.apps[app_id]
@@ -75,6 +89,14 @@ class FakeSupervisor:
                  else f"ghcr.io/blackdiamondhub/bdh-app-{app_id}@sha256:{rec['version']}")
         if self.catalog_image_for is not None:
             extra["catalog_image"] = self.catalog_image_for(app_id, rec["version"]) or ""
+        if self.evidence:
+            import hashlib
+
+            token = self.container_token if self.container_token is not None else rec.get("token") or ""
+            extra.update(running=self.running, pinned=self.pinned,
+                         container_image=(self.container_image_for(app_id, rec["version"])
+                                          if self.container_image_for else image),
+                         container_token_id=hashlib.sha256(token.encode()).hexdigest()[:16] if token else None)
         return {**extra, "app_id": app_id, "status": self.status, "desired": "running", "installed_version": rec["version"],
                 "error": "boom" if self.status == "failed" else "", "network": rec["network"],
                 "lifecycle": self.lifecycle, "memory_mb": 128, "upstream": f"http://10.213.{rec['slot']}.2:8000",
@@ -89,6 +111,8 @@ class FakeSupervisor:
             return httpx.Response(200, json={"ok": True, "prepared": True, "hub_api": 2, "apps": len(self.apps)})
         if path == "/apps":
             return httpx.Response(200, json={"apps": [self.view(a) for a in self.apps]})
+        if self.hang and method == "GET" and path.startswith("/apps/"):
+            self.release.wait(10)
         parts = path.strip("/").split("/")
         if parts[0] == "data":
             return self.data(request, parts)
@@ -142,6 +166,24 @@ def leftover(app_id="hello", generation="a" * 32, state="not_installed", snapsho
     if snapshot:
         volumes.append({"name": f"bdh-app-{app_id}-data-snap", "role": "snapshot"})
     return {"app_id": app_id, "generation": generation, "state": state, "volumes": volumes}
+
+
+@contextlib.contextmanager
+def supervisor_down_for(app_id, seconds):
+    """The supervisor stops answering (a Watchtower restart, a crash) and
+    the hub's last good view of ``app_id`` is ``seconds`` old. On the way
+    out it answers again at once (no outage backoff left over)."""
+    supervisor.forget_views()
+    supervisor.running_view(app_id)
+    with supervisor._fence_lock:
+        when, view = supervisor._views[app_id]
+        supervisor._views[app_id] = (when - seconds, view)
+    try:
+        with patch.object(supervisor, "get_app_bounded", side_effect=supervisor.SupervisorUnavailable("down")):
+            yield
+    finally:
+        with supervisor._fence_lock:
+            supervisor._outage_until = 0.0
 
 
 class SupervisorMixin:
