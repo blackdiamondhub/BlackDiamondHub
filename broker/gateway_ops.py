@@ -56,20 +56,31 @@ def is_gateway_token(token):
     return bool(token) and token.startswith(auth.PREFIX)
 
 
+UNKNOWN_OP = "gateway.(unknown)"
+
+
+def audit_op(op):
+    """The op name as it may be audited: a known one, else a fixed category
+    (the path is the caller's text and is never written to the audit log)."""
+    return op if op in GATEWAY_OPS else UNKNOWN_OP
+
+
 def dispatch(request, op, token, audit):
     """Handle ``gateway.*``. ``audit(name, op, allowed, detail)`` records refusals."""
+    op_name = audit_op(op)
     if request.method != "POST":
         return _error("invalid", "POST only", 405)
     verdict = auth.check(request.META.get("REMOTE_ADDR", ""), token)
     if verdict == auth.NO_TOKEN:
-        audit(AUDIT_NAME, op, False, "no token")
+        audit(AUDIT_NAME, op_name, False, "no token")
         return _error("unauthorized", "token required", 401)
     if verdict == auth.UNAVAILABLE:
         return _error("unavailable", "try again later", 503, retry_after=auth.RETRY_AFTER)
     if verdict != auth.OK:
-        audit(AUDIT_NAME, op, False, "refused")
+        audit(AUDIT_NAME, op_name, False, "refused")
         return _error("forbidden", "not the gateway", 403)
     if op not in GATEWAY_OPS:
+        audit(AUDIT_NAME, op_name, False, "unknown op")
         return _error("unknown_op", "no such op", 404)
     try:
         declared = int(request.META.get("CONTENT_LENGTH") or 0)
@@ -89,7 +100,7 @@ def dispatch(request, op, token, audit):
     try:
         schema.envelope(env, int(time.time()))
     except schema.Invalid as exc:
-        audit(AUDIT_NAME, op, False, f"invalid: {exc}")
+        audit(AUDIT_NAME, op_name, False, f"invalid: {exc}")
         return _error("invalid", str(exc), 422)
     try:
         result = ingest(env)

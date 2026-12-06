@@ -95,8 +95,8 @@
         <input type="hidden" name="on" value="{% if egress_reporting %}0{% else %}1{% endif %}">
         <label class="hst-row" for="ap-reports">
             <span class="lbl">
-                <b>Keep connection reports</b>
-                <small>Each app's page lists what it talks to on the internet under Talks to. Off stops new reports, the marks on this list and the daily phone notice. What was kept stays for 90 days.</small>
+                <b>List what apps talk to</b>
+                <small id="ap-reports-sub" data-on="Each app's page shows the internet names it talks to, under Talks to." data-off="Off. Nothing new is listed and there's no phone notice. What's already listed stays for 90 days.">{% if egress_reporting %}Each app's page shows the internet names it talks to, under Talks to.{% else %}Off. Nothing new is listed and there's no phone notice. What's already listed stays for 90 days.{% endif %}</small>
             </span>
             <span class="ctl"><span class="hst-tog"><input type="checkbox" role="switch" id="ap-reports"{% if egress_reporting %} checked{% endif %}><span></span></span></span>
         </label>
@@ -105,7 +105,10 @@
     <script>
         (function () {
             var form = document.getElementById('ap-reports-form'), box = document.getElementById('ap-reports');
+            var sub = document.getElementById('ap-reports-sub');
             box.addEventListener('change', function () {
+                // The sub-line always says what is happening now (a plain tap, no confirm).
+                sub.textContent = box.checked ? sub.dataset.on : sub.dataset.off;
                 form.elements.on.value = box.checked ? '1' : '0';
                 box.disabled = true;
                 form.submit();

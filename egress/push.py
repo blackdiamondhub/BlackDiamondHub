@@ -3,11 +3,22 @@
 The first pushable notice opens a gathering batch due 15 minutes later. The
 600 s waker tick claims a due batch, writing the hub-local ``send_date``
 (unique), so at most one push goes out per local day whatever restarts or
-overlapping workers do. Quiet hours are checked when the batch falls due,
-again at claim and again for every retry. A send that failed outright is
-retried twice, 15 minutes apart, on the same date; one whose outcome isn't
-known (a timeout after sending, or a crash mid-send) is never resent: its
-notices stay in the hub.
+overlapping workers do.
+
+The send itself runs under the reporting switch's lock, and only after
+reading the clock again: the local date must still be the claimed one, quiet
+hours must not have started, reports must still be on, and each notice must
+still be open and pushable. Any of those failing carries the notices over
+(or, with reports off, stands the push down) without sending.
+
+Only a send that certainly never reached ntfy is retried (the name didn't
+resolve, the connection was refused, or connecting timed out), twice, 15
+minutes apart, on the same date. Anything else (a 5xx, a read timeout, the
+connection dropping after the request went out, a crash mid-send) may have
+been delivered and is never resent: a missed push is better than two. A 4xx
+is final too. Holding the lock blocks reports being stored for at most the
+send's timeout (once a day); the gateway resends a chunk that times out and
+the hub's duplicate check makes that harmless.
 """
 import logging
 import os
@@ -23,8 +34,8 @@ from bdh_sdk import appliances as ap
 from hub import quiet_hours
 
 from .models import (
-    AMBIGUOUS, DNS_LEAK, FAILED, GATHERING, MISMATCH, NEW_DOMAIN, SENDING, SENT, EgressNotice, EgressPushBatch,
-    EgressState,
+    AMBIGUOUS, DNS_LEAK, FAILED, GATHERING, LOCAL_NAME, MISMATCH, NEW_DOMAIN, SENDING, SENT, EgressNotice,
+    EgressPushBatch, EgressState,
 )
 
 log = logging.getLogger(__name__)
@@ -35,8 +46,9 @@ MAX_ATTEMPTS = 3
 STUCK = timedelta(minutes=10)
 STALE = timedelta(days=7)
 MAX_APPS = 3
-# ``phone.deliver`` details that mean ntfy never got the message.
-DEFINITE = ("ConnectionError", "ConnectTimeout", "SSLError", "ProxyError", "InvalidURL", "MissingSchema")
+# ``phone.deliver_staged`` stages that mean ntfy certainly never got the message.
+RETRYABLE = ("dns", "refused", "connect_timeout")
+SEND_TIMEOUT = (3.05, 5)  # connect, read: the send holds the reporting lock
 
 DNS_LINE = ("Apps that should have no internet access may be able to send small amounts of data out. "
             "This usually follows a system update on the hub. See Settings → Apps.")
@@ -95,8 +107,18 @@ def _plural(n, one, many):
     return one if n == 1 else many
 
 
-def app_line(name, new, mismatch):
+def app_line(name, new, mismatch, local=0):
     names = _plural(new, "name", "names")
+    if local:
+        if not (new or mismatch):
+            return f"{name}: {local} {_plural(local, 'name', 'names')} pointed to your local network."
+        # Several kinds: doesn't match, then local network, then new names.
+        verb = _plural(mismatch, "doesn't", "don't")
+        parts = [f"{mismatch} {verb} match"] if mismatch else []
+        parts.append(f"{local} pointed to your local network")
+        if new:
+            parts.append(f"{new} new {names}")
+        return f"{name}: {', '.join(parts)}."
     if new and mismatch:
         verb = _plural(mismatch, "doesn't", "don't")
         return f"{name}: {new} new {names}, {mismatch} {verb} match."
@@ -111,10 +133,11 @@ def compose(notices):
     no names, addresses or times (spec §2)."""
     dns = any(n.kind == DNS_LEAK for n in notices)
     apps = {}
+    slot = {NEW_DOMAIN: 0, MISMATCH: 1, LOCAL_NAME: 2}
     for n in notices:
-        if n.kind in (NEW_DOMAIN, MISMATCH) and n.app_id:
-            counts = apps.setdefault(n.app_id, [0, 0])
-            counts[0 if n.kind == NEW_DOMAIN else 1] += n.count
+        if n.kind in slot and n.app_id:
+            counts = apps.setdefault(n.app_id, [0, 0, 0])
+            counts[slot[n.kind]] += n.count
     if not dns and not apps:
         return None
     lines = [DNS_LINE] if dns else []
@@ -122,8 +145,8 @@ def compose(notices):
     if len(order) == 1:
         app_id = order[0]
         name = _app_name(app_id)
-        new, mism = apps[app_id]
-        lines.append(app_line(name, new, mism))
+        new, mism, local = apps[app_id]
+        lines.append(app_line(name, new, mism, local))
         lines.append(f"Often harmless, but worth a look: Settings → Apps → {name} → Talks to." if mism
                      else f"Open Settings → Apps → {name} → Talks to.")
         return f"{name}: worth a look", "\n".join(lines), f"/settings/apps/{app_id}/manage/?show=talks-to"
@@ -137,18 +160,18 @@ def compose(notices):
 
 
 def _deliver(title, body, click):
+    """``(ok, detail, stage)`` from ``phone.deliver_staged``."""
     from hub_settings import phone
 
-    return phone.deliver(title, body, priority="default", click_path=click, who="connections")
+    return phone.deliver_staged(title, body, priority="default", click_path=click, who="connections",
+                                timeout=SEND_TIMEOUT)
 
 
-
-
-def _definite(detail):
-    """True when ntfy surely didn't take the message: it was never reached, or
-    it refused it (4xx). A 5xx, a read timeout or anything else may have been
-    delivered, so it is never resent."""
-    return detail in DEFINITE or (detail.startswith("HTTP 4") and len(detail) == 8)
+def _clock(skew):
+    """The live clock at the moment of sending. ``skew`` keeps a caller's own
+    notion of now (tests drive the tick with set times) while still moving
+    with real time: whatever elapses between claim and send counts."""
+    return timezone.now() + skew
 
 
 def _carry_over(pk, now, detail):
@@ -170,6 +193,7 @@ def _carry_over(pk, now, detail):
 def tick(now=None):
     """One pass: settle a stuck send, retry a failed one, send a due batch.
     Returns what it did (for tests and logs; never names)."""
+    skew = (now - timezone.now()) if now is not None else timedelta(0)
     now = now or timezone.now()
     EgressPushBatch.objects.filter(state=SENDING, claimed_at__lt=now - STUCK).update(
         state=AMBIGUOUS, detail="interrupted")
@@ -177,7 +201,7 @@ def tick(now=None):
         return "off"
     retry = EgressPushBatch.objects.filter(state=FAILED, attempts__lt=MAX_ATTEMPTS, due_at__lte=now).first()
     if retry is not None:
-        return _retry(retry, now)
+        return _retry(retry, now, skew)
     batch = EgressPushBatch.objects.filter(state=GATHERING, due_at__lte=now).first()
     if batch is None:
         return "idle"
@@ -205,43 +229,74 @@ def tick(now=None):
         EgressPushBatch.objects.filter(pk=batch.pk).update(state=SENT, send_date=None, detail="empty")
         return "empty"
     EgressNotice.objects.filter(pk__in=[n.pk for n in pending]).update(batch=batch)
-    return _send(batch.pk, pending, now)
+    return _send(batch.pk, skew)
 
 
-def _send(pk, notices, now):
+def _stand_down(pk):
+    """Reports went off between claim and send: nothing goes out, and nothing new
+    is gathered (the switch turned the push off). The notices stay in the hub."""
     batch = EgressPushBatch.objects.get(pk=pk)
-    if local_date(now) != batch.send_date:
-        return _carry_over(pk, now, "date")  # the push counts against the day it is actually sent
-    message = compose(notices)
-    if message is None:
-        fields = {"state": SENT, "detail": "empty"}
-        if batch.attempts == 0:
-            fields["send_date"] = None  # nothing was ever attempted: the date is still free
-        EgressPushBatch.objects.filter(pk=pk).update(**fields)
-        return "empty"
-    EgressPushBatch.objects.filter(pk=pk).update(attempts=F("attempts") + 1)
-    try:
-        ok, detail = _deliver(*message)
-    except Exception as exc:  # noqa: BLE001 - unknown whether it went
-        detail = type(exc).__name__
-        log.warning("connection push outcome unknown: %s", detail)
-        EgressPushBatch.objects.filter(pk=pk).update(state=AMBIGUOUS, detail=detail[:64])
-        return "ambiguous"
+    fields = {"state": FAILED, "attempts": MAX_ATTEMPTS, "detail": "off"}
+    if batch.attempts == 0:
+        fields["send_date"] = None
+    EgressPushBatch.objects.filter(pk=pk).update(**fields)
+    EgressNotice.objects.filter(batch_id=pk).update(batch=None)
+    return "off"
+
+
+def _send(pk, skew=timedelta(0)):
+    """Send batch ``pk`` (claimed, SENDING), deciding everything again at the
+    last moment, under the reporting lock (see the module notes)."""
+    with transaction.atomic():
+        state = EgressState.locked()
+        batch = EgressPushBatch.objects.select_for_update().get(pk=pk)
+        if batch.state != SENDING:
+            return "raced"
+        now = _clock(skew)
+        if not state.reporting:
+            return _stand_down(pk)
+        if local_date(now) != batch.send_date:
+            return _carry_over(pk, now, "date")  # the push counts against the day it is actually sent
+        if quiet_hours.held_until(now, ap.CHECK):
+            return _carry_over(pk, now, "quiet")
+        notices = list(EgressNotice.objects.filter(batch_id=pk, acked_at__isnull=True, pushable=True)
+                       .order_by("created", "pk"))
+        EgressNotice.objects.filter(batch_id=pk).exclude(pk__in=[n.pk for n in notices]).update(batch=None)
+        message = compose(notices)
+        if message is None:
+            fields = {"state": SENT, "detail": "empty"}
+            if batch.attempts == 0:
+                fields["send_date"] = None  # nothing was ever attempted: the date is still free
+            EgressPushBatch.objects.filter(pk=pk).update(**fields)
+            return "empty"
+        EgressPushBatch.objects.filter(pk=pk).update(attempts=F("attempts") + 1)
+        try:
+            ok, detail, stage = _deliver(*message)
+        except Exception as exc:  # noqa: BLE001 - unknown whether it went
+            ok, detail, stage = False, type(exc).__name__, "ambiguous"
+        return _settle(pk, now, ok, detail or "", stage)
+
+
+def _settle(pk, now, ok, detail, stage):
     if ok:
         EgressPushBatch.objects.filter(pk=pk).update(state=SENT, sent_at=now, detail=detail[:64])
         return "sent"
-    if detail == "no_topic":
-        EgressPushBatch.objects.filter(pk=pk).update(state=FAILED, attempts=MAX_ATTEMPTS, detail=detail)
+    if stage == "no_topic":
+        EgressPushBatch.objects.filter(pk=pk).update(state=FAILED, attempts=MAX_ATTEMPTS, detail="no_topic")
         return "no_topic"
-    if not _definite(detail):
+    if stage == "rejected":  # ntfy said no (4xx): final, the notices wait for the next push
+        return _carry_over(pk, now, detail)
+    if stage not in RETRYABLE:
         log.warning("connection push outcome unknown: %s", detail)
         EgressPushBatch.objects.filter(pk=pk).update(state=AMBIGUOUS, detail=detail[:64])
         return "ambiguous"
-    batch.refresh_from_db()
+    batch = EgressPushBatch.objects.get(pk=pk)
     if batch.attempts >= MAX_ATTEMPTS:
         EgressPushBatch.objects.filter(pk=pk).update(state=FAILED, detail=detail[:64])
         return "failed"
-    at = _held(now + RETRY)
+    # From the claim (the tick's time), not the moment of sending: a retry due
+    # 15 minutes after a tick is due at the tick 15 minutes later.
+    at = _held(batch.claimed_at + RETRY)
     if local_date(at) != batch.send_date:
         # The retry would land on another day: the notices wait for the next push.
         _carry_over(pk, now, detail)
@@ -250,7 +305,7 @@ def _send(pk, notices, now):
     return "retry"
 
 
-def _retry(batch, now):
+def _retry(batch, now, skew=timedelta(0)):
     """A failed send's next try: only on its own date, outside quiet hours,
     and while reports are on (all checked again here, not just when it failed)."""
     if local_date(now) != batch.send_date:
@@ -267,8 +322,4 @@ def _retry(batch, now):
         claimed = EgressPushBatch.objects.filter(pk=batch.pk, state=FAILED).update(state=SENDING, claimed_at=now)
     if not claimed:
         return "raced"
-    notices = list(EgressNotice.objects.filter(batch_id=batch.pk, acked_at__isnull=True).order_by("created", "pk"))
-    if not notices:
-        EgressPushBatch.objects.filter(pk=batch.pk).update(state=SENT, detail="empty")
-        return "empty"
-    return _send(batch.pk, notices, now)
+    return _send(batch.pk, skew)

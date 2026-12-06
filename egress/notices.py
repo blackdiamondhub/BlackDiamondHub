@@ -2,7 +2,8 @@
 
 A notice is something on an app's Talks to card that wants a look: a domain
 the app hasn't talked to before (New), a connection whose name doesn't match
-what the app asked for (Doesn't match), or, hub-wide, apps without internet
+what the app asked for (Doesn't match), a name that pointed to the local
+network (the hub stopped it), or, hub-wide, apps without internet
 access that may be able to send data out through name lookups. Notices feed
 the Apps-list marker and the one daily phone push (``egress.push``), which
 carries counts only.
@@ -73,13 +74,14 @@ def raise_mismatch(app_id, domain, host, sni, pushable, now=None):
     return _add(app_id, MISMATCH, now, pushable, domain=domain, host=host, sni=sni)
 
 
-def raise_local_name(app_id, domain, host, now=None):
-    """A name that led to a local or non-public address: once per (app, name),
-    in the hub only (the push has no line for it)."""
+def raise_local_name(app_id, domain, host, pushable, now=None):
+    """A name that pointed to a local or non-public address (the hub stopped
+    it): once per (app, name). Like a mismatch, it reaches the daily push only
+    for an app with a baseline."""
     now = now or timezone.now()
     if EgressNotice.objects.filter(app_id=app_id, kind=LOCAL_NAME, host=host).exists():
         return None
-    return _add(app_id, LOCAL_NAME, now, False, domain=domain, host=host)
+    return _add(app_id, LOCAL_NAME, now, pushable, domain=domain, host=host)
 
 
 def dns_changed(state, now=None):
@@ -94,7 +96,8 @@ def dns_changed(state, now=None):
         st.save(update_fields=["dns_state", "dns_checked"])
         if state == "leak" and before != "leak":
             if not EgressNotice.objects.filter(app_id="", kind=DNS_LEAK, acked_at__isnull=True).exists():
-                _add("", DNS_LEAK, now, True)
+                # Reports off means no phone notice, this one included (it stays in the hub).
+                _add("", DNS_LEAK, now, st.reporting)
         elif state == "ok":
             EgressNotice.objects.filter(app_id="", kind=DNS_LEAK, acked_at__isnull=True).update(
                 acked_at=now, acked_by="(fixed)")
@@ -116,45 +119,74 @@ def _who(user):
     return (getattr(user, "first_name", "") or getattr(user, "username", "") or "")[:150]
 
 
+def _later(app_id, action, key, value):
+    """True when a Looks fine after ``action`` touched the same thing and still stands."""
+    return any(a.undo.get(key) == value for a in EgressAction.objects.filter(
+        app_id=app_id, undone__isnull=True, created__gte=action.created).exclude(pk=action.pk))
+
+
 @transaction.atomic
 def looks_fine(app_id, domain, user, now=None):
     """Clear ``domain`` for the app: ``reviewed``, its notices acknowledged and
     each of its mismatch pairs cleared for good. Returns a signed undo token
     for exactly this action (one use, valid UNDO_SECONDS), or None if there
-    was nothing to clear. What it changed is kept in an ``EgressAction``."""
+    was nothing to clear. What it changed is kept in an ``EgressAction``, and
+    every change carries its nonce (the review revision) so Undo can tell its
+    own changes from a later review's.
+
+    A name that pointed to a local address isn't cleared here: it has its own
+    Looks fine (``looks_fine_local``)."""
     now = now or timezone.now()
     dom = EgressDomain.objects.select_for_update().filter(app_id=app_id, domain=domain).first()
-    notices = list(_open(app_id).select_for_update().filter(domain=domain).exclude(kind=DNS_LEAK))
+    notices = list(_open(app_id).select_for_update().filter(domain=domain).exclude(kind__in=(DNS_LEAK, LOCAL_NAME)))
     if dom is None and not notices:
         return None
     who = _who(user)
+    nonce = secrets.token_hex(16)
     undo = {"domain": domain, "notices": [n.pk for n in notices], "clears": [], "status": None}
     if dom is not None:
-        undo["status"] = [dom.status, dom.reviewed_by, dom.reviewed_at.isoformat() if dom.reviewed_at else None]
-        dom.status, dom.reviewed_by, dom.reviewed_at = REVIEWED, who, now
-        dom.save(update_fields=["status", "reviewed_by", "reviewed_at"])
-    EgressNotice.objects.filter(pk__in=undo["notices"]).update(acked_at=now, acked_by=who)
+        undo["status"] = [dom.status, dom.reviewed_by, dom.reviewed_at.isoformat() if dom.reviewed_at else None,
+                          dom.review_rev]
+        dom.status, dom.reviewed_by, dom.reviewed_at, dom.review_rev = REVIEWED, who, now, nonce
+        dom.save(update_fields=["status", "reviewed_by", "reviewed_at", "review_rev"])
+    EgressNotice.objects.filter(pk__in=undo["notices"]).update(acked_at=now, acked_by=who, ack_rev=nonce)
     pairs = set(EgressNotice.objects.filter(app_id=app_id, kind=MISMATCH, domain=domain)
                 .values_list("host", "sni"))
     for host, sni in sorted(pairs):
         clear, made = EgressMismatchClear.objects.get_or_create(
-            app_id=app_id, host=host, sni=sni, defaults={"cleared_by": who, "cleared_at": now})
+            app_id=app_id, host=host, sni=sni, defaults={"cleared_by": who, "cleared_at": now, "rev": nonce})
         if made:
             undo["clears"].append(clear.pk)
-    nonce = secrets.token_hex(16)
     EgressAction.objects.create(nonce=nonce, app_id=app_id, created=now, by=who, undo=undo)
+    return signing.dumps({"app": app_id, "nonce": nonce}, salt=UNDO_SALT)
+
+
+@transaction.atomic
+def looks_fine_local(app_id, host, user, now=None):
+    """Acknowledge "pointed to your local network" for one name of the app.
+    Changes no domain status and clears no pairs. Undo token, or None."""
+    now = now or timezone.now()
+    notices = list(_open(app_id).select_for_update().filter(kind=LOCAL_NAME, host=host))
+    if not notices:
+        return None
+    who = _who(user)
+    nonce = secrets.token_hex(16)
+    EgressNotice.objects.filter(pk__in=[n.pk for n in notices]).update(acked_at=now, acked_by=who, ack_rev=nonce)
+    EgressAction.objects.create(nonce=nonce, app_id=app_id, created=now, by=who,
+                                undo={"local": host, "notices": [n.pk for n in notices], "clears": [],
+                                      "status": None})
     return signing.dumps({"app": app_id, "nonce": nonce}, salt=UNDO_SALT)
 
 
 @transaction.atomic
 def undo(app_id, token, now=None):
     """Reverse one Looks fine, once. True if it did; False for a bad, expired
-    or already used token.
+    or already used token, and for one a later Looks fine has overtaken.
 
-    Only what that action itself did is put back, and only while it still
-    stands: a domain someone has changed since keeps its newer state, a
-    notice acknowledged again (or expired) since stays acknowledged, and a
-    cleared pair goes only if this action made it."""
+    All of its effects go back together or none do: the domain's status only
+    while the domain still carries this action's revision, and its notices
+    and cleared pairs only where they still carry it. A later review of the
+    same domain (or name) refuses the Undo outright."""
     now = now or timezone.now()
     try:
         data = signing.loads(token, salt=UNDO_SALT, max_age=UNDO_SECONDS)
@@ -162,20 +194,27 @@ def undo(app_id, token, now=None):
         return False
     if not isinstance(data, dict) or data.get("app") != app_id or not isinstance(data.get("nonce"), str):
         return False
-    action = EgressAction.objects.select_for_update().filter(nonce=data["nonce"], app_id=app_id).first()
+    nonce = data["nonce"]
+    action = EgressAction.objects.select_for_update().filter(nonce=nonce, app_id=app_id).first()
     if action is None or action.undone is not None:
         return False
+    did = action.undo
+    key, value = ("local", did["local"]) if did.get("local") else ("domain", did.get("domain"))
+    if _later(app_id, action, key, value):
+        return False
+    if did.get("status"):
+        dom = EgressDomain.objects.select_for_update().filter(app_id=app_id, domain=did["domain"]).first()
+        if dom is None or dom.review_rev != nonce:
+            return False  # someone changed the domain since: it keeps its newer state
+        status, prev_by, prev_at, *rest = did["status"]
+        EgressDomain.objects.filter(pk=dom.pk).update(
+            status=status, reviewed_by=prev_by, reviewed_at=datetime.fromisoformat(prev_at) if prev_at else None,
+            review_rev=rest[0] if rest else "")
     action.undone = now
     action.save(update_fields=["undone"])
-    did, at, by = action.undo, action.created, action.by
-    if did.get("status"):
-        status, prev_by, prev_at = did["status"]
-        EgressDomain.objects.filter(app_id=app_id, domain=did["domain"], status=REVIEWED, reviewed_at=at,
-                                    reviewed_by=by).update(
-            status=status, reviewed_by=prev_by, reviewed_at=datetime.fromisoformat(prev_at) if prev_at else None)
-    EgressNotice.objects.filter(pk__in=did["notices"], app_id=app_id, acked_at=at, acked_by=by).update(
-        acked_at=None, acked_by="")
-    EgressMismatchClear.objects.filter(pk__in=did["clears"], app_id=app_id, cleared_at=at, cleared_by=by).delete()
+    EgressNotice.objects.filter(pk__in=did["notices"], app_id=app_id, ack_rev=nonce).update(
+        acked_at=None, acked_by="", ack_rev="")
+    EgressMismatchClear.objects.filter(pk__in=did["clears"], app_id=app_id, rev=nonce).delete()
     return True
 
 

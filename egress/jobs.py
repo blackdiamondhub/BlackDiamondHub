@@ -10,10 +10,11 @@ import logging
 from datetime import timedelta
 
 from django.db import DatabaseError, transaction
-from django.db.models import F
+from django.db.models import F, Q
+from django.db.models.functions import Greatest
 from django.utils import timezone
 
-from . import auth, baseline, notices, push
+from . import auth, baseline, notices, push, regroup
 from .models import (
     CATALOG, NEW, REVIEWED, UNSEEDED, EgressAction, EgressCount, EgressDomain, EgressHost, EgressMismatchClear,
     EgressNotice, EgressPurge, EgressPushBatch, GatewayGap, GatewayReport,
@@ -68,8 +69,6 @@ def prune(now=None):
         "acked": _delete(EgressNotice.objects.filter(acked_at__lt=cut)),
         "batches": _delete(EgressPushBatch.objects.filter(opened_at__lt=cut).exclude(state="gathering")),
         "actions": _delete(EgressAction.objects.filter(created__lt=now - KEEP_ACTIONS)),
-        # A tombstone outlives anything it could still have to drop (rows are at most 8 days old).
-        "purges": _delete(EgressPurge.objects.filter(done=True, purged_at__lt=cut)),
     }
     notices.expire(now)
     # New / not-yet-listed domains not seen for 90 days are forgotten; a hub
@@ -77,58 +76,169 @@ def prune(now=None):
     stale = EgressDomain.objects.filter(status__in=(NEW, UNSEEDED, CATALOG), last_seen__lt=cut)
     for app_id in set(stale.values_list("app_id", flat=True)):
         n = _delete(stale.filter(app_id=app_id))
-        EgressCount.objects.filter(scope=f"domains:{app_id}").update(keys=F("keys") - n)
+        EgressCount.objects.filter(scope=f"domains:{app_id}").update(keys=Greatest(F("keys") - n, 0))
     done["domains"] = True
     done["decisions"] = _forget_decisions(now)
+    # After the decisions: a tombstone outlives anything it could still have
+    # to drop (rows are at most 8 days old) and holds the decisions 90 days.
+    done["purges"] = _delete(EgressPurge.objects.filter(done=True, requested__isnull=True, purged_at__lt=cut))
     return done
 
 
 def _forget_decisions(now):
-    """Looks fine and cleared pairs of an app that has been gone 90 days."""
+    """Looks fine and cleared pairs of an app that has been gone 90 days.
+
+    "Gone" counts from the later of the decision's own last sighting and the
+    app's "delete data" cutoff: a decision is kept 90 days after the purge
+    however old it was, and while a purge is still owed or unconfirmed."""
     from broker.models import AppInstall
 
     installed = set(AppInstall.objects.values_list("app_id", flat=True))
     cut = now - KEEP
-    gone = EgressDomain.objects.filter(status=REVIEWED, last_seen__lt=cut).exclude(app_id__in=installed)
-    clears = EgressMismatchClear.objects.filter(cleared_at__lt=cut).exclude(app_id__in=installed)
+    held = set(EgressPurge.objects.filter(Q(purged_at__gte=cut) | Q(purged_at__isnull=True) | Q(done=False))
+               .values_list("app_id", flat=True))
+    keep = installed | held
+    gone = EgressDomain.objects.filter(status=REVIEWED, last_seen__lt=cut).exclude(app_id__in=keep)
+    clears = EgressMismatchClear.objects.filter(cleared_at__lt=cut).exclude(app_id__in=keep)
     return _delete(gone) + _delete(clears)
 
 
+# --- "delete data" ----------------------------------------------------------------
+#
+# The uninstall writes ``requested`` first (its own transaction), then removes
+# the app, then confirms: ``purged_at`` (the cutoff) is set only once the app
+# is certainly gone. Only a confirmed purge deletes anything, and only what
+# came before its cutoff, so a failed uninstall loses nothing and a reinstall's
+# own rows survive a late retry. A purge never touches the day's key counters
+# (the caps keep counting what was stored that day); the domain counter goes
+# down by exactly the domains deleted.
+
+
 def mark_purge(app_id, now=None):
-    """The tombstone for an uninstall with "delete data" (see ``purge_app``)."""
-    EgressPurge.objects.update_or_create(app_id=app_id, defaults={"purged_at": now or timezone.now(),
-                                                                  "done": False})
+    """An uninstall with "delete data" is starting: owe a purge, not yet confirmed.
+    An earlier confirmed purge that is still owed keeps its cutoff."""
+    from broker.models import AppInstall
+
+    now = now or timezone.now()
+    install = AppInstall.objects.filter(app_id=app_id).values_list("pk", flat=True).first()
+    with transaction.atomic():
+        row, made = EgressPurge.objects.select_for_update().get_or_create(
+            app_id=app_id, defaults={"requested": now, "install_pk": install})
+        if not made:
+            EgressPurge.objects.filter(pk=row.pk).update(requested=now, install_pk=install)
 
 
 def unmark_purge(app_id):
-    """The uninstall didn't happen after all: no delete is owed."""
-    EgressPurge.objects.filter(app_id=app_id, done=False).delete()
+    """The uninstall didn't happen: nothing new is owed (an earlier confirmed purge still is)."""
+    with transaction.atomic():
+        EgressPurge.objects.filter(app_id=app_id, purged_at__isnull=True).delete()
+        EgressPurge.objects.filter(app_id=app_id).update(requested=None)
+
+
+def confirm_purge(app_id, now=None, cutoff=None):
+    """The app is gone: the cutoff is now (or ``cutoff``). Returns True if a purge was owed."""
+    cutoff = cutoff or now or timezone.now()
+    return EgressPurge.objects.filter(app_id=app_id, requested__isnull=False).update(
+        requested=None, purged_at=cutoff, done=False) == 1
+
+
+GONE, REINSTALLED = "gone", "reinstalled"
+
+
+def _manager_has_none(app_id):
+    """True only when the app manager answers that it has no such app;
+    None when it has it, or can't be asked (unreachable, disabled, odd reply)."""
+    from broker import supervisor
+
+    try:
+        supervisor.get_app(app_id)
+    except supervisor.NotFound:
+        return True
+    except Exception:  # noqa: BLE001 - can't say
+        return None
+    return None
+
+
+def confirm_if_gone(app_id, now=None):
+    """Right after a successful uninstall: confirm its purge only on the same
+    evidence as Leftover data (no install record, and the app manager says it
+    has no such app). Otherwise the request stays and the waker settles it."""
+    from broker.models import AppInstall
+
+    if AppInstall.objects.filter(app_id=app_id).exists():
+        return False
+    if not _manager_has_none(app_id):
+        return False
+    return confirm_purge(app_id, now)
+
+
+def _gone(row):
+    """What became of the install a request was about: GONE when it is certainly
+    uninstalled (the same evidence as Leftover data: no record, no lease, and
+    the app manager says it has no such app); REINSTALLED when the record is a
+    newer one (so the old one was removed); False when the same install is
+    certainly still there; None when nobody can say yet."""
+    from broker import leases
+    from broker.models import AppInstall
+
+    app_id = row.app_id
+    if leases.busy(app_id):
+        return None  # an uninstall (or install) is running now
+    current = AppInstall.objects.filter(app_id=app_id).values_list("pk", flat=True).first()
+    if current is not None:
+        return REINSTALLED if row.install_pk is not None and current != row.install_pk else False
+    # No record: gone only if the app manager says so (else an uninstall half done, or no answer).
+    return GONE if _manager_has_none(app_id) else None
+
+
+def settle_requests(now=None):
+    """Purges an uninstall asked for but never confirmed (it crashed, or the
+    confirm's write failed): confirmed once the app is certainly gone, dropped
+    once it is certainly still installed, otherwise left for the next tick."""
+    now = now or timezone.now()
+    settled = 0
+    for row in list(EgressPurge.objects.filter(requested__isnull=False)[:20]):
+        gone = _gone(row)
+        if gone == GONE:
+            settled += confirm_purge(row.app_id, now)
+        elif gone == REINSTALLED:
+            # Removed, then installed again before anyone confirmed: the cutoff
+            # is the request, so the new install's rows (all after it) stay.
+            settled += confirm_purge(row.app_id, cutoff=row.requested)
+        elif gone is False:
+            unmark_purge(row.app_id)
+            settled += 1
+    return settled
 
 
 def purge_app(app_id, now=None):
-    """Uninstall with "delete data". The tombstone is written first, in its
-    own transaction, so even if the delete fails (the waker retries it) rows
-    from before now that arrive later (still in the gateway's buffer, or
-    resent) are dropped. The app's rows and notices go; the hub's decisions
-    (Looks fine, cleared pairs) stay and age out 90 days later."""
+    """Uninstall with "delete data", for an app already confirmed gone (tests and tools)."""
     mark_purge(app_id, now)
+    confirm_purge(app_id, now)
     return run_purge(app_id)
 
 
-def _purge_rows(app_id):
-    EgressHost.objects.filter(app_id=app_id).delete()
-    EgressNotice.objects.filter(app_id=app_id).delete()
-    EgressDomain.objects.filter(app_id=app_id).exclude(status=REVIEWED).delete()
-    EgressCount.objects.filter(scope__in=(f"app:{app_id}", f"domains:{app_id}", f"fold:{app_id}",
-                                          f"notices:{app_id}")).delete()
+def _purge_rows(app_id, cutoff):
+    """Delete what the app had before ``cutoff``. Counters are left alone except
+    the domain count, which drops by the domains deleted."""
+    EgressHost.objects.filter(app_id=app_id, first_seen__lt=cutoff).delete()
+    EgressNotice.objects.filter(app_id=app_id, created__lt=cutoff).delete()
+    n = EgressDomain.objects.filter(app_id=app_id, last_seen__lt=cutoff).exclude(status=REVIEWED).delete()[0]
+    if n:
+        EgressCount.objects.filter(scope=f"domains:{app_id}").update(keys=Greatest(F("keys") - n, 0))
 
 
 def run_purge(app_id):
-    """The delete itself; True once it has gone through (then ``done``)."""
+    """The delete itself, for a confirmed purge; True once it has gone through
+    (then ``done``). False while it isn't confirmed, or when it failed."""
     try:
         with transaction.atomic():
-            _purge_rows(app_id)
-            EgressPurge.objects.filter(app_id=app_id).update(done=True)
+            row = EgressPurge.objects.select_for_update().filter(app_id=app_id, purged_at__isnull=False).first()
+            if row is None:
+                return False
+            if not row.done:
+                _purge_rows(app_id, row.purged_at)
+                EgressPurge.objects.filter(pk=row.pk).update(done=True)
     except DatabaseError as exc:
         EgressPurge.objects.filter(app_id=app_id).update(attempts=F("attempts") + 1)
         log.warning("couldn't clear an app's connection report yet: %s", type(exc).__name__)
@@ -136,16 +246,23 @@ def run_purge(app_id):
     return True
 
 
-def retry_purges():
-    """Finish any "delete data" that failed (each waker tick)."""
+def pending(app_id):
+    """True while the app's "delete data" is owed (asked for, or confirmed and not done)."""
+    return EgressPurge.objects.filter(app_id=app_id).filter(Q(requested__isnull=False) | Q(done=False)).exists()
+
+
+def retry_purges(now=None):
+    """Settle unconfirmed requests, then finish any confirmed delete that failed (each waker tick)."""
+    settle_requests(now)
     return sum(run_purge(app_id) for app_id in
-               EgressPurge.objects.filter(done=False).values_list("app_id", flat=True)[:20])
+               EgressPurge.objects.filter(done=False, purged_at__isnull=False).values_list("app_id", flat=True)[:20])
 
 
 def tick(now=None):
     """Everything above, each step on its own (one failing doesn't stop the rest)."""
-    steps = (("purge", retry_purges), ("dns", lambda: check_dns(now)), ("baseline", lambda: baseline.refresh(now=now)),
-             ("push", lambda: push.tick(now)), ("prune", lambda: prune(now)))
+    steps = (("regroup", regroup.ensure), ("purge", lambda: retry_purges(now)), ("dns", lambda: check_dns(now)),
+             ("baseline", lambda: baseline.refresh(now=now)), ("push", lambda: push.tick(now)),
+             ("prune", lambda: prune(now)))
     out = {}
     for name, step in steps:
         try:

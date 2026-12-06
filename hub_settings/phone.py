@@ -177,19 +177,73 @@ def deliver(title, message, priority="default", click_path=None, who="appliances
     ``(ok, detail)``: ok only when ntfy answered 2xx; ``detail`` is
     ``"no_topic"``, ``"HTTP <code>"`` or the exception's name, never the topic.
     """
+    ok, detail, _stage = deliver_staged(title, message, priority, click_path, who)
+    return ok, detail
+
+
+# How far a failed send got. Only the first three are certain the message
+# never reached ntfy (nothing was sent); everything else may have been delivered.
+BEFORE_SENDING = ("dns", "refused", "connect_timeout")
+
+
+def _chain(exc):
+    """``exc`` and every exception behind it (causes, contexts, urllib3's ``reason``, args)."""
+    seen, todo = [], [exc]
+    while todo and len(seen) < 32:
+        e = todo.pop()
+        if not isinstance(e, BaseException) or any(e is s for s in seen):
+            continue
+        seen.append(e)
+        todo.extend([getattr(e, "reason", None), e.__cause__, e.__context__,
+                     *[a for a in getattr(e, "args", ()) if isinstance(a, BaseException)]])
+    return seen
+
+
+def failure_stage(exc):
+    """Where a failed POST stopped: ``"dns"``, ``"refused"`` or
+    ``"connect_timeout"`` when it surely never sent anything, else
+    ``"ambiguous"``. A sign that the request went out (a read timeout, the
+    connection dropping or reset after sending) wins over anything else."""
+    import socket
+
+    chain = _chain(exc)
+    names = {type(e).__name__ for e in chain}
+    if any(isinstance(e, (requests.ReadTimeout, ConnectionResetError, BrokenPipeError)) for e in chain) or \
+            names & {"ReadTimeoutError", "ProtocolError", "RemoteDisconnected", "IncompleteRead",
+                     "ChunkedEncodingError", "SSLError"}:
+        return "ambiguous"
+    if any(isinstance(e, socket.gaierror) for e in chain) or "NameResolutionError" in names:
+        return "dns"
+    if any(isinstance(e, ConnectionRefusedError) for e in chain):
+        return "refused"
+    if any(isinstance(e, requests.ConnectTimeout) for e in chain) or "ConnectTimeoutError" in names:
+        return "connect_timeout"
+    return "ambiguous"
+
+
+def deliver_staged(title, message, priority="default", click_path=None, who="appliances", timeout=TIMEOUT):
+    """:func:`deliver`, also saying how far it got: ``(ok, detail, stage)``.
+
+    ``stage`` is ``"sent"`` (2xx), ``"no_topic"``, ``"rejected"`` (a 4xx: ntfy
+    answered and said no), one of :data:`BEFORE_SENDING`, or ``"ambiguous"``
+    (a 5xx, a read timeout, the connection dropping after the request went
+    out, anything else): a sender that must never send twice retries only
+    :data:`BEFORE_SENDING`.
+    """
     topic = _topic()
     if not topic:
-        return False, "no_topic"
+        return False, "no_topic", "no_topic"
     url, headers, body = _request(topic, f"{hub_name()}: {title}", message, priority, _click(click_path))
     try:
-        response = requests.post(url, data=body, headers=headers, timeout=TIMEOUT)
-    except requests.RequestException as exc:
+        response = requests.post(url, data=body, headers=headers, timeout=timeout)
+    except Exception as exc:  # noqa: BLE001 - anything the transport raises is classified, never re-raised
         log.warning("phone notification from %s not sent: %s", who, type(exc).__name__)
-        return False, type(exc).__name__
+        return False, type(exc).__name__, failure_stage(exc)
     if not 200 <= response.status_code < 300:
         log.warning("phone notification from %s refused by ntfy: HTTP %s", who, response.status_code)
-        return False, f"HTTP {response.status_code}"
-    return True, f"HTTP {response.status_code}"
+        stage = "rejected" if 400 <= response.status_code < 500 else "ambiguous"
+        return False, f"HTTP {response.status_code}", stage
+    return True, f"HTTP {response.status_code}", "sent"
 
 
 def send_test():

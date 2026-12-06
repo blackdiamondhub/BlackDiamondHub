@@ -17,8 +17,8 @@ from hub import quiet_hours
 from . import baseline, psl
 from . import names as N
 from .models import (
-    MISMATCH, NEW, NEW_DOMAIN, OK, REVIEWED, THROTTLED, EgressDomain, EgressHost, EgressMismatchClear, EgressNotice,
-    EgressState, GatewayGap, GatewayReport,
+    GAP_LOST, GAP_RESTART, GAP_SPILL, GAPS_UNLISTED, LOCAL_NAME, MISMATCH, NEW, NEW_DOMAIN, OK, REVIEWED, THROTTLED,
+    EgressDomain, EgressHost, EgressMismatchClear, EgressNotice, EgressPurge, EgressState, GatewayGap, GatewayReport,
 )
 
 RANGES = (7, 30, 90)
@@ -41,6 +41,10 @@ REASONS = {
     "bad_request": "Not a valid name",
 }
 DIDNT = tuple(REASONS)
+LOCAL_REASON = "Pointed to your local network"
+LOCAL_EXPLAIN = ("An internet name shouldn't point inside your network. The hub stopped it. "
+                 "Worth a look if you don't recognise it.")
+CHECK_KINDS = (NEW_DOMAIN, MISMATCH, LOCAL_NAME)
 
 
 # --- words ---------------------------------------------------------------------
@@ -264,18 +268,36 @@ def card(app_id, app_name, network, days=DEFAULT_RANGE, show_all=False, now=None
     out["capped"] = show_all and total > DOMAINS_MAX
     out["ever"] = EgressHost.objects.filter(app_id=app_id).exists()
 
-    didnt = (EgressHost.objects.filter(app_id=app_id, outcome__in=DIDNT, day__gte=since)
-             .values("host", "outcome").annotate(n=Sum("conns"), last=Max("last_seen")).order_by("-last")[:DIDNT_MAX])
-    out["didnt"] = [{"name": label(d["host"]), "reason": REASONS[d["outcome"]],
-                     "times": count(d["n"], "time", "times"), "last": when(d["last"], now, tz)} for d in didnt]
+    # A name that pointed to the local network, still unacknowledged, is flagged:
+    # it shows whatever the range, first, with its own Looks fine.
+    local_open = {n.host for n in open_notices if n.kind == LOCAL_NAME}
+    didnt = (EgressHost.objects.filter(app_id=app_id, outcome__in=DIDNT)
+             .filter(Q(day__gte=since) | Q(outcome="private_addr", host__in=local_open))
+             .values("host", "outcome").annotate(n=Sum("conns"), last=Max("last_seen"))
+             .annotate(flag=Case(When(outcome="private_addr", host__in=local_open, then=Value(0)), default=Value(1),
+                                 output_field=IntegerField()))
+             .order_by("flag", "-last")[:DIDNT_MAX])
+    out["didnt"] = []
+    for d in didnt:
+        named = d["outcome"] == "private_addr" and d["host"] not in N.SENTINELS and not N.is_ip(d["host"])
+        out["didnt"].append({
+            "name": label(d["host"]), "key": d["host"],
+            "reason": LOCAL_REASON if named else REASONS[d["outcome"]],
+            "explain": LOCAL_EXPLAIN if named else "",
+            "flagged": named and d["flag"] == 0,
+            "times": count(d["n"], "time", "times"), "last": when(d["last"], now, tz)})
+    out["didnt_flagged"] = sum(1 for d in out["didnt"] if d["flagged"])
     slowed = EgressHost.objects.filter(app_id=app_id, outcome=THROTTLED, day__gte=since).aggregate(
         n=Sum("conns"))["n"] or 0
     out["slowed"] = count(slowed, "time", "times") if slowed else ""
     start = now - timedelta(days=days)
     gaps = GatewayGap.objects.filter(end__gte=start).filter(Q(app_id="") | Q(app_id=app_id))
-    out["overflow"] = gaps.filter(kind="overflow").exists()
-    restart = gaps.exclude(kind="overflow").order_by("-end").first()
+    # Each kind has its own line; counts are never added across kinds.
+    out["spill"] = gaps.filter(kind=GAP_SPILL).exists()
+    out["unlisted"] = gaps.filter(kind__in=GAPS_UNLISTED).exists()
+    restart = gaps.filter(kind__in=(GAP_RESTART, GAP_LOST)).order_by("-end").first()
     out["gap_at"] = when(restart.start, now, tz) if restart else ""
+    out["clearing"] = EgressPurge.objects.filter(app_id=app_id, purged_at__isnull=False, done=False).exists()
     out.update(check_summary(app_id, app_name, open_notices, state.reporting, now, tz))
     return out
 
@@ -289,7 +311,7 @@ def check_summary(app_id, app_name, open_notices=None, reporting=None, now=None,
     if open_notices is None:
         open_notices = list(EgressNotice.objects.filter(app_id=app_id, acked_at__isnull=True)
                             .order_by("-created")[:NOTICES_MAX])
-    items = [n for n in open_notices if n.kind in (NEW_DOMAIN, MISMATCH)]
+    items = [n for n in open_notices if n.kind in CHECK_KINDS]
     n = len(items) if reporting else 0
     out = {"check": n, "check_note": ""}
     if n == 1 and items[0].kind == NEW_DOMAIN:

@@ -402,7 +402,8 @@ class JobTests(TestCase):
         self.assertFalse(EgressNotice.objects.exists())
         self.assertEqual(set(EgressDomain.objects.values_list("status", flat=True)), {REVIEWED})
         self.assertTrue(EgressMismatchClear.objects.exists())
-        self.assertFalse(EgressCount.objects.filter(scope__startswith="app:").exists())
+        # The day's key counters are left alone: a purge never makes room for more rows that day.
+        self.assertEqual(EgressCount.objects.get(scope="app:weather").keys, 2)
 
     def test_dns_verdict_reads_state_only(self):
         # The S2 shape: ``state`` is the verdict; ``effective`` lists the
@@ -439,24 +440,54 @@ class JobTests(TestCase):
         self.assertEqual((out["baseline"], out["push"]), ("fresh", "idle"))
         self.assertIn("hosts", out["prune"])
 
+    def gone(self):
+        """The app manager says it has no such app (the uninstall's evidence)."""
+        from broker import supervisor
+
+        return patch("broker.supervisor.get_app", side_effect=supervisor.NotFound("no such app", 404))
+
     def test_uninstall_with_delete_data_purges(self):
         reset_broker()
         self.addCleanup(reset_broker)
         ingest.ingest(envelope([row()]))
-        with patch("broker.supervisor.delete_app", return_value={"deleted": True, "purged_data": True}):
+        with patch("broker.supervisor.delete_app", return_value={"deleted": True, "purged_data": True}), \
+                self.gone():
             services._uninstall("weather", None, False)
             self.assertTrue(EgressHost.objects.exists())
-            services._uninstall("weather", None, True)
+            result = services._uninstall("weather", None, True)
         self.assertFalse(EgressHost.objects.exists())
         self.assertTrue(EgressPurge.objects.get(app_id="weather").done)
+        self.assertFalse(result["report_pending"])
+
+    def test_uninstall_not_confirmed_gone_purges_nothing_yet(self):
+        # The uninstall returned, but the app manager still lists the app (or
+        # can't be asked): no confirmation, nothing deleted, the page says pending.
+        reset_broker()
+        self.addCleanup(reset_broker)
+        ingest.ingest(envelope([row()]))
+        for answer in ({"return_value": {"id": "weather", "running": False}}, {"side_effect": RuntimeError("down")}):
+            with self.subTest(answer=answer), \
+                    patch("broker.supervisor.delete_app", return_value={"deleted": True, "purged_data": True}), \
+                    patch("broker.supervisor.get_app", **answer):
+                result = services._uninstall("weather", None, True)
+                self.assertTrue(result["report_pending"])
+                self.assertTrue(EgressHost.objects.exists())
+                row_ = EgressPurge.objects.get(app_id="weather")
+                self.assertIsNone(row_.purged_at)
+                self.assertIsNotNone(row_.requested)
+                self.assertEqual(jobs.retry_purges(), 0)  # the waker can't confirm it either
+                self.assertTrue(EgressHost.objects.exists())
+        with self.gone():
+            self.assertEqual(jobs.retry_purges(), 1)  # once it can: confirmed and cleared
+        self.assertFalse(EgressHost.objects.exists())
 
     def test_a_failed_purge_is_retried_and_late_rows_stay_out(self):
         reset_broker()
         self.addCleanup(reset_broker)
         ingest.ingest(envelope([row()]))
         with patch("broker.supervisor.delete_app", return_value={"deleted": True, "purged_data": True}), \
-                patch.object(jobs, "_purge_rows", side_effect=DatabaseError("down")):
-            services._uninstall("weather", None, True)
+                patch.object(jobs, "_purge_rows", side_effect=DatabaseError("down")), self.gone():
+            self.assertTrue(services._uninstall("weather", None, True)["report_pending"])
         purge = EgressPurge.objects.get(app_id="weather")
         self.assertEqual((purge.done, purge.attempts), (False, 1))
         self.assertTrue(EgressHost.objects.exists())  # not gone yet...
@@ -466,11 +497,15 @@ class JobTests(TestCase):
         self.assertEqual(jobs.tick()["purge"], 1)
         self.assertFalse(EgressHost.objects.exists())
         self.assertTrue(EgressPurge.objects.get(app_id="weather").done)
+        self.assertFalse(jobs.pending("weather"))
         # Rows after the delete are the app's new life.
         later = int((timezone.now() + timedelta(seconds=2)).timestamp())
         ingest.ingest(envelope([row(host="new.example.org", sni="new.example.org", first=later, last=later)]))
         self.assertTrue(EgressHost.objects.filter(host="new.example.org").exists())
         # The tombstone is kept 90 days, then pruned.
+        EgressPurge.objects.update(purged_at=timezone.now() - timedelta(days=89))
+        jobs.prune()
+        self.assertTrue(EgressPurge.objects.exists())
         EgressPurge.objects.update(purged_at=timezone.now() - timedelta(days=91))
         jobs.prune()
         self.assertFalse(EgressPurge.objects.exists())
@@ -484,6 +519,71 @@ class JobTests(TestCase):
                 services._uninstall("weather", None, True)
         self.assertFalse(EgressPurge.objects.exists())
         self.assertTrue(EgressHost.objects.exists())
+
+    def test_a_failed_uninstall_overlapping_the_waker_deletes_nothing(self):
+        # The waker ticks while the uninstall runs (lease held), then the uninstall fails.
+        from broker.models import AppInstall
+
+        reset_broker()
+        self.addCleanup(reset_broker)
+        AppInstall.objects.create(app_id="weather", runtime="container", port=9301)
+        ingest.ingest(envelope([row()]))
+        ticks = []
+
+        def delete_app(app_id, purge_data):
+            with patch("broker.leases.busy", return_value=True):
+                ticks.append(jobs.retry_purges())
+            raise RuntimeError("boom")
+
+        with patch("broker.supervisor.delete_app", side_effect=delete_app), \
+                patch("appliances.remove.remove_all"), self.gone():
+            with self.assertRaises(RuntimeError):
+                services._uninstall("weather", AppInstall.objects.get(app_id="weather"), True)
+            self.assertEqual(ticks, [0])
+            self.assertFalse(EgressPurge.objects.exists())  # withdrawn
+            self.assertEqual(jobs.retry_purges(), 0)
+        self.assertTrue(EgressHost.objects.exists())
+
+    def test_a_withdraw_that_fails_is_settled_from_the_install(self):
+        # The uninstall failed and couldn't withdraw its request: the same install
+        # is still there, so the waker drops the request without deleting.
+        from broker.models import AppInstall
+
+        AppInstall.objects.create(app_id="weather", runtime="container", port=9301)
+        ingest.ingest(envelope([row()]))
+        jobs.mark_purge("weather")
+        with self.gone():
+            self.assertEqual(jobs.retry_purges(), 0)
+        self.assertFalse(EgressPurge.objects.exists())
+        self.assertTrue(EgressHost.objects.exists())
+
+    def test_a_reinstall_before_the_retry_keeps_the_new_rows(self):
+        from broker.models import AppInstall
+
+        AppInstall.objects.create(app_id="weather", runtime="container", port=9301)
+        old = int((timezone.now() - timedelta(minutes=10)).timestamp())
+        ingest.ingest(envelope([row(first=old, last=old + 5)]))
+        jobs.mark_purge("weather")  # the uninstall asked, then crashed before confirming
+        AppInstall.objects.all().delete()
+        AppInstall.objects.create(app_id="weather", runtime="container", port=9301)  # installed again
+        later = int((timezone.now() + timedelta(seconds=2)).timestamp())
+        ingest.ingest(envelope([row(host="new.example.org", sni="new.example.org", first=later, last=later)]))
+        self.assertEqual(jobs.retry_purges(), 1)
+        self.assertEqual(list(EgressHost.objects.values_list("host", flat=True)), ["new.example.org"])
+        self.assertEqual(EgressDomain.objects.get().domain, "example.org")
+
+    def test_decisions_outlive_the_purge_by_90_days(self):
+        ingest.ingest(envelope([row()]))
+        notices.looks_fine("weather", "example.net", None)
+        EgressDomain.objects.update(last_seen=timezone.now() - timedelta(days=400))  # an old decision
+        with self.gone():
+            jobs.purge_app("weather")
+        purged_at = EgressPurge.objects.get().purged_at
+        for age, kept in ((timedelta(days=90) - timedelta(seconds=1), True),
+                          (timedelta(days=90) + timedelta(seconds=1), False)):
+            with self.subTest(age=age):
+                jobs.prune(now=purged_at + age)
+                self.assertEqual(EgressDomain.objects.filter(status=REVIEWED).exists(), kept)
 
     def test_no_tombstone_means_nothing_is_uninstalled(self):
         reset_broker()
@@ -522,7 +622,8 @@ class SwitchTests(CardMixin, TestCase):
     def test_admin_turns_reports_off_and_on_in_settings(self):
         page = self.client.get(reverse("hub_settings_apps"))
         self.assertContains(page, 'id="connection-reports"')
-        self.assertContains(page, "Keep connection reports")
+        self.assertContains(page, "List what apps talk to")
+        self.assertContains(page, "Each app's page shows the internet names it talks to, under Talks to.</small>")
         resp = self.switch(False)
         self.assertRedirects(resp, reverse("hub_settings_apps") + "#connection-reports",
                              fetch_redirect_response=False)
@@ -530,6 +631,8 @@ class SwitchTests(CardMixin, TestCase):
         self.assertEqual((st.reporting, st.reporting_by), (False, "stefan"))
         page = self.client.get(reverse("hub_settings_apps"))
         self.assertContains(page, "Connection reports are off.")
+        self.assertContains(page, "Off. Nothing new is listed and there's no phone notice. "
+                                  "What's already listed stays for 90 days.</small>")
         self.assertNotContains(page, 'id="ap-reports" checked')
         self.assertEqual(ingest.ingest(envelope([row(app="hello")]))["pause"], ingest.PAUSE)
         self.assertFalse(EgressHost.objects.exists())

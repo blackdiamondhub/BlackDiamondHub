@@ -1,7 +1,8 @@
 {% comment %}The Talks to card: what this app talks to on the internet (UX spec section 4).{% endcomment %}
 <style>
 #talks-to { scroll-margin-top: 80px; }
-.tt-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 0 22px 8px; }
+/* The card body starts 12 px under the heading and leaves 12 px under the chips (even spacing). */
+.tt-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 12px 22px 12px; }
 /* Three equal chips; they share the band evenly and never wrap one chip onto its own line. */
 .tt-top .ap-tabs { margin: 0; flex: 1 1 300px; max-width: 372px; flex-wrap: nowrap; }
 .tt-top .ap-tabs a { flex: 1 1 0; min-width: 0; justify-content: center; text-align: center; padding: 0 8px; white-space: nowrap; }
@@ -41,14 +42,30 @@
 .tt-dc { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) auto; gap: 4px 16px; padding: 10px 22px 10px 46px; border-top: 1px solid var(--line); font-size: 14px; }
 .tt-dc .why { color: var(--fg); }
 .tt-dc .n { color: var(--mut); white-space: nowrap; }
+/* A name that pointed to the local network: flagged, with its own Looks fine. */
+.tt-dc.flag { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) auto auto; align-items: center; }
+.tt-dc .why .tt-stamp { color: #ffc94d; margin-right: 6px; }
+.tt-dc .why .tt-stamp.ok { color: var(--ok); }
+.tt-dc .ex { grid-column: 1 / 4; color: var(--mut); font-size: 13.5px; line-height: 1.45; }
+.tt-dc .tt-act { grid-column: 4; grid-row: 1 / span 2; }
+.tt-dc .tt-err { grid-column: 1 / -1; }
+.tt-didnt summary .flag-ic { color: #ffc94d; }
 .tt-empty { margin: 4px 22px 12px; }
 .tt-card-note { margin: 4px 22px 12px; }
+/* The first note straight under the heading gets the same 12 px as the chips. */
+#talks-to > h3 + .hst-note { margin-top: 12px; }
 .tt-foot { padding: 12px 22px 4px; border-top: 1px solid var(--line); color: var(--mut); font-size: 13.5px; line-height: 1.5; }
 .tt-foot p { margin: 0 0 4px; }
 .tt-snack { position: fixed; left: 0; right: 0; margin: 0 auto; width: max-content; bottom: 24px; z-index: 1060; display: flex; align-items: center; gap: 16px; max-width: calc(100vw - 32px); padding: 4px 8px 4px 20px; border-radius: 14px; background: #24344f; color: var(--fg); box-shadow: 0 8px 24px rgba(0,0,0,.4); font-size: 15px; }
 .tt-snack[hidden] { display: none; }
 .tt-snack span { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .tt-snack .hst-btn { min-height: 48px; }
+/* Mid widths: a flagged name's facts stack beside its button (four columns don't fit). */
+@media (min-width: 761px) and (max-width: 1100px) {
+    .tt-dc.flag { grid-template-columns: minmax(0, 1fr) auto; }
+    .tt-dc.flag > :not(.tt-act) { grid-column: 1; }
+    .tt-dc.flag .tt-act { grid-column: 2; grid-row: 1 / span 4; }
+}
 @media (max-width: 760px) {
     .tt-fresh { margin-left: 0; flex-basis: 100%; }
     .tt-row { grid-template-columns: minmax(0, 1fr); }
@@ -58,7 +75,8 @@
     .tt-top .ap-tabs { flex-basis: 100%; max-width: none; }
     .tt-act .hst-btn { width: 100%; }
     .tt-facts .sep1 { display: block; height: 0; overflow: hidden; }
-    .tt-dc { grid-template-columns: minmax(0, 1fr); padding-left: 22px; }
+    .tt-dc, .tt-dc.flag { grid-template-columns: minmax(0, 1fr); padding-left: 22px; }
+    .tt-dc .ex, .tt-dc .tt-act { grid-column: 1; grid-row: auto; }
 }
 </style>
 <section class="hst-card" id="talks-to" aria-labelledby="talks-to-h">
@@ -83,9 +101,9 @@
     {% if not talks.ever %}<div class="hst-note tt-info tt-empty" role="note"><i class="fas fa-circle-info" aria-hidden="true"></i> No connections yet. They show here about a minute after the app connects.</div>
     {% elif not talks.rows %}<div class="hst-note tt-info tt-empty" role="note"><i class="fas fa-circle-info" aria-hidden="true"></i> No connections in the last {{ talks.range }} days.</div>{% endif %}
     {% for row in talks.rows %}
-    <div class="tt-row" data-domain="{{ row.key }}">
+    <div class="tt-row" data-domain="{{ row.key }}" data-tt-item data-name="{{ row.domain }}">
         <div class="l1">
-            {% if row.badge == 'new' %}<span class="tt-badge"><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> New</span>{% elif row.badge == 'mismatch' %}<span class="tt-badge"><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> Doesn't match</span>{% endif %}
+            {% if row.badge == 'new' %}<span class="tt-badge" data-tt-stamp><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> New</span>{% elif row.badge == 'mismatch' %}<span class="tt-badge" data-tt-stamp><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> Doesn't match</span>{% endif %}
             <span class="tt-dom">{{ row.domain }}</span>
         </div>
         {% if row.badge %}
@@ -103,14 +121,18 @@
     {% if talks.capped %}<div class="hst-note tt-info tt-empty" role="note"><i class="fas fa-circle-info" aria-hidden="true"></i> Showing the {{ talks.rows|length }} most recent.</div>{% elif talks.more %}<a class="hst-btn ghost tt-all" href="?range={{ talks.range }}&amp;all=1&amp;show=talks-to#talks-to">Show all {{ talks.total }}</a>{% endif %}
     {% endif %}
     {% if talks.didnt %}
-    <details class="tt-didnt"{% if talks.state == 'none' %} id="tt-didnt"{% endif %}>
-        <summary><i class="fa-solid fa-chevron-right chev" aria-hidden="true"></i> Didn't connect ({{ talks.didnt|length }})</summary>
-        {% for d in talks.didnt %}<div class="tt-dc"><span class="tt-name">{{ d.name }}</span><span class="why">{{ d.reason }}</span><span class="n">{{ d.times }} · Last {{ d.last }}</span></div>{% endfor %}
+    <details class="tt-didnt"{% if talks.state == 'none' %} id="tt-didnt"{% endif %}{% if talks.didnt_flagged %} open{% endif %}>
+        <summary><i class="fa-solid fa-chevron-right chev" aria-hidden="true"></i> {% if talks.didnt_flagged %}<i class="fa-solid fa-triangle-exclamation flag-ic" role="img" aria-label="Needs a look"></i> {% endif %}Didn't connect ({{ talks.didnt|length }})</summary>
+        {% for d in talks.didnt %}{% if d.flagged %}<div class="tt-dc flag" data-tt-item data-name="{{ d.name }}"><span class="tt-name">{{ d.name }}</span><span class="why"><span class="tt-stamp" data-tt-stamp><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i></span>{{ d.reason }}</span><span class="n">{{ d.times }} · Last {{ d.last }}</span>
+            <form class="tt-act" method="post" action="{% url 'hub_settings_app_egress_fine' app.id %}">{% csrf_token %}<input type="hidden" name="host" value="{{ d.key }}"><input type="hidden" name="local" value="1"><button class="hst-btn ghost tt-fine" type="submit" aria-label="Looks fine: {{ d.name }}">Looks fine</button></form>
+            <span class="ex">{{ d.explain }}</span><div class="tt-err" role="status" hidden></div></div>{% else %}<div class="tt-dc"><span class="tt-name">{{ d.name }}</span><span class="why">{{ d.reason }}</span><span class="n">{{ d.times }} · Last {{ d.last }}</span>{% if d.explain %}<span class="ex">{{ d.explain }}</span>{% endif %}</div>{% endif %}{% endfor %}
     </details>
     {% endif %}
     <div class="tt-foot">
         {% if talks.slowed %}<p>{{ talks.app }} was slowed down {{ talks.slowed }} for opening connections too fast.</p>{% endif %}
-        {% if talks.overflow %}<p>While the hub was offline, some connections were counted but not listed by name.</p>{% endif %}
+        {% if talks.clearing %}<p>Connections from before it was uninstalled are still being cleared.</p>{% endif %}
+        {% if talks.spill %}<p>While the hub was offline, some connections were counted but not listed by name.</p>{% endif %}
+        {% if talks.unlisted %}<p>Some connections were counted but not listed by name.</p>{% endif %}
         {% if talks.gap_at %}<p>A few connections around {{ talks.gap_at }} may be missing.</p>{% endif %}
         <p>Kept for 90 days. {{ talks.tz_note }}</p>
     </div>
@@ -163,14 +185,16 @@
     card.querySelectorAll('form.tt-act').forEach(function (form) {
         form.addEventListener('submit', function (e) {
             e.preventDefault();
-            var row = form.closest('.tt-row'), btn = form.querySelector('button'), err = row.querySelector('.tt-err');
-            var domain = row.querySelector('.tt-dom').textContent;
-            var badge = row.querySelector('.tt-badge');
+            var row = form.closest('[data-tt-item]'), btn = form.querySelector('button'), err = row.querySelector('.tt-err');
+            var domain = row.dataset.name;
+            var badge = row.querySelector('[data-tt-stamp]');
             btn.disabled = true; err.hidden = true;
             post(form).then(function (d) {
                 if (d && d.ok) {
                     var was = badge ? badge.innerHTML : '';
-                    if (badge) { badge.classList.add('ok'); badge.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5l3 3 7-7" fill="none" stroke="currentColor" stroke-width="2.2"/></svg> OK'; }
+                    // Rows: the badge becomes a check and "OK". A flagged name keeps its reason; its warning icon becomes a green check.
+                    var check = '<svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5l3 3 7-7" fill="none" stroke="currentColor" stroke-width="2.2"/></svg>';
+                    if (badge) { badge.classList.add('ok'); badge.innerHTML = badge.classList.contains('tt-badge') ? check + ' OK' : check; }
                     btn.classList.add('done');
                     setCheck(d);
                     last = { row: row, btn: btn, badge: badge, was: was };

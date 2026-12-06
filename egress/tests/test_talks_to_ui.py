@@ -26,7 +26,7 @@ from tests.selenium_helpers import SeleniumTestCase, login_via_browser
 
 from .test_pages import CardMixin
 
-WIDTHS = (390, 601, 760, 761, 1024, 1280, 1440, 1680, 1920)
+WIDTHS = (390, 601, 760, 761, 1024, 1100, 1101, 1280, 1440, 1680, 1920)
 SHOT_SIZES = ((1920, 1080), (1440, 900), (390, 844))
 TOUCH_PX = 48
 LABEL = "northwest-regional-weather-observations-and-forecast-data-feeds"  # 63 characters
@@ -168,7 +168,8 @@ class TalksToBrowserTests(TalksToBrowserCase):
             with self.subTest(width=width):
                 self.open((width, 900))
                 self.click(".tt-more")
-                self.click(".tt-didnt summary")
+                # The flagged local name opens Didn't connect on load.
+                self.assertIsNotNone(self.browser.find_element(By.CSS_SELECTOR, ".tt-didnt").get_attribute("open"))
                 self.check()
 
     def test_apps_list_marker_and_note(self):
@@ -217,8 +218,7 @@ class TalksToBrowserTests(TalksToBrowserCase):
                 self.assertLess(top[0], top[2], "the domain is off the bottom")
                 self.shot("more-closed", size)
                 self.click(".tt-more")
-                self.click(".tt-didnt summary")
-                time.sleep(0.3)  # let the chevron finish turning
+                time.sleep(0.3)
                 self.shot("didnt-open", size, at=".tt-didnt")
                 self.assertIn("was slowed down 12 times",
                               self.browser.find_element(By.CSS_SELECTOR, ".tt-foot").text)
@@ -261,7 +261,7 @@ class TalksToBrowserTests(TalksToBrowserCase):
         style = self.browser.execute_script(
             "var s=getComputedStyle(arguments[0]);return [s.textDecorationLine, s.color];", link)
         self.assertEqual(style[0], "none")
-        fine = ".tt-row .tt-fine:not(.done)"
+        fine = "#talks-to .tt-fine:not(.done)"
 
         def mark_one():
             before = len(self.browser.find_elements(By.CSS_SELECTOR, fine))
@@ -331,6 +331,67 @@ class TalksToBrowserTests(TalksToBrowserCase):
                     self.check()
                     self.assertIn("listed right now", self.browser.find_element(By.CSS_SELECTOR, "#talks-to").text)
                     self.shot("state-unavailable", size, at="#talks-to-h", card=True)
+
+    def test_flagged_local_name(self):
+        self.full()
+        for size in SHOT_SIZES:
+            with self.subTest(size=size):
+                self.open(size)
+                item = self.browser.find_element(By.CSS_SELECTOR, ".tt-dc.flag")
+                self.assertIn("Pointed to your local network", item.text)
+                self.assertTrue(self.browser.find_elements(By.CSS_SELECTOR, ".tt-didnt summary .flag-ic"))
+                self.check()
+                self.shot("flagged-didnt-connect", size, at=".tt-dc.flag")
+        size = SHOT_SIZES[0]
+        self.open(size)
+        before = self.browser.find_element(By.CSS_SELECTOR, "#tt-check-link").text
+        self.click(".tt-dc.flag .tt-fine")
+        WebDriverWait(self.browser, 10).until(EC.visibility_of_element_located((By.CSS_SELECTOR, "#tt-snack")))
+        self.assertIn("x.example.io marked as fine.", self.browser.find_element(By.CSS_SELECTOR, "#tt-snack").text)
+        self.assertTrue(self.browser.find_elements(By.CSS_SELECTOR, ".tt-dc.flag [data-tt-stamp].ok"))
+        self.shot("flagged-looks-fine", size, at=".tt-dc.flag")
+        self.click("#tt-undo button")
+        WebDriverWait(self.browser, 10).until(
+            lambda b: not b.find_elements(By.CSS_SELECTOR, ".tt-dc.flag [data-tt-stamp].ok"))
+        self.assertEqual(self.browser.find_element(By.CSS_SELECTOR, "#tt-check-link").text, before)
+
+    def test_card_top_spacing(self):
+        """The first thing under the heading sits 12 px below it, as the chips do."""
+        self.full()
+        cases = [("range", "#talks-to .tt-top", None)]
+        for name, first, step in cases:
+            self.open(SHOT_SIZES[0])
+            gap = self.browser.execute_script(
+                "var h=document.querySelector('#talks-to-h'),t=document.querySelector(arguments[0]),"
+                "n=t.querySelector('.ap-tabs');return [n.getBoundingClientRect().top-h.getBoundingClientRect().bottom,"
+                "t.getBoundingClientRect().bottom-n.getBoundingClientRect().bottom];", first)
+            self.assertAlmostEqual(gap[0], 12, delta=1, msg=f"{name}: {gap}")
+            self.assertAlmostEqual(gap[1], 12, delta=1, msg=f"{name}: {gap}")
+        EgressState.objects.filter(pk=1).update(reporting=False)
+        self.open(SHOT_SIZES[0])
+        gap = self.browser.execute_script(
+            "var h=document.querySelector('#talks-to-h'),n=h.nextElementSibling;"
+            "return n.getBoundingClientRect().top-h.getBoundingClientRect().bottom;")
+        self.assertAlmostEqual(gap, 12, delta=1)
+
+    def test_unsupported_state(self):
+        from broker import supervisor
+
+        from .base import gateway
+
+        with gateway(error=supervisor.NotFound("no such endpoint", 404)):
+            for size in SHOT_SIZES:
+                with self.subTest(size=size):
+                    self.open(size)
+                    self.check()
+                    text = self.browser.find_element(By.CSS_SELECTOR, "#talks-to").text
+                    self.assertIn("Connections can't be listed on this hub yet.", text)
+                    self.assertNotIn("Reload", text)
+                    gap = self.browser.execute_script(
+                        "var h=document.querySelector('#talks-to-h'),n=h.nextElementSibling;"
+                        "return n.getBoundingClientRect().top-h.getBoundingClientRect().bottom;")
+                    self.assertAlmostEqual(gap, 12, delta=1)
+                    self.shot("state-unsupported", size, at="#talks-to-h", card=True)
 
     def test_states(self):
         cases = (

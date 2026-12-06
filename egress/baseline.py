@@ -39,6 +39,12 @@ def url():
 def parse(data):
     """``{app_id: frozenset(domains)}`` from the file, or ValueError. Entries
     are canonicalised and grouped the way the hub groups what it sees."""
+    return {app: frozenset(psl.domain_of(h) for h in hosts) for app, hosts in parse_hosts(data).items()}
+
+
+def parse_hosts(data):
+    """``{app_id: frozenset(names)}``: the file's names, canonical but not
+    grouped (kept, so a new Public Suffix List can group them again)."""
     if not isinstance(data, dict) or data.get("v") != 1 or not isinstance(data.get("apps"), dict):
         raise ValueError("not a v1 baseline")
     out = {}
@@ -53,7 +59,7 @@ def parse(data):
             host = N.canonical_host(d) if isinstance(d, str) else None
             if host is None:
                 raise ValueError("bad domain")
-            group.add(psl.domain_of(host))
+            group.add(host)
         out[app_id] = frozenset(group)
     return out
 
@@ -94,11 +100,12 @@ def refresh(force=False, now=None):
         log.info("baseline not fetched: HTTP %s", resp.status_code)
         return _fetched(state, now, "failed")
     try:
-        parsed = parse(json.loads(resp.content))
+        hosts = parse_hosts(json.loads(resp.content))
     except ValueError:
         log.warning("baseline file is malformed; keeping the last copy")
         return _fetched(state, now, "failed")
-    apply(parsed, etag=resp.headers.get("etag", ""), now=now)
+    parsed = {app: frozenset(psl.domain_of(h) for h in names) for app, names in hosts.items()}
+    apply(parsed, etag=resp.headers.get("etag", ""), now=now, hosts=hosts)
     return "updated"
 
 
@@ -108,7 +115,7 @@ def _fetched(state, now, outcome):
 
 
 @transaction.atomic
-def apply(parsed, etag="", now=None):
+def apply(parsed, etag="", now=None, hosts=None):
     """Store ``parsed`` and settle each app's domains against it.
 
     - unseeded domains of a newly listed app: listed ones become ``catalog``;
@@ -118,11 +125,14 @@ def apply(parsed, etag="", now=None):
       notices are settled;
     - nothing else changes (a domain dropped from the list keeps its status).
     """
-    from . import notices
+    from . import notices, regroup
 
     now = now or timezone.now()
     state = EgressState.objects.select_for_update().get(pk=EgressState.get().pk)
-    state.baseline = {"etag": etag, "apps": {a: sorted(d) for a, d in parsed.items()}}
+    regroup.ensure(state)  # the stored domains first, so both sides use the same list
+    hosts = parsed if hosts is None else hosts
+    state.baseline = {"etag": etag, "apps": {a: sorted(d) for a, d in parsed.items()},
+                      "hosts": {a: sorted(h) for a, h in hosts.items()}, "psl": regroup.list_sha()}
     state.baseline_fetched = now
     state.save(update_fields=["baseline", "baseline_fetched"])
     for app_id, listed in parsed.items():

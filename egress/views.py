@@ -43,13 +43,19 @@ def _known(app_id):
 @staff_page
 @require_POST
 def fine(request, app_id):
-    domain = request.POST.get("domain", "")[:253]
+    """Looks fine for a domain row, or (``local=1`` with ``host``) for a name
+    that pointed to the local network: that acknowledges only its own notice."""
+    local = request.POST.get("local") == "1"
+    domain = request.POST.get("host" if local else "domain", "")[:253]
     if not _known(app_id) or not domain:
         if wants_json(request):
             return _json(False, 404, message=NOT_SAVED.format(domain=domain or "This name"))
         messages.error(request, NOT_SAVED.format(domain=domain or "This name"))
         return _back(app_id)
-    token = notices.looks_fine(app_id, domain, request.user)
+    if local:
+        token = notices.looks_fine_local(app_id, domain, request.user)
+    else:
+        token = notices.looks_fine(app_id, domain, request.user)
     if wants_json(request):
         if token is None:
             return _json(False, 409, message=NOT_SAVED.format(domain=domain))
@@ -74,7 +80,7 @@ def undo(request, app_id):
 
 
 REPORTS_ON = "Connection reports are on."
-REPORTS_OFF = "Connection reports are off. What was kept stays for 90 days."
+REPORTS_OFF = "Connection reports are off. What's already listed stays for 90 days."
 
 
 @staff_page

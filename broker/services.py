@@ -1054,7 +1054,10 @@ def _uninstall(app_id, record, purge):
     if purge:
         from egress import jobs as egress_jobs
 
-        try:  # the tombstone first: once it's written, the report's delete is retried until done
+        # The request first: once it's written, the report's delete is owed. It
+        # deletes nothing until the uninstall is confirmed, and then only what
+        # came before the confirmation (see egress.jobs).
+        try:
             egress_jobs.mark_purge(app_id)
         except Exception as exc:  # noqa: BLE001 - the database being unreachable
             raise ServiceError(f"couldn't clear its connection report ({type(exc).__name__}); "
@@ -1063,10 +1066,19 @@ def _uninstall(app_id, record, purge):
         result = _uninstall_app(app_id, record, purge, result)
     except BaseException:
         if purge:  # not uninstalled: its report stays as it was
-            egress_jobs.unmark_purge(app_id)
+            try:
+                egress_jobs.unmark_purge(app_id)
+            except Exception:  # noqa: BLE001 - the waker settles it from the app's state
+                log.warning("couldn't withdraw a connection report clear; the hub settles it later")
         raise
     if purge:
-        egress_jobs.run_purge(app_id)  # a failure is retried by the waker (the tombstone stays)
+        done = False
+        try:
+            if egress_jobs.confirm_if_gone(app_id):
+                done = egress_jobs.run_purge(app_id)
+        except Exception:  # noqa: BLE001 - the waker confirms and retries it
+            log.warning("couldn't clear an uninstalled app's connection report yet; the hub retries")
+        result["report_pending"] = not done
     return result
 
 

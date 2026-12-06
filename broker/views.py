@@ -60,12 +60,14 @@ def rpc(request, op):
         return gateway_ops.dispatch(request, op, token, _audit)
     if request.method != "POST":
         return _error("invalid", "POST only", 405)
+    # Refusals before the op is known to exist audit a fixed name, never the caller's path.
+    op_name = op if op in ops.OPS else "(unknown)"
     if gateway_ops.is_gateway_token(token):
-        _audit(gateway_ops.AUDIT_NAME, op, False, "gateway token on an app op")
+        _audit(gateway_ops.AUDIT_NAME, op_name, False, "gateway token on an app op")
         return _error("forbidden", "unknown or disabled app token", 403)
     install = authenticate(token)
     if install is None:
-        _audit("?", op, False, "bad token")
+        _audit("?", op_name, False, "bad token")
         return _error("forbidden", "unknown or disabled app token", 403)
     lifecycle.seen(install)
     fn = ops.OPS.get(op)

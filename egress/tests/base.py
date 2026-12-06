@@ -38,9 +38,10 @@ def gateway(answer=None, error=None):
 
 
 def row(host="api.example.net", app="weather", **over):
+    # A global address: the hub, like the gateway, refuses an ok row whose peer isn't one.
     now = int(time.time())
     r = {"hour": now // 3600, "app": app, "install": "0123456789abcdef", "version": "1.0.0", "digest": DIGEST,
-         "kind": "connect", "host": host, "sni": host, "port": 443, "outcome": "ok", "addrs": ["203.0.113.7"],
+         "kind": "connect", "host": host, "sni": host, "port": 443, "outcome": "ok", "addrs": ["93.184.215.14"],
          "conns": 3, "up": 2100, "down": 48000, "first": now - 30, "last": now - 5, "mismatch": False, "ech": False}
     r.update(over)
     return r

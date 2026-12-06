@@ -1002,9 +1002,13 @@ def manage_uninstall(request, app_id):
         messages.error(request, text)
         return _back(app_id)
     purged = isinstance(result, dict) and bool(result.get("purged_data"))
+    report_pending = isinstance(result, dict) and bool(result.get("report_pending"))
     # Data that stayed is pointed at Leftover data only when that card lists it now.
     leftover = not purged and services.leftover_row(app_id) is not None
-    if purge and not purged:
+    if purge and purged and report_pending:
+        # Its data went, but its connection list is still being cleared: don't say it's all done.
+        messages.success(request, REPORT_PENDING)
+    elif purge and not purged:
         # Uninstalled, but the data asked to go with it is still on the hub: say so.
         text = f"{_app_name(record)} was uninstalled, but its data couldn\u2019t be deleted, so it\u2019s still on the hub."
         messages.warning(request, format_html("{} You can delete it under {}.", text, _leftover_link())
@@ -1014,8 +1018,12 @@ def manage_uninstall(request, app_id):
     else:
         messages.success(request, "Uninstalled.")
     if as_json:
-        return JsonResponse({"ok": True, "purged_data": purged, "next": reverse("hub_settings_apps")})
+        return JsonResponse({"ok": True, "purged_data": purged, "report_pending": report_pending,
+                             "next": reverse("hub_settings_apps")})
     return redirect("hub_settings_apps")
+
+
+REPORT_PENDING = "Uninstalled. Its connection list is still being cleared; the hub finishes this by itself."
 
 
 BULK_UNREACHABLE = "Not updated: the hub can't reach its app manager right now. Your apps are unchanged."

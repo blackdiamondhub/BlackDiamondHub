@@ -213,6 +213,10 @@ document.addEventListener('DOMContentLoaded', function () {
                         return showThenGo({ label: 'Uninstalled', sub: 'Its data is still on the hub', reset: 0 }, d.next);
                     }
                     if (purge && d.purged_data !== true) return dataUnknown(d.next);
+                    if (purge && d.report_pending) {
+                        // Its data went; its connection list is still being cleared (the hub finishes it).
+                        return showThenGo({ label: 'Uninstalled', sub: 'Its connection list is still being cleared', reset: 0 }, d.next);
+                    }
                     return go(d.next);
                 }
                 if (d && d.ok === false) {  // the hub said no: the box is back with the button

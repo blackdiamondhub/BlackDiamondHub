@@ -24,8 +24,18 @@ NEW_DOMAIN, MISMATCH, DNS_LEAK, LOCAL_NAME = "new_domain", "mismatch", "dns_leak
 # EgressPushBatch.state
 GATHERING, SENDING, SENT, FAILED, AMBIGUOUS = "gathering", "sending", "sent", "failed", "ambiguous"
 
-# GatewayGap.kind
-GAP_LOST, GAP_RESTART, GAP_OVERFLOW = "lost", "restart", "overflow"
+# GatewayGap.kind. Each is its own count, never added to another:
+# - lost: rows the gateway couldn't deliver (or the hub couldn't take: out of the 8-day window);
+# - restart: the gateway restarted (a few connections around then may be missing);
+# - spill: the gateway's own table was full while the hub was away (counted, not named);
+# - overflow: the gateway's table overflowed (counted, not named);
+# - folded: the hub folded a row into the app's (other) row at its cap;
+# - dropped: past even (other)'s cap, the hub kept only this count;
+# - rejected: a row the hub refused on its own (a connection reported as made to a non-public address).
+GAP_LOST, GAP_RESTART, GAP_SPILL, GAP_OVERFLOW = "lost", "restart", "spill", "overflow"
+GAP_FOLDED, GAP_DROPPED, GAP_REJECTED = "folded", "dropped", "rejected"
+# Kinds the card sums up as "counted but not listed by name" (the spill has its own line).
+GAPS_UNLISTED = (GAP_OVERFLOW, GAP_FOLDED, GAP_DROPPED)
 
 
 class GatewayReport(models.Model):
@@ -115,6 +125,8 @@ class EgressDomain(models.Model):
     last_seen = models.DateTimeField()
     reviewed_by = models.CharField(max_length=150, blank=True)
     reviewed_at = models.DateTimeField(null=True, blank=True)
+    # The Looks fine (``EgressAction.nonce``) that set the current review: its Undo acts only while this matches.
+    review_rev = models.CharField(max_length=32, blank=True)
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["app_id", "domain"], name="egress_domain_key")]
@@ -128,6 +140,7 @@ class EgressMismatchClear(models.Model):
     sni = models.CharField(max_length=253, blank=True)
     cleared_by = models.CharField(max_length=150, blank=True)
     cleared_at = models.DateTimeField()
+    rev = models.CharField(max_length=32, blank=True)  # the Looks fine that made it
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["app_id", "host", "sni"], name="egress_clear_key")]
@@ -166,6 +179,7 @@ class EgressNotice(models.Model):
     created = models.DateTimeField(db_index=True)
     acked_by = models.CharField(max_length=150, blank=True)
     acked_at = models.DateTimeField(null=True, blank=True)
+    ack_rev = models.CharField(max_length=32, blank=True)  # the Looks fine that acknowledged it
     batch = models.ForeignKey(EgressPushBatch, null=True, blank=True, on_delete=models.SET_NULL,
                               related_name="notices")
 
@@ -180,6 +194,8 @@ class EgressState(models.Model):
     dns_checked = models.DateTimeField(null=True, blank=True)
     baseline = models.JSONField(default=dict)
     baseline_fetched = models.DateTimeField(null=True, blank=True)
+    # The sha256 of the Public Suffix List the stored domains were grouped with (see ``egress.regroup``).
+    psl_sha = models.CharField(max_length=64, blank=True)
 
     @classmethod
     def get(cls):
@@ -195,13 +211,24 @@ class EgressState(models.Model):
 
 
 class EgressPurge(models.Model):
-    """An uninstall with "delete data": the app's report goes, and rows from
-    before ``purged_at`` that arrive later (still in the gateway's buffer, or
-    resent) are dropped. ``done`` once the delete has gone through; the waker
-    retries it until then. Kept 90 days."""
+    """An uninstall with "delete data" (see ``egress.jobs``).
+
+    - ``requested``: an uninstall asked for it and hasn't confirmed yet (None
+      once it has, or once it turned out not to have happened);
+    - ``purged_at``: the cutoff, set only once the uninstall is confirmed: the
+      app's rows, notices and new domains from before it go, and rows from
+      before it that arrive later (still in the gateway's buffer, or resent)
+      are dropped. A reinstall's rows come after it and stay (``install_pk``
+      tells a reinstall from the install the request was about);
+    - ``done`` once the delete has gone through; the waker retries it until then.
+
+    Kept 90 days after the cutoff, and the hub's decisions (Looks fine,
+    cleared pairs) for the app are kept as long."""
 
     app_id = models.CharField(max_length=64, unique=True)
-    purged_at = models.DateTimeField()
+    requested = models.DateTimeField(null=True, blank=True)
+    install_pk = models.IntegerField(null=True, blank=True)  # the AppInstall row being uninstalled
+    purged_at = models.DateTimeField(null=True, blank=True)
     done = models.BooleanField(default=False)
     attempts = models.IntegerField(default=0)
 
