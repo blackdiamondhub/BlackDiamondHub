@@ -20,6 +20,7 @@ from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
+from tests.phone_layout import TURNS_IN_PLACE
 from tests.selenium_helpers import SeleniumTestCase, login_via_browser, shown_toast, wait_for_paint
 
 from . import test_home_edit_ui as home_ui
@@ -132,19 +133,43 @@ new MutationObserver(function () {
 """
 
 # A hold button's label or second line that is cut: overflowing its own box ("…") or running
-# out of the button. The page-wide version is phone_layout.js's `cut`.
-HOLD_TEXT_CUT = """
+# out of the button. The page-wide version is phone_layout.js's `cut`, and this shares its
+# rule for a text-free box turning in place (the pending spinner, #528): its holdTurns() and
+# putTurnsBack(), put back also when measuring throws.
+HOLD_TEXT_CUT = TURNS_IN_PLACE + """
 const b = arguments[0], bb = b.getBoundingClientRect(), out = [], range = document.createRange();
 b.querySelectorAll('.lbl, .sub').forEach(function (s) {
     if (!/\\S/.test(s.textContent)) return;
-    if (s.scrollWidth > s.clientWidth + 1 || s.scrollHeight > s.clientHeight + 1) { out.push(s.className + ' overflows'); return; }
-    range.selectNodeContents(s);
-    [...range.getClientRects()].forEach(function (r) {
-        if (r.width >= 1 && (r.left < bb.left - 1 || r.right > bb.right + 1 || r.top < bb.top - 1 || r.bottom > bb.bottom + 1))
-            out.push(s.className + ' runs out of the button');
-    });
+    const held = [];
+    try {
+        holdTurns(s, held);
+        if (s.scrollWidth > s.clientWidth + 1 || s.scrollHeight > s.clientHeight + 1) { out.push(s.className + ' overflows'); return; }
+        range.selectNodeContents(s);
+        [...range.getClientRects()].forEach(function (r) {
+            if (r.width >= 1 && (r.left < bb.left - 1 || r.right > bb.right + 1 || r.top < bb.top - 1 || r.bottom > bb.bottom + 1))
+                out.push(s.className + ' runs out of the button');
+        });
+    } finally {
+        putTurnsBack(held);
+    }
 });
 return out;
+"""
+
+# Holds the pending spinner's turn (bdh-hold-spin, 0.9 s a turn) an eighth of the way in, 45
+# degrees: the angle whose turned box sticks out the most, so a check that mistakes the turning
+# icon for cut text fails every run, not only when a slow CPU happens to measure mid-turn
+# (#528). Returns how many spinner animations it found and the icon's computed transform, so
+# the test can tell it really turned it.
+TURN_SPINNER = """
+const ico = arguments[0].querySelector('.lbl .bdh-hold-ico-pending');
+if (!ico) return {found: 0, transform: null};
+const spins = ico.getAnimations().filter(a => a.animationName === 'bdh-hold-spin');
+spins.forEach(function (a) {
+    a.pause();
+    a.currentTime = a.effect.getComputedTiming().duration / 8;
+});
+return {found: spins.length, transform: getComputedStyle(ico).transform};
 """
 
 # Pages whose hold can be shown under the home screen's night theme.
@@ -808,6 +833,14 @@ class HoldCancelTests(SeleniumTestCase):
             self.touch("touchCancel")
             self.wait_state(btn, "idle", timeout=3)
             self.js("bdh.hold.state(arguments[0], 'pending')", btn)
+            # The spinner mid-turn, every run (#528): it must be there and really turned 45 degrees.
+            turn = self.js(TURN_SPINNER, btn)
+            self.assertEqual(turn["found"], 1, f"pending spinner animation: {turn}")
+            self.assertTrue(turn["transform"].startswith("matrix("), f"spinner not turned: {turn}")
+            m = [float(v) for v in turn["transform"][len("matrix("):-1].split(",")]
+            self.assertEqual(len(m), 6, f"spinner not turned: {turn}")
+            for got, want in zip(m, (0.7071, 0.7071, -0.7071, 0.7071, 0, 0)):
+                self.assertAlmostEqual(got, want, delta=0.01, msg=f"spinner not at 45 degrees: {turn}")
             yield "pending"
             for state, spec in results:
                 self.js("bdh.hold.state(arguments[0], arguments[1], arguments[2])", btn, state, spec)
