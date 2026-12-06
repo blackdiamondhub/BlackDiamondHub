@@ -2,7 +2,6 @@
 from datetime import timezone as dt_timezone
 from unittest.mock import patch
 
-from bdh_sdk import appliances as ap
 from django.contrib.auth import get_user_model
 from django.test import tag
 from django.urls import reverse
@@ -15,7 +14,7 @@ from appliances.models import Binding
 from broker.models import AppInstall
 from tests.selenium_helpers import SeleniumTestCase, login_via_browser
 
-from .base import SPEC, TYPE, approved_mapping
+from .base import TYPE, approved_mapping, supervisor_runs_admitted
 
 IMAGE = "ghcr.io/blackdiamondhub/x@sha256:" + "a" * 64
 
@@ -33,8 +32,11 @@ def connector(app_id, name):
 
 @tag("selenium")
 class ConnectorsUITests(SeleniumTestCase):
+    databases = {"default", "history"}  # Connect takes the history fence
+
     def setUp(self):
         super().setUp()
+        supervisor_runs_admitted(self)  # the connectors run what the hub admitted; mapping answers SPEC
         get_user_model().objects.create_user("testuser", password="testpassword", is_staff=True)
         self.econet = connector("econet", "EcoNet")
         self.heater = bindings.create_appliance("heater", self.econet, TYPE, "Water heater")
@@ -43,7 +45,6 @@ class ConnectorsUITests(SeleniumTestCase):
                                       "rheem": {"name": "Rheem Water Heater", "versions": []}}}
         for name, kwargs in (("broker.catalog.snapshot", {"return_value": data}),
                              ("hub_settings.apps_views._catalog", {"return_value": None}),
-                             ("appliances.connector.mapping", {"return_value": ap.MappingSpec.from_dict(SPEC)}),
                              ("appliances.worker.nudge", {"return_value": None}),
                              ("appliances.outbox.site_tz", {"return_value": dt_timezone.utc})):
             patcher = patch(name, **kwargs)
