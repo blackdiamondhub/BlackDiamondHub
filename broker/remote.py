@@ -38,6 +38,9 @@ HOT_MANIFEST_TIMEOUT = 2.0
 MANIFEST_RETRY = 60.0
 # How often to retry while an app's manifest is missing or an old version's.
 STALE_RETRY = 10.0
+# ... and while that app is stopped (each retry only asks the supervisor; the
+# app is never woken for it). Seeing the app up resets it (app_running).
+STOPPED_RETRY = 60.0
 HOOK_TIMEOUT = (2.0, 5.5)
 REMOTE_HOOKS = ("status", "shortcuts", "run_shortcut", "run_action", "stay", "card", "tools", "run_tool",
                 "occupancy", "occupancy_status")
@@ -66,6 +69,14 @@ class Stale(RemoteError):
 class Unverified(RemoteError):
     """The manifest couldn't be tied to the image running now (the supervisor
     couldn't say, or the image changed during the fetch); nothing was written."""
+
+
+class Stopped(RemoteError):
+    """The app is stopped and the call may not wake it (from :func:`fetch_manifest`)."""
+
+
+class _NotRunning(requests.ConnectionError):
+    """:func:`_ready`: the supervisor says the app is stopped and it may not wake."""
 
 
 class Held(RemoteError):
@@ -313,7 +324,7 @@ def _ready(install, wake):
     if running is True:
         lifecycle.seen(install)
     elif running is False and (not wake or not _wake(install)):
-        raise requests.ConnectionError(f"{install.app_id} is stopped")
+        raise _NotRunning(f"{install.app_id} is stopped")
 
 
 def _wake(install):
@@ -439,6 +450,8 @@ def fetch_manifest(install, timeout=MANIFEST_TIMEOUT, wake=True, attempt=None):
     before = running_image(install)
     try:
         resp = signed_request(install, "GET", "/_bdh/manifest", timeout=timeout, wake=wake)
+    except _NotRunning as exc:
+        raise Stopped(f"{install.app_id} manifest: {exc}") from exc
     except requests.RequestException as exc:
         raise RemoteError(f"{install.app_id} manifest: {exc}") from exc
     if resp.status_code != 200:
@@ -873,7 +886,21 @@ _lock = threading.Lock()
 _specs = None
 _installs = {}
 _last_attempt = {}
+# Apps whose stale manifest couldn't be fetched because they are stopped: told
+# once (INFO), then retried quietly every STOPPED_RETRY until they run (#525).
+_stopped = set()
 _signature = None
+
+
+def app_running(app_id):
+    """The hub just saw ``app_id`` up: if its manifest waited for that, fetch
+    it on the next load instead of after :data:`STOPPED_RETRY`."""
+    global _specs
+    with _lock:
+        if app_id in _stopped:
+            _stopped.discard(app_id)
+            _last_attempt.pop(app_id, None)
+            _specs = None  # reload now, not when the cached specs expire
 
 
 def installs_changed(instance=None, signal=None, **_kwargs):
@@ -888,6 +915,10 @@ def installs_changed(instance=None, signal=None, **_kwargs):
         _specs = None
         _installs.clear()
         _last_attempt.clear()
+        if instance is None:
+            _stopped.clear()
+        else:
+            _stopped.discard(instance.app_id)
     guest_access.invalidate()
     if instance is not None and signal is post_delete:
         events_bridge.forget(instance.app_id)
@@ -917,7 +948,9 @@ def _load(local_ids):
         installs[install.app_id] = install
         if not install.manifest_current and install.upstream:
             now = time.monotonic()
-            if now - _last_attempt.get(install.app_id, -STALE_RETRY) >= STALE_RETRY:
+            stopped = install.app_id in _stopped
+            every = STOPPED_RETRY if stopped else STALE_RETRY
+            if now - _last_attempt.get(install.app_id, -every) >= every:
                 _last_attempt[install.app_id] = now
                 try:
                     fetch_manifest(install, timeout=HOT_MANIFEST_TIMEOUT, wake=False)
@@ -925,11 +958,24 @@ def _load(local_ids):
                     # Another fetch won: build from what it wrote, not this copy.
                     log.info("%s", exc)
                     install.refresh_from_db()
+                    _stopped.discard(install.app_id)
+                except Stopped as exc:
+                    # Not woken for it: say so once, then retry quietly until it runs.
+                    if stopped:
+                        log.debug("%s", exc)
+                    else:
+                        _stopped.add(install.app_id)
+                        log.info("%s: stopped; its manifest is fetched once it runs again", install.app_id)
                 except RemoteError as exc:
+                    _stopped.discard(install.app_id)
                     log.warning("%s", exc)
+                else:
+                    _stopped.discard(install.app_id)
         manifest = install.manifest
         if not install.manifest_current:
             missing = True
+        else:
+            _stopped.discard(install.app_id)
         if manifest is None:
             continue
         try:

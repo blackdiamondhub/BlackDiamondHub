@@ -102,6 +102,7 @@ def _verify_later(app_id):
     from . import remote
 
     try:
+        remote.app_running(app_id)
         remote.verify_later(app_id)
     except Exception:
         log.exception("%s: couldn't queue the guest check", app_id)
