@@ -741,6 +741,72 @@ class StoppedStaleManifestTests(TestCase):
     async def aactivity(self, app_id):
         return {"running": self.running}
 
+    # --- second review of #525 ---
+
+    def test_an_older_stopped_answer_does_not_override_a_newer_try(self):
+        """Try A finds it stopped, but before A records that, try B (claimed
+        after A's retry interval) fails another way. B is newer: A's older
+        answer must not start the minute's backoff or log the stop."""
+        real_ready, tries = remote._ready, []
+
+        def ready(install, wake):
+            tries.append(self.now)
+            if len(tries) == 1:
+                try:
+                    return real_ready(install, wake)
+                except remote._NotRunning:
+                    self.now += remote.STALE_RETRY + 1
+                    remote._load(set())  # B, finishing first
+                    raise
+            raise requests.ConnectionError("no answer")  # a stop that isn't confirmed
+
+        with mock.patch("broker.remote._ready", side_effect=ready), \
+                self.assertLogs("broker.remote", level="DEBUG") as logs:
+            remote._load(set())
+            self.assertEqual(len(tries), 2)
+            self.now += remote.STALE_RETRY + 1  # B's normal retry, not A's minute
+            remote._load(set())
+        self.assertEqual(len(tries), 3)
+        told = [r for r in self.records(logs) if r.levelno == logging.INFO and "stopped;" in r.getMessage()]
+        self.assertEqual(told, [])
+
+    def test_an_unconfirmed_stop_goes_back_to_the_normal_retry(self):
+        real_ready, tries = remote._ready, []
+
+        def ready(install, wake):
+            tries.append(self.now)
+            if len(tries) == 1:
+                return real_ready(install, wake)  # a confirmed stop
+            raise requests.ConnectionError("no answer")  # can't tell any more
+
+        with mock.patch("broker.remote._ready", side_effect=ready), \
+                self.assertLogs("broker.remote", level="WARNING") as logs:
+            remote._load(set())
+            self.now += remote.STOPPED_RETRY + 1
+            remote._load(set())  # unconfirmed: warns
+            self.now += remote.STALE_RETRY + 1
+            remote._load(set())  # retried at the normal interval, warns again
+        self.assertEqual(len(tries), 3)
+        self.assertEqual(len(self.records(logs)), 2)
+
+    def test_a_load_thrown_away_meanwhile_gates_outside_the_lock(self):
+        """Gating may ask the supervisor: never while holding the lock an
+        event-loop callback (``app_running``) also takes."""
+        real_gate, held = remote._gate, []
+
+        def gate(specs, installs):
+            held.append(remote._lock.locked())
+            return real_gate(specs, installs)
+
+        def get_app(app_id):
+            remote.installs_changed()
+            return self.view()
+
+        with mock.patch("broker.remote._gate", side_effect=gate), \
+                mock.patch("broker.supervisor.get_app", side_effect=get_app):
+            remote.remote_specs()
+        self.assertEqual(held, [False])
+
 
 class OriginTests(TestCase):
     def test_origins(self):

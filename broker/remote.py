@@ -899,11 +899,12 @@ _gens = itertools.count(1)
 class _Retry:
     """Per app, while its manifest isn't current: when to try again, and
     whether the last try found it stopped (told once at INFO, then retried
-    quietly every STOPPED_RETRY until it runs, #525). ``gen`` changes when a
-    newer observation (it's up) supersedes a try in flight."""
+    quietly every STOPPED_RETRY until it runs, #525). ``gen`` is the newest
+    claim or sighting: only the newest claim's outcome counts, so an older
+    try still in flight never overrides it. Changed only under ``_lock``."""
     next_at: float = 0.0
     stopped: bool = False
-    gen: int = field(default_factory=lambda: next(_gens))
+    gen: int = 0
 
 
 _retries = {}
@@ -938,18 +939,21 @@ def _reserve(app_id, now):
         if now < state.next_at:
             return None
         state.next_at = now + (STOPPED_RETRY if state.stopped else STALE_RETRY)
+        state.gen = next(_gens)  # its own: any older try still in flight is out of date
         return state.gen
 
 
 def _settle(app_id, gen, stopped, now):
-    """Record a try's outcome unless something newer superseded it; True
-    when this is the try that first found the app stopped (log it)."""
+    """Record the outcome of the try claimed at ``now`` unless a newer claim
+    or sighting superseded it; True when this is the try that first found
+    the app stopped (log it)."""
     with _lock:
         state = _retries.get(app_id)
         if state is None or state.gen != gen:
             return False
         if not stopped:
             state.stopped = False
+            state.next_at = now + STALE_RETRY  # back to the normal retry
             return False
         if state.stopped:
             return False
@@ -1069,14 +1073,13 @@ def remote_specs(local_ids=()):
         log.debug("remote specs unavailable: %s", exc)
         return _gate(cached[0], cached[1]) if cached else ()
     with _lock:
-        if _specs_gen != gen:
-            # Thrown away while this load ran: serve it, but don't cache it.
-            return _gate(specs, installs)
-        _specs = (specs, installs, missing, time.monotonic())
-        _signature = signature
-        _installs.clear()
-        _installs.update(installs)
-    return _gate(specs, installs)
+        # Thrown away while this load ran: serve it, but don't cache it.
+        if _specs_gen == gen:
+            _specs = (specs, installs, missing, time.monotonic())
+            _signature = signature
+            _installs.clear()
+            _installs.update(installs)
+    return _gate(specs, installs)  # may ask the supervisor: never under the lock
 
 
 def reload_if_changed():
