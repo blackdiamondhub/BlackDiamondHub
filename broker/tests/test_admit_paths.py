@@ -264,8 +264,14 @@ class AdmitPathTests(RebuildTestCase):
         """Class test for restarts: every startup path (the worker's first tick with its reconcile and
         housekeeping, the connector coming up and its manifest being verified again, the admission retry)
         leaves an existing connector exactly as it was: same binding, no "no connector" audit, no
-        publisher note, no incident and no push."""
-        from appliances import worker
+        publisher note, no incident and no push. The weekly summary is the one send that doesn't depend
+        on a restart: it is due on Sunday evenings whatever happens, so its clock is pinned here (the test
+        must not pass or fail by the day it runs) and both sides are checked: out of its window a restart
+        sends nothing; in it the only send is that week's one summary, never a second for a restart."""
+        from datetime import datetime
+        from datetime import timezone as dt_timezone
+
+        from appliances import outbox, worker
         from appliances.models import Delivery, Incident
         from appliances.tests.base import approved_mapping
 
@@ -282,19 +288,28 @@ class AdmitPathTests(RebuildTestCase):
             def stuck(self):
                 return False
 
+        def restart_twice(summary_at):
+            real = outbox.weekly_summary
+            for _ in range(2):  # the hub restarts twice in a row
+                manager = worker.Manager(runner=Idle)
+                with patch("django.db.close_old_connections"), \
+                        patch.object(outbox, "weekly_summary", lambda now: real(summary_at)):
+                    manager.once()
+                    manager.housekeeping(force=True)
+                self.rebuilt_and_refreshed(record, image=IMG_A)  # the connector came up on the same image
+                bindings.admit_due()
+                bindings.reconnect_due()
+
         self.publish_from("x/y", version("1.0.0", image=IMG_A))
         record = self.make()
         approved_mapping(self.heater)
         before = bindings.active(self.heater)
         audits = AuditEntry.objects.count()
-        for _ in range(2):  # the hub restarts twice in a row
-            manager = worker.Manager(runner=Idle)
-            with patch("django.db.close_old_connections"):  # the test's transaction stays open
-                manager.once()
-                manager.housekeeping(force=True)
-            self.rebuilt_and_refreshed(record, image=IMG_A)  # the connector came up on the same image
-            bindings.admit_due()
-            bindings.reconnect_due()
+        wednesday_noon = datetime(2026, 12, 2, 12, tzinfo=outbox.site_tz())
+        sunday_evening = datetime(2026, 12, 6, outbox.SUMMARY_HOUR + 1, tzinfo=outbox.site_tz())
+        self.assertNotEqual(wednesday_noon.weekday(), outbox.SUMMARY_DAY)
+        self.assertEqual(sunday_evening.weekday(), outbox.SUMMARY_DAY)
+        restart_twice(wednesday_noon.astimezone(dt_timezone.utc))
         after = bindings.active(self.heater)
         self.assertIsNotNone(after)
         self.assertEqual(after.pk, before.pk)
@@ -305,3 +320,8 @@ class AdmitPathTests(RebuildTestCase):
         self.assertEqual(Incident.objects.count(), 0)
         self.assertEqual(Delivery.objects.count(), 0)
         self.assertNotEqual(Appliance.objects.get(pk=self.heater.pk).headline, bindings.NO_CONNECTOR)
+        # Sunday evening: the week's summary, once, and nothing else.
+        restart_twice(sunday_evening.astimezone(dt_timezone.utc))
+        self.assertEqual(list(Delivery.objects.values_list("reason", "incident")), [("summary", None)])
+        self.assertEqual(Incident.objects.count(), 0)
+        self.assertEqual(bindings.active(self.heater).pk, before.pk)
