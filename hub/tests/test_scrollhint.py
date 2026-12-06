@@ -14,8 +14,10 @@ window.hubScrollHint.refresh();
 """
 
 # hitControls(hint): the controls painted under a hint, found by hit-testing
-# points across its box (the hint itself takes no pointer events). This checks
-# what the browser paints, not the geometry scrollhint.js works from (#105).
+# points across its box (the hint itself takes no pointer events), every
+# layer at each down to the first opaque background, below which nothing is
+# painted. This checks what the browser paints, not the geometry
+# scrollhint.js works from (#105).
 HIT = """
 const HIT_CONTROL = 'a[href], button, summary, input, select, textarea, label, audio[controls], '
     + 'video[controls], [role=button], [role=link], [role=switch], [role=checkbox], '
@@ -24,8 +26,13 @@ const hitControls = (hint) => {
     const h = hint.getBoundingClientRect(), out = [];
     for (let x = h.left + 2; x < h.right; x += 12) for (let y = h.top + 2; y < h.bottom; y += 8) {
         if (x >= innerWidth || y >= innerHeight) continue;
-        const e = document.elementFromPoint(x, y), c = e && e.closest(HIT_CONTROL);
-        if (c && !out.includes(c)) out.push(c);
+        // Every layer under the point, not only the topmost (#105 review).
+        for (const e of document.elementsFromPoint(x, y)) {
+            const c = e.closest(HIT_CONTROL);
+            if (c && !out.includes(c)) out.push(c);
+            const bg = (getComputedStyle(e).backgroundColor.match(/[\\d.]+/g) || []).map(Number);
+            if (bg.length === 3 || (bg.length === 4 && bg[3] === 1)) break;
+        }
     }
     return out.map(c => c.id || c.getAttribute('aria-label') || c.textContent.trim() || c.tagName);
 };
@@ -342,6 +349,25 @@ box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;
             "the button is painted outside its wrapper")
         self.assert_page_chevron_avoids(show=False)
 
+    def test_a_query_container_wrapper_does_not_hold_a_fixed_control(self):
+        # container-type is not a containing block for fixed boxes (unlike
+        # transform, filter, contain: paint...): the button still escapes the
+        # clipping wrapper and is painted, so it counts (#105 review).
+        b = self.browser
+        for kind in ("inline-size", "size"):
+            with self.subTest(container_type=kind):
+                b.get(f"{self.live_server_url}/accounts/login/")
+                wait_for_paint(b)
+                btn = ('<button class="sh-block" style="position:fixed;z-index:40;left:{};bottom:10px;'
+                       'width:120px;height:44px">{}</button>')
+                b.execute_script(self.PAGE, True, False,
+                    f'<div style="overflow:hidden;width:10px;height:10px;container-type:{kind}">'
+                    + btn.format("calc(50% - 420px)", "Left") + btn.format("calc(50% + 290px)", "Right") + '</div>')
+                self.assertEqual(b.execute_script(
+                    "return document.elementFromPoint(innerWidth / 2 + 350, innerHeight - 30).textContent"), "Right",
+                    "the button is painted outside its wrapper")
+                self.assert_page_chevron_avoids(show=False)
+
     def test_a_transformed_wrapper_does_clip_a_fixed_control(self):
         # The same wrapper with a transform holds the fixed button (it is
         # clipped away, not painted), so the chevron keeps its gutter.
@@ -419,7 +445,7 @@ box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;
     # cards (max 1460 px, 40 px side padding) on a full-width background,
     # cards across the full column, tiles in them, a short footer line.
     SNOW = """
-    const [pad, height] = arguments;
+    const [pad, height, toolbar] = arguments;
     const card = (body, flex) => `<div class="sh-card" style="flex:${flex || 1};min-width:0;background:#1c2633;`
         + `border:1px solid #2c3a4a;border-radius:16px;padding:24px">${body}</div>`;
     const icon = '<svg width="40" height="40" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="#7bf"/></svg>';
@@ -434,7 +460,13 @@ box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;
     wrap.id = 'sh-page';
     wrap.style.cssText = `position:absolute;z-index:30;top:62px;left:0;right:0;padding:14px ${pad}px 40px;`
         + 'background:#0b1520;color:#e8eef5;font:16px/1.5 Arial, sans-serif';
-    wrap.innerHTML = '<div style="max-width:1460px;margin:0 auto">'
+    // The SDK runtime's in-flow top toolbar (navbar_extras), its switch
+    // right-aligned 22 px from the edge, inside the right gutter.
+    const switches = ['°C · m', '°F · ft'].map(t => `<a href="#" style="display:inline-block;padding:6px 13px;`
+        + `border-radius:999px;background:#2a3544;color:#fff;text-decoration:none">${t}</a>`).join('');
+    wrap.innerHTML = (toolbar ? `<div class="sh-toolbar" style="display:flex;justify-content:flex-end;`
+            + `margin:-14px -${pad}px 14px;padding:6px 22px">${switches}</div>` : '')
+        + '<div style="max-width:1460px;margin:0 auto">'
         + row(card(line('TODAY') + line('Cloudy with sunny breaks developing this afternoon.')
               + `<div style="height:${height}px"></div>` + line('2°C village high · -4°C alpine high'), 1.4)
               + card(line('RIGHT NOW ON THE MOUNTAIN') + `<div style="height:${height}px"></div>` + line('Valley · 1,255 m')))
@@ -476,12 +508,12 @@ box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;
             hit: hitControls(hint)};
     """
 
-    def snow(self, width, height, pad=40, card=200, script=None):
+    def snow(self, width, height, pad=40, card=200, script=None, toolbar=False):
         b = self.browser
         b.set_window_size(width, height)
         b.get(f"{self.live_server_url}/accounts/login/")
         wait_for_paint(b)
-        b.execute_script(script or self.SNOW, pad, card)
+        b.execute_script(script or self.SNOW, pad, card, toolbar)
         self.frames(3)
 
     def snow_sweep(self, step=15):
@@ -529,6 +561,24 @@ box.style.cssText = 'position:fixed;z-index:50;left:100px;top:100px;width:600px;
                 for y, hint in self.snow_sweep():
                     if hint["on"] and hint["gutter"]:
                         self.assertGreaterEqual(hint["box"][0], hint["cardsRight"], (y, hint))
+                        xs.add(hint["x"])
+                self.assertEqual(len(xs), 1, xs)
+
+    def test_a_top_toolbar_does_not_push_the_chevron_left(self):
+        # #105 (ux): a switch in the right strip at the top of the page never
+        # scrolls into the chevron's band, so it doesn't decide the side: the
+        # chevron stays right of the cards, at one x, at every width.
+        for w, h in ((1280, 800), (1366, 768), (1440, 900), (1680, 1050), (1920, 1080)):
+            with self.subTest(width=w):
+                self.snow(w, h, toolbar=True)
+                self.assertGreater(self.browser.execute_script(
+                    "return document.querySelector('.sh-toolbar a:last-child').getBoundingClientRect().right"),
+                    w - 40, "the switch reaches into the right gutter")
+                xs = set()
+                for y, hint in self.snow_sweep():
+                    if hint["on"] and hint["gutter"]:
+                        self.assertGreaterEqual(hint["box"][0], hint["cardsRight"], (y, hint))
+                        self.assertEqual(hint["cards"], [], (y, hint))
                         xs.add(hint["x"])
                 self.assertEqual(len(xs), 1, xs)
 

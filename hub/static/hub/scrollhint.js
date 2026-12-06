@@ -126,6 +126,8 @@
 
     // What clipped() needs to know about an element: the box it clips its
     // contents to (or null), its position, and whether it contains fixed boxes.
+    // Only real containing-block triggers hold a fixed box; a query container
+    // (container-type) does not, so a fixed control escapes it (#105).
     function layout(a, memo) {
         var k = memo.get(a);
         if (k === undefined) {
@@ -136,8 +138,7 @@
                 pos: cs.position,
                 fixedHome: cs.transform !== 'none' || cs.perspective !== 'none' || cs.filter !== 'none'
                     || (!!cs.backdropFilter && cs.backdropFilter !== 'none') || /paint|layout|strict|content/.test(contain)
-                    || /transform|perspective|filter/.test(cs.willChange || '')
-                    || (!!cs.containerType && cs.containerType !== 'normal'),
+                    || /transform|perspective|filter/.test(cs.willChange || ''),
             };
             memo.set(a, k);
         }
@@ -162,6 +163,14 @@
         }
         c.width = c.right - c.left; c.height = c.bottom - c.top;
         return c.width > 0 && c.height > 0 ? c : null;
+    }
+
+    // True if n or an ancestor below scope is position:sticky (cached on n's layout).
+    function stuck(n, scope, memo) {
+        if (!n || n === scope || n === document.body) return false;
+        var k = layout(n, memo);
+        if (k.stuck === undefined) k.stuck = k.pos === 'sticky' || stuck(n.parentElement, scope, memo);
+        return k.stuck;
     }
 
     function visible(n) {
@@ -207,7 +216,7 @@
     // What lies in the band: content (text, controls, rows) and cards (boxes
     // with a background or border). Decorative art (decor() above) is neither.
     // Text is never art. With no band, everything in the scroller that scrolls
-    // with it (not fixed layers), for gutter().
+    // with it (not fixed layers), for gutter(), each marked if it is sticky.
     function contents(el, box) {
         var page = isPage(el), scope = page ? document.body : el;
         var memo = new Map(), art = new Map(), content = [], cards = [];
@@ -228,7 +237,9 @@
                 for (var i = 0; i < rs.length; i++) {
                     if (!seen(rs[i])) continue;
                     var c = clipped(n, rs[i], scope, memo);
-                    if (c && seen(c)) content.push(c);
+                    if (!c || !seen(c)) continue;
+                    if (!box) c.stuck = stuck(n.parentElement, scope, memo);
+                    content.push(c);
                 }
                 continue;
             }
@@ -237,6 +248,7 @@
             if (!visible(n)) continue;
             var cb = clipped(n, r, scope, memo);
             if (!cb || !seen(cb)) continue;
+            if (!box) cb.stuck = stuck(n, scope, memo);
             // Controls first: an icon-only button or summary is never art.
             if (inControl(n, scope)) { content.push(cb); continue; }
             if (decor(n, scope, page, art)) continue;
@@ -249,23 +261,32 @@
         return { content: content, cards: cards };
     }
 
-    // The scroller's gutter: the strip outside all its content and cards, the
-    // whole way down, on the right if it is at least MIN_GUTTER wide, else on
-    // the left. One side per page, so the chevron never changes side as the
-    // page scrolls, and a gap between pieces of content is never a gutter.
+    // The scroller's gutter: the strip outside all its content and cards that
+    // can scroll into the bottom band (h high), the whole way down, on the
+    // right if it is at least MIN_GUTTER wide, else on the left. One side per
+    // page, so the chevron never changes side as the page scrolls, and a gap
+    // between pieces of content is never a gutter. What never reaches the
+    // band (a toolbar or heading at the top, whose bottom is above the band at
+    // scrollTop 0; a sticky one where it is now) doesn't decide the side.
     // A box as wide as the scroller (a page background) has no edge to cross.
     // {x: centre, w: width} or null; kept until the next scan.
-    function gutter(el, left, right) {
+    function gutter(el, left, right, h) {
         var k = sides.get(el);
-        if (k && Math.abs(k.left - left) < 1 && Math.abs(k.right - right) < 1) return k.side;
+        if (k && Math.abs(k.left - left) < 1 && Math.abs(k.right - right) < 1 && k.h === h) return k.side;
+        // The page scroller is <html> (its scrollTop is the viewport's) or a
+        // scrolling <body>, whose own scrollTop is what moves.
+        var page = isPage(el), y = el.scrollTop;
+        var origin = page ? 0 : el.getBoundingClientRect().top + el.clientTop;
+        var band = (page ? window.innerHeight : el.clientHeight) - h;
+        var reach = function (r) { return r.bottom - origin + (r.stuck ? 0 : y) > band; };
         var found = contents(el, null), lo = Infinity, hi = -Infinity, side = null;
         found.content.forEach(function (r) {
-            if (r.right <= left || r.left >= right) return;
+            if (!reach(r) || r.right <= left || r.left >= right) return;
             lo = Math.min(lo, Math.max(r.left, left)); hi = Math.max(hi, Math.min(r.right, right));
         });
         if (hi > lo) {
             found.cards.forEach(function (r) {
-                if (r.right <= left || r.left >= right) return;
+                if (!reach(r) || r.right <= left || r.left >= right) return;
                 if (r.right < right - 1) hi = Math.max(hi, r.right);
                 if (r.left > left + 1) lo = Math.min(lo, r.left);
             });
@@ -279,7 +300,7 @@
                 side = { x: x, w: Math.min(GUTTER, 2 * Math.min(Math.abs(x - hi), Math.abs(x - lo), x - left, right - x)) };
             }
         }
-        sides.set(el, { left: left, right: right, side: side });
+        sides.set(el, { left: left, right: right, h: h, side: side });
         return side;
     }
 
@@ -294,7 +315,7 @@
     //   null                   nowhere: no hint
     function fit(el, left, right, top, bottom, h) {
         var box = { left: left, right: right, top: bottom - h, bottom: bottom };
-        var found = contents(el, box), side = gutter(el, left, right);
+        var found = contents(el, box), side = gutter(el, left, right, h);
         if (side) {
             var gl = side.x - side.w / 2, gr = side.x + side.w / 2;
             var apart = function (r) { return r.right <= gl || r.left >= gr; };
