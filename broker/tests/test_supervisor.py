@@ -77,6 +77,8 @@ class FakeSupervisor:
         # /apps/{id} waits on ``release`` while ``hang`` is set.
         self.hang = False
         self.release = threading.Event()
+        # Called with every request first (a test's own hang or fault).
+        self.before = None
 
     def view(self, app_id):
         rec = self.apps[app_id]
@@ -107,6 +109,8 @@ class FakeSupervisor:
 
     def __call__(self, request):
         self.requests.append(request)
+        if self.before is not None:
+            self.before(request)
         if request.headers.get("authorization") != "Bearer " + "t" * 64:
             return httpx.Response(401, json={"detail": "bad token"})
         path, method = request.url.path, request.method

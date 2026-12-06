@@ -11,7 +11,8 @@ printf 'png' > /tmp/hafix/config/www/bdh/apps/hello/x.png
 docker network create bdhnet >/dev/null 2>&1 || true
 docker run -d --name hatha --network bdhnet -v /tmp/hafix/config:/config -v /tmp/hafix/media:/media \
   ghcr.io/home-assistant/home-assistant:stable >/dev/null
-docker run --rm --network bdhnet -v /tmp/hafix:/f python:3.12-slim python /f/onboard.py http://hatha:8123 > /tmp/hafix/token
+# A long-lived token (30 days), minted inside the fixture's own container.
+docker exec -i hatha python - http://127.0.0.1:8123 < /tmp/hafix/onboard.py > /tmp/hafix/token
 # demo entities come up a little after onboarding
 sleep 20
 docker exec hatha python -c "import homeassistant.const as c; print('HA', c.__version__)"

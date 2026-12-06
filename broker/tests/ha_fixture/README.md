@@ -11,5 +11,7 @@ On builder.mi:
       python manage.py test broker.tests.test_ha_fixture   # from a container on bdhnet
     docker rm -f hatha
 
-The token is a 30-minute onboarding token; rerun `ha.sh` for a fresh HA and token.
+The token is a long-lived access token (30 days, minted over HA's websocket
+API), so a run of any length never 401s; the tests fail at once, naming the
+fixture, if it expires within 6 hours. Rerun `ha.sh` for a fresh HA and token.
 Without the two variables the tests are skipped.

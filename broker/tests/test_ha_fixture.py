@@ -119,6 +119,21 @@ def direct(method, path, **kw):
     return resp.json() if resp.content else None
 
 
+# A run of the whole suite takes minutes; the fixture token must outlive it.
+MIN_TOKEN_LIFE = 6 * 3600
+
+
+def token_life(token):
+    """Seconds until ``token`` (an HA JWT) expires; None when it carries no
+    expiry it can be read from."""
+    try:
+        body = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+        return float(claims["exp"]) - time.time()
+    except (IndexError, ValueError, KeyError, TypeError):
+        return None
+
+
 def state(eid):
     return direct("GET", f"/api/states/{eid}")
 
@@ -141,6 +156,16 @@ def speakers_registered():
 @tag("ha_fixture")
 @unittest.skipUnless(URL and TOKEN, "needs the isolated HA fixture (HA_FIXTURE_URL, HA_FIXTURE_TOKEN)")
 class RealHATests(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # A token that runs out mid-run makes every later test 401 (a flaky
+        # fixture): refuse one that expires within MIN_TOKEN_LIFE, up front.
+        left = token_life(TOKEN)
+        if left is not None and left < MIN_TOKEN_LIFE:
+            raise AssertionError(f"the HA fixture token expires in {int(left)} s; rerun ha.sh "
+                                 "(it mints a long-lived token)")
+
     def setUp(self):
         reset_broker()
         self.addCleanup(reset_broker)

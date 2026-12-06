@@ -11,6 +11,7 @@ container apps (and :class:`SupervisorDisabled` is raised if one is asked for).
 import logging
 import threading
 import time
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 
@@ -165,9 +166,43 @@ _NO_REPLY = (httpx.ReadTimeout, httpx.WriteTimeout, httpx.WriteError, httpx.Read
              httpx.RemoteProtocolError)
 
 
+# The broker's request path (a Home Assistant write's fence, a pending
+# swap's settlement): every supervisor ask the thread makes inside
+# ``within(deadline)`` (a capability probe, a lease's busy check, a status
+# read) is answered by that one deadline or fails as no reply. Only reads:
+# the request path never changes anything at the supervisor.
+_scope = threading.local()
+
+
+@contextmanager
+def within(deadline):
+    """Bound every supervisor ask this thread makes in the block by
+    ``deadline`` (monotonic). Nested scopes keep the earlier deadline."""
+    outer = getattr(_scope, "deadline", None)
+    _scope.deadline = deadline if outer is None else min(outer, deadline)
+    try:
+        yield
+    finally:
+        _scope.deadline = outer
+
+
+def scope_deadline():
+    """The deadline the current thread's supervisor asks must meet, or None."""
+    return getattr(_scope, "deadline", None)
+
+
 def request(method, path, *, json=None, params=None, timeout=TIMEOUT, text=False, with_status=False):
     """The reply's JSON (or text); with ``with_status``, ``(HTTP status, JSON)`` for a reply under 400."""
     _check()
+    deadline = scope_deadline()
+    if deadline is not None:
+        if method != "GET":
+            raise NotSent(f"{method} {path} isn't asked on the broker's request path")
+        if _in_outage():
+            raise SupervisorNoReply("the supervisor is down; not asked on the broker's request path")
+        resp = _bounded(path, deadline, params=params)
+        result = _result(resp, text)
+        return (resp.status_code, result) if with_status else result
     try:
         with _sync_client(timeout) as client:
             resp = client.request(method, path, json=json, params=params)
@@ -225,10 +260,15 @@ def _probe(fresh):
         return hit[1], hit[2]
     if not enabled():
         return UNKNOWN, {}
+    bounded = scope_deadline() is not None
+    if bounded and _in_outage():
+        return UNKNOWN, {}  # the request path doesn't ask a supervisor that's down
     try:
         body = healthz()
     except SupervisorError as exc:
         log.info("supervisor capabilities unknown: %s", exc)
+        if bounded and _outage(exc):
+            _start_outage()
         return UNKNOWN, {}
     if not isinstance(body, dict):
         return UNKNOWN, {}
@@ -295,8 +335,8 @@ def _fence_parts():
         return _fence[1], _fence[2]
 
 
-def _fetch(client, path, deadline):
-    with client.stream("GET", path) as resp:
+def _fetch(client, path, deadline, params=None):
+    with client.stream("GET", path, params=params) as resp:
         body = bytearray()
         for chunk in resp.iter_bytes():
             body += chunk
@@ -304,7 +344,7 @@ def _fetch(client, path, deadline):
                 raise SupervisorError("supervisor reply too big")
             if time.monotonic() > deadline:
                 raise SupervisorNoReply("no reply from the supervisor in time")
-    return _result(httpx.Response(resp.status_code, headers=resp.headers, content=bytes(body)))
+    return httpx.Response(resp.status_code, headers=resp.headers, content=bytes(body))
 
 
 def get_app_bounded(app_id, deadline=None):
@@ -313,12 +353,19 @@ def get_app_bounded(app_id, deadline=None):
     The caller never waits past the deadline: the request runs on a pooled
     worker and is abandoned (it ends by its own timeout) when it's late."""
     _check()
-    deadline = deadline if deadline is not None else time.monotonic() + FENCE_DEADLINE
+    if deadline is None:
+        deadline = scope_deadline() or time.monotonic() + FENCE_DEADLINE
+    return _result(_bounded(f"/apps/{app_id}", deadline))
+
+
+def _bounded(path, deadline, params=None):
+    """GET ``path`` on a pooled worker, its reply by ``deadline`` or a
+    :class:`SupervisorError` (the caller never waits past it)."""
     left = deadline - time.monotonic()
     if left <= 0:
         raise SupervisorNoReply("no time left to ask the supervisor")
     client, pool = _fence_parts()
-    future = pool.submit(_fetch, client, f"/apps/{app_id}", deadline)
+    future = pool.submit(_fetch, client, path, deadline, params)
     try:
         return future.result(timeout=left)
     except FutureTimeout as exc:
@@ -381,6 +428,17 @@ def running_view(app_id, fresh=True, deadline=None):
     if hit is not None and time.monotonic() - hit[0] < VIEW_STALE:
         return hit[1]
     return None
+
+
+def _in_outage():
+    with _fence_lock:
+        return bool(_outage_until) and time.monotonic() < _outage_until
+
+
+def _start_outage():
+    global _outage_until
+    with _fence_lock:
+        _outage_until = time.monotonic() + OUTAGE_BACKOFF
 
 
 def _answered():

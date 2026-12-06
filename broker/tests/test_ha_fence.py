@@ -15,8 +15,11 @@ from unittest import mock
 from django.db import connection
 from django.test import TestCase, TransactionTestCase
 
-from broker import ha_policy, services, supervisor, tokens
-from broker.models import AuditEntry, HaPolicyState, HaShadowCount
+from django.utils import timezone
+
+from broker import ha_policy, leases, services, supervisor, tokens
+from broker.models import AppLease, AuditEntry, HaPolicyState, HaShadowCount
+from broker.ratelimit import limiter
 from broker.tokens import token_for
 
 from .base import make_install, start_logging
@@ -537,3 +540,219 @@ class ModeTransitionTests(TransactionTestCase):
     def test_write_policy_reads_both_settings_at_once(self):
         ha_policy.set_legacy_accept(False, by="stefan")
         self.assertEqual(ha_policy.write_policy(), ("log", False))
+
+
+# --- 10. an inspected container's missing fingerprint promotes nothing -----------------------
+
+class NullFingerprintTests(BoundBase):
+    def test_a_running_matching_image_with_a_null_fingerprint_is_not_promoted(self):
+        self.publish(v("1.0.0", KITCHEN))
+        services.install("hello")
+        old = token_for(self.record())
+        self.publish(v("2.0.0", HALL), v("1.0.0", KITCHEN))
+        services.update_to("hello", approve=True)
+        new = token_for(self.record())
+        # Inspected: running, the pending version's image, but no token
+        # fingerprint (the supervisor's record still names the new token).
+        self.sup.container_token = ""
+        view = supervisor.get_app("hello")
+        self.assertIs(view["running"], True)
+        self.assertIsNone(view["container_token_id"])
+        self.assertIsNotNone(tokens.authenticate(new))  # the new token was presented (seen)
+        self.assertTrue(self.record().pending_access["seen"])
+        self.assertNotEqual(self.light(new, "light.hall").status_code, 200)
+        services.settle_ha_access(self.record(), supervisor.get_app("hello"))
+        services.settle_pending_access()
+        record = self.record()
+        self.assertIsNotNone(record.pending_access)  # not promoted
+        self.assertEqual(record.ha_generation, record.pending_access["old_generation"])
+        self.assertIsNotNone(tokens.authenticate(old))  # the old credential is kept
+        # The fingerprint that names the new generation does promote.
+        self.sup.container_token = None
+        services.settle_pending_access()
+        self.assertIsNone(self.record().pending_access)
+        self.assertEqual(self.light(new, "light.hall").status_code, 200)
+
+
+# --- 11. no supervisor ask on the broker's request path escapes the RPC's deadline -----------
+
+class RequestPathDeadlineTests(BoundBase):
+    """Every supervisor ask an HA RPC can make (the capability probe on a
+    cold cache, a stale lease's busy check, the running view) shares the
+    RPC's one deadline: the fence (settle_presented + ha_access_now) never
+    takes more than 500 ms, and nothing on it asks unbounded."""
+
+    def setUp(self):
+        super().setUp()
+        self.gate = threading.Event()
+        self.addCleanup(self.gate.set)
+        self.addCleanup(self.sup.release.set)
+        self.addCleanup(setattr, self.sup, "before", None)
+        later = mock.patch.object(services, "_run_later", lambda fn: None)
+        later.start()
+        self.addCleanup(later.stop)
+        self.addCleanup(services._settling.discard, "hello")
+        self.fence, self.unbounded = [], []
+        for name in ("settle_presented", "ha_access_now"):
+            real = getattr(services, name)
+            patch = mock.patch.object(services, name, side_effect=self._timed(real))
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _timed(self, real):
+        def run(*args, **kwargs):
+            t0 = time.monotonic()
+            try:
+                return real(*args, **kwargs)
+            finally:
+                self.fence.append(time.monotonic() - t0)
+        return run
+
+    def hang(self, *paths, answer_first=0):
+        """GETs to ``paths`` hang (until the test ends), after the first
+        ``answer_first`` of each RPC."""
+        self.answered = 0
+
+        def before(request):
+            if request.method == "GET" and (not paths or request.url.path in paths):
+                if self.answered < answer_first:
+                    self.answered += 1
+                    return
+                self.gate.wait(5)
+        self.sup.before = before
+
+    def rpc(self, call):
+        """``call()``'s response and the time its fence took."""
+        self.fence.clear()
+        self.answered = 0
+        caller = threading.current_thread()
+
+        def sync_client(timeout):
+            # Only the request's own thread (background work, e.g. the guest
+            # check lifecycle.seen queues, is off the request path).
+            if threading.current_thread() is caller:
+                import traceback
+                self.unbounded.append((timeout, ''.join(traceback.format_stack(limit=14))))
+            raise __import__("httpx").ConnectError("an unbounded supervisor ask on the request path")
+
+        with mock.patch.object(supervisor, "_sync_client", side_effect=sync_client):
+            resp = call()
+        return resp, sum(self.fence)
+
+    def asked(self, path):
+        return sum(1 for r in self.sup.requests if r.url.path == path)
+
+    def stale_lease(self):
+        AppLease.objects.create(app_id="hello", op="update", token="gone", boot_id=leases.boot_id(),
+                                heartbeat=timezone.now() - datetime.timedelta(seconds=2 * leases.STALE_AFTER),
+                                holder="a worker that died")
+
+    def swap(self):
+        self.publish(v("1.0.0", KITCHEN))
+        services.install("hello")
+        self.publish(v("2.0.0", HALL), v("1.0.0", KITCHEN))
+        services.update_to("hello", approve=True)
+        self.assertIsNotNone(self.record().pending_access)
+        return token_for(self.record())
+
+    def assert_bounded(self, call, times=3):
+        resps = []
+        for _ in range(times):
+            resp, took = self.rpc(call)
+            self.assertLessEqual(took, 0.5, took)
+            resps.append(resp)
+        self.assertEqual(self.unbounded, [])
+        return resps
+
+    def post_targets(self, token):
+        limiter.reset()
+        return self.client.post("/_broker/rpc/ha.targets", json.dumps({"domain": "light", "service": "turn_on"}),
+                                content_type="application/json", SERVER_PORT="8099",
+                                HTTP_AUTHORIZATION=f"Bearer {token}")
+
+    def test_a_cold_capability_cache_against_a_hung_supervisor(self):
+        # A view without container evidence makes the settlement ask what
+        # the supervisor can do (an inspected view never needs to).
+        self.sup.evidence = False
+        supervisor.forget_capabilities()
+        new = self.swap()
+        supervisor.forget_capabilities()
+        self.hang("/healthz")
+        before = self.asked("/healthz")
+        for resp in self.assert_bounded(lambda: self.light(new, "light.hall")):
+            self.assertNotEqual(resp.status_code, 200)  # nothing settles on a guess
+        self.assertGreater(self.asked("/healthz"), before)  # it was asked, bounded
+        self.assertIsNotNone(self.record().pending_access)
+        self.sup.before = None
+        supervisor.forget_capabilities()
+        self.light(new, "light.hall")  # it answers (too old to inspect): settled from its view
+        self.assertIsNone(self.record().pending_access)
+
+    def test_a_stale_lease_against_a_hung_supervisor_on_a_pending_swap(self):
+        new = self.swap()
+        self.stale_lease()
+        self.hang("/apps/hello")
+        before = self.asked("/apps/hello")
+        for resp in self.assert_bounded(lambda: self.light(new, "light.hall")):
+            self.assertNotEqual(resp.status_code, 200)
+        self.assertGreater(self.asked("/apps/hello"), before)  # the busy check asked, bounded
+        self.assertTrue(AppLease.objects.filter(app_id="hello", token="gone").exists())  # not taken on a guess
+        self.sup.before = None
+        supervisor.forget_views()
+        self.assertEqual(self.light(new, "light.hall").status_code, 200)  # idle: taken over, settled
+        self.assertIsNone(self.record().pending_access)
+
+    def test_a_stale_lease_against_a_hung_supervisor_on_a_build_mismatch(self):
+        self.publish(v("1.0.0", KITCHEN))
+        services.install("hello")
+        token = token_for(self.record())
+        self.sup.container_image_for = lambda app_id, ver: OLD_BUILD  # an older build runs
+        self.stale_lease()
+        self.hang("/apps/hello", answer_first=1)  # the running view answers; the busy check hangs
+        for resp in self.assert_bounded(lambda: self.light(token)):
+            self.assertEqual(self.reason(resp), "not_ready")
+        self.assertEqual(ha_policy.current_grants(self.record()), [KITCHEN])  # nothing dropped on a guess
+        self.sup.before = None
+        self.assert_no_writes(token, "light.kitchen")  # idle: reconciled
+        self.assertEqual(ha_policy.current_grants(self.record()), [])
+
+    def wholly_hung(self):
+        """The class: a cold capability cache, a stale lease and every
+        supervisor GET hung."""
+        supervisor.forget_capabilities()
+        self.stale_lease()
+        self.hang()
+
+    def test_a_legacy_write_and_targets_against_a_wholly_hung_supervisor(self):
+        self.publish(v("1.0.0", LEGACY))
+        services.install("hello")
+        legacy = token_for(self.record())
+        self.wholly_hung()
+        self.assertEqual(ha_policy.mode(), "log")
+        for resp in self.assert_bounded(lambda: self.light(legacy, "light.hall")):
+            self.assertEqual(resp.status_code, 200, resp.content)  # legacy in log mode: never refused
+        self.assert_bounded(lambda: self.post_targets(legacy), times=1)
+
+    def test_a_scoped_write_and_targets_against_a_wholly_hung_supervisor(self):
+        self.publish(v("1.0.0", KITCHEN))
+        services.install("hello")
+        token = token_for(self.record())
+        supervisor.forget_views()  # no last good view
+        self.wholly_hung()
+        for resp in self.assert_bounded(lambda: self.light(token)):
+            self.assertEqual(self.reason(resp), "not_ready")
+        self.assert_bounded(lambda: self.post_targets(token), times=1)
+
+    def test_a_pending_swap_and_targets_against_a_wholly_hung_supervisor(self):
+        new = self.swap()
+        self.wholly_hung()
+        for resp in self.assert_bounded(lambda: self.light(new, "light.hall")):
+            self.assertNotEqual(resp.status_code, 200)
+        self.assert_bounded(lambda: self.post_targets(new), times=1)
+        self.assertIsNotNone(self.record().pending_access)
+
+    def test_a_scoped_request_path_never_changes_anything_at_the_supervisor(self):
+        with supervisor.within(time.monotonic() + 1):
+            with self.assertRaises(supervisor.NotSent):
+                supervisor.request("POST", "/apps/hello/start")
+        self.assertFalse(any(r.method != "GET" for r in self.sup.requests if r.url.path == "/apps/hello/start"))

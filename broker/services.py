@@ -1764,7 +1764,13 @@ def _running_generation(record, view, pending):
     only when no container exists or the supervisor is too old to inspect),
     or None when it doesn't say; "unknown" when it names neither side of
     the swap."""
-    tid = view.get("container_token_id") or view.get("token_id")
+    if "container_image" in view and view.get("running") is True:
+        # A running container the supervisor inspected: only the token it
+        # actually presents counts. A missing or null fingerprint says
+        # nothing (never the record's token_id: that's only what was sent).
+        tid = view.get("container_token_id")
+    else:
+        tid = view.get("container_token_id") or view.get("token_id")
     if not isinstance(tid, str) or not tid:
         return None
     for gen in (pending.get("generation"), pending.get("old_generation")):
@@ -1811,7 +1817,11 @@ def settle_ha_access(record, view):
             evidence = "container_image" not in view or view.get("running") is True
             image_ok = evidence and (not pending.get("image") or _same_build(image, pending["image"])
                                      or image == pending["image"])
-            gen_ok = bool(pending.get("seen")) and running in (None, pending.get("generation"))
+            # On an inspected container the fingerprint must name the new
+            # generation; only a supervisor too old to inspect may say nothing.
+            gen_ok = bool(pending.get("seen")) and (
+                running == pending.get("generation") if "container_image" in view
+                else running in (None, pending.get("generation")))
             if not (pending.get("attempt") and image_ok and gen_ok):
                 return
             _promote(row, pending, image or "")
@@ -1946,7 +1956,8 @@ def settle_presented(install):
         return install
     deadline = time.monotonic() + supervisor.FENCE_DEADLINE
     install.fence_deadline, install.settle_tried = deadline, True
-    fresh = settle_on_use(install, deadline)
+    with supervisor.within(deadline):
+        fresh = settle_on_use(install, deadline)
     if fresh is None:
         _queue_settle(install.app_id, install.pk, generation)
         return install
@@ -2163,6 +2174,13 @@ def ha_access_now(install, generation):
     # behind it) never holds a write up longer. During an outage the last
     # good view stands in (VIEW_STALE): a legacy grant keeps working through it.
     deadline = getattr(install, "fence_deadline", None) or time.monotonic() + supervisor.FENCE_DEADLINE
+    # Every ask below, however deep (a capability probe, a stale lease's
+    # busy check), shares it: supervisor.within bounds the thread's asks.
+    with supervisor.within(deadline):
+        return _ha_access_now(install, generation, deadline)
+
+
+def _ha_access_now(install, generation, deadline):
     pending = install.pending_access
     if pending:
         if generation is not None and generation == pending.get("generation") \
