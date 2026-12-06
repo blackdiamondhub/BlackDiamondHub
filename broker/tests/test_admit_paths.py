@@ -11,7 +11,7 @@ from appliances.models import Appliance, Binding, CurrentValue
 from broker import catalog, remote, services, supervisor
 from broker.models import AppInstall, AuditEntry
 
-from .base import auth, make_install, manifest
+from .base import admit, auth, make_install, manifest
 from .test_rebuilds import IMG_A, IMG_B, IMG_C, RebuildTestCase
 from .test_supervisor import SUPERVISOR, catalog_data, version
 
@@ -25,9 +25,7 @@ class AdmitPathTests(RebuildTestCase):
                      settings=[], settings_pages=[], permissions=["appliances.report"])
         record = make_install("hello", runtime=AppInstall.CONTAINER, version=version_, approved_network="none",
                               manifest=m, requested=["appliances.report"], grants=["appliances.report"], **kw)
-        AppInstall.objects.filter(pk=record.pk).update(publisher=publisher, admitted_image=IMG_A,
-                                                       manifest_image=IMG_A)
-        record.refresh_from_db()
+        admit(record, IMG_A, publisher=publisher, manifest_image=IMG_A)
         self.sup.seed("hello", version=live or version_, slot=record.slot)
         self.heater = bindings.create_appliance("heater", record, TYPE, "Water heater")
         return record

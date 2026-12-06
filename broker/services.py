@@ -489,6 +489,8 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
     from appliances import bindings
 
     bindings.stage_image(record, entry)
+    # The attempt's one token generation, minted for the build asked for and recorded before the request.
+    minted = _mint_for_build(record, entry.get("image") or "")
     try:
         with leases.fence():
             # Only the fields an update owns: a stale copy mustn't write back
@@ -502,7 +504,9 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
                     record.auto_update = stored
             record.save(update_fields=fields)
             _put(record)
-    except supervisor.SupervisorError:
+    except supervisor.SupervisorError as exc:
+        if _definitely_not_taken(exc):
+            _undo_mint(record, minted)
         _restore(record, before, reput=False)
         raise
     if wait:
@@ -511,9 +515,16 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
         except InstallFailed:
             # The supervisor kept (and restarts) the old version; say so, or
             # the app would look current and never be offered the update again.
+            _back_on_old_build(record, minted)
             _restore(record, before, reput=True)
             raise
     return record
+
+
+def _definitely_not_taken(exc):
+    """Whether a supervisor request that raised ``exc`` certainly changed nothing: never sent, or answered
+    with a refusal. A lost reply (it may have been taken) isn't."""
+    return isinstance(exc, supervisor.NotSent) or not isinstance(exc, supervisor.SupervisorUnavailable)
 
 
 # What upgrade() changes on the record, put back when the new version fails.
@@ -864,6 +875,8 @@ def update_build(app_id, *, timeout=INSTALL_TIMEOUT, by="", on_attempt=None):
         from appliances import bindings
 
         bindings.stage_image(record, offer["entry"])
+        # The attempt's one token generation, minted for the build asked for and recorded before the request.
+        minted = _mint_for_build(record, want)
         try:
             with leases.fence():
                 staged = supervisor.put_app(
@@ -872,37 +885,28 @@ def update_build(app_id, *, timeout=INSTALL_TIMEOUT, by="", on_attempt=None):
                     time_zone=time_zone(strict=True), legacy_time_zone=time_zone(), hub_brand=hub_brand(),
                     mode=supervisor.REBUILD, auto_update=record.auto_update, caps=caps,
                     expect_image=want or None)
-        except supervisor.Conflict as exc:
-            kind = getattr(exc, "kind", "")
-            audit(False, f"{live}: {kind} {exc}")
-            if kind == "needs_approval":
-                cache.set(ASKS_MORE_KEY.format(app_id),
-                          view.get("catalog_image") or want, ASKS_MORE_TTL)
-            elif kind == "digest_changed":
-                # Not retried: the admin reloads, and the page then offers the
-                # newer build (the hub's catalog copy is read again now).
-                try:
-                    catalog.refresh(force=True)
-                except Exception as err:  # noqa: BLE001 - the next page load tries again
-                    log.info("%s: catalog not refreshed after digest_changed: %s", app_id, err)
-            raise RebuildRefused(str(exc), kind) from exc
-        except supervisor.NotSent:
-            raise  # it never reached the supervisor: nothing changed
-        except supervisor.SupervisorUnavailable as exc:
-            # The PUT may have been taken but its answer was lost: the outcome
-            # isn't known (never "not updated"). Only a view that ties a build
-            # to this request (the build it checked) counts; anything else,
-            # including no change yet (the PUT may still be waiting for the
-            # supervisor's lock), stays unconfirmed.
-            staged = _staged_after_lost_reply(app_id, view, want)
-            if staged is None:
-                audit(False, f"{live}: outcome unknown (no reply); was {from_image}")
-                raise OutcomeUnknown(str(exc)) from exc
         except supervisor.SupervisorError as exc:
-            if getattr(exc, "kind", "") == "catalog_unavailable":
-                audit(False, f"{live}: catalog_unavailable")
-                raise RebuildRefused(str(exc), "catalog_unavailable") from exc
-            raise
+            if _definitely_not_taken(exc):
+                _undo_mint(record, minted)
+            if isinstance(exc, supervisor.Conflict):
+                _refused_build(app_id, exc, live, view, want, audit)
+            if isinstance(exc, supervisor.NotSent):
+                raise  # it never reached the supervisor: nothing changed
+            if isinstance(exc, supervisor.SupervisorUnavailable):
+                # The PUT may have been taken but its answer was lost: the outcome
+                # isn't known (never "not updated"). Only a view that ties a build
+                # to this request (the build it checked) counts; anything else,
+                # including no change yet (the PUT may still be waiting for the
+                # supervisor's lock), stays unconfirmed.
+                staged = _staged_after_lost_reply(app_id, view, want)
+                if staged is None:
+                    audit(False, f"{live}: outcome unknown (no reply); was {from_image}")
+                    raise OutcomeUnknown(str(exc)) from exc
+            else:
+                if getattr(exc, "kind", "") == "catalog_unavailable":
+                    audit(False, f"{live}: catalog_unavailable")
+                    raise RebuildRefused(str(exc), "catalog_unavailable") from exc
+                raise
         target = (staged.get("rebuild_target") or {}).get("image") or ""
         audit(True, f"{live}: started {from_image} -> {target or '(build not reported)'}")
         try:
@@ -918,8 +922,9 @@ def update_build(app_id, *, timeout=INSTALL_TIMEOUT, by="", on_attempt=None):
                 audit(False, f"{live}: outcome unknown (build not reported)")
                 raise OutcomeUnknown(str(exc)) from exc
             audit(False, f"{live}: failed ({getattr(exc, 'kind', '') or 'error'}) {target}")
-            # Put the hub's settings back on the build that still runs (a
-            # settings sync: the version and the pin stay).
+            # Back on the generation minted for the build that still runs (no mint), then put the hub's
+            # settings back on that build (a settings sync: the version and the pin stay).
+            _back_on_old_build(record, minted)
             try:
                 put_settings(AppInstall.objects.get(pk=record.pk))
             except supervisor.SupervisorError as err:
@@ -937,6 +942,22 @@ def update_build(app_id, *, timeout=INSTALL_TIMEOUT, by="", on_attempt=None):
             raise OutcomeUnknown(f"{app_id}: the supervisor didn't say which build it took")
         audit(True, f"{live}: updated to {done.get('image') or target}")
         return record
+
+
+def _refused_build(app_id, exc, live, view, want, audit):
+    """``update_build``'s answer to a refusal (409) from the supervisor: raises :class:`RebuildRefused`."""
+    kind = getattr(exc, "kind", "")
+    audit(False, f"{live}: {kind} {exc}")
+    if kind == "needs_approval":
+        cache.set(ASKS_MORE_KEY.format(app_id), view.get("catalog_image") or want, ASKS_MORE_TTL)
+    elif kind == "digest_changed":
+        # Not retried: the admin reloads, and the page then offers the
+        # newer build (the hub's catalog copy is read again now).
+        try:
+            catalog.refresh(force=True)
+        except Exception as err:  # noqa: BLE001 - the next page load tries again
+            log.info("%s: catalog not refreshed after digest_changed: %s", app_id, err)
+    raise RebuildRefused(str(exc), kind) from exc
 
 
 def _build_asks_more(record, live, data):
@@ -1578,8 +1599,10 @@ def rotate_token(app_id):
                 # The row lock serialises this writer of the row; the draw is recorded as issued. The app's
                 # bindings are locked too: the token is part of its approved identity (lock_identity).
                 record = _lock_identity(record.pk)
-                old, record.generation = tokens.rotate(record)
-                record.save(update_fields=["generation", "updated"])
+                old, new = tokens.rotate(record)
+                # No container to confirm it. A change already pending stays pending, still accepting the
+                # token the app runs (the previous one); otherwise the new one stands at once.
+                tokens.switch_generation(record, new, pending=record.settings_pending)
             return record
         if record.settings_pending:
             raise TokenChangePending(_token_pending_note(app_id))
@@ -1592,8 +1615,7 @@ def rotate_token(app_id):
         with leases.fence():
             record = _lock_identity(record.pk)
             old, new = tokens.rotate(record)
-            record.generation, record.settings_pending, record.previous_generation = new, True, old
-            record.save(update_fields=["generation", "settings_pending", "previous_generation", "updated"])
+            tokens.switch_generation(record, new)
         try:
             _send(record, supervisor.SETTINGS, caps)
         except supervisor.SupervisorError as exc:
@@ -1623,10 +1645,59 @@ def rotate_token(app_id):
 def _put_back_generation(record, old):
     """Never applied: the previous token is the token again. The new one was recorded as issued when
     drawn, so it is never given out again."""
-    record.generation, record.settings_pending, record.previous_generation = old, False, None
     with leases.fence():
-        _lock_identity(record.pk)
-        record.save(update_fields=["generation", "settings_pending", "previous_generation", "updated"])
+        row = _lock_identity(record.pk)
+        tokens.switch_generation(row, old, pending=False)
+    tokens.copy_generation(record, row)
+
+
+def _mint_for_build(record, image):
+    """Before an update or a rebuild asks the supervisor for build ``image``: the attempt's one token
+    generation, minted for that build and recorded (generation → build) BEFORE the request, so the new
+    container never makes a broker call with a token the hub can't tie to its build. Written through
+    ``settings_pending`` (``tokens.switch_generation``): the token the app runs now stays accepted for
+    calls until it is seen using the new one. Returns what to put back to when the request definitely
+    wasn't taken (:func:`_undo_mint`), or None when nothing was minted (no image named, or the token was
+    minted for that build already: a retry of the same build mints nothing more)."""
+    if not image or not record.is_container:
+        return None
+    with leases.fence():
+        row = _lock_identity(record.pk)
+        if tokens.minted_for(row, row.generation, image):
+            return None
+        before = (row.generation, row.settings_pending, row.previous_generation)
+        tokens.switch_generation(row, tokens.next_generation(row.app_id, row.generation, image=image))
+    tokens.copy_generation(record, row)
+    return before
+
+
+def _undo_mint(record, before):
+    """The request for the new build definitely wasn't taken: back on the token the app runs, exactly as
+    before (an existing generation: nothing minted or overwritten)."""
+    if before is None:
+        return
+    gen, pending, previous = before
+    with leases.fence():
+        row = _lock_identity(record.pk)
+        if pending:
+            tokens.switch_generation(row, gen, previous=previous)
+        else:
+            tokens.switch_generation(row, gen, pending=False)
+    tokens.copy_generation(record, row)
+
+
+def _back_on_old_build(record, before):
+    """The new build failed and the old one runs on: rebind to the generation minted for it (an existing
+    one: nothing minted), through ``settings_pending``, so the settings put back carry its token. The
+    new build's token stays accepted for calls until the old one is seen in use (the supervisor may have
+    handed it over), but no write signed with it commits: it was minted for the build that failed."""
+    if before is None:
+        return
+    gen, _pending, _previous = before
+    with leases.fence():
+        row = _lock_identity(record.pk)
+        tokens.switch_generation(row, gen, previous=row.generation)
+    tokens.copy_generation(record, row)
 
 
 def _lock_identity(pk):

@@ -14,6 +14,7 @@ from appliances import bindings
 from appliances.models import Appliance, Binding, Mapping
 from broker import services
 from broker.models import AppInstall
+from broker.tests.base import admit
 from hub_settings.test_apps import uninstall_form
 
 from .base import SPEC, appliance, approved_mapping, connector_install, mapping_stamp, supervisor_runs_admitted
@@ -53,9 +54,7 @@ class _Admin:
         self.admin = get_user_model().objects.create_user("admin", password="pw", is_staff=True,
                                                           is_superuser=True)
         self.client.force_login(self.admin)
-        self.install = connector_install()
-        AppInstall.objects.filter(pk=self.install.pk).update(runtime=AppInstall.CONTAINER, manifest_image=IMAGE, admitted_image=IMAGE)
-        self.install.refresh_from_db()
+        self.install = admit(connector_install(), IMAGE, runtime=AppInstall.CONTAINER, manifest_image=IMAGE)
         # The supervisor runs the admitted build and answers the spec through dispatch (who answered
         # is recorded: a container answer with no record is never committed).
         self.asked = supervisor_runs_admitted(self)
@@ -104,7 +103,7 @@ class NoConnectorPagesTests(_Admin, TestCase):
     def test_no_page_uses_the_words_the_ui_avoids(self):
         """Messages built in views.py are covered too (UX suggestion 10)."""
         AppInstall.objects.filter(pk=self.install.pk).delete()
-        AppInstall.objects.filter(pk=connector_install("rheem").pk).update(runtime=AppInstall.CONTAINER, manifest_image=IMAGE, admitted_image=IMAGE)
+        admit(connector_install("rheem"), IMAGE, runtime=AppInstall.CONTAINER, manifest_image=IMAGE)
         urls = [reverse("appliances"), reverse("appliances_connectors"),
                 reverse("appliances_mapping", args=["heater"]), reverse("appliances_details", args=["heater"]),
                 reverse("appliances_connect", args=["heater"]),
@@ -209,7 +208,7 @@ class StaleRefusalTests(_Admin, TestCase):
         bindings.unbind_all(self.install, Binding.UNINSTALL)
         bindings.release(self.install)
         AppInstall.objects.filter(pk=self.install.pk).delete()
-        AppInstall.objects.filter(pk=connector_install().pk).update(runtime=AppInstall.CONTAINER, manifest_image=IMAGE, admitted_image=IMAGE)  # reinstalled
+        admit(connector_install(), IMAGE, runtime=AppInstall.CONTAINER, manifest_image=IMAGE)  # reinstalled
         form = dict(uninstall_form("econet"), appliances_token=token)
         self.client.post(reverse("hub_settings_app_uninstall", args=["econet"]), form)
         self.assertTrue(AppInstall.objects.filter(app_id="econet").exists())
@@ -364,10 +363,8 @@ class ReconnectReviewTests(_Admin, TestCase):
         bindings.unbind_all(self.install, Binding.UNINSTALL)
         bindings.release(self.install)
         AppInstall.objects.filter(pk=self.install.pk).delete()
-        self.install = connector_install()  # reinstalled
-        AppInstall.objects.filter(pk=self.install.pk).update(runtime=AppInstall.CONTAINER, manifest_image=IMAGE,
-                                                             admitted_image=IMAGE, publisher="blackdiamondhub")
-        self.install.refresh_from_db()
+        self.install = admit(connector_install(), IMAGE, runtime=AppInstall.CONTAINER, manifest_image=IMAGE,
+                             publisher="blackdiamondhub")  # reinstalled
 
     def test_the_same_spec_keeps_the_approval(self):
         self.assertEqual([a.key for a in bindings.reconnect_after_install(self.install, fetch=lambda _i: SPEC)],

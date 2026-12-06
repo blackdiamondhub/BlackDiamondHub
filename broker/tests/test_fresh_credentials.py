@@ -94,8 +94,7 @@ class FreshCredentialTests(TestCase):
             install = make_install("hello")
         with draws(g2):
             old, new = tokens.rotate(install)
-        install.generation, install.settings_pending, install.previous_generation = new, True, old
-        install.save(update_fields=["generation", "settings_pending", "previous_generation"])
+        tokens.switch_generation(install, new)
         services._put_back_generation(install, old)
         with draws(g2, g3):
             self.assertEqual(tokens.rotate(AppInstall.objects.get(pk=install.pk))[1], g3)
@@ -105,7 +104,7 @@ class FreshCredentialTests(TestCase):
         install = make_install("hello")
         AppInstall.objects.filter(pk=install.pk).update(generation=7, previous_generation=6)
         IssuedGeneration.objects.filter(app_id="hello").delete()
-        tokens.reserve_generation("hello")
+        tokens.next_generation("hello", image="")
         self.assertTrue({6, 7} <= issued())
 
     def test_the_top_of_the_range_fits_the_column_and_authenticates(self):
@@ -124,19 +123,19 @@ class FreshCredentialTests(TestCase):
             self.assertEqual(tokens._draw(), tokens.GENERATION_MAX)
             self.assertEqual(rb.call_args[0][0], bound)
         with mock.patch.object(tokens, "randbelow", side_effect=[bound, bound - 1]):  # one past the end: skipped
-            self.assertEqual(tokens.reserve_generation("other"), tokens.GENERATION_MAX)
+            self.assertEqual(tokens.next_generation("other", image=""), tokens.GENERATION_MAX)
 
     def test_generations_from_before_the_rule_are_never_drawn(self):
         """Installs made before this fix counted up from 1: the draw range starts far above them."""
         for _ in range(200):
-            self.assertGreaterEqual(tokens.reserve_generation("hello"), tokens.GENERATION_MIN)
+            self.assertGreaterEqual(tokens.next_generation("hello", image=""), tokens.GENERATION_MIN)
 
     def test_no_free_generation_is_an_error_not_a_reuse(self):
         g = tokens.GENERATION_MIN + 5
         tokens.record("hello", g)
         with mock.patch.object(tokens, "randbelow", return_value=5):
             with self.assertRaises(tokens.NoGeneration):
-                tokens.reserve_generation("hello")
+                tokens.next_generation("hello", image="")
 
 
 class ConcurrentDrawTests(TransactionTestCase):
@@ -158,7 +157,7 @@ class ConcurrentDrawTests(TransactionTestCase):
             try:
                 barrier.wait(5)
                 with transaction.atomic():
-                    g = tokens.reserve_generation("hello")
+                    g = tokens.next_generation("hello", image="")
                 with lock:
                     got.append(g)
             finally:

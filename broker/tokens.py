@@ -28,9 +28,15 @@ def _draw():
     return GENERATION_MIN + randbelow(GENERATION_MAX - GENERATION_MIN + 1)
 
 
-def reserve_generation(app_id):
-    """A token generation ``app_id`` never had, recorded as issued before it is returned. The only
-    generator of generations.
+def next_generation(app_id, current=None, *, image):
+    """A token generation ``app_id`` never had, recorded as issued, for build ``image``, before it is
+    returned. The only generator of generations. ``current`` (the generation it replaces) is accepted
+    for the callers' common signature; a draw never depends on it.
+
+    A generation identifies ONE build: ``image`` is the image digest the token is minted for (""
+    when there is none yet). Any image change on a connector mints a new one
+    (``appliances.bindings.admit_running``), and a connector's own write commits only if its token's
+    generation was minted for the image approved now (:func:`still_current`).
 
     One rule for every path that makes a token (a new install row, a rotation by the services or the
     CLI, with or without a change pending): the draw is inserted into ``IssuedGeneration``, whose
@@ -46,11 +52,25 @@ def reserve_generation(app_id):
             continue
         try:
             with transaction.atomic():
-                IssuedGeneration.objects.create(app_id=app_id, generation=n)
+                IssuedGeneration.objects.create(app_id=app_id, generation=n, image=image or "")
         except IntegrityError:
             continue
         return n
     raise NoGeneration(f"no free token generation for {app_id}")
+
+
+def image_of(app_id, generation):
+    """The build ``app_id``'s ``generation`` was minted for ("" when unknown: an older image made it)."""
+    if not generation:
+        return ""
+    return (IssuedGeneration.objects.filter(app_id=app_id, generation=generation)
+            .values_list("image", flat=True).first() or "")
+
+
+def build_of(install):
+    """The build a new generation for ``install`` (same build: a rotation) is minted for: the admitted
+    image, else the one staged for its first admission."""
+    return install.admitted_image or install.pending_image or ""
 
 
 def record(app_id, *generations):
@@ -76,10 +96,48 @@ def record_install(install):
 
 
 def rotate(install):
-    """A new generation for ``install`` (the caller holds its lease or row lock and saves it).
-    Returns ``(old, new)``. While a change is pending the caller keeps ``previous_generation`` (the one
-    the app runs): the one replaced was recorded when drawn, so it is never issued again."""
-    return install.generation, reserve_generation(install.app_id)
+    """A new generation for ``install``, minted for the build it runs (a rotation keeps the build).
+    Returns ``(old, new)``; the caller writes it with :func:`switch_generation`."""
+    return install.generation, next_generation(install.app_id, install.generation, image=build_of(install))
+
+
+GENERATION_FIELDS = ("generation", "settings_pending", "previous_generation")
+
+
+def switch_generation(record, new, *, pending=True, previous=None):
+    """THE writer of an existing install's token generation (a guard test keeps it the only one; a new row
+    draws its first in ``AppInstall.save``). The caller holds the install's identity locks
+    (``appliances.bindings.lock_identity``) in a transaction; ``new`` is a generation already recorded for
+    the app (minted by :func:`next_generation`, or an existing one a rollback goes back to, which keeps the
+    build it was minted for: nothing is minted or overwritten).
+
+    ``pending`` (every change the app may not have seen yet): through ``settings_pending`` until the app is
+    seen using ``new`` (:func:`confirm_token`). Meanwhile ``previous`` (default: the token the app runs
+    now: the previous one while a change is pending already, else the current one) stays accepted for
+    calls. ``pending=False`` only for a change the app never saw (one put back because it was never sent)
+    or an app the hub doesn't run in a container (nothing to confirm it).
+
+    This is the one place a generation changes, so a field that must move with it (HA access's
+    ``ha_generation``, when no HA swap is pending) is written here, in the same write."""
+    if pending:
+        if previous is None:
+            previous = (record.previous_generation if record.settings_pending and record.previous_generation
+                        else record.generation)
+        if previous == new:
+            pending, previous = False, None  # back on the token the app runs: nothing to confirm
+    else:
+        previous = None
+    record.generation, record.settings_pending, record.previous_generation = new, bool(pending), previous
+    record.save(update_fields=[*GENERATION_FIELDS, "updated"])
+    return record
+
+
+def copy_generation(dst, src):
+    """Bring a caller's in-memory copy ``dst`` of an install up to date with ``src`` (a row written by
+    :func:`switch_generation`). Writes nothing."""
+    for name in GENERATION_FIELDS:
+        setattr(dst, name, getattr(src, name))
+    return dst
 
 
 def token_for(install):
@@ -95,10 +153,12 @@ def fingerprint(token):
     return hashlib.sha256(b"bdh-token-fp:" + token.encode()).hexdigest()[:32]
 
 
-def accepted_fingerprints(install):
+def accepted_fingerprints(install, image=None):
     """The fingerprints of the tokens ``install`` may run now (:func:`signing_tokens`: the current one,
-    and the one a pending change replaces), read from the row."""
-    return {fingerprint(token) for token, _generation in signing_tokens(install)}
+    and the one a pending change replaces), read from the row. With ``image``, only those whose
+    generation was minted for that build (:func:`minted_for`)."""
+    return {fingerprint(token) for token, generation in signing_tokens(install)
+            if image is None or minted_for(install, generation, image)}
 
 
 def previous_token(install):
@@ -190,13 +250,39 @@ def authenticate(token):
     return found
 
 
-def still_current(install_id, auth):
+def still_current(install_id, auth, build=True):
     """Whether ``auth`` (``(generation, fingerprint)`` from :func:`authenticate`) is still a token
-    install ``install_id`` may run, read from its row now. The caller holds a lock that serialises it
-    with :func:`confirm_token` and rotations (an active binding of the install)."""
+    install ``install_id`` may run, AND that generation was minted for the build approved for it now
+    (:func:`minted_for`): a token identifies one build, so a request signed before a rebuild is never
+    committed as the new build's (``build=False`` leaves that out, to tell the two refusals apart).
+    Read from the row now. The caller holds a lock that serialises it with
+    :func:`confirm_token`, rotations and admissions (an active binding of the install)."""
     if not auth or len(auth) != 2 or not auth[0] or not auth[1]:
         return False
     row = AppInstall.objects.filter(pk=install_id).first()
     if row is None or not row.enabled:
         return False
-    return any(g == auth[0] and hmac.compare_digest(fingerprint(t), auth[1]) for t, g in signing_tokens(row))
+    if not any(g == auth[0] and hmac.compare_digest(fingerprint(t), auth[1]) for t, g in signing_tokens(row)):
+        return False
+    return minted_for(row, auth[0]) if build else True
+
+
+def approved_build(row):
+    """The build install ``row`` is approved to run: "" for an app the hub doesn't run in a container,
+    None when none is (held, disabled)."""
+    from appliances.bindings import _ticket_image
+
+    return _ticket_image(row.runtime, row.enabled, row.manifest_image, row.admitted_image)
+
+
+def minted_for(row, generation, image=None):
+    """Whether ``generation`` of install ``row`` was minted for ``image`` (default: the build approved
+    for it now, :func:`approved_build`). Always true for an app the hub doesn't run in a container."""
+    from .services import _same_build
+
+    build = approved_build(row) if image is None else image
+    if build is None:
+        return False
+    if build == "" and not row.is_container:
+        return True
+    return _same_build(image_of(row.app_id, generation), build)

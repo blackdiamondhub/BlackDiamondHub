@@ -311,7 +311,7 @@ class GuardTests(SimpleTestCase):
         """A generation is drawn by ``broker.tokens`` (random, never reused); nothing computes one."""
         found = []
         for rel, p in _python_files():
-            if not rel.startswith(("broker/", "hub_settings/", "hub/")) or "/tests/" in f"/{rel}" or \
+            if not rel.startswith(("broker/", "hub_settings/", "hub/", "appliances/")) or "/tests/" in f"/{rel}" or \
                     rel.split("/")[-1].startswith("test_"):
                 continue
             tree = ast.parse(p.read_text(encoding="utf-8"))
@@ -331,7 +331,113 @@ class GuardTests(SimpleTestCase):
                 elif isinstance(node, ast.keyword) and node.arg == "generation" and _computed(node.value):
                     computed.append(node.value)
                 found += [f"{rel}:{getattr(n, 'lineno', '?')}" for n in computed]
-        self.assertEqual(found, [], "use broker.tokens.reserve_generation / rotate")
+        self.assertEqual(found, [], "use broker.tokens.next_generation / rotate")
+
+    def test_every_minted_generation_names_the_build_it_is_for(self):
+        """A token generation identifies one build: every call of ``next_generation`` outside the tests
+        says which (``image=``), and nothing creates an ``IssuedGeneration`` but ``broker.tokens``."""
+        missing, stray = [], []
+        for rel, p in _python_files():
+            if "/tests/" in f"/{rel}" or rel.split("/")[-1].startswith("test_") or "/migrations/" in f"/{rel}":
+                continue
+            tree = ast.parse(p.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+                if name == "next_generation" and not any(k.arg == "image" for k in node.keywords):
+                    missing.append(f"{rel}:{node.lineno}")
+                if rel != "broker/tokens.py" and name in ("create", "bulk_create", "get_or_create") and \
+                        isinstance(node.func, ast.Attribute) and "IssuedGeneration" in ast.unparse(node.func.value):
+                    stray.append(f"{rel}:{node.lineno}")
+        self.assertEqual(missing, [], "say which build a new generation is for: next_generation(..., image=...)")
+        self.assertEqual(stray, [], "only broker.tokens records generations")
+
+    def test_the_mint_guard_sees_a_mint_with_no_build(self):
+        tree = ast.parse("tokens.next_generation('x', 3)\nnext_generation('x', image='sha256:a')\n")
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
+        self.assertEqual([any(k.arg == "image" for k in c.keywords) for c in calls], [False, True])
+
+    def test_only_switch_generation_changes_a_generation(self):
+        """One writer of an install's token generation (``broker.tokens.switch_generation``): every change
+        goes through settings_pending → confirm_token there, and a field that must move with it (HA's
+        ``ha_generation``) is written in the same write. Outside it nothing assigns ``generation`` /
+        ``previous_generation`` / ``settings_pending``, updates them, or saves them (``AppInstall.save``
+        draws a new row's first one; ``confirm_token`` only clears pending)."""
+        found = []
+        for rel, p in _python_files():
+            if "/tests/" in f"/{rel}" or rel.split("/")[-1].startswith("test_") or "/migrations/" in f"/{rel}":
+                continue
+            found += scan_generation_writes(p.read_text(encoding="utf-8"), rel)
+        self.assertEqual(found, [], "change a token generation with broker.tokens.switch_generation")
+
+    def test_the_generation_writer_guard_catches_each_form(self):
+        for snippet in (
+                "record.generation = new",
+                "record.generation, record.settings_pending = new, True",
+                "row.previous_generation = old",
+                "AppInstall.objects.filter(pk=1).update(generation=g)",
+                "AppInstall.objects.filter(pk=1).update(settings_pending=True)",
+                "record.save(update_fields=['generation', 'updated'])",
+                "record.save(update_fields=[*fields, 'previous_generation'])",
+                "setattr(record, 'generation', g)",
+        ):
+            with self.subTest(snippet):
+                self.assertTrue(scan_generation_writes(snippet), snippet)
+        for snippet in ("x = record.generation", "tokens.switch_generation(record, g)",
+                        "tokens.copy_generation(install, row)", "lease.generation += 1",
+                        "Binding.objects.filter(pk=1).update(ended='x')"):
+            with self.subTest(snippet):
+                self.assertEqual(scan_generation_writes(snippet), [], snippet)
+
+
+GENERATION_FIELDS = {"generation", "previous_generation", "settings_pending"}
+# Where an install's generation may be written: the one writer, a new row's first draw, confirm_token's
+# clearing of pending, and the in-memory copy of a row it wrote.
+GENERATION_WRITERS = {("broker/tokens.py", "switch_generation"), ("broker/tokens.py", "confirm_token"),
+                      ("broker/tokens.py", "copy_generation"), ("broker/models.py", "save")}
+# Other models with a field called generation (screen leases): not a token.
+OTHER_GENERATIONS = ("lease", "grant", "screen", "wall")
+
+
+def scan_generation_writes(source, path="<snippet>"):
+    tree = ast.parse(source)
+    allowed = set()
+    for fn in ast.walk(tree):
+        if isinstance(fn, ast.FunctionDef) and (path, fn.name) in GENERATION_WRITERS:
+            allowed |= {id(n) for n in ast.walk(fn)}
+    found = []
+
+    def token_attr(t):
+        return isinstance(t, ast.Attribute) and t.attr in GENERATION_FIELDS and not (
+            isinstance(t.value, ast.Name) and t.value.id.lower().startswith(OTHER_GENERATIONS))
+
+    for node in ast.walk(tree):
+        if id(node) in allowed:
+            continue
+        targets = []
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                targets += list(tgt.elts) if isinstance(tgt, ast.Tuple) else [tgt]
+        elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+            targets = [node.target]
+        if any(token_attr(t) for t in targets):
+            found.append(f"{path}:{node.lineno}: assigns a token generation")
+        if not isinstance(node, ast.Call):
+            continue
+        name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+        if name == "update" and any(k.arg in GENERATION_FIELDS for k in node.keywords) and \
+                not any(o in ast.unparse(node.func).lower() for o in ("lease", "grant")):
+            found.append(f"{path}:{node.lineno}: updates a token generation")
+        if name == "save":
+            for k in node.keywords:
+                if k.arg == "update_fields" and any(isinstance(c, ast.Constant) and c.value in GENERATION_FIELDS
+                                                    for c in ast.walk(k.value)):
+                    found.append(f"{path}:{node.lineno}: saves a token generation")
+        if name == "setattr" and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and \
+                node.args[1].value in GENERATION_FIELDS:
+            found.append(f"{path}:{node.lineno}: sets a token generation")
+    return found
 
 
 def _computed(value):

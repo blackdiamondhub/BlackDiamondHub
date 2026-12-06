@@ -8,15 +8,20 @@ incident.
 
 What a restart can lose (nothing is buffered durably):
 
-- healthy: a row is written at most :data:`FLUSH_WITHIN` seconds after it was
-  buffered, so a restart loses at most that window. A connector that sends a
-  reading again after the restart is stored once (``obs`` and ``events`` are
-  unique on their time), in time order.
-- degraded (the history database unreachable): the buffer keeps at most
-  :data:`MAX_BUFFER` rows and :data:`MAX_BUFFER_AGE` seconds, whichever is
-  smaller. Older rows are dropped first, counted (:func:`status`, ``/healthz``)
-  and logged at most once every :data:`DROP_LOG_EVERY` seconds. A restart loses
-  at most that cap.
+- healthy: a flush is due at most :data:`FLUSH_WITHIN` (10 s) after the first
+  unwritten row was buffered, and its write (every statement, lock waits
+  included) finishes within :data:`WRITE_TIMEOUT` (5 s) or is abandoned and its
+  rows put back, so a row is committed at most :data:`COMMIT_WITHIN` (15 s)
+  after it was buffered, and a restart loses at most that window. A connector
+  that sends a reading again after the restart is stored once (``obs`` and
+  ``events`` are unique on their time), in time order.
+- degraded (the history database unreachable, or a write abandoned): retried
+  every :data:`RETRY_EVERY` (30 s). The buffer keeps at most :data:`MAX_BUFFER`
+  rows, counting the ones in a write, and :data:`MAX_BUFFER_AGE` seconds,
+  whichever is smaller, also for rows in a write (one that expires there is
+  dropped, not written late). Older rows are dropped first, counted
+  (:func:`status`, ``/healthz``) and logged at most once every
+  :data:`DROP_LOG_EVERY` seconds. A restart loses at most that cap.
 
 What is stored:
 
@@ -50,7 +55,9 @@ FLUSH_EVERY = 2.0
 FLUSH_WITHIN = 10.0  # healthy: a buffered row is written at most this long after it was buffered
 BATCH_ROWS = 500
 BATCH_AGE = FLUSH_WITHIN - FLUSH_EVERY  # the flusher wakes every FLUSH_EVERY: due by then, written by FLUSH_WITHIN
-WRITE_ROWS = 5000
+WRITE_ROWS = 5000  # a flush writes at most this many rows in all (never more than the cap below)
+WRITE_TIMEOUT = 5.0  # a flush's write, every statement of it, finishes or is abandoned (put back) within this
+COMMIT_WITHIN = FLUSH_WITHIN + WRITE_TIMEOUT  # healthy: a buffered row is committed at most this long after
 HEARTBEAT = 300
 ALIVE_WITHIN = 90
 MAX_HOLD = 900
@@ -179,17 +186,24 @@ def _append(queue, row):
 
 def _prune(now=None):
     """Enforce the buffer cap (the caller holds ``_state.lock``): at most :data:`MAX_BUFFER` rows, none
-    buffered more than :data:`MAX_BUFFER_AGE` seconds ago. The oldest go first, across both queues;
-    each is counted in ``dropped``, and drops are logged at most once every :data:`DROP_LOG_EVERY`."""
+    buffered more than :data:`MAX_BUFFER_AGE` seconds ago. Rows a flush is writing (``inflight``) count
+    toward the row cap: while a write is blocked, new rows displace the oldest waiting ones (a row being
+    written can't be taken out of its write; one that expires in it is dropped there, :func:`flush`).
+    The oldest go first, across both queues; each is counted in ``dropped``, and drops are logged at most
+    once every :data:`DROP_LOG_EVERY`."""
     now = _now() if now is None else now
     obs, events = _state.obs, _state.events
     while obs or events:
         queue = obs if (obs and (not events or obs[0][-1] <= events[0][-1])) else events
-        if len(obs) + len(events) <= MAX_BUFFER and now - queue[0][-1] <= MAX_BUFFER_AGE:
+        if len(obs) + len(events) + _state.inflight <= MAX_BUFFER and now - queue[0][-1] <= MAX_BUFFER_AGE:
             break
         queue.popleft()
         _state.dropped += 1
         _state.dropped_unlogged += 1
+    _log_drops(now)
+
+
+def _log_drops(now):
     if _state.dropped_unlogged and (_state.last_drop_log is None or now - _state.last_drop_log >= DROP_LOG_EVERY):
         log.warning("history: buffer over its cap (%d rows, %.0f s): dropped the %d oldest (%d since start)",
                     MAX_BUFFER, MAX_BUFFER_AGE, _state.dropped_unlogged, _state.dropped)
@@ -409,35 +423,49 @@ def flush(force=False):
             if _state.down_since is not None and now - _state.last_attempt < RETRY_EVERY:
                 return 0
             _state.last_attempt = now
-            obs = [_state.obs.popleft() for _ in range(min(WRITE_ROWS, len(_state.obs)))]
-            events = [_state.events.popleft() for _ in range(min(WRITE_ROWS, len(_state.events)))]
+            take = min(WRITE_ROWS, MAX_BUFFER)
+            obs = [_state.obs.popleft() for _ in range(min(take, len(_state.obs)))]
+            events = [_state.events.popleft() for _ in range(min(take - len(obs), len(_state.events)))]
             _state.first_at = None if not (_state.obs or _state.events) else 0.0
             _state.inflight = len(obs) + len(events)
         try:
             dirty = {}
+            deadline = time.monotonic() + WRITE_TIMEOUT
             with transaction.atomic(using=ALIAS):
                 keys = {r[0][0] for r in obs} | {e[0] for e in events}
+                _bound(deadline)
                 _fence(keys)
                 checked = {r[0][0] for r in obs if r[6] is not None} | {e[0] for e in events if e[6] is not None}
                 live = owners(checked)
                 _follow_owners(live)
                 tickets = _tickets_hold({r[7] for r in obs if r[7] is not None}
                                         | {e[7] for e in events if e[7] is not None})
+                # Expiry applies to rows in the write too: one buffered more than MAX_BUFFER_AGE ago (the
+                # write was blocked that long) is dropped, counted, never written late.
+                expired = _now() - MAX_BUFFER_AGE
+                late = sum(1 for r in obs if r[-1] < expired) + sum(1 for e in events if e[-1] < expired)
                 rows = []
-                for identity, epoch, value, num, source, provenance, pk, held, _queued in obs:
+                for identity, epoch, value, num, source, provenance, pk, held, queued in obs:
+                    if queued < expired:
+                        continue
                     if not _owned(identity[0], pk, live) or not tickets.get(held, True):
                         continue  # removed, the key belongs to another appliance now, or its connector changed
+                    if identity not in _state.series_ids:
+                        _bound(deadline)
                     sid = _series_id(identity)
                     dirty[sid] = min(dirty.get(sid, epoch), epoch)
                     rows.append(Obs(series_id=sid, observed_at=_dt(epoch), value=value, num=num, source=source,
                                     provenance=provenance))
+                _bound(deadline)
                 Obs.objects.bulk_create(rows, ignore_conflicts=True, batch_size=1000)
+                _bound(deadline)
                 Event.objects.bulk_create(
                     [Event(appliance_key=k, kind=kind, observed_at=_dt(epoch), data=data, source=source,
                            provenance=provenance)
-                     for k, kind, epoch, data, source, provenance, pk, held, _queued in events
-                     if _owned(k, pk, live) and tickets.get(held, True)],
+                     for k, kind, epoch, data, source, provenance, pk, held, queued in events
+                     if queued >= expired and _owned(k, pk, live) and tickets.get(held, True)],
                     ignore_conflicts=True, batch_size=1000)
+                _bound(deadline)
         except Exception as exc:  # noqa: BLE001 - keep the rows and try again later
             with _state.lock:
                 _state.obs.extendleft(reversed(obs))
@@ -458,9 +486,30 @@ def flush(force=False):
                 log.info("history: database reachable again after %.0f s", time.time() - _state.down_since)
             _state.down_since = None
             _state.inflight = 0
+            if late:
+                _state.dropped += late
+                _state.dropped_unlogged += late
+                _log_drops(_now())
             for sid, epoch in dirty.items():
                 _state.dirty[sid] = min(_state.dirty.get(sid, epoch), epoch)
-        return len(obs) + len(events)
+        return len(obs) + len(events) - late
+
+
+class WriteTimeout(Exception):
+    """A flush's write ran past :data:`WRITE_TIMEOUT`: abandoned (rolled back), its rows put back."""
+
+
+def _bound(deadline):
+    """Before each statement of a flush's write: what is left of its :data:`WRITE_TIMEOUT` bounds that
+    statement (``statement_timeout``, which also bounds a lock wait, for this transaction only), so the
+    whole write ends by ``deadline``. Raises :class:`WriteTimeout` once it has passed."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise WriteTimeout(f"the write took more than {WRITE_TIMEOUT:.0f} s")
+    conn = connections[ALIAS]
+    if conn.vendor == "postgresql":
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT set_config('statement_timeout', %s, true)", [f"{max(1, int(left * 1000))}ms"])
 
 
 def _drop_key_cache(key):

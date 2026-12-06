@@ -36,9 +36,8 @@ class _Connector:
         m = manifest(id="hello", version="1.0.0", kind="connector", appliance_types=[TYPE], tiles=[], hooks=[],
                      settings=[], settings_pages=[], permissions=["appliances.report"])
         self.record = make_install("hello", runtime=AppInstall.CONTAINER, version="1.0.0", approved_network="none",
-                                   manifest=m, requested=["appliances.report"], grants=["appliances.report"])
-        AppInstall.objects.filter(pk=self.record.pk).update(publisher="x", admitted_image=IMG_A, manifest_image=IMG_A)
-        self.record.refresh_from_db()
+                                   manifest=m, requested=["appliances.report"], grants=["appliances.report"],
+                                   publisher="x", admitted_image=IMG_A, manifest_image=IMG_A)  # its token: IMG_A's
         self.sup.seed("hello", version="1.0.0", slot=self.record.slot, image=IMG_A)
         self.sup.apps["hello"]["token"] = tokens.token_for(self.record)  # what its container runs
         self.heater = bindings.create_appliance("heater", self.record, TYPE, "Water heater")

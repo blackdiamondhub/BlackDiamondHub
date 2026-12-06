@@ -29,12 +29,17 @@ class LockFirstQuerySet(models.QuerySet):
     parent last, the reverse, and can deadlock with a live apply (appliances/tests/lockorder.py)."""
 
     def delete(self):
+        """Deletes exactly the rows it locked that still match: the pks the predicate selects now are
+        locked, the predicate is read again under the locks (a row changed meanwhile so that it no longer
+        matches is left alone), and only that locked set is deleted, so a row inserted, or changed to
+        match, after the lock is never deleted unlocked."""
         with transaction.atomic(using=self.db):
-            pks = list(self.model._base_manager.using(self.db).select_for_update()
-                       .filter(pk__in=list(self.values_list("pk", flat=True))).order_by("pk")
-                       .values_list("pk", flat=True))
-            self.model.lock_children(self.db, pks)
-            return super().delete()
+            base = self.model._base_manager.using(self.db)
+            pks = list(base.select_for_update().filter(pk__in=list(self.values_list("pk", flat=True)))
+                       .order_by("pk").values_list("pk", flat=True))
+            locked = sorted(self.filter(pk__in=pks).values_list("pk", flat=True)) if pks else []
+            self.model.lock_children(self.db, locked)
+            return models.QuerySet.delete(base.filter(pk__in=locked))
 
     delete.alters_data = True
     delete.queryset_only = True
@@ -79,7 +84,7 @@ class AppInstall(LockFirstDelete):
 
     objects = LockFirstQuerySet.as_manager()
     version = models.CharField(max_length=64, blank=True)
-    # The token's generation. Drawn by tokens.reserve_generation when the row is created or the token
+    # The token's generation. Drawn by tokens.next_generation when the row is created or the token
     # rotated, and recorded then (IssuedGeneration): never given to this app id twice.
     generation = models.PositiveIntegerField(default=1)
     port = models.PositiveIntegerField(unique=True, help_text="Public port the hub proxies to this app.")
@@ -206,10 +211,10 @@ class AppInstall(LockFirstDelete):
         given = {**dict(zip(("force_insert", "force_update", "using", "update_fields"), args)), **kwargs}
         if self._state.adding and not getattr(self, "_generation_reserved", False):
             # A new row never starts on a generation this app id had before (a reinstall's token
-            # would otherwise be the uninstalled one's).
-            from .tokens import reserve_generation
+            # would otherwise be the uninstalled one's). Minted for the build it is installed with.
+            from .tokens import build_of, next_generation
 
-            self.generation = reserve_generation(self.app_id)
+            self.generation = next_generation(self.app_id, image=build_of(self))
             self._generation_reserved = True
         if not self._state.adding and given.get("update_fields") is None and not given.get("force_insert"):
             # An existing row is only ever saved field by field (#505): a full
@@ -222,11 +227,14 @@ class AppInstall(LockFirstDelete):
 
 
 class IssuedGeneration(models.Model):
-    """A token generation an app id was given (recorded when drawn, by tokens.reserve_generation): it is
-    never given to that app id again, so a reinstall or a rotation always gets a fresh token."""
+    """A token generation an app id was given (recorded when drawn, by tokens.next_generation): it is
+    never given to that app id again, so a reinstall or a rotation always gets a fresh token. ``image``
+    is the build it was minted for: a generation identifies one build ("" when an older image made it).
+    A DB default, so an older image's INSERT (which omits it) works."""
 
     app_id = models.CharField(max_length=64)
     generation = models.PositiveIntegerField()
+    image = models.CharField(max_length=300, blank=True, default="", db_default="")
     issued_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

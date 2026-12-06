@@ -85,6 +85,19 @@ def open_to_guests(test, *app_ids):
 TEST_IMAGE = "img-test"
 
 
+def admit(record, image, **fields):
+    """For suites about something else: the hub admitted ``image`` for ``record`` (with ``fields``), as
+    an install made for that build is: the generations it holds are minted for ``image`` (a token
+    identifies one build, ``tokens.minted_for``). Returns the refreshed row."""
+    from broker.models import AppInstall, IssuedGeneration
+
+    AppInstall.objects.filter(pk=record.pk).update(admitted_image=image, **fields)
+    record.refresh_from_db()
+    for g in {record.generation, record.previous_generation} - {None, 0}:
+        IssuedGeneration.objects.update_or_create(app_id=record.app_id, generation=g, defaults={"image": image})
+    return record
+
+
 def supervisor_runs_installs(test):
     """For suites about something else: the supervisor is up and runs each
     enabled catalog install at its version, from the image its manifest was

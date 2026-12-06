@@ -184,7 +184,8 @@ def identity_ok(row, served, need=False):
         if not got or len(got) != 2 or not got[0] or not got[1] or not _same_build(got[0], image):
             return False
         if fps is None:
-            fps = accepted_fingerprints(row)
+            # Only tokens minted for this very build (a token identifies one build: tokens.minted_for).
+            fps = accepted_fingerprints(row, image)
         if got[1] not in fps:
             return False
     return True
@@ -203,7 +204,7 @@ def served_ok(binding_pk, served):
     return row is not None and identity_ok(row, served)
 
 
-def auth_ok(binding_pk, auth):
+def auth_ok(binding_pk, auth, build=True):
     """Lock active binding ``binding_pk`` and check that ``auth``, the token a connector's own write (a
     report, an event, a signal) was signed with, is still one its install may run (read after the lock,
     which a token's retirement or rotation takes first: :func:`lock_identity`). False if the binding
@@ -212,7 +213,7 @@ def auth_ok(binding_pk, auth):
 
     install_id = (Binding.objects.select_for_update(of=("self",)).filter(pk=binding_pk, until__isnull=True)
                   .values_list("install_id", flat=True).first())
-    return install_id is not None and still_current(install_id, auth)
+    return install_id is not None and still_current(install_id, auth, build)
 
 
 def lock_identity(install_pk):
@@ -928,6 +929,28 @@ def stage_image(record, entry):
 
 
 HELD = "held"
+RETOKENED = "retokened"
+
+
+def _needs_token(row, image):
+    """Whether connector ``row``'s current token was minted for another build than ``image`` (a token
+    identifies one build: ``broker.tokens.minted_for``), so admitting ``image`` mints it a new one."""
+    from broker import tokens
+
+    return (row.manifest or {}).get("kind") == "connector" and not tokens.minted_for(row, row.generation, image)
+
+
+def _send_token(row):
+    """After a commit that minted ``row`` a token for its new build: send it to the supervisor, which
+    restarts the connector with it. A failure leaves it pending (``settings_pending``): the previous
+    token's writes are refused for the new build meanwhile, and ``app_autoupdate`` sends it again."""
+    from broker import services
+
+    try:
+        if services.put_settings(row) is None:
+            log.info("%s: new token for its build not sent yet; resent later", row.app_id)
+    except Exception as exc:  # noqa: BLE001 - resent by app_autoupdate
+        log.warning("%s: new token for its build not sent: %s; resent later", row.app_id, exc)
 
 
 def admit_running(install):
@@ -936,9 +959,16 @@ def admit_running(install):
     The admitted image already: nothing. The staged one: admitted with its staged publisher. Any other
     image: looked up in the catalog by digest; admitted with the listing's publisher, :data:`HELD`
     (not admitted, tried again by the worker's housekeeping) when the catalog can't be read or doesn't
-    list it. A publisher change ends the bindings first. Returns "admitted", "unchanged" or
-    :data:`HELD`. Raises ``leases.Busy`` when another operation holds the app (it admits itself)."""
-    from broker import catalog, leases
+    list it. A publisher change ends the bindings first.
+
+    A token identifies one build: a connector whose token was minted for another build than the one
+    admitted (an update, a same-version rebuild, a swap under the hub) gets a new token minted for it in
+    the same transaction. The previous one stays accepted for calls until the new one is seen, but no
+    write signed with it is committed as the new build's (``broker.tokens.still_current``). The new one
+    is sent to the supervisor after the commit. Returns "admitted", :data:`RETOKENED` (admitted already;
+    only the token was minted), "unchanged" or :data:`HELD`. Raises ``leases.Busy`` when another
+    operation holds the app (it admits itself)."""
+    from broker import catalog, leases, tokens
     from broker.models import AppInstall, AuditEntry
     from broker.services import _same_build
 
@@ -949,9 +979,11 @@ def admit_running(install):
         if row is None or not row.is_container or not row.manifest_image:
             return "unchanged"
         image = row.manifest_image
+        new = row.publisher
         if _same_build(image, row.admitted_image):
-            return "unchanged"
-        if row.pending_image and _same_build(image, row.pending_image):
+            if not _needs_token(row, image):
+                return "unchanged"
+        elif row.pending_image and _same_build(image, row.pending_image):
             new = row.pending_publisher
         else:
             try:
@@ -972,23 +1004,50 @@ def admit_running(install):
             locked = lock_identity(row.pk)
             if locked is None or not _same_build(locked.manifest_image, image):
                 return HELD  # another fetch replaced it meanwhile; that one admits
-            old = locked.publisher or ""
-            ended = unbind_all(locked, Binding.PUBLISHER_CHANGED) if _publisher_changed(old, new) else []
-            locked.publisher, locked.admitted_image = new or "", image
-            if _same_build(locked.pending_image, image):
-                locked.pending_publisher, locked.pending_image = "", ""
-            locked.save(update_fields=["publisher", "admitted_image", "pending_publisher", "pending_image",
-                                       "updated"])
-            AuditEntry.record(row.app_id, "apps.admit", True,
-                              f"{image[-19:]} from {new or 'an unknown publisher'}"
-                              f"{f'; {len(ended)} appliance(s) have no connector' if ended else ''}"[:300])
+            fields, ended = [], []
+            admitting = not _same_build(locked.admitted_image, image)
+            if admitting:
+                old = locked.publisher or ""
+                ended = unbind_all(locked, Binding.PUBLISHER_CHANGED) if _publisher_changed(old, new) else []
+                locked.publisher, locked.admitted_image = new or "", image
+                fields += ["publisher", "admitted_image"]
+                if _same_build(locked.pending_image, image):
+                    locked.pending_publisher, locked.pending_image = "", ""
+                    fields += ["pending_publisher", "pending_image"]
+            if fields:
+                locked.save(update_fields=[*fields, "updated"])
+            retoken = _needs_token(locked, image)
+            if retoken:
+                # The attempt's one mint, unless the install holds a generation minted for this build
+                # already (a failed update or a rollback back on the build it ran): rebound to that one,
+                # nothing minted or overwritten. Either way through settings_pending: the token the app
+                # runs stays accepted for calls until the new one is seen, but no write signed with a
+                # token minted for another build commits as this build's (tokens.still_current).
+                held = locked.previous_generation if locked.settings_pending else None
+                if held and tokens.minted_for(locked, held, image):
+                    tokens.switch_generation(locked, held, previous=locked.generation)
+                else:
+                    tokens.switch_generation(
+                        locked, tokens.next_generation(locked.app_id, locked.generation, image=image))
+            if not fields and not retoken:
+                return "unchanged"
+            if admitting:
+                AuditEntry.record(row.app_id, "apps.admit", True,
+                                  f"{image[-19:]} from {new or 'an unknown publisher'}"
+                                  f"{f'; {len(ended)} appliance(s) have no connector' if ended else ''}"[:300])
+            if retoken:
+                AuditEntry.record(row.app_id, "apps.token", True, f"new token for build {image[-19:]}")
+        if retoken:
+            _send_token(locked)
     install.publisher, install.admitted_image = locked.publisher, locked.admitted_image
-    return "admitted"
+    tokens.copy_generation(install, locked)
+    return "admitted" if admitting else RETOKENED
 
 
 def admit_due():
     """The worker's retry of :func:`admit_running` for container installs running an image that isn't
-    admitted (the catalog couldn't be read, or an image swapped under the hub). Never raises."""
+    admitted (the catalog couldn't be read, or an image swapped under the hub), or a connector whose
+    token wasn't minted for the build it runs. Never raises."""
     from broker import leases
     from broker.models import AppInstall
     from broker.services import _same_build
@@ -996,10 +1055,10 @@ def admit_due():
     out = []
     for row in AppInstall.objects.filter(runtime=AppInstall.CONTAINER).exclude(manifest_image__isnull=True) \
             .exclude(manifest_image=""):
-        if _same_build(row.manifest_image, row.admitted_image):
+        if _same_build(row.manifest_image, row.admitted_image) and not _needs_token(row, row.manifest_image):
             continue
         try:
-            if admit_running(row) == "admitted":
+            if admit_running(row) in ("admitted", RETOKENED):
                 out.append(row.app_id)
         except leases.Busy:
             continue

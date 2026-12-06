@@ -66,16 +66,15 @@ class Command(BaseCommand):
             from broker import services, supervisor
 
             try:
-                rotated = services.rotate_token(app_id)
+                services.rotate_token(app_id)
             except services.OutcomeUnknown as exc:
                 raise CommandError(f"{app_id}: the new token was sent but not confirmed ({exc}); the hub sends it "
                                    "again. Check Settings → Apps → Manage.") from exc
             except (services.ServiceError, supervisor.SupervisorError, leases.LeaseError) as exc:
                 raise CommandError(f"{app_id}: the token wasn't changed: {exc}. Change it on Settings → Apps → "
                                    "Manage.") from exc
-            install.generation = rotated.generation
-            install.previous_generation = rotated.previous_generation
-            install.settings_pending = rotated.settings_pending
+            # The token as rotate_token wrote it (tokens.switch_generation is its only writer).
+            install.refresh_from_db(fields=["generation", "settings_pending", "previous_generation"])
         try:
             install.full_clean(exclude=["port"])
         except Exception as exc:

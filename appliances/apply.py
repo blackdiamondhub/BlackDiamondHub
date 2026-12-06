@@ -61,6 +61,8 @@ def _lock(appliance_id, ticket, served=None, auth=None):
             raise Stale(f"{locked.key}: answered by another build or token than the one approved")
         return locked, now
     if auth is not None and not bindings.auth_ok(now[1], auth):
+        if bindings.auth_ok(now[1], auth, build=False):  # a token it may run, minted for another build
+            raise Stale(f"{locked.key}: its connector's running image changed")
         raise Stale(f"{locked.key}: sent with a token that was retired")
     # The rows match; the build that produced this must also still be the one running, the supervisor
     # asked now (it may have swapped it after answering, before this commit).

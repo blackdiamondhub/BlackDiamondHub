@@ -2,12 +2,16 @@ from django.db import migrations, models
 
 
 def record_held(apps, schema_editor):
-    """The generations installs hold now were issued: never draw them again."""
+    """The generations installs hold now were issued: never draw them again. Each is recorded as minted
+    for the build admitted now (a token identifies one build): the build they run, so a connector's
+    writes go on being accepted across the deploy. An install that is held (no admitted image) records
+    "": its first admission mints a new one."""
     AppInstall = apps.get_model("broker", "AppInstall")
     IssuedGeneration = apps.get_model("broker", "IssuedGeneration")
     rows = []
-    for app_id, gen, prev in AppInstall.objects.values_list("app_id", "generation", "previous_generation"):
-        rows += [IssuedGeneration(app_id=app_id, generation=g) for g in {gen, prev} if g]
+    for app_id, gen, prev, image in AppInstall.objects.values_list("app_id", "generation", "previous_generation",
+                                                                    "admitted_image"):
+        rows += [IssuedGeneration(app_id=app_id, generation=g, image=image or "") for g in {gen, prev} if g]
     IssuedGeneration.objects.bulk_create(rows, ignore_conflicts=True)
 
 
@@ -58,6 +62,7 @@ class Migration(migrations.Migration):
                 ("id", models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name="ID")),
                 ("app_id", models.CharField(max_length=64)),
                 ("generation", models.PositiveIntegerField()),
+                ("image", models.CharField(blank=True, db_default="", default="", max_length=300)),
                 ("issued_at", models.DateTimeField(auto_now_add=True)),
             ],
             options={
@@ -65,6 +70,6 @@ class Migration(migrations.Migration):
                                                         name="issued_generation_once")],
             },
         ),
-        migrations.RunPython(record_held, migrations.RunPython.noop),
         migrations.RunPython(admit_running, migrations.RunPython.noop),
+        migrations.RunPython(record_held, migrations.RunPython.noop),
     ]

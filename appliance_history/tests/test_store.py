@@ -1,10 +1,12 @@
+import contextlib
+import threading
 import time
 from datetime import timedelta
 from unittest import mock
 
 from bdh_sdk import appliances as ap
 from django.db import OperationalError
-from django.test import Client, SimpleTestCase, TestCase
+from django.test import Client, SimpleTestCase, TestCase, TransactionTestCase
 from django.urls import reverse
 from django.utils import timezone
 
@@ -394,3 +396,187 @@ class OutageTests(TestCase):
         Mapping.objects.filter(appliance=self.heater).update(alive_at=now)
         store.heartbeats(now + 2 * store.HEARTBEAT)  # its source went quiet: no heartbeat
         self.assertEqual(len(store._state.obs), 2)
+
+
+class WriteBoundTests(SimpleTestCase):
+    """The stated loss bounds, with production timing (flusher every FLUSH_EVERY, retry every RETRY_EVERY):
+    healthy, a row is due by FLUSH_WITHIN and committed by COMMIT_WITHIN; degraded, the buffer (rows in a
+    write included) keeps at most MAX_BUFFER rows and MAX_BUFFER_AGE seconds, oldest dropped and counted."""
+
+    def setUp(self):
+        started()
+        self.clock = Clock()
+        self.down = False
+        self.attempts = []
+        self.written = []
+        self.gate = None  # a threading.Event the write waits on (a blocked lock), when set
+        self.entered = threading.Event()
+
+        def fence(keys, *a, **kw):
+            self.attempts.append(self.clock.t)
+            if self.down:
+                raise OperationalError("history down")
+            self.entered.set()
+            if self.gate is not None:
+                self.gate.wait(10)
+
+        patches = {
+            "_now": self.clock, "configured": mock.Mock(return_value=True), "_drop_connection": mock.Mock(),
+            "_fence": fence, "owners": mock.Mock(return_value={}), "_tickets_hold": mock.Mock(return_value={}),
+            "_series_id": mock.Mock(return_value=1), "_bound": mock.Mock(),
+            "transaction": mock.Mock(**{"atomic.side_effect": lambda **kw: contextlib.nullcontext()}),
+        }
+        for name, value in patches.items():
+            p = mock.patch.object(store, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        for model in (Obs, Event):
+            p = mock.patch.object(model.objects, "bulk_create",
+                                  side_effect=lambda rows, **kw: self.written.extend(r.value for r in rows
+                                                                                    if hasattr(r, "value")))
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tearDown(self):
+        store.reset()
+
+    def run_for(self, seconds, per_second, start=0):
+        """Ingest ``per_second`` rows a second for ``seconds``, the flusher ticking every FLUSH_EVERY; after
+        each step the cap holds (rows in a write included)."""
+        n = start
+        for _ in range(int(seconds)):
+            for _ in range(per_second):
+                store.ingest("heater", {"temp": float(n)}, T0 + n, "esphome")
+                n += 1
+            self.clock.t += 1
+            if int(self.clock.t) % int(store.FLUSH_EVERY) == 0:
+                store.flush()
+            with store._state.lock:
+                queued = list(store._state.obs)
+                self.assertLessEqual(len(queued) + store._state.inflight, store.MAX_BUFFER)
+                if queued:
+                    self.assertLessEqual(self.clock.t - queued[0][-1], store.MAX_BUFFER_AGE + 1)
+        return n
+
+    def test_the_production_timing(self):
+        self.assertEqual((store.FLUSH_EVERY, store.FLUSH_WITHIN, store.WRITE_TIMEOUT, store.COMMIT_WITHIN,
+                          store.RETRY_EVERY), (2.0, 10.0, 5.0, 15.0, 30))
+
+    def test_healthy_a_row_is_written_within_flush_within(self):
+        for phase in (0.0, 0.5, 1.0, 1.5):
+            store.reset()
+            started()
+            self.written.clear()
+            self.clock.t = 1000.0 + phase
+            store.ingest("heater", {"temp": 1.0}, T0, "esphome")
+            buffered_at = self.clock.t
+            while not self.written:
+                self.clock.t += 0.5
+                if (self.clock.t * 2) % (store.FLUSH_EVERY * 2) == 0:
+                    store.flush()
+            self.assertLessEqual(self.clock.t - buffered_at, store.FLUSH_WITHIN)
+
+    def test_degraded_one_row_a_second_keeps_15_minutes_and_retries_every_30_s(self):
+        self.down = True
+        with self.assertLogs("appliance_history.store", "WARNING"):
+            sent = self.run_for(1200, 1)
+        gaps = [b - a for a, b in zip(self.attempts, self.attempts[1:])]
+        self.assertTrue(gaps and min(gaps) >= store.RETRY_EVERY, gaps)
+        kept = len(store._state.obs)
+        self.assertLessEqual(kept, store.MAX_BUFFER_AGE + 1)
+        self.assertEqual(kept + store.status()["dropped"], sent)
+        self.down = False
+        store._state.last_attempt -= store.RETRY_EVERY  # the retry is due (the clock stays: no more expire)
+        store.flush()
+        self.assertEqual(len(self.written), kept)
+        self.assertEqual(self.written, sorted(self.written))  # the newest, in order
+        self.assertEqual(self.written[-1], float(sent - 1))
+
+    def test_degraded_twenty_rows_a_second_keeps_5000(self):
+        self.down = True
+        with self.assertLogs("appliance_history.store", "WARNING"):
+            sent = self.run_for(400, 20)
+        self.assertEqual(len(store._state.obs), store.MAX_BUFFER)
+        self.assertEqual(store.status()["dropped"], sent - store.MAX_BUFFER)
+
+    def test_a_blocked_write_counts_toward_the_cap_and_its_rows_expire(self):
+        for i in range(3000):
+            store.ingest("heater", {"temp": float(i)}, T0 + i, "esphome")
+        self.clock.t += store.FLUSH_WITHIN
+        self.gate = threading.Event()
+        result = []
+        writer = threading.Thread(target=lambda: result.append(store.flush()))
+        writer.start()
+        try:
+            self.assertTrue(self.entered.wait(5))
+            self.assertEqual(store._state.inflight, 3000)
+            self.clock.t += 500
+            with self.assertLogs("appliance_history.store", "WARNING"):
+                for i in range(3000, 7000):  # new rows arrive while the write is blocked
+                    store.ingest("heater", {"temp": float(i)}, T0 + i, "esphome")
+            with store._state.lock:
+                self.assertEqual(len(store._state.obs) + store._state.inflight, store.MAX_BUFFER)
+                self.assertEqual(store._state.obs[0][2], 5000.0)  # the oldest waiting ones went
+            self.assertEqual(store.status()["dropped"], 2000)
+            self.clock.t += store.MAX_BUFFER_AGE - 500 + 1  # the rows in the write are now too old
+        finally:
+            self.gate.set()
+            writer.join(10)
+        self.assertEqual(result, [0])
+        self.assertEqual(self.written, [])  # expired in the write: dropped, never written late
+        self.assertEqual(store.status()["dropped"], 5000)
+        self.assertEqual(store._state.inflight, 0)
+        self.gate = None
+        self.assertEqual(store.flush(force=True), 2000)
+        self.assertEqual(self.written, [float(i) for i in range(5000, 7000)])
+
+
+class WriteTimeoutTests(TransactionTestCase):
+    """Every statement of a flush's write is bounded by what is left of WRITE_TIMEOUT
+    (``statement_timeout``); past it the write is abandoned and its rows put back."""
+
+    databases = {"default", "history"}
+
+    def setUp(self):
+        started()
+
+    def tearDown(self):
+        store.reset()
+
+    def test_a_slow_statement_is_cancelled_and_the_rows_put_back(self):
+        from django.db import connections
+
+        def slow(live):
+            with connections[store.ALIAS].cursor() as cursor:
+                cursor.execute("SELECT pg_sleep(3)")
+
+        store.ingest("heater", {"temp": 1.0}, T0, "esphome")
+        with mock.patch.object(store, "WRITE_TIMEOUT", 0.3), mock.patch.object(store, "_follow_owners", slow), \
+                self.assertLogs("appliance_history.store", "WARNING") as logs:
+            began = time.monotonic()
+            self.assertEqual(store.flush(force=True), 0)
+            took = time.monotonic() - began
+        self.assertLess(took, 2.0)
+        self.assertIn("statement timeout", logs.output[0])
+        self.assertEqual([r[2] for r in store._state.obs], [1.0])
+        self.assertIsNotNone(store._state.down_since)
+        self.assertFalse(Obs.objects.exists())
+
+    def test_a_write_past_its_deadline_is_abandoned(self):
+        store.ingest("heater", {"temp": 1.0}, T0, "esphome")
+        with mock.patch.object(store, "WRITE_TIMEOUT", 0.2), \
+                mock.patch.object(store, "_follow_owners", lambda live: time.sleep(0.3)), \
+                self.assertLogs("appliance_history.store", "WARNING") as logs:
+            self.assertEqual(store.flush(force=True), 0)
+        self.assertIn("more than", logs.output[0])
+        self.assertEqual([r[2] for r in store._state.obs], [1.0])
+        self.assertFalse(Obs.objects.exists())
+
+    def test_the_bound_is_local_to_the_write(self):
+        store.ingest("heater", {"temp": 1.0}, T0, "esphome")
+        self.assertEqual(store.flush(force=True), 1)
+        from django.db import connections
+
+        with connections[store.ALIAS].cursor() as cursor:
+            cursor.execute("SHOW statement_timeout")
+            self.assertEqual(cursor.fetchone()[0], "0")

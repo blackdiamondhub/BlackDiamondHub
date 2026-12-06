@@ -976,3 +976,124 @@ class InboundIdentityTests(ContainerThreadTests):
                                                         previous_generation=old)
             got = tokens.authenticate(token)
             self.assertEqual(got.auth, (gen, tokens.fingerprint(token)))
+
+class BuildIdentityTests(ContainerThreadTests):
+    """A token generation identifies ONE build: a write signed with a token minted for one build is never
+    committed as another's, across a same-install, same-version base rebuild (a new digest), whether the
+    hub asked for it (the attempt's token was minted before the request) or the supervisor swapped it on
+    its own (admission mints the attempt's one token)."""
+
+    def setUp(self):
+        super().setUp()
+        from broker import services
+
+        self.sent = []
+        patcher = mock.patch.object(services, "put_settings", side_effect=lambda row: self.sent.append(
+            (row.generation, row.settings_pending)) or {})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def issued(self):
+        from broker.models import IssuedGeneration
+
+        return sorted(IssuedGeneration.objects.filter(app_id=self.install.app_id).values_list("generation", "image"))
+
+    def swap(self, image):
+        """The supervisor rebuilt the connector on a new base (same version, new digest) and its manifest was
+        verified against it; the catalog lists it from the same publisher."""
+        from broker.models import AppInstall
+
+        AppInstall.objects.filter(pk=self.install.pk).update(manifest_image=image)
+
+    def admit(self, image):
+        from broker import catalog
+        from broker.models import AppInstall
+
+        from .test_bindings import admitted
+
+        with mock.patch.object(catalog, "by_image", return_value=admitted("blackdiamondhub", image)):
+            return bindings.admit_running(AppInstall.objects.get(pk=self.install.pk))
+
+    def test_a_write_in_flight_across_a_base_rebuild_is_never_the_new_builds(self):
+        from broker import tokens
+        from broker.models import AppInstall
+
+        from .test_bindings import DIGEST_A, DIGEST_B
+
+        old = self.auth()
+        self.assertEqual(tokens.image_of("econet", old[0]), DIGEST_A)
+        threads, errors, done, _paused, go = self.paused_apply(auth=old)
+        self.swap(DIGEST_B)
+        more, errors2, done2 = self.run_threads(lambda: self.admit(DIGEST_B))
+        more[0].join(0.5)
+        self.assertTrue(more[0].is_alive(), "the admission waits for the write in flight")
+        go.set()
+        for t in threads + more:
+            t.join(WAIT * 2)
+        self.assertEqual(errors + errors2, [])
+        # Committed before the admission, as the build that was approved then (the old one), or refused.
+        self.assertIn(done[0][1], (None, "stale: heater: its connector's running image changed"), done)
+        self.assertEqual(done2[0][1], "admitted")
+        row = AppInstall.objects.get(pk=self.install.pk)
+        self.assertEqual((row.admitted_image, tokens.image_of("econet", row.generation)), (DIGEST_B, DIGEST_B))
+        self.assertEqual((row.previous_generation, row.settings_pending), (old[0], True))
+        self.assertEqual(self.sent, [(row.generation, True)])  # sent once, after the commit
+        # After it: the old build's token is still accepted for calls (until the new one is seen) but no
+        # write signed with it commits as the new build's.
+        before = CurrentValue.objects.count()
+        with self.assertRaises(bindings.Stale):
+            apply.apply(self.heater, self.decoded(), "connector", evaluate=False, auth=old)
+        self.assertEqual(CurrentValue.objects.count(), before)
+        apply.apply(self.heater, self.decoded(), "connector", evaluate=False, auth=self.auth())
+
+    def test_negative_control_without_build_identity_the_old_token_would_commit_as_the_new_build(self):
+        """The check above is what refuses it: with ``minted_for`` ignored, the same write commits."""
+        from broker import tokens
+
+        from .test_bindings import DIGEST_B
+
+        old = self.auth()
+        self.swap(DIGEST_B)
+        self.assertEqual(self.admit(DIGEST_B), "admitted")
+        with mock.patch.object(tokens, "minted_for", return_value=True):
+            apply.apply(self.heater, self.decoded(), "connector", evaluate=False, auth=old)
+        self.assertTrue(CurrentValue.objects.exists())
+
+    def test_a_hub_asked_rebuild_mints_once_and_admission_mints_nothing_more(self):
+        from broker import services
+        from broker.models import AppInstall
+
+        from .test_bindings import DIGEST_A, DIGEST_B
+
+        g1 = AppInstall.objects.get(pk=self.install.pk).generation
+        services._mint_for_build(AppInstall.objects.get(pk=self.install.pk), DIGEST_B)  # update_build's mint
+        minted = self.issued()
+        self.assertEqual(len(minted), 2)
+        self.swap(DIGEST_B)
+        self.assertEqual(self.admit(DIGEST_B), "admitted")
+        self.assertEqual(self.issued(), minted)
+        row = AppInstall.objects.get(pk=self.install.pk)
+        self.assertEqual((row.previous_generation, dict(minted)[row.generation]), (g1, DIGEST_B))
+        self.assertEqual(self.sent, [])  # nothing more to send: the PUT carried it
+        self.assertEqual(dict(minted)[g1], DIGEST_A)
+
+    def test_admission_back_on_the_old_build_rebinds_its_existing_generation(self):
+        """An update asked for build B failed after the hub minted B's token; the old build A still runs
+        (verified again): admission goes back to A's generation, minting and overwriting nothing."""
+        from broker import services
+        from broker.models import AppInstall
+
+        from .test_bindings import DIGEST_A, DIGEST_B
+
+        g1 = AppInstall.objects.get(pk=self.install.pk).generation
+        services._mint_for_build(AppInstall.objects.get(pk=self.install.pk), DIGEST_B)
+        minted = self.issued()
+        g2 = AppInstall.objects.get(pk=self.install.pk).generation
+        self.assertEqual(self.admit(DIGEST_A), bindings.RETOKENED)
+        self.assertEqual(self.issued(), minted)
+        row = AppInstall.objects.get(pk=self.install.pk)
+        self.assertEqual((row.generation, row.previous_generation, row.settings_pending), (g1, g2, True))
+        self.assertEqual(self.sent, [(g1, True)])
+        apply.apply(self.heater, self.decoded(), "connector", evaluate=False, auth=self.auth(g1))
+        with self.assertRaises(bindings.Stale):  # minted for the build that failed
+            apply.apply(self.heater, self.decoded(), "connector", evaluate=False, auth=self.auth(g2))

@@ -20,7 +20,7 @@ from appliances.models import CurrentValue
 from broker import remote, services, supervisor, tokens
 from broker.models import AppInstall
 
-from .base import auth, make_install, manifest
+from .base import admit, auth, make_install, manifest
 from .test_rebuilds import IMG_A, IMG_B, RebuildTestCase
 from .test_supervisor import SUPERVISOR
 
@@ -39,8 +39,7 @@ class HeldImageTests(RebuildTestCase):
                      settings=[], settings_pages=[], permissions=["appliances.report"])
         self.record = make_install("hello", runtime=AppInstall.CONTAINER, version="1.0.0", approved_network="none",
                                    manifest=m, requested=["appliances.report"], grants=["appliances.report"])
-        AppInstall.objects.filter(pk=self.record.pk).update(publisher="x", admitted_image=IMG_A, manifest_image=IMG_A)
-        self.record.refresh_from_db()
+        admit(self.record, IMG_A, publisher="x", manifest_image=IMG_A)
         self.sup.seed("hello", version="1.0.0", slot=self.record.slot, image=IMG_A)
         self.heater = bindings.create_appliance("heater", self.record, TYPE, "Water heater")
         for name, value in (("_upstream", "http://app"), ("_ready", None)):

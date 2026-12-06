@@ -67,6 +67,28 @@ class MigrationTests(TransactionTestCase):
         AppInstall = new.get_model("broker", "AppInstall")
         self.assertEqual(set(AppInstall.objects.values_list("publisher", "admitted_image")), {("", "")})
 
+    def test_an_installed_connectors_token_stays_its_builds_across_the_deploy(self):
+        """A token identifies one build: the generations a container install holds before the deploy are
+        recorded as minted for the image it runs (admitted as it is), so its writes go on committing after
+        the restart; an install the hub ran nothing for records "" (its first admission mints)."""
+        econet, arctic = self._seed()
+        image = "ghcr.io/blackdiamondhub/econet@sha256:" + "a" * 64
+        AppInstall = self.old.get_model("broker", "AppInstall")
+        AppInstall.objects.filter(pk=econet.pk).update(runtime="container", manifest_image=image, generation=7,
+                                                       previous_generation=6, settings_pending=True)
+        AppInstall.objects.filter(pk=arctic.pk).update(generation=3)
+        new = _migrate(AFTER)
+        Issued = new.get_model("broker", "IssuedGeneration")
+        self.assertEqual(sorted(Issued.objects.values_list("app_id", "generation", "image")),
+                         [("arctic", 3, ""), ("rheem_hpwh", 6, image), ("rheem_hpwh", 7, image)])
+        self.assertEqual(new.get_model("broker", "AppInstall").objects.get(pk=econet.pk).admitted_image, image)
+
+        from broker import tokens
+        from broker.models import AppInstall as Live
+
+        row = Live.objects.get(pk=econet.pk)
+        self.assertTrue(tokens.minted_for(row, 7) and tokens.minted_for(row, 6))
+
     def test_reverse_refuses_while_an_appliance_has_no_connector_and_then_works(self):
         self._seed()
         _migrate(AFTER)

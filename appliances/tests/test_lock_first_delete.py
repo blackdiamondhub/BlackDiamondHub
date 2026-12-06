@@ -2,8 +2,12 @@
 any child (broker.models.LockFirstDelete). Django's collector writes the children first and the parent
 last, the reverse of install → appliance → binding → mapping → incident → delivery, and a live apply
 holding the parent and waiting for a child would deadlock with it."""
+import threading
+from unittest import mock
+
 from django.apps import apps
-from django.test import TestCase
+from django.db import connection
+from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 
 from appliances import bindings
@@ -82,3 +86,87 @@ class LockFirstDeleteTests(TestCase):
             rec.op = "plain delete"
             models.Model.delete(Appliance.objects.get(pk=heater.pk))
         self.assertNotEqual(rec.violations(), [])
+
+
+class LockedSetDeleteTests(TransactionTestCase):
+    """A queryset delete deletes only the rows it locked that still match (``LockFirstQuerySet.delete``):
+    a row another transaction inserts, or changes to match, after the lock is never deleted unlocked, and
+    a row changed so that it no longer matches before the lock is left alone."""
+
+    def setUp(self):
+        self.install = connector_install()
+        self.a = appliance(self.install, key="a", name="Old")
+        self.b = appliance(self.install, key="b", name="Old")
+
+    def _in_thread(self, fn):
+        out = []
+
+        def run():
+            try:
+                out.append(fn())
+            finally:
+                connection.close()
+
+        t = threading.Thread(target=run)
+        t.start()
+        return t, out
+
+    def _late_insert(self):
+        """lock_children (run once the rows are locked, before the delete) lets another transaction insert
+        a matching row and commit."""
+        real = Appliance.lock_children
+
+        def hook(using, pks):
+            t, _ = self._in_thread(lambda: appliance(self.install, key="late", name="Old").pk)
+            t.join(10)
+            return real(using, pks)
+
+        return mock.patch.object(Appliance, "lock_children", side_effect=hook)
+
+    def test_a_row_inserted_after_the_lock_is_not_deleted(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("needs real concurrent transactions")
+        with self._late_insert():
+            count, _ = Appliance.objects.filter(name="Old").delete()
+        self.assertEqual(list(Appliance.objects.values_list("key", flat=True)), ["late"])
+        self.assertGreaterEqual(count, 2)
+
+    def test_negative_control_a_delete_by_predicate_takes_the_late_row(self):
+        """What the class of bug looks like: deleting by the predicate after locking a pk set also deletes
+        the row inserted after the lock, which was never locked."""
+        if connection.vendor != "postgresql":
+            self.skipTest("needs real concurrent transactions")
+        from django.db import models, transaction
+
+        qs = Appliance.objects.filter(name="Old")
+        with self._late_insert(), transaction.atomic():
+            pks = list(Appliance._base_manager.select_for_update().filter(pk__in=list(qs.values_list("pk", flat=True)))
+                       .order_by("pk").values_list("pk", flat=True))
+            Appliance.lock_children("default", pks)
+            models.QuerySet.delete(qs)
+        self.assertFalse(Appliance.objects.exists())
+
+    def test_a_row_changed_to_not_match_before_the_lock_is_left_alone(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("needs real concurrent transactions")
+        from django.db import transaction
+
+        held, release = threading.Event(), threading.Event()
+
+        def renaming():
+            with transaction.atomic():
+                row = Appliance.objects.select_for_update().get(pk=self.a.pk)
+                held.set()
+                release.wait(10)
+                row.name = "Kept"
+                row.save(update_fields=["name"])
+
+        t, _ = self._in_thread(renaming)
+        self.assertTrue(held.wait(10))
+        d, out = self._in_thread(lambda: Appliance.objects.filter(name="Old").delete())
+        d.join(0.5)
+        self.assertTrue(d.is_alive(), "the delete waits for the row lock")
+        release.set()
+        t.join(10)
+        d.join(10)
+        self.assertEqual(list(Appliance.objects.values_list("key", "name")), [("a", "Kept")])
