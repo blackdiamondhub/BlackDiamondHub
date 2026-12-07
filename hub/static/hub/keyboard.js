@@ -62,7 +62,12 @@
         return list[list.indexOf(el) + 1] || null;
     }
 
+    // A one-paragraph field (a bdh-sdk "text" setting, textarea[data-bdh-text]) takes no
+    // line breaks, so its Enter key moves on like a one-line field's, but never submits.
+    function paragraph(el) { return el.tagName === 'TEXTAREA' && el.hasAttribute('data-bdh-text'); }
+
     function enterLabel(el) {
+        if (paragraph(el)) return nextField(el) ? 'Next' : 'Done';
         if (el.tagName === 'TEXTAREA') return '↵';
         if (nextField(el)) return 'Next';
         const btn = el.form && el.form.querySelector('button[type=submit], input[type=submit], button:not([type])');
@@ -132,11 +137,26 @@
     function enter() {
         const el = field;
         if (!el) return;
-        if (el.tagName === 'TEXTAREA') { insert('\n'); return; }
+        const opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+        if (paragraph(el)) {
+            const next = nextField(el);
+            if (next) { next.focus(); open(next); return; }
+            close();
+            el.blur();
+            return;
+        }
+        if (el.tagName === 'TEXTAREA') {
+            // Ask first, as a hardware key would: a field that cancels the
+            // keydown (one-paragraph "text" settings) gets nothing, and its
+            // selection is left alone.
+            const go = el.dispatchEvent(new KeyboardEvent('keydown', opts));
+            if (go) insert('\n');
+            el.dispatchEvent(new KeyboardEvent('keyup', opts));
+            return;
+        }
         if (blocked(el)) return;
         const next = nextField(el);
         if (next) { next.focus(); open(next); return; }
-        const opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
         const ok = el.dispatchEvent(new KeyboardEvent('keydown', opts));
         el.dispatchEvent(new KeyboardEvent('keyup', opts));
         const form = el.form;

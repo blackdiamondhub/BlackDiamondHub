@@ -17,9 +17,10 @@ from hub.modes import (
 )
 from bdh_sdk import units
 from bdh_sdk.location import location as hub_location
-from bdh_sdk.plugins import BOOL, MULTI, SECRET
+from bdh_sdk.plugins import BOOL, MULTI, SECRET, TEXT
+from bdh_sdk.settings import clean_text
 
-from . import assistant_switch, store, vault
+from . import assistant_switch, site_facts, store, vault
 from .models import AppSetting
 
 
@@ -436,6 +437,8 @@ def _is_secret(spec, setting):
 def _rows(spec, saved, posted=None, errors=None):
     rows = []
     stored = None
+    facts = _ASK
+    texts = 0
     for setting in spec.settings:
         if _is_secret(spec, setting):
             # Write-only: whether it's set, never the value (not even the posted one).
@@ -445,19 +448,37 @@ def _rows(spec, saved, posted=None, errors=None):
             rows.append({"s": setting, "secret": True, "value": None, "default": None, "saved": False,
                          "is_set": setting.key in stored or bool(saved.get(setting.key)),
                          "error": (errors or {}).get(setting.key, "")})
-            continue
-        default = store.fallback(spec.id, setting)
-        if posted is not None and setting.key in posted:
-            value = posted[setting.key]
         else:
-            value = saved.get(setting.key, default)
-        rows.append({
-            "s": setting, "value": value, "default": default, "saved": setting.key in saved,
-            "error": (errors or {}).get(setting.key, ""),
-        })
-        if setting.type == MULTI:
-            rows[-1]["picks"] = _picks(setting, value)
+            default = store.fallback(spec.id, setting)
+            if posted is not None and setting.key in posted:
+                value = posted[setting.key]
+            else:
+                value = saved.get(setting.key, default)
+            rows.append({
+                "s": setting, "value": value, "default": default, "saved": setting.key in saved,
+                "error": (errors or {}).get(setting.key, ""),
+            })
+            if setting.type == MULTI:
+                rows[-1]["picks"] = _picks(setting, value)
+            if setting.type == TEXT:
+                # sdk/bdh/textsetting.js finds a field's counter and notes by its id in a CSS
+                # selector, and a setting key may hold any character (a quote broke the page's
+                # later rows), so the id is a counter, never the key. The name stays the key.
+                # "hst-" can't collide with the other rows' "hs-<key>" ids.
+                texts += 1
+                rows[-1]["dom_id"] = f"hst-text-{texts}"
+                # The counter as the page's JS will show it (cleaned, code points), also without JS.
+                shown = clean_text(value if isinstance(value, str) else "")
+                rows[-1]["count"] = len(shown if shown is not None else value)
+        # The note goes on any row that asks, secret rows included (bdh-sdk allows the flag on every type).
+        if getattr(setting, "site_facts_note", False) is True:
+            if facts is _ASK:
+                facts = site_facts.facts()
+            rows[-1]["facts"] = facts
     return rows
+
+
+_ASK = object()
 
 
 def _picks(setting, value):
@@ -558,15 +579,19 @@ def app_settings(request, app_id):
             guests["shared"] = request.POST.get("guests") == "on"
         return _render(request, "hub_settings/app.html", spec.id, spec=spec, label=_label(spec),
                        rows=_rows(spec, saved, raw, errors), pages=_pages(spec), has_errors=True,
-                       guests=guests, status=400)
+                       guests=guests, has_text=_has_text(spec), status=400)
 
     pages = _pages(spec)
     if not spec.settings and len(pages) == 1 and guests is None:
         # Nothing to show here but one link: skip straight to the page.
         return redirect(pages[0]["url"])
     return _render(request, "hub_settings/app.html", spec.id, spec=spec, label=_label(spec),
-                   rows=_rows(spec, saved), pages=pages, guests=guests,
+                   rows=_rows(spec, saved), pages=pages, guests=guests, has_text=_has_text(spec),
                    just_saved=request.GET.get("saved") == "1")
+
+
+def _has_text(spec):
+    return any(s.type == TEXT for s in spec.settings)
 
 
 LOCATION_APP, LOCATION_KEY = "hub", "location"
