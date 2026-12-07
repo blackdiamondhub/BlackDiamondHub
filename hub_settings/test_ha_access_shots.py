@@ -252,6 +252,23 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
             defaults=dict(first_seen=timezone.now() - datetime.timedelta(days=ago, hours=2),
                           last_seen=timezone.now() - datetime.timedelta(hours=ago * 3), count=n))
 
+    def test_apps_row_with_talks_to(self):
+        # The Apps list row with both markers: "Check what it talks to" (the connection report) and
+        # the Home Assistant flag, unlimited (amber) and limited.
+        marks = mock.patch("hub_settings.apps_views._connection_marks", lambda: ({"hello"}, False))
+        marks.start()
+        self.addCleanup(marks.stop)
+        apps = reverse("hub_settings_apps")
+        self.reset()
+        self.publish(ver("1.0.0", LEGACY))
+        services.install("hello")
+        self.shoot("71_apps_list_check_and_unlimited", apps, SIZES)
+        self.reset()
+        self.publish(ver("1.0.0", "ha.call:switch.turn_on@pick:switch.*", "ha.call:switch.turn_off@pick:switch.*"))
+        services.install("hello")
+        self.shoot("72_apps_list_check_and_limited", apps, SIZES)
+        self.report("problems_apps_row.json")
+
     def test_shots(self):
         m = self.manage()
         # 1 frame: nothing chosen
@@ -490,6 +507,9 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
             rec = AppInstall.objects.get(app_id=dc)
             assert not any(s.proposed for s in HaPickState.objects.filter(install=rec)), "MI got seeds"
             self.shoot("46_mi_install_no_seeds", reverse("hub_settings_app_manage", args=[dc]), anchor="#ha")
-        with open(f"{OUT}/problems.json", "w") as f:
+        self.report()
+
+    def report(self, name="problems.json"):
+        with open(f"{OUT}/{name}", "w") as f:
             json.dump(self.problems, f, indent=1)
         print("SHOT PROBLEMS", json.dumps(self.problems))
