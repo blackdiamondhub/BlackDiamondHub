@@ -23,6 +23,8 @@
     .ap-ctl form { margin: 0; }
     .ap-ctl .hst-btn { min-height: 48px; }
     .ap-allow .bdh-hold { width: auto; max-width: 100%; }
+    /* A compact hold keeps its right edge when its result is longer (hub hold rule): the row's right end. */
+    .ap-ctl form.ap-allow { align-self: flex-end; }
     @media (max-width: 760px) {
         .ap-con .hst-row { flex-wrap: wrap; }
         .ap-con .hst-row .lbl { flex: 1 0 100%; }
@@ -33,6 +35,7 @@
         .ap-con .acts > form.ap-del .bdh-hold { width: 100%; }
         .ap-loose .acts > a.hst-btn { flex: 1 0 100%; }
         .ap-ctl { align-items: stretch; padding-left: 16px; padding-right: 16px; }
+        .ap-ctl form.ap-allow { align-self: stretch; }
         .ap-ctl .bdh-hold, .ap-ctl .hst-btn { width: 100%; }
     }
 </style>
