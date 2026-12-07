@@ -117,4 +117,4 @@ noiseprotocol==0.3.1
 protobuf==7.36.2
 tzlocal==5.4.5
 # Hub plugin contract; apps in their own repos depend on it too.
-bdh-sdk @ https://github.com/blackdiamondhub/bdh-sdk/releases/download/v0.65.0b3/bdh_sdk-0.65.0b3-py3-none-any.whl#sha256=6e67877d45cb13530ee944606f6d3c8451d0c304c938585ca1a9ac9d1652fcb8
+bdh-sdk @ https://github.com/blackdiamondhub/bdh-sdk/releases/download/v0.65.0b4/bdh_sdk-0.65.0b4-py3-none-any.whl#sha256=dec82b8a9515873da2869ee2849f0f6c7e54175d4a11779d4313c421cb25cdf2
