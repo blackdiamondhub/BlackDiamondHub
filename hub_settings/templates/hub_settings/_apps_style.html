@@ -78,9 +78,10 @@
     /* List row flags (UX): each on its own line under the details, aligned with the name;
        warnings share one amber, weight and icon. */
     .ap-item .ap-go small.ap-flags { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; }
-    .ap-item .ap-flags > span { display: block; color: var(--mut); }
+    .ap-item .ap-flags > span { display: flex; align-items: baseline; gap: 4px; color: var(--mut); }
     .ap-item .ap-flags > .ap-check, .ap-item .ap-flags > .ap-haflag.warn { color: #ffc94d; font-weight: 600; }
-    .ap-item .ap-flags .fa-triangle-exclamation { font-size: 1em; margin-right: 2px; }
+    .ap-item .ap-flags .fa-triangle-exclamation { flex: 0 0 auto; font-size: 1em; }
+    .ap-item .ap-flags .ap-ft { display: block; min-width: 0; }
     .ap-note.bad { color: #ff8a80; }
     .hst-btn.sm { height: 48px; padding: 0 14px; font-size: 13.5px; }
     .hst-btn.sm.ap-upd, #ap-build-row .hst-btn { height: 48px; min-width: 48px; } /* touch targets (UI rules) */

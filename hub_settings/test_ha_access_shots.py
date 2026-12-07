@@ -41,6 +41,7 @@ from .test_ha_choose_ui import COVERED
 OUT = os.environ.get("BDH_SHOTS_OUT", "/w/out/shots")
 SIZES = [(1920, 1080), (1680, 1050), (1440, 900), (1280, 800), (390, 844)]
 TWO = [(1920, 1080), (390, 844)]
+PHONE = [(390, 844)]
 LEGACY = "ha.call:switch.turn_on"
 
 OVERLAP = r"""
@@ -114,8 +115,8 @@ for (const row of document.querySelectorAll('.ap-item')) {
     else if (Math.abs(top(n, i) - top(...chars[j])) > 2) out.push([label, 'dot ends a line']);
   });
   if (flags) {
-    const nb = name.getBoundingClientRect();
-    let prev = det.getBoundingClientRect().bottom;
+    const nb = name.getBoundingClientRect(), ds = getComputedStyle(det);
+    let prev = det.getBoundingClientRect().bottom, note = false;
     for (const f of flags.children) {
       const b = f.getBoundingClientRect(), t = f.textContent.trim();
       if (b.top < prev) out.push([label, 'flag shares a line', t]);
@@ -124,6 +125,28 @@ for (const row of document.querySelectorAll('.ap-item')) {
       const warn = f.matches('.ap-check, .warn'), icons = f.querySelectorAll('i');
       if (warn && (icons.length !== 1 || !icons[0].matches('.fa-triangle-exclamation[aria-hidden="true"]'))) out.push([label, 'flag icon', t]);
       if (t.includes('\u26a0')) out.push([label, 'text warning sign', t]);
+      // Severity order: warnings, then muted notes in the details line's grey and weight, no icon.
+      if (warn && note) out.push([label, 'warning below a note', t]);
+      if (!warn) {
+        note = true;
+        const cs = getComputedStyle(f);
+        if (cs.color !== ds.color || cs.fontWeight !== ds.fontWeight) out.push([label, 'note not styled like the details', t]);
+        if (icons.length) out.push([label, 'note has an icon', t]);
+      }
+      // Hanging indent: every line of the text starts at the text's left edge, right of the icon.
+      const ft = f.querySelector('.ap-ft');
+      if (!ft) out.push([label, 'flag text not in its own block', t]);
+      else {
+        const r = document.createRange(); r.selectNodeContents(ft);
+        const fl = ft.getBoundingClientRect().left;
+        const lines = [...r.getClientRects()].filter(x => x.width > 0);
+        if (lines.some(x => Math.abs(x.left - fl) > 1)) out.push([label, 'wrapped flag line not under its text', t]);
+        if (icons.length) {
+          const ib = icons[0].getBoundingClientRect();
+          if (ib.right > fl + 0.5) out.push([label, 'flag text overlaps its icon', t]);
+          if (lines.length && (lines[0].top >= ib.bottom || lines[0].bottom <= ib.top)) out.push([label, 'flag text not beside its icon', t]);
+        }
+      }
       prev = b.bottom;
     }
   }
@@ -308,12 +331,56 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
         self.reset()
         self.publish(ver("1.0.0", LEGACY))
         services.install("hello")
-        self.shoot("71_apps_list_check_and_unlimited", apps, SIZES)
+        self.shoot("71_apps_list_check_and_unlimited", apps, PHONE)
         self.reset()
         self.publish(ver("1.0.0", "ha.call:switch.turn_on@pick:switch.*", "ha.call:switch.turn_off@pick:switch.*"))
         services.install("hello")
-        self.shoot("72_apps_list_check_and_limited", apps, SIZES)
+        self.shoot("72_apps_list_check_and_limited", apps, PHONE)
+        # A muted note ("Waiting for you": an update waits on the admin) below a warning.
+        self.reset()
+        self.publish(ver("1.0.0", LEGACY))
+        services.install("hello")
+        self.publish(ver("2.0.0", LEGACY + "@switch.eco_dhw"), ver("1.0.0", LEGACY))
+        services.update_to("hello")
+        self.shoot("73_apps_list_waiting_and_warning", apps, TWO)
+        self.wrap_probe(apps)
         self.report("problems_apps_row.json")
+
+    def wrap_probe(self, path):
+        """The hanging indent, proved on flags squeezed so every one wraps: the text starts beside
+        its icon and every wrapped line starts under the text. Controls, each caught by its own check:
+        the old inline layout (icon, space, text), where a wrapped line runs back under the icon; and
+        text that drops below its icon."""
+        squeeze = ".ap-item .ap-flags > span { max-width: 110px; }"
+        old_inline = (".ap-item .ap-flags > span { display: block !important; }"
+                      ".ap-item .ap-flags .ap-ft { display: inline !important; }")  # the page's style sits later in the body
+        space = "document.querySelectorAll('.ap-flags i').forEach(i => i.after(document.createTextNode(' ')))"
+        wrapped = """() => [...document.querySelectorAll('.ap-flags .ap-ft')].filter(ft => {
+            const r = document.createRange(); r.selectNodeContents(ft);
+            return new Set([...r.getClientRects()].map(x => Math.round(x.top))).size > 1; }).length"""
+        for name, css, js, want in (
+                ("probe", squeeze, "", None),
+                ("control_under_icon", squeeze + old_inline, space, "wrapped flag line not under its text"),
+                ("control_below_icon", squeeze + ".ap-item .ap-flags > span { display: block !important; }", "",
+                 "flag text not beside its icon")):
+            pg = self.page(390, 844)
+            pg.goto(self.live_server_url + path)
+            pg.wait_for_load_state("networkidle")
+            pg.add_style_tag(content=css)
+            if js:
+                pg.evaluate(js)
+            pg.evaluate("document.querySelector('.ap-flags').scrollIntoView({block: 'center'})")
+            n = pg.evaluate(wrapped)
+            found = {r[1] for r in pg.evaluate("() => {" + ROW_LINES + "}")} & {
+                "wrapped flag line not under its text", "flag text not beside its icon"}
+            pg.screenshot(path=f"{OUT}/73_wrap_{name}_390.png", full_page=False)
+            pg.context.close()
+            if not n:
+                self.problems.append(("wrap " + name, "no flag wrapped"))
+            elif want is None and found:
+                self.problems.append(("wrap " + name, sorted(found)))
+            elif want is not None and want not in found:
+                self.problems.append(("wrap " + name, "control not caught", sorted(found)))
 
     def test_shots(self):
         m = self.manage()

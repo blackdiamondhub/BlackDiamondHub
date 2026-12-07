@@ -2938,7 +2938,7 @@ def _run_later(fn):
 
 
 def settle_presented(install):
-    """Any broker RPC (the SDK's startup hub.brand included) authenticated
+    """Any broker RPC (the SDK's startup announce included) authenticated
     with the pending generation's token, by an app that has run since it
     was handed it: the new container is up and presents that token, so
     settle the swap now. If an update or an admin change holds the app (or

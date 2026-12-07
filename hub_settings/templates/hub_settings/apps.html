@@ -57,8 +57,8 @@
         <a class="lbl ap-go" href="{{ a.manage_url }}{% if a.check %}?show=talks-to#talks-to{% elif a.updated and not a.update %}#whats-new{% endif %}">
             <b>{{ a.label }}{% if a.updated and not a.update %}<span class="ap-pill new">Updated</span>{% endif %}</b>
             <small>v{{ a.version }}{% if a.beta %}<span class="ap-pill beta">Beta</span>{% endif %}{% if a.lifecycle %} ·&nbsp;{{ a.lifecycle }}{% endif %}{% if a.lan %} ·&nbsp;<span style="color:#ffd36b">local network</span>{% endif %}{% if a.update_failed and not a.update %}<span class="ap-upsep"> ·&nbsp;</span><span class="ap-upfail">Update failed</span>{% endif %}</small>
-            {# Flags (UX): one per line under the details, most serious first, all with the same warning icon. #}
-            {% if a.ha_flag or a.check %}<small class="ap-flags">{% if a.ha_flag %}<span class="ap-haflag{% if a.ha_flag.1 %} warn{% endif %}">{% if a.ha_flag.1 %}<i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> {% endif %}{{ a.ha_flag.0 }}</span>{% endif %}{% if a.check %}<span class="ap-check"><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> Check what it talks to</span>{% endif %}</small>{% endif %}
+            {# Flags (UX): own lines under the details; amber warnings first (each with the one icon), muted notes last; text in its own block for a hanging indent. #}
+            {% if a.ha_flag or a.check %}<small class="ap-flags">{% if a.ha_flag and a.ha_flag.1 %}<span class="ap-haflag warn"><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i><span class="ap-ft">{{ a.ha_flag.0 }}</span></span>{% endif %}{% if a.check %}<span class="ap-check"><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i><span class="ap-ft">Check what it talks to</span></span>{% endif %}{% if a.ha_flag and not a.ha_flag.1 %}<span class="ap-haflag"><span class="ap-ft">{{ a.ha_flag.0 }}</span></span>{% endif %}</small>{% endif %}
         </a>
         {# While an update runs the row shows its status only, no button (#505 UX 4). #}
         {% if a.busy %}

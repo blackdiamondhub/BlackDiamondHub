@@ -82,7 +82,7 @@ def rpc(request, op):
         return _error("unknown_op", f"no op {op!r}", 404)
     if install.pending_access:
         # The new container presents the pending token (on any call: the
-        # SDK's startup hub.brand comes first): settle the swap now, or once
+        # SDK's startup announce comes first): settle the swap now, or once
         # the lease is free. Never fails the call itself.
         try:
             install = services.settle_presented(install)
@@ -127,7 +127,13 @@ def rpc(request, op):
         return _error("error", type(exc).__name__, 500)
     if op in ops.AUDITED:
         _audit(install.app_id, op, True, _summary(op, payload))
-    return JsonResponse({"ok": True, "result": result}, encoder=DjangoJSONEncoder)
+    try:
+        return JsonResponse({"ok": True, "result": result}, encoder=DjangoJSONEncoder)
+    except (TypeError, ValueError) as exc:
+        # An op returned something JSON can't carry: the hub's bug, answered
+        # like any other unexpected failure rather than a crash past this view.
+        log.exception("broker op %s for %s returned a result that isn't JSON", op, install.app_id)
+        return _error("error", type(exc).__name__, 500)
 
 
 def _summary(op, payload, reason=None):

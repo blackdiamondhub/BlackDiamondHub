@@ -405,20 +405,29 @@ class AppsListTests(HaScreens):
                 text = html.unescape(re.sub(r"<[^>]+>", "", item))
                 for m in re.finditer("\u00b7", text):
                     self.assertEqual(text[m.end():m.end() + 1], "\u00a0", (case, text))
-                shown = [f for f in (flag, ("Check what it talks to", True) if check else None) if f]
+                # Severity order (UX): amber warnings first (Home Assistant's, then the check), muted notes last.
+                shown = [f for f in ((flag if flag and flag[1] else None), ("Check what it talks to", True) if check else None,
+                                     (flag if flag and not flag[1] else None)) if f]
                 if not shown:
                     self.assertEqual(len(lines), 1, case)
                     continue
                 self.assertEqual(lines[1][0], ' class="ap-flags"', case)
-                spans = re.findall(r'<span class="([^"]*)">(.*?)</span>', lines[1][1], re.S)
+                # Each flag: <span class="..."> [icon] <span class="ap-ft">text</span></span>
+                spans = re.findall(r'<span class="(ap-haflag(?: warn)?|ap-check)">(.*?)</span></span>', lines[1][1], re.S)
+                self.assertEqual(len(spans), len(re.findall(r'<span class="ap-ft">', lines[1][1])), case)
                 self.assertEqual([html.unescape(re.sub(r"<[^>]+>", "", s)).strip() for _, s in spans],
                                  [t for t, _ in shown], case)
+                warns = [cls == "ap-check" or cls.endswith(" warn") for cls, _ in spans]
+                self.assertEqual(warns, sorted(warns, reverse=True), ("a note before a warning", case))
                 for (cls, body), (_, warn) in zip(spans, shown):
                     icons = re.findall(r"<i\b[^>]*>", body)
+                    # The icon sits outside the text block, so a wrapped line starts under the text.
+                    self.assertRegex(body, r'^(<i\b[^>]*></i>)?<span class="ap-ft">[^<]*$', case)
                     if warn:
                         self.assertIn("warn" if "ap-haflag" in cls else "ap-check", cls, case)
                         self.assertEqual(icons, ['<i class="fa-solid fa-triangle-exclamation" aria-hidden="true">'], case)
                     else:
+                        self.assertNotIn("warn", cls, case)
                         self.assertEqual(icons, [], case)
         self.assertEqual(seen, 80)
         # The approval row's "Asks for:" line joins its parts the same way.
@@ -426,12 +435,16 @@ class AppsListTests(HaScreens):
         self.assertEqual(asks, "Helper service: go2rtc \u00b7\u00a0Helper service: aec")
 
     def test_flag_styles_line_up(self):
-        """Flags are block lines in a column; both warnings share one colour and weight."""
+        """Flags are lines in a column, each a row of icon and text block (a hanging indent); both
+        warnings share one colour and weight; a muted note keeps the details line's grey and weight."""
         page = self.apps()
         self.assertIn(".ap-item .ap-go small.ap-flags { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; }", page)
-        self.assertIn(".ap-item .ap-flags > span { display: block;", page)
+        self.assertIn(".ap-item .ap-flags > span { display: flex; align-items: baseline; gap: 4px; color: var(--mut); }", page)
         self.assertIn(".ap-item .ap-flags > .ap-check, .ap-item .ap-flags > .ap-haflag.warn { color: #ffc94d; font-weight: 600; }", page)
-        self.assertNotRegex(page, r"\.ap-(check|haflag)[^{]*\{[^}]*white-space: nowrap")
+        self.assertIn(".ap-item .ap-flags .fa-triangle-exclamation { flex: 0 0 auto;", page)
+        self.assertIn(".ap-item .ap-flags .ap-ft { display: block; min-width: 0; }", page)
+        self.assertNotRegex(page, r"\.ap-(check|haflag|ft)[^{]*\{[^}]*white-space: nowrap")
+        self.assertNotRegex(page, r"\.ap-haflag(?!\.warn)[^{]*\{[^}]*(font-weight|color)")
 
     def test_limits_off_shows_on_the_apps_page(self):
         self.assertNotIn("are off.", self.apps())

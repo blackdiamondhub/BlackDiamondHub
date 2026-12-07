@@ -332,16 +332,16 @@ class SettleOnFirstCallTests(BoundBase):
         self.new = token_for(self.record())
         self.assertIsNotNone(self.record().pending_access)
 
-    def brand(self, token):
+    def announce(self, token):
+        """The SDK runtime's startup read (bdh_sdk.rpc.ANNOUNCE_OP)."""
         limiter.reset()
-        return self.client.post("/_broker/rpc/hub.brand", "{}", content_type="application/json",
+        return self.client.post("/_broker/rpc/state.keys", '{"app": "hello"}', content_type="application/json",
                                 SERVER_PORT="8099", HTTP_AUTHORIZATION=f"Bearer {token}")
 
-    def test_the_startup_brand_read_settles_it(self):
+    def test_the_startup_announce_settles_it(self):
         self.waiting_swap()
-        resp = self.brand(self.new)
+        resp = self.announce(self.new)
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(sorted(resp.json()["result"]), ["name", "subtitle"])  # JSON, no file paths
         self.assertIsNone(self.record().pending_access)
         self.assertEqual(self.access(), [HALL])
         self.assertEqual(self.light(self.new, "light.hall").status_code, 200)
@@ -351,13 +351,13 @@ class SettleOnFirstCallTests(BoundBase):
         queued = []
         with mock.patch.object(services, "_run_later", queued.append), \
                 mock.patch.object(leases, "held", side_effect=services.Busy("hello", "update")):
-            self.assertEqual(self.brand(self.new).status_code, 200)  # the call itself never fails
+            self.assertEqual(self.announce(self.new).status_code, 200)  # the call itself never fails
         self.assertIsNotNone(self.record().pending_access)
         self.assertEqual(len(queued), 1)
         # A second call while queued doesn't queue another.
         with mock.patch.object(services, "_run_later", queued.append), \
                 mock.patch.object(leases, "held", side_effect=services.Busy("hello", "update")):
-            self.brand(self.new)
+            self.announce(self.new)
         self.assertEqual(len(queued), 1)
         queued[0]()  # the lease is free now
         self.assertIsNone(self.record().pending_access)
@@ -370,7 +370,7 @@ class SettleOnFirstCallTests(BoundBase):
         old = token_for(self.record())
         self.publish(v("2.0.0", HALL), v("1.0.0", KITCHEN))
         services.update_to("hello", approve=True)
-        self.assertEqual(self.brand(old).status_code, 200)
+        self.assertEqual(self.announce(old).status_code, 200)
         self.assertIsNotNone(self.record().pending_access)
 
 
