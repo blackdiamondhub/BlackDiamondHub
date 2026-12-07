@@ -5,6 +5,7 @@ mapping → incident → delivery, several rows of one table in pk order.
 every test the hub's test runner runs (``hub.test_runner``): a path that takes rows out of order fails
 the test that ran it, wherever that test lives."""
 import itertools
+import os
 import re
 import threading
 from contextlib import closing, contextmanager
@@ -229,26 +230,26 @@ class SuiteRecorder(LockRecorder):
         self.op = "suite"
         self.pause = 0
         self.mutex = threading.Lock()
-        # Set in a thread while the test framework itself sets up or tears down the test database there
-        # (see install): its statements are not the code under test.
-        self.framework = threading.local()
+        # Per thread: the connections Django is flushing in it right now (_skip_sqlite_flush).
+        self._flushing = threading.local()
 
     def paused(self):
-        return self.pause > 0 or getattr(self.framework, "depth", 0) > 0
+        return self.pause > 0
 
     @contextmanager
-    def framework_phase(self):
-        """Ignore this thread's statements meanwhile: a ``TransactionTestCase`` loading fixtures, or
-        emptying every table after the test. On SQLite that flush is ``DELETE FROM`` each table, all in
-        one transaction and in no lock order (#543); on Postgres it is one ``TRUNCATE``, never recorded."""
-        self.framework.depth = getattr(self.framework, "depth", 0) + 1
+    def flushing(self, conn):
+        """Ignore ``conn``'s statements in this thread meanwhile (Django's own flush, #543)."""
+        conns = self._flushing.__dict__.setdefault("conns", [])
+        conns.append(conn)
         try:
             yield
         finally:
-            self.framework.depth -= 1
+            conns.remove(conn)
 
     def _key(self, context):
         conn = context["connection"]
+        if any(c is conn for c in getattr(self._flushing, "conns", ())):
+            return None
         blocks = conn.atomic_blocks
         if len(blocks) <= _testcase_blocks(blocks):
             return None
@@ -303,28 +304,38 @@ def install():
 
     enter._lockorder = True
     transaction.Atomic.__enter__ = enter
-    _skip_framework_phases()
+    if os.environ.get("BDH_LOCKORDER_RECORD_SQLITE_FLUSH") != "1":  # "1": test_lockorder_suite's control
+        _skip_sqlite_flush()
     connection_created.connect(_created, weak=False, dispatch_uid="appliances.lockorder")
     for conn in connections.all(initialized_only=True):
         _install_on(conn)
 
 
-def _skip_framework_phases():
-    """Don't record what ``TransactionTestCase`` runs around a test (loading fixtures before it,
-    flushing every table after it). Django flushes in ``_post_teardown``, after the test's cleanups,
-    so a recorded flush would be blamed on the next test, whatever that test did (#543). Only the
-    thread running the phase is skipped; the test's own statements and other threads are still seen."""
-    from django.test import TransactionTestCase
+def _skip_sqlite_flush():
+    """Don't record the statements of Django's own SQLite flush (``execute_sql_flush``): a
+    ``DELETE FROM`` per table, in set order, in one transaction. ``TransactionTestCase`` flushes in
+    ``_post_teardown``, after the test's cleanups, so a recorded flush was blamed on the next test,
+    whatever that test did (#543). Only that call's SQL on that connection in that thread is skipped:
+    what runs around it (``post_migrate`` handlers, fixture loading), other threads and other
+    connections are still recorded. Other backends are untouched (Postgres flushes with one
+    ``TRUNCATE``, which is never recorded) and nothing is patched unless a database is SQLite."""
+    from django.conf import settings
 
-    for name in ("_fixture_setup", "_fixture_teardown"):
-        real = getattr(TransactionTestCase, name)
+    if not any(db["ENGINE"] == "django.db.backends.sqlite3" for db in settings.DATABASES.values()):
+        return
+    from django.db.backends.sqlite3.base import DatabaseWrapper  # (operations alone is a circular import)
 
-        def phase(self, _real=real):
-            with SUITE.framework_phase():
-                return _real(self)
+    DatabaseOperations = DatabaseWrapper.ops_class
+    real = DatabaseOperations.execute_sql_flush
+    if getattr(real, "_lockorder", False):
+        return
 
-        phase._lockorder = True
-        setattr(TransactionTestCase, name, phase)
+    def execute_sql_flush(self, sql_list):
+        with SUITE.flushing(self.connection):
+            return real(self, sql_list)
+
+    execute_sql_flush._lockorder = True
+    DatabaseOperations.execute_sql_flush = execute_sql_flush
 
 
 def _created(sender, connection, **kwargs):
