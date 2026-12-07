@@ -161,6 +161,45 @@ class ControlsFlowTests(ControlsRig, SeleniumTestCase):
         self.wait(lambda d: "Sending" in self.ctl("mode").text)
         self.assertEqual(Command.objects.count(), 1)
 
+    def test_after_set_the_highlighted_segment_is_the_value_just_set(self):
+        """The real path (UX, E1-f): tap, Set, dispatch, the board reads it back, the page's own poll redraws.
+        The mode then shows "Set" and the highlighted (reported) segment is the value just set."""
+        from appliances import bindings, connector
+        from appliances.control import observe
+        from broker import tokens
+        from broker.models import AppInstall
+
+        from .test_control import StubTransport, heater_cmd
+
+        def translate(appliance, install, control, value, snapshot, spec, image):
+            row = AppInstall.objects.get(pk=install.pk)
+            connector._record((row.admitted_image, tokens.fingerprint(tokens.token_for(row))))
+            return [heater_cmd(control, value)]
+
+        p = mock.patch.object(connector, "translate", side_effect=translate)
+        p.start()
+        self.addCleanup(p.stop)
+        self.open()
+        self.click('.apc-ctl[data-control="mode"] .apc-seg [data-f="seg-mode-high_demand"]')
+        self.click('[data-f="set-mode"]')
+        self.wait(lambda d: "Sending" in self.ctl("mode").text)
+        cmd = Command.objects.get()
+        pipeline.dispatch(cmd.pk, StubTransport())
+        # What the worker's decode does for a fresh frame: the current value, then the readback match.
+        self.values(mode="high_demand")
+        observe.on_readings(bindings.ticket(self.heater), ap.Decoded(values={"mode_setting": "high_demand"}),
+                            {"water_heater": (1, 11)}, None, baseline={})
+        self.assertEqual(Command.objects.get().state, OBSERVED)
+        self.wait(lambda d: "Set" in self.ctl("mode").find_element(By.CSS_SELECTOR, ".apc-res").text, timeout=40)
+
+        def lit():
+            return [b.get_attribute("data-f") for b in self.ctl("mode").find_elements(
+                By.CSS_SELECTOR, '.apc-seg button.rep, .apc-seg button[aria-checked="true"]')]
+        self.wait(lambda d: lit() == ["seg-mode-high_demand"], timeout=10)
+        self.browser.refresh()
+        self.wait(lambda d: "Set" in self.ctl("mode").text)
+        self.assertEqual(lit(), ["seg-mode-high_demand"], "a reload shows the same segment")
+
     def test_fahrenheit_steps_through_the_whole_board_grid(self):
         self.imperial = True
         self.values(setpoint=GRID_C[0])

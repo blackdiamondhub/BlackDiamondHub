@@ -97,6 +97,62 @@ def _limit_words(appliance, cmd):
 #: The hub's words where they differ from the SDK's generic ones (UX review of the control UI).
 _HUB_WORDS = {"control_not_approved": "Not changed: an admin hasn't allowed this control yet"}
 
+#: The hub's second line for every SDK reason. The SDK's ``REASON_WORDS`` stay generic (they serve every
+#: app); the hub is the one place a user-facing result line is worded, so every reason in
+#: ``bdh_sdk.appliances.REASONS`` must have an entry here (``test_control_ui``), or a new SDK reason would
+#: reach a screen in generic words. ``{device}`` is the appliance's name ("water heater").
+REASON_WORDS = {
+    "invalid_value": "That value isn't allowed.",
+    "unknown_control": "This control isn't available.",
+    "not_granted": "This app can't control it.",
+    "needs_ticket": "Nobody is signed in to approve it.",
+    "bad_ticket": "The approval ran out. Try again.",
+    "guest_not_allowed": "Guests can't change this.",
+    "not_shared": "It isn't shared with guests.",
+    "needs_screen": "Hold the button on the hub screen to do this.",
+    "rate_limited": "Too many changes. Try again shortly.",
+    "cap_reached": "Limit reached for now.",
+    "control_not_approved": "An admin hasn't allowed this control yet.",
+    "writes_disabled": "Control is off for this hub.",
+    "local_override": "Someone changed it at the {device}.",
+    "request_id_reused": "A different change was already sent.",
+    "authority_changed": "Who can change it was updated just now.",
+    "no_connector": "No connector is set up for the {device}.",
+    "connector_changed": "Its connector changed. Try again.",
+    "stale_attempt": "A newer try replaced this one.",
+    "not_bound": "Its connector isn't connected.",
+    "hub_unreachable": "The connector couldn't reach the hub. Try again.",
+    "not_admitted": "Its connector isn't approved.",
+    "source_unavailable": "The hub lost its link to the {device}. Try again in a minute.",
+    "not_ready": "The connector is starting. Try again shortly.",
+    "deadline": "Took too long. Try again.",
+    "handoff_timeout": "The hub was busy. Try again.",
+    "send_error": "Couldn't send it. Try again.",
+    "invalid_translation": "The connector couldn't send that value.",
+    "fence_mismatch": "The connector was just updated. Try again.",
+    "already_permitted": "It was already sent once.",
+    "offline": "The {device} is offline.",
+    "busy": "The {device} is busy. Try again shortly.",
+    "device_refused": "The {device} refused it.",
+    "not_applied": "The {device} shows another value.",
+    "superseded": "Replaced by a newer change.",
+}
+
+
+def reason_line(reason, device):
+    """The hub's second line for ``reason`` (:data:`REASON_WORDS`), naming the device. A reason the hub
+    hasn't worded yet (a newer SDK) falls back to the SDK's words; ``test_control_ui`` fails on that in CI."""
+    words = REASON_WORDS.get(reason)
+    return words.format(device=device) if words else ap.REASON_WORDS.get(reason, "")
+
+
+def _hub_detail(words, reason, device):
+    """``words.detail`` with the SDK's generic reason line swapped for the hub's. A detail
+    :func:`~bdh_sdk.appliances.result_text` built itself (the value read back, "Waiting for …") is kept."""
+    if reason and words.detail == ap.REASON_WORDS.get(reason):
+        return reason_line(reason, device)
+    return words.detail
+
 
 def _named(text, device):
     """No line the hub shows says "the device": it names the device (UX)."""
@@ -109,14 +165,12 @@ def _hub_words(cmd, words, appliance, device):
     """The hub's result words: :func:`bdh_sdk.appliances.result_text`'s (which refuses any code without
     words), with the device named, the limit and approval wording UX set, and the current state as the
     second line of every "Not changed" result."""
-    head, detail = words.words, words.detail
+    head, detail = words.words, _hub_detail(words, cmd.reason, device)
     if cmd.state == "refused":
         if cmd.reason in ("rate_limited", "cap_reached"):
             head = _limit_words(appliance, cmd)
         elif cmd.reason in _HUB_WORDS:
             head = _HUB_WORDS[cmd.reason]
-        elif cmd.reason == "source_unavailable":
-            detail = f"The hub lost its link to the {device}. Try again in a minute."
         if head.startswith("Not changed"):
             control = getattr(cmd, "control", None)
             now_is = reported(appliance, control) if control else None
@@ -161,7 +215,8 @@ def to_dict(cmd, appliance=None, device="water heater", now=None):
         if appliance is not None:
             words = _hub_words(cmd, words, appliance, device)
         else:
-            words = ap.ResultText(words.icon, _named(words.words, device), words.tone, _named(words.detail, device))
+            words = ap.ResultText(words.icon, _named(words.words, device), words.tone,
+                                  _named(_hub_detail(words, reason, device), device))
     out = {
         "command_id": str(cmd.command_id) if cmd.command_id else None,
         "state": state,

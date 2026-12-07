@@ -458,6 +458,42 @@ class ResultWordsTests(UIBase):
                             self.assertNotIn("the device", text.lower())
         self.assertGreater(shown, 150, "every refusal reason was rendered")
 
+    def test_every_sdk_reason_has_hub_words(self):
+        """The SDK's reason words are generic; a reason the hub hasn't worded must not reach a screen."""
+        from bdh_sdk import appliances as ap
+
+        from appliances.control import results
+
+        self.assertEqual(sorted(set(ap.REASONS) - set(results.REASON_WORDS)), [],
+                         "SDK reasons with no hub words: add them to results.REASON_WORDS")
+        self.assertEqual(sorted(set(results.REASON_WORDS) - set(ap.REASONS)), [],
+                         "hub words for reasons the SDK no longer has")
+
+    def test_every_reason_line_shown_is_the_hubs(self):
+        """No rendered detail is the SDK's generic line for its reason (where the hub's differs)."""
+        from bdh_sdk import appliances as ap
+
+        from appliances.control import results
+
+        shown = 0
+        for appliance in (self.heater, None):
+            for state in sorted(ap.STATES):
+                for reason in sorted(ap.REASONS):
+                    try:
+                        got = results.to_dict(self.cmd(state, reason), appliance, device="water heater")
+                    except ValueError:
+                        continue
+                    hub = results.reason_line(reason, "water heater")
+                    if got["detail"] != ap.REASON_WORDS[reason] or hub == ap.REASON_WORDS[reason]:
+                        continue
+                    shown += 1
+                    with self.subTest(state=state, reason=reason, appliance=bool(appliance)):
+                        self.fail(f"generic SDK words shown: {got['detail']!r}")
+        self.assertEqual(shown, 0)
+
+    def test_offline_names_the_water_heater(self):
+        self.assertEqual(self.words(REFUSED, "offline")[1], "The water heater is offline.")
+
     def test_a_limit_says_which_limit_and_what_it_is_now(self):
         self.assertEqual(self.words(REFUSED, "rate_limited"),
                          ("Not changed: the hourly limit was reached", "The water heater is on Energy Saver"))
