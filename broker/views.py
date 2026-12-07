@@ -41,9 +41,10 @@ NAV_NAMES = frozenset({"landing_page", "broker:shell", "broker:shell_path", "hub
 
 # --- RPC -------------------------------------------------------------------------
 
-def _error(code, message, status, **extra):
+def _error(code, message, status, reason=None, entity_name=None, **extra):
     # Extra fields when set: a scoped Home Assistant refusal says why and names the entity; a rate
     # limit says when to retry.
+    extra = {"reason": reason, "entity_name": entity_name, **extra}
     error = {"code": code, "message": message, **{k: v for k, v in extra.items() if v not in (None, "")}}
     return JsonResponse({"ok": False, "error": error}, status=status)
 
