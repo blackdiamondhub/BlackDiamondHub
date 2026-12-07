@@ -23,7 +23,7 @@ class SettingsPageTests(TestCase):
         self.client.force_login(self.root)
 
     def create(self, **post):
-        data = {"action": "create", "name": "Stefan laptop", "preset": "read", "days": "180",
+        data = {"op": "create", "token_name": "Stefan laptop", "preset": "read", "days": "180",
                 "nonce": secrets.token_urlsafe(16)}
         data.update(post)
         return self.client.post(self.url, data)
@@ -74,7 +74,7 @@ class SettingsPageTests(TestCase):
         for bad in ("", "short", "x" * 40, "<script>alert(1)</script>"):
             self.assertEqual(self.create(nonce=bad).status_code, 400, bad)
         nonce = secrets.token_urlsafe(16)
-        self.assertEqual(self.create(nonce=nonce, name="").status_code, 400)
+        self.assertEqual(self.create(nonce=nonce, token_name="").status_code, 400)
         self.assertFalse(McpClient.objects.exists())
         self.assertEqual(self.create(nonce=nonce).status_code, 200)
         self.assertEqual(McpClient.objects.get().create_nonce, nonce)
@@ -107,9 +107,9 @@ class SettingsPageTests(TestCase):
         self.client.force_login(self.staff)
         self.assertEqual(self.client.get(self.url).status_code, 200)
         self.assertEqual(self.client.get(reverse("hub_settings_mcp_activity")).status_code, 200)
-        for post in ({"action": "create", "name": "n", "preset": "read", "days": "180"},
-                     {"action": "revoke", "client": client.public_id},
-                     {"action": "settings", "enabled": "on"}):
+        for post in ({"op": "create", "token_name": "n", "preset": "read", "days": "180"},
+                     {"op": "revoke", "client": client.public_id},
+                     {"op": "settings", "enabled": "on"}):
             self.assertEqual(self.client.post(self.url, post).status_code, 403, post)
         self.assertEqual(McpClient.objects.count(), 1)
         self.assertIsNone(McpClient.objects.get().revoked_at)
@@ -121,13 +121,13 @@ class SettingsPageTests(TestCase):
 
     def test_revoke_and_settings(self):
         client, token = tokens.mint("x", [tokens.SUPPORT_READ])
-        resp = self.client.post(self.url, {"action": "revoke", "client": client.public_id})
+        resp = self.client.post(self.url, {"op": "revoke", "client": client.public_id})
         self.assertEqual(resp.status_code, 302)
         self.assertEqual(tokens.verify(token)[1], "revoked")
-        self.client.post(self.url, {"action": "settings", "enabled": "on", "log_apps": ["voice", "hub", "frame"]})
+        self.client.post(self.url, {"op": "settings", "enabled": "on", "log_apps": ["voice", "hub", "frame"]})
         self.assertTrue(config.enabled())
         self.assertEqual(config.log_apps(), ["frame", "voice"])
-        self.client.post(self.url, {"action": "settings"})
+        self.client.post(self.url, {"op": "settings"})
         self.assertFalse(config.enabled())
         self.assertEqual(config.log_apps(), [])
 

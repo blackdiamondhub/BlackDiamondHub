@@ -303,6 +303,21 @@ class HoldCancelTests(SeleniumTestCase):
         return (reverse("hub_settings_ha"), '[data-remove="holdha"]',
                 lambda: not HAInstance.objects.filter(pk="holdha").exists())
 
+    def case_ha_limits_off(self):
+        # Settings -> Home Assistant -> What apps can control: the red "Turn off limits for all
+        # apps" hold, inside its fold (opened first).
+        from broker import ha_policy
+        from hub_settings.models import HAInstance
+
+        HAInstance.objects.get_or_create(id="holdhm", defaults=dict(name="Hold HA", url="http://a:8123",
+                                                                    is_default=True))
+        ha_policy.set_mode("log", by="test")
+
+        def open_fold():
+            WebDriverWait(self.browser, 10).until(lambda d: d.find_element(By.CSS_SELECTOR, "#hm-off summary")).click()
+
+        return (reverse("hub_settings_ha"), "#hm-off-btn", lambda: ha_policy.mode() == "off", open_fold)
+
     def case_home_edit(self):
         # The home screen's Uninstall panel: hold a container app's tile, then "Uninstall app".
         from django.test import override_settings
@@ -914,3 +929,188 @@ class HoldCancelTests(SeleniumTestCase):
             self.touch("touchEnd")
             WebDriverWait(self.browser, 15).until(lambda d: acted(), f"{name}: a full hold didn't act")
         self.each_page(check)
+
+    # -- a hold's success is the hub's own JSON "ok", never just a 2xx (hubReply) ----------------
+
+    # Holds that post a plain form: signed out, the browser itself goes to the sign-in page.
+    FORM_POST_HOLDS = {"leftover", "connectors", "connectors_no_connector"}
+    # Records how a hold posts: a form submitted, or a fetch (with its method).
+    POST_SPY = """
+        window.__posted = [];
+        const F = HTMLFormElement.prototype;
+        F.requestSubmit = function () { window.__posted.push('form'); };
+        F.submit = function () { window.__posted.push('form'); };
+        const realFetch = window.fetch;
+        window.fetch = function (url, opts) {
+            window.__posted.push('fetch:' + String((opts && opts.method) || 'GET').toUpperCase());
+            return realFetch.apply(this, arguments);
+        };
+    """
+
+    def test_every_fetch_hold_signed_out_says_sign_in_again(self):
+        # Each hold that posts by fetch and reads the reply with hubReply: the session ended while the
+        # page was open, so the post is redirected to the sign-in page. The hold says so, and nothing acts.
+        # Each hold is checked by what it does, not by its file (a page can have both kinds): a listed
+        # form hold submits its form and fetches nothing; every other hold posts by fetch.
+        from pathlib import Path
+
+        from django.conf import settings
+
+        fetch_files = {c for f, cases in HOLD_PAGES.items()
+                       if "hubReply" in (Path(settings.BASE_DIR) / f).read_text(encoding="utf-8") for c in cases}
+        every = {c for cases in HOLD_PAGES.values() for c in cases}
+        self.assertEqual((every - self.FORM_POST_HOLDS) - fetch_files, set(),
+                         "a hold neither reads hubReply nor posts a form")
+
+        def check(name, path, selector, acted):
+            # Each page starts signed in (the previous one ended its session), with touch off so the
+            # hub's on-screen keyboard doesn't cover the sign-in button (as in setUp).
+            self.browser.delete_cookie("sessionid")
+            self.set_touch(False)
+            login_via_browser(self.browser, self.live_server_url)
+            if name in self.FORM_POST_HOLDS:
+                btn, x, y, ms = self.open(path, selector)
+                self.js(self.POST_SPY)
+                self.full_hold(x, y, ms)
+                WebDriverWait(self.browser, 10).until(lambda d: self.js("return window.__posted.length"),
+                                                      f"{name}: a full hold posted nothing")
+                time.sleep(0.3)
+                posted = self.js("return window.__posted")
+                self.assertIn("form", posted, f"{name}: listed as a form hold but posted {posted}")
+                self.assertEqual([p for p in posted if p.startswith("fetch:") and p != "fetch:GET"], [],
+                                 f"{name}: listed as a form hold but posts by fetch")
+                return
+            btn, x, y, ms = self.open(path, selector)
+            self.js(self.POST_SPY)
+            self.browser.delete_cookie("sessionid")
+            self.full_hold(x, y, ms)
+            WebDriverWait(self.browser, 15).until(
+                lambda d: "Sign in again." in d.find_element(By.TAG_NAME, "body").text,
+                f"{name}: a signed-out hold didn't say 'Sign in again.': {btn.text!r}")
+            self.assertNotIn("Try again in a minute.", btn.text, name)
+            self.assertFalse(acted(), f"{name}: acted while signed out")
+            self.assertNotIn("form", self.js("return window.__posted"), f"{name}: a fetch hold submitted its form")
+        self.each_page(check)
+
+    def test_allow_control_hold_shows_each_answer(self):
+        # Settings -> Connectors, "Allow control of <name>" (a fetch hold read with hubReply).
+        from appliances.control import policy
+        from appliances.models import Appliance
+
+        path, selector, acted = self.case_connectors_allow_control()
+        self.prepare = None
+        heater_pk = Appliance.objects.get(key="hold-ctl").pk
+        admin = get_user_model().objects.filter(is_staff=True).first()
+
+        # Allowed: the page it names comes back saying so.
+        btn, x, y, ms = self.open(path, selector)
+        self.full_hold(x, y, ms)
+        WebDriverWait(self.browser, 15).until(
+            lambda d: "Control of Hold heater is on." in d.find_element(By.TAG_NAME, "body").text)
+        self.assertTrue(acted())
+        policy.revoke(heater_pk, admin)
+
+        # The hub refused (it said why, on the page it names): that page shows the reason.
+        with mock.patch("appliances.control.policy.approve", side_effect=policy.NotApprovable("the mapping changed")):
+            btn, x, y, ms = self.open(path, selector)
+            self.full_hold(x, y, ms)
+            WebDriverWait(self.browser, 15).until(
+                lambda d: "the mapping changed" in d.find_element(By.TAG_NAME, "body").text)
+        self.assertIsNone(policy.live_approval(heater_pk))
+
+        # Not signed out, and no answer the page can use: "Try again in a minute.", nothing allowed.
+        for case, answer, want in (
+            ("the hub said no, naming no page", "(200, {ok: false})", "err"),
+            ("a 200 that isn't the hub's ok", "(200, {saved: true})", "err"),
+            ("a 200 with HTML", "(200, '<html>Sign in</html>')", "err"),
+            ("a page that isn't the hub's", "(200, {ok: true, next: 'https://example.com/'})", "err"),
+            ("the network broke", "(0)", "maybe"),
+        ):
+            with self.subTest(case):
+                btn, x, y, ms = self.open(path, selector)
+                self.js(GATE)
+                self.full_hold(x, y, ms)
+                self.wait_state(btn, "pending")
+                self.js(f"window.__gate.shift(){answer}")
+                self.wait_state(btn, want)
+                self.assertIn("Try again in a minute.", btn.text)
+                self.assertNotIn("Sign in again.", btn.text)
+                self.assertIsNone(policy.live_approval(heater_pk))
+
+    def test_ha_off_hold_signed_out_says_not_turned_off(self):
+        # The session expired while the page was open: the post lands on the sign-in page,
+        # a 200 with HTML. That is not "turned off".
+        from broker import ha_policy
+
+        path, selector, acted, open_fold = self.case_ha_limits_off()
+        self.prepare = open_fold
+        btn, x, y, ms = self.open(path, selector)
+        self.browser.delete_cookie("sessionid")
+        self.full_hold(x, y, ms)
+        self.wait_state(btn, "err")
+        self.assertIn("Not turned off", btn.text)
+        self.assertIn("Sign in again.", btn.text)
+        self.assertNotIn("Try again in a minute.", btn.text)
+        self.assertEqual(ha_policy.mode(), "log")
+        time.sleep(1)  # and no reload pretends it worked
+        self.assertIn("Not turned off", btn.text)
+
+    def test_ha_off_hold_shows_each_answer(self):
+        from broker import ha_policy
+
+        # Not signed out (no redirect): the hub said no, or no reply at all, is "Try again in a minute."
+        for case, answer, want in (
+            ("the hub said no", "(409, {ok: false})", "err"),
+            ("a 200 that isn't the hub's ok", "(200, {saved: true})", "err"),
+            ("a 200 with HTML", "(200, '<html>Sign in</html>')", "err"),
+            ("the network broke", "(0)", "err"),
+        ):
+            with self.subTest(case):
+                path, selector, acted, open_fold = self.case_ha_limits_off()
+                self.prepare = open_fold
+                btn, x, y, ms = self.open(path, selector)
+                self.js(GATE)
+                self.full_hold(x, y, ms)
+                self.wait_state(btn, "pending")
+                self.js(f"window.__gate.shift(){answer}")
+                self.wait_state(btn, want)
+                self.assertIn("Not turned off", btn.text)
+                self.assertIn("Try again in a minute.", btn.text)
+                self.assertEqual(ha_policy.mode(), "log")
+
+    def test_hub_reply_counts_only_the_hubs_own_ok(self):
+        self.browser.get(self.live_server_url + reverse("hub_settings_ha"))
+        got = self.browser.execute_async_script("""
+            const done = arguments[arguments.length - 1];
+            const json = {'Content-Type': 'application/json'};
+            const cases = {
+                ok: new Response('{"ok": true}', {status: 200, headers: json}),
+                said_no: new Response('{"ok": false}', {status: 200, headers: json}),
+                no_ok_field: new Response('{"saved": true}', {status: 200, headers: json}),
+                ok_but_500: new Response('{"ok": true}', {status: 500, headers: json}),
+                html_200: new Response('<html>Sign in</html>', {status: 200, headers: {'Content-Type': 'text/html'}}),
+                json_typed_html: new Response('<html>', {status: 200, headers: json}),
+                array: new Response('[1]', {status: 200, headers: json}),
+                signed_out_403: new Response('{"ok": false, "signed_in": false}', {status: 403, headers: json}),
+                guest_403: new Response('{"ok": false, "signed_in": true}', {status: 403, headers: json}),
+                redirected: (function () {
+                    const r = new Response('{"ok": true}', {status: 200, headers: json});
+                    Object.defineProperty(r, 'redirected', {value: true});
+                    return r;
+                })(),
+            };
+            const names = Object.keys(cases);
+            Promise.all(names.map(n => hubReply(cases[n]))).then(rs => {
+                const out = {};
+                names.forEach((n, i) => { out[n] = [rs[i].ok, rs[i].d === null ? null : 'd', rs[i].sub]; });
+                done(out);
+            });
+        """)
+        retry, sign_in = "Try again in a minute.", "Sign in again."
+        self.assertEqual(got, {
+            "ok": [True, "d", ""], "said_no": [False, "d", retry], "no_ok_field": [False, "d", retry],
+            "ok_but_500": [False, "d", retry], "html_200": [False, None, retry],
+            "json_typed_html": [False, None, retry], "array": [False, None, retry],
+            "signed_out_403": [False, "d", sign_in], "guest_403": [False, "d", retry],
+            "redirected": [False, None, sign_in],
+        })

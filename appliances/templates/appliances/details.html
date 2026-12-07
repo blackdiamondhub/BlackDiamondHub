@@ -42,7 +42,7 @@
                     {% if f.source %}<span class="src {{ f.source }}">{% if f.source == 'staff' %}entered{% else %}{{ f.source }}{% endif %}</span>{% endif %}
                     <input type="{% if f.masked %}password{% else %}text{% endif %}" class="hst-in txt" id="ap-id-{{ f.name }}" name="{{ f.name }}" value="{{ f.value }}" maxlength="200" spellcheck="false" placeholder="—">
                     {% if f.masked %}<button type="button" class="eye" aria-label="Show {{ f.label|lower }}" onclick="var i=document.getElementById('ap-id-{{ f.name }}');i.type=i.type==='password'?'text':'password'"><i class="fas fa-eye" aria-hidden="true"></i></button>{% endif %}
-                    {% if f.source == 'staff' and f.known_source %}<button type="submit" class="rst" form="ap-reset" name="reset" value="{{ f.name }}">reset to {{ f.known_source }}</button>{% endif %}
+                    {% if f.source == 'staff' and f.known_source %}<button type="submit" class="rst" form="ap-reset" name="reset_field" value="{{ f.name }}">reset to {{ f.known_source }}</button>{% endif %}
                 </div>
             </div>
             {% endfor %}

@@ -1,0 +1,31 @@
+{# One line of the Home Assistant card: fixed (toggle) or chosen (Choose button). #}
+<div class="hst-row ha-line" id="ha-{{ ln.id }}">
+    <i class="fas {{ ln.icon }}" aria-hidden="true"></i>
+    <div class="lbl">
+        {% if ln.kind == 'chosen' %}
+        <b>{{ ln.phrase }} the {{ ln.noun }} you choose{% if ln.where %} · {{ ln.where }}{% endif %}</b>
+        {% if ln.seeded %}<small class="ha-info"><i class="fas fa-circle-info" aria-hidden="true"></i> Chosen for you from what {{ ha_card.name }} used before. Check them, then tap Save.</small>{% endif %}
+        {% if ln.count %}
+        <small class="ha-names">{{ ln.count }} chosen: {{ ln.preview|join:", " }}{% if ln.more %} and {{ ln.more }} more{% endif %}</small>
+        {% else %}
+        <small>None chosen yet. {{ ha_card.name }} can't use {{ ln.noun }} until you choose some.</small>
+        {% endif %}
+        {% if ln.missing %}<small class="ha-info"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ ha_card.name }} used to list these, but Home Assistant doesn't have them: {{ ln.missing|join:", " }}.</small>{% endif %}
+        {% else %}
+        <b>{{ ln.phrase }}{% if ln.where %} · {{ ln.where }}{% endif %}</b>
+        <small class="ha-names">{% for t in ln.things %}<span title="{{ t.id }}">{{ t.label }}</span>{% if not forloop.last %}&nbsp;<span class="sep">·</span> {% endif %}{% endfor %}</small>
+        {% if ln.missing %}<small class="ha-info"><i class="fas fa-circle-info" aria-hidden="true"></i> Not found in Home Assistant: {{ ln.missing|join:", " }}.</small>{% endif %}
+        {% if ln.mixed %}<small class="ha-info ha-mixed"><i class="fas fa-circle-info" aria-hidden="true"></i> Some of these are allowed. Turn it on to allow all of them.</small>{% endif %}
+        {% endif %}
+        {% if ln.heat %}<small class="ha-warn"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Includes heating. Turning it down too far can let pipes freeze.</small>{% endif %}
+        {% if ln.outside %}<small class="ha-warn"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Opens things to the outside.</small>{% endif %}
+        {% if ln.helper %}<small class="ha-warn"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Includes automations. Turning this on or off can start Home Assistant automations that change other things.</small>{% endif %}
+        <small class="ha-when">{{ ln.used }}</small>
+    </div>
+    {% if ln.kind == 'chosen' %}
+    <a class="hst-btn wrap {% if ln.count %}ghost{% endif %} ha-choose" href="{{ ln.url }}">Choose {{ ln.noun }} <i class="fas fa-chevron-right" aria-hidden="true"></i></a>
+    {% else %}
+    {% if ln.mixed %}<input type="hidden" name="keep" value="{{ ln.id }}" data-keep="{{ ln.id }}">{% endif %}
+    <span class="hst-tog"><input type="checkbox" name="line" value="{{ ln.id }}"{% if ln.on %} checked{% endif %}{% if ln.mixed %} data-mixed aria-checked="mixed"{% endif %} aria-label="{{ ln.phrase }}"><span></span></span>
+    {% endif %}
+</div>

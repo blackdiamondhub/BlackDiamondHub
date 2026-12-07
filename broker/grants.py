@@ -4,7 +4,12 @@ Grants use the manifest permission grammar (``bdh_sdk.plugins.valid_permission``
 ``ha.read:<entity glob>``, ``ha.call:<domain>.<service|*>``,
 ``events.publish:<topic pattern>``, ``events.subscribe:<topic pattern>``,
 ``alerts``, ``speakers``, ``media``, ``displays.read``, ``stays.read``, ``tools``,
-``assistant.control``, ``notify.phone``, ``prefs.read``, ``appliances.report``, plus the admin-only ``ha.ws``.
+``assistant.control``, ``notify.phone``, ``prefs.read``, ``appliances.report``.
+
+``ha.call`` grants may name their targets (``ha.call:switch.turn_on@switch.x``,
+``@pick:switch.*``, ``@approve:scene``, ``@none``); the grammar and the check
+of a call against them are :mod:`bdh_sdk.ha_scope`'s, with the hub's own
+parts (picks, reach, modes) in :mod:`broker.ha_policy`.
 """
 from fnmatch import fnmatchcase
 
@@ -22,7 +27,6 @@ NOTIFY_PHONE = "notify.phone"
 APPLIANCES_REPORT = "appliances.report"
 # Household preferences, pushed into run_tool (hub_settings.prefs); never pulled.
 PREFS_READ = "prefs.read"
-HA_WS = "ha.ws"
 
 # Topics only the hub publishes (the assistant's audit trail), whatever an
 # app is granted or named.
@@ -50,13 +54,11 @@ def can_read_any(grants):
 
 
 def can_call(grants, domain, service):
-    if not isinstance(domain, str) or not isinstance(service, str):
-        return False
-    for grant in _with_prefix(grants, "ha.call:"):
-        g_domain, _, g_service = grant.partition(".")
-        if g_domain == domain and g_service in ("*", service):
-            return True
-    return False
+    """Whether some ``ha.call`` grant names ``domain.service`` at all (the
+    targets are checked per call, see :func:`broker.ha_policy.decide`)."""
+    from bdh_sdk import ha_scope
+
+    return ha_scope.can_call_service(grants, domain, service)
 
 
 def _own(app_id):

@@ -1,0 +1,17 @@
+{# One Home Assistant line on the install screen (fixed lines toggle: name=haline) or the update review (NEW tags). #}
+<{% if mode == 'install' and ln.kind == 'fixed' %}label{% else %}div{% endif %} class="hst-row ap-perm ha-line">
+    <i class="fa-solid {{ ln.icon }}" aria-hidden="true"></i>
+    <div class="lbl">
+        {% if ln.kind == 'chosen' %}
+        <b>{{ ln.phrase }} the {{ ln.noun }} you choose{% if ln.where %} · {{ ln.where }}{% endif %}{% if mode == 'review' %} <span class="ha-new">NEW</span>{% endif %}</b>
+        {% if mode == 'install' %}<small>You choose them after installing.</small>{% endif %}
+        {% else %}
+        <b>{{ ln.phrase }}{% if ln.where %} · {{ ln.where }}{% endif %}{% if mode == 'review' %} <span class="ha-new">NEW</span>{% endif %}</b>
+        <small class="ha-names">{% for t in ln.things %}<span title="{{ t.id }}">{{ t.label }}</span>{% if not forloop.last %}<span class="sep"> · </span>{% endif %}{% endfor %}</small>
+        {% endif %}
+        {% if ln.heat %}<small class="ha-warn"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Includes heating. Turning it down too far can let pipes freeze.</small>{% endif %}
+        {% if ln.outside %}<small class="ha-warn"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Opens things to the outside.</small>{% endif %}
+        {% if ln.helper %}<small class="ha-warn"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Includes automations. Turning this on or off can start Home Assistant automations that change other things.</small>{% endif %}
+    </div>
+    {% if mode == 'install' and ln.kind == 'fixed' %}<span class="hst-tog"><input type="checkbox" name="haline" value="{{ ln.perms|join:' ' }}" checked aria-label="{{ ln.phrase }}{% if ln.things %} {{ ln.things.0.label }}{% endif %}"><span></span></span>{% endif %}
+</{% if mode == 'install' and ln.kind == 'fixed' %}label{% else %}div{% endif %}>

@@ -27,6 +27,11 @@ from packaging.version import InvalidVersion, Version
 log = logging.getLogger(__name__)
 
 SCHEMA = 1
+# What this hub understands beyond hub_api (a catalog entry's ``min_hub``):
+# 1 = scoped Home Assistant grants (ha.call:<d>.<s>@<target>). An entry
+# asking for more is hidden here and refused by the supervisor too.
+HUB_LEVEL = 1
+NEEDS_HUB = "needs a newer hub"
 MAX_AGE = 3600.0
 TIMEOUT = httpx.Timeout(10.0, connect=5.0)
 MAX_BYTES = 4 * 1024 * 1024
@@ -288,6 +293,10 @@ def compatible(entry, api=None, sdk=None, channel=None):
         return False, f"needs hub API {wanted}"
     if wanted >= 2 and (entry.get("kind") != "image" or not entry.get("image")):
         return False, "not an image"
+    if "min_hub" in entry:
+        level = entry["min_hub"]
+        if not isinstance(level, int) or isinstance(level, bool) or level < 1 or level > HUB_LEVEL:
+            return False, NEEDS_HUB
     spec = entry.get("requires_sdk") or ""
     if spec:
         sdk = sdk_version() if sdk is None else sdk
@@ -442,6 +451,12 @@ def _find(app_id, version, data):
         if isinstance(entry, dict) and entry.get("version") == version:
             ok, why = compatible(entry)
             if not ok:
+                if why == NEEDS_HUB:
+                    from .names import app_name
+
+                    name = app_name(app_id)
+                    raise CatalogError(f"This version of {name} needs a newer hub. The hub updates "
+                                       f"itself; {name} can be updated after that.")
                 raise CatalogError(f"{app_id} {version}: {why}")
             return entry
     raise CatalogError(f"{app_id} has no version {version}")

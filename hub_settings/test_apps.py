@@ -225,6 +225,7 @@ class AppsPageTests(SupervisorMixin, CatalogTestCase, TestCase):
                             "Lodge events (from Hello)")
     def test_installed_page_doesnt_wait_on_the_supervisor(self):
         self.install(perm=["alerts"])
+        self.sup.running = False  # installed, its container not started
         self.sup.requests.clear()
         page = self.client.get(reverse("hub_settings_apps"))
         self.assertEqual(self.sup.requests, [])

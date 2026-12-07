@@ -4,7 +4,7 @@ from egress import views as egress_views
 from wallscreens.urls import settings_urlpatterns as wallscreen_urls
 
 from . import (
-    apps_views, assistant_views, guests_views, ha_views, mcp_views, phone_views, prefs_views, speech_views, views,
+    apps_views, assistant_views, guests_views, ha_access_views, ha_views, mcp_views, phone_views, prefs_views, speech_views, views,
 )
 
 urlpatterns = [
@@ -16,6 +16,7 @@ urlpatterns = [
     path("home-assistant/", ha_views.ha_settings, name="hub_settings_ha"),
     path("home-assistant/test/", ha_views.ha_test, name="hub_settings_ha_test"),
     path("home-assistant/status/", ha_views.ha_status, name="hub_settings_ha_status"),
+    path("home-assistant/mode/", ha_views.ha_mode, name="hub_settings_ha_mode"),
     path("speech/", speech_views.speech_settings, name="hub_settings_speech"),
     path("speech/preview/", speech_views.speech_preview, name="hub_settings_speech_preview"),
     path("speech/test/", speech_views.speech_test, name="hub_settings_speech_test"),
@@ -39,6 +40,8 @@ urlpatterns = [
     path("apps/<str:app_id>/update/", apps_views.manage_update, name="hub_settings_app_update"),
     path("apps/<str:app_id>/auto-update/", apps_views.manage_auto_update, name="hub_settings_app_auto_update"),
     path("apps/<str:app_id>/permissions/", apps_views.manage_permissions, name="hub_settings_app_permissions"),
+    path("apps/<str:app_id>/ha-access/", ha_access_views.save_access, name="hub_settings_app_ha_access"),
+    path("apps/<str:app_id>/choose/<str:kind>/", ha_access_views.choose, name="hub_settings_app_choose"),
     path("apps/<str:app_id>/share-grant/", apps_views.manage_share_grant, name="hub_settings_app_share_grant"),
     path("apps/<str:app_id>/manage/talks-to/fine/", egress_views.fine, name="hub_settings_app_egress_fine"),
     path("apps/<str:app_id>/manage/talks-to/undo/", egress_views.undo, name="hub_settings_app_egress_undo"),

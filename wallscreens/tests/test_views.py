@@ -41,6 +41,9 @@ class RoleMatrixTests(WallTestCase):
                 with Sent() as sent:
                     r = getattr(c, method)(url, {"name": "X", "on": "1"})
                 self.assertIn(r.status_code, (302, 403), f"{who} {method} {url}")
+                if r.status_code == 403 and r.get("Content-Type", "").startswith("application/json"):
+                    # Only a session that has ended is told to sign in again (hub/reply.js).
+                    self.assertIs(r.json().get("signed_in"), who is not None, url)
                 self.assertEqual(sent.grants(), [], url)
         self.assertTrue(WallScreen.objects.filter(pk=self.wall.screen.pk, name="Kitchen").exists())
         self.assertFalse(self.wall.user().is_authenticated)

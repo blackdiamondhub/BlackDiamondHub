@@ -29,6 +29,7 @@
     history.replaceState(history.state, '', location.pathname + (q ? '?' + q : '') + location.hash);
 })();
 </script>{% endif %}
+{% if ha_limits_off %}<a class="hst-note warn" id="ap-ha-off" href="{% url 'hub_settings_ha' %}#ha-mode"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Limits on what apps control in Home Assistant are off.</a>{% endif %}
 {% include 'hub_settings/_app_resources.html' %}
 {% if not catalog_ok and rows %}<div class="hst-note bad">The app catalog can't be reached; updates aren't shown.</div>{% endif %}
 {% if approval %}
@@ -55,7 +56,9 @@
         {% include 'hub_settings/_app_icon.html' with src=a.img %}
         <a class="lbl ap-go" href="{{ a.manage_url }}{% if a.check %}?show=talks-to#talks-to{% elif a.updated and not a.update %}#whats-new{% endif %}">
             <b>{{ a.label }}{% if a.updated and not a.update %}<span class="ap-pill new">Updated</span>{% endif %}</b>
-            <small>v{{ a.version }}{% if a.beta %}<span class="ap-pill beta">Beta</span>{% endif %}{% if a.lifecycle %} · {{ a.lifecycle }}{% endif %}{% if a.lan %} · <span style="color:#ffd36b">local network</span>{% endif %}{% if a.update_failed and not a.update %}<span class="ap-upsep"> · </span><span class="ap-upfail">Update failed</span>{% endif %}{% if a.check %}<span class="ap-cksep"> · </span><span class="ap-check"><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i> Check what it talks to</span>{% endif %}</small>
+            <small>v{{ a.version }}{% if a.beta %}<span class="ap-pill beta">Beta</span>{% endif %}{% if a.lifecycle %} ·&nbsp;{{ a.lifecycle }}{% endif %}{% if a.lan %} ·&nbsp;<span style="color:#ffd36b">local network</span>{% endif %}{% if a.update_failed and not a.update %}<span class="ap-upsep"> ·&nbsp;</span><span class="ap-upfail">Update failed</span>{% endif %}</small>
+            {# Flags (UX): own lines under the details; amber warnings first (each with the one icon), muted notes last; text in its own block for a hanging indent. #}
+            {% if a.ha_flag or a.check %}<small class="ap-flags">{% if a.ha_flag and a.ha_flag.1 %}<span class="ap-haflag warn"><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i><span class="ap-ft">{{ a.ha_flag.0 }}</span></span>{% endif %}{% if a.check %}<span class="ap-check"><i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i><span class="ap-ft">Check what it talks to</span></span>{% endif %}{% if a.ha_flag and not a.ha_flag.1 %}<span class="ap-haflag"><span class="ap-ft">{{ a.ha_flag.0 }}</span></span>{% endif %}</small>{% endif %}
         </a>
         {# While an update runs the row shows its status only, no button (#505 UX 4). #}
         {% if a.busy %}
@@ -173,6 +176,7 @@ delete shows the outcome with the card under it, even when no rows are left.{% e
             if (anchored && at && (landed === null || Math.abs(at.getBoundingClientRect().top - landed) < 1)) reveal();
         }
         if (slot) {
+            // Not a hold's result (hubReply guard): loads a card's HTML; redirects are errors and the header proves it's the card.
             fetch(slot.dataset.url, {credentials: 'same-origin', redirect: 'error'})
                 .then(function (r) {
                     if (!r.ok || r.redirected || r.headers.get('X-Leftover-Card') !== '1') throw new Error(r.status);

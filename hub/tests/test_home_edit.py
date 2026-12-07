@@ -69,6 +69,8 @@ class LayoutApiTests(TestCase):
                 response = self.post(body, client)
                 self.assertEqual(response.status_code, 403)
                 self.assertEqual(response.json()["code"], "not_staff")
+                # Only a session that has ended is told to sign in again (hub/reply.js).
+                self.assertIs(response.json()["signed_in"], who is not None)
         self.assertFalse(AppSetting.objects.exists())
 
     def test_save_needs_csrf(self):
@@ -199,7 +201,7 @@ class LayoutApiTests(TestCase):
         # And Settings can't overwrite a home screen save either.
         fresh = self.state()
         self.assertEqual(self.post(self.body(fresh, lambda g: g[-1]["tiles"].reverse())).status_code, 200)
-        response = self.client.post("/settings/home/", {"rev": fresh["rev"], "reset": "1"})
+        response = self.client.post("/settings/home/", {"rev": fresh["rev"], "_use_default": "1"})
         self.assertEqual(response.status_code, 409)
         self.assertTrue(AppSetting.objects.exists())
 

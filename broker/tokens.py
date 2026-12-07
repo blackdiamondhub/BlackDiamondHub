@@ -77,12 +77,14 @@ def build_of(install):
 
 
 def record(app_id, *generations):
-    """Record ``generations`` of ``app_id`` as issued (idempotent): for ones an older image made."""
+    """Record ``generations`` of ``app_id`` as issued (idempotent): for ones an older image made, so one
+    recorded here is ``legacy`` (a draw records its own when it is made)."""
     for g in generations:
         if g:
             try:
                 with transaction.atomic():
-                    IssuedGeneration.objects.get_or_create(app_id=app_id, generation=g)
+                    IssuedGeneration.objects.get_or_create(app_id=app_id, generation=g,
+                                                           defaults={"legacy": True})
             except IntegrityError:
                 pass  # recorded meanwhile
 
@@ -105,9 +107,12 @@ def rotate(install):
 
 
 GENERATION_FIELDS = ("generation", "settings_pending", "previous_generation")
+# Fields that move with an install's token generation, written only in the same write
+# (:func:`switch_generation` ``also=``): Home Assistant access's swap and the generation it belongs to.
+WITH_GENERATION = ("pending_access", "ha_generation")
 
 
-def switch_generation(record, new, *, pending=True, previous=None):
+def switch_generation(record, new, *, pending=True, previous=None, also=None):
     """THE writer of an existing install's token generation (a guard test keeps it the only one; a new row
     draws its first in ``AppInstall.save``). The caller holds the install's identity locks
     (``appliances.bindings.lock_identity``) in a transaction; ``new`` is a generation already recorded for
@@ -120,8 +125,15 @@ def switch_generation(record, new, *, pending=True, previous=None):
     calls. ``pending=False`` only for a change the app never saw (one put back because it was never sent)
     or an app the hub doesn't run in a container (nothing to confirm it).
 
-    This is the one place a generation changes, so a field that must move with it (HA access's
-    ``ha_generation``, when no HA swap is pending) is written here, in the same write."""
+    This is the one place a generation changes, so a field that must move with it is written here, in
+    the same write: ``also`` sets :data:`WITH_GENERATION` fields (HA access's swap: its fence, promotion
+    or put-back). Without them, HA access bound to a generation (``ha_generation``) follows a new one
+    that stands at once (nothing pending, no HA swap pending); a pending one gets it when it is
+    confirmed (:func:`confirm_token`), so until then only the token the app runs has it."""
+    extra = dict(also or {})
+    unknown = set(extra) - set(WITH_GENERATION)
+    if unknown:
+        raise ValueError(f"not written with a generation: {sorted(unknown)}")
     if pending:
         if previous is None:
             previous = (record.previous_generation if record.settings_pending and record.previous_generation
@@ -130,21 +142,43 @@ def switch_generation(record, new, *, pending=True, previous=None):
             pending, previous = False, None  # back on the token the app runs: nothing to confirm
     else:
         previous = None
+    swap = extra["pending_access"] if "pending_access" in extra else record.pending_access
+    if ("ha_generation" not in extra and not pending and not swap and record.ha_generation is not None
+            and record.ha_generation != new):
+        extra["ha_generation"] = new
     record.generation, record.settings_pending, record.previous_generation = new, bool(pending), previous
-    record.save(update_fields=[*GENERATION_FIELDS, "updated"])
+    for name, value in extra.items():
+        setattr(record, name, value)
+    record.save(update_fields=[*GENERATION_FIELDS, *extra, "updated"])
     return record
 
 
 def copy_generation(dst, src):
     """Bring a caller's in-memory copy ``dst`` of an install up to date with ``src`` (a row written by
-    :func:`switch_generation`). Writes nothing."""
-    for name in GENERATION_FIELDS:
+    :func:`switch_generation`), with the fields written with it. Writes nothing."""
+    for name in (*GENERATION_FIELDS, *WITH_GENERATION):
         setattr(dst, name, getattr(src, name))
     return dst
 
 
+def note_admitted(row, generation):
+    """``generation`` is now the only token of install ``row`` (locked by the caller): when it was minted
+    for the admitted build, a rollback to that build restores it, never one rotated away
+    (``AdmittedBuild``)."""
+    if row.admitted_image and minted_for(row, generation, row.admitted_image):
+        from .models import AdmittedBuild
+
+        AdmittedBuild.note(row, row.admitted_image, row.publisher, generation)
+
+
 def token_for(install):
     return app_token(settings.SECRET_KEY, install.app_id, install.generation)
+
+
+def token_id(app_id, generation):
+    """A short, non-secret id of ``app_id``'s token for ``generation``: what
+    the supervisor reports (``token_id``) for the token its container runs."""
+    return hashlib.sha256(app_token(settings.SECRET_KEY, app_id, generation).encode()).hexdigest()[:16]
 
 
 def fingerprint(token):
@@ -194,12 +228,22 @@ def signing_tokens(install):
     return [new]
 
 
-def confirm_token(install, generation):
+def confirm_token(install, generation, *, presented=False):
     """The app was seen using ``generation``'s token (it accepted a call signed
     with it, or signed one of its own): the pending change is in place, and
     the token it replaced stops working. Only if that is still the pending one.
     A supervisor's acknowledgement of the settings is not this: it may not
     have restarted the app yet.
+
+    While an update swaps the app's Home Assistant access (``pending_access``
+    for this generation), nothing is retired. Only the container itself
+    presenting the new token on its own call to the broker (``presented``)
+    is noted (``seen``): that is the activation evidence the swap's settle
+    (broker.services.settle_ha_access) needs before it promotes the new
+    access and retires the old token. A hub-to-app call it accepted is not
+    (that is the hub's own signature, not the container's credential).
+    Otherwise HA access, if bound to a generation, follows the token that
+    is now the only one.
 
     Retiring a token changes the identity a connector's writes are committed
     against, so it takes the same locks every such change takes first
@@ -208,20 +252,32 @@ def confirm_token(install, generation):
     committed before, or is refused at its commit (``bindings.auth_ok``)."""
     from appliances.bindings import lock_identity
 
+    done, fields = 0, {}
     with transaction.atomic():
         if not AppInstall.objects.filter(pk=install.pk, generation=generation, settings_pending=True).exists():
             return False
         row = lock_identity(install.pk)
+        if row is None or row.generation != generation or not row.settings_pending:
+            return False
+        pending = row.pending_access
+        if pending and pending.get("generation") == generation:
+            if presented and not pending.get("seen"):
+                row.pending_access = {**pending, "seen": True}
+                row.save(update_fields=["pending_access"])
+            return False
+        fields = {"settings_pending": False, "previous_generation": None}
+        if row.ha_generation is not None and not pending:
+            fields["ha_generation"] = generation
         done = AppInstall.objects.filter(pk=install.pk, generation=generation, settings_pending=True).update(
-            settings_pending=False, previous_generation=None)  # the previous one was recorded when drawn
-        if done and row is not None and row.admitted_image and minted_for(row, generation, row.admitted_image):
+            **fields)  # the previous one was recorded when drawn
+        if done:
             # The admitted build now runs a new token of its own (a rotation, or its admission's): a
             # rollback to it restores this generation, never one rotated away.
-            from .models import AdmittedBuild
-
-            AdmittedBuild.note(row, row.admitted_image, row.publisher, generation)
+            note_admitted(row, generation)
     if done and install.generation == generation:
         install.settings_pending, install.previous_generation = False, None
+        if "ha_generation" in fields:
+            install.ha_generation = generation
     return bool(done)
 
 
@@ -249,13 +305,16 @@ def authenticate(token):
         if previous and hmac.compare_digest(previous, token):
             found, current = install, False
     if found is not None:
-        # Who this request is from, to the write that commits it (appliances: bindings.auth_ok): the
-        # generation and fingerprint of the token it was signed with.
-        found.auth = (found.generation if current else found.previous_generation, fingerprint(token))
+        # Which container's token this is: Home Assistant access is bound to
+        # it during an update (broker.ha_policy.grants_for_call); and who this
+        # request is from, to the write that commits it (appliances:
+        # bindings.auth_ok): the generation and fingerprint of the token it was signed with.
+        found.auth_generation = found.generation if current else found.previous_generation
+        found.auth = (found.auth_generation, fingerprint(token))
     if found is not None and current and found.settings_pending:
         # The app signs with its new token: it runs it, so the change is
         # confirmed and the one it replaced retired (#505).
-        confirm_token(found, found.generation)
+        confirm_token(found, found.generation, presented=True)
     return found
 
 

@@ -23,7 +23,7 @@
 </style>
 <form method="post" id="loc-form" novalidate{% if error %} data-dirty{% endif %}>
     {% csrf_token %}
-    <input type="hidden" name="name" value="{{ loc.name|default:'' }}">
+    <input type="hidden" name="place_name" value="{{ loc.name|default:'' }}">
     <input type="hidden" name="region" value="{{ loc.region|default:'' }}">
     <input type="hidden" name="country" value="{{ loc.country|default:'' }}">
     <input type="hidden" name="country_code" value="{{ loc.country_code|default:'' }}">
@@ -193,9 +193,10 @@
         }, 300);
     });
     function pick(p) {
-        ['name', 'region', 'country', 'country_code', 'latitude', 'longitude'].forEach(function (k) {
+        ['region', 'country', 'country_code', 'latitude', 'longitude'].forEach(function (k) {
             f(k).value = p[k] == null ? '' : p[k];
         });
+        f('place_name').value = p.name == null ? '' : p.name;
         f('geo_timezone').value = p.timezone || '';
         var now = document.getElementById('loc-now');
         now.firstChild.textContent = p.label + ' ';

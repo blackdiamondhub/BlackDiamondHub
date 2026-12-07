@@ -92,6 +92,7 @@
         </div>
     </section>
 </form>
+{% if ha_mode %}{% include 'hub_settings/_ha_mode.html' with hm=ha_mode %}{% endif %}
 <script>
     document.addEventListener('DOMContentLoaded', function () {
         var form = document.getElementById('hst-ha');
@@ -112,6 +113,7 @@
         }
         function pollStatus() {
             if (!form.querySelector('[data-status]')) return;
+            // Not a hold's result (hubReply guard): a status poll; a signed-out reply isn't JSON and is skipped.
             fetch(form.dataset.statusUrl, { credentials: 'same-origin' })
                 .then(function (r) { return r.ok ? r.json() : null; })
                 .then(function (d) { if (d) showStatus(d.instances); })
@@ -148,14 +150,14 @@
             var ctrl = new AbortController(), timer = setTimeout(function () { ctrl.abort(); }, ms);
             opts.signal = ctrl.signal;
             opts.credentials = 'same-origin';
-            return fetch(url, opts).then(function (r) {
-                return r.json().then(function (d) { return { status: r.status, d: d || {} }; },
-                                     function () { return { status: r.status, d: null }; });
+            return fetch(url, opts).then(hubReply).then(function (res) {
+                return { status: res.status, d: res.d, signedOut: res.signedOut, sub: res.sub };
             }).finally(function () { clearTimeout(timer); });
         }
         // After no reply: is the server still on the page? true, false or null (couldn't tell).
         function stillThere(id) {
             var ctrl = new AbortController(), timer = setTimeout(function () { ctrl.abort(); }, CHECK_MS);
+            // Not a hold's result (hubReply guard): HTML, checked to be this page, not the sign-in page.
             return fetch(location.pathname, { credentials: 'same-origin', signal: ctrl.signal }).then(function (r) {
                 return r.ok ? r.text() : null;
             }).then(function (html) {
@@ -189,6 +191,8 @@
                     headers: { 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
                 }, Number(form.dataset.waitMs) || 20000).then(function (res) {
                     if (res.d && res.d.ok) return deleted(res.d.next);
+                    // Signed out: the hub didn't act on it, so nothing was deleted.
+                    if (res.signedOut) return { state: 'err', label: 'Not deleted', sub: res.sub, reset: 5000 };
                     if (res.d && res.d.ok === false) return failed;  // the hub said no
                     return null;                                     // an answer we can't read
                 }, function () { return null; }).then(function (out) {
@@ -217,7 +221,9 @@
             fetch(form.dataset.testUrl, {
                 method: 'POST', body: body, credentials: 'same-origin',
                 headers: { 'X-CSRFToken': csrf, 'Content-Type': 'application/x-www-form-urlencoded' },
-            }).then(function (r) { return r.json(); }).then(function (d) {
+            }).then(hubReply).then(function (res) {
+                var d = res.d;
+                if (!d) throw new Error('no answer');
                 out.className = d.ok ? 'ok' : 'bad'; out.textContent = d.message;
             }).catch(function () {
                 out.className = 'bad'; out.textContent = "Couldn't run the test.";

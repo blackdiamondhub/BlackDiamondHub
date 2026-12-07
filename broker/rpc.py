@@ -23,7 +23,7 @@ MAX_SUBSCRIPTIONS = 32
 
 # Ops worth an audit entry even when allowed (they change something).
 AUDITED = frozenset({
-    "ha.call_service", "ha.upload_media", "ha.ws_commands", "speakers.announce", "speakers.play",
+    "ha.call_service", "ha.upload_media", "speakers.announce", "speakers.play",
     "alerts.push", "alerts.dismiss", "state.set", "state.delete", "events.subscribe",
     "secrets.get", "secrets.set", "secrets.delete",
     "shares.missing", "shares.put_blob", "shares.publish", "shares.list", "shares.open",
@@ -41,10 +41,14 @@ class OpError(Exception):
               "rate_limited": 429, "too_large": 413, "bad_session": 400, "ha_error": 500,
               "announce_error": 500, "unavailable": 503, "error": 500}
 
-    def __init__(self, code, message):
+    def __init__(self, code, message, reason=None, entity_name=None):
         super().__init__(message)
         self.code = code
         self.status = self.STATUS.get(code, 500)
+        # A scoped Home Assistant refusal: why (bdh_sdk.ha_scope.REASONS) and
+        # the friendly name of the entity it's about.
+        self.reason = reason
+        self.entity_name = entity_name
 
 
 def forbidden(message):
@@ -534,20 +538,227 @@ def ha_get_history(install, grants, payload):
     return _jsonable_history(_ha_call(ha.get_history, ids, start, end, instance=_instance(payload)))
 
 
-def ha_call_service(install, grants, payload):
+def _scope_error(exc, instance=None, install=None):
+    """A refused Home Assistant call as a typed ``forbidden`` OpError, with
+    the friendly name of the entity it's about when HA has one and the app
+    may read or control it (never a name it couldn't learn otherwise)."""
+    name = None
+    entity = getattr(exc, "entity", None)
+    from bdh_sdk import ha_scope
+
+    from . import ha_policy
+
+    if (install is not None and instance is not None and isinstance(entity, str)
+            and ha_scope._ENTITY_RE.fullmatch(entity)):  # never a malformed id
+        try:
+            if ha_policy.controls(install, entity, instance, getattr(install, "auth_generation", None),
+                                  running=not getattr(install, "running_unconfirmed", False)):
+                name = _friendly(entity, instance)
+        except Exception:
+            name = None
+    return OpError("forbidden", str(exc), reason=exc.reason, entity_name=name)
+
+
+def _friendly(entity_id, instance):
     from bdh_sdk import ha
 
+    try:
+        st = ha.get_entity_state(entity_id, instance=instance)
+    except Exception:
+        return entity_id
+    attrs = st.get("attributes") if isinstance(st, dict) else None
+    name = attrs.get("friendly_name") if isinstance(attrs, dict) else None
+    return name if isinstance(name, str) and name else entity_id
+
+
+def _resolved_instance(payload):
+    from . import ha_policy
+
+    try:
+        return ha_policy.resolve_instance(payload.get("instance"))
+    except ValueError as exc:
+        raise invalid(str(exc)) from None
+
+
+def _default_only(payload):
+    """Media ops reach only the hub's default instance."""
+    from bdh_sdk.ha_scope import ScopeError
+
+    from . import ha_policy
+
+    instance = _resolved_instance(payload)
+    if instance != ha_policy.default_instance():
+        raise _scope_error(ScopeError("not_reviewed", "this op works only on the hub's own "
+                                      "Home Assistant"))
+    return instance
+
+
+def ha_call_service(install, grants, payload):
+    """Call a Home Assistant service, within the app's ``ha.call`` grants.
+
+    A scoped grant (``ha.call:<d>.<s>@<target>``) is always enforced: only
+    the reviewed payload (bdh_sdk.ha_scope) is sent. A call only a legacy
+    grant names runs exactly as before while the hub's mode is ``log``/``off``
+    (``log`` records what the policy would say), and is refused in
+    ``enforce`` or once legacy grants are no longer accepted."""
+    from . import ha_policy
+
     domain, service = _str(payload, "domain"), _str(payload, "service")
-    if not g.can_call(grants, domain, service):
-        raise forbidden(f"may not call {domain}.{service}")
+    instance = _resolved_instance(payload)
+    # Durable before anything is attempted, cleared once its count is stored:
+    # a write whose count is lost (a crash in between) is a gap for the gate.
+    marker = ha_policy.begin(install)
+    try:
+        return _call_service(install, payload, domain, service, instance, marker)
+    finally:
+        ha_policy.finish(marker)  # no count was due (refused as invalid, or HA failed)
+
+
+def _call_service(install, payload, domain, service, instance, marker):
+    from bdh_sdk import ha
+    from bdh_sdk.ha_scope import ScopeError
+
+    from . import ha_policy
+
     extra = payload.get("extra_data")
-    if extra is not None and not isinstance(extra, dict):
-        raise invalid("extra_data must be an object")
     entity_id = payload.get("entity_id")
-    if entity_id is not None and not isinstance(entity_id, (str, list)):
-        raise invalid("entity_id must be a string or a list")
-    ok, err = _ha_call(ha.call_service, domain, service, entity_id, extra, instance=_instance(payload))
+    path = payload.get("path") if isinstance(payload.get("path"), str) else None
+    generation = getattr(install, "auth_generation", None)
+    # Read after the marker is durable and never while set_mode() is between
+    # its gate check and its store (see write_policy).
+    mode, legacy_ok = ha_policy.write_policy()
+    try:
+        # What really runs first: a swap settles on the new container's own
+        # token, and a version the supervisor rolled back to loses its writes.
+        from . import services
+
+        install = services.ha_access_now(install, generation)
+        how, checked = ha_policy.decide(install, domain, service, entity_id, extra, instance,
+                                        generation=generation)
+        if how != "legacy" and getattr(install, "running_unconfirmed", False):
+            # Scoped access is bound to the version the supervisor confirms
+            # runs; a legacy grant (refused under enforce below) is not.
+            raise ScopeError("not_ready", f"{install.app_id}: the hub can't confirm which version runs; "
+                             "Home Assistant writes wait until it can")
+    except ScopeError as exc:
+        _note_scoped(install, instance, domain, service, exc, path, marker)
+        raise _scope_error(exc, instance, install) from None
+    if how == "legacy":
+        if mode == "enforce" or not legacy_ok:
+            exc = ScopeError("legacy_grant", f"{install.app_id}'s permission to call {domain}.{service} "
+                             "isn't limited to chosen devices, and this hub now requires that")
+            _note_scoped(install, instance, domain, service, exc, path, marker)
+            raise _scope_error(exc) from None
+        # Today's path, unchanged: the same checks, payload and dispatch.
+        if extra is not None and not isinstance(extra, dict):
+            raise invalid("extra_data must be an object")
+        if entity_id is not None and not isinstance(entity_id, (str, list)):
+            raise invalid("entity_id must be a string or a list")
+        inst = None if payload.get("instance") is None else instance
+        ok, err = _ha_call(ha.call_service, domain, service, entity_id, extra, instance=inst)
+        if mode == "log":
+            _shadow(install, instance, domain, service, entity_id, extra, path, ok=bool(ok), marker=marker)
+        return [bool(ok), err]
+    ok, err = _ha_call(ha.post_service, domain, service, checked.body, instance=instance)
+    ha_policy.record(install, kind="scoped", instance=instance, domain=domain,
+                     service=service, targets=(*checked.targets, *checked.extra_targets),
+                     path=path, ok=bool(ok), marker=marker)
     return [bool(ok), err]
+
+
+def _note_scoped(install, instance, domain, service, exc, path, marker=None):
+    from . import ha_policy
+
+    ha_policy.record(install, kind="scoped", instance=instance, domain=str(domain),
+                     service=str(service), targets=(exc.entity,) if exc.entity else (),
+                     would_refuse=True, reason=exc.reason, path=path, ok=False, marker=marker)
+
+
+def _shadow(install, instance, domain, service, entity_id, extra, path, ok=None, marker=None):
+    """Record what the policy would have said about a call run under a
+    legacy grant. Never raises; never touches the call."""
+    from . import ha_policy
+
+    try:
+        refuse, reason, targets = ha_policy.shadow(install, domain, service, entity_id, extra, instance)
+    except Exception:
+        ha_policy.log.exception("HA shadow check for %s failed", install.app_id)
+        ha_policy.record(install, kind="legacy", instance=instance, domain=domain,
+                         service=service, would_refuse=True, reason="legacy_grant",
+                         eval_error=True, path=path, ok=ok, marker=marker)
+        return
+    # Until the admin saves, every legacy call is a would-be refusal
+    # (legacy_grant); whether the pending scoped list would fit it is the
+    # separate migration decision.
+    ha_policy.record(install, kind="legacy", instance=instance, domain=domain,
+                     service=service, targets=targets, would_refuse=True,
+                     reason=reason or "legacy_grant", path=path, migration=refuse, ok=ok,
+                     marker=marker)
+
+
+def ha_targets(install, grants, payload):
+    """``ha.targets``: what this app may aim ``domain.service`` at, with
+    friendly names. ``None`` for a call only a legacy grant names."""
+    from bdh_sdk import ha
+
+    from . import ha_policy, services
+
+    domain, service = _str(payload, "domain"), _str(payload, "service")
+    instance = _resolved_instance(payload)
+    # The same fence as a write: the token's own generation, and the build
+    # the supervisor runs checked against the one the access is bound to.
+    generation = getattr(install, "auth_generation", None)
+    install = services.ha_access_now(install, generation)
+    ids = ha_policy.allowed_targets(install, domain, service, instance, generation=generation,
+                                    running=not getattr(install, "running_unconfirmed", False))
+    if ids is None:
+        return None
+    states = {}
+    real = [i for i in ids if not i.startswith("notify.")]
+    if real:
+        try:
+            states = ha.get_entity_states(real, instance=instance) or {}
+        except ha.HAError:
+            states = {}
+    out = []
+    for eid in ids:
+        st = states.get(eid) if isinstance(states, dict) else None
+        attrs = st.get("attributes") if isinstance(st, dict) else None
+        name = attrs.get("friendly_name") if isinstance(attrs, dict) else None
+        out.append({"entity_id": eid, "name": name if isinstance(name, str) and name else eid})
+    return out
+
+
+# Uploads land under the app's own folder, from the authenticated install.
+MEDIA_NAMESPACE = "bdh/apps/"
+_SEGMENT_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+MEDIA_EXTENSIONS = frozenset({"mp3", "wav", "ogg", "m4a", "jpg", "png", "webp", "json", "txt"})
+MAX_MEDIA_FOLDERS = 2
+
+
+def _segment(value, what):
+    if not _SEGMENT_RE.fullmatch(value) or value in (".", ".."):
+        raise invalid(f"bad {what} {value!r}")
+    return value
+
+
+def media_folder(install, folder, filename):
+    """``bdh/apps/<app_id>[/a[/b]]`` and the checked filename, or raises."""
+    import posixpath
+
+    parts = [p for p in (folder or "").strip("/").split("/") if p] if folder else []
+    if len(parts) > MAX_MEDIA_FOLDERS:
+        raise invalid(f"folder may have at most {MAX_MEDIA_FOLDERS} levels")
+    for p in parts:
+        _segment(p, "folder")
+    _segment(filename, "filename")
+    if "." not in filename or filename.rsplit(".", 1)[1].lower() not in MEDIA_EXTENSIONS:
+        raise invalid("filename must end in " + ", ".join(sorted(MEDIA_EXTENSIONS)))
+    root = MEDIA_NAMESPACE + install.app_id
+    full = posixpath.normpath("/".join([root, *parts]))
+    if full != root and not full.startswith(root + "/"):
+        raise invalid("folder must stay inside the app's own media folder")
+    return full, filename
 
 
 def ha_upload_media(install, grants, payload):
@@ -558,22 +769,47 @@ def ha_upload_media(install, grants, payload):
         data = base64.b64decode(_str(payload, "data").encode("ascii"), validate=True)
     except (binascii.Error, ValueError):
         raise invalid("data must be base64") from None
-    folder, filename = _str(payload, "folder"), _str(payload, "filename")
-    if ".." in folder.split("/") or "/" in filename or filename in (".", ".."):
-        raise invalid("bad folder or filename")
+    instance = _default_only(payload)
+    folder, filename = media_folder(install, _str(payload, "folder", required=False),
+                                    _str(payload, "filename"))
     return _ha_call(ha.upload_media, folder, filename, data, _str(payload, "content_type"),
-                    instance=_instance(payload))
+                    instance=instance)
+
+
+_TTS_ENGINE_RE = re.compile(r"tts\.[a-z0-9_]{1,64}")
+_VOICE_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
 def ha_get_tts(install, grants, payload):
+    """Speech audio for a short message: only a ``tts.*`` engine Home
+    Assistant has, a message of at most MAX_TTS_TEXT characters, and no
+    options but a ``voice`` name."""
     from bdh_sdk import ha
+    from bdh_sdk.alerts import MAX_TTS_TEXT
 
     _require(grants, g.MEDIA)
+    engine = _str(payload, "engine_id")
+    if not _TTS_ENGINE_RE.fullmatch(engine):
+        raise invalid("engine_id must be a tts.* entity")
+    message = _str(payload, "message").strip()
+    if not message or len(message) > MAX_TTS_TEXT:
+        raise invalid(f"message must be 1 to {MAX_TTS_TEXT} characters")
     options = payload.get("options")
-    if options is not None and not isinstance(options, dict):
-        raise invalid("options must be an object")
-    audio, ctype = _ha_call(ha.get_tts, _str(payload, "engine_id"), _str(payload, "message"), options,
-                            instance=_instance(payload))
+    if options in (None, {}):
+        options = None
+    elif not (isinstance(options, dict) and set(options) == {"voice"}
+              and isinstance(options["voice"], str) and _VOICE_RE.fullmatch(options["voice"])):
+        raise invalid("options may only name a voice")
+    instance = _default_only(payload)
+    try:
+        known = isinstance(ha.get_entity_state(engine, instance=instance), dict)
+    except Exception:
+        known = False
+    if not known:
+        raise invalid(f"{engine} isn't a TTS engine in Home Assistant")
+    # bdh_sdk.ha.get_tts fetches only the TTS file HA returned for this
+    # request, on HA's own origin, without following redirects.
+    audio, ctype = _ha_call(ha.get_tts, engine, message, options, instance=instance)
     return {"audio": _b64(audio), "content_type": ctype}
 
 
@@ -614,24 +850,40 @@ def ha_instances(install, grants, payload):
     return instances.instances()
 
 
+_PROXY_RE = re.compile(r"/api/(?:media_player_proxy|image_proxy)/([a-z0-9_]+\.[a-z0-9_]+)")
+
+
+def static_allowed(install, grants, path):
+    """Whether ``ha.get_static`` may fetch ``path``: a speaker's or camera's
+    picture (the app must be able to read that entity). Nothing else: no TTS
+    cache, no media files (get_static sends no token, and HA serves those
+    only with one, so allowing them would be surface with no use)."""
+    import posixpath
+    from urllib.parse import unquote
+
+    if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
+        return False
+    route = unquote(path.split("?", 1)[0])
+    if "\\" in route or any(s in (".", "..") for s in route.split("/")):
+        return False
+    if posixpath.normpath(route) != route:
+        return False
+    m = _PROXY_RE.fullmatch(route)
+    return bool(m) and g.can_read(grants, m.group(1))
+
+
 def ha_get_static(install, grants, payload):
     from bdh_sdk import ha
+    from bdh_sdk.ha_scope import ScopeError
 
     _require(grants, g.MEDIA)
     path = _str(payload, "path")
-    if not path.startswith("/") or path.startswith("//") or "\\" in path or ":" in path.split("?")[0]:
-        raise invalid("path must be a path on Home Assistant")
-    return _b64(_ha_call(ha.get_static, path, instance=_instance(payload)))
-
-
-def ha_ws_commands(install, grants, payload):
-    from bdh_sdk import ha
-
-    _require(grants, g.HA_WS)
-    messages = payload.get("messages")
-    if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
-        raise invalid("messages must be a list of objects")
-    return _ha_call(ha.ws_commands, *messages, instance=_instance(payload))
+    instance = _default_only(payload)
+    if not static_allowed(install, grants, path):
+        raise _scope_error(ScopeError("not_reviewed", f"{path.split('?', 1)[0]} isn't a file apps may fetch"))
+    # bdh_sdk.ha.get_static checks the final URL stays on HA and doesn't
+    # follow redirects.
+    return _b64(_ha_call(ha.get_static, path, instance=instance))
 
 
 # --- speakers -----------------------------------------------------------------
@@ -733,9 +985,13 @@ def speakers_tts(install, grants, payload):
 # --- hub ------------------------------------------------------------------------
 
 def hub_brand(install, grants, payload):
+    """The hub's name and subtitle. (Not the monogram file paths: they mean
+    nothing inside an app's container and aren't JSON.) The SDK's startup
+    announce reads it, so it must always answer."""
     from bdh_sdk import branding
 
-    return branding.brand()
+    brand = branding.brand()
+    return {"name": str(brand.get("name") or ""), "subtitle": str(brand.get("subtitle") or "")}
 
 
 def displays_status(install, grants, payload):
@@ -978,7 +1234,7 @@ OPS = {
     "ha.get_tts": ha_get_tts,
     "ha.get_all_states": ha_get_all_states,
     "ha.get_static": ha_get_static,
-    "ha.ws_commands": ha_ws_commands,
+    "ha.targets": ha_targets,
     "ha.instances": ha_instances,
     "ha.registry": ha_registry,
     "speakers.list": speakers_list,
@@ -1008,6 +1264,24 @@ OPS = {
     "lifecycle.release": lifecycle_release,
     "lifecycle.wake_at": lifecycle_wake_at,
     "lifecycle.cancel_wake": lifecycle_cancel_wake,
+}
+
+# Every op that reaches Home Assistant, and how (tests check this covers OPS).
+#   read:   reads states/registry/history, gated by ha.read globs
+#   write:  changes HA state, gated by scoped ha.call grants (ha_policy)
+#   media:  default instance only; upload_media writes only the app's own
+#           folder, get_static reads only allow-listed paths, get_tts makes
+#           HA render speech and returns only that file
+#   speaker: plays through HA media players (speakers grant; per-app speaker
+#           limits are a follow-up)
+OP_CLASS = {
+    "ha.get_entity_state": "read", "ha.get_entity_states": "read", "ha.get_history": "read",
+    "ha.get_all_states": "read", "ha.registry": "read", "ha.instances": "read",
+    "ha.targets": "read",
+    "ha.call_service": "write",
+    "ha.upload_media": "media", "ha.get_tts": "media", "ha.get_static": "media",
+    "speakers.list": "speaker", "speakers.devices": "speaker", "speakers.announce": "speaker",
+    "speakers.play": "speaker", "speakers.tts": "speaker",
 }
 
 UPLOAD_OPS = frozenset({"ha.upload_media", "shares.put_blob", "speakers.play"})

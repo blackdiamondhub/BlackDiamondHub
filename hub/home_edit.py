@@ -63,8 +63,9 @@ def can_edit(user):
     return bool(user.is_authenticated and user.is_active and user.is_staff)
 
 
-def _not_staff():
-    return JsonResponse({"code": "not_staff"}, status=403)
+def _not_staff(request):
+    # signed_in: a page whose session ended says "Sign in again." (hub/reply.js), not "try again".
+    return JsonResponse({"code": "not_staff", "signed_in": request.user.is_authenticated}, status=403)
 
 
 def visible_ids():
@@ -197,7 +198,7 @@ def _body(request):
 def layout_api(request):
     """GET: the current layout. POST: save a layout made on the home screen."""
     if not can_edit(request.user):
-        return _not_staff()
+        return _not_staff(request)
     if request.method == "GET":
         value, rev = layout_store.read()
         return JsonResponse(_state(value, rev))
@@ -225,7 +226,7 @@ def layout_api(request):
 def uninstall_api(request, app_id):
     """GET: whether the app is busy. POST: uninstall it with its data, like Settings → Apps."""
     if not can_edit(request.user):
-        return _not_staff()
+        return _not_staff(request)
     from broker import jobs, leases, services, supervisor
     from broker.models import AppInstall
     from hub_settings.apps_views import uninstall_app

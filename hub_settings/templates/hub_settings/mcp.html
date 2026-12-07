@@ -105,7 +105,7 @@
 
 <form method="post" id="mcp-settings">
     {% csrf_token %}
-    <input type="hidden" name="action" value="settings">
+    <input type="hidden" name="op" value="settings">
     <section class="hst-card">
         <h3>Server</h3>
         <div class="hst-row">
@@ -160,7 +160,7 @@
             <td class="mut">{% if c.last_used_at %}{{ c.last_used_at|timesince }} ago from {{ c.last_ip }}{% else %}never{% endif %}</td>
             <td>{{ c.calls_24h }}</td>
             <td>{% if can_edit and not c.revoked_at %}
-                <form method="post">{% csrf_token %}<input type="hidden" name="action" value="revoke">
+                <form method="post">{% csrf_token %}<input type="hidden" name="op" value="revoke">
                     <button type="submit" class="hst-btn ghost" name="client" value="{{ c.public_id }}">Revoke</button></form>
                 {% endif %}</td>
         </tr>
@@ -173,14 +173,14 @@
 {% if can_edit %}
 <form method="post" id="mcp-create" autocomplete="off">
     {% csrf_token %}
-    <input type="hidden" name="action" value="create">
+    <input type="hidden" name="op" value="create">
     <input type="hidden" name="nonce" value="{{ create_nonce }}">
     <section class="hst-card">
         <h3>New token</h3>
         <div class="hst-row">
             <label class="lbl" for="mcp-name"><b>Name</b>
                 {% if errors.name %}<small class="err">{{ errors.name }}</small>{% else %}<small>Who uses it, like “Stefan laptop — bdh-read”.</small>{% endif %}</label>
-            <div class="ctl"><input type="text" class="hst-in txt{% if errors.name %} bad{% endif %}" id="mcp-name" name="name" maxlength="60" value="{{ form.name }}"></div>
+            <div class="ctl"><input type="text" class="hst-in txt{% if errors.name %} bad{% endif %}" id="mcp-name" name="token_name" maxlength="60" value="{{ form.name }}"></div>
         </div>
         <div class="hst-row multi">
             <div class="lbl"><b>Access</b>

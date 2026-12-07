@@ -158,3 +158,13 @@ def reset_broker():
     events_bridge.reset()
     limiter.reset()
     visitor.clear()
+
+def start_logging(day):
+    """The hub in log mode since ``day`` (a date, noon UTC): the gate's
+    window starts there."""
+    import datetime
+
+    from broker.models import HaPolicyState
+
+    since = datetime.datetime.combine(day, datetime.time(12), tzinfo=datetime.timezone.utc)
+    HaPolicyState.objects.update_or_create(pk=1, defaults={"mode": "log", "log_since": since})

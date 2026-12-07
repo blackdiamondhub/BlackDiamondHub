@@ -1,7 +1,7 @@
 """Add, change or remove a container app's install record and print its token."""
 from django.core.management.base import BaseCommand, CommandError
 
-from broker import leases, remote
+from broker import leases, remote, services
 from broker.models import AppInstall
 from broker.tokens import token_for
 
@@ -45,6 +45,13 @@ class Command(BaseCommand):
             if clash:
                 raise CommandError(f"{app_id} clashes with installed app {clash}")
             install = AppInstall(app_id=app_id)
+        from bdh_sdk.plugins import permission_problem
+
+        for p in (opts["request"] or []) + (opts["grant"] or []):
+            problem = permission_problem(p)
+            if problem is not None:
+                raise CommandError(f"{p}: {problem}")
+        holdings = services._ha_holdings(install) if install.pk else ()
         if opts["upstream"] is not None:
             install.upstream = opts["upstream"]
         if opts["app_version"] is not None:
@@ -55,6 +62,13 @@ class Command(BaseCommand):
             install.granted_permissions = sorted(set(opts["grant"]))
         if opts["grant_requested"]:
             install.granted_permissions = sorted(set(install.requested_permissions or ()))
+        # The same rules as every other writer: an unlimited ha.call string is
+        # granted only if the app already held it, or while the hub still
+        # accepts such grants on a new record.
+        from broker import ha_policy
+
+        services.apply_access(install, holdings if install.pk else (
+            install.granted_permissions if ha_policy.accepts_legacy() else ()))
         if opts["enable"]:
             install.enabled = True
         if opts["disable"]:
@@ -63,7 +77,7 @@ class Command(BaseCommand):
             # Through the same service as Settings → Apps → Manage: under the app's lease, and for a
             # container the new token stands only once the supervisor was sent it (it recreates the
             # container with it). Refused (nothing changed) when that can't be done now.
-            from broker import services, supervisor
+            from broker import supervisor
 
             try:
                 services.rotate_token(app_id)
@@ -84,7 +98,8 @@ class Command(BaseCommand):
         else:
             # Only what this command sets: never the manifest another process wrote.
             install.save(update_fields=[
-                "upstream", "version", "requested_permissions", "granted_permissions", "enabled", "updated"])
+                "upstream", "version", "requested_permissions", "granted_permissions", "ha_held",
+                "enabled", "updated"])
         if opts["refresh"]:
             try:
                 remote.fetch_manifest(install)

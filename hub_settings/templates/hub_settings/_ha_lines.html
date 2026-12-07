@@ -1,0 +1,21 @@
+{# Home Assistant lines: install screen (toggles), update review (NEW tags), refused install (neither). #}
+{% for ln in desc.lines %}{% include 'hub_settings/_ha_line_ro.html' %}{% endfor %}
+{% for block in desc.scenes %}
+<div class="hst-row ap-perm ha-line"><i class="fa-solid {{ block.icon }}" aria-hidden="true"></i>
+    <div class="lbl"><b>{% if block.rows %}{{ block.phrase }}{% else %}Can run the scenes you choose{% endif %}{% if block.where %} · {{ block.where }}{% endif %}{% if mode == 'review' and not block.rows %} <span class="ha-new">NEW</span>{% endif %}</b>
+        <div class="ha-scenes"{% if not block.rows %} hidden{% endif %}>
+        {% for r in block.rows %}
+            <label class="ha-scene">
+                <div class="lbl"><b>{{ r.name }}{% if mode == 'review' %} <span class="ha-new">NEW</span>{% endif %}</b>
+                {% if r.unknown %}<small class="ha-info"><i class="fas fa-circle-info" aria-hidden="true"></i> Home Assistant doesn't say what this scene changes, so it can't be allowed.</small>
+                {% elif r.members %}<small>Also changes: {{ r.members|join:", " }}</small>{% endif %}</div>
+                {% if mode == 'install' and r.perm and not r.unknown %}<input type="hidden" name="scene_hash" value="{{ r.key }}={{ r.hash }}"><span class="hst-tog"><input type="checkbox" name="haline" value="{{ r.perm }}" checked aria-label="Allow {{ r.name }}"><span></span></span>{% endif %}
+            </label>
+        {% endfor %}
+        </div>
+        {% if not block.rows and mode != 'view' %}<small>You choose them after {% if mode == 'review' %}updating{% else %}installing{% endif %}.</small>{% endif %}
+        <small class="ha-info">A scene can change any device it includes.</small>
+    </div>
+</div>
+{% endfor %}
+{% for ln in desc.after %}{% include 'hub_settings/_ha_line_ro.html' %}{% endfor %}

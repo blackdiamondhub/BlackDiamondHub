@@ -1,0 +1,11 @@
+{# Blocked attempts, or what would have been blocked in log mode (UX §5). #}
+{% with f=ha_card.findings %}{% if f %}
+<details class="hst-row" style="display:block" id="ha-blocked"><summary>
+    <i class="fas fa-circle-info" style="color:var(--mut)" aria-hidden="true"></i>
+    <div class="lbl"><b style="font-size:15px">{% if f.would %}Would have been blocked{% else %}Blocked{% endif %} {{ f.count_text }} {{ f.times }} in the last 7 days</b></div>
+    <i class="fas fa-chevron-down" style="color:var(--dim)" aria-hidden="true"></i></summary>
+    {% for i in f.items %}
+    <small class="ha-find">{{ i.verb }}{% if i.thing %} · {{ i.thing }}{% endif %} · {{ i.when }} · {{ i.reason }}{% if i.choose %} <a class="ha-choose" style="color:var(--acc2);min-height:48px" href="{{ i.choose }}">Choose {{ i.noun }} <i class="fas fa-chevron-right" aria-hidden="true"></i></a>{% endif %}</small>
+    {% endfor %}
+</details>
+{% endif %}{% endwith %}

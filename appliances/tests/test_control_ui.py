@@ -410,6 +410,27 @@ class ConnectorsControlTests(UIBase):
         self.assertIsNone(policy.live_approval(self.heater.pk))
         self.assertIn("control is off for this hub", self.page())
 
+    def test_the_hold_reads_json_and_a_form_post_is_redirected(self):
+        # The hold posts by fetch (Accept: application/json) and reads {ok, next} with hubReply; a
+        # plain form post still gets the redirect. Both leave the outcome for the page it names.
+        url = reverse("appliances_control_allow", args=["heater"])
+        back = reverse("appliances_connectors") + "#appliance-heater"
+        as_hold = {"HTTP_ACCEPT": "application/json"}
+        policy.revoke(self.heater.pk, self.admin)
+        r = self.client.post(url, {"pk": self.heater.pk}, **as_hold)
+        self.assertEqual(r.json(), {"ok": True, "next": back})
+        self.assertIsNotNone(policy.live_approval(self.heater.pk))
+        self.assertIn("Control of Water heater is on.", self.page())
+        policy.revoke(self.heater.pk, self.admin)
+        with mock.patch("appliances.control.policy.approve", side_effect=policy.NotApprovable("the mapping changed")):
+            r = self.client.post(url, {"pk": self.heater.pk}, **as_hold)
+        self.assertEqual(r.json(), {"ok": False, "next": back})
+        self.assertIn("the mapping changed", self.page())
+        r = self.client.post(url, {"pk": self.heater.pk + 999}, **as_hold)  # a stale row: nothing to allow
+        self.assertEqual(r.json(), {"ok": False, "next": reverse("appliances_connectors")})
+        r = self.client.post(url, {"pk": self.heater.pk})
+        self.assertRedirects(r, back, fetch_redirect_response=False)
+
     def test_a_changed_mapping_asks_to_allow_again(self):
         ControlApproval.objects.filter(pk=self.approval.pk).update(mapping_version=0)
         self.assertIn("Allow control of Water heater", self.page())

@@ -387,12 +387,11 @@
         var timer = setTimeout(function () { ctrl.abort(); }, ms);
         opts.signal = ctrl.signal;
         opts.credentials = 'same-origin';
-        var p = fetch(url, opts).then(function (r) {
-            // A body that doesn't arrive (or isn't JSON) is unread, never an
-            // empty answer: callers treat it as not knowing what happened.
-            return r.json().then(function (d) {
-                return { status: r.status, d: d && typeof d === 'object' ? d : {}, unread: !d || typeof d !== 'object' };
-            }, function () { return { status: r.status, d: {}, unread: true }; });
+        var p = fetch(url, opts).then(hubReply).then(function (res) {
+            // A body that doesn't arrive (or isn't JSON, or is the sign-in page a
+            // signed-out session lands on) is unread, never an empty answer:
+            // callers treat it as not knowing what happened.
+        return { status: res.status, d: res.d || {}, unread: !res.d, signedOut: res.signedOut, sub: res.sub };
         });
         p.abort = function () { ctrl.abort(); };
         p.then(function () { clearTimeout(timer); }, function () { clearTimeout(timer); });
@@ -893,6 +892,10 @@
             delete unJobs[app.plugin];
             if (myGen !== gen) return;
             var d = res.d || {}, v = unView(job);
+            if (res.signedOut) {  // signed out: the hub didn't act on it
+                failed(res.sub, 'Couldn\u2019t uninstall ' + app.name + '. Sign in again.');
+                return;
+            }
             if (res.status === 200 && d.ok) {
                 gone(cell, app);
                 var purged = !!d.purged_data;

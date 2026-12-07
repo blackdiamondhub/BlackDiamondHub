@@ -141,7 +141,9 @@ def staff_json(view):
     """Staff only; anyone else gets a 403 (these are fetched, never visited)."""
     def wrapped(request, *args, **kwargs):
         if not _staff(request.user):
-            return JsonResponse({"ok": False, "error": "forbidden"}, status=403)
+            # signed_in: a page whose session ended says "Sign in again." (hub/reply.js), not "try again".
+            return JsonResponse({"ok": False, "error": "forbidden", "signed_in": request.user.is_authenticated},
+                                status=403)
         return view(request, *args, **kwargs)
     wrapped.__name__ = view.__name__
     wrapped.__doc__ = view.__doc__
@@ -319,7 +321,8 @@ def sign_in(request, public_id):
 
 
 def _grant_json(grant):
-    return {"op": grant.op, "state": grant.state, "name": grant.screen.name,
+    # "ok": the hub handled it (hubReply); "state" says how it went.
+    return {"ok": True, "op": grant.op, "state": grant.state, "name": grant.screen.name,
             "as": core.display_name(grant.principal),
             "already": grant.detail if grant.state == ScreenGrant.ALREADY else "",
             "detail": "" if grant.state == ScreenGrant.ALREADY else grant.detail}

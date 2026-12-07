@@ -72,7 +72,7 @@
             <p>The sections on the home screen, and the order and size of their tiles.</p>
         </div>
         <div class="act">
-            {% if customised %}<button type="submit" name="reset" value="1" class="hst-btn ghost" formnovalidate>Reset</button>{% endif %}
+            {% if customised %}<button type="submit" name="_use_default" value="1" class="hst-btn ghost" formnovalidate>Reset</button>{% endif %}
             <button type="submit" class="hst-btn" data-save>Save</button>
         </div>
     </div>
@@ -292,7 +292,7 @@
         form.bdhState = function () { return JSON.stringify(layout()); };
 
         form.addEventListener('submit', function (e) {
-            if (e.submitter && e.submitter.name === 'reset') return;
+            if (e.submitter && e.submitter.name === '_use_default') return;
             var bad = null;
             groups().forEach(function (g) {
                 if (check(g) && !bad) bad = g.querySelector('.hl-title');

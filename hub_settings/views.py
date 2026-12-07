@@ -314,7 +314,7 @@ def home_layout(request):
     sections = tiles_for_mode(None, include_empty=True, layout=value or {})
     if request.method == "POST":
         base = request.POST.get("rev", "")
-        reset = bool(request.POST.get("reset"))
+        reset = bool(request.POST.get("_use_default"))
         if reset:
             new = layout_store.RESET
         else:
@@ -407,7 +407,7 @@ def quick_actions(request):
     prefs = quick.prefs()
     apps = _quick_apps(prefs)
     if request.method == "POST":
-        if request.POST.get("reset"):
+        if request.POST.get("_use_default"):
             AppSetting.objects.filter(app_id=quick.QUICK_APP, key=quick.QUICK_KEY).delete()
             return redirect(f"{request.path}?saved=1")
         value = _parse_quick(request.POST.get("quick", ""), apps)
@@ -526,7 +526,7 @@ def app_settings(request, app_id):
     guests = guest_card(spec.id)
 
     if request.method == "POST":
-        reset = request.POST.get("reset")
+        reset = request.POST.get("_use_default")
         if reset:
             AppSetting.objects.filter(app_id=spec.id, key=reset).delete()
             return redirect(f"{request.path}?saved=1")
@@ -654,7 +654,7 @@ def _number(raw, limit):
 def _parse_location(post):
     """The posted Location form as the value to save, or ``(None, error)``."""
     lat, lon = _number(post.get("latitude"), 90), _number(post.get("longitude"), 180)
-    name = post.get("name", "").strip()[:100]
+    name = post.get("place_name", "").strip()[:100]
     if not name or lat is None or lon is None:
         return None, "Pick a city from the search."
     geo_tz = post.get("geo_timezone", "").strip()

@@ -529,6 +529,8 @@
             return clock;
         })();
     </script>
+    {# hubReply: what a fetch's answer means (JSON ok: true, never just a 2xx); before any page script. #}
+    <script src="{% static 'hub/reply.js' %}"></script>
     {% block extra_head %}{% endblock %}
 </head>
 <body class="{% block body_class %}{% endblock %}">

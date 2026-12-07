@@ -12,6 +12,7 @@ import time
 import requests
 from django.db import transaction
 from django.http import JsonResponse
+from django.urls import reverse
 from django.views.decorators.debug import sensitive_post_parameters, sensitive_variables
 from django.views.decorators.http import require_GET, require_POST
 
@@ -75,6 +76,7 @@ def _page(request, rows, posted=None, errors=None, new=None, status=200, message
         cards=_cards(rows, posted, errors), new=new or _blank_new(rows),
         has_errors=bool(errors) or bool(message), message=message,
         just_saved=request.GET.get("saved") == "1", vault_ok=vault.available(), status=status,
+        ha_mode=_mode_block() if rows else None,
     )
 
 
@@ -325,3 +327,56 @@ def ha_status(request):
         state = events.instance_status(row.id)
         out[row.id] = state if state in LIVE_STATES else _probe(row)
     return JsonResponse({"instances": out})
+
+# --- the mode (UX §6) --------------------------------------------------------------
+
+def _mode_block():
+    from . import ha_access
+
+    try:
+        return ha_access.mode_view()
+    except Exception:
+        log.exception("Home Assistant mode block")
+        return None
+
+
+@staff_page
+@require_POST
+def ha_mode(request):
+    """Save the mode row, the Off hold, and Block anyway / Undo."""
+    from django.contrib import messages
+    from django.shortcuts import redirect
+
+    from broker import ha_policy
+
+    by = request.user.get_username()
+    op = request.POST.get("op", "")
+    to = redirect(reverse("hub_settings_ha") + "#ha-mode")
+    done = False
+    try:
+        if op == "mode":
+            value = {"log": "log", "enforce": "enforce", "off": "off"}.get(request.POST.get("mode", ""))
+            if value is None:
+                messages.error(request, "Not saved: choose Allow or Block.", extra_tags="ha-mode")
+                return JsonResponse({"ok": False, "error": "mode"}, status=400) if wants_json(request) else to
+            ha_policy.set_mode(value, by=by)
+            if value != "off":  # after Off the page's amber banner is the only note
+                messages.success(request, "Saved.", extra_tags="ha-mode")
+            done = True
+        elif op == "waive":
+            ha_policy.waive(request.POST.get("app", ""), by=by)
+            done = True
+        elif op == "unwaive":
+            ha_policy.unwaive(request.POST.get("app", ""), by=by)
+            done = True
+        else:
+            messages.error(request, "Not saved.", extra_tags="ha-mode")
+    except ha_policy.GateClosed:
+        messages.error(request, "Not saved: this hub isn't ready to block yet. Nothing changed.",
+                       extra_tags="ha-mode")
+    except ValueError:
+        messages.error(request, "Not saved: that app isn't installed any more.", extra_tags="ha-mode")
+    if wants_json(request):
+        # ok only when something was saved: a page's hold shows its result from this.
+        return JsonResponse({"ok": True} if done else {"ok": False}, status=200 if done else 409)
+    return to

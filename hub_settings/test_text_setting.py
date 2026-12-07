@@ -83,7 +83,7 @@ class TextSettingTests(TestCase):
         self.assertEqual(self.client.get(URL).status_code, 302)
         self.assertEqual(self.post(about="Nope").status_code, 302)
         AppSetting.objects.create(app_id="texty", key="about", value="Kept")
-        self.assertEqual(self.client.post(URL, {"reset": "about"}).status_code, 302)
+        self.assertEqual(self.client.post(URL, {"_use_default": "about"}).status_code, 302)
         self.client.logout()
         self.assertEqual(self.post(about="Nope").status_code, 302)
         self.assertEqual(list(AppSetting.objects.values_list("key", "value")), [("about", "Kept")])
@@ -229,11 +229,11 @@ class TextSettingTests(TestCase):
     def test_reset_returns_to_the_fallback(self):
         self.client.force_login(self.staff)
         self.post(about="Saved text.")
-        self.assertContains(self.client.get(URL), 'name="reset" value="about"')
-        self.assertRedirects(self.client.post(URL, {"reset": "about"}), URL + "?saved=1")
+        self.assertContains(self.client.get(URL), 'name="_use_default" value="about"')
+        self.assertRedirects(self.client.post(URL, {"_use_default": "about"}), URL + "?saved=1")
         self.assertFalse(AppSetting.objects.filter(key="about").exists())
         self.assertEqual(app_setting("texty", "about", ""), "")
-        self.assertNotContains(self.client.get(URL), 'name="reset" value="about"')
+        self.assertNotContains(self.client.get(URL), 'name="_use_default" value="about"')
 
 
 @override_settings(HUB_PLUGINS=PLUGINS)

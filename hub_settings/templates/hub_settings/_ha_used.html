@@ -1,0 +1,13 @@
+{# "Used in the last 30 days" for an app that isn't limited yet (UX §3). #}
+{% if used %}
+<div class="hst-row ha-line"><i class="fas fa-clock-rotate-left" aria-hidden="true"></i>
+    <div class="lbl"><b>Used in the last 30 days</b>
+        {% for u in used %}
+        <small class="ha-names">{{ u.phrase }}: {% for n in u.names %}{{ n }}{% if not forloop.last %}&nbsp;<span class="sep">·</span> {% endif %}{% endfor %}</small>
+        <small class="ha-when">{{ u.used }}</small>
+        {% endfor %}
+    </div>
+</div>
+{% else %}
+<div class="hst-row"><div class="lbl"><small>Not used in the last 30 days.</small></div></div>
+{% endif %}

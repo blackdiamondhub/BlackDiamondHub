@@ -151,7 +151,7 @@
             {% if form.app_id == row.install.app_id and errors_for.form %}<div class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ errors_for.form }}</div>{% endif %}
             {% if row.types %}
             <div class="fld">
-                <input type="text" class="hst-in txt" name="name" maxlength="80" placeholder="Name, like Water heater" aria-label="Name"
+                <input type="text" class="hst-in txt" name="label" maxlength="80" placeholder="Name, like Water heater" aria-label="Name"
                        value="{% if form.app_id == row.install.app_id %}{{ form.name }}{% endif %}" required>
                 {% if form.app_id == row.install.app_id and errors_for.name %}<small class="err">{{ errors_for.name }}</small>{% endif %}
             </div>
@@ -183,11 +183,39 @@
     // and the button reads "Removing…" until the page comes back with "<Name> removed.".
     // Retry now is a plain tap (the removal was already confirmed); it reads "Retrying…" while it runs.
     document.addEventListener('DOMContentLoaded', function () {
-        document.querySelectorAll('.ap-del [data-bdh-hold], .ap-allow [data-bdh-hold]').forEach(function (btn) {
+        document.querySelectorAll('.ap-del [data-bdh-hold]').forEach(function (btn) {
             window.bdh.hold(btn, function () {
                 var form = btn.form;
                 if (form.requestSubmit) form.requestSubmit(); else form.submit();
                 return new Promise(function () {});
+            });
+        });
+        // Allow control is a hold that posts by fetch; only the hub's own JSON decides it (hubReply).
+        // Allowed or refused, the page it names shows what happened ("Control of <name> is on." or
+        // why not). Signed out, nothing was allowed: the button says "Sign in again.".
+        document.querySelectorAll('.ap-allow [data-bdh-hold]').forEach(function (btn) {
+            window.bdh.hold(btn, function () {
+                var form = btn.form, ctrl = new AbortController(), timer = setTimeout(function () { ctrl.abort(); }, 20000);
+                return fetch(form.action, {
+                    method: 'POST', body: new URLSearchParams(new FormData(form)), credentials: 'same-origin',
+                    headers: { 'Accept': 'application/json' }, signal: ctrl.signal,
+                }).then(hubReply).then(function (res) {
+                    clearTimeout(timer);
+                    if (res.d && typeof res.d.next === 'string' && res.d.next.charAt(0) === '/') {
+                        var next = new URL(res.d.next, location.href);
+                        if (next.pathname === location.pathname && next.search === location.search) {
+                            history.replaceState(null, '', next.href);  // only the #row differs: reload to show it
+                            location.reload();
+                        } else {
+                            location.assign(next.href);
+                        }
+                        return new Promise(function () {}); // stays "Allowing…" until the page goes
+                    }
+                    return { state: 'err', sub: res.sub || hubReply.RETRY, reset: 5000 };
+                }, function () {
+                    clearTimeout(timer);
+                    return { state: 'maybe', sub: hubReply.RETRY, reset: 5000 };
+                });
             });
         });
         document.querySelectorAll('.ap-retry').forEach(function (form) {
