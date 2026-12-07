@@ -66,9 +66,17 @@ def _args(call):
     return method, path, kw
 
 
+MODE = "MODE"  # a request whose timeout the hub picks per call (by mode, or the caller's argument)
+
+
 def hub_timeouts():
-    """{(method, path): timeout name} for each request the hub's supervisor client makes itself."""
-    out = {}
+    """{(method, path): timeout name} for each request the hub's supervisor client makes itself.
+
+    ``MODE`` when the timeout depends on how the hub makes the call: a conditional
+    (``START_TIMEOUT if mode == REBUILD else TIMEOUT`` for PUT /apps/{id}), a caller's
+    argument, or different timeouts at different call sites. A raw call can't show which
+    case it is, so those are refused."""
+    seen = {}
     for node in ast.walk(ast.parse(SUPERVISOR.read_text(encoding="utf-8"))):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "request"):
             continue
@@ -77,8 +85,11 @@ def hub_timeouts():
             continue
         method, path, kw = parts
         if isinstance(method, ast.Constant) and _path(path) is not None:
-            out[(method.value, _path(path))] = _timeout(kw["timeout"]) if "timeout" in kw else "TIMEOUT"
-    return out
+            name = _timeout(kw["timeout"]) if "timeout" in kw else "TIMEOUT"
+            if name is None or not re.fullmatch(r"[A-Z][A-Z0-9_]*", name):
+                name = MODE
+            seen.setdefault((method.value, _path(path)), set()).add(name)
+    return {key: names.pop() if len(names) == 1 else MODE for key, names in seen.items()}
 
 
 def _is_raw(func):
@@ -131,6 +142,10 @@ def _check_call(call, hub, where):
     want = hub.get((method.value, norm))
     if want is None:
         return [f"{where}: {shown}: {method.value} {norm} isn't a request the hub makes; use a supervisor helper"]
+    if want == MODE:
+        return [f"{where}: {shown}: the hub's timeout for {method.value} {norm} depends on the mode "
+                "(e.g. a rebuild waits START_TIMEOUT, an install TIMEOUT), which a raw call can't show; "
+                "use the supervisor helper"]
     got = _timeout(kw["timeout"]) if "timeout" in kw else "TIMEOUT"
     if got != want:
         return [f"{where}: {shown}: timeout {got or ast.unparse(kw['timeout'])}, the hub uses {want}"]
@@ -174,6 +189,10 @@ class E2ESupervisorTimeoutTest(SimpleTestCase):
 
     def test_the_scan_sees_the_hubs_rollback(self):
         self.assertEqual(hub_timeouts()[("POST", "/apps/{}/rollback")], "START_TIMEOUT")
+
+    def test_mode_dependent_timeouts_are_marked(self):
+        # PUT /apps/{id} waits START_TIMEOUT for a rebuild and TIMEOUT for an install.
+        self.assertEqual(hub_timeouts()[("PUT", "/apps/{}")], MODE)
 
     def test_the_rollback_call_is_seen_and_proved(self):
         # Not vacuous: the one raw call in tests/e2e today is found (in a string) and passes.
@@ -231,6 +250,13 @@ class NegativeControls(SimpleTestCase):
     def test_splat(self):
         self.assert_fails("supervisor.request(**{'method': 'POST'})", "can't be checked")
         self.assert_fails("supervisor.request(*('POST', path))", "can't be checked")
+
+    def test_raw_call_whose_timeout_depends_on_the_mode(self):
+        # A raw rebuild with no timeout (5 s; the hub waits START_TIMEOUT), and with either timeout:
+        # the guard can't see the mode, so every raw PUT /apps/{id} is refused.
+        for timeout in ("", ", timeout=supervisor.TIMEOUT", ", timeout=supervisor.START_TIMEOUT"):
+            self.assert_fails(f"supervisor.request('PUT', '/apps/{{STORE}}', json=body{timeout})",
+                              "depends on the mode")
 
     def test_a_call_the_hub_never_makes(self):
         self.assert_fails("supervisor.request('DELETE', '/apps/{STORE}/everything', timeout=supervisor.TIMEOUT)",

@@ -1,6 +1,20 @@
 # Run in the hub with `manage.py shell < install_caps.py`: install the
 # capability tests' fixture identities with the grants the tests expect.
+import inspect
+
 from broker import services
+from broker.models import AppInstall
+
+# The fixtures must be created with auto-update off (below). A hub older than the
+# install(auto_update=...) parameter (hub_ref / hub_image pointing before it) can't
+# do that; creating them on and flipping the switch afterwards races the nightly
+# pass, so stop with a clear reason instead.
+if "auto_update" not in inspect.signature(services.install).parameters:
+    raise SystemExit(
+        "install_caps: this hub's services.install() has no auto_update parameter, so the caps fixtures "
+        "can't be created with auto-update off. The caps-life suites need a hub at or after "
+        "BlackDiamondHub 62d1019 (fix/caps-life-store-state: services.install(auto_update=...)); "
+        "point hub_ref / hub_image at a newer hub.")
 from broker.models import AppInstall
 
 GRANTS = {
