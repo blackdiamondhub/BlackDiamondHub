@@ -32,6 +32,9 @@ log = logging.getLogger(__name__)
 LOG_LINES = 200
 MB = 1024 * 1024
 UPDATED_FOR = timedelta(days=7)
+# Joins parts of a list row's line. The no-break space after the dot keeps it with
+# the next part, so a wrapped line never ends with a dot.
+SEP = " \u00b7\u00a0"
 
 LIFECYCLES = {"always": "always on", "on_demand": "starts when opened"}
 
@@ -290,7 +293,7 @@ def _ha_flag(record):
         return ha_access.list_flag(record)
     except Exception:
         log.exception("Home Assistant flag for %s", record.app_id)
-        return ""
+        return None
 
 
 def _asks(extra):
@@ -299,7 +302,7 @@ def _asks(extra):
     if extra.get("network") in NETWORK_INFO and NETWORK_INFO[extra["network"]]:
         parts.append(NETWORK_INFO[extra["network"]][1])
     parts += [f"Helper service: {c}" for c in extra.get("companions", ())]
-    return " · ".join(dict.fromkeys(parts))
+    return SEP.join(dict.fromkeys(parts))
 
 
 def _recently_updated(record):

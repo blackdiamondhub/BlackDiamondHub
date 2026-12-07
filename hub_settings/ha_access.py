@@ -715,14 +715,16 @@ def card(record, *, limiting_update=False, names_of=names_for, reach=None, now=N
 
 
 def list_flag(record):
-    """The Apps list sub-line for ``record`` (UX §2.10, §2.9, §3.1), or "".
+    """The Apps list flag for ``record`` (UX §2.10, §2.9, §3.1) as ``(text, warn)``,
+    or None. A warning flag is drawn with the shared warning icon, so the text
+    carries no symbol of its own.
     Cheap: no Home Assistant names, only changed scenes read their reach."""
     from broker.models import HaPickState, HaSceneApproval
 
     requested = list(record.requested_permissions or ())
     calls = _calls(requested)
     if not calls:
-        return ""
+        return None
     legacy_req = _legacy(requested)
     if len(legacy_req) == len(calls):
         saved = HaPickState.objects.filter(install=record).exists() \
@@ -732,16 +734,16 @@ def list_flag(record):
         confirmed = HaPickState.objects.filter(install=record, confirmed_at__isnull=False).exists() \
             or HaSceneApproval.objects.filter(install=record).exists()
         if saved and (confirmed or not (legacy_in_force and log_mode)):
-            return "⚠ Can't control Home Assistant"
-        return "⚠ Asks for unlimited access"
+            return ("Can't control Home Assistant", True)
+        return ("Asks for unlimited access", True)
     if record.ha_held:
-        return "Waiting for you"
+        return ("Waiting for you", False)
     try:
         if ha_policy.changed_scenes(record):
-            return "⚠ A scene needs a check"
+            return ("A scene needs a check", True)
     except Exception:
         log.exception("Changed scenes for %s", record.app_id)
-    return ""
+    return None
 
 
 def kept_lines(record, pick_map, *, names_of=names_for):

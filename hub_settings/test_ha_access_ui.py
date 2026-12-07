@@ -356,7 +356,7 @@ class AppsListTests(HaScreens):
     def test_an_unlimited_app_says_so(self):
         self.publish(v("1.0.0", LEGACY))
         services.install("hello")
-        self.assertIn("⚠ Asks for unlimited access", self.apps())
+        self.assertIn("Asks for unlimited access", self.apps())
 
     def test_a_waiting_app_says_so(self):
         self.publish(v("1.0.0", LEGACY))
@@ -364,6 +364,74 @@ class AppsListTests(HaScreens):
         self.publish(v("2.0.0", KITCHEN), v("1.0.0", LEGACY))
         services.update_to("hello")
         self.assertIn("Waiting for you", self.apps())
+
+    def test_flags_have_their_own_lines(self):
+        """The whole class (UX): on every Apps list row, flags never share the
+        details line, the most serious comes first, every warning flag has the
+        one icon and no text sign, and no part of a row's text leaves a dot to
+        end a line (each dot is glued to the part after it)."""
+        import html
+        import itertools
+
+        from . import apps_views
+
+        self.publish(v("1.0.0", LEGACY))
+        services.install("hello")
+        flags = [None, ("Asks for unlimited access", True), ("Can't control Home Assistant", True),
+                 ("A scene needs a check", True), ("Waiting for you", False)]
+        real = apps_views._row
+        seen = 0
+        for beta, lan, failed, flag, check in itertools.product((0, 1), (0, 1), (0, 1), flags, (0, 1)):
+            def row(*a, **kw):
+                r = real(*a, **kw)
+                r.update(beta=bool(beta), lan=bool(lan), update_failed=bool(failed), update="", approval=False,
+                         lifecycle="starts when opened", ha_flag=flag)
+                return r
+
+            marks = ({"hello"} if check else set(), False)
+            with mock.patch.object(apps_views, "_row", row), \
+                    mock.patch.object(apps_views, "_connection_marks", lambda: marks):
+                page = self.apps()
+            items = re.findall(r'<div class="hst-row hst-link ap-item">(.*?)<span class="ap-st"', page, re.S)
+            self.assertTrue(items)
+            for item in items:
+                seen += 1
+                case = (beta, lan, failed, flag, check)
+                self.assertNotIn("\u26a0", html.unescape(item), case)
+                lines = re.findall(r"<small( class=\"[^\"]*\")?>(.*?)</small>", item, re.S)
+                details = lines[0][1]
+                for marker in ("ap-check", "ap-haflag", "fa-triangle-exclamation"):
+                    self.assertNotIn(marker, details, case)
+                text = html.unescape(re.sub(r"<[^>]+>", "", item))
+                for m in re.finditer("\u00b7", text):
+                    self.assertEqual(text[m.end():m.end() + 1], "\u00a0", (case, text))
+                shown = [f for f in (flag, ("Check what it talks to", True) if check else None) if f]
+                if not shown:
+                    self.assertEqual(len(lines), 1, case)
+                    continue
+                self.assertEqual(lines[1][0], ' class="ap-flags"', case)
+                spans = re.findall(r'<span class="([^"]*)">(.*?)</span>', lines[1][1], re.S)
+                self.assertEqual([html.unescape(re.sub(r"<[^>]+>", "", s)).strip() for _, s in spans],
+                                 [t for t, _ in shown], case)
+                for (cls, body), (_, warn) in zip(spans, shown):
+                    icons = re.findall(r"<i\b[^>]*>", body)
+                    if warn:
+                        self.assertIn("warn" if "ap-haflag" in cls else "ap-check", cls, case)
+                        self.assertEqual(icons, ['<i class="fa-solid fa-triangle-exclamation" aria-hidden="true">'], case)
+                    else:
+                        self.assertEqual(icons, [], case)
+        self.assertEqual(seen, 80)
+        # The approval row's "Asks for:" line joins its parts the same way.
+        asks = apps_views._asks({"companions": ["go2rtc", "aec"]})
+        self.assertEqual(asks, "Helper service: go2rtc \u00b7\u00a0Helper service: aec")
+
+    def test_flag_styles_line_up(self):
+        """Flags are block lines in a column; both warnings share one colour and weight."""
+        page = self.apps()
+        self.assertIn(".ap-item .ap-go small.ap-flags { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; }", page)
+        self.assertIn(".ap-item .ap-flags > span { display: block;", page)
+        self.assertIn(".ap-item .ap-flags > .ap-check, .ap-item .ap-flags > .ap-haflag.warn { color: #ffc94d; font-weight: 600; }", page)
+        self.assertNotRegex(page, r"\.ap-(check|haflag)[^{]*\{[^}]*white-space: nowrap")
 
     def test_limits_off_shows_on_the_apps_page(self):
         self.assertNotIn("are off.", self.apps())

@@ -93,6 +93,49 @@ document.querySelectorAll('.hst-card, .hst-row, .ha-line, .hc-row, .hm-app').for
 });
 return [document.documentElement.scrollWidth > innerWidth, bad.slice(0, 8)];
 """
+# List rows (UX): a dot never ends a line; each flag sits on its own line under the
+# details, 2-4 px apart, lined up with the name; every warning flag has the one icon;
+# status and chevron stay vertically centred in the row.
+ROW_LINES = r"""
+const out = [];
+const top = (n, i) => { const r = document.createRange(); r.setStart(n, i); r.setEnd(n, i + 1);
+  const b = r.getClientRects(); return b.length ? b[0].top : null; };
+for (const row of document.querySelectorAll('.ap-item')) {
+  const go = row.querySelector('.ap-go'); if (!go) continue;
+  const name = go.querySelector('b'), det = go.querySelector('small:not(.ap-flags)'), flags = go.querySelector('.ap-flags');
+  const label = name ? name.textContent.trim() : '?';
+  const w = document.createTreeWalker(go, NodeFilter.SHOW_TEXT), chars = [];
+  for (let n; (n = w.nextNode());) for (let i = 0; i < n.data.length; i++) chars.push([n, i]);
+  chars.forEach(([n, i], k) => {
+    if (n.data[i] !== '\u00b7' || top(n, i) === null) return;
+    let j = k + 1;
+    while (j < chars.length && (/\s/.test(chars[j][0].data[chars[j][1]]) || top(...chars[j]) === null)) j++;
+    if (j >= chars.length) out.push([label, 'dot ends the row']);
+    else if (Math.abs(top(n, i) - top(...chars[j])) > 2) out.push([label, 'dot ends a line']);
+  });
+  if (flags) {
+    const nb = name.getBoundingClientRect();
+    let prev = det.getBoundingClientRect().bottom;
+    for (const f of flags.children) {
+      const b = f.getBoundingClientRect(), t = f.textContent.trim();
+      if (b.top < prev) out.push([label, 'flag shares a line', t]);
+      else if (b.top - prev < 2 || b.top - prev > 4) out.push([label, 'flag gap ' + (b.top - prev).toFixed(1), t]);
+      if (Math.abs(b.left - nb.left) > 1) out.push([label, 'flag not lined up with the name', t]);
+      const warn = f.matches('.ap-check, .warn'), icons = f.querySelectorAll('i');
+      if (warn && (icons.length !== 1 || !icons[0].matches('.fa-triangle-exclamation[aria-hidden="true"]'))) out.push([label, 'flag icon', t]);
+      if (t.includes('\u26a0')) out.push([label, 'text warning sign', t]);
+      prev = b.bottom;
+    }
+  }
+  const rb = row.getBoundingClientRect(), mid = rb.top + rb.height / 2;
+  for (const s of ['.ap-st', '.go']) {
+    const e = row.querySelector(s); if (!e) continue;
+    const b = e.getBoundingClientRect();
+    if (b.height && Math.abs(b.top + b.height / 2 - mid) > 2) out.push([label, s + ' not centred']);
+  }
+}
+return out;
+"""
 
 
 def ver(v, *perms, app="hello", **kw):
@@ -193,6 +236,9 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
             leaked = pg.evaluate("() => { const t = document.body.innerText; return ['{#', '#}', '{%', '%}', '{{', '}}'].filter(x => t.includes(x)); }")
             if leaked:
                 self.problems.append((name, w, "template text", leaked))
+            rows = pg.evaluate("() => {" + ROW_LINES + "}")
+            if rows:
+                self.problems.append((name, w, "list row", rows[:8]))
             if anchor:
                 pg.evaluate(f"document.querySelector({json.dumps(anchor)}).scrollIntoView()")
             if full and not anchor:

@@ -255,7 +255,7 @@ class AppsRebuildPageTests(RebuildTestCase):
         self.sup.outcome = "download"
         self.build()
         page = self.apps().content.decode()
-        self.assertIn('<span class="ap-upsep"> · </span><span class="ap-upfail">Update failed</span>', page)
+        self.assertIn('<span class="ap-upsep"> ·&nbsp;</span><span class="ap-upfail">Update failed</span>', page)
         self.assertIn(".ap-item .ap-upfail { display: block; }", page)
 
     def test_too_old_supervisor_says_so_once_instead_of_updating(self):
