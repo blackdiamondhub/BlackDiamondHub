@@ -41,7 +41,8 @@ from broker.models import AppInstall
 from broker.tokens import token_for
 i = AppInstall.objects.get(app_id={app!r})
 print(json.dumps({{"port": i.port, "token": token_for(i), "grants": sorted(i.grants), "version": i.version,
-                  "granted": i.granted_permissions, "requested": i.requested_permissions, "enabled": i.enabled}}))
+                  "granted": i.granted_permissions, "requested": i.requested_permissions, "enabled": i.enabled,
+                  "auto_update": i.auto_update}}))
 """)
 
 

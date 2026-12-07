@@ -117,8 +117,47 @@ def _data_intact():
     assert ok(STORE, "settings.get", {"app": STORE, "key": "color"}) == {"found": True, "value": "blue"}
 
 
+def _nightly_pass_at_three():
+    """Run the entrypoint's nightly update pass as if the hub's hour were 03."""
+    return django("""
+import io, json
+from django.core.management import call_command
+from broker import supervisor
+from broker.management.commands import app_autoupdate
+from broker.models import AppInstall
+
+def versions():
+    out = {}
+    for i in AppInstall.objects.order_by("app_id"):
+        try:
+            live = supervisor.get_app(i.app_id).get("version")
+        except supervisor.NotFound:
+            live = None
+        out[i.app_id] = [i.version, live]
+    return out
+
+before = versions()
+app_autoupdate.local_hour = lambda: app_autoupdate.NIGHT_HOUR
+out, err = io.StringIO(), io.StringIO()
+call_command("app_autoupdate", "--nightly", "--timeout", "60", stdout=out, stderr=err)
+print(json.dumps({"before": before, "after": versions(), "out": out.getvalue(), "err": err.getvalue()}))
+""")
+
+
+def test_nightly_window_leaves_every_fixture_alone():
+    # Every test here picks its app's version; a run that starts in the hub's
+    # 03:00 hour must not have the nightly pass pick one instead (it moved
+    # e2e_store from 1.0.0 to the crashing 3.0.0 before the upgrade tests).
+    result = _nightly_pass_at_three()
+    assert result["after"] == result["before"], result
+    assert result["out"].strip() == "", result
+    assert result["before"][STORE] == ["1.0.0", "1.0.0"], result
+
+
 def test_store_upgrade_keeps_data():
-    assert info(STORE)["version"] == "1.0.0"
+    start = info(STORE)
+    assert (start["version"], start["auto_update"]) == ("1.0.0", False), start
+    assert _supervisor(STORE)["version"] == "1.0.0"
     assert app_get(STORE, "files/data?write=v1").json() == {"found": True, "value": "v1"}
     ok(STORE, "state.set", {"app": STORE, "key": "k", "value": "v1"})
     django(f"""
@@ -153,7 +192,10 @@ def test_unhealthy_upgrade_rolls_back():
 @gap("a supervisor rollback isn't reflected in the hub: AppInstall.version keeps the rolled-back-from version")
 def test_rollback_recovers_data_and_hub_agrees():
     if _supervisor(STORE)["version"] != "2.0.0":
-        django(f"from broker import supervisor; supervisor.request('POST', '/apps/{STORE}/rollback'); print('{{}}')")
+        # The hub's own rollback timeout: a rollback stops a crash-looping container and restores
+        # its data, which can take longer than the default 5 s request timeout.
+        django(f"from broker import supervisor; supervisor.request('POST', '/apps/{STORE}/rollback', "
+               f"timeout=supervisor.START_TIMEOUT); print('{{}}')")
     poll("supervisor back on 2.0.0", lambda: _supervisor(STORE)["version"] == "2.0.0", 120, interval=3)
     _data_intact()
     hub = info(STORE)["version"]
