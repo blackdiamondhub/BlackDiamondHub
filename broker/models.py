@@ -10,11 +10,14 @@ AUDIT_TRIM_EVERY = 100
 
 # Ids the hub itself owns data under (vault secrets, AppSetting rows, Django app
 # labels). An app installed as one of these would read the hub's secrets and
-# settings, so no install may use them.
+# settings, so no install may use them. Every core INSTALLED_APPS label must be
+# here (broker/tests/test_reserved_ids.py); in-process plugins (HUB_PLUGINS) are
+# apps like any other and aren't.
 RESERVED_APP_IDS = frozenset({
     "hub", "settings", "hub_settings", "display", "broker", "hub_mcp",
     "admin", "auth", "contenttypes", "sessions", "messages", "staticfiles",
-    "channels", "daphne", "social_django",
+    "channels", "daphne", "social_django", "django_tables2", "crispy_forms", "crispy_bootstrap5",
+    "appliances", "appliance_history", "egress", "wallscreens",
 })
 
 
