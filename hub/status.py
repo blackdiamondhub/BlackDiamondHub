@@ -197,8 +197,11 @@ def _stepper_value(row, action_ids):
 def _clean_countdown(d, key):
     """Drop ``<key>_tpl``/``ends_at`` unless they make a countdown the screen can tick."""
     tpl, ends = d.get(f"{key}_tpl"), d.get("ends_at")
-    ok = (isinstance(tpl, str) and "{left}" in tpl and type(ends) in (int, float)
-          and math.isfinite(ends))
+    try:  # a huge int (10**309) overflows isfinite: invalid, not a failed status
+        ok = (isinstance(tpl, str) and "{left}" in tpl and type(ends) in (int, float)
+              and math.isfinite(ends))
+    except (OverflowError, TypeError, ValueError):
+        ok = False
     if not ok:
         if f"{key}_tpl" in d or "ends_at" in d:
             logger.warning("Ignoring invalid countdown on status %s", key)

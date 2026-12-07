@@ -251,6 +251,13 @@ class TileActionTests(TestCase):
         self.assertNotIn("detail_tpl", row)
         self.assertEqual(row["detail"], "1:00")
         self.assertEqual([a["id"] for a in row["actions"]], ["pause"])
+        # An int too big for a float: the countdown goes, Pause stays.
+        cache.clear()
+        STATE["remote"] = {**good, "rows": [{**good["rows"][0], "detail_tpl": "{left}", "ends_at": 10 ** 309}]}
+        row = self.client.get("/hub/api/status/").json()["status"]["music"]["rows"][0]
+        self.assertNotIn("detail_tpl", row)
+        self.assertNotIn("ends_at", row)
+        self.assertEqual([a["id"] for a in row["actions"]], ["pause"])
         for bad in (["not", "an", "object"], "text", 7):
             with self.subTest(bad=bad):
                 cache.clear()
