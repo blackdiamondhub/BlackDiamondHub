@@ -1139,22 +1139,31 @@ def changes_json(request, key):
 @staff_page
 @require_POST
 def control_allow(request, key):
-    """Settings → Connectors: the hold "Allow control of <name>" (§7.7)."""
+    """Settings → Connectors: the hold "Allow control of <name>" (§7.7).
+
+    The hold posts by fetch and reads the reply with hubReply: JSON ``{ok, next}``, where ``next``
+    is the page that shows the outcome (the flash below). A plain form post gets the redirect."""
+    from hub_settings.views import wants_json
+
     from .control import gate, policy
 
     appliance = _posted_appliance(request, key)
     back = reverse("appliances_connectors")
-    if appliance is None:
-        return redirect(back)
-    if not gate.is_open():
-        _flash(request, control_err=appliance.name, control_why="control is off for this hub")
-    else:
-        try:
-            policy.approve(appliance.pk, request.user)
-            _flash(request, control_on=appliance.name)
-        except policy.NotApprovable as exc:
-            _flash(request, control_err=appliance.name, control_why=str(exc))
-    return redirect(back + f"#appliance-{appliance.key}")
+    ok = False
+    if appliance is not None:
+        if not gate.is_open():
+            _flash(request, control_err=appliance.name, control_why="control is off for this hub")
+        else:
+            try:
+                policy.approve(appliance.pk, request.user)
+                _flash(request, control_on=appliance.name)
+                ok = True
+            except policy.NotApprovable as exc:
+                _flash(request, control_err=appliance.name, control_why=str(exc))
+        back += f"#appliance-{appliance.key}"
+    if wants_json(request):
+        return JsonResponse({"ok": ok, "next": back})
+    return redirect(back)
 
 
 @staff_page
