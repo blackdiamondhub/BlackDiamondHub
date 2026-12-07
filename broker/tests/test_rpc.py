@@ -753,12 +753,12 @@ SDK_AHEAD_OPS = {
     "appliances.mine": "connector-side op (seam S4): the M5 hub PR serves it",
     "appliances.describe": "connector-side op (seam S4): the M5 hub PR serves it",
     "appliances.preflight": "the pre-write check and write permit (seam S4, S15.4): the M5 hub PR serves it",
-    "appliances.command": "consumer op (seam S6): the M3 hub PR serves it",
-    "appliances.command_status": "consumer op (seam S6): the M3 hub PR serves it",
-    "appliances.state": "consumer op (seam S6): the M3 hub PR serves it",
-    "appliances.history": "consumer op (seam S6): the M3 hub PR serves it",
-    "appliances.next_allowed": "consumer op (seam S6): the M3 hub PR serves it",
-    "appliances.open_commands": "consumer op (seam S6): the M3 hub PR serves it",
+    "appliances.command": "consumer op (seam S6): a later M3 hub PR (PR2) serves it; PR1 is the UI only",
+    "appliances.command_status": "consumer op (seam S6): a later M3 hub PR (PR2) serves it; PR1 is the UI only",
+    "appliances.state": "consumer op (seam S6): a later M3 hub PR (PR2) serves it; PR1 is the UI only",
+    "appliances.history": "consumer op (seam S6): a later M3 hub PR (PR2) serves it; PR1 is the UI only",
+    "appliances.next_allowed": "consumer op (seam S6): a later M3 hub PR (PR2) serves it; PR1 is the UI only",
+    "appliances.open_commands": "consumer op (seam S6): a later M3 hub PR (PR2) serves it; PR1 is the UI only",
 }
 # Ops this hub serves that the SDK fake leaves out on purpose (none: ha.ws_commands, which reached all
 # of Home Assistant, is no longer an app op).

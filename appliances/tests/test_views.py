@@ -77,7 +77,7 @@ class PagesTests(TestCase):
         self.assertContains(page, "sensor.econet_hpwh_upper_tank_temperature")
         self.assertContains(page, "Not encrypted")
         r = self.client.post(reverse("appliances_mapping", args=["water-heater"]), {
-            "ha_instance": "ha", "ha_device": "dev1", "esphome_host": "192.168.10.28", "esphome_port": "6053",
+            "ha_instance": "ha", "ha_device": "dev1", "esphome_host": "192.0.2.28", "esphome_port": "6053",
             "esphome_key": "c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0MTI=", "stamp": mapping_stamp("water-heater"),
         })
         self.assertEqual(r.status_code, 302)

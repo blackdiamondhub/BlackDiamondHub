@@ -319,7 +319,7 @@ class HealthCheckTests(TestCase):
         # Health probes skip the ALLOWED_HOSTS check, whatever Host they send.
         response = self.client.get("/healthz", HTTP_HOST="evil.example")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json(), {"status": "ok"})
+        self.assertEqual(response.json(), {"status": "ok", "device_writes": "off"})
 
     def test_healthz_reports_database_failure(self):
         with patch("hub.health.connection.cursor", side_effect=Exception("db down")):

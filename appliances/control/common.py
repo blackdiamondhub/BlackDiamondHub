@@ -1,0 +1,74 @@
+"""States, outcomes and small helpers shared by the control modules."""
+import hashlib
+import json
+from datetime import timedelta
+
+from bdh_sdk import appliance_contracts as contracts
+
+# Command states (S2).
+ACCEPTED, DISPATCHED, OBSERVED, TIMED_OUT, REFUSED, FAILED = (
+    "accepted", "dispatched", "observed", "timed_out", "refused", "failed")
+FINAL = (OBSERVED, TIMED_OUT, REFUSED, FAILED)
+OPEN = (ACCEPTED, DISPATCHED)
+
+# Attempt outcomes (the physical-send ledger, §5.3).
+CLAIMED, SENDING, SENT, NOT_SENT, UNCERTAIN = "claimed", "sending", "sent", "not_sent", "uncertain"
+OUTSTANDING = (CLAIMED, SENDING)
+
+# Transports.
+INHUB = "inhub_esphome"
+EXECUTE = "execute"
+
+# Principal classes and how a command came in.
+ADMIN, GUEST, HUB = "admin", "guest", "hub"
+
+#: How long a caller may take to reach the device (the send deadline), by default.
+SEND_WITHIN = timedelta(seconds=15)
+#: S16.5: an open command with a sent or uncertain attempt ends this long after ``observe_by``.
+OBSERVE_GRACE = timedelta(seconds=5)
+#: The connector's clock-skew margin for an execute attempt's latest possible send (§5.3).
+EXECUTE_SKEW = timedelta(seconds=5)
+#: A fenced reading this long after the send that shows another value can end ``not_applied`` (§5.6).
+SETTLE = timedelta(seconds=10)
+#: The handoff to the Runner's loop: how long the dispatcher waits (§5.4).
+HANDOFF_WAIT = 1.0
+#: An intent lasts this long (§5.8).
+INTENT_FOR = timedelta(hours=24)
+#: Request ids are remembered this long (§5.7).
+REQUEST_FOR = timedelta(hours=24)
+
+
+def contract_of(appliance):
+    """``appliance``'s :class:`~bdh_sdk.appliance_contracts.Contract`, or None. The hub's contract
+    registry (M5) takes over extensions; base types come from the SDK."""
+    type_id = getattr(appliance, "type", appliance)
+    try:
+        from appliances import registry  # M5's hub registry, when present
+    except ImportError:
+        registry = None
+    if registry is not None and hasattr(registry, "get"):
+        try:
+            got = registry.get(type_id)
+        except Exception:  # noqa: BLE001 - an unknown or broken registration: no controls
+            got = None
+        if got is not None:
+            return got
+    return contracts.BASE.get(type_id)
+
+
+def spec_digest(spec):
+    """SHA-256 of a mapping's approved spec, canonical JSON."""
+    raw = json.dumps(spec or {}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def payload_digest(key, control, value, forced):
+    raw = json.dumps({"key": key, "control": control, "value": value, "forced": bool(forced)},
+                     sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def command_roles(spec):
+    """The mapping spec's ``command=True`` roles, sorted."""
+    roles = (spec or {}).get("roles") or {}
+    return sorted(r for r, d in roles.items() if isinstance(d, dict) and d.get("command"))

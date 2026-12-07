@@ -54,7 +54,7 @@ class FakeClient:
         if self.hang:  # a half-open link: the request goes nowhere
             await asyncio.Event().wait()
         return types.SimpleNamespace(
-            name="econet-hpwh", model="esp32-s3-devkitc-1", project_name="esphome-econet.esphome-econet",
+            name="fake-hpwh", model="esp32-s3-devkitc-1", project_name="esphome-econet.esphome-econet",
             project_version="v3.0.2", esphome_version="2025.7.4", friendly_name="Water Heater",
             manufacturer="Espressif", mac_address="AA:BB:CC:DD:EE:FF", has_deep_sleep=False)
 

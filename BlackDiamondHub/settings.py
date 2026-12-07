@@ -147,6 +147,15 @@ if 'test' in __import__('sys').argv[1:2]:
 # The secret store's AES key file (hub_settings/vault.py); never in the database.
 BDH_SECRETS_KEY_FILE = os.getenv('BDH_SECRETS_KEY_FILE', '/etc/bdh/secrets.key')
 
+# Appliance control (appliances/control/). The device write gate: exact "host:port" pairs the hub may
+# write to over a device link it drives itself (ESPHome). Empty, the default and the value on every
+# deployed hub, denies every device write; "*", CIDRs and names that resolve to several addresses close
+# it (appliances/control/gate.py). Tests open it per test, to the in-process fake device only.
+BDH_DEVICE_WRITE_HOSTS = os.getenv('BDH_DEVICE_WRITE_HOSTS', '')
+# Publishers whose connectors and apps may command appliances (S12), with the hub-verified provenance.
+# Changed by PR only, never by environment.
+FIRST_PARTY_PUBLISHERS = ('blackdiamondhub',)
+
 # The MCP server (hub_mcp/): its own daphne on MCP_PORT (0 = off), see
 # docker/entrypoint.sh. Only peers in MCP_ALLOWED_NETS, never the host itself
 # (MCP_DENY_OWN is fixed on here; only a test settings module may turn it off),

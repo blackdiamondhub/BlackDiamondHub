@@ -1,0 +1,3 @@
+# Test-only: the fake ESPHome board for appliances/tests/test_control_fake.py (M3 control). Never in
+# the image. Installed with --no-deps: it runs on the hub's own aioesphomeapi (requirements.txt).
+bdh-fake-esphome @ https://github.com/blackdiamondhub/bdh-fake-esphome/releases/download/v0.1.0/bdh_fake_esphome-0.1.0-py3-none-any.whl#sha256=b14c5e5309ec7ae171d2e4f5c8e4ae12ee1e1b0228506bce6caba5eb5d7675c6

@@ -256,6 +256,11 @@ def conditions(appliance, now):
         if family in conds:
             continue  # the hub's own offline/stale wins over a connector's signal of the same family
         conds[family] = _signal_condition(appliance, family, signals)
+    from .control import observe as control_observe
+
+    failed = control_observe.failed_condition(appliance)
+    if failed is not None:
+        conds[ap.CONTROL_FAILED] = failed
     # Good, Check and Problem need a reading to judge by. Without one it's unknown and says why; offline
     # and stale (above) still come first, and this opens no incident, so it never sends a push.
     if not unknown and not has_reading(appliance):

@@ -1,4 +1,4 @@
-"""Migrations 0004-0006 and rollback compatibility (plan §2.3, §2.5, §12.4).
+"""Migrations 0004-0006 and 0009 and rollback compatibility (plan §2.3, §2.5, §12.4).
 
 Release A keeps the previous image (milestone 1) working on its schema: that image still writes
 ``appliances_appliance.install_id`` and deletes rows without knowing ``appliances_binding``. These tests
@@ -42,7 +42,7 @@ class MigrationTests(TransactionTestCase):
         econet = AppInstall.objects.create(app_id="rheem_hpwh", port=9300, upstream="http://127.0.0.1:9300")
         arctic = AppInstall.objects.create(app_id="arctic", port=9301, upstream="http://127.0.0.1:9301")
         heater = Appliance.objects.create(key="heater", install_id=econet.pk, type="water_heater/1", name="Water heater")
-        Mapping.objects.create(appliance_id=heater.pk, version=1, esphome_host="192.168.10.28", ha_device="dev1",
+        Mapping.objects.create(appliance_id=heater.pk, version=1, esphome_host="192.0.2.28", ha_device="dev1",
                                approved_at=timezone.now())
         Appliance.objects.create(key="hp1", install_id=arctic.pk, type="heat_pump/1", name="Heat pump 1")
         draft = Appliance.objects.create(key="heater2", install_id=econet.pk, type="water_heater/1", name="Heater 2")
@@ -179,3 +179,18 @@ class MigrationTests(TransactionTestCase):
         self.assertIsNone(bindings.active(heater))
         self.assertIsNone(Appliance.objects.get(key="heater").legacy_install_id)
         self.assertEqual(Binding.objects.filter(appliance=heater).count(), 1)
+
+    def test_0009_gives_each_existing_appliance_its_epoch_row_before_any_approval(self):
+        """S15: an appliance from before control has its epoch row as soon as 0009 runs, at 0. Without
+        it every command on it would be refused authority_changed."""
+        self._seed()
+        _migrate(AFTER)
+        _migrate([("appliances", "0009_control")])
+        from appliances.control import epoch
+        from appliances.models import Appliance, AuthEpoch, ControlApproval
+
+        self.assertFalse(ControlApproval.objects.exists())
+        self.assertEqual(dict(AuthEpoch.objects.values_list("appliance__key", "auth_epoch")),
+                         {"heater": 0, "heater2": 0, "hp1": 0})
+        for pk in Appliance.objects.values_list("pk", flat=True):
+            self.assertTrue(epoch.usable(epoch.current(pk)), pk)

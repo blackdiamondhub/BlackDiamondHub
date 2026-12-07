@@ -507,6 +507,7 @@ def create_appliance(key, install, type_id, name, by=None):
     from broker.models import AppInstall
 
     from . import rules
+    from .control import epoch
 
     with leases.held(install.app_id, "add"):
         # Checked again under the lease (an update or an uninstall of it can't run meanwhile): the form
@@ -526,6 +527,7 @@ def create_appliance(key, install, type_id, name, by=None):
             check_key(key)
             appliance = Appliance.objects.create(key=key, type=type_id, name=name, legacy_install=install)
             _new_binding(appliance, install, Binding.ADDED, by, timezone.now())
+            epoch.ensure(appliance.pk)  # its S15 epoch row, in the same transaction
     return appliance
 
 

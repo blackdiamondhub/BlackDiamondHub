@@ -164,8 +164,8 @@ class RulesTests(TestCase):
     def test_offline_together_on_one_network_groups_under_a_parent(self):
         now = timezone.now()
         other = appliance(self.install, key="heater-2", name="Second heater")
-        approved_mapping(self.heater, host="192.168.10.28", source_down_since=now)
-        approved_mapping(other, host="192.168.10.29", source_down_since=now)
+        approved_mapping(self.heater, host="192.0.2.28", source_down_since=now)
+        approved_mapping(other, host="192.0.2.29", source_down_since=now)
         rules.evaluate(self.heater, now)
         rules.evaluate(other, now + timedelta(seconds=30))
         parent = Incident.objects.get(appliance__isnull=True)
@@ -176,7 +176,7 @@ class RulesTests(TestCase):
     def test_offline_apart_doesnt_group(self):
         now = timezone.now()
         other = appliance(self.install, key="heater-2", name="Second heater")
-        approved_mapping(self.heater, host="192.168.10.28", ha_instance="", source_down_since=now)
+        approved_mapping(self.heater, host="192.0.2.28", ha_instance="", source_down_since=now)
         approved_mapping(other, host="10.0.0.5", ha_instance="", source_down_since=now)
         rules.evaluate(self.heater, now)
         rules.evaluate(other, now)

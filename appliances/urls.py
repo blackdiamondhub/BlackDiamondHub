@@ -14,4 +14,10 @@ urlpatterns = [
     path("<slug:key>/delete/", views.appliance_delete, name="appliances_delete"),
     path("<slug:key>/delete/retry/", views.appliance_retry_remove, name="appliances_delete_retry"),
     path("<slug:key>/connect/", views.connect_page, name="appliances_connect"),
+    path("<slug:key>/controls.json", views.controls_json, name="appliances_controls"),
+    path("<slug:key>/controls/send/", views.controls_send, name="appliances_controls_send"),
+    path("<slug:key>/controls/keep/", views.controls_keep, name="appliances_controls_keep"),
+    path("<slug:key>/changes.json", views.changes_json, name="appliances_changes"),
+    path("<slug:key>/control/allow/", views.control_allow, name="appliances_control_allow"),
+    path("<slug:key>/control/off/", views.control_off, name="appliances_control_off"),
 ]

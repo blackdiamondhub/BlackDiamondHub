@@ -88,7 +88,7 @@ class NoConnectorPagesTests(_Admin, TestCase):
         self.client.post(reverse("appliances_mapping", args=["heater"]),
                          {"stamp": mapping_stamp("heater"), "esphome_host": "10.0.0.9"})
         mapping = Mapping.objects.get()
-        self.assertEqual((mapping.version, mapping.esphome_host), (before, "192.168.10.28"))
+        self.assertEqual((mapping.version, mapping.esphome_host), (before, "192.0.2.28"))
 
     def test_details_page_shows_the_connector_history(self):
         page = self.client.get(reverse("appliances_details", args=["heater"]))
@@ -99,6 +99,28 @@ class NoConnectorPagesTests(_Admin, TestCase):
         AppInstall.objects.filter(pk=self.install.pk).delete()
         response = self.client.get(reverse("appliances_connect", args=["heater"]))
         self.assertRedirects(response, reverse("appliances_connectors"), fetch_redirect_response=False)
+
+    def test_control_routes_with_no_connector_change_nothing(self):
+        import json
+
+        from appliances.control import policy
+        from appliances.models import Command, ControlApproval
+
+        def post(name, body):
+            return self.client.post(reverse(name, args=["heater"]), data=json.dumps(body),
+                                    content_type="application/json")
+
+        self.assertEqual(self.client.get(reverse("appliances_controls", args=["heater"])).json(), {"controls": None})
+        sent = post("appliances_controls_send", {"control": "mode", "value": "eco"}).json()
+        self.assertEqual((sent["command"]["state"], sent["controls"]), ("refused", None))
+        self.assertFalse(Command.objects.exclude(state="refused").exists())
+        kept = post("appliances_controls_keep", {"control": "mode", "override": 1, "reported": "eco"}).json()
+        self.assertEqual(kept, {"kept": False, "controls": None})
+        self.assertEqual(self.client.get(reverse("appliances_changes", args=["heater"])).status_code, 200)
+        self.client.post(reverse("appliances_control_allow", args=["heater"]), {"pk": self.heater.pk})
+        self.assertIsNone(policy.live_approval(self.heater.pk))
+        self.client.post(reverse("appliances_control_off", args=["heater"]), {"pk": self.heater.pk})
+        self.assertFalse(ControlApproval.objects.filter(revoked_at__isnull=True).exists())
 
     def test_no_page_uses_the_words_the_ui_avoids(self):
         """Messages built in views.py are covered too (UX suggestion 10)."""
@@ -124,6 +146,9 @@ ROUTES = {
     "appliances_mapping": "read-only with no connector", "appliances_details": "history",
     "appliances_delete": "hold to confirm", "appliances_delete_retry": "post",
     "appliances_connect": "review, then post with token",
+    "appliances_controls": "no controls section", "appliances_controls_send": "refused, nothing sent",
+    "appliances_controls_keep": "no-op", "appliances_changes": "read-only list",
+    "appliances_control_allow": "not approvable", "appliances_control_off": "harmless revoke",
 }
 
 
@@ -188,12 +213,12 @@ class StaleRefusalTests(_Admin, TestCase):
                                             {"stamp": stamp, "esphome_host": "10.0.0.9", "ha_device": "dev1"})
                 self.assertEqual(page.status_code, 409)
                 self.assertEqual(Mapping.objects.get().version, version)
-                self.assertEqual(Mapping.objects.get().esphome_host, "192.168.10.28")
+                self.assertEqual(Mapping.objects.get().esphome_host, "192.0.2.28")
 
     def test_a_mapping_post_without_its_stamp_is_refused(self):
         page = self.client.post(reverse("appliances_mapping", args=["heater"]), {"esphome_host": "10.0.0.9"})
         self.assertEqual(page.status_code, 409)
-        self.assertEqual(Mapping.objects.get().esphome_host, "192.168.10.28")
+        self.assertEqual(Mapping.objects.get().esphome_host, "192.0.2.28")
 
     def test_an_uninstall_without_the_appliances_token_is_refused(self):
         form = uninstall_form("econet")
@@ -229,7 +254,7 @@ class StaleRefusalTests(_Admin, TestCase):
                 self.assertIn("login", response.url)
         self.assertTrue(AppInstall.objects.exists())
         self.assertIsNotNone(bindings.active(self.heater))
-        self.assertEqual(Mapping.objects.get().esphome_host, "192.168.10.28")
+        self.assertEqual(Mapping.objects.get().esphome_host, "192.0.2.28")
 
 
 class ConnectFlowTests(_Admin, TestCase):
@@ -301,7 +326,7 @@ class ApprovalStampTests(_Admin, TestCase):
         self.setup()
 
     def save(self, stamp, **extra):
-        data = {"ha_instance": "ha", "ha_device": "dev1", "esphome_host": "192.168.10.28", "esphome_port": "6053",
+        data = {"ha_instance": "ha", "ha_device": "dev1", "esphome_host": "192.0.2.28", "esphome_port": "6053",
                 "stamp": stamp}
         data.update(extra)
         return self.client.post(reverse("appliances_mapping", args=["heater"]), data)

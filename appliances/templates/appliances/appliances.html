@@ -1,10 +1,12 @@
 {% extends 'base.html' %}
+{% load static %}
 
 {% block navbar_title %}Appliances{% endblock %}
 
 {% block body_class %}ap-page{% endblock %}
 
 {% block extra_head %}
+<link rel="stylesheet" href="{% static 'appliances/controls.css' %}">
 <style>
     body.ap-page { background: linear-gradient(180deg, #121c2c, #0d1420); background-attachment: fixed; min-height: 100vh; }
     .ap { --card: #18243a; --line: #26354f; --fg: #eef3fa; --mut: #8fa3bd; --dim: #6f86a3; --acc: #5ba4e6;
@@ -33,7 +35,9 @@
     .ap-top h2 { font-size: 22px; margin: 0 0 4px; font-weight: 600; }
     .ap-top .head { font-size: 16px; color: var(--fg); }
     .ap-top .idl { font-size: 13px; color: var(--mut); margin: -2px 0 6px; }
-    .ap-top .idl a { color: var(--acc); text-decoration: none; white-space: nowrap; }
+    .ap-top .idl a { color: var(--acc); text-decoration: none; white-space: nowrap; display: inline-flex; align-items: center;
+                     min-height: 48px; min-width: 48px; margin: -16px 0; vertical-align: middle; }
+    .ap .det .ap-map { display: inline-flex; align-items: center; min-height: 48px; min-width: 48px; color: var(--acc); }
     .ap-top .meta { font-size: 13px; color: var(--mut); margin-top: 4px; }
     /* Phones: name and message take the full width; the % and the pill go on the row below. */
     @media (max-width: 600px) {
@@ -68,7 +72,7 @@
     .ap-btn { height: 38px; padding: 0 16px; border-radius: 12px; border: 0; font-size: 14px; font-weight: 600; background: rgba(255,255,255,.07); color: var(--fg); cursor: pointer; }
     .ap-btn:hover { background: rgba(91,164,230,.2); }
     .ap details { border-top: 1px solid rgba(255,255,255,.06); }
-    .ap summary { padding: 12px 22px; color: var(--mut); cursor: pointer; font-size: 14px; }
+    .ap summary { padding: 12px 22px; min-height: 48px; box-sizing: border-box; line-height: 24px; color: var(--mut); cursor: pointer; font-size: 14px; }
     .ap .det { padding: 0 22px 16px; font-size: 13.5px; color: var(--mut); }
     .ap .det table { width: 100%; border-collapse: collapse; margin-bottom: 12px; }
     .ap .det td, .ap .det th { padding: 4px 8px 4px 0; border-bottom: 1px solid rgba(255,255,255,.05); text-align: left; vertical-align: top; }
@@ -105,8 +109,15 @@
         <symbol id="ap-i-unknown" viewBox="0 0 24 24"><circle cx="12" cy="12" r="11" fill="#5d6b7e"/><path d="M6 10.2a9 9 0 0 1 12 0M8.4 13.2a5.4 5.4 0 0 1 7.2 0" fill="none" stroke="#dfe6ef" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="16.6" r="1.6" fill="#dfe6ef"/><path d="M5 19L19 5" stroke="#dfe6ef" stroke-width="2" stroke-linecap="round"/></symbol>
         <symbol id="ap-i-unplug" viewBox="0 0 24 24"><circle cx="12" cy="12" r="11" fill="#5d6b7e"/><path d="M9 5.5v3.2M15 5.5v3.2M7.4 8.7h9.2v2.6a4.6 4.6 0 0 1-9.2 0zM12 15.9v3" fill="none" stroke="#dfe6ef" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 19L19 5" stroke="#dfe6ef" stroke-width="2" stroke-linecap="round"/></symbol>
         <symbol id="ap-i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M12 7v5.2l3.4 2" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></symbol>
+        <symbol id="apc-i-good" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M7 12.5l3.2 3.2L17 9" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+        <symbol id="apc-i-warn" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M9.2 9.3a2.9 2.9 0 1 1 3.9 2.7c-.8.3-1.1.9-1.1 1.7v.6" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"/><circle cx="12" cy="17.4" r="1.4" fill="currentColor"/></symbol>
+        <symbol id="apc-i-bad" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8.3 8.3l7.4 7.4M15.7 8.3l-7.4 7.4" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/></symbol>
+        <symbol id="apc-i-neutral" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 10.8v6" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/><circle cx="12" cy="7.3" r="1.5" fill="currentColor"/></symbol>
+        <symbol id="apc-i-pending" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-opacity=".25" stroke-width="3"/><path d="M12 3a9 9 0 0 1 9 9" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></symbol>
+        <symbol id="apc-i-amber" viewBox="0 0 24 24"><path d="M12 2.2l10.6 18.6H1.4z" fill="#fb923c"/><path d="M12 9v5.6" stroke="#3d1d04" stroke-width="2.4" stroke-linecap="round"/><circle cx="12" cy="17.6" r="1.4" fill="#3d1d04"/></symbol>
     </svg>
     <h1>Appliances</h1>
+    <form hidden aria-hidden="true" id="apc-csrf">{% csrf_token %}</form>
     {% if no_connector_note %}<div class="ap-info" role="status"><span><i class="fas fa-circle-info" aria-hidden="true"></i>{{ no_connector_note }}</span><a href="{% url 'appliances_connectors' %}">Connect or remove them ›</a></div>{% endif %}
     {% if acked %}<div class="ap-note" role="status"><i class="fas fa-check" aria-hidden="true"></i> Acknowledged. No more reminders unless it gets worse.</div>{% endif %}
     {% for i in hub_alerts %}
@@ -178,10 +189,25 @@
         </div>
         {% endfor %}
 
+        {% if c.controls %}
+        <div class="apc" data-apc>{{ c.controls|json_script }}</div>
+        {% endif %}
+
         <details>
-            <summary>Details</summary>
+            <summary>Changes and readings</summary>
             <div class="det">
                 {% if c.error %}<p class="err">{{ c.error }}</p>{% endif %}
+                {% if c.changes %}
+                <h4>Changes</h4>
+                <div class="apc-chg" data-changes="{% url 'appliances_changes' c.appliance.key %}">
+                    <table class="apc-chg-t">
+                        <thead><tr><th>When</th><th>What</th><th>Who</th><th>Result</th></tr></thead>
+                        <tbody>{% for r in c.changes %}<tr><td>{{ r.when }}</td><td>{{ r.what }}{% if r.forced %} <span class="apc-tag">sent anyway</span>{% endif %}</td><td>{{ r.who }}</td><td><span class="apc-r t-{{ r.tone }}"><svg aria-hidden="true"><use href="#apc-i-{{ r.tone }}"/></svg>{{ r.words }}</span></td></tr>{% endfor %}</tbody>
+                    </table>
+                    <div class="apc-chg-c">{% for r in c.changes %}<div class="c"><div class="w">{{ r.when }} &middot; {{ r.who }}</div><div>{{ r.what }}{% if r.forced %} <span class="apc-tag">sent anyway</span>{% endif %}</div><span class="apc-r t-{{ r.tone }}"><svg aria-hidden="true"><use href="#apc-i-{{ r.tone }}"/></svg>{{ r.words }}</span></div>{% endfor %}</div>
+                    {% if c.changes_more %}<button type="button" class="apc-more" data-offset="{{ c.changes|length }}">Show more</button>{% endif %}
+                </div>
+                {% endif %}
                 {% if c.values %}
                 <table>
                     <tr><th>Reading</th><th>Value</th><th>From</th><th>Age</th></tr>
@@ -191,7 +217,7 @@
                 {% if c.incidents %}
                 <h4>Open incidents</h4>
                 <table>
-                    {% for i in c.incidents %}<tr><td>{{ i.family }}</td><td>{{ i.severity }}</td><td>{{ i.headline }}{% if i.hidden %} <em>(explained by {{ i.hidden_by }})</em>{% endif %}</td><td>{{ i.opened_at|date:"M j, H:i" }}</td></tr>{% endfor %}
+                    {% for i in c.incidents %}<tr><td>{{ i.family }}</td><td>{{ i.severity }}</td><td>{{ i.headline }}{% if i.hidden %} <em>(explained by {{ i.hidden_by }})</em>{% endif %}</td><td>{{ i.opened_text }}</td></tr>{% endfor %}
                 </table>
                 {% endif %}
                 {% if c.events %}
@@ -206,7 +232,7 @@
                     {% for d in c.deliveries %}<tr><td>{{ d.title }}</td><td>{{ d.status }}</td><td class="err">{{ d.last_error }}</td><td>{{ d.attempts }} tr{{ d.attempts|pluralize:"y,ies" }}</td></tr>{% endfor %}
                 </table>
                 {% endif %}
-                <p><a href="{% url 'appliances_mapping' c.appliance.key %}">Mapping</a></p>
+                <p><a class="ap-map" href="{% url 'appliances_mapping' c.appliance.key %}">Mapping</a></p>
             </div>
         </details>
     </section>
@@ -268,4 +294,16 @@
     });
 })();
 </script>
+<script>
+    // Night at the hub's clock, as on the home screen (amber accents, UX 12).
+    (function () {
+        function theme() {
+            var h = window.bdhClock.hours();
+            document.body.classList.toggle('theme-night', h >= 18 || h < 6);
+        }
+        theme();
+        setInterval(theme, 60000);
+    })();
+</script>
+<script src="{% static 'appliances/controls.js' %}"></script>
 {% endblock %}

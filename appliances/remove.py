@@ -235,15 +235,9 @@ def _finish(pk):
                 _tries.pop(pk, None)
             return False
         # The cascade deletes deliveries before bindings (dependency order); take every row it will
-        # delete first, in the global lock order (binding, mapping, incident, delivery), so it can't
-        # deadlock with an unbind or a send that locks them in that order.
-        from .models import Binding, Delivery, Incident
-
-        list(Binding.objects.select_for_update().filter(appliance_id=pk).order_by("pk").values_list("pk", flat=True))
-        list(Mapping.objects.select_for_update().filter(appliance_id=pk).values_list("pk", flat=True))
-        list(Incident.objects.select_for_update().filter(appliance_id=pk).order_by("pk").values_list("pk", flat=True))
-        list(Delivery.objects.select_for_update().filter(incident__appliance_id=pk).order_by("pk")
-             .values_list("pk", flat=True))
+        # delete first, in the global lock order (Appliance.lock_children: epoch, binding, mapping, the
+        # control rows, incident, delivery), so it can't deadlock with an unbind, a command or a send.
+        Appliance.lock_children(locked._state.db, [pk])
         try:
             secret = Mapping.objects.filter(appliance_id=pk).values_list("esphome_key_secret", flat=True).first()
             if secret:

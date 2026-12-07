@@ -283,6 +283,19 @@ class HoldCancelTests(SeleniumTestCase):
         return (reverse("appliances_connectors"), "#no-connector .ap-del [data-bdh-hold]",
                 lambda: not Appliance.objects.filter(key="hold-loose").exists())
 
+    def case_connectors_allow_control(self):
+        # M3 §7.7: "Allow control of <name>" under an appliance whose connector can command it.
+        from appliances.control import policy
+        from appliances.tests.base import appliance, approved_mapping, supervisor_runs_admitted
+        from appliances.tests.test_control import CTRL_ROLES, CTRL_SPEC, control_connector
+
+        supervisor_runs_admitted(self, spec=CTRL_SPEC)
+        heater = appliance(control_connector(), key="hold-ctl", name="Hold heater")
+        approved_mapping(heater, host="127.0.0.1", spec=CTRL_SPEC, roles=CTRL_ROLES)
+        self.patch("appliances.control.gate.is_open", return_value=True)
+        return (reverse("appliances_connectors"), "#control-hold-ctl .ap-allow [data-bdh-hold]",
+                lambda: policy.live_approval(heater.pk) is not None)
+
     def case_home_assistant(self):
         from hub_settings.models import HAInstance
 
@@ -515,8 +528,8 @@ class HoldCancelTests(SeleniumTestCase):
         self.measured = {}
         not_danger = set()
         self.each_page(check)
-        # Only the sign-in hold is blue; every other hold is a removal and is measured.
-        self.assertEqual(not_danger, {"wall_screen_sign_in"})
+        # Only the blue holds aren't removals: the wall screen's sign-in and "Allow control" (it grants).
+        self.assertEqual(not_danger, {"wall_screen_sign_in", "connectors_allow_control"})
         # The home screen's quick-controls popover header (.hub-pop-h), day and night, in the
         # page's own popover (one is made with the page's classes when the test hub has no
         # grouped quick actions to open).
