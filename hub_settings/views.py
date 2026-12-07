@@ -17,9 +17,9 @@ from hub.modes import (
 )
 from bdh_sdk import units
 from bdh_sdk.location import location as hub_location
-from bdh_sdk.plugins import BOOL, MULTI, SECRET
+from bdh_sdk.plugins import BOOL, MULTI, SECRET, TEXT
 
-from . import assistant_switch, store, vault
+from . import assistant_switch, site_facts, store, vault
 from .models import AppSetting
 
 
@@ -436,6 +436,7 @@ def _is_secret(spec, setting):
 def _rows(spec, saved, posted=None, errors=None):
     rows = []
     stored = None
+    facts = _ASK
     for setting in spec.settings:
         if _is_secret(spec, setting):
             # Write-only: whether it's set, never the value (not even the posted one).
@@ -457,7 +458,14 @@ def _rows(spec, saved, posted=None, errors=None):
         })
         if setting.type == MULTI:
             rows[-1]["picks"] = _picks(setting, value)
+        if getattr(setting, "site_facts_note", False) is True:
+            if facts is _ASK:
+                facts = site_facts.facts()
+            rows[-1]["facts"] = facts
     return rows
+
+
+_ASK = object()
 
 
 def _picks(setting, value):
@@ -558,15 +566,19 @@ def app_settings(request, app_id):
             guests["shared"] = request.POST.get("guests") == "on"
         return _render(request, "hub_settings/app.html", spec.id, spec=spec, label=_label(spec),
                        rows=_rows(spec, saved, raw, errors), pages=_pages(spec), has_errors=True,
-                       guests=guests, status=400)
+                       guests=guests, has_text=_has_text(spec), status=400)
 
     pages = _pages(spec)
     if not spec.settings and len(pages) == 1 and guests is None:
         # Nothing to show here but one link: skip straight to the page.
         return redirect(pages[0]["url"])
     return _render(request, "hub_settings/app.html", spec.id, spec=spec, label=_label(spec),
-                   rows=_rows(spec, saved), pages=pages, guests=guests,
+                   rows=_rows(spec, saved), pages=pages, guests=guests, has_text=_has_text(spec),
                    just_saved=request.GET.get("saved") == "1")
+
+
+def _has_text(spec):
+    return any(s.type == TEXT for s in spec.settings)
 
 
 LOCATION_APP, LOCATION_KEY = "hub", "location"

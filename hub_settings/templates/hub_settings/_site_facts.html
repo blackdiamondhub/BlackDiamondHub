@@ -1,0 +1,7 @@
+{# What the hub tells apps about the place (Setting(site_facts_note=True)); r.facts from hub_settings.site_facts. #}
+{% if r.facts %}
+<div class="hst-tnote" data-site-facts>
+    <i class="fas fa-circle-info" aria-hidden="true"></i>
+    <span>{% if r.facts.name and r.facts.city %}The assistant already knows the name, <b>{{ r.facts.name }}</b>, and the city, <b>{{ r.facts.city }}</b>.{% elif r.facts.name %}The assistant already knows the name, <b>{{ r.facts.name }}</b>.{% else %}The assistant already knows the city, <b>{{ r.facts.city }}</b>.{% endif %}</span>
+</div>
+{% endif %}

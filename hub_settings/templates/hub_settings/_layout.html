@@ -113,6 +113,28 @@
     .hst-tog input:checked + span::after { transform: translateX(24px); }
     .hst-tog input:focus-visible + span { outline: 2px solid var(--acc2); outline-offset: 2px; }
     .hst-row.multi { flex-wrap: wrap; }
+    /* A block that takes its row's full width, under the label (multi, text and the site-facts note). */
+    .hst-row .hst-full { flex-basis: 100%; min-width: 0; order: 3; }
+    /* "text" settings (bdh-sdk Setting(type=TEXT)): label and help above a full-width paragraph field
+       that grows to fit (sdk/bdh/textsetting.js), the counter under it. 16 px so iOS doesn't zoom. */
+    .hst-row.text { align-items: flex-start; }
+    .hst-in.area {
+        display: block; width: 100%; height: auto; min-height: 104px; padding: 12px 14px;
+        font: inherit; font-size: 16px; line-height: 1.45; resize: none; overflow: hidden;
+        box-sizing: border-box;
+    }
+    .hst-in.area::placeholder { color: #7f93ad; opacity: 1; }
+    .hst-count { margin-top: 6px; text-align: right; color: var(--mut); font-size: 13.5px; font-variant-numeric: tabular-nums; }
+    .hst-count[data-band="near"] { color: #fb923c; }
+    .hst-count[data-band="over"] { color: var(--red); font-weight: 600; }
+    /* A neutral note inside a row (UI rule 40): slate, normal text colour, an info icon. */
+    .hst-tnote {
+        display: flex; gap: 10px; align-items: baseline; margin-top: 10px; padding: 10px 14px; border-radius: 12px;
+        background: rgba(154,167,184,.12); color: var(--fg); font-size: 13.5px; line-height: 1.4;
+    }
+    .hst-tnote[hidden] { display: none; }
+    .hst-tnote i { color: var(--mut); }
+    .hst-tnote span { min-width: 0; overflow-wrap: anywhere; }
     .hst-link { color: inherit; text-decoration: none; }
     .hst-link:hover { background: rgba(91,164,230,.08); }
     .hst-link > i:first-child { width: 22px; text-align: center; color: var(--acc2); font-size: 18px; }
@@ -182,6 +204,7 @@
         .hst-nav-list { padding: 0 0 16px; border-top: 1px solid var(--line); }
         .hst-nav.folds:not(.open) .hst-nav-list { display: none; }
         .hst-in.txt { width: 100%; }
+        .hst-in.area { min-height: 128px; }
     }
 </style>
 {% endblock %}

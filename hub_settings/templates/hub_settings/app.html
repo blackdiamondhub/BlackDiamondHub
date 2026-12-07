@@ -1,4 +1,5 @@
 {% extends 'hub_settings/_layout.html' %}
+{% load static %}
 
 {% block section %}
 {% if not rows and not guests %}
@@ -16,7 +17,7 @@
         {% if rows %}<div class="act"><button type="submit" class="hst-btn" data-save>Save</button></div>{% endif %}
     </div>
     {% if just_saved %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Saved.</div>{% endif %}
-    {% if has_errors %}<div class="hst-note bad" role="alert">Some values need fixing.</div>{% endif %}
+    {% if has_errors %}<div class="hst-note bad" role="alert">Not saved. Some values need fixing; nothing on this page changed.</div>{% endif %}
     {% if guests %}{% include 'hub_settings/_guests_card.html' with own_save=rows|yesno:",1" %}{% endif %}
     {% if rows %}
     <section class="hst-card">
@@ -41,6 +42,31 @@
                 {% empty %}
                 <span class="hst-none">Nothing to pick from right now.</span>
                 {% endfor %}
+            </div>
+            {% if r.facts %}<div class="hst-full">{% include 'hub_settings/_site_facts.html' %}</div>{% endif %}
+        </div>
+        {% elif r.s.type == 'text' %}
+        {# One paragraph with a counter (bdh-sdk Setting(type=TEXT), sdk/bdh/textsetting.js). The server cleans and checks it on save. #}
+        <div class="hst-row text">
+            <label class="lbl" for="hs-{{ r.s.key }}">
+                <b>{{ r.s.label }}</b>
+                {% if r.error %}<small class="err">{{ r.error }}</small>{% elif r.s.help %}<small>{{ r.s.help }}</small>{% endif %}
+            </label>
+            {% if r.saved %}
+            <div class="ctl">
+                <button type="submit" name="reset" value="{{ r.s.key }}" class="hst-reset" formnovalidate title="Use the default">Reset</button>
+            </div>
+            {% endif %}
+            <div class="hst-full">
+                <textarea class="hst-in area{% if r.error %} bad{% endif %}" id="hs-{{ r.s.key }}" name="{{ r.s.key }}" rows="3"
+                          data-bdh-text data-max-length="{{ r.s.max_length }}"{% if r.s.placeholder %} placeholder="{{ r.s.placeholder }}"{% endif %}>{{ r.value|default_if_none:'' }}</textarea>
+                <div class="hst-count" data-bdh-text-count="hs-{{ r.s.key }}" aria-hidden="true">{{ r.value|default_if_none:''|length }} / {{ r.s.max_length }}</div>
+                <div class="visually-hidden" data-bdh-text-live="hs-{{ r.s.key }}" aria-live="polite"></div>
+                <div class="hst-tnote" data-bdh-text-breaks="hs-{{ r.s.key }}" hidden>
+                    <i class="fas fa-circle-info" aria-hidden="true"></i>
+                    <span>Line breaks became spaces. This is saved as one paragraph.</span>
+                </div>
+                {% include 'hub_settings/_site_facts.html' %}
             </div>
         </div>
         {% elif r.secret %}
@@ -92,6 +118,7 @@
                 {% if r.s.unit %}<span class="hst-unit">{{ r.s.unit }}</span>{% endif %}
                 {% endif %}
             </div>
+            {% if r.facts %}<div class="hst-full">{% include 'hub_settings/_site_facts.html' %}</div>{% endif %}
         </div>
         {% endif %}
         {% endfor %}
@@ -99,5 +126,6 @@
     {% endif %}
     {% include 'hub_settings/_app_pages.html' %}
 </form>
+{% if has_text %}<script src="{% static 'sdk/bdh/textsetting.js' %}"></script>{% endif %}
 {% endif %}
 {% endblock %}
