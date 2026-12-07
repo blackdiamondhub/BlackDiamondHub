@@ -96,10 +96,17 @@ class Command(BaseCommand):
         if install.pk is None:
             install.save()  # draws a fresh generation (AppInstall.save)
         else:
-            # Only what this command sets: never the manifest another process wrote.
-            install.save(update_fields=[
-                "upstream", "version", "requested_permissions", "granted_permissions", "ha_held",
-                "enabled", "updated"])
+            # Only what this command sets: never the manifest another process wrote. A change of its
+            # control grants bumps what it could command (services.bump_grants), in one transaction.
+            from django.db import transaction
+
+            from broker import services
+
+            with transaction.atomic():
+                services.bump_grants(install.pk, None, install.granted_permissions)
+                install.save(update_fields=[
+                    "upstream", "version", "requested_permissions", "granted_permissions", "ha_held",
+                    "enabled", "updated"])
         if opts["refresh"]:
             try:
                 remote.fetch_manifest(install)

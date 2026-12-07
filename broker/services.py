@@ -554,17 +554,46 @@ def _narrow(asked, permissions):
 
 
 def _grantable(permissions):
-    """``permissions`` minus reads of contracts this hub doesn't know and
-    strings outside the permission grammar (``ha.ws`` and the like): never granted."""
+    """``permissions`` minus reads of contracts this hub doesn't know, appliance grants of a type it
+    doesn't know, and strings outside the permission grammar (``ha.ws`` and the like): never granted."""
     from bdh_sdk.plugins import valid_permission
 
-    return [p for p in permissions if valid_permission(p) and contracts.grantable(p)]
+    from appliances.control import access
+
+    return [p for p in permissions if valid_permission(p) and contracts.grantable(p) and access.grantable(p)]
 
 
 def _by_default(asked, have=()):
     """What approving without choosing grants: personal reads stay off unless
-    already granted (design §5.4); the admin turns them on by hand."""
-    return [p for p in asked if not contracts.personal(p) or p in have]
+    already granted (design §5.4); the admin turns them on by hand. Appliance
+    control starts off too (M3, UX): only an admin's switch turns it on."""
+    return [p for p in asked if (not contracts.personal(p) and not _is_control(p)) or p in have]
+
+
+def _is_control(perm):
+    return isinstance(perm, str) and perm.startswith("appliances.control:")
+
+
+def bump_grants(pk, before, after):
+    """In the transaction that changes install ``pk``'s granted permissions from ``before`` to ``after``
+    (S15.1, plan §9): when its ``appliances.control:`` grants change, lock the install row, then the
+    appliances either set covers (pk order), and bump their epochs, so a command accepted under the old
+    grants is refused ``authority_changed`` at its final check. Nothing for any other change."""
+    from appliances.control import access, epoch
+    from appliances.models import Appliance
+
+    stored = (AppInstall.objects.select_for_update().filter(pk=pk)
+              .values_list("granted_permissions", flat=True).first())
+    if before is None:
+        before = stored  # what it holds until the caller's save
+    old = sorted(p for p in before or () if _is_control(p))
+    new = sorted(p for p in after or () if _is_control(p))
+    if old == new:
+        return
+    pks = access.cover(old) | access.cover(new)
+    locked = list(Appliance.objects.select_for_update(of=("self",)).filter(pk__in=pks).order_by("pk")
+                  .values_list("pk", flat=True))
+    epoch.bump(*locked)
 
 
 def install(app_id, version=None, *, network=None, allow_lan=None, approve=False, permissions=None,
@@ -837,6 +866,7 @@ def upgrade(record, entry, *, network=None, allow_lan=None, approve=False, permi
                 stored = AppInstall.objects.filter(pk=record.pk).values_list("auto_update", flat=True).first()
                 if stored is not None:
                     record.auto_update = stored
+            bump_grants(record.pk, None, record.granted_permissions)
             record.save(update_fields=fields)
             _note_ha_declines(record, permissions)
             _put(record, expect_image=build, op=op)
@@ -944,6 +974,7 @@ def _restore(record, before, *, reput):
     op = oplog.begin(record.app_id, "restore", "", record.generation) if reput else None
     reply, applied = None, False
     with leases.fence():
+        bump_grants(record.pk, None, record.granted_permissions)
         record.save(update_fields=[*before, "updated"])
         if reput:
             # Point the supervisor back at the version that is still installed,
@@ -982,11 +1013,12 @@ def set_permissions(app_id, permissions, *, keep_scoped_ha=False):
             permissions += [p for p in record.granted_permissions or () if _is_call(p) and not _is_legacy_call(p)]
         record.granted_permissions = _grantable(_narrow(record.requested_permissions or [], permissions))
         apply_access(record, holdings)
+        bump_grants(record.pk, None, record.granted_permissions)
         record.save(update_fields=["granted_permissions", "ha_held", "updated"])
         if not keep_scoped_ha:
             _note_ha_declines(record, permissions)
+        transaction.on_commit(lambda: _reads_changed(shares, app_id, before))
     remote.installs_changed()
-    transaction.on_commit(lambda: _reads_changed(shares, app_id, before))
     return record
 
 
@@ -1981,10 +2013,14 @@ def finish_local_uninstall(record):
     container): the install's connections end (a Keep for whatever is left), its guest access and
     credential reservations go, and its row. One transaction. The caller holds the app's lease, the
     history fence of its bound appliances and ``leases.fence()``."""
-    from appliances import bindings
+    from appliances import bindings, rules
     from hub import guest_access
 
-    with transaction.atomic():
+    with rules._lock, transaction.atomic():
+        # The one order (plan §2, r5): the guest list, then the install's identity (fence, row, its
+        # commandable appliances bumped, bindings), then ending the bindings and the list entry.
+        guest_access.lock_list(by="uninstall")
+        bindings.lock_identity(record.pk)
         # Anything connected meanwhile can't be (adding and connecting take this app's lease); a
         # Keep for whatever is left is the safe default.
         bindings.unbind_all(record, bindings.Binding.UNINSTALL)

@@ -235,13 +235,25 @@ def lock_identity(install_pk):
     :func:`auth_ok`) is in flight, and a caller that goes on to end the bindings (:func:`unbind_all`) or
     touch the appliances already holds them in order. Holding the install row keeps new bindings to it
     out (:func:`bind` and :func:`create_appliance` lock it first). Returns the locked install row (None if
-    it is gone)."""
+    it is gone).
+
+    M3 PR2 (plan §2, H3): the install fence (``broker.fence``, exclusive) comes first, so no result push
+    for the install is in flight while its identity changes. The appliances locked are its whole
+    **commandable set** (its own bound appliances and the ones its ``appliances.control:`` grants cover),
+    and their epochs are **bumped** before the bindings are locked: a command an app submitted under the
+    old identity (a token rotated away, a reinstall, an uninstall) is refused ``authority_changed`` at its
+    final check, even with its permissions unchanged."""
+    from broker import fence
     from broker.models import AppInstall
 
+    from .control import access, epoch
+
+    fence.install(install_pk)
     row = AppInstall.objects.select_for_update().filter(pk=install_pk).first()
-    list(Appliance.objects.select_for_update(of=("self",))
-         .filter(pk__in=Binding.objects.filter(install_id=install_pk, until__isnull=True).values("appliance_id"))
-         .order_by("pk").values_list("pk", flat=True))
+    pks = access.commandable(install_pk, access.perms(row) if row is not None else ())
+    locked = list(Appliance.objects.select_for_update(of=("self",)).filter(pk__in=pks)
+                  .order_by("pk").values_list("pk", flat=True))
+    epoch.bump(*locked)
     list(Binding.objects.select_for_update(of=("self",)).filter(install_id=install_pk, until__isnull=True)
          .order_by("pk").values_list("pk", flat=True))
     return row

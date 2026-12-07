@@ -25,7 +25,7 @@ from bdh_sdk import appliances as ap
 
 from ..models import (Appliance, Binding, Command, CommandAttempt, CommandRequest, ControlApproval,
                       ControlOverride, Intent, Mapping)
-from . import epoch, policy, rate
+from . import epoch, policy, push, rate
 from .common import (ACCEPTED, ADMIN, CLAIMED, DISPATCHED, FAILED, INHUB, INTENT_FOR, NOT_SENT, OPEN, OUTSTANDING,
                      REFUSED, REQUEST_FOR, SEND_WITHIN, SENDING, SENT, UNCERTAIN, contract_of, payload_digest)
 from .transport import NotSent
@@ -54,6 +54,10 @@ def settle(cmd_id, state, reason="", now=None, value_observed=None, observed_at=
     if value_observed is not None:
         fields.update(value_observed=value_observed, observed_at=observed_at or now)
     changed = bool(Command.objects.filter(pk=cmd_id, settled_at__isnull=True).update(**fields))
+    if changed:
+        # The principal behind it is no longer needed: a final command is never re-checked.
+        Command.objects.filter(pk=cmd_id).exclude(principal_ref="").update(principal_ref="")
+        push.changed(cmd_id)
     if changed and state != "observed":
         # The intent it made stands only for a change the device took.
         Intent.objects.filter(command_id=cmd_id, ended_at__isnull=True).update(ended_at=now, ended_how="not_set")
@@ -84,12 +88,33 @@ class _Reused:
     settled_at = None
     issued_at = None
 
+    def __init__(self, reason=None, now=None):
+        if reason:
+            self.reason = reason
+        self.settled_at = self.issued_at = now
+
+
+def unrecorded(reason, now=None):
+    """A refusal that isn't recorded under its request id (plan §5: ``needs_ticket``, ``bad_ticket``,
+    ``not_granted``): a retry is evaluated afresh."""
+    return _Reused(reason, now or timezone.now())
+
+
+class Restart(Exception):
+    """Raised by a gate inside the accept transaction: roll it back and run it once more."""
+
 
 def accept(appliance, control, value, *, user=None, principal_class=ADMIN, via="screen", origin="ui",
            request_id=None, scope=None, force=False, label="", install_id=None, app_id="", deadline_s=None,
-           confirmation_id=None, ticket_hash="", correlation_id=None, override_how=None, now=None):
+           confirmation_id=None, ticket_hash="", correlation_id=None, override_how=None, now=None, gate=None):
     """Accept a command; returns the :class:`~appliances.models.Command` (a refused one too). The same
-    (scope, request_id) with the same payload returns the first command, never a second."""
+    (scope, request_id) with the same payload returns the first command, never a second.
+
+    ``gate`` (the broker's ``appliances.command``, plan §5): an object whose ``before(appliance)`` takes
+    the locks that come before the appliance's, ``check(appliance, value, now)`` verifies and spends the
+    ticket after the replay lookup (a reason it returns is refused and not recorded), ``fields()`` adds
+    to the command and ``recorded(appliance)`` lists refusals that are recorded. It may raise
+    :class:`Restart` once."""
     contract = contract_of(appliance)
     ctl = contract.controls.get(control) if contract is not None else None
     pre = None
@@ -105,7 +130,8 @@ def accept(appliance, control, value, *, user=None, principal_class=ADMIN, via="
         scope = f"ui:{user.pk}"
     digest = payload_digest(appliance.key, control, value, force)
     deadline = SEND_WITHIN if not deadline_s else min(timedelta(seconds=float(deadline_s)), MAX_DEADLINE)
-    for _try in range(2):
+    retried = restarted = False
+    while True:
         try:
             with transaction.atomic():
                 cmd = _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadline,
@@ -113,20 +139,28 @@ def accept(appliance, control, value, *, user=None, principal_class=ADMIN, via="
                                      request_id=request_id, scope=scope, force=force, label=label,
                                      install_id=install_id, app_id=app_id, confirmation_id=confirmation_id,
                                      ticket_hash=ticket_hash, correlation_id=correlation_id,
-                                     override_how=override_how, now=now)
+                                     override_how=override_how, now=now, gate=gate)
             if scope and request_id:
                 cmd.request_id = request_id  # echoed in the result (results.to_dict)
             return cmd
-        except IntegrityError:
-            if not (scope and request_id) or _try:
+        except Restart:
+            if restarted:
                 raise
-            # A concurrent submit with the same request id won: the next round returns its command.
-    raise AssertionError("unreachable")
+            restarted = True
+            if gate is not None:
+                gate.restarted = True
+        except IntegrityError:
+            if not (scope and request_id) or retried:
+                raise
+            retried = True
+            # A concurrent submit with the same request id (or ticket) won: the next round returns its command.
 
 
 def _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadline, *, user, principal_class, via,
                    origin, request_id, scope, force, label, install_id, app_id, confirmation_id, ticket_hash,
-                   correlation_id, override_how, now):
+                   correlation_id, override_how, now, gate=None):
+    if gate is not None:
+        gate.before(appliance)
     if _lock_appliance(appliance.pk) is None:
         raise Appliance.DoesNotExist(appliance.pk)
     now = now or timezone.now()
@@ -143,6 +177,10 @@ def _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadli
         if req is not None:
             req.delete()
     gen, ep = epoch.share(appliance.pk)
+    if gate is not None:
+        bad = gate.check(appliance, value, now)
+        if bad:
+            return unrecorded(bad, now)
     mapping = Mapping.objects.filter(appliance_id=appliance.pk).first()
     send_by = now + deadline
     cmd = Command(
@@ -155,7 +193,12 @@ def _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadli
         confirmation_id=confirmation_id, binding_gen=gen or 0, auth_epoch=ep if ep is not None else -1,
         ticket_hash=ticket_hash or "", forced=bool(force), transport=INHUB, state=ACCEPTED, issued_at=now,
         send_by=send_by, observe_by=send_by + _observe_within(ctl))
-    reasons = [pre] if pre else []
+    if gate is not None:
+        for field, v in gate.fields().items():
+            setattr(cmd, field, v)
+    reasons = list(gate.recorded(appliance)) if gate is not None else []
+    if pre:
+        reasons.append(pre)
     if not reasons:
         if gen is None:
             reasons.append("no_connector")
@@ -297,9 +340,14 @@ def final_check(attempt_id, cmd, ctl, contract, t, served, translated, transport
     a repair transaction records the attempt ``uncertain`` with the permit. If the repair fails too,
     the claim stays open: it is never re-claimed or re-sent, it blocks ``refused``, and the next
     start's sweep makes it uncertain."""
+    from . import consumer
+
     left = False
+    principal = consumer.FinalPrincipal.for_command(cmd)  # an app's command: its principal, re-checked below
     try:
         with transaction.atomic():
+            if principal is not None:
+                principal.before()  # the guest list and the installs come before the appliance (plan §2)
             _lock_appliance(cmd.appliance_id)
             cmd = _fresh(cmd.pk)
             attempt = _current_claim(cmd, attempt_id)
@@ -310,11 +358,22 @@ def final_check(attempt_id, cmd, ctl, contract, t, served, translated, transport
                 _attempt(attempt, NOT_SENT, "superseded" if cmd.reason == "superseded" else "stale_attempt")
                 return attempt
             reasons = _checks(cmd, ctl, contract, t, served, translated.role, transport, now, exclude=attempt.pk)
+            until = None
+            if not reasons and principal is not None:
+                # The person behind it still stands, re-validated under row locks held through the handoff
+                # (plan §3), and a guest's command is still shared (§6).
+                why, until = principal.check(cmd, now)
+                if why:
+                    reasons.append(why)
             if reasons:
                 reason = policy.first(reasons)
                 _attempt(attempt, NOT_SENT, reason)
                 _refuse(cmd.pk, reason, now)
                 return attempt
+            send_by = cmd.send_by
+            bound = until is not None and until < send_by
+            if bound:
+                send_by = until  # the Runner writes no later than the principal stands
             _attempt(attempt, SENDING, preflight_at=now)
             if not Command.objects.filter(pk=cmd.pk, permit_attempt__isnull=True).update(
                     permit_attempt=attempt.pk, permitted_at=now):
@@ -322,11 +381,12 @@ def final_check(attempt_id, cmd, ctl, contract, t, served, translated, transport
                 return attempt
             left = True
             try:
-                sent = transport.send(cmd.appliance_id, t, translated, cmd.send_by.timestamp())
+                sent = transport.send(cmd.appliance_id, t, translated, send_by.timestamp())
             except NotSent as exc:
                 left = False
-                _attempt(attempt, NOT_SENT, exc.reason)
-                _refuse(cmd.pk, exc.reason, now)
+                reason = "authority_changed" if bound and exc.reason == "deadline" else exc.reason
+                _attempt(attempt, NOT_SENT, reason)
+                _refuse(cmd.pk, reason, now)
                 return attempt
             except Exception:  # noqa: BLE001 - it may have left: open until observed or timed out (S16.5)
                 log.exception("appliance command %s: send failed after it may have left", cmd.pk)
@@ -335,6 +395,7 @@ def final_check(attempt_id, cmd, ctl, contract, t, served, translated, transport
             now = timezone.now()
             _attempt(attempt, SENT, sent_at=now, link_session=sent.session, seq_at_send=sent.seq, host=sent.host)
             Command.objects.filter(pk=cmd.pk, state=ACCEPTED).update(state=DISPATCHED, dispatched_at=now)
+            push.changed(cmd.pk)
             supersede(cmd, now)
             return attempt
     except DatabaseError:

@@ -157,7 +157,9 @@ def failures(cmd, ctl, *, transport=INHUB, role=None, captured=True, now=None):
     out = []
     if captured and epoch.share(cmd.appliance_id) != (cmd.binding_gen, cmd.auth_epoch):
         out.append("authority_changed")
-    if cmd.user_id is not None:
+    if cmd.user_id is not None and cmd.via != "page":
+        # An app's command (via "page") re-checks its whole principal instead, under row locks
+        # (consumer.FinalPrincipal: authority_changed).
         from django.contrib.auth import get_user_model
 
         user = get_user_model().objects.filter(pk=cmd.user_id, is_active=True).first()
@@ -193,3 +195,19 @@ def failures(cmd, ctl, *, transport=INHUB, role=None, captured=True, now=None):
     if cmd.send_by is not None and now >= cmd.send_by:
         out.append("deadline")
     return out
+
+
+def guest_ok(caller_row, target_row, appliance, shares, views):
+    """A guest-ticket command (plan §6, H4), decided only from rows the caller locked: the calling app is
+    usable by guests now (``caller_row``, the locked guest list ``shares``, the supervisor's ``views``
+    fetched before the transaction), and the target's bound connector (``target_row``) is on the guest
+    list and the target's sensitivity is ``normal``. Fails closed."""
+    from hub import guest_access
+
+    from . import access
+
+    if target_row is None or not target_row.get("enabled") or target_row.get("app_id") not in shares:
+        return False
+    if not access.normal(appliance):
+        return False
+    return guest_access.row_guest_can_use(caller_row, shares, views)

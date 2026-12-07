@@ -28,7 +28,7 @@ AUDITED = frozenset({
     "secrets.get", "secrets.set", "secrets.delete",
     "shares.missing", "shares.put_blob", "shares.publish", "shares.list", "shares.open",
     "tools.open", "tools.call", "tools.close", "assistant.set", "notify.phone",
-    "appliances.signal", "lifecycle.hold", "lifecycle.release", "lifecycle.wake_at",
+    "appliances.signal", "appliances.command", "lifecycle.hold", "lifecycle.release", "lifecycle.wake_at",
     "lifecycle.cancel_wake",
 })
 
@@ -1213,6 +1213,18 @@ def lifecycle_cancel_wake(install, grants, payload):
     return _lifecycle(install, supervisor.cancel_wake, _lifecycle_key(payload))
 
 
+def _consumer(name):
+    """A consumer appliance op (seam S6): ``appliances.control.consumer.<name>(install, payload)``. What the
+    caller may see is decided there, per appliance, from its grants and its own binding (plan §6)."""
+    def op(install, grants, payload):
+        from appliances.control import consumer
+
+        return getattr(consumer, name)(install, payload)
+
+    op.__name__ = op.__qualname__ = f"appliances_{name}"
+    return op
+
+
 OPS = {
     "settings.get": settings_get,
     "state.get": state_get,
@@ -1251,6 +1263,12 @@ OPS = {
     "appliances.report": appliances_report,
     "appliances.event": appliances_event,
     "appliances.signal": appliances_signal,
+    "appliances.state": _consumer("state"),
+    "appliances.history": _consumer("history"),
+    "appliances.next_allowed": _consumer("next_allowed"),
+    "appliances.open_commands": _consumer("open_commands"),
+    "appliances.command_status": _consumer("command_status"),
+    "appliances.command": _consumer("command"),
     "shares.missing": shares_missing,
     "shares.put_blob": shares_put_blob,
     "shares.publish": shares_publish,

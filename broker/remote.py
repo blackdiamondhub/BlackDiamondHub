@@ -320,6 +320,20 @@ def signed_request(install, method, path, payload=None, timeout=HOOK_TIMEOUT, id
     return accept(send_signed(install, send))
 
 
+def send_pinned_token(install, token, method, path, payload, timeout=(1.0, 2.0)):
+    """One call signed with exactly ``token`` (M3 PR2, the result push): no other generation is tried,
+    the app is never woken and no token change is confirmed from here. One more try on a connection
+    error only, with the same token. Returns the Response."""
+    body = json.dumps(payload, separators=(",", ":")).encode()
+    url = _upstream(install) + path
+    headers = signed_headers(token, method, path, body=body)
+    headers["Content-Type"] = "application/json"
+    try:
+        return requests.request(method, url, data=body, headers=headers, timeout=timeout)
+    except requests.ConnectionError:
+        return requests.request(method, url, data=body, headers=headers, timeout=timeout)
+
+
 def _dispatch(install, image, method, path, headers, body, timeout):
     """One send through :func:`supervisor.dispatch`, as a ``requests.Response``. A stopped app is a
     ConnectionError (the caller wakes it and tries once more, pinned again); another build is
@@ -603,6 +617,9 @@ def fetch_manifest(install, timeout=MANIFEST_TIMEOUT, wake=True, attempt=None):
         # answer checked against the old one is in flight.
         from appliances.bindings import lock_identity
 
+        # The guest list before the install (plan §2, r5): on_manifest below may change it, and every
+        # writer of it takes it before any install row.
+        guest_access.lock_list(by="update")
         lock_identity(install.pk)
         written = (AppInstall.objects
                    .filter(pk=install.pk, install_attempt=attempt, version=install.version)

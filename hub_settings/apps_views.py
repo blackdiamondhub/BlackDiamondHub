@@ -67,7 +67,7 @@ def describe(permission, reads=None):
 
     A ``reads:<contract>`` also gets ``why`` (from ``reads``, the app's
     ``{contract: why}``), ``provided`` (who provides it here), ``personal``
-    and ``grantable``."""
+    and ``grantable``. An appliance grant gets ``grantable`` and ``control``."""
     if contracts.is_read(permission):
         return _describe_read(permission, reads or {})
     if permission.startswith("ha.call:"):
@@ -76,6 +76,10 @@ def describe(permission, reads=None):
         if ha_scope.is_legacy_call(permission):
             return {"icon": "fa-sliders", "title": "Control anything in Home Assistant", "detail": ""}
         return {"icon": "fa-sliders", "title": "Control Home Assistant", "detail": "only what's listed"}
+    if _appliance_perm(permission) is not None:
+        return _describe_appliance(permission)
+    if permission in OWN_PERMS:
+        return {**OWN_APPLIANCES, "info": True}
     for prefix, icon, title, detail in PERMISSIONS:
         if permission == prefix or (prefix.endswith(":") and permission.startswith(prefix)):
             if detail is None:
@@ -105,6 +109,71 @@ def _describe_read(permission, reads):
             "personal": contract.sensitivity == contracts.PERSONAL, "grantable": True}
 
 
+APPLIANCE_ROWS = {
+    "read": ("fa-plug", "See appliances", ""),
+    "history": ("fa-chart-line", "See appliance history", ""),
+    "control": ("fa-sliders", "Control appliances",
+                "Each appliance also needs Allow control in Settings → Connectors."),
+}
+OWN_APPLIANCES = {"icon": "fa-plug", "title": "Its own appliances",
+                  "detail": "Reads and changes the appliances it connects. "
+                            "Changes need Allow control in Settings → Connectors."}
+UNKNOWN_APPLIANCE = "This hub doesn't know this kind of appliance, so it can't be turned on."
+
+
+def _appliance_perm(permission):
+    """``(op, contract, control)`` of an ``appliances.read|history|control:`` grant, else None."""
+    from bdh_sdk.plugins import parse_appliance_permission
+
+    if not isinstance(permission, str) or not permission.startswith("appliances."):
+        return None
+    return parse_appliance_permission(permission)
+
+
+def _type_title(contract):
+    """The type's name as the Connectors picker shows it ("Water heater")."""
+    return contract.title or contract.id
+
+
+def _describe_appliance(permission):
+    """A row for an appliance grant (UX: never raw ids or "owner")."""
+    from bdh_sdk import appliance_contracts
+
+    from appliances.control.common import contract_of
+
+    op, cid, control = _appliance_perm(permission)
+    icon, title, note = APPLIANCE_ROWS[op]
+    row = {"icon": icon, "title": title, "note": note, "control": op == "control", "grantable": True}
+    if cid == "*":
+        tender = sorted(_type_title(c) for c in appliance_contracts.BASE.values()
+                        if (getattr(c, "sensitivity", "normal") or "normal") != "normal")
+        row["detail"] = "All appliances except " + ", ".join(tender) if tender else "All appliances"
+        return row
+    contract = contract_of(cid)
+    if contract is None:
+        return {**row, "detail": UNKNOWN_APPLIANCE, "grantable": False}
+    name = _type_title(contract)
+    if op != "control":
+        row["detail"] = name
+        return row
+    controls = contract.controls or {}
+    names = list(controls) if control in (None, "*") else [control]
+    if any(n not in controls for n in names):
+        return {**row, "detail": UNKNOWN_APPLIANCE, "grantable": False}
+    labels = [(controls[n].label or n.replace("_", " ")).lower() for n in names]
+    row["detail"] = f"{name}: {', '.join(labels)}" if labels else name
+    return row
+
+
+def _toggled(permission):
+    """Asked for one by one on the review card: reads and appliance grants."""
+    return contracts.is_read(permission) or _appliance_perm(permission) is not None
+
+
+#: A connector's own-binding permissions: one info row, no switch (it is what the app is for).
+OWN_PERMS = ("appliances.report", "appliances.register")
+
+
 def _reads_of(record=None, entry=None):
     """``{contract: why}`` from a catalog entry and/or an install's manifest."""
     out = contracts.manifest_reads(record.manifest) if record is not None else {}
@@ -118,7 +187,10 @@ def _perm_rows(permissions, reads, on=None):
     rows = []
     for p in permissions:
         d = describe(p, reads)
-        checked = on(p) if on else (d.get("grantable", True) and not d.get("personal"))
+        if d.get("info") and any(r.get("info") and r["title"] == d["title"] for r in rows):
+            continue  # one own-appliances row for report and register
+        default = d.get("grantable", True) and not d.get("personal") and not d.get("control")
+        checked = on(p) if on else default
         rows.append({"value": p, "on": checked and d.get("grantable", True), **d})
     return rows
 
@@ -152,7 +224,8 @@ def _short(permissions, ha_count=None):
                     else f"Controls {ha_count} thing{'s' if ha_count != 1 else ''} in Home Assistant"
                     if ha_count is not None else "Controls things in Home Assistant")
         else:
-            text = d["title"] + (f" ({d['detail']})" if d["detail"] else "")
+            # An info row (a connector's own appliances) is its title alone; its long line is on the sheet.
+            text = d["title"] + (f" ({d['detail']})" if d.get("detail") and not d.get("info") else "")
         if text not in seen:
             seen.append(text)
     return " · ".join(seen) or "None"
@@ -534,7 +607,8 @@ def store_app(request, app_id):
         if no_ha:
             messages.error(request, NO_HA)
             return redirect("hub_settings_store_app", app_id)
-        chosen = [p for p in request.POST.getlist("perm") if p in want["permissions"] and contracts.grantable(p)]
+        chosen = [p for p in request.POST.getlist("perm") if p in want["permissions"] and contracts.grantable(p)
+                  and describe(p).get("grantable", True)]
         # Home Assistant lines: one toggle per fixed line, chosen lines always (§2.7).
         chosen += _ha_install_perms(want["permissions"], request.POST.getlist("haline"))
         try:
@@ -676,8 +750,10 @@ def manage(request, app_id):
                    error=(live.get("error") if live.get("status") == "failed" and not live.get("rebuild_failed")
                           else ""),
                    logs=logs, settings_url=settings_url,
-                   perms=_perm_rows([p for p in record.requested_permissions or () if p not in on_card], reads,
-                                    on=lambda p: p in granted),
+                   perms=(rows := _perm_rows([p for p in record.requested_permissions or () if p not in on_card],
+                                             reads, on=lambda p: p in granted)),
+                   # Save only when a row has a switch (a connector's own-appliances row is information).
+                   perms_switch=any(not r.get("info") for r in rows),
                    granted=sorted(granted & set(record.requested_permissions or ())),
                    reads_lines=_reads_lines(record, granted), read_by=_read_by(record),
                    summary=_short([p for p in record.requested_permissions or () if p in granted],
@@ -799,7 +875,7 @@ def _review(record, data, version=None):
     if not extra:
         return None
     want = services.requested(entry)
-    items = [{**row, "new": True, "read": contracts.is_read(row["value"])}
+    items = [{**row, "new": True, "read": _toggled(row["value"])}
              for row in _perm_rows([p for p in extra.get("permissions", ()) if not _scoped_call(p)],
                                    _reads_of(record, entry))]
     ha = None
@@ -1068,10 +1144,10 @@ def manage_update(request, app_id):
         return _back(app_id)  # the app page opens with the review card
     new = list(extra.get("permissions", ()))
     permissions = None
-    if extra and any(contracts.is_read(p) for p in new):
-        # Reads are ticked one by one on the review card; unticked ones are declined.
+    if extra and any(_toggled(p) for p in new):
+        # Reads and appliance grants are ticked one by one on the review card; unticked ones are declined.
         ticked = set(request.POST.getlist("perm"))
-        off = {p for p in new if contracts.is_read(p) and (p not in ticked or not contracts.grantable(p))}
+        off = {p for p in new if _toggled(p) and (p not in ticked or not describe(p).get("grantable", True))}
         new = [p for p in new if p not in off]
         permissions = sorted((set(record.granted_permissions or ()) | set(new)) - off)
     info = {"version": entry["version"], "approved": bool(extra),

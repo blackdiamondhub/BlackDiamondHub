@@ -1,0 +1,1 @@
+{% if p.info %}{% if p.on %}<input type="hidden" name="perm" value="{{ p.value }}">{% endif %}{% else %}<span class="hst-tog"><input type="checkbox" name="perm" value="{{ p.value }}"{% if p.on %} checked{% endif %}{% if p.grantable == False %} disabled{% endif %} aria-label="{{ p.title }}"><span></span></span>{% endif %}

@@ -16,6 +16,15 @@ SLOW = {
     "secrets.set": (0.5, 5.0),
     "secrets.delete": (0.5, 5.0),
     "tools.open": (1.0, 10.0),
+    # The consumer appliance ops (M3 PR2, plan §6).
+    "appliances.state": (2.0, 10.0),
+    "appliances.history": (1.0, 5.0),
+    "appliances.command": (0.5, 5.0),
+    "appliances.next_allowed": (2.0, 10.0),
+    "appliances.open_commands": (2.0, 10.0),
+    "appliances.command_status": (2.0, 10.0),
+    # Page tickets, keyed by session (broker.ticket_views).
+    "tickets.page": (2.0, 10.0),
 }
 
 
@@ -41,6 +50,21 @@ class Limiter:
             if op in SLOW:
                 return self._take((app_id, op), *SLOW[op], now)
             return True
+
+    def retry_after(self, app_id, op, now=None):
+        """Seconds until ``app_id`` may call ``op`` again (0: now)."""
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            wait = 0.0
+            limits = [((app_id, "*"), DEFAULT)] + ([((app_id, op), SLOW[op])] if op in SLOW else [])
+            for key, (rate, burst) in limits:
+                if key not in self._buckets:
+                    continue
+                tokens, last = self._buckets[key]
+                tokens = min(burst, tokens + (now - last) * rate)
+                if tokens < 1:
+                    wait = max(wait, (1 - tokens) / rate)
+            return round(wait, 3)
 
     def reset(self):
         with self._lock:

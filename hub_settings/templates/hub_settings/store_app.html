@@ -25,7 +25,7 @@
     <label class="hst-row ap-perm">
         <i class="fa-solid {{ p.icon }}" aria-hidden="true"></i>
         <div class="lbl"><b>{{ p.title }}</b>{% if p.detail %}<small>{{ p.detail }}</small>{% endif %}{% include 'hub_settings/_perm_read.html' %}</div>
-        <span class="hst-tog"><input type="checkbox" name="perm" value="{{ p.value }}"{% if p.on %} checked{% endif %}{% if p.grantable == False %} disabled{% endif %} aria-label="{{ p.title }}"><span></span></span>
+        {% include 'hub_settings/_perm_switch.html' %}
     </label>
     {% endif %}
     {% empty %}

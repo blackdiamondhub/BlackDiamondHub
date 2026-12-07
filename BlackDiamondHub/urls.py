@@ -21,6 +21,7 @@ from django.contrib.auth import views as auth_views
 from django.views.static import serve as serve_media
 
 from . import views
+from broker import ticket_views
 from hub import views as hub_views
 
 urlpatterns = [
@@ -36,6 +37,8 @@ urlpatterns = [
     path('appliances/', include('appliances.urls')),
     # Wall screens: the BDH Display kiosk app's native calls (remote sign-in).
     path('wall-screens/', include('wallscreens.urls')),
+    # Page tickets for app pages (seam S5), asked for by the shell (broker/static/broker/embed-host.js).
+    path('_bdh/tickets/page', ticket_views.page, name='ticket_page'),
 ]
 
 # Hub apps are mounted from their PluginSpec (see settings.HUB_PLUGINS).

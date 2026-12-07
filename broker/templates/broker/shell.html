@@ -13,7 +13,8 @@
 <iframe id="bdh-app-frame" title="{{ title }}" src="{{ src }}"
         sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
         allow="autoplay; fullscreen" data-app-origin="{{ app_origin }}"
-        data-app-id="{{ spec.id }}" data-nav-url="{% url 'broker:navigate' %}"></iframe>
+        data-app-id="{{ spec.id }}" data-nav-url="{% url 'broker:navigate' %}"
+        data-ticket-url="{% url 'ticket_page' %}" data-csrf="{{ csrf_token }}"></iframe>
 <template id="bdh-not-available">{% include "hub/_not_available.html" %}</template>
 <script src="{% static 'broker/embed-host.js' %}"></script>
 <script src="{% static 'broker/guard.js' %}" data-access-url="{% url 'broker:access' spec.id %}"

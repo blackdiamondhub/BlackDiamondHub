@@ -331,10 +331,19 @@ class Command(LockFirstDelete):
     # The one write permit (S4): set once by compare-and-set from NULL, never cleared.
     permit_attempt = models.UUIDField(null=True, blank=True)
     permitted_at = models.DateTimeField(null=True, blank=True)
+    # An app's command (M3 PR2): the token generation it was submitted with (its result is pushed only to
+    # that generation), the app's name at accept (the "Who" column keeps it after a rename or uninstall),
+    # and the principal behind its ticket: re-validated in the final check until ``principal_until``,
+    # the session key kept encrypted (appliances.control.principals) and cleared once the command ends.
+    install_gen = models.PositiveIntegerField(null=True, blank=True)
+    app_name = models.CharField(max_length=80, blank=True, default="", db_default="")
+    principal_until = models.DateTimeField(null=True, blank=True)
+    principal_ref = models.TextField(blank=True, default="", db_default="")
 
     class Meta:
         indexes = [models.Index(fields=["appliance", "control", "issued_at"], name="command_control_issued"),
-                   models.Index(fields=["state", "observe_by"], name="command_state_observe")]
+                   models.Index(fields=["state", "observe_by"], name="command_state_observe"),
+                   models.Index(fields=["install_id", "appliance", "state"], name="command_install_open")]
 
     @classmethod
     def lock_children(cls, using, pks):

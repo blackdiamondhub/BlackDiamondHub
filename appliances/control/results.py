@@ -236,3 +236,18 @@ def to_dict(cmd, appliance=None, device="water heater", now=None):
         if appliance is not None:
             out["value_text"] = value_words(appliance, cmd.control, cmd.value)
     return out
+
+
+def wire(cmd):
+    """A command (or the ``_Reused`` stand-in) as the broker's S9 ``CommandResult``: exactly
+    ``{command_id, state, reason, at, value_observed}``, plus ``replayed`` and the caller's ``request_id``
+    when a request id was given. Every state but ``refused`` has a command id (the stand-in is refused)."""
+    at = cmd.settled_at or getattr(cmd, "dispatched_at", None) or cmd.issued_at
+    out = {"command_id": str(cmd.command_id) if cmd.command_id else None, "state": cmd.state,
+           "reason": cmd.reason or None, "at": at.timestamp() if at else None,
+           "value_observed": cmd.value_observed if cmd.state == "observed" else None}
+    if out["command_id"] is None and out["state"] != "refused":
+        raise AssertionError("a command result without a command id")
+    if getattr(cmd, "request_id", None):
+        out.update(request_id=cmd.request_id, replayed=getattr(cmd, "replayed", False) is True)
+    return out
