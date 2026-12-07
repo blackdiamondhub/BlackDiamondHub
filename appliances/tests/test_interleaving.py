@@ -852,8 +852,9 @@ class AdmissionLockOrderTests(ContainerThreadTests):
             rec.op = "admit_running (publisher change)"
             self.assertEqual(bindings.admit_running(AppInstall.objects.get(pk=self.install.pk)), "admitted")
         self.assertEqual(rec.violations(), [])
-        self.assertIn(["broker_appinstall", "appliances_appliance", "appliances_binding"],
-                      [tables[:3] for (op, _t), tables in rec.by_txn.items() if op.startswith("admit")])
+        # lock_identity bumps the appliances' epochs (M3 PR2) between the appliance and the binding locks.
+        self.assertIn(["broker_appinstall", "appliances_appliance", "appliances_authepoch", "appliances_binding"],
+                      [tables[:4] for (op, _t), tables in rec.by_txn.items() if op.startswith("admit")])
 
 
 class InboundIdentityTests(ContainerThreadTests):

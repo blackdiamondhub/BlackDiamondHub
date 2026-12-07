@@ -535,6 +535,16 @@ class BumpTests(ConsumerBase):
         after = self.epochs()
         self.assertEqual({k for k in after if after[k] != before[k]}, {"b1"})
 
+    def test_unsharing_a_caller_bumps_its_open_guest_targets(self):
+        # The caller side alone: "dash" is no connector, so the only bump is its open guest command's target.
+        res = self.command()
+        Command.objects.filter(pk=self.cmd(res).pk).update(principal_class="guest")
+        GuestShares.objects.update_or_create(pk=1, defaults={"apps": ["dash"]})
+        before = self.epochs()
+        guest_access.save_all([], expected_revision=GuestShares.objects.get(pk=1).revision, by="test")
+        after = self.epochs()
+        self.assertEqual({k for k in after if after[k] != before[k]}, {"heater"})
+
     def test_session_and_user_changes_bump_nothing(self):
         before = self.epochs()
         self.admin.set_password("x")
@@ -701,6 +711,25 @@ class PushTests(ConsumerBase):
         self.assertFalse(self.push(res))
         self.assertEqual(self.sent, [])
         self.assertEqual(self.ok("open_commands", {"key": "heater"})["commands"], [])  # another generation's
+
+    def test_a_pending_token_change_alone_stops_the_push(self):
+        res = self.command()
+        AppInstall.objects.filter(pk=self.app.pk).update(settings_pending=True)  # same generation, pending
+        self.assertFalse(self.push(res))
+        self.assertEqual(self.sent, [])
+
+    def test_the_push_is_addressed_by_install_and_generation_never_by_app_id(self):
+        res = self.command()
+        cmd = self.cmd(res)
+        AppInstall.objects.filter(pk=self.app.pk).delete()
+        again = consumer_install()  # the same app id again: a new install
+        with mock.patch.object(events_bridge, "send_to_install") as queued:
+            push._queue(cmd.pk)
+        queued.assert_called_once()
+        self.assertEqual(queued.call_args.args[:2], (cmd.install_id, cmd.install_gen))
+        self.assertNotEqual(queued.call_args.args[0], again.pk)
+        self.assertFalse(events_bridge.push_pinned(*queued.call_args.args[:2], {"topic": "t", "data": {}, "time": 0}))
+        self.assertEqual(self.sent, [])
 
     def test_an_uninstalled_or_reinstalled_install_gets_nothing(self):
         res = self.command()

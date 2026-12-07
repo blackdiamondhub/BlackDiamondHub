@@ -195,6 +195,25 @@ class WallScreenRaceTests(ConsumerRaceBase):
         self.assertEqual(self.cmd(res).reason, "authority_changed")
         self.assertEqual(self.transport.writes, [])
 
+    def test_the_lease_end_bounds_the_send_deadline(self):
+        from wallscreens.models import ScreenLease
+
+        from appliances.control.transport import NotSent
+
+        res = self.command()
+        end = timezone.now() + timedelta(seconds=2)  # the session itself lasts much longer
+        ScreenLease.objects.filter(screen=self.screen).update(expires=end)
+        seen = []
+
+        def late(appliance_pk, ticket, translated, send_by_ts, wait=1.0):
+            seen.append(send_by_ts)
+            raise NotSent("deadline")
+
+        with mock.patch.object(self.transport, "send", side_effect=late):
+            self.dispatch(res)
+        self.assertLessEqual(seen[0], end.timestamp() + 0.001)
+        self.assertEqual(self.cmd(res).reason, "authority_changed")
+
 
 class UserRaceTests(ConsumerRaceBase):
     """H2: the final check locks the user row FOR SHARE and re-checks it; the real model writes race it."""
@@ -388,6 +407,69 @@ class GuestRaceTests(ConsumerRaceBase):
         go.set()
         self.assertEqual(joined(*t).outcome, SENT)
         joined(*u)
+
+    def test_txn_b_holds_the_guest_list_through_the_handoff(self):
+        from django.db import OperationalError
+
+        res = self.guest()
+        self.assertEqual(res["state"], ACCEPTED, res)
+        reached, go = gate()
+
+        def hold():
+            reached.set()
+            assert go.wait(WAIT)
+
+        def try_lock():
+            try:
+                with transaction.atomic():
+                    GuestShares.objects.select_for_update(nowait=True).get(pk=1)
+                return "free"
+            except OperationalError:
+                return "locked"
+
+        self.transport.before_send = hold
+        t = in_thread(self.dispatch, res)
+        self.assertTrue(reached.wait(WAIT))
+        probe = in_thread(try_lock)
+        got = joined(*probe)
+        go.set()
+        self.assertEqual(joined(*t).outcome, SENT)
+        self.assertEqual(got, "locked", "the final check reads guest sharing from the row it holds FOR SHARE")
+
+    def _rebind_in_the_gap(self, other):
+        reached, go = gate()
+
+        def rebind():
+            with transaction.atomic():
+                AppInstall.objects.select_for_update().filter(pk=other.pk).exists()
+                a = Appliance.objects.select_for_update().get(pk=self.heater.pk)
+                epoch.bump(a.pk)
+                old = Binding.objects.select_for_update().get(appliance=a, until__isnull=True)
+                Binding.objects.filter(pk=old.pk).update(until=timezone.now())
+                Binding.objects.create(appliance=a, install=other, app_id=other.app_id, publisher="",
+                                       image="", contract=a.type, sources=old.sources, spec_digest=old.spec_digest,
+                                       since=timezone.now(), approval=old.approval)
+
+        with pause_before(pipeline, "_lock_appliance", reached, go):
+            t = in_thread(self.guest)
+            self.assertTrue(reached.wait(WAIT))
+            rebind()
+            go.set()
+            return joined(*t)
+
+    def test_a_rebind_to_a_shared_but_disabled_connector_in_the_gap_accepts_nothing(self):
+        # Sharing passes for the new connector, so only the target-install check (r5 b) catches that the
+        # install accept locked isn't the appliance's connector any more: decided again for the new one.
+        other = make_install("other_conn", manifest=manifest(id="other_conn", kind="connector",
+                                                             appliance_types=[TYPE],
+                                                             permissions=["appliances.report"]),
+                             requested=["appliances.report"])
+        AppInstall.objects.filter(pk=other.pk).update(enabled=False)
+        GuestShares.objects.filter(pk=1).update(apps=["dash", "rheem_hpwh", "other_conn"])
+        res = self._rebind_in_the_gap(other)
+        self.assertEqual((res["state"], res["reason"]), (REFUSED, "not_shared"), res)  # decided for other_conn
+        self.assertFalse(Command.objects.filter(state=ACCEPTED).exists())
+        self.assertEqual(self.transport.writes, [])
 
     def test_a_rebind_to_an_unshared_connector_in_the_gap_accepts_nothing(self):
         other = make_install("other_conn", manifest=manifest(id="other_conn", kind="connector",
