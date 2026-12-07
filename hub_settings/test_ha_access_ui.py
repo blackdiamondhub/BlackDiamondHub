@@ -443,7 +443,10 @@ class AppsListTests(HaScreens):
         self.assertIn(".ap-item .ap-flags > .ap-check, .ap-item .ap-flags > .ap-haflag.warn { color: #ffc94d; font-weight: 600; }", page)
         self.assertIn(".ap-item .ap-flags .fa-triangle-exclamation { flex: 0 0 auto;", page)
         self.assertIn(".ap-item .ap-flags .ap-ft { display: block; min-width: 0; }", page)
-        self.assertNotRegex(page, r"\.ap-(check|haflag|ft)[^{]*\{[^}]*white-space: nowrap")
+        marker = ".ap-item .ap-flags > .ap-check .ap-ft { white-space: nowrap; }"
+        self.assertIn(marker, page)
+        # Only the short fixed marker stays on one line; Home Assistant flags (data, any length) wrap.
+        self.assertNotRegex(page.replace(marker, ""), r"\.ap-(check|haflag|ft)[^{]*\{[^}]*white-space: nowrap")
         self.assertNotRegex(page, r"\.ap-haflag(?!\.warn)[^{]*\{[^}]*(font-weight|color)")
 
     def test_limits_off_shows_on_the_apps_page(self):

@@ -82,6 +82,8 @@
     .ap-item .ap-flags > .ap-check, .ap-item .ap-flags > .ap-haflag.warn { color: #ffc94d; font-weight: 600; }
     .ap-item .ap-flags .fa-triangle-exclamation { flex: 0 0 auto; font-size: 1em; }
     .ap-item .ap-flags .ap-ft { display: block; min-width: 0; }
+    /* A short marker stays on one line (as before the flags became rows); only long flags wrap. */
+    .ap-item .ap-flags > .ap-check .ap-ft { white-space: nowrap; }
     .ap-note.bad { color: #ff8a80; }
     .hst-btn.sm { height: 48px; padding: 0 14px; font-size: 13.5px; }
     .hst-btn.sm.ap-upd, #ap-build-row .hst-btn { height: 48px; min-width: 48px; } /* touch targets (UI rules) */

@@ -332,6 +332,9 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
         self.publish(ver("1.0.0", LEGACY))
         services.install("hello")
         self.shoot("71_apps_list_check_and_unlimited", apps, PHONE)
+        # The hanging indent is for the long amber Home Assistant flag; the short "Check what it
+        # talks to" marker never wraps (egress test_apps_list_marker_and_note).
+        self.wrap_probe(apps)
         self.reset()
         self.publish(ver("1.0.0", "ha.call:switch.turn_on@pick:switch.*", "ha.call:switch.turn_off@pick:switch.*"))
         services.install("hello")
@@ -343,7 +346,6 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
         self.publish(ver("2.0.0", LEGACY + "@switch.eco_dhw"), ver("1.0.0", LEGACY))
         services.update_to("hello")
         self.shoot("73_apps_list_waiting_and_warning", apps, TWO)
-        self.wrap_probe(apps)
         self.report("problems_apps_row.json")
 
     def wrap_probe(self, path):
@@ -373,7 +375,7 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
             n = pg.evaluate(wrapped)
             found = {r[1] for r in pg.evaluate("() => {" + ROW_LINES + "}")} & {
                 "wrapped flag line not under its text", "flag text not beside its icon"}
-            pg.screenshot(path=f"{OUT}/73_wrap_{name}_390.png", full_page=False)
+            pg.screenshot(path=f"{OUT}/71_wrap_{name}_390.png", full_page=False)
             pg.context.close()
             if not n:
                 self.problems.append(("wrap " + name, "no flag wrapped"))
