@@ -22,6 +22,9 @@ ENTITIES = [
     # No Sonos on the CI LAN (and the hub never lists a Sonos HA alone knows): an HA player that announces.
     {"entity_id": "media_player.lounge", "device_id": None, "platform": "cast", "name": None,
      "original_name": "Lounge", "translation_key": None, "disabled_by": None, "unique_id": "e2e-lounge"},
+    # A TTS engine is an entity in real HA (tts.google_translate_en_com, tts.piper); ha.get_tts checks it is.
+    {"entity_id": "tts.e2e", "device_id": None, "platform": "google_translate", "name": None,
+     "original_name": "E2E speech", "translation_key": None, "disabled_by": None},
 ]
 STATES = {
     "light.kitchen": {"state": "off", "attributes": {"friendly_name": "Kitchen"}},
@@ -29,6 +32,8 @@ STATES = {
     "lock.safe": {"state": "locked", "attributes": {"friendly_name": "Safe"}},
     "media_player.lounge": {"state": "idle", "attributes": {"friendly_name": "Lounge",
                                                             "supported_features": 512 | 1048576}},
+    # Its state is when it last spoke (or "unknown"), as in real HA.
+    "tts.e2e": {"state": "unknown", "attributes": {"friendly_name": "E2E speech"}},
 }
 AUDIO = b"ID3\x03\x00\x00\x00\x00\x00\x00fake-tts-audio"
 
