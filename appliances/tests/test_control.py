@@ -22,7 +22,7 @@ from appliances.control.common import (ACCEPTED, DISPATCHED, FAILED, NOT_SENT, O
                                        TIMED_OUT, UNCERTAIN)
 from appliances.control.transport import (InHubEsphome, NotSent, Sent, Transport, Translated,
                                           check_on_board, climate_grid, on_grid)
-from appliances.models import (ActiveSignal, AuthEpoch, Command, CommandAttempt, ControlApproval,
+from appliances.models import (ActiveSignal, AuthEpoch, Command, CommandAttempt, CommandRequest, ControlApproval,
                                ControlOverride, CurrentValue, Intent, Mapping)
 from broker import tokens
 from broker.models import AppInstall
@@ -326,6 +326,35 @@ class RequestIdTests(ControlBase):
     def test_scope_is_per_user(self):
         other = get_user_model().objects.create_user("anna", is_staff=True)
         self.assertNotEqual(self.submit(request_id="r1").pk, self.submit(request_id="r1", user=other).pk)
+
+    def test_a_replayed_accept_carries_the_marker_and_the_original_command(self):
+        # SDK 0.66 client.command settles a retry after a maybe-sent attempt only on replayed + same id.
+        first = results.to_dict(self.submit(request_id="r1"), self.heater)
+        self.assertEqual((first["request_id"], first["replayed"]), ("r1", False))
+        again = results.to_dict(self.submit(request_id="r1"), self.heater)
+        self.assertEqual((again["request_id"], again["replayed"]), ("r1", True))
+        self.assertEqual((again["command_id"], again["state"]), (first["command_id"], ACCEPTED))
+        self.assertEqual(Command.objects.count(), 1)
+
+    def test_a_replayed_refusal_is_the_original_refusal_not_a_fresh_check(self):
+        ControlApproval.objects.update(revoked_at=timezone.now())
+        first = results.to_dict(self.submit(request_id="r2"), self.heater)
+        self.assertEqual((first["state"], first["reason"], first["replayed"]), (REFUSED, "control_not_approved", False))
+        self.assertTrue(CommandRequest.objects.filter(scope=f"ui:{self.admin.pk}", request_id="r2").exists())
+        approve(self.heater, self.admin)  # a fresh check would now accept it
+        again = results.to_dict(self.submit(request_id="r2"), self.heater)
+        self.assertEqual((again["state"], again["reason"], again["command_id"], again["request_id"], again["replayed"]),
+                         (REFUSED, "control_not_approved", first["command_id"], "r2", True))
+        self.assertEqual(Command.objects.count(), 1)
+        self.assertFalse(Intent.objects.exists())
+
+    def test_a_reused_id_and_an_unscoped_command_are_never_marked_replayed(self):
+        self.submit(request_id="r3")
+        reused = results.to_dict(self.submit("mode", "eco", request_id="r3"), self.heater)
+        self.assertEqual((reused["reason"], reused["replayed"]), ("request_id_reused", False))
+        plain = results.to_dict(self.submit("mode", "eco"), self.heater)
+        self.assertNotIn("replayed", plain)
+        self.assertNotIn("request_id", plain)
 
 
 class RateTests(ControlBase):

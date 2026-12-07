@@ -224,6 +224,10 @@ def to_dict(cmd, appliance=None, device="water heater", now=None):
         "final": state in ap.FINAL_STATES,
         "icon": words.icon, "words": words.words, "tone": words.tone, "detail": words.detail,
     }
+    if getattr(cmd, "request_id", None):
+        # S2: the caller's request id, and whether this is the recorded outcome of it (a replay) rather than
+        # a fresh decision. The SDK settles a retry after a maybe-sent attempt only on replayed + same id.
+        out.update(request_id=cmd.request_id, replayed=getattr(cmd, "replayed", False) is True)
     if getattr(cmd, "control", None):
         out.update(control=cmd.control, value=cmd.value, value_observed=cmd.value_observed,
                    who=cmd.label or "", via=cmd.via,

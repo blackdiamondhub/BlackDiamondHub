@@ -108,12 +108,15 @@ def accept(appliance, control, value, *, user=None, principal_class=ADMIN, via="
     for _try in range(2):
         try:
             with transaction.atomic():
-                return _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadline,
-                                      user=user, principal_class=principal_class, via=via, origin=origin,
-                                      request_id=request_id, scope=scope, force=force, label=label,
-                                      install_id=install_id, app_id=app_id, confirmation_id=confirmation_id,
-                                      ticket_hash=ticket_hash, correlation_id=correlation_id,
-                                      override_how=override_how, now=now)
+                cmd = _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadline,
+                                     user=user, principal_class=principal_class, via=via, origin=origin,
+                                     request_id=request_id, scope=scope, force=force, label=label,
+                                     install_id=install_id, app_id=app_id, confirmation_id=confirmation_id,
+                                     ticket_hash=ticket_hash, correlation_id=correlation_id,
+                                     override_how=override_how, now=now)
+            if scope and request_id:
+                cmd.request_id = request_id  # echoed in the result (results.to_dict)
+            return cmd
         except IntegrityError:
             if not (scope and request_id) or _try:
                 raise
@@ -130,7 +133,13 @@ def _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadli
     if scope and request_id:
         req = CommandRequest.objects.filter(scope=scope, request_id=request_id).select_related("command").first()
         if req is not None and req.expires > now:
-            return req.command if req.payload_digest == digest else _Reused()
+            if req.payload_digest != digest:
+                return _Reused()
+            # The recorded outcome, accepted or refused, marked as the replay of this request id: the SDK
+            # client settles a retry after a maybe-sent attempt only on this marker (0.66 client.command).
+            cmd = req.command
+            cmd.replayed = True
+            return cmd
         if req is not None:
             req.delete()
     gen, ep = epoch.share(appliance.pk)
@@ -166,6 +175,7 @@ def _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadli
         cmd.state, cmd.reason, cmd.settled_at = REFUSED, policy.first(reasons), now
     cmd.save(force_insert=True)
     if scope and request_id:
+        # Refused commands are recorded too, so a retry gets the original refusal back, not a fresh check.
         CommandRequest.objects.create(scope=scope, request_id=request_id, payload_digest=digest, command=cmd,
                                       expires=now + REQUEST_FOR)
     if cmd.state == ACCEPTED:

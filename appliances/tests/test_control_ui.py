@@ -203,6 +203,13 @@ class SendViewTests(UIBase):
         self.assertEqual(r.json()["command"]["reason"], "request_id_reused")
         self.assertEqual(Command.objects.filter(state=ACCEPTED).count(), 1)
 
+    def test_a_replay_through_the_view_is_marked(self):
+        body = {"control": "mode", "value": "electric", "request_id": "rv"}
+        first, again = (self.post("appliances_controls_send", body).json()["command"] for _ in range(2))
+        self.assertEqual((first["request_id"], first["replayed"]), ("rv", False))
+        self.assertEqual((again["request_id"], again["replayed"], again["command_id"]),
+                         ("rv", True, first["command_id"]))
+
     def test_bad_bodies_are_400_and_accept_nothing(self):
         url = reverse("appliances_controls_send", args=["heater"])
         for body in ("not json", json.dumps([1]), json.dumps({"value": 1}),
