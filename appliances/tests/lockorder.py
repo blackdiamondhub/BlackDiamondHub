@@ -7,7 +7,7 @@ the test that ran it, wherever that test lives."""
 import itertools
 import re
 import threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from unittest import mock
 
 from django.db import connection, transaction
@@ -43,6 +43,13 @@ CHILDREN = {"appliances_mapping", "appliances_incident", "appliances_delivery"}
 TOP = [t for t in ORDER if t not in CHILDREN]
 
 
+def _raw_cursor(context):
+    """The backend's own cursor, past the execute wrappers (so this recorder isn't re-entered), still
+    taking ``%s`` params on every backend. Closed with ``closing``: sqlite3's cursor is no context
+    manager (#543)."""
+    return closing(context["connection"].create_cursor())
+
+
 def _set_param(set_clause, column):
     """The index (among the SET clause's params) of ``"column" = %s``, or None."""
     m = re.search(rf'"{column}" = %s', set_clause)
@@ -69,7 +76,7 @@ class LockRecorder:
         by the database's own transaction id: a decorator's Atomic object is reused across calls."""
         if not context["connection"].atomic_blocks:
             return None
-        with context["connection"].connection.cursor() as raw:
+        with _raw_cursor(context) as raw:
             raw.execute("SELECT txid_current()")
             return (self.op, raw.fetchone()[0])
 
@@ -110,7 +117,7 @@ class LockRecorder:
             if i is None or params[i] is None:
                 continue  # not set, or set to NULL: no lock on a parent
             if by_pk:  # unchanged keys aren't checked again
-                with context["connection"].connection.cursor() as raw:
+                with _raw_cursor(context) as raw:
                     raw.execute(f'SELECT "{col}" FROM "{table}" WHERE id = %s', [params[-1]])
                     row = raw.fetchone()
                 if row is not None and row[0] == params[i]:
@@ -141,7 +148,7 @@ class LockRecorder:
             if m and m.group(1) in ORDER:
                 # The database's own transaction id: a decorator's Atomic object is reused across calls.
                 table = m.group(1)
-                with context["connection"].connection.cursor() as raw:
+                with _raw_cursor(context) as raw:
                     # The rows it locked (already ours, so this can't wait), in the order it locked them.
                     # Its pks, whatever it selects (.exists() selects a constant, values_list() a column).
                     head = re.match(r'^\s*SELECT .*? FROM ', sql, re.S).group(0)
