@@ -100,8 +100,6 @@ class Command(BaseCommand):
             # control grants bumps what it could command (services.bump_grants), in one transaction.
             from django.db import transaction
 
-            from broker import services
-
             with transaction.atomic():
                 services.bump_grants(install.pk, None, install.granted_permissions)
                 install.save(update_fields=[
@@ -125,7 +123,6 @@ class Command(BaseCommand):
         connector (or are removed), then the record goes."""
         from appliances import bindings, remove
         from appliances.models import Binding
-        from broker import services
 
         app_id = install.app_id
         with leases.held(app_id, "uninstall"):
