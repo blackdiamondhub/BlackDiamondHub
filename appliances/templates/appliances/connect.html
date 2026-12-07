@@ -78,7 +78,7 @@
         {% csrf_token %}
         <input type="hidden" name="to" value="{{ target.app_id }}">
         <input type="hidden" name="token" value="{{ token }}">
-        <button type="submit" class="hst-btn" id="ap-cn-go"{% if not compare or error %} disabled{% endif %}>{% if compare and not compare.kept %}Connect and review mapping{% else %}Connect to {{ target_name|default:"a connector" }}{% endif %}</button>
+        <button type="submit" class="hst-btn wrap" id="ap-cn-go"{% if not compare or error %} disabled{% endif %}>{% if compare and not compare.kept %}Connect and review mapping{% else %}Connect to {{ target_name|default:"a connector" }}{% endif %}</button>
         <a class="hst-btn ghost" href="{{ back }}">Cancel</a>
     </form>
 </div>
