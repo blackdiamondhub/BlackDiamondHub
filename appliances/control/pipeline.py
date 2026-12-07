@@ -172,6 +172,10 @@ def _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadli
             # The recorded outcome, accepted or refused, marked as the replay of this request id: the SDK
             # client settles a retry after a maybe-sent attempt only on this marker (0.66 client.command).
             cmd = req.command
+            if gate is not None and cmd.install_gen != gate.install.auth[0]:
+                # r1 M5: another token generation of the install (a reinstall, a rotation) reuses the id:
+                # deduped, but the earlier generation's result is not its to see.
+                return _Reused(now=now)
             cmd.replayed = True
             return cmd
         if req is not None:
@@ -216,6 +220,7 @@ def _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadli
             reasons.append("cap_reached")
     if reasons:
         cmd.state, cmd.reason, cmd.settled_at = REFUSED, policy.first(reasons), now
+        cmd.principal_ref = ""  # r1 M6: settled at once, so nothing needs the session again
     cmd.save(force_insert=True)
     if scope and request_id:
         # Refused commands are recorded too, so a retry gets the original refusal back, not a fresh check.
@@ -476,6 +481,9 @@ def sweep(now=None):
                 _refuse(pk, "deadline", now)
     observe.expire(now)
     CommandRequest.objects.filter(expires__lt=now).delete()  # keyed by request, no appliance rows
+    from broker.models import TicketUse
+
+    TicketUse.objects.filter(expires__lt=now).delete()  # its ticket expired before: it can't come back
     prune(now)
     sweep_orphans()
 

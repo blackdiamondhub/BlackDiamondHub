@@ -25,7 +25,7 @@ from selenium.webdriver.support.ui import WebDriverWait
 
 from appliances.control.common import GUEST, OBSERVED
 from appliances.models import Command
-from broker import tickets
+from broker import catalog, tickets
 from broker.models import AppInstall
 from broker.tests.base import make_install, manifest, reset_broker, supervisor_runs_installs
 from broker.tests.test_supervisor import catalog_data, version
@@ -84,7 +84,7 @@ def serve(body):
 
 class ConsumerRig(ControlsRig):
     def consumer(self, app_id="dash", perms=(READ, HISTORY, CONTROL), granted=None, **kw):
-        name = {"board": "Lodge Board"}.get(app_id, "Dashboard")
+        name = {"board": "Lodge Status"}.get(app_id, "Lodge Board")
         m = manifest(id=app_id, name=name, permissions=list(perms), tiles=[{
             "title": name, "url": f"/{app_id}/", "url_name": f"{app_id}:index", "icon": "", "section": "lodge",
             "subtitle": "", "order": 5, "modes": ["admin"]}])
@@ -107,14 +107,55 @@ class ConsumerRig(ControlsRig):
             p.start()
             self.addCleanup(p.stop)
 
-    def store_entry(self, app_id="dash", perms=(READ, HISTORY, CONTROL)):
+    def store_entry(self, app_id="dash", perms=(READ, HISTORY, CONTROL), publisher=None):
+        """The catalog's entry for ``app_id``; ``publisher`` names who it comes from (None: unknown,
+        which the sheet treats as third-party)."""
         entry = version(permissions=list(perms))
+        if publisher is not None:
+            entry = catalog.Admitted(entry)
+            entry.publisher = publisher
         data = catalog_data(entry, app_id=app_id)
-        data["apps"][app_id]["name"] = "Dashboard"
+        data["apps"][app_id]["name"] = "Lodge Board"
         self.quiet_settings(data)
         p = mock.patch("broker.services._entry", return_value=entry)
         p.start()
         self.addCleanup(p.stop)
+
+    def first_party(self):
+        """``consumer()`` kwargs for an app from the hub's verified publisher, on its admitted build."""
+        from django.conf import settings
+
+        from .test_control import IMAGE
+
+        return dict(publisher=settings.FIRST_PARTY_PUBLISHERS[0], manifest_image=IMAGE, admitted_image=IMAGE,
+                    manifest_fetched_at=timezone.now())
+
+    def marker(self):
+        """The third-party marker's geometry on the Control appliances row, or None."""
+        return self.browser.execute_script("""
+            const m = document.querySelector('.ap-3p'); if (!m) return null;
+            const row = m.closest('.ap-perm'), lbl = m.closest('.lbl'), i = m.querySelector('i');
+            const span = m.querySelector('span'), box = row.querySelector('.hst-tog');
+            const rg = document.createRange(); rg.selectNodeContents(span);
+            const lines = [...rg.getClientRects()], cs = getComputedStyle(m);
+            const prev = m.previousElementSibling.getBoundingClientRect(), L = lbl.getBoundingClientRect();
+            const sw = box ? box.getBoundingClientRect() : null;
+            return {title: row.querySelector('b').textContent.trim(), text: m.textContent.trim(),
+                    count: document.querySelectorAll('.ap-3p').length, last: !m.nextElementSibling,
+                    after: m.previousElementSibling.textContent.trim(),
+                    icon: i.className, hidden: i.getAttribute('aria-hidden'), color: cs.color,
+                    iconColor: getComputedStyle(i).color, fontSize: cs.fontSize,
+                    detailSize: getComputedStyle(m.previousElementSibling).fontSize,
+                    gapAbove: m.getBoundingClientRect().top - prev.bottom,
+                    iconGap: span.getBoundingClientRect().left - i.getBoundingClientRect().right,
+                    lines: new Set(lines.map(r => Math.round(r.top))).size, lefts: lines.map(r => Math.round(r.left)),
+                    textLeft: Math.round(span.getBoundingClientRect().left),
+                    iconRight: i.getBoundingClientRect().right,
+                    iconTop: i.getBoundingClientRect().top, firstLineTop: lines[0].top,
+                    firstLineBottom: lines[0].bottom,
+                    ellipsis: getComputedStyle(span).textOverflow,
+                    switchIn: sw ? sw.right <= innerWidth + 0.5 && sw.left >= L.right - 0.5 : null,
+                    switchCentre: sw ? Math.abs((sw.top + sw.bottom) / 2 - (L.top + L.bottom) / 2) : null};""")
 
     def rows(self):
         return self.browser.execute_script("""
@@ -213,6 +254,8 @@ class PermRowsFlowTests(ConsumerRig, SeleniumTestCase):
                 self.browser.get(self.live_server_url + reverse("hub_settings_store_app", args=["dash"]))
                 WebDriverWait(self.browser, 15).until(EC.presence_of_element_located((By.CSS_SELECTOR, ".ap-perm")))
                 rows = {r["title"]: r for r in self.rows()}
+                self.assertEqual([r["title"] for r in self.rows() if r["title"] != "Show to guests"],
+                                 ["See appliances", "See appliance history", "Control appliances"])  # as on Manage
                 self.assertEqual(rows["See appliances"]["box"], {"checked": True, "disabled": False})
                 self.assertIn("Water heater", rows["See appliances"]["text"])
                 self.assertIn("fa-plug", rows["See appliances"]["icon"])
@@ -227,14 +270,91 @@ class PermRowsFlowTests(ConsumerRig, SeleniumTestCase):
                     for raw in ("water_heater", "appliances.", "owner", "off by default"):
                         self.assertNotIn(raw, r["text"], r)
 
+    def assertMarker(self, width):
+        m = self.marker()
+        self.assertIsNotNone(m, width)
+        self.assertEqual((m["title"], m["text"], m["count"], m["last"]),
+                         ("Control appliances", "Third-party app, not one of the hub's own.", 1, True))
+        self.assertIn("Allow control in Settings → Connectors.", m["after"])
+        self.assertIn("fa-circle-info", m["icon"])
+        self.assertEqual(m["hidden"], "true")
+        self.assertEqual((m["color"], m["iconColor"]), ("rgb(124, 196, 255)", "rgb(124, 196, 255)"))  # --acc2
+        self.assertEqual(m["fontSize"], m["detailSize"])
+        self.assertAlmostEqual(m["gapAbove"], 4, delta=1)
+        self.assertAlmostEqual(m["iconGap"], 6, delta=1)
+        self.assertNotEqual(m["ellipsis"], "ellipsis")
+        self.assertTrue(m["switchIn"], (width, m))
+        self.assertLessEqual(m["switchCentre"], 2, (width, m))
+        if width >= 1280:
+            self.assertEqual(m["lines"], 1, (width, m))
+        else:  # hanging indent: every line starts under the text, the icon on the first line
+            self.assertTrue(all(left >= m["textLeft"] - 1 for left in m["lefts"]), m)
+            self.assertGreater(m["textLeft"], m["iconRight"])
+            self.assertLess(m["iconTop"], m["firstLineBottom"])
+        return m
+
+    def open(self, url, width):
+        self.phone(width == 390)
+        if width != 390:
+            self.browser.set_window_size(width, 1000)
+        self.browser.get(self.live_server_url + url)
+        WebDriverWait(self.browser, 15).until(EC.presence_of_element_located((By.CSS_SELECTOR, ".ap-perm")))
+        self.js("document.querySelectorAll('details').forEach(d => d.open = true);")
+
+    def summary(self):
+        return self.js("return [...document.querySelectorAll('details summary')]"
+                       ".map(s => s.textContent).find(t => t.includes('Permissions')) || ''")
+
+    def test_a_third_party_app_is_marked_on_install_and_manage(self):
+        self.store_entry()  # no verified publisher
+        for width in WIDTHS:
+            with self.subTest("install", width=width):
+                self.open(reverse("hub_settings_store_app", args=["dash"]), width)
+                self.assertMarker(width)
+                rows = {r["title"]: r for r in self.rows()}
+                self.assertEqual(rows["Control appliances"]["box"], {"checked": False, "disabled": False})
+                self.assertNotIn("acme", self.js("return document.body.innerText"))
+                self.phone(False)
+        app = self.consumer(granted=(READ, HISTORY), publisher="acme")
+        url = reverse("hub_settings_app_manage", args=["dash"])
+        for width in WIDTHS:
+            with self.subTest("manage off", width=width):
+                self.open(url, width)
+                self.assertMarker(width)
+                self.assertNotIn("Third-party app", self.summary())  # control isn't granted
+                self.assertNotIn("acme", self.js("return document.body.innerText"))
+                self.phone(False)
+        AppInstall.objects.filter(pk=app.pk).update(granted_permissions=[READ, HISTORY, CONTROL])
+        self.open(url, 1920)
+        self.assertMarker(1920)
+        self.assertIn("See appliances · See appliance history · Control appliances · Third-party app",
+                      self.summary())
+        self.assertFalse(self.js("return !!document.querySelector('details summary .fa-circle-info')"))
+
+    def test_a_first_party_app_has_no_marker(self):
+        from django.conf import settings
+
+        self.store_entry(publisher=settings.FIRST_PARTY_PUBLISHERS[0])
+        self.open(reverse("hub_settings_store_app", args=["dash"]), 1920)
+        self.assertIsNone(self.marker())
+        self.consumer(**self.first_party())
+        self.open(reverse("hub_settings_app_manage", args=["dash"]), 1920)
+        self.assertIsNone(self.marker())
+        self.assertNotIn("Third-party", self.js("return document.body.innerText"))
+
     def test_manage_shows_control_on_once_granted_and_the_own_row_has_no_switch(self):
         self.quiet_settings()
-        self.consumer(granted=(READ, HISTORY, CONTROL))
+        self.consumer(perms=(CONTROL, HISTORY, READ), granted=(READ, HISTORY, CONTROL))
         self.browser.set_window_size(1280, 1000)
         self.browser.get(self.live_server_url + reverse("hub_settings_app_manage", args=["dash"]))
         WebDriverWait(self.browser, 15).until(EC.presence_of_element_located((By.CSS_SELECTOR, ".ap-perm")))
         rows = {r["title"]: r for r in self.rows()}
         self.assertEqual(rows["Control appliances"]["box"], {"checked": True, "disabled": False})
+        self.assertEqual([r["title"] for r in self.rows()],
+                         ["See appliances", "See appliance history", "Control appliances"])
+        self.assertIn("See appliances · See appliance history · Control appliances",
+                      self.js("return [...document.querySelectorAll('details summary')]"
+                              ".map(s => s.textContent).find(t => t.includes('Permissions')) || ''"))
         self.browser.get(self.live_server_url + reverse("hub_settings_app_manage", args=[self.install.app_id]))
         WebDriverWait(self.browser, 15).until(EC.presence_of_element_located((By.CSS_SELECTOR, ".ap-perm")))
         own = [r for r in self.rows() if r["title"] == "Its own appliances"]
@@ -242,6 +362,27 @@ class PermRowsFlowTests(ConsumerRig, SeleniumTestCase):
         self.assertIsNone(own[0]["box"])
         self.assertIn("Reads and changes the appliances it connects.", own[0]["text"])
         self.assertNotIn("Turning a permission off may limit features.", self.browser.page_source)  # nothing to save
+        # Plain information: shown as is, with no Change to open (UX).
+        self.assertTrue(self.browser.find_element(By.ID, "ap-perms-info").is_displayed())
+        self.assertEqual(self.js("return [...document.querySelectorAll('summary, .hst-btn')]"
+                                 ".filter(e => /^Change$/.test(e.textContent.trim())).length"), 0)
+
+    def test_manage_save_sits_clear_of_its_note(self):
+        self.quiet_settings()
+        self.consumer(granted=(READ, HISTORY))
+        for width in (1920, 390):
+            with self.subTest(width=width):
+                self.phone(width == 390)
+                if width != 390:
+                    self.browser.set_window_size(width, 1000)
+                self.browser.get(self.live_server_url + reverse("hub_settings_app_manage", args=["dash"]))
+                WebDriverWait(self.browser, 15).until(EC.presence_of_element_located((By.CSS_SELECTOR, "[data-save]")))
+                gap = self.js("""document.querySelectorAll('details').forEach(d => d.open = true);
+                    const b = document.querySelector('[data-save]').getBoundingClientRect();
+                    const n = document.querySelector('.ap-save .ap-sub').getBoundingClientRect();
+                    return n.top >= b.bottom ? n.top - b.bottom : n.left - b.right;""")
+                self.assertGreaterEqual(gap, 14, width)  # Install's 16 px, never touching
+                self.phone(False)
 
 
 @tag("selenium")
@@ -258,9 +399,9 @@ class ConsumerShotsTests(ConsumerRig, SeleniumTestCase):
 
     OPEN = "document.querySelectorAll('details').forEach(function (d) { d.open = true; });"
 
-    def shoot(self, name, url, ready, expect, prep=OPEN):
+    def shoot(self, name, url, ready, expect, prep=OPEN, widths=WIDTHS):
         for night in (False, True):
-            for width in WIDTHS:
+            for width in widths:
                 phone = width == 390
                 if phone:
                     self.phone(True)
@@ -284,14 +425,16 @@ class ConsumerShotsTests(ConsumerRig, SeleniumTestCase):
                 self.phone(False)
 
     def test_install_sheet(self):
-        self.store_entry()
+        from django.conf import settings
+
+        self.store_entry(publisher=settings.FIRST_PARTY_PUBLISHERS[0])  # the marker has its own shots (P7–P9)
         self.shoot("P1-install", reverse("hub_settings_store_app", args=["dash"]), ".ap-perm",
                    ["See appliances", "See appliance history", "Control appliances",
                     "Each appliance also needs Allow control in Settings → Connectors."])
 
     def test_manage_control_off_and_on(self):
         self.quiet_settings()
-        app = self.consumer(granted=(READ, HISTORY))
+        app = self.consumer(granted=(READ, HISTORY), **self.first_party())
         url = reverse("hub_settings_app_manage", args=["dash"])
         self.shoot("P2-manage-control-off", url, ".ap-perm", ["Control appliances"])
         AppInstall.objects.filter(pk=app.pk).update(granted_permissions=[READ, HISTORY, CONTROL])
@@ -308,6 +451,31 @@ class ConsumerShotsTests(ConsumerRig, SeleniumTestCase):
         self.shoot("P5-own-binding", reverse("hub_settings_app_manage", args=[self.install.app_id]), ".ap-perm",
                    ["Its own appliances", "Reads and changes the appliances it connects."])
 
+    def test_third_party_marker(self):
+        tick = ("document.querySelectorAll('.ap-perm input[type=checkbox]').forEach(function (b) {"
+                " if (b.value.indexOf('appliances.control') === 0) b.checked = true; });")
+        want = ["Control appliances", "Third-party app, not one of the hub's own."]
+        self.store_entry()
+        install = reverse("hub_settings_store_app", args=["dash"])
+        self.shoot("P7-third-party-install-off", install, ".ap-3p", want)
+        self.shoot("P7-third-party-install-on", install, ".ap-3p", want, prep=self.OPEN + tick)
+        app = self.consumer(granted=(READ, HISTORY), publisher="acme")
+        manage = reverse("hub_settings_app_manage", args=["dash"])
+        self.shoot("P8-third-party-manage-off", manage, ".ap-3p", want)
+        AppInstall.objects.filter(pk=app.pk).update(granted_permissions=[READ, HISTORY, CONTROL])
+        self.shoot("P8-third-party-manage-on", manage, ".ap-3p", [*want, "Control appliances · Third-party app"])
+
+    def test_first_party_has_no_marker(self):
+        from django.conf import settings
+
+        self.store_entry(publisher=settings.FIRST_PARTY_PUBLISHERS[0])
+        self.shoot("P9-first-party-install", reverse("hub_settings_store_app", args=["dash"]), ".ap-perm",
+                   ["Control appliances"], widths=(1920,))
+        self.consumer(**self.first_party())
+        self.shoot("P9-first-party-manage", reverse("hub_settings_app_manage", args=["dash"]), ".ap-perm",
+                   ["Control appliances"], widths=(1920,))
+        self.assertNotIn("Third-party", self.js("return document.body.innerText"))
+
     def test_changes_who(self):
         dash = self.consumer()
         rows = [("mode", "high_demand", "admin", "Stefan"), ("setpoint", 52.0, GUEST, ""),
@@ -316,7 +484,9 @@ class ConsumerShotsTests(ConsumerRig, SeleniumTestCase):
             c = self.submit(control, value, label=label, install_id=dash.pk, app_id="dash", via="page")
             Command.objects.filter(pk=c.pk).update(
                 state=OBSERVED, value_observed=value, observed_at=timezone.now(), settled_at=timezone.now(),
-                principal_class=cls, app_name="Dashboard", issued_at=timezone.now() - timedelta(minutes=5 * i + 1))
+                principal_class=cls, app_name="Lodge Board", issued_at=timezone.now() - timedelta(minutes=5 * i + 1))
+        # The heater now reads what the newest changes set, so each result box matches its control (UX).
+        self.values(mode="high_demand", setpoint=52.0, vacation=True)
         self.shoot("P6-changes-who", reverse("appliances"), ".apc-chg",
-                   ["Stefan via Dashboard", "Guest via Dashboard", "Someone via Dashboard"],
+                   ["Stefan via Lodge Board", "Guest via Lodge Board", "Someone via Lodge Board"],
 )

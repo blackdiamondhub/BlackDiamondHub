@@ -119,6 +119,19 @@ OWN_APPLIANCES = {"icon": "fa-plug", "title": "Its own appliances",
                   "detail": "Reads and changes the appliances it connects. "
                             "Changes need Allow control in Settings → Connectors."}
 UNKNOWN_APPLIANCE = "This hub doesn't know this kind of appliance, so it can't be turned on."
+#: On a third-party app's Control appliances row (never its publisher's name: the app declares that).
+THIRD_PARTY = "Third-party app, not one of the hub's own."
+THIRD_PARTY_SHORT = "Third-party app"
+
+
+def _third_party(record=None, entry=None):
+    """Whether the app isn't from the hub's verified first-party publisher (a missing or unverifiable
+    publisher counts as third-party): an installed ``record`` as admitted, else a catalog ``entry``."""
+    from appliances.control import policy
+
+    if record is not None:
+        return not policy.first_party(record)
+    return (catalog.publisher_of(entry) or "") not in tuple(getattr(settings, "FIRST_PARTY_PUBLISHERS", ()))
 
 
 def _appliance_perm(permission):
@@ -181,17 +194,40 @@ def _reads_of(record=None, entry=None):
     return out
 
 
-def _perm_rows(permissions, reads, on=None):
+APPLIANCE_ORDER = {"read": 0, "history": 1, "control": 2}  # riskiest last, on every screen
+
+
+def _in_order(permissions):
+    """``permissions`` with the appliance grants kept together where the first one is, as See,
+    See history, then Control; everything else keeps its place."""
+    permissions = list(permissions)
+    ops = [_appliance_perm(p) for p in permissions]
+    first = next((i for i, op in enumerate(ops) if op is not None), None)
+    return [p for _, p in sorted(
+        enumerate(permissions),
+        key=lambda ip: (first, APPLIANCE_ORDER.get(ops[ip[0]][0], 3), ip[0]) if ops[ip[0]] is not None
+        else (ip[0], -1, ip[0]))]
+
+
+def _perm_rows(permissions, reads, on=None, third_party=False):
     """Permission rows for the install and update screens: personal reads and
-    reads this hub can't grant start off."""
+    reads this hub can't grant start off. ``third_party``: the app isn't from the hub's verified
+    publisher, so its Control appliances row says so (information only; nothing else changes)."""
     rows = []
-    for p in permissions:
+    for p in _in_order(permissions):
         d = describe(p, reads)
-        if d.get("info") and any(r.get("info") and r["title"] == d["title"] for r in rows):
-            continue  # one own-appliances row for report and register
+        if third_party and d.get("control") and _appliance_perm(p) is not None:
+            d = {**d, "third_party": THIRD_PARTY}
         default = d.get("grantable", True) and not d.get("personal") and not d.get("control")
         checked = on(p) if on else default
-        rows.append({"value": p, "on": checked and d.get("grantable", True), **d})
+        merged = next((r for r in rows if d.get("info") and r.get("info") and r["title"] == d["title"]), None)
+        if merged is not None:
+            # One own-appliances row for report and register, but each is still submitted (r1 M8).
+            if checked and p not in merged["values"]:
+                merged["values"].append(p)
+            continue
+        on_ = checked and d.get("grantable", True)
+        rows.append({"value": p, "on": on_, **d, "values": [p] if on_ else []})
     return rows
 
 
@@ -213,21 +249,25 @@ def _readers_of_provider(app_id):
     return out
 
 
-def _short(permissions, ha_count=None):
+def _short(permissions, ha_count=None, third_party=False):
     """One line summarising granted permissions; limited Home Assistant
-    control as "Controls 47 things in Home Assistant" (``ha_count``)."""
+    control as "Controls 47 things in Home Assistant" (``ha_count``). ``third_party``: "Third-party app"
+    follows Control appliances."""
     seen = []
-    for p in permissions:
+    for p in _in_order(permissions):
         d = describe(p)
         if p.startswith("ha.call:") and d["title"] == "Control Home Assistant":
             text = ("Controls nothing in Home Assistant yet" if ha_count == 0
                     else f"Controls {ha_count} thing{'s' if ha_count != 1 else ''} in Home Assistant"
                     if ha_count is not None else "Controls things in Home Assistant")
         else:
-            # An info row (a connector's own appliances) is its title alone; its long line is on the sheet.
-            text = d["title"] + (f" ({d['detail']})" if d.get("detail") and not d.get("info") else "")
+            # Appliance rows (and the own-appliances info row) by title alone; their details are on the sheet.
+            bare = d.get("info") or _appliance_perm(p) is not None
+            text = d["title"] + (f" ({d['detail']})" if d.get("detail") and not bare else "")
         if text not in seen:
             seen.append(text)
+            if third_party and d.get("control") and _appliance_perm(p) is not None:
+                seen.append(THIRD_PARTY_SHORT)
     return " · ".join(seen) or "None"
 
 
@@ -633,7 +673,7 @@ def store_app(request, app_id):
                    version=entry["version"], beta=catalog.is_beta(entry),
                    changelog=entry.get("changelog") or "", refusal=refusal, refusal_kind=refusal_kind, ha=ha_lines,
                    perms=_perm_rows([p for p in want["permissions"] if not _scoped_call(p)],
-                                    _reads_of(entry=entry)),
+                                    _reads_of(entry=entry), third_party=_third_party(entry=entry)),
                    readers=_readers_of_provider(app_id),
                    network=NETWORK_INFO.get(want["network"]), lan=want["network"] == "lan",
                    companions=want["companions"], fits=_fits(entry), no_room=NO_ROOM,
@@ -743,6 +783,7 @@ def manage(request, app_id):
     note_bad = bool(note and build and (job.get("info") or {}).get("outcome") == "failed")
     ha_card = _ha_card(record, row)
     on_card = {p for p in record.requested_permissions or () if _scoped_call(p)}
+    third_party = _third_party(record=record)
     return _render(request, "hub_settings/app_manage.html", "apps", app=row, record=record, ha_card=ha_card,
                    appliances=[a.name for a in bindings.bound_to(record).order_by("name")],
                    uninstall=_uninstall_fields(record), publisher_note=_publisher_note(record),
@@ -751,13 +792,13 @@ def manage(request, app_id):
                           else ""),
                    logs=logs, settings_url=settings_url,
                    perms=(rows := _perm_rows([p for p in record.requested_permissions or () if p not in on_card],
-                                             reads, on=lambda p: p in granted)),
+                                             reads, on=lambda p: p in granted, third_party=third_party)),
                    # Save only when a row has a switch (a connector's own-appliances row is information).
                    perms_switch=any(not r.get("info") for r in rows),
                    granted=sorted(granted & set(record.requested_permissions or ())),
                    reads_lines=_reads_lines(record, granted), read_by=_read_by(record),
                    summary=_short([p for p in record.requested_permissions or () if p in granted],
-                                  ha_count=(ha_card or {}).get("count")),
+                                  ha_count=(ha_card or {}).get("count"), third_party=third_party),
                    network=NETWORK_INFO.get(record.approved_network),
                    changelog=_changelog(record, data),
                    sharing=_sharing(record), receives=_receives(record),
@@ -877,7 +918,7 @@ def _review(record, data, version=None):
     want = services.requested(entry)
     items = [{**row, "new": True, "read": _toggled(row["value"])}
              for row in _perm_rows([p for p in extra.get("permissions", ()) if not _scoped_call(p)],
-                                   _reads_of(record, entry))]
+                                   _reads_of(record, entry), third_party=_third_party(entry=entry))]
     ha = None
     if any(isinstance(p, str) and p.startswith("ha.call:") for p in want["permissions"]):
         from . import ha_access

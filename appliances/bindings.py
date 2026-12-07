@@ -228,7 +228,7 @@ def auth_ok(binding_pk, auth, build=True):
     return install_id is not None and still_current(install_id, auth, build)
 
 
-def lock_identity(install_pk):
+def lock_identity(install_pk, extra=()):
     """Before a change of install ``install_pk``'s approved identity (in a transaction): lock its row, then
     the appliances it reads, then their active bindings, each in pk order (the one lock order: install →
     appliance → binding), so no commit that checked the old identity under those locks (:func:`served_ok`,
@@ -242,7 +242,8 @@ def lock_identity(install_pk):
     **commandable set** (its own bound appliances and the ones its ``appliances.control:`` grants cover),
     and their epochs are **bumped** before the bindings are locked: a command an app submitted under the
     old identity (a token rotated away, a reinstall, an uninstall) is refused ``authority_changed`` at its
-    final check, even with its permissions unchanged."""
+    final check, even with its permissions unchanged. ``extra``: more appliance pks to lock and bump with
+    them, in the same pk order (a writer that goes on to widen its grants: the new cover)."""
     from broker import fence
     from broker.models import AppInstall
 
@@ -250,7 +251,7 @@ def lock_identity(install_pk):
 
     fence.install(install_pk)
     row = AppInstall.objects.select_for_update().filter(pk=install_pk).first()
-    pks = access.commandable(install_pk, access.perms(row) if row is not None else ())
+    pks = access.commandable(install_pk, access.perms(row) if row is not None else ()) | set(extra)
     locked = list(Appliance.objects.select_for_update(of=("self",)).filter(pk__in=pks)
                   .order_by("pk").values_list("pk", flat=True))
     epoch.bump(*locked)

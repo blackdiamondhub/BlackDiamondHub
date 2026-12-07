@@ -96,12 +96,20 @@ class Command(BaseCommand):
         if install.pk is None:
             install.save()  # draws a fresh generation (AppInstall.save)
         else:
-            # Only what this command sets: never the manifest another process wrote. A change of its
-            # control grants bumps what it could command (services.bump_grants), in one transaction.
+            # Only what this command sets: never the manifest another process wrote. Any change here (a
+            # grant, a request, a disable) may narrow what it could command: under the identity lock, its
+            # commandable set and the new grants' cover are bumped first, in the Settings writers' order
+            # (the guest list, then the install: plan §2), so a command accepted before is refused at its
+            # final check (r1 H3).
             from django.db import transaction
 
+            from appliances import bindings
+            from appliances.control import access
+            from hub import guest_access
+
             with transaction.atomic():
-                services.bump_grants(install.pk, None, install.granted_permissions)
+                guest_access.lock_list(by="cli")
+                bindings.lock_identity(install.pk, extra=access.cover(access.perms(install)))
                 install.save(update_fields=[
                     "upstream", "version", "requested_permissions", "granted_permissions", "ha_held",
                     "enabled", "updated"])
@@ -122,7 +130,6 @@ class Command(BaseCommand):
         """Like an uninstall (without the container): under the app's lease, its appliances lose their
         connector (or are removed), then the record goes."""
         from appliances import bindings, remove
-        from appliances.models import Binding
 
         app_id = install.app_id
         with leases.held(app_id, "uninstall"):
@@ -142,9 +149,9 @@ class Command(BaseCommand):
             with bindings.history_fence(keys), leases.fence():
                 install = AppInstall.objects.filter(pk=install.pk).first()
                 if install is not None:
-                    bindings.unbind_all(install, Binding.UNINSTALL)
-                    bindings.release(install)
-                    install.delete()
+                    # As an uninstall's: under the identity lock (its commandable set bumped first, r1 H3)
+                    # in the Settings writers' order, then its connections, guest entry and row go.
+                    services.finish_local_uninstall(install)
             # The record is gone (this command has no container to delete): the prepared removals may
             # delete history now.
             remove.confirm(marked)

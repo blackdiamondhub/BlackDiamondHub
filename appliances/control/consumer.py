@@ -130,9 +130,13 @@ def history(install, payload):
         raise _invalid(f"step must be at least {MIN_STEP} seconds")
     from appliance_history import store
 
+    start = datetime.fromtimestamp(since, tz=dt_tz.utc)
+    end = datetime.fromtimestamp(until, tz=dt_tz.utc)
     try:
-        rows = store.series_values(a.key, sensor, datetime.fromtimestamp(since, tz=dt_tz.utc),
-                                   datetime.fromtimestamp(until, tz=dt_tz.utc) + timedelta(microseconds=1))
+        rows = store.series_values(a.key, sensor, start, end)
+        # ``until`` is inclusive: the store's range isn't, and takes at most MAX_OBS_RANGE, so the last
+        # instant is asked on its own (r1 M9: an exact 31-day range is answered, not refused).
+        rows = list(rows) + list(store.series_values(a.key, sensor, end, end + timedelta(microseconds=1)))
     except Exception:  # noqa: BLE001 - the history database didn't answer
         raise _err("unavailable", "history isn't available now") from None
     points = [[at.timestamp(), v] for at, v in rows]
@@ -194,9 +198,25 @@ class ConsumerGone(Exception):
 
 
 def _consumer_ok(row, install):
+    """The caller's install row (locked) still exists, is enabled and still accepts the token it signed
+    with (else ``ConsumerGone``: an error, as for any unknown token)."""
     from broker import tokens
 
     return (row is not None and row["enabled"] and tokens.still_current(install.pk, install.auth, build=False))
+
+
+def _caller_ok(row, generation):
+    """r1 H3: under the caller's install lock, the caller may submit a command now: it signed with its
+    CURRENT generation's token (not the previous one a pending rotation still accepts) and that generation
+    was minted for the build admitted for it now. Who publishes the caller doesn't matter: the admin's
+    Control appliances grant is the gate (a third-party caller is only marked on the permission row)."""
+    from broker import tokens
+    from broker.models import AppInstall
+
+    if row is None or not row["enabled"] or not generation or generation != row["generation"]:
+        return False
+    obj = AppInstall.objects.filter(pk=row["pk"]).first()
+    return obj is not None and tokens.minted_for(obj, generation)
 
 
 def _shim(row):
@@ -217,48 +237,53 @@ class _Gate:
         self.shares = None
         self.target_pk = None
         self.moved = False
+        self.caller = False
 
     def before(self, appliance):
-        """Locks before the appliance's (plan §2): for a guest ticket the guest list FOR SHARE, then the
-        caller's and the target connector's installs FOR SHARE in pk order; else the caller's install."""
-        pks = {self.install.pk}
-        if self.guest:
-            from hub import guest_access
+        """Locks before the appliance's (plan §2), for every command (r1 H3/H4): the guest list FOR SHARE
+        (whoever the ticket names, the caller's view may be capped by it), then the caller's and the
+        target connector's installs FOR SHARE in pk order."""
+        from hub import guest_access
 
-            self.shares = guest_access.share_row_for_share()
-            self.target_pk = access.connector_of(appliance.pk)[0]
-            pks.add(self.target_pk)
-        self.rows = access.lock_installs(pks)
-        if not _consumer_ok(self.rows.get(self.install.pk), self.install):
+        self.shares = guest_access.share_row_for_share()
+        self.target_pk = access.connector_of(appliance.pk)[0]
+        self.rows = access.lock_installs({self.install.pk, self.target_pk})
+        row = self.rows.get(self.install.pk)
+        if not _consumer_ok(row, self.install):
             raise ConsumerGone()
+        self.caller = _caller_ok(row, self.install.auth[0])
 
     def check(self, appliance, value, now):
-        """After the replay lookup and the epoch share: the ticket and its principal, the grant, the spend.
-        A reason returned is refused and not recorded."""
+        """After the replay lookup and the epoch share: the ticket and its principal, the caller, the grant,
+        the spend. A reason returned is refused and not recorded."""
         from broker.models import TicketUse
-        from broker.tickets import TTL
 
         if self.why:
             return self.why
+        if now.timestamp() > self.claim.expires:
+            return "bad_ticket"  # r1 M6: it ran out while this waited for the locks
         try:
             self.until = principals.hold(self.claim.sk, self.claim.uid, self.claim.cls, now)
         except principals.Gone:
             return "bad_ticket"
-        if self.guest and self.target_pk != access.connector_of(appliance.pk)[0]:
+        if self.target_pk != access.connector_of(appliance.pk)[0]:
             # The appliance was rebound after its connector's install was locked (r5): once more from the top.
             if not self.restarted:
                 raise pipeline.Restart()
             self.moved = True
+            if not self.guest:
+                return "not_granted"
+        if not self.caller:
+            return "not_granted"  # r1 H3: not its current generation, minted for the build admitted now
         caller = _shim(self.rows[self.install.pk])
-        shares = self.shares if self.guest else access.shared_list()
-        if not access.visible(caller, access.CONTROL, appliance, shares=shares, control=self.control):
+        if not access.visible(caller, access.CONTROL, appliance, shares=self.shares, control=self.control):
             return "not_granted"
         if self.guest and not access.normal(appliance):
             return "not_granted"
         if TicketUse.objects.filter(pk=self.claim.tid_hash).exists():
             return "bad_ticket"  # spent already (its request id expired): the same answer as any bad ticket
         TicketUse.objects.create(tid_hash=self.claim.tid_hash, app_id=self.install.app_id,
-                                 expires=now + timedelta(seconds=TTL + 5))
+                                 expires=datetime.fromtimestamp(self.claim.expires + 5, tz=dt_tz.utc))
         return None
 
     def fields(self):
@@ -370,7 +395,12 @@ def command(install, payload):
 
 class FinalPrincipal:
     """The principal behind an app's command, re-checked in the final check under row locks held through
-    the handoff (plan §3, §6). ``before()`` takes the locks that come before the appliance's."""
+    the handoff (plan §3, §6). ``before()`` takes the locks that come before the appliance's.
+
+    r1 H3/H4: for every app command, not only a guest's, the calling app is re-checked too: its install
+    still enabled, at the generation the command was accepted under, minted for the build admitted now,
+    and still able to command the target, the guest cap applied from the locked guest list
+    (an admin ticket's command from an app that became usable by guests is capped as well)."""
 
     def __init__(self, cmd, views):
         self.cmd, self.views = cmd, views
@@ -389,27 +419,41 @@ class FinalPrincipal:
         return cls(cmd, views)
 
     def before(self):
-        if not self.guest:
-            return
         from hub import guest_access
 
         self.shares = guest_access.share_row_for_share()
         self.target_pk = access.connector_of(self.cmd.appliance_id)[0]
         self.rows = access.lock_installs({self.cmd.install_id, self.target_pk})
 
+    def _caller(self, cmd, appliance):
+        """Whether the calling app may still command ``appliance`` (read under the locks ``before`` took)."""
+        row = self.rows.get(cmd.install_id)
+        if row is None or row["generation"] != cmd.install_gen:
+            return False
+        if not _caller_ok(row, cmd.install_gen):
+            return False
+        return access.visible(_shim(row), access.CONTROL, appliance, shares=self.shares, control=cmd.control)
+
     def check(self, cmd, now):
-        """``(reason or None, principal_until)``."""
+        """``(reason or None, principal_until)``. The principal stands no later than the end captured at
+        accept (r1 M6: a session renewed since can't extend it)."""
         from . import policy
 
+        if cmd.principal_until is not None and now >= cmd.principal_until:
+            return "authority_changed", None
         sk = principals.unseal(cmd.principal_ref)
         try:
             until = principals.hold(sk, cmd.user_id, cmd.principal_class, now)
         except principals.Gone:
             return "authority_changed", None
-        if self.guest:
-            if self.target_pk is None or self.target_pk != access.connector_of(cmd.appliance_id)[0]:
-                return "not_shared", until
-            if not policy.guest_ok(self.rows.get(cmd.install_id), self.rows.get(self.target_pk), cmd.contract,
-                                   self.shares, self.views):
-                return "not_shared", until
+        if cmd.principal_until is not None and (until is None or until > cmd.principal_until):
+            until = cmd.principal_until
+        if self.target_pk is None or self.target_pk != access.connector_of(cmd.appliance_id)[0]:
+            return ("not_shared" if self.guest else "authority_changed"), until
+        if self.guest and not policy.guest_ok(self.rows.get(cmd.install_id), self.rows.get(self.target_pk),
+                                              cmd.contract, self.shares, self.views):
+            return "not_shared", until  # a guest's: the sharing it was accepted under ended
+        appliance = Appliance.objects.filter(pk=cmd.appliance_id).first()
+        if appliance is None or not self._caller(cmd, appliance):
+            return "authority_changed", until
         return None, until

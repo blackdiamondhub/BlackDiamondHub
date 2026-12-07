@@ -9,7 +9,7 @@ from datetime import timedelta
 from unittest import mock
 
 from django.contrib.auth import get_user_model
-from django.db import connection, transaction
+from django.db import transaction
 from django.test import Client
 from django.utils import timezone
 
@@ -19,7 +19,7 @@ from appliances.control.common import ACCEPTED, NOT_SENT, REFUSED, SENT
 from appliances.models import Appliance, Binding, Command
 from broker import events_bridge, remote, services, tickets, tokens
 from broker.models import AppInstall
-from broker.tests.base import TEST_IMAGE, auth, make_install, manifest, reset_broker
+from broker.tests.base import auth, make_install, manifest, reset_broker
 from hub import guest_access
 from hub_settings.models import GuestShares
 
@@ -348,7 +348,7 @@ class GuestRaceTests(ConsumerRaceBase):
         super().setUp()
         guest_mode(self)
         AppInstall.objects.filter(pk=self.app.pk).update(
-            runtime=AppInstall.CONTAINER, manifest_fetched_at=timezone.now(), manifest_image=TEST_IMAGE,
+            runtime=AppInstall.CONTAINER, manifest_fetched_at=timezone.now(),
             version="1.2.0")
         AppInstall.objects.filter(pk=self.install.pk).update(version="1.2.0")
         views = {a.app_id: {"app_id": a.app_id, "status": "installed", "installed_version": a.version,
@@ -551,6 +551,96 @@ class LockOrderRaceTests(ConsumerRaceBase):
             go.set()
             joined(*s)
         joined(*f)
+
+    # -- r1 H1: the token-retry confirm inside the real manifest load, and the real CLI uninstall ----------
+    def load(self):
+        """``services._load_manifest`` as the update worker runs it, with a rotation pending: the previous
+        token is refused ("not signed by the hub"), the new one answers, and ``send_signed`` confirms it
+        (``tokens.confirm_token``) inside the load's fence transaction, before the manifest is written."""
+        install = AppInstall.objects.get(pk=self.app.pk)
+
+        class Resp:
+            def __init__(self, status, body):
+                self.status_code, self._body = status, body
+                self.text = body if isinstance(body, str) else json.dumps(body)
+
+            def json(self):
+                return self._body
+
+            def close(self):
+                pass
+
+        answers = [Resp(403, remote.AUTH_REJECTED), Resp(200, manifest(id="dash", name="Dashboard",
+                                                                         permissions=[CONTROL]))]
+        with mock.patch.object(services.supervisor, "start"), \
+                mock.patch.object(remote, "running_image", return_value=""), \
+                mock.patch.object(remote.requests, "request", side_effect=lambda *a, **kw: answers.pop(0)):
+            return services._load_manifest(install, tries=1)
+
+    def test_a_token_confirm_in_the_manifest_load_then_save_all(self):
+        rotate(self.app, pending=True)
+        reached, go = gate()
+        with pause_after(bindings, "lock_identity", reached, go):
+            f = in_thread(self.load)
+            self.assertTrue(reached.wait(WAIT))  # confirm_token holds the identity locks
+            s = in_thread(self.save_all)
+            self.assertTrue(still_waiting(s), "save_all waits for the guest list the confirm took first")
+            go.set()
+            self.assertEqual(joined(*f), services.VERIFIED)
+        joined(*s)
+        row = AppInstall.objects.get(pk=self.app.pk)
+        self.assertFalse(row.settings_pending)  # confirmed
+        self.assertEqual(GuestShares.objects.get(pk=1).apps, [])
+
+    def test_save_all_then_a_token_confirm_in_the_manifest_load(self):
+        rotate(self.app, pending=True)
+        reached, go = gate()
+        with pause_before(guest_access, "_bump_sharing", reached, go):
+            s = in_thread(self.save_all)
+            self.assertTrue(reached.wait(WAIT))
+            f = in_thread(self.load)
+            self.assertTrue(still_waiting(f), "the confirm waits for the guest list first")
+            go.set()
+            joined(*s)
+        self.assertEqual(joined(*f), services.VERIFIED)
+
+    def save_all_or_conflict(self):
+        # The uninstall takes dash off the list itself: a Conflict is save_all's honest answer then (no deadlock).
+        try:
+            return self.save_all()
+        except guest_access.Conflict:
+            return None
+
+    def remove(self):
+        import io
+
+        from django.core.management import call_command
+
+        call_command("broker_app", "dash", "--remove", stdout=io.StringIO())
+
+    def test_the_cli_uninstall_holding_the_identity_locks_then_save_all(self):
+        reached, go = gate()
+        with pause_after(bindings, "lock_identity", reached, go):
+            r = in_thread(self.remove)
+            self.assertTrue(reached.wait(WAIT))
+            s = in_thread(self.save_all_or_conflict)
+            self.assertTrue(still_waiting(s), "save_all waits for the guest list the uninstall took first")
+            go.set()
+            joined(*r)
+        joined(*s)
+        self.assertFalse(AppInstall.objects.filter(app_id="dash").exists())
+
+    def test_save_all_holding_the_list_then_the_cli_uninstall(self):
+        reached, go = gate()
+        with pause_before(guest_access, "_bump_sharing", reached, go):
+            s = in_thread(self.save_all_or_conflict)
+            self.assertTrue(reached.wait(WAIT))
+            r = in_thread(self.remove)
+            self.assertTrue(still_waiting(r), "the uninstall waits for the guest list first")
+            go.set()
+            joined(*s)
+        joined(*r)
+        self.assertFalse(AppInstall.objects.filter(app_id="dash").exists())
 
 
 class PushRaceTests(ConsumerRaceBase):

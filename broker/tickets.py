@@ -74,10 +74,15 @@ class Claim:
     control: str
     vd: str
     rid: str
+    iat: int = 0  # when it was minted (epoch seconds): it stands until ``iat + TTL``
 
     @property
     def tid_hash(self):
         return tid_hash(self.tid)
+
+    @property
+    def expires(self):
+        return self.iat + TTL
 
 
 def mint_page(*, app_id, install_pk, generation, session_key, user_id, principal_class, key, control, value,
@@ -99,10 +104,11 @@ def verify(ticket, *, app_id, install_pk, generation, key, control, value, reque
     try:
         raw = _f().decrypt_at_time(ticket[len(PREFIX):].encode(), TTL,
                                    int(now if now is not None else time.time()))
+        iat = _f().extract_timestamp(ticket[len(PREFIX):].encode())
         body = json.loads(raw)
         claim = Claim(tid=body["tid"], app=body["app"], inst=int(body["inst"]), gen=int(body["gen"]),
                       sk=body["sk"], uid=body["uid"], cls=body["cls"], key=body["key"], control=body["control"],
-                      vd=body["vd"], rid=body["rid"])
+                      vd=body["vd"], rid=body["rid"], iat=int(iat))
     except (InvalidToken, ValueError, TypeError, KeyError):
         raise BadTicket() from None
     if body.get("k") != PAGE or not isinstance(claim.tid, str) or not isinstance(claim.sk, str) or not claim.sk:

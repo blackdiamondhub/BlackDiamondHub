@@ -278,8 +278,6 @@ def _send(app_id, payload):
 # it exclusively first) the row is read: it is sent only while that generation is the current one and no
 # token change is pending. Otherwise nothing is sent at all; the app reads command_status.
 
-PUSH_TIMEOUT = (1.0, 2.0)
-
 
 def send_to_install(install_pk, generation, topic, data):
     """Queue a result push (see above). Returns False when the queue is full."""
@@ -314,7 +312,7 @@ def push_pinned(install_pk, generation, payload):
             log.info("result %s not pushed: its install changed since it was sent", payload["topic"])
             return False
         token = app_token(settings.SECRET_KEY, row.app_id, generation)
-        resp = remote.send_pinned_token(row, token, "POST", "/_bdh/events", payload, timeout=PUSH_TIMEOUT)
+        resp = remote.send_pinned_token(row, token, "POST", "/_bdh/events", payload)
         ok = 200 <= resp.status_code < 300
         if not ok:
             log.info("%s refused result %s: HTTP %s", row.app_id, payload["topic"], resp.status_code)

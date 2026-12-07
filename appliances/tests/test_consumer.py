@@ -2,6 +2,7 @@
 matrix, the one accept transaction (replay, spend, recorded refusals), the final check of the principal,
 guest tickets, the result push and the epoch bumps. Through the real broker RPC with a stub transport
 (no device); the races are in ``test_consumer_races``."""
+import io
 import json
 import uuid
 from datetime import timedelta
@@ -9,21 +10,21 @@ from unittest import mock
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
-from django.test import Client, override_settings
+from django.test import Client, SimpleTestCase
 from django.utils import timezone
 
 from appliances import bindings
-from appliances.control import access, consumer, epoch, pipeline, principals, push, results
+from appliances.control import access, consumer, epoch, pipeline, push, results
 from appliances.control.common import ACCEPTED, DISPATCHED, NOT_SENT, OBSERVED, REFUSED, SENT
-from appliances.models import Appliance, AuthEpoch, Command, CommandAttempt, CommandRequest, CurrentValue
+from appliances.models import Appliance, AuthEpoch, Command, CommandRequest, CurrentValue
 from broker import events_bridge, services, tickets, tokens
 from broker.models import AppInstall, TicketUse
-from broker.tests.base import TEST_IMAGE, auth, make_install, manifest, reset_broker
+from broker.tests.base import auth, make_install, manifest, reset_broker
 from hub import guest_access
 from hub_settings.models import GuestShares
 
-from .base import TYPE, appliance, approved_mapping
-from .test_control import CTRL_ROLES, CTRL_SPEC, ControlBase, approve
+from .base import TYPE, appliance
+from .test_control import ControlBase, approve
 
 CONTROL = "appliances.control:water_heater/1"
 READ = "appliances.read:water_heater/1"
@@ -44,8 +45,18 @@ def session_for(user=None):
     return s.session_key
 
 
-def consumer_install(app_id="dash", perms=(CONTROL,), granted=None, **kw):
+def consumer_install(app_id="dash", perms=(CONTROL,), granted=None, first_party=True, **kw):
+    """A consumer app's install. ``first_party`` (the default): a container from a verified publisher on
+    its admitted build, as the hub's own apps are (a third-party one commands too, and is marked)."""
     m = manifest(id=app_id, name="Dashboard", permissions=list(perms))
+    if first_party:
+        from .test_control import IMAGE
+
+        kw.setdefault("runtime", AppInstall.CONTAINER)
+        kw.setdefault("manifest_fetched_at", timezone.now())
+        kw.setdefault("manifest_image", IMAGE)
+        kw.setdefault("publisher", "blackdiamondhub")
+        kw.setdefault("admitted_image", IMAGE)
     return make_install(app_id, manifest=m, requested=list(perms),
                         grants=list(perms) if granted is None else list(granted), **kw)
 
@@ -545,6 +556,18 @@ class BumpTests(ConsumerBase):
         after = self.epochs()
         self.assertEqual({k for k in after if after[k] != before[k]}, {"heater"})
 
+    def test_sharing_a_caller_bumps_its_open_admin_targets_too(self):
+        # r1 H4: once usable by guests the caller is capped for admin tickets as well, so its open admin
+        # commands' targets are bumped on either change of its entry.
+        self.command()
+        GuestShares.objects.update_or_create(pk=1, defaults={"apps": []})
+        for apps in (["dash"], []):
+            with self.subTest(apps), mock.patch.object(guest_access, "can_share", return_value=True):
+                before = self.epochs()
+                guest_access.save_all(apps, expected_revision=GuestShares.objects.get(pk=1).revision, by="test")
+                after = self.epochs()
+                self.assertEqual({k for k in after if after[k] != before[k]}, {"heater"})
+
     def test_session_and_user_changes_bump_nothing(self):
         before = self.epochs()
         self.admin.set_password("x")
@@ -586,7 +609,7 @@ class GuestTests(ConsumerBase):
         super().setUp()
         guest_mode(self)
         AppInstall.objects.filter(pk=self.app.pk).update(
-            runtime=AppInstall.CONTAINER, manifest_fetched_at=timezone.now(), manifest_image=TEST_IMAGE,
+            runtime=AppInstall.CONTAINER, manifest_fetched_at=timezone.now(),
             version="1.2.0")
         AppInstall.objects.filter(pk=self.install.pk).update(version="1.2.0")
         self.app.refresh_from_db()
@@ -643,6 +666,29 @@ class GuestTests(ConsumerBase):
                 mock.patch.object(guest_access, "catalog_guest_can_use", return_value=True):
             res = self.guest_command()
         self.assertEqual((res["state"], res["reason"]), (REFUSED, "not_shared"))
+
+    def test_an_admin_command_from_a_caller_that_becomes_guest_usable_is_capped_at_the_final_check(self):
+        # r1 H4, the cross-connector transition: an admin ticket's command from "dash" is accepted while dash
+        # isn't on the guest list; sharing dash (its target's connector rheem_hpwh stays unshared) caps it
+        # to guest targets, so the final check refuses with zero writes, through the real sharing writer.
+        self.share()
+        res = self.command()
+        self.assertEqual(res["state"], ACCEPTED, res)
+        before = epoch.current(self.heater.pk)
+        with mock.patch.object(guest_access, "can_share", return_value=True):
+            guest_access.save_all(["dash"], expected_revision=GuestShares.objects.get(pk=1).revision, by="test")
+        self.assertNotEqual(epoch.current(self.heater.pk), before)
+        self.dispatch(res)
+        self.assertEqual((self.cmd(res).state, self.cmd(res).reason), (REFUSED, "authority_changed"))
+        self.assertEqual(self.transport.writes, [])
+
+    def test_an_admin_command_from_a_guest_usable_caller_is_rechecked_even_without_a_bump(self):
+        self.share()
+        res = self.command()
+        self.share("dash")  # a direct row write: no bump, so only the final check's recheck catches it
+        self.dispatch(res)
+        self.assertEqual((self.cmd(res).state, self.cmd(res).reason), (REFUSED, "authority_changed"))
+        self.assertEqual(self.transport.writes, [])
 
     def test_a_guest_ticket_for_a_non_guest_control_is_refused(self):
         self.share("dash", "rheem_hpwh")
@@ -756,6 +802,295 @@ class PushTests(ConsumerBase):
         self.assertEqual(src.count("push.changed("), 2)
         for fn in (pipeline._refuse, pipeline.supersede):
             self.assertIn("settle(", inspect.getsource(fn))
+
+
+class CallerTests(ConsumerBase):
+    """r1 H3: the CALLER signs with its current generation, minted for the build admitted for it now, at
+    accept and again in the final check; every CLI writer goes through the authority fence. Zero writes
+    whenever it no longer holds. Its publisher is not checked (Stefan's ruling replacing r1 H2)."""
+
+    def assertRefusedUnsent(self, res, reason="authority_changed"):
+        self.dispatch(res)
+        cmd = self.cmd(res)
+        self.assertEqual((cmd.state, cmd.reason), (REFUSED, reason))
+        self.assertEqual(self.transport.writes, [])
+
+    def assertNothingTaken(self, res, reason="not_granted"):
+        self.assertEqual((res["state"], res["reason"], res["command_id"]), (REFUSED, reason, None))
+        self.assertFalse(Command.objects.exists())
+        self.assertFalse(TicketUse.objects.exists())
+
+    def assertCommands(self, **change):
+        """Stefan's ruling: the admin's Control appliances grant is the only gate; a caller from another
+        publisher, with no verified publisher or outside a container commands like a first-party one."""
+        AppInstall.objects.filter(pk=self.app.pk).update(**change)
+        res = self.command()
+        self.assertEqual(res["state"], ACCEPTED, res)
+        self.dispatch(res)
+        self.assertEqual(self.cmd(res).state, DISPATCHED)
+        self.assertEqual(len(self.transport.writes), 1)
+
+    def test_a_caller_from_another_publisher_with_a_grant_and_a_ticket_can_command(self):
+        self.assertCommands(publisher="acme")
+
+    def test_a_caller_with_no_verified_publisher_can_command(self):
+        self.assertCommands(publisher="")
+
+    def test_a_caller_outside_a_container_can_command(self):
+        self.assertCommands(runtime=AppInstall.EXTERNAL)
+
+    def test_a_publisher_change_after_accept_still_sends(self):
+        res = self.command()
+        self.assertEqual(res["state"], ACCEPTED, res)
+        AppInstall.objects.filter(pk=self.app.pk).update(publisher="acme")
+        self.dispatch(res)
+        self.assertEqual(self.cmd(res).state, DISPATCHED)
+        self.assertEqual(len(self.transport.writes), 1)
+
+    def test_admission_lost_before_the_handoff_refuses_with_zero_writes(self):
+        res = self.command()
+        self.assertEqual(res["state"], ACCEPTED, res)
+        AppInstall.objects.filter(pk=self.app.pk).update(admitted_image="ghcr.io/x/y@sha256:" + "e" * 64)
+        self.assertRefusedUnsent(res)
+
+    def test_the_previous_generation_of_a_pending_rotation_cannot_command(self):
+        from bdh_sdk.identity import app_token
+
+        old = self.app.generation
+        ticket = self.mint()  # minted for the generation it signs with, before the rotation
+        rotate(self.app, pending=True)
+        self.assertEqual(self.app.previous_generation, old)
+        resp = self.client.post("/_broker/rpc/appliances.command",
+                                json.dumps({"key": "heater", "control": "mode", "value": "eco", "request_id": "r1",
+                                            "ticket": ticket}),
+                                content_type="application/json", SERVER_PORT="8099",
+                                HTTP_AUTHORIZATION=f"Bearer {app_token(settings.SECRET_KEY, 'dash', old)}")
+        self.assertEqual(resp.status_code, 200, resp.content)  # the old token still reads during the rotation
+        self.assertNothingTaken(resp.json()["result"])
+
+    def test_every_cli_change_after_accept_refuses_with_zero_writes(self):
+        from django.core.management import call_command
+
+        for name, args in (("disable", ["--disable"]), ("request", ["--request", READ]),
+                           ("grant", ["--grant", READ]), ("remove", ["--remove"])):
+            with self.subTest(name):
+                self.transport.writes.clear()
+                res = self.command(request_id=f"r-{name}")
+                self.assertEqual(res["state"], ACCEPTED, res)
+                before = AuthEpoch.objects.get(appliance=self.heater).auth_epoch
+                with mock.patch("broker.remote.fetch_manifest"):
+                    call_command("broker_app", "dash", *args, stdout=io.StringIO())
+                # The fence: the CLI bumped the app's commandable set in its own transaction, so the claim
+                # refuses it (not only txn B's re-check).
+                self.assertGreater(AuthEpoch.objects.get(appliance=self.heater).auth_epoch, before, name)
+                self.assertRefusedUnsent(res)
+                consumer_install_reset(self)
+
+    def test_a_replay_from_another_generation_is_deduped_but_not_shown_the_earlier_result(self):
+        first = self.command()
+        rotate(self.app, pending=False)
+        again = self.command()  # the same request id and payload, a ticket of the new generation
+        self.assertEqual((again["state"], again["reason"], again["command_id"]), (REFUSED, "request_id_reused", None))
+        self.assertNotIn(first["command_id"], json.dumps(again))
+        self.assertEqual(Command.objects.count(), 1)
+
+
+def consumer_install_reset(test):
+    """Back to a fresh first-party "dash" (and its admin session) between subtests."""
+    Command.objects.all().delete()
+    CommandRequest.objects.all().delete()
+    TicketUse.objects.all().delete()
+    AppInstall.objects.filter(app_id="dash").delete()
+    test.app = consumer_install()
+    test.sk = session_for(test.admin)
+    reset_broker()
+
+
+class TicketTimeTests(ConsumerBase):
+    """r1 M6: the ticket's TTL at the spend, the captured principal end in txn B, and the clean-ups."""
+
+    def test_a_ticket_that_runs_out_while_waiting_for_the_locks_is_bad_and_unspent(self):
+        import dataclasses
+
+        real = tickets.verify
+
+        def verified_then_waited(*a, **kw):
+            claim = real(*a, **kw)
+            return dataclasses.replace(claim, iat=claim.iat - tickets.TTL - 1)  # it ran out meanwhile
+
+        with mock.patch.object(tickets, "verify", side_effect=verified_then_waited):
+            res = self.command()
+        self.assertEqual((res["state"], res["reason"], res["command_id"]), (REFUSED, "bad_ticket", None))
+        self.assertFalse(TicketUse.objects.exists())
+        self.assertFalse(Command.objects.exists())
+
+    def test_the_spend_is_kept_until_the_ticket_could_no_longer_verify(self):
+        self.command()
+        use = TicketUse.objects.get()
+        claim_end = timezone.now() + timedelta(seconds=tickets.TTL)
+        self.assertLessEqual(use.expires, claim_end + timedelta(seconds=6))
+        self.assertGreater(use.expires, claim_end - timedelta(seconds=5))
+
+    def test_a_captured_principal_end_that_passed_refuses_in_txn_b(self):
+        res = self.command()
+        Command.objects.filter(pk=res["command_id"]).update(principal_until=timezone.now() - timedelta(seconds=1))
+        self.dispatch(res)
+        self.assertEqual((self.cmd(res).state, self.cmd(res).reason), (REFUSED, "authority_changed"))
+        self.assertEqual(self.transport.writes, [])
+
+    def test_a_renewed_session_does_not_extend_the_captured_end(self):
+        from django.contrib.sessions.models import Session
+
+        from appliances.control.transport import NotSent
+
+        res = self.command()
+        end = timezone.now() + timedelta(seconds=1)
+        Command.objects.filter(pk=res["command_id"]).update(principal_until=end)
+        Session.objects.filter(session_key=self.sk).update(expire_date=timezone.now() + timedelta(days=30))
+        seen = []
+
+        def late(appliance_pk, ticket, translated, send_by_ts, wait=1.0):
+            seen.append(send_by_ts)
+            raise NotSent("deadline")
+
+        with mock.patch.object(self.transport, "send", side_effect=late):
+            self.dispatch(res)
+        self.assertTrue(seen)
+        self.assertLessEqual(seen[0], end.timestamp())
+
+    def test_an_immediate_refusal_keeps_no_principal(self):
+        self.approval.delete()
+        res = self.command()
+        self.assertEqual((res["state"], res["reason"]), (REFUSED, "control_not_approved"))
+        cmd = self.cmd(res)
+        self.assertEqual((cmd.principal_ref, cmd.settled_at is not None), ("", True))
+
+    def test_the_sweep_drops_expired_ticket_uses_only(self):
+        now = timezone.now()
+        TicketUse.objects.create(tid_hash="a" * 64, app_id="dash", expires=now - timedelta(seconds=1))
+        TicketUse.objects.create(tid_hash="b" * 64, app_id="dash", expires=now + timedelta(seconds=60))
+        pipeline.sweep(now)
+        self.assertEqual(list(TicketUse.objects.values_list("tid_hash", flat=True)), ["b" * 64])
+
+
+class HistoryRangeTests(ConsumerBase):
+    """r1 M9: the longest range (exactly 31 days, ``until`` inclusive) is answered against the real store."""
+
+    databases = {"default", "history"}
+
+    def setUp(self):
+        super().setUp()
+        from appliance_history import store
+
+        store.reset()
+        store._state.started = True
+        self.addCleanup(store.reset)
+        self.store = store
+
+    def test_exactly_31_days_returns_every_point_including_the_last_instant(self):
+        hist = consumer_install("hist", perms=(HISTORY,))
+        until = float(int(timezone.now().timestamp()) - 60)
+        since = until - self.store.MAX_OBS_RANGE.total_seconds()
+        for at, v in ((since, 40.0), (since + 86400, 45.0), (until, 50.0)):
+            self.store.ingest("heater", {"setpoint": v}, at, "esphome")
+            self.store._state.last.clear()
+        self.store.flush(force=True)
+        out = self.ok("history", {"key": "heater", "sensor": "setpoint", "since": since, "until": until}, hist)
+        self.assertEqual([p[1] for p in out["points"]], [40.0, 45.0, 50.0])
+        self.assertEqual(out["points"][-1][0], until)
+        over = self.error("history", {"key": "heater", "sensor": "setpoint", "since": since - 1, "until": until},
+                          hist)
+        self.assertEqual(over[1]["code"], "invalid")
+
+
+class PinnedSendTests(SimpleTestCase):
+    """r1 M7: the push's send follows no redirect and ends by its total deadline, whatever the app does."""
+
+    def serve(self, handler):
+        import http.server
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        srv.daemon_threads = True
+        import threading
+
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv
+
+    def install(self, srv):
+        import types
+
+        return types.SimpleNamespace(app_id="dash", upstream=f"http://127.0.0.1:{srv.server_address[1]}")
+
+    def test_a_redirect_is_an_answer_and_never_followed(self):
+        import http.server
+
+        from broker import remote
+
+        hits = []
+
+        class Other(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        other = self.serve(Other)
+
+        class Redirect(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.send_response(307)
+                self.send_header("Location", f"http://127.0.0.1:{other.server_address[1]}/steal")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        resp = remote.send_pinned_token(self.install(self.serve(Redirect)), "tok", "POST", "/_bdh/events",
+                                        {"topic": "t"})
+        self.assertEqual(resp.status_code, 307)
+        self.assertEqual(hits, [])
+
+    def test_an_app_that_drips_its_answer_is_cut_at_the_deadline(self):
+        import http.server
+        import time as _time
+
+        import requests
+
+        from broker import remote
+
+        class Drip(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(200)
+                self.send_header("Content-Length", "100000")
+                self.end_headers()
+                try:
+                    for _ in range(200):
+                        self.wfile.write(b"x")  # one byte every 0.1 s: never idle long enough to time out
+                        self.wfile.flush()
+                        _time.sleep(0.1)
+                except OSError:
+                    pass
+
+            def log_message(self, *a):
+                pass
+
+        started = _time.monotonic()
+        with self.assertRaises(requests.Timeout):
+            remote.send_pinned_token(self.install(self.serve(Drip)), "tok", "POST", "/_bdh/events", {"t": 1},
+                                     deadline=1.0)
+        self.assertLess(_time.monotonic() - started, 2.0)
+
+    def test_the_default_deadline_is_a_few_seconds(self):
+        from broker import remote
+
+        self.assertLessEqual(remote.PUSH_DEADLINE, 5.0)
 
 
 class RpcTests(ConsumerBase):

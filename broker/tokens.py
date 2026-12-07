@@ -256,6 +256,12 @@ def confirm_token(install, generation, *, presented=False):
     with transaction.atomic():
         if not AppInstall.objects.filter(pk=install.pk, generation=generation, settings_pending=True).exists():
             return False
+        # The guest list before the install (plan §2): this may run inside a manifest refresh's
+        # transaction (remote.send_signed's token retry), which goes on to take the list for on_manifest;
+        # taking it first here keeps every writer on the Settings order (GuestShares, then the install).
+        from hub import guest_access
+
+        guest_access.lock_list(by="token")
         row = lock_identity(install.pk)
         if row is None or row.generation != generation or not row.settings_pending:
             return False

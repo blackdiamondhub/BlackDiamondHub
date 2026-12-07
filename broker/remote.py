@@ -320,18 +320,97 @@ def signed_request(install, method, path, payload=None, timeout=HOOK_TIMEOUT, id
     return accept(send_signed(install, send))
 
 
-def send_pinned_token(install, token, method, path, payload, timeout=(1.0, 2.0)):
+#: The result push's whole send (connect, request, answer) ends by this many seconds, whatever the app does
+#: (r1 M7): it runs under the install fence, which every identity change of the install waits for.
+PUSH_DEADLINE = 3.0
+#: At most this much of the app's answer to a push is read (it is only looked at for its status).
+PUSH_ANSWER_MAX = 64 * 1024
+
+
+class PinnedResponse:
+    """What :func:`send_pinned_token` answers: the status and (at most :data:`PUSH_ANSWER_MAX` of) the body."""
+
+    def __init__(self, status_code, content=b""):
+        self.status_code, self.content = status_code, content
+
+    def close(self):
+        pass
+
+
+def _cut(sock):
+    """The deadline passed: shut the socket, so whatever read or write is in progress ends now."""
+    import socket
+
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+def send_pinned_token(install, token, method, path, payload, deadline=PUSH_DEADLINE):
     """One call signed with exactly ``token`` (M3 PR2, the result push): no other generation is tried,
-    the app is never woken and no token change is confirmed from here. One more try on a connection
-    error only, with the same token. Returns the Response."""
+    the app is never woken and no token change is confirmed from here. A redirect is an answer, never
+    followed (r1 M7); the whole send ends by ``deadline`` seconds (a watchdog shuts the socket: an app that
+    drips its answer can't hold the caller's fence); one more try, with the same token, only when the first
+    couldn't connect. Returns a :class:`PinnedResponse`; raises ``requests.Timeout`` past the deadline and
+    ``requests.ConnectionError`` when it can't be sent."""
+    import http.client
+    from urllib.parse import urlsplit
+
     body = json.dumps(payload, separators=(",", ":")).encode()
-    url = _upstream(install) + path
+    url = urlsplit(_upstream(install) + path)
+    if url.scheme not in ("http", "https") or not url.hostname:
+        raise RemoteError(f"{install.app_id}: no http upstream to push to")
+    target = url.path + (f"?{url.query}" if url.query else "")
     headers = signed_headers(token, method, path, body=body)
     headers["Content-Type"] = "application/json"
+    end = time.monotonic() + deadline
+    cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+
+    def once():
+        left = end - time.monotonic()
+        if left <= 0:
+            raise requests.Timeout(f"{install.app_id}: push deadline passed")
+        conn = cls(url.hostname, url.port, timeout=left)
+        fired, socks = [], []
+
+        def cut():
+            fired.append(True)
+            for s in socks:  # the connected socket itself: http.client drops conn.sock once an answer will close
+                _cut(s)
+
+        watchdog = threading.Timer(left, cut)
+        watchdog.daemon = True
+        watchdog.start()
+        connected = False
+        try:
+            conn.connect()
+            socks.append(conn.sock)
+            connected = True
+            conn.request(method, target, body=body, headers=headers)
+            resp = conn.getresponse()
+            data = resp.read(PUSH_ANSWER_MAX)
+            if fired or time.monotonic() >= end:
+                # Cut short at the deadline: a shut socket reads as an early end, not an error.
+                raise requests.Timeout(f"{install.app_id}: push deadline passed")
+            return PinnedResponse(resp.status, data)
+        except (OSError, http.client.HTTPException) as exc:
+            if fired or time.monotonic() >= end:
+                raise requests.Timeout(f"{install.app_id}: push deadline passed") from exc
+            err = requests.ConnectionError(f"{install.app_id}: {exc}")
+            err.connected = connected
+            raise err from exc
+        finally:
+            watchdog.cancel()
+            conn.close()
+
     try:
-        return requests.request(method, url, data=body, headers=headers, timeout=timeout)
-    except requests.ConnectionError:
-        return requests.request(method, url, data=body, headers=headers, timeout=timeout)
+        return once()
+    except requests.ConnectionError as exc:
+        if getattr(exc, "connected", True):
+            raise  # it may have been taken: never sent twice
+        return once()
 
 
 def _dispatch(install, image, method, path, headers, body, timeout):

@@ -491,13 +491,14 @@ def share_row_for_share():
 def _bump_sharing(app_ids):
     """In the sharing writer's transaction, after ``GuestShares``: bump the epochs a sharing change of
     each of ``app_ids`` affects (plan §9): the appliances actively bound to it (the target side) and the
-    targets of its open guest-class commands that it can still command (the caller side; any other one
-    was bumped by the change that took it out of the app's reach). Lock order: the installs FOR SHARE,
-    then the appliances, in pk order, then their epochs."""
+    targets of its open commands, of any principal (r1 H4: an app that becomes usable by guests is capped
+    for an admin's ticket too), that it can still command (the caller side; any other one was bumped by
+    the change that took it out of the app's reach). Lock order: the installs, then the appliances, in pk
+    order, then their epochs."""
     if not app_ids or "appliances" not in settings.INSTALLED_APPS:
         return
     from appliances.control import access, epoch
-    from appliances.control.common import GUEST, OPEN
+    from appliances.control.common import OPEN
     from appliances.models import Appliance, Command
     from broker.models import AppInstall
 
@@ -507,7 +508,7 @@ def _bump_sharing(app_ids):
     for row in rows:
         own = access.own_bound(row["pk"])
         reach = own | access.cover([p for p in row["granted_permissions"] or () if isinstance(p, str)])
-        callers = set(Command.objects.filter(install_id=row["pk"], principal_class=GUEST, state__in=OPEN)
+        callers = set(Command.objects.filter(install_id=row["pk"], state__in=OPEN)
                       .values_list("appliance_id", flat=True))
         pks |= own | (callers & reach)
     locked = list(Appliance.objects.select_for_update(of=("self",)).filter(pk__in=pks).order_by("pk")
