@@ -174,14 +174,23 @@ READINGS = {
         "compressor_on", "compressor_hz", "supply_temp", "return_temp", "delta_t", "inlet_temp",
         "outlet_temp", "tank_temp", "outdoor_temp", "power_w", "heat_out_w", "cop", "flow_lpm", "fan_rpm",
         "eev_steps"}),
+    # What the light or feeder itself reports: on/off and level; feeding now, the food sensor, the last feed.
+    "lights/1": frozenset({"on", "brightness_pct"}),
+    "pet_feeder/1": frozenset({"feeding", "food_low", "last_fed_at", "last_fed_portions"}),
 }
 #: Sensors a decoder emits even with no reading in hand: settings (what someone chose), link flags (the
 #: decoder computes them, e.g. online=False with only settings), defaults (operation "unknown", defrost False)
-#: and code lists (an empty list when no fault input arrived).
+#: and code lists (an empty list when no fault input arrived). For lights/1 and pet_feeder/1 that is only
+#: ``online``: a connector reports online=False when the vendor can't be read, with nothing read from the device.
 NOT_READINGS = {
-    "water_heater/1": frozenset({"online", "mode", "setpoint", "alarm_codes"}),
+    # mode_setting (the mode someone picked, which a decoder reports whatever the tank is doing) and
+    # vacation_on (whether someone set vacation) are settings, like mode and setpoint: a change to either
+    # is a choice, never the tank reporting in.
+    "water_heater/1": frozenset({"online", "mode", "setpoint", "alarm_codes", "mode_setting", "vacation_on"}),
     "heat_pump/1": frozenset({"online", "working_mode", "operation", "setpoint", "cop_source", "defrost_on",
                               "fault_codes"}),
+    "lights/1": frozenset({"online"}),
+    "pet_feeder/1": frozenset({"online"}),
 }
 #: The headline while the hub has no reading to judge by (never heard from it, or every reading is gone).
 NO_READINGS = "No readings yet."
