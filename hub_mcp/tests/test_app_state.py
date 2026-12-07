@@ -65,6 +65,8 @@ class AppStateTests(ToolCase):
                 self.assertFalse(is_error, got)
                 self.assertEqual(got["state"], state)
                 self.assertIs(got["health"]["healthy"], healthy)
+                # The top-level verdict is the same one: a running app isn't left at null.
+                self.assertIs(got["healthy"], healthy)
                 # The raw facts are kept: a support reader still sees the container is gone.
                 self.assertEqual(got["supervisor"]["container_status"], answer["container_status"])
                 self.assertEqual(got["health"]["running"], answer["running"])
@@ -91,3 +93,4 @@ class AppStateTests(ToolCase):
         got, is_error = self.tool("app_get", {"app": "sentinel"})
         self.assertFalse(is_error, got)
         self.assertEqual(got["state"], "unknown")
+        self.assertIsNone(got["healthy"])  # no answer is no verdict
