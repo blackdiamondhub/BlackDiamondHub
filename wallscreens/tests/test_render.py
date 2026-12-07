@@ -243,7 +243,7 @@ class RenderSampleTests(TestCase):
         resp = self.kiosk.post(data)
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(set(resp.json()), {"restart_frozen", "hub_nonce"})
-        self.assertIs(resp.json()["restart_frozen"], True)
+        self.assertIs(resp.json()["restart_frozen"], False)  # off by default
         self.assertRegex(resp.json()["hub_nonce"], r"^[A-Za-z0-9_-]{22}$")
         self.assertEqual(resp["X-BDH-Sig"], render.response_mac(self.kiosk.key, BOOT, 1, resp.content))
         self.assertIn("no-store", resp["Cache-Control"])
@@ -264,9 +264,9 @@ class RenderSampleTests(TestCase):
     def test_reply_carries_the_setting(self):
         from unittest import mock
 
-        with mock.patch("display.options.value", return_value=False):
+        with mock.patch("display.options.value", return_value=True):
             resp = self.kiosk.post(sample())
-        self.assertIs(resp.json()["restart_frozen"], False)
+        self.assertIs(resp.json()["restart_frozen"], True)
         self.assertEqual(resp["X-BDH-Sig"], render.response_mac(self.kiosk.key, BOOT, 1, resp.content))
 
     def test_missing_or_bad_signature_is_refused_with_no_fallback(self):
