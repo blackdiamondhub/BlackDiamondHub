@@ -333,6 +333,8 @@ def app_get(args):
         # The raw fields stay (running, status "missing"/"exited"...); only the verdict changes: an
         # on-demand app that is asleep isn't unhealthy, it has nothing to check until it wakes.
         health = {**health, "healthy": None, "expected": "sleeping"}
+    if isinstance(health, dict) and "healthy" in health and "error" not in health:
+        row["healthy"] = health["healthy"]  # the app view has no verdict; /health does (asleep: None, above)
     supervisor_out = None
     if view is not None:
         supervisor_out = {k: view.get(k) for k in ("status", "desired", "installed_version", "network", "lifecycle",
