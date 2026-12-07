@@ -97,7 +97,7 @@ class TextSettingTests(TestCase):
 
     def test_no_script_without_a_text_setting(self):
         self.client.force_login(self.staff)
-        self.assertNotIn("textsetting.js", self.client.get("/settings/app/noted/").content.decode())
+        self.assertNotRegex(self.client.get("/settings/app/noted/").content.decode(), r'<script[^>]*textsetting\.js')
 
     def test_label_help_and_placeholder_are_escaped(self):
         self.client.force_login(self.staff)
@@ -247,12 +247,12 @@ class SiteFactsNoteTests(TestCase):
         self.located(name='<img src=x onerror="alert(1)">', region="", country="")
         with self.settings(HUB_BRAND={"name": "  Pine\n\tCabin <script>x</script> " + "z" * 100}):
             note = self.note()
+            self.assertEqual(site_facts.name(), ("Pine Cabin <script>x</script> " + "z" * 100)[:80])
         self.assertNotIn("<img", note)
         self.assertNotIn("<script>", note)
         self.assertIn("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;", note)
         name = re.search(r"name, <b>(.*?)</b>", note).group(1)
         self.assertTrue(name.startswith("Pine Cabin &lt;script&gt;x&lt;/script&gt; zzz"))
-        self.assertEqual(site_facts.name(), ("Pine Cabin <script>x</script> " + "z" * 100)[:80])
 
     def test_shown_on_a_non_voice_app_on_any_type(self):
         self.located()

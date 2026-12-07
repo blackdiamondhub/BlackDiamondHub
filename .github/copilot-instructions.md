@@ -6,7 +6,7 @@ BlackDiamondHub is a Django-based home automation and management hub for a vacat
 
 ## Django Apps
 
-- **hub_settings** — Staff-only Settings page at /settings/ (avatar menu → Settings): a Lodge section (Home layout, Apps list with versions) plus one page per app that declares `PluginSpec.settings`. Saved values live in `AppSetting` rows and override the environment; `store.lookup` is registered with bdh-sdk's `set_store` and cached for 30 s (cleared on save/delete)
+- **hub_settings** — Staff-only Settings page at /settings/ (avatar menu → Settings): a Lodge section (Home layout, Apps list with versions) plus one page per app that declares `PluginSpec.settings`. Saved values live in `AppSetting` rows and override the environment; `store.lookup` is registered with bdh-sdk's `set_store` and cached for 30 s (cleared on save/delete). A `Setting(type=TEXT)` row (bdh-sdk 0.65+) is a full-width paragraph field with a counter (`sdk/bdh/textsetting.js`); the server cleans and checks every save with the SDK's `Setting.parse` (`normalize_text`), and one bad value refuses the whole page. A row with `site_facts_note=True` shows what the hub already tells apps (name and General → City, `hub_settings/site_facts.py`). The wall keyboard's ↵ on a textarea sends a cancelable Enter keydown first and inserts a line break only if nothing cancelled it
 Installed from their own repos via `sites/sunpeaks/apps.txt`:
 
 - **wifi** (`blackdiamondhub/bdh-app-wifi`) — WiFi QR code generator with password display

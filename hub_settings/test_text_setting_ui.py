@@ -144,9 +144,12 @@ class TextSettingUiTest(SeleniumTestCase):
         self.page()
         self.set_value("  A  ski-in home.  ")
         self.browser.find_element(By.CSS_SELECTOR, "button[data-save]").click()
-        WebDriverWait(self.browser, 10).until(lambda d: "saved=1" in d.current_url)
-        wait_for_paint(self.browser)
+        # The page saves in place (a fetch, then a "Saved" toast); the field shows the cleaned text after a reload.
+        WebDriverWait(self.browser, 10).until(
+            lambda d: AppSetting.objects.filter(app_id="texty", key="about").exists())
         self.assertEqual(AppSetting.objects.get(app_id="texty", key="about").value, "A ski-in home.")
+        self.browser.get(self.live_server_url + URL)
+        wait_for_paint(self.browser)
         self.assertEqual(self.field().get_attribute("value"), "A ski-in home.")
         self.assertEqual(self.count()[0], "14 / 300")
 
