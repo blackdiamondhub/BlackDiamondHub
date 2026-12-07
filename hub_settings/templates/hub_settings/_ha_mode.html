@@ -31,10 +31,14 @@
     #ha-mode details.ha-fold { border-bottom: 0; }
     #ha-mode details ol { margin: 0; padding-left: 20px; color: var(--mut); }
     #ha-mode details li { margin: 4px 0; }
+    /* The Off hold sits at the right of its fold, as every hub hold does: it grows leftward, so its
+       right edge stays put while it shows a longer result (hold rule, test_holds_ui). */
+    #hm-off-form { display: flex; justify-content: flex-end; }
     #ha-mode .bdh-hold { width: auto; max-width: 100%; }
     @media (max-width: 600px) {
         #ha-mode .hm-app .hm-act { padding-left: 22px; }
         #ha-mode .hm-act .hst-btn { width: 100%; }
+        #ha-mode .bdh-hold { width: 100%; }
     }
 </style>
 <section class="hst-card" id="ha-mode">
@@ -111,7 +115,8 @@
         var btn = document.getElementById('hm-off-btn'), off = document.getElementById('hm-off-form');
         if (!btn || !window.bdh || !bdh.hold) return;
         bdh.hold(btn, function () {
-            return fetch(off.action, { method: 'POST', body: new FormData(off), credentials: 'same-origin',
+            // getAttribute: the form's own input named "action" shadows off.action.
+            return fetch(off.getAttribute('action'), { method: 'POST', body: new FormData(off), credentials: 'same-origin',
                                        headers: { 'Accept': 'application/json' } })
                 .then(function (r) {
                     if (!r.ok) return { state: 'err', label: 'Not turned off', sub: 'Try again in a minute.', reset: 5000 };

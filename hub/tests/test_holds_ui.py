@@ -290,6 +290,20 @@ class HoldCancelTests(SeleniumTestCase):
         return (reverse("hub_settings_ha"), '[data-remove="holdha"]',
                 lambda: not HAInstance.objects.filter(pk="holdha").exists())
 
+    def case_ha_limits_off(self):
+        # Settings -> Home Assistant -> What apps can control: the red "Turn off limits for all
+        # apps" hold, inside its fold (opened first).
+        from broker import ha_policy
+        from hub_settings.models import HAInstance
+
+        HAInstance.objects.get_or_create(id="holdhm", defaults=dict(name="Hold HA", url="http://a:8123",
+                                                                    is_default=True))
+        ha_policy.set_mode("log", by="test")
+
+        def open_fold():
+            WebDriverWait(self.browser, 10).until(lambda d: d.find_element(By.CSS_SELECTOR, "#hm-off summary")).click()
+
+        return (reverse("hub_settings_ha"), "#hm-off-btn", lambda: ha_policy.mode() == "off", open_fold)
     def case_home_edit(self):
         # The home screen's Uninstall panel: hold a container app's tile, then "Uninstall app".
         from django.test import override_settings

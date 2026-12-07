@@ -79,7 +79,7 @@
         <div class="in"><p class="ha-support">{% for p in c.support %}{{ p }}<br>{% endfor %}</p></div>
     </details>
     <div class="hst-row ha-foot"><div class="lbl"><small>{{ c.tz_note }}</small></div>
-        <button class="hst-btn" type="submit" data-save>{% if c.state == 'waiting' %}Save and limit {{ c.name }}{% else %}Save{% endif %}</button>
+        <button class="hst-btn wrap" type="submit" data-save>{% if c.state == 'waiting' %}Save and limit {{ c.name }}{% else %}Save{% endif %}</button>
     </div>
     </form>
     <script>

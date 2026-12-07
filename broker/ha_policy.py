@@ -660,8 +660,8 @@ def _lost_markers(app_id=None, exclude=None):
             name = path.name
             if path == exclude or not (name.endswith(".pending") or name.endswith(".failed")):
                 continue
-            owner = name.split(".", 1)[0]
-            if app_id is not None and owner != app_id:
+            marker_app = name.split(".", 1)[0]
+            if app_id is not None and marker_app != app_id:
                 continue
             if name.endswith(".pending"):
                 try:
@@ -669,7 +669,7 @@ def _lost_markers(app_id=None, exclude=None):
                         continue  # a call still running
                 except FileNotFoundError:
                     continue
-            out.setdefault(owner, []).append(path)
+            out.setdefault(marker_app, []).append(path)
     except Exception:
         return {"(unreadable)": [None]}
     return out
@@ -693,8 +693,8 @@ def in_flight():
                     continue  # a lost one: pending_gaps() has it
             except FileNotFoundError:
                 continue
-            owner = path.name.split(".", 1)[0]
-            out[owner] = out.get(owner, 0) + 1
+            marker_app = path.name.split(".", 1)[0]
+            out[marker_app] = out.get(marker_app, 0) + 1
     except Exception:
         return {"(unreadable)": 1}
     return out

@@ -15,6 +15,7 @@ HOLD_PAGES = {
     "hub_settings/templates/hub_settings/_leftover_card.html": ("leftover",),
     "appliances/templates/appliances/connectors.html": ("connectors", "connectors_no_connector"),
     "hub_settings/templates/hub_settings/ha.html": ("home_assistant",),
+    "hub_settings/templates/hub_settings/_ha_mode.html": ("ha_limits_off",),
     "hub/static/hub/home_edit.js": ("home_edit",),
     "wallscreens/templates/wallscreens/_row.html": ("wall_screen_sign_in", "wall_screens"),
     "wallscreens/static/wallscreens/settings.js": ("wall_screen_sign_in", "wall_screens"),

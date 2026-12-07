@@ -23,7 +23,7 @@
         <small class="ha-when">{{ ln.used }}</small>
     </div>
     {% if ln.kind == 'chosen' %}
-    <a class="hst-btn {% if ln.count %}ghost{% endif %} ha-choose" href="{{ ln.url }}">Choose {{ ln.noun }} <i class="fas fa-chevron-right" aria-hidden="true"></i></a>
+    <a class="hst-btn wrap {% if ln.count %}ghost{% endif %} ha-choose" href="{{ ln.url }}">Choose {{ ln.noun }} <i class="fas fa-chevron-right" aria-hidden="true"></i></a>
     {% else %}
     {% if ln.mixed %}<input type="hidden" name="keep" value="{{ ln.id }}" data-keep="{{ ln.id }}">{% endif %}
     <span class="hst-tog"><input type="checkbox" name="line" value="{{ ln.id }}"{% if ln.on %} checked{% endif %}{% if ln.mixed %} data-mixed aria-checked="mixed"{% endif %} aria-label="{{ ln.phrase }}"><span></span></span>
