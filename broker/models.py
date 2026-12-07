@@ -622,3 +622,19 @@ class TicketUse(models.Model):
     tid_hash = models.CharField(max_length=64, primary_key=True)
     app_id = models.CharField(max_length=64)
     expires = models.DateTimeField(db_index=True)
+    # M8: page, read, action or status (``broker.tickets``); a DB default, so the previous image's INSERT
+    # (which spends page tickets only) still succeeds.
+    kind = models.CharField(max_length=8, default="page", db_default="page")
+
+
+class WakeState(models.Model):
+    """The flagged-wake cap for one install (plan §2.10): at most one hub-originated wake per
+    ``broker.wake.WINDOW``; events inside the window are coalesced into one deferred wake. No DB FK (the
+    previous image deletes installs without knowing this table); a row whose install is gone is pruned."""
+
+    install = models.OneToOneField("AppInstall", on_delete=models.CASCADE, db_constraint=False, related_name="+")
+    last_wake_at = models.DateTimeField(null=True, blank=True)
+    deferred_until = models.DateTimeField(null=True, blank=True)
+    deferred_gen = models.PositiveIntegerField(null=True, blank=True)
+    deferred_event = models.CharField(max_length=64, blank=True, default="", db_default="")
+    coalesced = models.PositiveIntegerField(default=0, db_default=0)
