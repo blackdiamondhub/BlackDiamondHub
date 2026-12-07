@@ -130,7 +130,8 @@ class SettingsPageTests(TestCase):
         self.client.force_login(self.staff)
         response = self.post(idle="90", theme="dark")
         self.assertEqual(response.status_code, 400)
-        self.assertContains(response, "Some values need fixing", status_code=400)
+        self.assertContains(response, "Not saved. Some values need fixing; nothing on this page changed.",
+                            status_code=400)
         self.assertContains(response, 'value="90"', status_code=400)
         self.assertContains(response, " data-dirty>", status_code=400)  # the unsaved values can be saved again
         self.assertFalse(AppSetting.objects.exists())

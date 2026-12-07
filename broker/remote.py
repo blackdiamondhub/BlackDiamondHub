@@ -908,6 +908,12 @@ def _settings(app_id, manifest):
                 help=s.get("help") or "", choices=choices,
                 choices_from=f"{PREFIX}{app_id}" if dynamic else "",
                 minimum=s.get("minimum"), maximum=s.get("maximum"), unit=s.get("unit") or "",
+                # bdh-sdk 0.65.0b3+: "text" rows carry their bounds; Setting
+                # rejects a text row whose bounds are missing or malformed (and
+                # bounds on any other type), so it's dropped here, never shown
+                # as an unbounded field.
+                max_length=s.get("max_length"), placeholder=s.get("placeholder", ""),
+                site_facts_note=s.get("site_facts_note", False),
                 app_id=app_id))
         except (KeyError, TypeError, ValueError):
             log.warning("%s: skipping bad setting %r", app_id, s)
