@@ -9,13 +9,14 @@ from django.contrib.auth.models import User
 from django.test import override_settings, tag
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 
 from hub_settings.models import AppSetting
 from tests.selenium_helpers import SeleniumTestCase, login_via_browser, wait_for_paint
 
 from . import store, vault
-from .test_text_setting import KEY, PLUGINS
+from .test_text_setting import KEY, ODD_KEY, PLUGINS
 
 WALL = (1920, 1080, False)
 PHONE = (390, 844, True)
@@ -52,20 +53,20 @@ class TextSettingUiTest(SeleniumTestCase):
         self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
             "width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile})
 
-    def page(self, size=WALL, keyboard=False):
+    def page(self, size=WALL, keyboard=False, url=URL):
         self.size(size)
         if not self.logged_in:
             login_via_browser(self.browser, self.live_server_url, "admin", "pw-12345")
             self.logged_in = True
-        self.browser.get(self.live_server_url + URL)
+        self.browser.get(self.live_server_url + url)
         self.js("localStorage.setItem('hub-kb', arguments[0] ? 'on' : 'off')", keyboard)
-        self.browser.get(self.live_server_url + URL)
+        self.browser.get(self.live_server_url + url)
         wait_for_paint(self.browser)
         WebDriverWait(self.browser, 10).until(lambda d: d.execute_script("return !!(window.bdh && bdh.textSetting)"))
         return self.field()
 
     def field(self):
-        return self.browser.find_element(By.ID, "hs-about")
+        return self.browser.find_element(By.ID, "hst-text-1")
 
     def set_value(self, text):
         """Replace the field's text as typing would (an input event)."""
@@ -74,14 +75,14 @@ class TextSettingUiTest(SeleniumTestCase):
                 self.field(), text)
 
     def count(self):
-        return self.js("const c = document.querySelector('[data-bdh-text-count=\"hs-about\"]');"
+        return self.js("const c = document.querySelector('[data-bdh-text-count=\"hst-text-1\"]');"
                        "return [c.textContent.trim(), c.dataset.band || '', c.getAttribute('aria-hidden')];")
 
     def live(self):
-        return self.js("return document.querySelector('[data-bdh-text-live=\"hs-about\"]').textContent.trim()")
+        return self.js("return document.querySelector('[data-bdh-text-live=\"hst-text-1\"]').textContent.trim()")
 
     def breaks_shown(self):
-        return self.js("const n = document.querySelector('[data-bdh-text-breaks=\"hs-about\"]');"
+        return self.js("const n = document.querySelector('[data-bdh-text-breaks=\"hst-text-1\"]');"
                        "return !n.hidden && n.getBoundingClientRect().height > 0;")
 
     def dirty(self):
@@ -135,7 +136,7 @@ class TextSettingUiTest(SeleniumTestCase):
         self.assertEqual(self.field().get_attribute("value"), "b" * 305)
         self.assertIn("bad", self.field().get_attribute("class"))
         self.assertIn("Too long: 305 characters, 300 at most.",
-                      self.browser.find_element(By.CSS_SELECTOR, "label[for='hs-about'] .err").text)
+                      self.browser.find_element(By.CSS_SELECTOR, "label[for='hst-text-1'] .err").text)
         self.assertEqual(self.count()[:2], ["305 / 300 · 5 too many", "over"])
         self.assertEqual(self.dirty()[1], False)  # can be saved again as it is
         self.assertFalse(AppSetting.objects.filter(app_id="texty").exists())
@@ -157,7 +158,7 @@ class TextSettingUiTest(SeleniumTestCase):
 
     def geometry(self):
         return self.js("""
-            const f = document.getElementById('hs-about'), row = f.closest('.hst-row');
+            const f = document.getElementById('hst-text-1'), row = f.closest('.hst-row');
             const cs = getComputedStyle(row), r = f.getBoundingClientRect(), rr = row.getBoundingClientRect();
             const reset = row.querySelector('.hst-reset');
             return {field: r.width, inner: rr.width - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight),
@@ -183,34 +184,102 @@ class TextSettingUiTest(SeleniumTestCase):
 
     # -- the hub's wall keyboard ----------------------------------------------------
 
-    def kb_enter(self):
-        key = WebDriverWait(self.browser, 5).until(lambda d: next(
+    def go_key(self):
+        return WebDriverWait(self.browser, 5).until(lambda d: next(
             (k for k in d.find_elements(By.CSS_SELECTOR, ".hub-kb .hub-kb-key[data-act='enter']") if k.is_displayed()),
             None))
-        ActionChains(self.browser).click(key).perform()
 
-    def test_wall_keyboard_enter_keeps_the_text_and_the_selection(self):
-        """The class of bug: the keyboard put a line break over the selection before
-        asking the field, so Enter deleted the selected text."""
+    def kb_enter(self):
+        ActionChains(self.browser).click(self.go_key()).perform()
+
+    def kb_open(self):
+        return self.js("return !!document.querySelector('.hub-kb.open')")
+
+    def tap(self, el):
+        ActionChains(self.browser).click(el).perform()
+        WebDriverWait(self.browser, 5).until(lambda d: self.kb_open())
+
+    def state(self, el):
+        return self.js("const f = arguments[0]; return [f.value, f.selectionStart, f.selectionEnd];", el)
+
+    def test_wall_keyboard_next_moves_on_and_keeps_the_text_and_the_selection(self):
+        """On a one-paragraph field the go key reads Next and moves to the next field, like a
+        one-line field's. The class of bug: the keyboard put a line break over the selection
+        before asking the field, so Enter deleted the selected text."""
         field = self.page(keyboard=True)
-        ActionChains(self.browser).click(field).perform()
-        WebDriverWait(self.browser, 5).until(lambda d: d.execute_script(
-            "return !!document.querySelector('.hub-kb.open')"))
+        self.tap(field)
+        self.assertEqual(self.go_key().text.strip(), "Next")
         self.js("const f = arguments[0]; f.value = 'Hello world'; f.setSelectionRange(0, 5);"
                 "f.dispatchEvent(new InputEvent('input', {bubbles: true}));", field)
         self.kb_enter()
-        self.assertEqual(self.js("const f = arguments[0]; return [f.value, f.selectionStart, f.selectionEnd];",
-                                 field), ["Hello world", 0, 5])
+        WebDriverWait(self.browser, 5).until(lambda d: d.execute_script("return document.activeElement.id") == "hs-idle")
+        self.assertTrue(self.kb_open())
+        self.assertEqual(self.state(field), ["Hello world", 0, 5])
         self.assertFalse(self.breaks_shown())
         self.assertEqual(self.browser.current_url, self.live_server_url + URL)
+        self.assertFalse(AppSetting.objects.filter(app_id="texty").exists())
+
+    def test_wall_keyboard_done_on_the_last_field_closes_and_never_submits(self):
+        self.page(keyboard=True, url="/settings/app/plain/")
+        field = self.field()
+        self.tap(field)
+        self.assertEqual(self.go_key().text.strip(), "Done")
+        self.js("const f = arguments[0]; f.value = 'Hello world'; f.setSelectionRange(6, 11);"
+                "f.dispatchEvent(new InputEvent('input', {bubbles: true}));", field)
+        self.kb_enter()
+        WebDriverWait(self.browser, 5).until(lambda d: not self.kb_open())
+        self.assertNotEqual(self.js("return document.activeElement"), field)
+        self.assertEqual(self.state(field), ["Hello world", 6, 11])
+        self.assertEqual(self.browser.current_url, self.live_server_url + "/settings/app/plain/")
+        self.assertFalse(AppSetting.objects.filter(app_id="plain").exists())
 
     def test_wall_keyboard_enter_still_breaks_lines_in_other_textareas(self):
         self.page(keyboard=True)
         plain = self.js("const t = document.createElement('textarea'); t.id = 'plain';"
                         "document.querySelector('.hst-card').appendChild(t); return t;")
-        ActionChains(self.browser).click(plain).perform()
-        WebDriverWait(self.browser, 5).until(lambda d: d.execute_script(
-            "return !!document.querySelector('.hub-kb.open')"))
+        self.tap(plain)
+        self.assertEqual(self.go_key().text.strip(), "↵")
         self.js("const f = arguments[0]; f.value = 'ab'; f.setSelectionRange(1, 1);", plain)
         self.kb_enter()
         self.assertEqual(plain.get_attribute("value"), "a\nb")
+
+    # -- the save bar ------------------------------------------------------------------
+
+    def test_phone_scrolled_to_the_bottom_the_save_bar_leaves_the_last_row_clear(self):
+        self.page(PHONE)
+        self.set_value("A family ski cabin.")
+        WebDriverWait(self.browser, 5).until(lambda d: self.dirty()[0])
+        self.js("document.scrollingElement.scrollTop = 1e6; document.body.scrollTop = 1e6;")
+        geo = ("const rows = document.querySelectorAll('.hst-row');"
+               "return [rows[rows.length - 1].closest('.hst-card').getBoundingClientRect().bottom,"
+               "document.getElementById('hst-dirty').getBoundingClientRect().top];")
+        try:  # the bar slides up in 0.18 s
+            WebDriverWait(self.browser, 3).until(lambda d: (lambda g: g[0] <= g[1] < 844 - 18)(self.js(geo)))
+        except Exception:
+            pass
+        last, bar = self.js(geo)
+        self.assertLess(bar, 844 - 18)
+        self.assertLessEqual(last, bar)
+
+    # -- keys that aren't selector-safe ------------------------------------------------
+
+    def test_a_quote_in_a_key_doesnt_stop_the_rows_after_it(self):
+        """textsetting.js puts ids in CSS selectors; a key with a quote used to be in the id,
+        so the selector threw and the next text row never got its counter or Enter rule."""
+        self.page(url="/settings/app/quoted/")
+        rows = self.js("""return [...document.querySelectorAll('textarea[data-bdh-text]')].map(t => [
+            t.name, !!t._bdhText, document.querySelector('[data-bdh-text-count="' + t.id + '"]').dataset.band || '']);""")
+        self.assertEqual(rows, [[ODD_KEY, True, "ok"], ["second", True, "ok"]])
+        second = self.browser.find_element(By.ID, "hst-text-2")
+        second.click()
+        second.send_keys("b" * 48, Keys.ENTER, "x")
+        self.assertEqual(second.get_attribute("value"), "b" * 48 + "x")
+        self.assertEqual(self.js(
+            "return document.querySelector('[data-bdh-text-count=\"hst-text-2\"]').textContent.trim()"), "49 / 50")
+        first = self.browser.find_element(By.ID, "hst-text-1")
+        first.click()
+        first.send_keys("one")
+        self.js("document.querySelector('button[data-save]').click()")
+        WebDriverWait(self.browser, 10).until(lambda d: AppSetting.objects.filter(app_id="quoted").count() == 2)
+        self.assertEqual(dict(AppSetting.objects.filter(app_id="quoted").values_list("key", "value")),
+                         {ODD_KEY: "one", "second": "b" * 48 + "x"})

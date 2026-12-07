@@ -37,7 +37,16 @@ NOTED = PluginSpec(id="noted", app="noted", settings=(
 PLAIN = PluginSpec(id="plain", app="plain", settings=(
     Setting("about", "About", type=TEXT, default="", max_length=20),
 ))
-PLUGINS = tuple(settings.HUB_PLUGINS) + (TEXTY, NOTED, PLAIN)
+# The note on a secret row; two text rows whose first key would break a CSS selector.
+SECRETY = PluginSpec(id="secrety", app="secrety", settings=(
+    Setting("token", "Token", type=SECRET, site_facts_note=True),
+))
+ODD_KEY = 'a"b]\\c'
+QUOTED = PluginSpec(id="quoted", app="quoted", settings=(
+    Setting(ODD_KEY, "First", type=TEXT, default="", max_length=50),
+    Setting("second", "Second", type=TEXT, default="", max_length=50),
+))
+PLUGINS = tuple(settings.HUB_PLUGINS) + (TEXTY, NOTED, PLAIN, SECRETY, QUOTED)
 URL = "/settings/app/texty/"
 LOCATION = {"name": "Sun Peaks", "region": "British Columbia", "country": "Canada",
             "latitude": 50.88, "longitude": -119.89, "timezone": "America/Vancouver"}
@@ -46,7 +55,7 @@ KEY = b"\x07" * 32
 
 def _textarea(html):
     """The text setting's textarea element (opening tag, value)."""
-    m = re.search(r'(<textarea[^>]*id="hs-about"[^>]*>)(.*?)</textarea>', html, re.S)
+    m = re.search(r'(<textarea[^>]*id="hst-text-1"[^>]*>)(.*?)</textarea>', html, re.S)
     assert m, "no textarea"
     return m.group(1), m.group(2)
 
@@ -90,9 +99,9 @@ class TextSettingTests(TestCase):
         self.assertIn('name="about"', tag)
         self.assertNotIn("maxlength", tag.lower())  # never cut a paste in the browser
         self.assertEqual(value, "")
-        self.assertIn('data-bdh-text-count="hs-about" aria-hidden="true">0 / 300<', html)
-        self.assertIn('data-bdh-text-live="hs-about" aria-live="polite"', html)
-        self.assertRegex(html, r'data-bdh-text-breaks="hs-about" hidden>')
+        self.assertIn('data-bdh-text-count="hst-text-1" aria-hidden="true">0 / 300<', html)
+        self.assertIn('data-bdh-text-live="hst-text-1" aria-live="polite"', html)
+        self.assertRegex(html, r'data-bdh-text-breaks="hst-text-1" hidden>')
         self.assertIn('src="/static/sdk/bdh/textsetting.js"', html)
 
     def test_no_script_without_a_text_setting(self):
@@ -119,6 +128,33 @@ class TextSettingTests(TestCase):
         AppSetting.objects.create(app_id="texty", key="about", value="Ski 🎿 lodge")
         self.client.force_login(self.staff)
         self.assertContains(self.client.get(URL), ">11 / 300<")
+
+    def test_counter_on_a_refused_post_counts_the_cleaned_text(self):
+        # Without JS the counter must agree with the error: cleaned length, not raw.
+        self.client.force_login(self.staff)
+        raw = "  " + "a" * 305 + "\r\n\r\n   "
+        r = self.post(about=raw)
+        self.assertEqual(r.status_code, 400)
+        self.assertContains(r, ">305 / 300<", status_code=400)
+        self.assertContains(r, "Too long: 305 characters, 300 at most.", status_code=400)
+
+    def test_ids_never_come_from_the_key(self):
+        """A key with a quote or bracket (the SDK allows any key) must not reach an id or a
+        data attribute that textsetting.js puts in a CSS selector; the names stay the keys."""
+        self.client.force_login(self.staff)
+        html = self.client.get("/settings/app/quoted/").content.decode()
+        tags = re.findall(r"<textarea[^>]*>", html)
+        self.assertEqual(len(tags), 2)
+        self.assertIn('id="hst-text-1" name="a&quot;b]\\c"', tags[0])
+        self.assertIn('id="hst-text-2" name="second"', tags[1])
+        self.assertIn('<label class="lbl" for="hst-text-1">', html)
+        for attr in ("count", "live", "breaks"):
+            self.assertEqual(re.findall(rf'data-bdh-text-{attr}="([^"]*)"', html), ["hst-text-1", "hst-text-2"])
+        self.assertNotRegex(html, r'id="hs-a')
+        r = self.client.post("/settings/app/quoted/", {ODD_KEY: " one ", "second": "two"})
+        self.assertEqual(r.status_code, 302)
+        self.assertEqual(dict(AppSetting.objects.filter(app_id="quoted").values_list("key", "value")),
+                         {ODD_KEY: "one", "second": "two"})
 
     # -- saving: the server is the authority -----------------------------------
 
@@ -263,6 +299,21 @@ class SiteFactsNoteTests(TestCase):
         self.located()
         with self.settings(HUB_BRAND={"name": "Pine Cabin"}):
             self.assertIsNone(self.note("/settings/app/plain/"))
+
+    def test_shown_on_a_secret_row_without_its_value(self):
+        self.located()
+        vault.set_provider(vault.StaticKeyProvider(("k1", KEY)))
+        self.addCleanup(vault.set_provider, None)
+        self.client.post("/settings/app/secrety/", {"token": "s3cret-value-xyz"})
+        self.assertIn("token", vault.names("secrety"))
+        with self.settings(HUB_BRAND={"name": "Pine Cabin"}):
+            html = self.client.get("/settings/app/secrety/").content.decode()
+            self.assertEqual(self.note("/settings/app/secrety/"),
+                             "The assistant already knows the name, <b>Pine Cabin</b>, "
+                             "and the city, <b>Sun Peaks, British Columbia, Canada</b>.")
+        self.assertNotIn("s3cret-value-xyz", html)
+        row = re.search(r'<div class="hst-row secret">(?:(?!class="hst-row).)*data-site-facts', html, re.S)
+        self.assertIsNotNone(row, "the note is inside the secret row")
 
     def test_unreadable_sources_give_no_note_and_the_page_still_loads(self):
         with mock.patch("bdh_sdk.branding.brand", side_effect=RuntimeError("boom")), \

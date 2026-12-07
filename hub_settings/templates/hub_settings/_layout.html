@@ -179,6 +179,8 @@
         background: var(--card2); border: 1px solid var(--line); box-shadow: 0 14px 40px rgba(0,0,0,.55);
         transition: transform .18s ease; color: var(--fg); font-size: 15px; }
     .hst-dirty.on { transform: translate(-50%, 0); }
+    /* While the bar is up, leave room under the last row so it can scroll clear (bar ~70px + 18px gap). */
+    body.hst-dirty-up .hst { padding-bottom: 112px; }
     .hst-dirty span { color: var(--mut); margin-right: 6px; }
     .hst-modal { position: fixed; inset: 0; z-index: 1080; display: none; place-items: center; background: rgba(0,0,0,.6); }
     .hst-modal.on { display: grid; }
@@ -307,6 +309,7 @@
             var busy = !!entry && entry.form.getAttribute('aria-busy') === 'true';
             var on = !submitting && !!entry && !busy;
             bar.classList.toggle('on', on);
+            document.body.classList.toggle('hst-dirty-up', on);
             bar.setAttribute('aria-hidden', on ? 'false' : 'true');
             bar.querySelectorAll('button').forEach(function (b) { b.tabIndex = on ? 0 : -1; b.disabled = busy; });
         }
