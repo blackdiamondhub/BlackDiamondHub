@@ -9,7 +9,7 @@ from bdh_sdk import appliances as ap
 from appliances import apply, rules
 from appliances.models import CANCELLED, DELIVERED, OPEN, RESOLVED, Delivery, Incident
 
-from .base import GOOD_VALUES, appliance, approved_mapping, connector_install, signal
+from .base import GOOD_VALUES, Mapping, appliance, approved_mapping, connector_install, signal
 
 
 def _dt(epoch):
@@ -111,7 +111,7 @@ class RulesTests(TestCase):
         verdict = push(self.heater,
                        signal("T132", ap.VENDOR_ALARM, ap.PROBLEM, text="The heat pump has a fault (T132).",
                               explains=[ap.NOT_HEATING]),
-                       signal("slow", ap.NOT_HEATING, ap.CHECK, text="Water isn't heating."))
+                       signal("slow", ap.NOT_HEATING, ap.CHECK, text="Water isn't heating."), values=GOOD_VALUES)
         self.assertEqual(verdict, ap.PROBLEM)
         self.heater.refresh_from_db()
         self.assertIn("T132", self.heater.headline)
@@ -285,3 +285,85 @@ class PhoneDeliverTests(TestCase):
             self.assertEqual(phone.deliver("T", "M"), (True, "HTTP 200"))
         with mock.patch.object(phone, "_topic", return_value=None):
             self.assertEqual(phone.deliver("T", "M"), (False, "no_topic"))
+
+KINDS = {
+    "water_heater/1": {"settings": {"mode": "heat_pump", "setpoint": 52.0},
+                       "readings": {"online": True, "hot_water_pct": 80, "upper_tank_temp": 51.0}},
+    "heat_pump/1": {"settings": {"working_mode": "heat", "setpoint": 45.0},
+                    "readings": {"online": True, "operation": "heating", "supply_temp": 44.0}},
+}
+
+
+class NoReadingVerdictTests(TestCase):
+    """Good, Check and Problem are judgements about readings: with no reading to judge by (never had one,
+    only settings, or every reading gone) the verdict is unknown and says why, whatever the appliance."""
+
+    STATES = ("none", "settings_only", "all_deleted")
+
+    def setUp(self):
+        from broker.tests.base import make_install, manifest
+
+        m = manifest(id="multi", name="Multi", kind="connector", appliance_types=list(KINDS), tiles=[],
+                     hooks=[], settings=[], settings_pages=[], permissions=["appliances.report"])
+        self.install = make_install("multi", manifest=m)
+        self.n = 0
+
+    def make(self, kind, state, alarm):
+        from appliances import bindings
+        from appliances.models import CurrentValue
+
+        self.n += 1
+        a = bindings.create_appliance(f"a{self.n}", self.install, kind, f"Appliance {self.n}")
+        approved_mapping(a)
+        values = {}
+        if state == "settings_only":
+            values = KINDS[kind]["settings"]
+        elif state == "all_deleted":
+            values = {**KINDS[kind]["settings"], **KINDS[kind]["readings"]}
+        signals = [signal("E1", ap.VENDOR_ALARM, ap.PROBLEM)] if alarm else []
+        push(a, *signals, values=values)
+        if state == "all_deleted":
+            self.assertEqual(rules.evaluate(a), ap.PROBLEM if alarm else ap.GOOD)  # judged while it had them
+            CurrentValue.objects.filter(appliance=a).delete()
+        return a
+
+    def test_no_reading_is_never_judged(self):
+        for kind in KINDS:
+            for state in self.STATES:
+                for alarm in (False, True):
+                    with self.subTest(kind=kind, state=state, alarm=alarm):
+                        a = self.make(kind, state, alarm)
+                        verdict = rules.evaluate(a)
+                        a.refresh_from_db()
+                        self.assertNotIn(verdict, (ap.GOOD, ap.CHECK, ap.PROBLEM))
+                        self.assertEqual((a.verdict, a.headline), (ap.UNKNOWN, rules.NO_READINGS))
+
+    def test_a_reading_is_judged(self):
+        for kind in KINDS:
+            with self.subTest(kind=kind):
+                self.n += 1
+                from appliances import bindings
+
+                a = bindings.create_appliance(f"g{self.n}", self.install, kind, "Judged")
+                approved_mapping(a)
+                values = {**KINDS[kind]["settings"], **KINDS[kind]["readings"]}
+                self.assertEqual(push(a, values=values), ap.GOOD)
+                self.assertEqual(push(a, signal("E1", ap.VENDOR_ALARM, ap.PROBLEM), values=values), ap.PROBLEM)
+
+    def test_no_readings_sends_no_push(self):
+        for kind in KINDS:
+            for state in self.STATES:
+                a = self.make(kind, state, alarm=False)
+                Delivery.objects.all().delete()
+                Incident.objects.all().delete()
+                rules.evaluate(a)
+                rules.evaluate(a, timezone.now() + timedelta(minutes=5))  # later, still fresh
+                self.assertFalse(Incident.objects.filter(appliance=a).exists(), (kind, state))
+                self.assertFalse(Delivery.objects.exists(), (kind, state))
+
+    def test_offline_still_comes_first(self):
+        a = self.make("water_heater/1", "none", alarm=False)
+        Mapping.objects.filter(appliance=a).update(source_down_since=timezone.now() - timedelta(minutes=1))
+        rules.evaluate(a)
+        a.refresh_from_db()
+        self.assertNotEqual(a.headline, rules.NO_READINGS)
