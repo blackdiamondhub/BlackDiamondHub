@@ -85,6 +85,10 @@
     /* A short marker stays on one line (as before the flags became rows); only long flags wrap. */
     .ap-item .ap-flags > .ap-check .ap-ft { white-space: nowrap; }
     .ap-note.bad { color: #ff8a80; }
+    /* A third-party app's Control appliances row: information, the Settings accent blue, hanging indent. */
+    .hst-row .lbl small.ap-3p { display: flex; align-items: baseline; gap: 6px; margin-top: 4px; color: var(--acc2); }
+    .hst-row .lbl small.ap-3p > i { flex: none; }
+    .hst-row .lbl small.ap-3p > span { min-width: 0; }
     .hst-btn.sm { height: 48px; padding: 0 14px; font-size: 13.5px; }
     .hst-btn.sm.ap-upd, #ap-build-row .hst-btn { height: 48px; min-width: 48px; } /* touch targets (UI rules) */
     .hst-btn.amber { background: #ffc94d; color: #1a1300; }

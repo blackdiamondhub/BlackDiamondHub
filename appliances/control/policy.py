@@ -51,8 +51,17 @@ def approval_state(appliance_pk, binding_pk=None, mapping=None):
     return "ok" if ok else "renew"
 
 
+def admitted_build(install):
+    """Whether ``install`` is a connector the hub may command through: a container whose verified manifest
+    came from the very build admitted for it. Any publisher."""
+    from ..bindings import admitted_build as _admitted
+
+    return _admitted(install)
+
+
 def first_party(install):
-    """Whether ``install`` is a connector the hub may command through (S12): its publisher verified."""
+    """Whether ``install`` comes from the verified first-party publisher: only the information-only
+    third-party marker on the permission rows reads it; it gates nothing."""
     from ..bindings import trusted_publisher
 
     return bool(install) and trusted_publisher(install) in tuple(getattr(settings, "FIRST_PARTY_PUBLISHERS", ()))
@@ -157,7 +166,9 @@ def failures(cmd, ctl, *, transport=INHUB, role=None, captured=True, now=None):
     out = []
     if captured and epoch.share(cmd.appliance_id) != (cmd.binding_gen, cmd.auth_epoch):
         out.append("authority_changed")
-    if cmd.user_id is not None:
+    if cmd.user_id is not None and cmd.via != "page":
+        # An app's command (via "page") re-checks its whole principal instead, under row locks
+        # (consumer.FinalPrincipal: authority_changed).
         from django.contrib.auth import get_user_model
 
         user = get_user_model().objects.filter(pk=cmd.user_id, is_active=True).first()
@@ -177,7 +188,9 @@ def failures(cmd, ctl, *, transport=INHUB, role=None, captured=True, now=None):
         if binding.pk != cmd.binding_id or (mapping is not None and mapping.version != cmd.mapping_version):
             out.append("connector_changed")
         install = AppInstall.objects.filter(pk=binding.install_id).first()
-        if not first_party(install):
+        # The target connector runs the build admitted for it (its publisher isn't checked: the admin's
+        # control approval and the caller's grant are the gates, r2 ruling).
+        if not admitted_build(install):
             out.append("not_admitted")
         if approval_state(cmd.appliance_id, binding.pk, mapping) != "ok":
             out.append("control_not_approved")
@@ -193,3 +206,19 @@ def failures(cmd, ctl, *, transport=INHUB, role=None, captured=True, now=None):
     if cmd.send_by is not None and now >= cmd.send_by:
         out.append("deadline")
     return out
+
+
+def guest_ok(caller_row, target_row, appliance, shares, views):
+    """A guest-ticket command (plan §6, H4), decided only from rows the caller locked: the calling app is
+    usable by guests now (``caller_row``, the locked guest list ``shares``, the supervisor's ``views``
+    fetched before the transaction), and the target's bound connector (``target_row``) is on the guest
+    list and the target's sensitivity is ``normal``. Fails closed."""
+    from hub import guest_access
+
+    from . import access
+
+    if target_row is None or not target_row.get("enabled") or target_row.get("app_id") not in shares:
+        return False
+    if not access.normal(appliance):
+        return False
+    return guest_access.row_guest_can_use(caller_row, shares, views)

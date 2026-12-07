@@ -63,8 +63,9 @@ def until(what, check, timeout=WAIT):
     raise AssertionError(f"timed out waiting for {what}")
 
 
-@tag("fake_device")
-class FakeBoardControlTests(TransactionTestCase):
+class FakeBoardRig(TransactionTestCase):
+    """The fake board, a source worker on it, the in-hub transport and an approved heater (no tests)."""
+
     def setUp(self):
         if FakeDevice is None:
             self.skipTest("bdh_fake_esphome isn't installed")
@@ -145,6 +146,9 @@ class FakeBoardControlTests(TransactionTestCase):
         self.assertEqual(released, 1)
         until("the board's push", lambda: len(self.readings) > n)
 
+
+@tag("fake_device")
+class FakeBoardControlTests(FakeBoardRig):
     # -- the happy path -------------------------------------------------------------------------------
 
     def test_a_mode_change_is_written_once_and_read_back(self):

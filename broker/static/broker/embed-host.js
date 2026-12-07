@@ -2,7 +2,7 @@
  *
  * Messages are only taken from the app's frame on the app's origin, and only
  * as {bdh: 1, type, ...}: title, resize, activity, navigate, toast, theme, open-overlay,
- * telemetry, alert.
+ * telemetry, alert, bdh.ticket.
  */
 (function () {
     'use strict';
@@ -122,6 +122,38 @@
             if (!bare || window.parent === window
                 || !Object.prototype.hasOwnProperty.call(ALERT_CMDS, d.cmd)) return;
             window.parent.postMessage({bdhAlert: d.cmd}, window.location.origin);
+        },
+        // A page ticket for one exact command (seam S5): the hub mints it for this frame's app and
+        // the signed-in session (broker.ticket_views); the answer goes to this frame only.
+        'bdh.ticket': function (d) {
+            if (typeof d.request_id !== 'string' || !d.request_id || d.request_id.length > 64) return;
+            var rid = d.request_id;
+            var win = frame.contentWindow;
+            function reply(body) {
+                body.type = 'bdh.ticket.result';
+                body.request_id = rid;
+                if (win) win.postMessage(body, appOrigin);
+            }
+            var url = frame.dataset.ticketUrl;
+            if (!url || !window.fetch) { reply({ok: false, error: 'unavailable'}); return; }
+            fetch(url, {
+                method: 'POST', credentials: 'same-origin', cache: 'no-store',
+                headers: {'Content-Type': 'application/json', 'X-CSRFToken': frame.dataset.csrf || ''},
+                body: JSON.stringify({app_id: frame.dataset.appId, key: d.key, control: d.control,
+                                      value: d.value, request_id: rid}),
+            }).then(function (r) {
+                return r.json();
+            }).then(function (j) {
+                if (j && j.ok === true && typeof j.ticket === 'string') {
+                    reply({ok: true, ticket: j.ticket, expires_in: j.expires_in});
+                } else {
+                    var out = {ok: false, error: (j && typeof j.error === 'string') ? j.error : 'unavailable'};
+                    if (j && typeof j.retry_after === 'number') out.retry_after = j.retry_after;
+                    reply(out);
+                }
+            }).catch(function () {
+                reply({ok: false, error: 'unavailable'});
+            });
         },
     };
 

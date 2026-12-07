@@ -17,7 +17,7 @@ from bdh_sdk.appliance_contracts import parse_rate
 
 from ..models import Command, Mapping
 from . import gate, policy, rate, results
-from .common import ACCEPTED, ADMIN, GUEST, HUB, contract_of
+from .common import ACCEPTED, ADMIN, GUEST, HUB, REFUSED, contract_of
 from .transport import GRID_EPS, NotSent, climate_grid
 
 log = logging.getLogger(__name__)
@@ -323,11 +323,17 @@ def section(appliance, now=None, link_fn=None):
 # -- Changes ------------------------------------------------------------------------------------------
 
 def _who(cmd):
+    """The Who column (UX): "Stefan", "Guest", "Schedule"; through an app "Stefan via <App>", "Guest via
+    <App>" or "Someone via <App>" (an admin with no first name). The app name is the one stored on the
+    command at accept, so it survives a rename or an uninstall."""
+    via = getattr(cmd, "app_name", "") or ""
     if cmd.principal_class == GUEST:
-        return "Guest"  # never a guest's name (UX 19)
-    if cmd.principal_class == HUB:
+        who = "Guest"  # never a guest's name (UX 19)
+    elif cmd.principal_class == HUB:
         return "Schedule"
-    return cmd.label or "Someone"
+    else:
+        who = cmd.label or "Someone"
+    return f"{who} via {via}" if via and getattr(cmd, "install_id", None) is not None else who
 
 
 def _external(appliance, limit):
@@ -358,7 +364,9 @@ def changes(appliance, offset=0, limit=PAGE, now=None):
     contract = contract_of(appliance)
     need = offset + limit + 1
     rows = []
-    for cmd in Command.objects.filter(appliance_id=appliance.pk).order_by("-issued_at")[:need]:
+    # A refused app command adds no row (UX): it changed nothing and nobody at the hub asked for it.
+    for cmd in (Command.objects.filter(appliance_id=appliance.pk)
+                .exclude(install_id__isnull=False, state=REFUSED).order_by("-issued_at")[:need]):
         label = (contract.controls[cmd.control].label if contract is not None and cmd.control in contract.controls
                  else cmd.control)
         words = results.to_dict(cmd, appliance, device=device(appliance), now=now)

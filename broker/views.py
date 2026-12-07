@@ -41,13 +41,11 @@ NAV_NAMES = frozenset({"landing_page", "broker:shell", "broker:shell_path", "hub
 
 # --- RPC -------------------------------------------------------------------------
 
-def _error(code, message, status, reason=None, entity_name=None):
-    error = {"code": code, "message": message}
-    # A scoped Home Assistant refusal says why, and names the entity.
-    if reason:
-        error["reason"] = reason
-    if entity_name:
-        error["entity_name"] = entity_name
+def _error(code, message, status, reason=None, entity_name=None, **extra):
+    # Extra fields when set: a scoped Home Assistant refusal says why and names the entity; a rate
+    # limit says when to retry.
+    extra = {"reason": reason, "entity_name": entity_name, **extra}
+    error = {"code": code, "message": message, **{k: v for k, v in extra.items() if v not in (None, "")}}
     return JsonResponse({"ok": False, "error": error}, status=status)
 
 
@@ -101,7 +99,7 @@ def rpc(request, op):
         return _error("too_large", "request too large", 413)
     if not limiter.allow(install.app_id, op):
         _audit(install.app_id, op, False, "rate limited")
-        return _error("rate_limited", "slow down", 429)
+        return _error("rate_limited", "slow down", 429, retry_after=limiter.retry_after(install.app_id, op))
     try:
         payload = json.loads(raw or b"{}")
     except ValueError:

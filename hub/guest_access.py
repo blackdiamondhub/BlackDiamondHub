@@ -298,6 +298,40 @@ def guest_can_use(app_id):
     return catalog_guest_can_use(app_id)
 
 
+#: The ``AppInstall`` fields :func:`_info` reads.
+INFO_FIELDS = ("app_id", "enabled", "runtime", "version", "manifest", "manifest_fetched_at", "version_changed",
+               "manifest_image", "guest_opt_in")
+
+
+def views_uncached():
+    """The supervisor's views now (no cache): ``{app_id: view}``, ``"off"`` or None (it can't say). For a
+    guest-ticket command, fetched before its transaction (no network call under locks: plan §6)."""
+    from broker import supervisor
+
+    if not supervisor.enabled():
+        return "off"
+    try:
+        return {v.get("app_id"): v for v in supervisor.list_apps() if isinstance(v, dict)}
+    except supervisor.SupervisorError as exc:
+        log.warning("guest check: supervisor unavailable: %s", exc)
+        return None
+
+
+def row_guest_can_use(row, shares, views):
+    """:func:`catalog_guest_can_use` decided from a locked install row (``INFO_FIELDS``), the locked guest
+    list ``shares`` and the supervisor's ``views`` (:func:`views_uncached`). No cache. Fails closed."""
+    app_id = row["app_id"] if row else None
+    if not app_id or app_id in local_ids() or app_id not in shares:
+        return False
+    info = _info(row)
+    if not (info.enabled and info.container and info.eligible) or info.pending:
+        return False
+    if views == "off" or not isinstance(views, dict) or not info.manifest_image:
+        return False
+    image = running_image(views.get(app_id), info.version)
+    return bool(image and info.manifest_image == image)
+
+
 def catalog_guest_can_use(app_id):
     """:func:`guest_can_use` for a catalog install only: shared, enabled,
     eligible, not pending and verified. An id that is also an in-process
@@ -428,8 +462,63 @@ def can_share(app_id):
                 and eligible_manifest(app_id, install["manifest"]))
 
 
-def share(app_id, on, *, by, why=""):
-    """Show (``on``) or hide one app for guests; True when it changed."""
+def lock_list(by="hub"):
+    """``GuestShares`` FOR UPDATE, for a writer that goes on to lock an install (plan §2, r5: the guest
+    list comes before any ``AppInstall`` row): the manifest refresh and uninstall take it first, as the
+    Settings writers do."""
+    return _locked_row(by)
+
+
+def share_row_for_share():
+    """``(apps, row dict)`` of the guest list, its row taken ``FOR SHARE`` to the end of the transaction
+    (a guest-ticket command at accept and in its final check: plan §6). Never cached. ``apps`` is
+    empty when there is no list (fail closed)."""
+    from django.db import connection
+
+    from hub_settings.models import GuestShares
+
+    with connection.cursor() as cur:
+        cur.execute(f"SELECT apps FROM {GuestShares._meta.db_table} WHERE id = 1 FOR SHARE")
+        got = cur.fetchone()
+    apps = got[0] if got else None
+    if isinstance(apps, str):
+        import json
+
+        apps = json.loads(apps)
+    return frozenset(a for a in apps or () if isinstance(a, str))
+
+
+def _bump_sharing(app_ids):
+    """In the sharing writer's transaction, after ``GuestShares``: bump the epochs a sharing change of
+    each of ``app_ids`` affects (plan §9): the appliances actively bound to it (the target side) and the
+    targets of its open commands, of any principal (r1 H4: an app that becomes usable by guests is capped
+    for an admin's ticket too), that it can still command (the caller side; any other one was bumped by
+    the change that took it out of the app's reach). Lock order: the installs, then the appliances, in pk
+    order, then their epochs."""
+    if not app_ids or "appliances" not in settings.INSTALLED_APPS:
+        return
+    from appliances.control import access, epoch
+    from appliances.control.common import OPEN
+    from appliances.models import Appliance, Command
+    from broker.models import AppInstall
+
+    rows = list(AppInstall.objects.select_for_update(of=("self",)).filter(app_id__in=sorted(app_ids))
+                .order_by("pk").values("pk", "granted_permissions"))
+    pks = set()
+    for row in rows:
+        own = access.own_bound(row["pk"])
+        reach = own | access.cover([p for p in row["granted_permissions"] or () if isinstance(p, str)])
+        callers = set(Command.objects.filter(install_id=row["pk"], state__in=OPEN)
+                      .values_list("appliance_id", flat=True))
+        pks |= own | (callers & reach)
+    locked = list(Appliance.objects.select_for_update(of=("self",)).filter(pk__in=pks).order_by("pk")
+                  .values_list("pk", flat=True))
+    epoch.bump(*locked)
+
+
+def share(app_id, on, *, by, why="", bump=True):
+    """Show (``on``) or hide one app for guests; True when it changed. ``bump`` False: the caller holds
+    the app's identity lock (``bindings.lock_identity``), which bumped its commandable set already."""
     with transaction.atomic():
         row = _locked_row(by)
         ids = list(row.apps or ())
@@ -447,6 +536,8 @@ def share(app_id, on, *, by, why=""):
         row.revision += 1
         row.updated_by = str(by or "")[:150]
         row.save()
+        if bump:
+            _bump_sharing([app_id])
         _audit(app_id, on, by, why)
         transaction.on_commit(_changed)
     return True
@@ -468,6 +559,7 @@ def save_all(ids, *, expected_revision, by):
         row.revision += 1
         row.updated_by = str(by or "")[:150]
         row.save()
+        _bump_sharing(set(wanted) ^ before)
         for app_id in sorted(set(wanted) - before):
             _audit(app_id, True, by)
         for app_id in sorted(before - set(wanted)):
@@ -498,10 +590,10 @@ def on_manifest(install, manifest, attempt):
     if opted:
         result = "nothing"
         if ok:
-            share(install.app_id, True, by="install", why="shown to guests when installed")
+            share(install.app_id, True, by="install", why="shown to guests when installed", bump=False)
             result = "shared"
     if not ok and install.app_id in _saved_ids():
-        share(install.app_id, False, by="update", why="has nothing for guests any more")
+        share(install.app_id, False, by="update", why="has nothing for guests any more", bump=False)
         result = "dropped"
     return result
 
@@ -514,6 +606,7 @@ def _saved_ids():
 
 
 def on_uninstall(app_id):
-    """The app's row is being deleted: take it off the list in the same transaction."""
+    """The app's row is being deleted: take it off the list in the same transaction (which holds the
+    app's identity lock: its commandable set was bumped there)."""
     if app_id in _saved_ids():
-        share(app_id, False, by="uninstall", why="uninstalled")
+        share(app_id, False, by="uninstall", why="uninstalled", bump=False)

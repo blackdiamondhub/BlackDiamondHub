@@ -228,20 +228,33 @@ def auth_ok(binding_pk, auth, build=True):
     return install_id is not None and still_current(install_id, auth, build)
 
 
-def lock_identity(install_pk):
+def lock_identity(install_pk, extra=()):
     """Before a change of install ``install_pk``'s approved identity (in a transaction): lock its row, then
     the appliances it reads, then their active bindings, each in pk order (the one lock order: install →
     appliance → binding), so no commit that checked the old identity under those locks (:func:`served_ok`,
     :func:`auth_ok`) is in flight, and a caller that goes on to end the bindings (:func:`unbind_all`) or
     touch the appliances already holds them in order. Holding the install row keeps new bindings to it
     out (:func:`bind` and :func:`create_appliance` lock it first). Returns the locked install row (None if
-    it is gone)."""
+    it is gone).
+
+    M3 PR2 (plan §2, H3): the install fence (``broker.fence``, exclusive) comes first, so no result push
+    for the install is in flight while its identity changes. The appliances locked are its whole
+    **commandable set** (its own bound appliances and the ones its ``appliances.control:`` grants cover),
+    and their epochs are **bumped** before the bindings are locked: a command an app submitted under the
+    old identity (a token rotated away, a reinstall, an uninstall) is refused ``authority_changed`` at its
+    final check, even with its permissions unchanged. ``extra``: more appliance pks to lock and bump with
+    them, in the same pk order (a writer that goes on to widen its grants: the new cover)."""
+    from broker import fence
     from broker.models import AppInstall
 
+    from .control import access, epoch
+
+    fence.install(install_pk)
     row = AppInstall.objects.select_for_update().filter(pk=install_pk).first()
-    list(Appliance.objects.select_for_update(of=("self",))
-         .filter(pk__in=Binding.objects.filter(install_id=install_pk, until__isnull=True).values("appliance_id"))
-         .order_by("pk").values_list("pk", flat=True))
+    pks = access.commandable(install_pk, access.perms(row) if row is not None else ()) | set(extra)
+    locked = list(Appliance.objects.select_for_update(of=("self",)).filter(pk__in=pks)
+                  .order_by("pk").values_list("pk", flat=True))
+    epoch.bump(*locked)
     list(Binding.objects.select_for_update(of=("self",)).filter(install_id=install_pk, until__isnull=True)
          .order_by("pk").values_list("pk", flat=True))
     return row
@@ -275,13 +288,21 @@ def verified(install):
 def trusted_publisher(install):
     """``install``'s publisher when the hub can vouch for it, else "": recorded at admission from the
     catalog, and the manifest verified against the very image that admission named."""
+    if install is None or not install.publisher:
+        return ""
+    return install.publisher if admitted_build(install) else ""
+
+
+def admitted_build(install):
+    """Whether ``install`` is a container whose manifest was verified against the very image admission
+    named (whoever publishes it)."""
     from broker.services import _same_build
 
-    if install is None or not install.publisher or not install.is_container:
-        return ""
+    if install is None or not install.is_container:
+        return False
     if not install.manifest_image or not install.admitted_image:
-        return ""
-    return install.publisher if _same_build(install.manifest_image, install.admitted_image) else ""
+        return False
+    return bool(_same_build(install.manifest_image, install.admitted_image))
 
 
 def serves(install, type_id):
@@ -1214,7 +1235,7 @@ def check():
 
 
 __all__ = ["ACTIVE", "BindError", "KeyTaken", "Stale", "Ticket", "active", "active_for", "admit_due", "admit_running",
-           "admitted", "bind", "bound_to", "candidates", "capture", "check", "check_key", "connector_of",
+           "admitted", "admitted_build", "bind", "bound_to", "candidates", "capture", "check", "check_key", "connector_of",
            "create_appliance", "current_pin", "end", "mapping_stamp", "Pin", "pinned_mapping_spec", "pinned_spec", "reconcile", "reconnect_after_install",
            "live", "reconnect_due", "stage_image", "still", "ticket", "trusted_publisher", "unbind_all", "uninstall_snapshot",
            "uninstall_token", "PENDING", "CANCELLED"]

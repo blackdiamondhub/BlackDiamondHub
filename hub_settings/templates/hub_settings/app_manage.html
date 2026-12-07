@@ -82,6 +82,18 @@
         <div class="lbl"><b>Update automatically</b><small>Overnight, when the update needs no new permissions</small></div>
         <span class="hst-tog"><input type="checkbox" name="auto_update" autocomplete="off" {% if record.auto_update %}checked{% endif %} onchange="this.form.submit()" aria-label="Update automatically"><span></span></span>
     </form>
+    {% if perms and not perms_switch %}
+    {# Only information rows (a connector's own appliances): nothing to change, so no Change or Save. #}
+    <div class="hst-row" style="display:block" id="ap-perms-info">
+        <div class="lbl"><b>Permissions</b>{% if network %}<small>{{ network.1 }}</small>{% endif %}</div>
+        {% for p in perms %}
+        <div class="hst-row ap-perm" style="padding-left:0;padding-right:0">
+            <i class="fa-solid {{ p.icon }}" aria-hidden="true"></i>
+            <div class="lbl"><b>{{ p.title }}</b>{% if p.detail %}<small>{{ p.detail }}</small>{% endif %}</div>
+        </div>
+        {% endfor %}
+    </div>
+    {% else %}
     <details class="hst-row" style="display:block">
         <summary style="display:flex;align-items:center;gap:18px;cursor:pointer;list-style:none">
             <div class="lbl"><b>Permissions</b><small>{{ summary }}{% if network %} · {{ network.1 }}{% endif %}</small></div>
@@ -92,12 +104,16 @@
             <label class="hst-row ap-perm" style="padding-left:0;padding-right:0">
                 <i class="fa-solid {{ p.icon }}" aria-hidden="true"></i>
                 <div class="lbl"><b>{{ p.title }}</b>{% if p.detail %}<small>{{ p.detail }}</small>{% endif %}{% include 'hub_settings/_perm_read.html' %}</div>
-                <span class="hst-tog"><input type="checkbox" name="perm" value="{{ p.value }}" {% if p.on %}checked{% endif %}{% if p.grantable == False %} disabled{% endif %} aria-label="{{ p.title }}"><span></span></span>
+                {% include 'hub_settings/_perm_switch.html' %}
             </label>
             {% empty %}<p class="ap-sub">This app doesn't ask for any permissions.</p>{% endfor %}
-            {% if perms %}<button class="hst-btn" type="submit" data-save>Save</button> <span class="ap-sub">Turning a permission off may limit features.</span>{% endif %}
+            {% if perms_switch %}<div class="ap-save" style="display:flex;flex-wrap:wrap;align-items:center;gap:16px">
+                <button class="hst-btn" type="submit" data-save>Save</button>
+                <span class="ap-sub">Turning a permission off may limit features.</span>
+            </div>{% endif %}
         </form>
     </details>
+    {% endif %}
     {% if guests %}
     {% if guests.link %}<a class="hst-row hst-link" href="{{ guests.link }}" id="ap-guests"><div class="lbl"><b>Guests</b><small>{{ guests.value }}</small></div><span class="hst-btn ghost" style="display:inline-flex;align-items:center;min-height:48px">Change ›</span></a>
     {% else %}<div class="hst-row" id="ap-guests"><div class="lbl"><b>Guests</b><small>{{ guests.value }}</small></div>{% if guests.locked %}<span class="ap-guests-lock"><i class="fas fa-lock" role="img" aria-label="Sign-in only"></i></span>{% endif %}</div>{% endif %}

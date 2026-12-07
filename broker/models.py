@@ -612,3 +612,13 @@ class HaGateWaiver(models.Model):
     class Meta:
         constraints = [models.UniqueConstraint(fields=["app_id", "path", "revision"],
                                                name="broker_hagatewaiver_unique")]
+
+
+class TicketUse(models.Model):
+    """A spent principal ticket (seam S5): SHA-256 of its ``tid``, never the ticket. A page ticket is
+    single use; the spend is in the command's accept transaction, so a rollback leaves the ticket
+    unspent. Pruned once it would have expired anyway."""
+
+    tid_hash = models.CharField(max_length=64, primary_key=True)
+    app_id = models.CharField(max_length=64)
+    expires = models.DateTimeField(db_index=True)

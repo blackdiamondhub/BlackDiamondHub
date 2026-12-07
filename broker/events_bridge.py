@@ -270,3 +270,65 @@ def _send(app_id, payload):
         close_old_connections()
         with _lock:
             _pending -= 1
+
+
+# --- Command results (M3 PR2, plan section 9) -------------------------------------
+# A result goes to the install that submitted the command, signed only with the token of the generation
+# it was submitted with. Under the install fence taken shared (broker.fence; every identity change takes
+# it exclusively first) the row is read: it is sent only while that generation is the current one and no
+# token change is pending. Otherwise nothing is sent at all; the app reads command_status.
+
+
+def send_to_install(install_pk, generation, topic, data):
+    """Queue a result push (see above). Returns False when the queue is full."""
+    global _pending
+    try:
+        payload = json.loads(json.dumps({"topic": topic, "data": data, "time": time.time()}))
+    except (TypeError, ValueError):
+        log.warning("result %s isn't JSON; not sent", topic)
+        return False
+    with _lock:
+        if _pending >= MAX_PENDING:
+            log.warning("event queue full; dropping %s", topic)
+            return False
+        _pending += 1
+    _executor().submit(_send_pinned, install_pk, generation, payload)
+    return True
+
+
+def push_pinned(install_pk, generation, payload):
+    """The push itself, in the caller's thread: True if the app took it. A transaction of its own."""
+    from bdh_sdk.identity import app_token
+    from django.conf import settings
+    from django.db import transaction
+
+    from . import fence, remote
+    from .models import AppInstall
+
+    with transaction.atomic():
+        fence.install(install_pk, shared=True)
+        row = AppInstall.objects.filter(pk=install_pk).first()
+        if row is None or not row.enabled or not generation or row.generation != generation or row.settings_pending:
+            log.info("result %s not pushed: its install changed since it was sent", payload["topic"])
+            return False
+        token = app_token(settings.SECRET_KEY, row.app_id, generation)
+        resp = remote.send_pinned_token(row, token, "POST", "/_bdh/events", payload)
+        ok = 200 <= resp.status_code < 300
+        if not ok:
+            log.info("%s refused result %s: HTTP %s", row.app_id, payload["topic"], resp.status_code)
+        resp.close()
+        return ok
+
+
+def _send_pinned(install_pk, generation, payload):
+    global _pending
+    from django.db import close_old_connections
+
+    try:
+        push_pinned(install_pk, generation, payload)
+    except Exception as exc:  # noqa: BLE001 - a push is best effort; the app polls command_status
+        log.info("result %s dropped: %s", payload["topic"], exc)
+    finally:
+        close_old_connections()
+        with _lock:
+            _pending -= 1
