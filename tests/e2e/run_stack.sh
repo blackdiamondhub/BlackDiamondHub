@@ -278,6 +278,17 @@ if [[ $suite == caps* ]]; then
     docker exec -i bdh-e2e-hub /app/.venv/bin/python manage.py shell < tests/e2e/install_caps.py | tee -a "$work/install.txt"
     grep -q '^caps installed$' "$work/install.txt" || { echo "capability fixtures not installed" >&2; exit 1; }
 fi
+# The tests set every app's version; the wall clock never does. The hub's
+# nightly pass updates auto-update apps whenever its hour is 03 (UTC here), so
+# a run that starts then would otherwise swap apps under the tests.
+docker exec bdh-e2e-hub /app/.venv/bin/python manage.py shell -c "
+from broker import services
+from broker.models import AppInstall
+for app_id in AppInstall.objects.filter(auto_update=True).values_list('app_id', flat=True):
+    services.set_auto_update(app_id, False, by='e2e')
+on = list(AppInstall.objects.filter(auto_update=True).values_list('app_id', flat=True))
+print('auto-update on:', on or 'none')
+raise SystemExit(1 if on else 0)" | tee -a "$work/install.txt"
 # The tests browse as a signed-in admin: guests only get apps an admin shared (#469).
 hub_session=$(docker exec bdh-e2e-hub /app/.venv/bin/python manage.py shell -c "
 from django.contrib.auth.models import User

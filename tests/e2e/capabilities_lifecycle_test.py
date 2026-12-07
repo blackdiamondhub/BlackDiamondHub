@@ -117,8 +117,98 @@ def _data_intact():
     assert ok(STORE, "settings.get", {"app": STORE, "key": "color"}) == {"found": True, "value": "blue"}
 
 
+def _fixtures():
+    """The fixture ids install_caps.py installs (its GRANTS), read from that file: one list, not two."""
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse((Path(__file__).parent / "install_caps.py").read_text(encoding="utf-8"))
+    grants = next(n.value for n in tree.body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "GRANTS")
+    return sorted(ast.literal_eval(grants))
+
+
+def _nightly_pass_at_three():
+    """Run the entrypoint's nightly update pass as if the hub's hour were 03, recording that it got past
+    the hour gate and the supervisor's views and what it listed, acted on and returned."""
+    return django("""
+import io, json
+from django.core.management import call_command
+from broker import services, supervisor
+from broker.management.commands import app_autoupdate
+from broker.models import AppInstall
+
+def versions():
+    out = {}
+    for i in AppInstall.objects.order_by("app_id"):
+        try:
+            live = supervisor.get_app(i.app_id).get("version")
+        except supervisor.NotFound:
+            live = None
+        out[i.app_id] = [i.version, live]
+    return out
+
+seen = {"views_called": False, "views": None, "update_all": None, "results": None}
+real_views, real_update_all = services.bulk_views, services.update_all
+
+def views():
+    seen["views_called"] = True
+    seen["views"] = real_views()  # None from a supervisor without pins or builds of its own (OLD)
+    return seen["views"]
+
+def update_all(**kw):
+    seen["update_all"] = {k: kw.get(k) for k in ("only_auto", "hub_driven", "builds", "by")}
+    seen["results"] = real_update_all(**kw)
+    return seen["results"]
+
+services.bulk_views, services.update_all = views, update_all
+before = versions()
+# What a pass that ignored the switch would have moved: it must not be empty, or nothing was proved.
+would = sorted(r.app_id for r, _, _ in services.pending_updates(views=real_views(), builds=False))
+app_autoupdate.local_hour = lambda: app_autoupdate.NIGHT_HOUR
+out, err = io.StringIO(), io.StringIO()
+call_command("app_autoupdate", "--nightly", "--timeout", "60", stdout=out, stderr=err)
+print(json.dumps({
+    "before": before, "after": versions(), "out": out.getvalue(), "err": err.getvalue(),
+    "would_move": would, "called": seen["update_all"], "results": seen["results"],
+    "views_called": seen["views_called"], "caps": supervisor.capabilities(fresh=True),
+    "hub_auto": {i.app_id: i.auto_update for i in AppInstall.objects.all()},
+    # The supervisor's own switch (it applies new builds in its own window); absent (None) on a
+    # supervisor that has no window of its own.
+    "sup_auto": {x.get("app_id"): x.get("auto_update") for x in supervisor.list_apps() if isinstance(x, dict)},
+}))
+""")
+
+
+def test_nightly_window_leaves_every_fixture_alone():
+    # Every test here picks its app's version; a run that starts in the hub's
+    # 03:00 hour must not have the nightly pass pick one instead (it moved
+    # e2e_store from 1.0.0 to the crashing 3.0.0 before the upgrade tests).
+    fixtures = _fixtures()
+    assert STORE in fixtures and len(fixtures) >= 5, fixtures
+    r = _nightly_pass_at_three()
+    # It ran: past the hour gate, with the supervisor's views, into the nightly update_all ...
+    assert r["err"] == "", r  # no "skipped: ...", "catalog refresh failed", "auto-update sync failed"
+    assert r["views_called"], r
+    assert r["called"] == {"only_auto": True, "hub_driven": True, "builds": False, "by": "nightly"}, r
+    # ... with something it would have moved had the switch been on (e2e_store: 2.0.0, 3.0.0) ...
+    assert STORE in r["would_move"], r
+    # ... and moved nothing, because every fixture is opted out in the hub and in the supervisor.
+    assert r["results"] == {}, r
+    assert r["out"].strip() == "", r
+    assert r["after"] == r["before"], r
+    assert r["before"][STORE] == ["1.0.0", "1.0.0"], r
+    assert r["caps"] in ("old", "new"), r
+    for app in fixtures:
+        assert r["hub_auto"].get(app) is False, (app, r)
+        # A supervisor with a window of its own (NEW) holds the opt-out too; an OLD one has no window.
+        want = False if r["caps"] == "new" else None
+        assert app in r["sup_auto"] and r["sup_auto"][app] is want, (app, r)
+
+
 def test_store_upgrade_keeps_data():
-    assert info(STORE)["version"] == "1.0.0"
+    start = info(STORE)
+    assert (start["version"], start["auto_update"]) == ("1.0.0", False), start
+    assert _supervisor(STORE)["version"] == "1.0.0"
     assert app_get(STORE, "files/data?write=v1").json() == {"found": True, "value": "v1"}
     ok(STORE, "state.set", {"app": STORE, "key": "k", "value": "v1"})
     django(f"""
@@ -153,7 +243,10 @@ def test_unhealthy_upgrade_rolls_back():
 @gap("a supervisor rollback isn't reflected in the hub: AppInstall.version keeps the rolled-back-from version")
 def test_rollback_recovers_data_and_hub_agrees():
     if _supervisor(STORE)["version"] != "2.0.0":
-        django(f"from broker import supervisor; supervisor.request('POST', '/apps/{STORE}/rollback'); print('{{}}')")
+        # The hub's own rollback timeout: a rollback stops a crash-looping container and restores
+        # its data, which can take longer than the default 5 s request timeout.
+        django(f"from broker import supervisor; supervisor.request('POST', '/apps/{STORE}/rollback', "
+               f"timeout=supervisor.START_TIMEOUT); print('{{}}')")
     poll("supervisor back on 2.0.0", lambda: _supervisor(STORE)["version"] == "2.0.0", 120, interval=3)
     _data_intact()
     hub = info(STORE)["version"]
