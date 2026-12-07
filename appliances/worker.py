@@ -104,6 +104,10 @@ def esphome_role_state(state, unit, now):
             v = _plain(getattr(state, attr, None))
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 attrs[name] = v
+        # The board's custom preset is its real mode (the Rheem board: AUTO + "Off", "Eco Mode"...).
+        preset = getattr(state, "custom_preset", None)
+        if isinstance(preset, str) and preset:
+            attrs["preset"] = preset
     else:
         value = _plain(getattr(state, "state", None))
     return ap.RoleState(value, attrs, now)
@@ -257,6 +261,19 @@ class Runner:
         self.device_info = None
         self.keys = {}
         self.units = {}
+        # Control (appliances.control): each ESPHome session is numbered (next_session: larger for every
+        # later session, also of a replacement Runner or after a restart), and every state frame in it;
+        # role_seq[role] is (session, seq, arrival time) of the role's newest frame. The entity infos are
+        # the board's own description of each bound role (the command grid), from the live session only.
+        # reported: the last value of each control's sensor this session (external changes).
+        self.session_no = 0
+        self.reported = {}
+        self.frame_seq = 0
+        self.role_seq = {}
+        self.infos = {}
+        self._observe_lock = threading.Lock()
+        self._observed_mark = (0, 0)  # fence_mark of the newest snapshot matched
+        self.client = None
         self.loop = None
         self.thread = None
         self._stop = threading.Event()
@@ -363,10 +380,15 @@ class Runner:
         await asyncio.wait_for(client.connect(on_stop=on_stop, login=True), CONNECT_TIMEOUT)
         try:
             entities, _services = await asyncio.wait_for(client.list_entities_services(), CONNECT_TIMEOUT)
-            self.keys, self.units = {}, {}
+            self.keys, self.units, self.infos = {}, {}, {}
             for info, role in bind_entities(entities, self.by_object):
                 self.keys[info.key] = role
                 self.units[role] = getattr(info, "unit_of_measurement", "") or ""
+                self.infos[role] = info
+            self.session_no = next_session(await asyncio.to_thread(persisted_session))
+            self.frame_seq = 0
+            self.reported = {}
+            self.client = client
             unbound = sorted(set(self.by_object.values()) - set(self.keys.values()))
             if unbound:
                 log.warning("appliance %s: not on the board: %s", self.appliance_key, ", ".join(unbound))
@@ -395,6 +417,7 @@ class Runner:
             await self._status_changed()
             await self._watch(client, disconnected)
         finally:
+            self.client = None
             try:
                 await asyncio.wait_for(client.disconnect(), 5)
             except Exception:  # noqa: BLE001
@@ -444,6 +467,8 @@ class Runner:
         role = self.keys.get(getattr(state, "key", None))
         if role is None:
             return
+        self.frame_seq += 1
+        self.role_seq[role] = (self.session_no, self.frame_seq, self.clock())
         try:
             rs = esphome_role_state(state, self.units.get(role, ""), self.clock())
         except ValueError:
@@ -555,9 +580,139 @@ class Runner:
         self.changed.clear()
         if snapshot is None:
             return
-        await asyncio.to_thread(self._decode_apply, snapshot, source)
+        # The frames this snapshot holds: what a command's readback may count (appliances.control.observe).
+        fence = dict(self.role_seq) if source == ap.ESPHOME else None
+        await asyncio.to_thread(self._decode_apply_observe, snapshot, source, fence)
 
-    def _default_decode_apply(self, snapshot, source):
+    def _decode_apply_observe(self, snapshot, source, fence):
+        """Decode (overlapping), then apply and match in frame order.
+
+        Flushes overlap (each decodes in its own thread) and may finish out of order. The order is
+        checked after the decode and before any write: a decode older than the newest applied is
+        dropped whole (no values, signals, events or readback match). Every snapshot holds all the
+        roles' latest states, so a dropped older one loses nothing; applying it would re-raise cleared
+        signals, repeat events, rewind the baseline and log a change that never happened."""
+        mark = fence_mark(fence) if fence is not None else None
+        if self._decode_apply == self._default_decode_apply:
+            self._default_decode_apply(snapshot, source, ordered=lambda write: self._ordered(mark, fence, write))
+        else:  # an injected decode_apply (tests) has already written: only the match is ordered
+            decoded = self._decode_apply(snapshot, source)
+            self._ordered(mark, fence, lambda: decoded)
+
+    def _ordered(self, mark, fence, write):
+        """Run ``write`` (it returns the Decoded, or None if nothing was written), then match it to the
+        commands, one at a time and never for a decode older than the newest already applied."""
+        if mark is None:  # not the board's own frames (Home Assistant): no frame order to keep
+            return write()
+        from django.db import close_old_connections
+
+        from .control import observe
+
+        with self._observe_lock:
+            if mark < self._observed_mark:
+                log.debug("appliance %s: an older decode finished late; dropped", self.appliance_key)
+                return None
+            decoded = write()
+            if not isinstance(decoded, ap.Decoded):
+                return decoded
+            self._observed_mark = mark
+            try:
+                observe.on_readings(self.ticket, decoded, fence, self.clock(), baseline=self.reported)
+            except Exception:  # noqa: BLE001 - never kill the loop
+                log.exception("appliance %s: matching readings to commands failed", self.appliance_key)
+            finally:
+                close_old_connections()
+            return decoded
+
+    # -- control: the in-hub handoff (appliances.control.transport.InHubEsphome) -------------------------
+
+    def call(self, fn, timeout=1.0):
+        """Run ``fn`` on this runner's loop (its state is the loop's) and return what it returns."""
+        from .control.transport import NotSent
+
+        loop = self.loop
+        if loop is None or loop.is_closed():
+            raise NotSent("source_unavailable", "the link isn't running")
+
+        async def run():
+            return fn()
+
+        try:
+            return asyncio.run_coroutine_threadsafe(run(), loop).result(timeout)
+        except NotSent:
+            raise
+        except Exception:  # noqa: BLE001 - busy, or gone
+            raise NotSent("source_unavailable", "the link didn't answer") from None
+
+    def command_snapshot(self):
+        return self.snapshot(ap.ESPHOME)
+
+    def command_info(self, role):
+        """``(session or None, active source, the role's entity info or None)``."""
+        live = self.client is not None and self.sources.active(self.clock()) == ap.ESPHOME
+        return (self.session_no if live else None), self.sources.active(self.clock()), self.infos.get(role)
+
+    async def handoff(self, h):
+        """The one write (plan §5.4 step 4), on this loop. Never touches the database; decides under
+        ``h.lock`` so the dispatcher giving up and this sending can't both happen."""
+        from .control.transport import NotSent
+
+        with h.lock:
+            if h.abandoned:
+                return
+            try:
+                h.result = self._send_now(h)
+            except NotSent as exc:
+                h.result = exc
+            except Exception as exc:  # noqa: BLE001 - may have left: the attempt is uncertain
+                h.result = exc
+
+    def _send_now(self, h):
+        from .control import gate
+        from .control.transport import NotSent, Sent
+
+        t = h.translated
+        client = self.client
+        if tuple(self.ticket) != h.ticket:
+            raise NotSent("connector_changed", "the link now reads for another binding")
+        if client is None or self.session_no != t.session:
+            raise NotSent("source_unavailable", "the session the command was checked against ended")
+        if self.sources.active(self.clock()) != ap.ESPHOME:
+            raise NotSent("source_unavailable", "ESPHome isn't the active source")
+        peer = _peer(client)
+        if not gate.allows(peer):
+            raise NotSent("writes_disabled", f"the write gate doesn't allow {peer}")
+        if self.clock() >= h.send_by_ts:
+            raise NotSent("deadline")
+        key = next((k for k, r in self.keys.items() if r == t.role), None)
+        if key is None:
+            raise NotSent("not_ready", f"{t.role} isn't on the board")
+        get_connection = getattr(client, "_get_connection", None)
+        if get_connection is not None:
+            try:
+                get_connection()  # raises on a closed link, before anything is written
+            except Exception:  # noqa: BLE001
+                raise NotSent("send_error", "the link is closed") from None
+        seq = self.frame_seq
+        cmd = t.command
+        if cmd.kind == "climate":
+            kwargs = {}
+            if cmd.mode is not None:
+                from aioesphomeapi import ClimateMode
+
+                kwargs["mode"] = ClimateMode[cmd.mode.upper()]
+            if cmd.preset is not None:
+                kwargs["custom_preset"] = cmd.preset
+            if cmd.target_c is not None:
+                kwargs["target_temperature"] = cmd.target_c
+            client.climate_command(key, **kwargs)
+        else:
+            client.select_command(key, cmd.option)
+        return Sent(self.session_no, seq, f"{peer[0]}:{peer[1]}")
+
+    def _default_decode_apply(self, snapshot, source, ordered=None):
+        """Decode ``snapshot`` and apply it. ``ordered(write)``, if given, runs the write (and decides
+        whether it runs at all: see :meth:`_decode_apply_observe`)."""
         from django.db import close_old_connections
 
         from broker.models import AppInstall
@@ -573,9 +728,14 @@ class Runner:
                 raise apply.Stale(f"{self.appliance_key}: its connector is gone")
             with connector.answered_by() as served:
                 decoded = connector.decode(appliance, snapshot, install=install, image=self.ticket.image)
-            apply.apply(appliance, decoded, source, ticket=self.ticket, served=served)
-            if self.error.startswith("connector"):
-                self.error = ""
+
+            def write():
+                apply.apply(appliance, decoded, source, ticket=self.ticket, served=served)
+                if self.error.startswith("connector"):
+                    self.error = ""
+                return decoded
+
+            return ordered(write) if ordered else write()
         except apply.Stale as exc:
             log.info("appliance %s: reading dropped (%s)", self.appliance_key, exc)
         except connector.ConnectorError as exc:
@@ -658,6 +818,72 @@ class Runner:
 
 
 # -- the manager ------------------------------------------------------------------------------------------
+
+_session_lock = threading.Lock()
+_last_session = 0
+
+
+def next_session(floor=0):
+    """A new link session number, larger than every earlier one: of this Runner, of one it replaced
+    and of an earlier process. Wall-clock nanoseconds, but never at or below ``floor`` (the largest
+    one persisted, :func:`persisted_session`) or the last one this process gave: the wall clock may
+    step back across a restart. A command's readback fence and its handoff compare these, so they
+    must never repeat or go back (appliances.control.observe)."""
+    global _last_session
+    with _session_lock:
+        _last_session = max(time.time_ns(), _last_session + 1, int(floor or 0) + 1)
+        return _last_session
+
+
+def persisted_session():
+    """The largest link session any kept command attempt was sent on (0 if none). Raises if the
+    database can't say: the session then fails and is retried, rather than starting with a number a
+    pending readback might not count."""
+    from django.db import close_old_connections
+    from django.db.models import Max
+
+    from .models import CommandAttempt
+
+    try:
+        return CommandAttempt.objects.aggregate(m=Max("link_session"))["m"] or 0
+    finally:
+        close_old_connections()
+
+
+def fence_mark(fence):
+    """``(session, seq)`` of the newest frame in a fence (role -> (session, seq[, at])): the order
+    snapshots were taken in, across sessions too (session numbers only grow)."""
+    return max(((g[0], g[1]) for g in (fence or {}).values() if g), default=(0, 0))
+
+
+def _peer(client):
+    """``(host, port)`` the live ESPHome session is actually connected to, or None (then nothing is
+    written: the write gate allows no None)."""
+    try:
+        conn = client._connection  # aioesphomeapi's APIConnection
+        sock = getattr(conn, "_socket", None)
+        if sock is not None:
+            return tuple(sock.getpeername()[:2])
+        transport = getattr(conn, "_transport", None) or getattr(getattr(conn, "_frame_helper", None),
+                                                                 "_transport", None)
+        if transport is not None:
+            peer = transport.get_extra_info("peername")
+            return tuple(peer[:2]) if peer else None
+    except Exception:  # noqa: BLE001 - unknown shape: no peer, no write
+        return None
+    return None
+
+
+def runner_for(appliance_pk):
+    """The source worker reading ``appliance_pk`` in this process, or None."""
+    manager = _manager
+    if manager is None:
+        return None
+    for runner in list(manager.runners.values()):
+        if runner.appliance_id == appliance_pk:
+            return runner
+    return None
+
 
 def _image_of(mapping):
     from .bindings import _ticket_image
@@ -757,9 +983,21 @@ class Manager:
             outbox.tick()
             history_store.tick()
             self.housekeeping()
+            try:
+                from .control import pipeline
+
+                pipeline.sweep()
+            except Exception:  # noqa: BLE001
+                log.exception("appliances: sweeping commands failed")
         close_old_connections()
 
     def run(self):
+        try:
+            from .control import pipeline
+
+            pipeline.start()  # its startup sweep runs before anything is dispatched
+        except Exception:  # noqa: BLE001
+            log.exception("appliances: starting the command dispatcher failed")
         while True:
             try:
                 self.once()

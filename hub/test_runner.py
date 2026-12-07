@@ -12,6 +12,7 @@ class Runner(DiscoverRunner):
         from appliances.tests import lockorder
 
         lockorder.install()
+        _loopback_esphome_only()
 
     def build_suite(self, *args, **kwargs):
         from appliances.tests import lockorder
@@ -20,3 +21,24 @@ class Runner(DiscoverRunner):
         for test in iter_test_cases(suite):
             test.addCleanup(lockorder.check, test)
         return suite
+
+
+def _loopback_esphome_only():
+    """Plan §6.2: under test, the hub's ESPHome client may only reach this machine (the in-process
+    fake). Anything else raises before a socket is opened, so no test can reach a real device."""
+    import ipaddress
+
+    from appliances import worker
+
+    real = worker._default_client_factory
+
+    def guarded(host, port, noise_psk):
+        try:
+            ok = ipaddress.ip_address(str(host).strip("[]")).is_loopback
+        except ValueError:
+            ok = str(host).lower() == "localhost"
+        if not ok:
+            raise RuntimeError(f"tests may not open an ESPHome link to {host}:{port} (loopback only)")
+        return real(host, port, noise_psk)
+
+    worker._default_client_factory = guarded

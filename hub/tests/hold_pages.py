@@ -13,7 +13,8 @@ the file renders (a ``data-bdh-hold`` attribute it writes; a selector doesn't co
 HOLD_PAGES = {
     "hub_settings/templates/hub_settings/app_manage.html": ("manage",),
     "hub_settings/templates/hub_settings/_leftover_card.html": ("leftover",),
-    "appliances/templates/appliances/connectors.html": ("connectors", "connectors_no_connector"),
+    "appliances/templates/appliances/connectors.html": ("connectors", "connectors_no_connector",
+                                                        "connectors_allow_control"),
     "hub_settings/templates/hub_settings/ha.html": ("home_assistant",),
     "hub/static/hub/home_edit.js": ("home_edit",),
     "wallscreens/templates/wallscreens/_row.html": ("wall_screen_sign_in", "wall_screens"),

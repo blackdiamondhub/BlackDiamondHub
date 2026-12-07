@@ -507,7 +507,7 @@ class GroupedTextTests(_Fixture, TestCase):
 
         pump = appliance(self.install, key="hp1", name="Heat pump")
         kids = [Incident.objects.create(appliance=a, family=ap.OFFLINE, severity=ap.CHECK, headline="Offline.",
-                                        opened_at=self.now, source_key="host:192.168.10.28")
+                                        opened_at=self.now, source_key="host:192.0.2.28")
                 for a in (self.heater, pump)]
         parent = rules.group(kids[1], self.now)
         self.assertIsNotNone(parent)

@@ -64,8 +64,12 @@ class Appliance(LockFirstDelete):
 
     @classmethod
     def lock_children(cls, using, pks):
-        """Binding, mapping, incident, then delivery, each in pk order: the order an apply takes them."""
-        for model, field in ((Binding, "appliance"), (Mapping, "appliance"), (Incident, "appliance"),
+        """Auth epoch, binding, mapping, the control rows, incident, then delivery, each in pk order: the
+        order an apply and a command take them."""
+        for model, field in ((AuthEpoch, "appliance"), (Binding, "appliance"), (Mapping, "appliance"),
+                             (ControlApproval, "appliance"),
+                             (Command, "appliance"), (CommandAttempt, "command__appliance"),
+                             (Intent, "appliance"), (ControlOverride, "appliance"), (Incident, "appliance"),
                              (Delivery, "incident__appliance")):
             list(model._base_manager.using(using).select_for_update(of=("self",))
                  .filter(**{f"{field}__in": pks}).order_by("pk").values_list("pk", flat=True))
@@ -118,6 +122,7 @@ class Binding(LockFirstDelete):
 class Mapping(LockFirstDelete):
     objects = LockFirstQuerySet.as_manager()
 
+    objects = LockFirstQuerySet.as_manager()
     appliance = models.OneToOneField(Appliance, on_delete=models.CASCADE, related_name="mapping")
     version = models.PositiveIntegerField(default=0, help_text="Bumped on every approval.")
     esphome_host = models.CharField(max_length=200, blank=True)
@@ -235,3 +240,191 @@ class Delivery(LockFirstDelete):
     class Meta:
         constraints = [models.UniqueConstraint(fields=["incident", "channel", "seq"], name="delivery_once")]
         ordering = ["-created"]
+
+
+# -- control (docs/apps-and-connectors-design.md §5, §14.3; M3) ---------------------------------------------
+#
+# Rollback rule: these are new tables only, no column is added to an existing table, and none of their
+# references to an existing table is a database constraint (``db_constraint=False``, or a plain id
+# column), so the previous image still deletes appliances and uninstalls connectors on this schema
+# (tests/test_control_rollback_schema.py). What it leaves behind is swept by
+# ``appliances.control.pipeline.sweep_orphans`` on the worker tick. The cascades below are Django's,
+# taken in ``Appliance.lock_children`` order.
+
+def _no_db(to, **kw):
+    return models.ForeignKey(to, db_constraint=False, **kw)
+
+
+class ControlApproval(LockFirstDelete):
+    """An admin allowed the hub to command an appliance through its connector. Valid only while it
+    matches the binding's current (binding, mapping version, spec digest): anything that changes them,
+    including the previous image, invalidates it (``control.policy.approval_ok``)."""
+
+    objects = LockFirstQuerySet.as_manager()
+    appliance = _no_db(Appliance, on_delete=models.CASCADE, related_name="+")
+    binding_id = models.BigIntegerField()
+    mapping_version = models.PositiveIntegerField()
+    spec_digest = models.CharField(max_length=64)
+    roles = models.JSONField(default=list, blank=True)  # the command roles allowed, sorted
+    approved_by_id = models.IntegerField(null=True, blank=True)
+    approved_at = models.DateTimeField()
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    revoked_by_id = models.IntegerField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["appliance"], condition=Q(revoked_at__isnull=True),
+                                               name="one_live_control_approval")]
+
+
+class AuthEpoch(LockFirstDelete):
+    """S15 ``auth_epoch``: bumped in the same transaction as anything that could narrow who may command
+    the appliance. Shared with M5 (its ``appliances.preflight``); one row per appliance, created on
+    first use."""
+
+    # Shaped as M5's plan has it (S15; M5's appliances.preflight reads it too). This PR makes it: 0009 seeds a
+    # row for each appliance there was, epoch.ensure() makes one with each new appliance and at approval.
+    # A missing row reads as authority_changed. No database FK (rollback rule, M5 plan §5): the previous
+    # image deletes appliances without knowing this table.
+    objects = LockFirstQuerySet.as_manager()
+    appliance = models.OneToOneField(Appliance, on_delete=models.CASCADE, primary_key=True, related_name="+",
+                                     db_constraint=False)
+    auth_epoch = models.BigIntegerField(default=0)
+    updated = models.DateTimeField(auto_now=True)
+
+
+class Command(LockFirstDelete):
+    """One command (S2). ``refused`` promises nothing was sent; ``failed`` means something was or may
+    have been. Its state is final once ``settled_at`` is set and is never rewritten."""
+
+    objects = LockFirstQuerySet.as_manager()
+    command_id = models.UUIDField(primary_key=True)
+    correlation_id = models.UUIDField()
+    appliance = _no_db(Appliance, on_delete=models.CASCADE, related_name="+")
+    binding_id = models.BigIntegerField(null=True, blank=True)
+    install_id = models.IntegerField(null=True, blank=True)  # the submitting install (None: the hub UI)
+    app_id = models.CharField(max_length=64, blank=True)
+    mapping_version = models.PositiveIntegerField(default=0)
+    contract = models.CharField(max_length=80)
+    control = models.CharField(max_length=40)
+    value = models.JSONField(null=True)
+    kind = models.CharField(max_length=8)  # state | action
+    principal_class = models.CharField(max_length=8)  # guest | admin | hub
+    via = models.CharField(max_length=8)  # screen | voice | tool | page | hub
+    user_id = models.IntegerField(null=True, blank=True)
+    label = models.CharField(max_length=80, blank=True)  # who, in plain words ("Stefan", "Guest")
+    origin = models.CharField(max_length=8)  # ui | broker | hub
+    confirmation_id = models.UUIDField(null=True, blank=True, unique=True)  # S14
+    binding_gen = models.BigIntegerField()  # S15.2: captured once at accept, never refreshed
+    auth_epoch = models.BigIntegerField()
+    ticket_hash = models.CharField(max_length=64, blank=True)
+    forced = models.BooleanField(default=False)
+    transport = models.CharField(max_length=16, blank=True)  # inhub_esphome | execute
+    state = models.CharField(max_length=12)
+    reason = models.CharField(max_length=32, blank=True)
+    value_observed = models.JSONField(null=True, blank=True)
+    observed_at = models.DateTimeField(null=True, blank=True)
+    issued_at = models.DateTimeField()
+    send_by = models.DateTimeField()
+    observe_by = models.DateTimeField(null=True, blank=True)
+    dispatched_at = models.DateTimeField(null=True, blank=True)
+    settled_at = models.DateTimeField(null=True, blank=True)
+    # The one write permit (S4): set once by compare-and-set from NULL, never cleared.
+    permit_attempt = models.UUIDField(null=True, blank=True)
+    permitted_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["appliance", "control", "issued_at"], name="command_control_issued"),
+                   models.Index(fields=["state", "observe_by"], name="command_state_observe")]
+
+    @classmethod
+    def lock_children(cls, using, pks):
+        """Its attempts, then the intents that point at it (SET_NULL), in pk order."""
+        for model, field in ((CommandAttempt, "command"), (Intent, "command")):
+            list(model._base_manager.using(using).select_for_update(of=("self",))
+                 .filter(**{f"{field}__in": pks}).order_by("pk").values_list("pk", flat=True))
+
+
+class CommandAttempt(LockFirstDelete):
+    """One try at sending a command: the physical-send ledger. The caps count it, the startup sweep
+    reads it, and nothing ever re-sends an old row."""
+
+    objects = LockFirstQuerySet.as_manager()
+    attempt_id = models.UUIDField(primary_key=True)
+    command = models.ForeignKey(Command, on_delete=models.CASCADE, related_name="attempts")
+    n = models.PositiveSmallIntegerField()
+    binding_id = models.BigIntegerField()
+    mapping_version = models.PositiveIntegerField()
+    image = models.CharField(max_length=300, blank=True)
+    served = models.JSONField(default=list, blank=True)
+    transport = models.CharField(max_length=16)
+    role = models.CharField(max_length=40, blank=True)  # the mapping role the translation writes to
+    outcome = models.CharField(max_length=10)  # claimed | sending | sent | not_sent | uncertain
+    reason = models.CharField(max_length=32, blank=True)
+    claimed_at = models.DateTimeField()
+    send_by = models.DateTimeField()
+    preflight_at = models.DateTimeField(null=True, blank=True)
+    link_session = models.BigIntegerField(null=True, blank=True)
+    seq_at_send = models.BigIntegerField(null=True, blank=True)
+    sent_at = models.DateTimeField(null=True, blank=True)
+    host = models.CharField(max_length=80, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["command", "n"], name="attempt_n_once"),
+                       # The in-hub transport claims a command once, ever (pipeline.dispatch).
+                       models.UniqueConstraint(fields=["command"], condition=Q(transport="inhub_esphome"),
+                                               name="attempt_inhub_once")]
+        indexes = [models.Index(fields=["outcome", "sent_at"], name="attempt_outcome_sent")]
+
+
+class CommandRequest(models.Model):
+    """A caller's request id (S2, §5.7): the same (scope, request_id) gives the same command for 24 h."""
+
+    scope = models.CharField(max_length=24)  # app:<install pk> | ui:<user pk>
+    request_id = models.CharField(max_length=64)
+    payload_digest = models.CharField(max_length=64)
+    command = models.ForeignKey(Command, on_delete=models.CASCADE, related_name="+")
+    expires = models.DateTimeField()
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["scope", "request_id"], name="request_id_once")]
+
+
+class Intent(LockFirstDelete):
+    """What someone asked a ``kind: state`` control to be, for 24 h (§5.8). Active: the newest
+    unended one whose window is open."""
+
+    objects = LockFirstQuerySet.as_manager()
+    appliance = _no_db(Appliance, on_delete=models.CASCADE, related_name="+")
+    control = models.CharField(max_length=40)
+    value = models.JSONField(null=True)
+    source = models.CharField(max_length=8)  # admin | guest | hub
+    label = models.CharField(max_length=80, blank=True)
+    start = models.DateTimeField()
+    until = models.DateTimeField()
+    command = models.ForeignKey(Command, null=True, blank=True, on_delete=models.SET_NULL, related_name="+")
+    ended_at = models.DateTimeField(null=True, blank=True)
+    ended_how = models.CharField(max_length=16, blank=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["appliance", "control", "until"], name="intent_control_until")]
+
+
+class ControlOverride(LockFirstDelete):
+    """Changed at the appliance against an active intent (§5.8, §7.5): the banner until someone picks
+    Set back or Keep, or an admin command clears it."""
+
+    SET_BACK, KEEP, ADMIN_COMMAND = "set_back", "keep", "admin_command"
+
+    objects = LockFirstQuerySet.as_manager()
+    appliance = _no_db(Appliance, on_delete=models.CASCADE, related_name="+")
+    control = models.CharField(max_length=40)
+    value_reported = models.JSONField(null=True)
+    value_intended = models.JSONField(null=True)
+    since = models.DateTimeField()
+    cleared_at = models.DateTimeField(null=True, blank=True)
+    cleared_by_id = models.IntegerField(null=True, blank=True)
+    cleared_how = models.CharField(max_length=16, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["appliance", "control"], condition=Q(cleared_at__isnull=True),
+                                               name="one_live_override")]

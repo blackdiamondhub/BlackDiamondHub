@@ -43,7 +43,7 @@ def mapping_stamp(key, spec=SPEC):
     return _mapping_stamp(a, spec if bindings.active(a) is not None else None)
 
 
-def approved_mapping(appliance, host="192.168.10.28", ha_instance="ha", **kw):
+def approved_mapping(appliance, host="192.0.2.28", ha_instance="ha", **kw):
     fields = dict(
         version=1, esphome_host=host, ha_instance=ha_instance, ha_device="dev1",
         roles={"upper_temp": {"ha_entity": "sensor.econet_hpwh_upper_tank_temperature",
