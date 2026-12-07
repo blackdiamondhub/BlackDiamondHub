@@ -162,6 +162,39 @@ def _signal_condition(appliance, family, signals):
                      codes=sorted(s.code for s in signals), explains=explains)
 
 
+#: The sensors that count as a reading of the appliance's own state: measurements (temperatures, power,
+#: flow, speeds) and what its parts are doing (compressor, element). A key counts only when it is added here
+#: on purpose. Everything else a type has is listed in NOT_READINGS, with why it doesn't count; a test checks
+#: the two lists cover each type's sensors exactly, so a new sensor can't count, or fail to, silently.
+READINGS = {
+    "water_heater/1": frozenset({
+        "hot_water_pct", "upper_tank_temp", "lower_tank_temp", "ambient_temp", "evaporator_temp",
+        "suction_temp", "discharge_temp", "power_w", "compressor_on", "element_on"}),
+    "heat_pump/1": frozenset({
+        "compressor_on", "compressor_hz", "supply_temp", "return_temp", "delta_t", "inlet_temp",
+        "outlet_temp", "tank_temp", "outdoor_temp", "power_w", "heat_out_w", "cop", "flow_lpm", "fan_rpm",
+        "eev_steps"}),
+}
+#: Sensors a decoder emits even with no reading in hand: settings (what someone chose), link flags (the
+#: decoder computes them, e.g. online=False with only settings), defaults (operation "unknown", defrost False)
+#: and code lists (an empty list when no fault input arrived).
+NOT_READINGS = {
+    "water_heater/1": frozenset({"online", "mode", "setpoint", "alarm_codes"}),
+    "heat_pump/1": frozenset({"online", "working_mode", "operation", "setpoint", "cop_source", "defrost_on",
+                              "fault_codes"}),
+}
+#: The headline while the hub has no reading to judge by (never heard from it, or every reading is gone).
+NO_READINGS = "No readings yet."
+
+
+def has_reading(appliance):
+    """Whether a reading of the appliance's own state is stored (a READINGS sensor with a value). Stored
+    values survive a hub restart, so a restart never makes this False. A type with no READINGS entry has
+    nothing that counts, so it is never judged."""
+    return CurrentValue.objects.filter(appliance=appliance, sensor__in=READINGS.get(appliance.type, ()),
+                                       value__isnull=False).exists()
+
+
 def conditions(appliance, now):
     """What holds right now: ``({family: Condition}, verdict_is_unknown, unknown_headline)``."""
     from .models import Binding
@@ -214,6 +247,10 @@ def conditions(appliance, now):
         if family in conds:
             continue  # the hub's own offline/stale wins over a connector's signal of the same family
         conds[family] = _signal_condition(appliance, family, signals)
+    # Good, Check and Problem need a reading to judge by. Without one it's unknown and says why; offline
+    # and stale (above) still come first, and this opens no incident, so it never sends a push.
+    if not unknown and not has_reading(appliance):
+        unknown, unknown_headline = True, NO_READINGS
     return conds, unknown, unknown_headline
 
 

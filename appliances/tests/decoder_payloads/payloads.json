@@ -1,0 +1,151 @@
+{
+  "_provenance": {
+    "bdh-connector-arctic": "85e4a476c260a0aff607249f96a641eae1773cb4",
+    "bdh-connector-rheem-hpwh": "65f6d7bf99e6a3eb6e415845ce9480c09c0a9403",
+    "bdh-sdk": "0.65.0b3",
+    "generator": "appliances/tests/decoder_payloads/make.py"
+  },
+  "arctic_ha_no_faults": {
+    "body": {
+      "events": [],
+      "identity": {},
+      "observed_at": 1796600000.0,
+      "signals": [],
+      "values": {
+        "compressor_hz": null,
+        "compressor_on": null,
+        "cop": null,
+        "cop_source": null,
+        "defrost_on": null,
+        "delta_t": null,
+        "eev_steps": null,
+        "fan_rpm": null,
+        "fault_codes": [],
+        "flow_lpm": null,
+        "heat_out_w": null,
+        "inlet_temp": null,
+        "online": true,
+        "operation": "idle",
+        "outdoor_temp": null,
+        "outlet_temp": null,
+        "power_w": null,
+        "return_temp": null,
+        "setpoint": 45.0,
+        "supply_temp": null,
+        "tank_temp": null,
+        "working_mode": "heating"
+      }
+    },
+    "snapshot": {
+      "changed": [
+        "connected",
+        "working_mode",
+        "operation",
+        "active_setpoint"
+      ],
+      "source": "ha",
+      "states": {
+        "active_setpoint": {
+          "attributes": {
+            "unit_of_measurement": "°C"
+          },
+          "observed_at": 1796600000.0,
+          "state": "45.0"
+        },
+        "connected": {
+          "attributes": {},
+          "observed_at": 1796600000.0,
+          "state": "on"
+        },
+        "operation": {
+          "attributes": {},
+          "observed_at": 1796600000.0,
+          "state": "idle"
+        },
+        "unit_power": {
+          "attributes": {},
+          "observed_at": 1796600000.0,
+          "state": "on"
+        },
+        "working_mode": {
+          "attributes": {},
+          "observed_at": 1796600000.0,
+          "state": "heating"
+        }
+      }
+    },
+    "type": "heat_pump/1"
+  },
+  "rheem_settings_only": {
+    "body": {
+      "events": [],
+      "identity": {},
+      "observed_at": null,
+      "signals": [
+        {
+          "active": false,
+          "code": "element_no_power",
+          "explains": [],
+          "facts": {},
+          "family": "not_heating",
+          "guest_text": "",
+          "howto": null,
+          "severity": "problem",
+          "text": ""
+        }
+      ],
+      "values": {
+        "alarm_codes": null,
+        "ambient_temp": null,
+        "compressor_on": null,
+        "discharge_temp": null,
+        "element_on": null,
+        "evaporator_temp": null,
+        "hot_water_pct": null,
+        "lower_tank_temp": null,
+        "mode": "eco",
+        "online": false,
+        "power_w": null,
+        "setpoint": 51.67,
+        "suction_temp": null,
+        "upper_tank_temp": null
+      }
+    },
+    "snapshot": {
+      "changed": [
+        "water_heater",
+        "vacation",
+        "mode",
+        "microcontroller_connected"
+      ],
+      "source": "esphome",
+      "states": {
+        "microcontroller_connected": {
+          "attributes": {},
+          "observed_at": 1796600000.0,
+          "state": true
+        },
+        "mode": {
+          "attributes": {},
+          "observed_at": 1796600000.0,
+          "state": "Energy Saver"
+        },
+        "vacation": {
+          "attributes": {},
+          "observed_at": 1796600000.0,
+          "state": "Off"
+        },
+        "water_heater": {
+          "attributes": {
+            "preset_mode": "Energy Saver",
+            "target_temperature": 125.0,
+            "unit_of_measurement": "°F"
+          },
+          "observed_at": 1796600000.0,
+          "state": "heat_pump"
+        }
+      }
+    },
+    "type": "water_heater/1"
+  }
+}
