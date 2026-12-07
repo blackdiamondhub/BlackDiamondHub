@@ -111,7 +111,7 @@
             {% if form.app_id == row.install.app_id and errors_for.form %}<div class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ errors_for.form }}</div>{% endif %}
             {% if row.types %}
             <div class="fld">
-                <input type="text" class="hst-in txt" name="name" maxlength="80" placeholder="Name, like Water heater" aria-label="Name"
+                <input type="text" class="hst-in txt" name="label" maxlength="80" placeholder="Name, like Water heater" aria-label="Name"
                        value="{% if form.app_id == row.install.app_id %}{{ form.name }}{% endif %}" required>
                 {% if form.app_id == row.install.app_id and errors_for.name %}<small class="err">{{ errors_for.name }}</small>{% endif %}
             </div>

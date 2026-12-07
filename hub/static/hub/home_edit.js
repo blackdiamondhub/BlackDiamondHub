@@ -387,12 +387,11 @@
         var timer = setTimeout(function () { ctrl.abort(); }, ms);
         opts.signal = ctrl.signal;
         opts.credentials = 'same-origin';
-        var p = fetch(url, opts).then(function (r) {
-            // A body that doesn't arrive (or isn't JSON) is unread, never an
-            // empty answer: callers treat it as not knowing what happened.
-            return r.json().then(function (d) {
-                return { status: r.status, d: d && typeof d === 'object' ? d : {}, unread: !d || typeof d !== 'object' };
-            }, function () { return { status: r.status, d: {}, unread: true }; });
+        var p = fetch(url, opts).then(hubReply).then(function (res) {
+            // A body that doesn't arrive (or isn't JSON, or is the sign-in page a
+            // signed-out session lands on) is unread, never an empty answer:
+            // callers treat it as not knowing what happened.
+            return { status: res.status, d: res.d || {}, unread: !res.d };
         });
         p.abort = function () { ctrl.abort(); };
         p.then(function () { clearTimeout(timer); }, function () { clearTimeout(timer); });

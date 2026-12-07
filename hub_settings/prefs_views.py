@@ -44,7 +44,7 @@ def preferences(request):
     if request.method != "POST":
         return _page(request)
     post = request.POST
-    action = post.get("action", "")
+    action = post.get("op", "")
     user = request.user
     try:
         if action == "enable" and post.get("enabled") in ("true", "false"):
@@ -55,16 +55,16 @@ def preferences(request):
             prefs.add(post.get("text", ""), post.get("kind", ""), f"settings:{user.get_username()}")
             return _done("added")
         if action == "edit":
-            prefs.edit(_int(post.get("id")), post.get("text", ""), post.get("kind", ""))
+            prefs.edit(_int(post.get("pref")), post.get("text", ""), post.get("kind", ""))
             return _done("edited")
         if action == "delete":
-            prefs.forget(_int(post.get("id")))
+            prefs.forget(_int(post.get("pref")))
             return _done("deleted")
         if action == "delete_all" and post.get("confirm") == "yes":
             prefs.delete_all()
             return _done("cleared")
     except prefs.Invalid as exc:
-        editing = _int(post.get("id")) if action == "edit" else None
+        editing = _int(post.get("pref")) if action == "edit" else None
         return _page(request, str(exc), {"action": action, "text": post.get("text", "")[:500],
                                          "kind": post.get("kind", "")}, editing, status=400)
     return _page(request, "That didn't work; try again.", status=400)

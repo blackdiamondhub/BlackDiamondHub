@@ -70,7 +70,7 @@ class PagesTests(TestCase):
         page = self.client.get(reverse("appliances_connectors"))
         self.assertContains(page, "EcoNet")
         r = self.client.post(reverse("appliances_new", args=["econet"]),
-                             {"name": "Water heater", "type": "water_heater/1"})
+                             {"label": "Water heater", "type": "water_heater/1"})
         self.assertRedirects(r, reverse("appliances_mapping", args=["water-heater"]), fetch_redirect_response=False)
 
         page = self.client.get(reverse("appliances_mapping", args=["water-heater"]))
@@ -104,7 +104,7 @@ class PagesTests(TestCase):
         lease = leases.acquire("econet", "update")  # another process is updating it
         try:
             r = self.client.post(reverse("appliances_new", args=["econet"]),
-                                 {"name": "Water heater", "type": "water_heater/1"})
+                                 {"label": "Water heater", "type": "water_heater/1"})
         finally:
             lease.release()
         self.assertContains(r, "EcoNet is updating. Nothing has changed. Try again in a minute.", status_code=409)
@@ -125,7 +125,7 @@ class PagesTests(TestCase):
 
         with mock.patch.object(bindings, "check_key", uninstalled_meanwhile):
             r = self.client.post(reverse("appliances_new", args=["econet"]),
-                                 {"name": "Water heater", "type": "water_heater/1"})
+                                 {"label": "Water heater", "type": "water_heater/1"})
         self.assertRedirects(r, reverse("appliances_connectors"), fetch_redirect_response=False)
         self.assertFalse(Appliance.objects.exists())
         self.assertContains(self.client.get(reverse("appliances_connectors")),
@@ -145,7 +145,7 @@ class PagesTests(TestCase):
 
         with mock.patch.object(bindings, "check_key", updated_meanwhile):
             r = self.client.post(reverse("appliances_new", args=["econet"]),
-                                 {"name": "Water heater", "type": "water_heater/1"})
+                                 {"label": "Water heater", "type": "water_heater/1"})
         self.assertContains(r, "Nothing has changed.", status_code=409)
         self.assertContains(r, '<div class="hst-note info" role="status"><i class="fas fa-circle-info" '
                                'aria-hidden="true"></i> EcoNet can', status_code=409)
@@ -156,7 +156,7 @@ class PagesTests(TestCase):
         (not a 404, nor an error on a type picker the page no longer shows), and nothing is added."""
         from broker.models import AppInstall
 
-        form = {"name": "Water heater", "type": "water_heater/1"}
+        form = {"label": "Water heater", "type": "water_heater/1"}
         row = AppInstall.objects.get(app_id="econet")
         row.manifest = dict(row.manifest, appliance_types=[])
         row.save(update_fields=["manifest"])
@@ -189,7 +189,7 @@ class PagesTests(TestCase):
 
     def test_bad_appliance_id_is_refused(self):
         r = self.client.post(reverse("appliances_new", args=["econet"]),
-                             {"name": "Heater", "key": "Bad Key!", "type": "water_heater/1"})
+                             {"label": "Heater", "key": "Bad Key!", "type": "water_heater/1"})
         self.assertEqual(r.status_code, 400)
         self.assertFalse(Appliance.objects.exists())
 
@@ -355,7 +355,7 @@ class IdentityTests(TestCase):
         self.assertEqual(self.values()["model"], ("ProTerra 80", "staff"))
         self.client.post(url, {"brand": "", "model": "ProTerra 80", "installer": "Acme Plumbing"})
         self.assertEqual(self.values()["brand"], ("", ""))  # a blank edit hides what the connector said
-        self.client.post(url, {"reset": "model"})
+        self.client.post(url, {"reset_field": "model"})
         self.assertEqual(self.values()["model"], ("CPROPH80 v2", "reported"))
 
     def test_details_page_and_card_header(self):

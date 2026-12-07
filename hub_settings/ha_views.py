@@ -350,20 +350,24 @@ def ha_mode(request):
     from broker import ha_policy
 
     by = request.user.get_username()
-    action = request.POST.get("action", "")
+    op = request.POST.get("op", "")
     to = redirect(reverse("hub_settings_ha") + "#ha-mode")
+    done = False
     try:
-        if action == "mode":
+        if op == "mode":
             value = {"log": "log", "enforce": "enforce", "off": "off"}.get(request.POST.get("mode", ""))
             if value is None:
                 messages.error(request, "Not saved: choose Allow or Block.", extra_tags="ha-mode")
-                return to
+                return JsonResponse({"ok": False, "error": "mode"}, status=400) if wants_json(request) else to
             ha_policy.set_mode(value, by=by)
             messages.success(request, "Saved.", extra_tags="ha-mode")
-        elif action == "waive":
+            done = True
+        elif op == "waive":
             ha_policy.waive(request.POST.get("app", ""), by=by)
-        elif action == "unwaive":
+            done = True
+        elif op == "unwaive":
             ha_policy.unwaive(request.POST.get("app", ""), by=by)
+            done = True
         else:
             messages.error(request, "Not saved.", extra_tags="ha-mode")
     except ha_policy.GateClosed:
@@ -372,5 +376,6 @@ def ha_mode(request):
     except ValueError:
         messages.error(request, "Not saved: that app isn't installed any more.", extra_tags="ha-mode")
     if wants_json(request):
-        return JsonResponse({"ok": True})
+        # ok only when something was saved: a page's hold shows its result from this.
+        return JsonResponse({"ok": True} if done else {"ok": False}, status=200 if done else 409)
     return to

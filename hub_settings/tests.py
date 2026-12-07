@@ -146,7 +146,7 @@ class SettingsPageTests(TestCase):
     def test_reset_deletes_saved_value(self):
         self.client.force_login(self.staff)
         self.post(idle="15")
-        self.client.post(self.url, {"reset": "idle"})
+        self.client.post(self.url, {"_use_default": "idle"})
         self.assertFalse(AppSetting.objects.filter(key="idle").exists())
         self.assertEqual(app_setting("demo", "idle", 5), 5)
 
@@ -272,7 +272,7 @@ class HomeLayoutPageTests(TestCase):
         self.assertEqual(self.saved(), layout)
         # The page now carries the stored revision, so saving again goes through.
         self.assertContains(response, f'value="{layout_store.read()[1]}"', status_code=409)
-        response = self.client.post(self.url, {"rev": old, "reset": "1"})
+        response = self.client.post(self.url, {"rev": old, "_use_default": "1"})
         self.assertEqual(response.status_code, 409)
         self.assertEqual(self.saved(), layout)
         # A post without any revision (an old page) is refused too.
@@ -358,8 +358,8 @@ class HomeLayoutPageTests(TestCase):
     def test_reset_deletes_layout(self):
         self.client.force_login(self.staff)
         self.post({"layout": json.dumps(self.full(more=[{"id": "hub:lodge", "size": "s"}]))})
-        self.assertContains(self.client.get(self.url), 'name="reset"')
-        self.assertRedirects(self.post({"reset": "1"}), self.url + "?saved=1")
+        self.assertContains(self.client.get(self.url), 'name="_use_default"')
+        self.assertRedirects(self.post({"_use_default": "1"}), self.url + "?saved=1")
         self.assertFalse(AppSetting.objects.exists())
 
 
@@ -408,7 +408,7 @@ class QuickActionsPageTests(TestCase):
                                         "modes": {"announce": ["admin"]}})
         page = self.client.get(self.url)
         self.assertContains(page, 'data-key="lights/movie" aria-label="Pin Movie" checked')
-        self.assertContains(page, 'name="reset"')
+        self.assertContains(page, 'name="_use_default"')
 
     def test_bad_value_is_rejected(self):
         self.client.force_login(self.staff)
@@ -424,7 +424,7 @@ class QuickActionsPageTests(TestCase):
     def test_reset_deletes_prefs(self):
         self.client.force_login(self.staff)
         self.post(grouped=False)
-        self.assertRedirects(self.client.post(self.url, {"reset": "1"}), self.url + "?saved=1")
+        self.assertRedirects(self.client.post(self.url, {"_use_default": "1"}), self.url + "?saved=1")
         self.assertFalse(AppSetting.objects.exists())
 
     @override_settings(HUB_PLUGINS=())
@@ -479,7 +479,7 @@ class LocationPageTests(TestCase):
         self.guest = User.objects.create_user("guest", password="pw")
 
     def post(self, **overrides):
-        data = {"name": "Sun Peaks", "region": "British Columbia", "country": "Canada", "country_code": "ca",
+        data = {"place_name": "Sun Peaks", "region": "British Columbia", "country": "Canada", "country_code": "ca",
                 "latitude": "50.8833", "longitude": "-119.9", "geo_timezone": "America/Vancouver",
                 "tz_auto": "on", "timezone": ""}
         data.update(overrides)
@@ -507,9 +507,9 @@ class LocationPageTests(TestCase):
         self.assertContains(self.client.get(self.url), '<input type="radio" name="units" value="metric" checked>')
         # Units save even when the city isn't valid, and only a real change resets the cache.
         with mock.patch("hub.status.forget_units") as forget, mock.patch.object(store, "TTL", 0):
-            self.assertEqual(self.post(name="", units="imperial").status_code, 400)
-            self.post(name="", units="imperial")
-            self.post(name="", units="kelvin")
+            self.assertEqual(self.post(place_name="", units="imperial").status_code, 400)
+            self.post(place_name="", units="imperial")
+            self.post(place_name="", units="kelvin")
         self.assertEqual(forget.call_count, 1)
         self.assertEqual(AppSetting.objects.get(app_id="hub", key="units").value, "imperial")
         with mock.patch.object(store, "TTL", 0):
@@ -538,7 +538,7 @@ class LocationPageTests(TestCase):
 
     def test_rejects_bad_values(self):
         self.client.force_login(self.staff)
-        for overrides in ({"latitude": "91"}, {"longitude": "x"}, {"name": ""},
+        for overrides in ({"latitude": "91"}, {"longitude": "x"}, {"place_name": ""},
                           {"tz_auto": None, "timezone": "Mars/Base"},
                           {"geo_timezone": ""}):
             with self.subTest(**overrides):

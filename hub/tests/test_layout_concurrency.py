@@ -83,7 +83,7 @@ class LayoutRaceTests(TransactionTestCase):
         return lambda client: client.post(SETTINGS_URL, {"rev": rev, "layout": layout})
 
     def settings_reset(self, rev):
-        return lambda client: client.post(SETTINGS_URL, {"rev": rev, "reset": "1"})
+        return lambda client: client.post(SETTINGS_URL, {"rev": rev, "_use_default": "1"})
 
     def home_save(self, state, size):
         groups = [{"key": g["key"], "tiles": [dict(t, size=size) for t in g["tiles"]]}

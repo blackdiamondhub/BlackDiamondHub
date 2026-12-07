@@ -304,6 +304,7 @@ class HoldCancelTests(SeleniumTestCase):
             WebDriverWait(self.browser, 10).until(lambda d: d.find_element(By.CSS_SELECTOR, "#hm-off summary")).click()
 
         return (reverse("hub_settings_ha"), "#hm-off-btn", lambda: ha_policy.mode() == "off", open_fold)
+
     def case_home_edit(self):
         # The home screen's Uninstall panel: hold a container app's tile, then "Uninstall app".
         from django.test import override_settings
@@ -915,3 +916,74 @@ class HoldCancelTests(SeleniumTestCase):
             self.touch("touchEnd")
             WebDriverWait(self.browser, 15).until(lambda d: acted(), f"{name}: a full hold didn't act")
         self.each_page(check)
+
+    # -- a hold's success is the hub's own JSON "ok", never just a 2xx (hubReply) ----------------
+
+    def test_ha_off_hold_signed_out_says_not_turned_off(self):
+        # The session expired while the page was open: the post lands on the sign-in page,
+        # a 200 with HTML. That is not "turned off".
+        from broker import ha_policy
+
+        path, selector, acted, open_fold = self.case_ha_limits_off()
+        self.prepare = open_fold
+        btn, x, y, ms = self.open(path, selector)
+        self.browser.delete_cookie("sessionid")
+        self.full_hold(x, y, ms)
+        self.wait_state(btn, "err")
+        self.assertIn("Not turned off", btn.text)
+        self.assertEqual(ha_policy.mode(), "log")
+        time.sleep(1)  # and no reload pretends it worked
+        self.assertIn("Not turned off", btn.text)
+
+    def test_ha_off_hold_shows_each_answer(self):
+        from broker import ha_policy
+
+        for case, answer, want in (
+            ("the hub said no", "(409, {ok: false})", "err"),
+            ("a 200 that isn't the hub's ok", "(200, {saved: true})", "err"),
+            ("a 200 with HTML", "(200, '<html>Sign in</html>')", "err"),
+            ("the network broke", "(0)", "err"),
+        ):
+            with self.subTest(case):
+                path, selector, acted, open_fold = self.case_ha_limits_off()
+                self.prepare = open_fold
+                btn, x, y, ms = self.open(path, selector)
+                self.js(GATE)
+                self.full_hold(x, y, ms)
+                self.wait_state(btn, "pending")
+                self.js(f"window.__gate.shift(){answer}")
+                self.wait_state(btn, want)
+                self.assertIn("Not turned off", btn.text)
+                self.assertEqual(ha_policy.mode(), "log")
+
+    def test_hub_reply_counts_only_the_hubs_own_ok(self):
+        self.browser.get(self.live_server_url + reverse("hub_settings_ha"))
+        got = self.browser.execute_async_script("""
+            const done = arguments[arguments.length - 1];
+            const json = {'Content-Type': 'application/json'};
+            const cases = {
+                ok: new Response('{"ok": true}', {status: 200, headers: json}),
+                said_no: new Response('{"ok": false}', {status: 200, headers: json}),
+                no_ok_field: new Response('{"saved": true}', {status: 200, headers: json}),
+                ok_but_500: new Response('{"ok": true}', {status: 500, headers: json}),
+                html_200: new Response('<html>Sign in</html>', {status: 200, headers: {'Content-Type': 'text/html'}}),
+                json_typed_html: new Response('<html>', {status: 200, headers: json}),
+                array: new Response('[1]', {status: 200, headers: json}),
+                redirected: (function () {
+                    const r = new Response('{"ok": true}', {status: 200, headers: json});
+                    Object.defineProperty(r, 'redirected', {value: true});
+                    return r;
+                })(),
+            };
+            const names = Object.keys(cases);
+            Promise.all(names.map(n => hubReply(cases[n]))).then(rs => {
+                const out = {};
+                names.forEach((n, i) => { out[n] = [rs[i].ok, rs[i].d === null ? null : 'd']; });
+                done(out);
+            });
+        """)
+        self.assertEqual(got, {
+            "ok": [True, "d"], "said_no": [False, "d"], "no_ok_field": [False, "d"], "ok_but_500": [False, "d"],
+            "html_200": [False, None], "json_typed_html": [False, None], "array": [False, None],
+            "redirected": [False, None],
+        })

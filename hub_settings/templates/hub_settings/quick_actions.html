@@ -59,7 +59,7 @@
             <p>The one-tap buttons along the bottom of the home screen.</p>
         </div>
         <div class="act">
-            {% if customised %}<button type="submit" name="reset" value="1" class="hst-btn ghost" formnovalidate>Reset</button>{% endif %}
+            {% if customised %}<button type="submit" name="_use_default" value="1" class="hst-btn ghost" formnovalidate>Reset</button>{% endif %}
             <button type="submit" class="hst-btn" data-save>Save</button>
         </div>
     </div>
@@ -163,7 +163,7 @@
         form.bdhState = function () { return JSON.stringify(state()); };
 
         form.addEventListener('submit', function (e) {
-            if (e.submitter && e.submitter.name === 'reset') return;
+            if (e.submitter && e.submitter.name === '_use_default') return;
             document.getElementById('qa-value').value = form.bdhState();
         });
 

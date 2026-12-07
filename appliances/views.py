@@ -389,7 +389,7 @@ def appliance_new(request, app_id):
         return redirect(reverse("appliances_connectors"))
     if (install.manifest or {}).get("kind") != "connector":
         raise Http404("not a connector")
-    name = request.POST.get("name", "").strip()
+    name = request.POST.get("label", "").strip()
     key = request.POST.get("key", "").strip().lower() or _key_from(name)
     type_id = request.POST.get("type", "")
     errors = {}
@@ -768,7 +768,7 @@ def details_page(request, key):
 
     appliance = get_object_or_404(Appliance.objects.select_related("mapping"), key=key)
     if request.method == "POST":
-        reset = [request.POST["reset"]] if request.POST.get("reset") in identity.NAMES else []
+        reset = [request.POST["reset_field"]] if request.POST.get("reset_field") in identity.NAMES else []
         posted = {} if reset else {n: request.POST[n] for n in identity.NAMES if n in request.POST}
         staff = identity.edit(appliance, posted, reset)
         if staff != (appliance.identity_staff or {}):

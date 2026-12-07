@@ -20,11 +20,15 @@
         return fetch(url, {
             method: 'POST', credentials: 'same-origin', body: body,
             headers: { 'X-CSRFToken': csrf, 'Accept': 'application/json' },
-        }).then(function (r) {
-            return r.json().catch(function () { return {}; }).then(function (j) { j._status = r.status; return j; });
+        }).then(hubReply).then(function (res) {
+            // _status 200 only for the hub's own ok: a signed-out session's sign-in page is 0.
+            var j = res.d || {};
+            j._status = res.ok ? 200 : (res.d && res.status !== 200 ? res.status : 0);
+            return j;
         });
     }
     function get(url) {
+        // Not a hold's result (hubReply guard): the rows poll; a signed-out reply isn't JSON and throws.
         return fetch(url, { credentials: 'same-origin', headers: { 'Accept': 'application/json' }, cache: 'no-store' })
             .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); });
     }

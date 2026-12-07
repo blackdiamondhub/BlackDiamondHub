@@ -176,6 +176,7 @@ delete shows the outcome with the card under it, even when no rows are left.{% e
             if (anchored && at && (landed === null || Math.abs(at.getBoundingClientRect().top - landed) < 1)) reveal();
         }
         if (slot) {
+            // Not a hold's result (hubReply guard): loads a card's HTML; redirects are errors and the header proves it's the card.
             fetch(slot.dataset.url, {credentials: 'same-origin', redirect: 'error'})
                 .then(function (r) {
                     if (!r.ok || r.redirected || r.headers.get('X-Leftover-Card') !== '1') throw new Error(r.status);

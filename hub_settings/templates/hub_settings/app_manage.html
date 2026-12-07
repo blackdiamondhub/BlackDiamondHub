@@ -185,10 +185,7 @@ document.addEventListener('DOMContentLoaded', function () {
         var deadline = new Promise(function (resolve, reject) {
             timer = setTimeout(function () { ctrl.abort(); reject(new Error('no reply')); }, ms);
         });
-        var reply = fetch(url, opts).then(function (r) {
-            return r.json().then(function (d) { return { status: r.status, d: d && typeof d === 'object' ? d : null }; },
-                                 function () { return { status: r.status, d: null }; });
-        });
+        var reply = fetch(url, opts).then(hubReply);
         return Promise.race([reply, deadline]).then(function (res) {
             clearTimeout(timer);
             return res;

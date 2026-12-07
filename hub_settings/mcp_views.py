@@ -76,7 +76,7 @@ def _create(request):
     nonce = request.POST.get("nonce", "")
     if McpClient.objects.filter(create_nonce=nonce).exists():
         return _page(request, already=True)
-    name = (request.POST.get("name") or "").strip()
+    name = (request.POST.get("token_name") or "").strip()
     preset, scopes = _scopes_from(request.POST)
     errors = {}
     if not NONCE_RE.fullmatch(nonce):
@@ -116,7 +116,7 @@ def mcp(request):
         return _page(request)
     if not request.user.is_superuser:
         return HttpResponseForbidden("Only a superuser can change MCP access.")
-    action = request.POST.get("action")
+    action = request.POST.get("op")
     if action == "create":
         return _create(request)
     if action == "revoke":

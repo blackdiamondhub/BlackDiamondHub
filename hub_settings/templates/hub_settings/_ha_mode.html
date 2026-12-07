@@ -34,6 +34,7 @@
     /* The Off hold sits at the right of its fold, as every hub hold does: it grows leftward, so its
        right edge stays put while it shows a longer result (hold rule, test_holds_ui). */
     #hm-off-form { display: flex; justify-content: flex-end; }
+    #ha-mode .hm-off-sub { padding: 0 0 12px; margin: 0; }
     #ha-mode .bdh-hold { width: auto; max-width: 100%; }
     @media (max-width: 600px) {
         #ha-mode .hm-app .hm-act { padding-left: 22px; }
@@ -46,7 +47,7 @@
     {% for m in messages %}{% if 'ha-mode' in m.tags %}<div class="hst-note {% if m.level_tag == 'error' %}bad{% else %}ok{% endif %}" role="status">{{ m }}</div>{% endif %}{% endfor %}
     {% if hm.mode == 'off' %}<div class="hst-note warn" role="status"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Limits on what apps control in Home Assistant are off. Choose Allow or Block and save to turn them back on.</div>{% endif %}
     <form method="post" action="{% url 'hub_settings_ha_mode' %}" id="hm-form">{% csrf_token %}
-        <input type="hidden" name="action" value="mode">
+        <input type="hidden" name="op" value="mode">
         <div class="hst-row"><div class="lbl"><b>Apps that aren't limited yet</b>
             <small>Apps that list what they control are always limited. This is for older apps that can still control anything.</small></div></div>
         <label class="hm-choice"><input type="radio" name="mode" value="log"{% if hm.mode == 'log' %} checked{% endif %}> Allow, and record what they do</label>
@@ -67,8 +68,8 @@
                 {% elif r.refused or r.legacy %}<span class="hm-mark warn"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Not ready</span>{% endif %}</span>
             <i class="fas fa-chevron-right hm-chev" aria-hidden="true"></i>
         </a>
-        {% if r.waive %}<div class="hm-act"><form method="post" action="{% url 'hub_settings_ha_mode' %}">{% csrf_token %}<input type="hidden" name="action" value="waive"><input type="hidden" name="app" value="{{ r.app_id }}"><button class="hst-btn ghost" type="submit">Block anyway</button></form></div>
-        {% elif r.unwaive %}<div class="hm-act"><form method="post" action="{% url 'hub_settings_ha_mode' %}">{% csrf_token %}<input type="hidden" name="action" value="unwaive"><input type="hidden" name="app" value="{{ r.app_id }}"><button class="hst-btn ghost" type="submit">Undo</button></form></div>{% endif %}
+        {% if r.waive %}<div class="hm-act"><form method="post" action="{% url 'hub_settings_ha_mode' %}">{% csrf_token %}<input type="hidden" name="op" value="waive"><input type="hidden" name="app" value="{{ r.app_id }}"><button class="hst-btn ghost" type="submit">Block anyway</button></form></div>
+        {% elif r.unwaive %}<div class="hm-act"><form method="post" action="{% url 'hub_settings_ha_mode' %}">{% csrf_token %}<input type="hidden" name="op" value="unwaive"><input type="hidden" name="app" value="{{ r.app_id }}"><button class="hst-btn ghost" type="submit">Undo</button></form></div>{% endif %}
     </div>
     {% empty %}
     <div class="hm-sub">No app controls Home Assistant.</div>
@@ -79,8 +80,9 @@
     <details id="hm-off" class="ha-fold">
         <summary><span class="lbl">Turn off all limits (only to undo a problem)</span><i class="fas fa-chevron-down ha-chev" aria-hidden="true"></i></summary>
         <div class="in">
+            <p class="hm-sub hm-off-sub">Older apps can control anything in Home Assistant until you choose Allow or Block and save again.</p>
             <form method="post" action="{% url 'hub_settings_ha_mode' %}" id="hm-off-form">{% csrf_token %}
-                <input type="hidden" name="action" value="mode"><input type="hidden" name="mode" value="off">
+                <input type="hidden" name="op" value="mode"><input type="hidden" name="mode" value="off">
                 <button type="button" id="hm-off-btn" data-bdh-hold data-hold-variant="compact" data-hold-tone="danger"
                         aria-label="Press and hold to turn off limits for all apps"><span class="lbl">Turn off limits for all apps</span></button>
             </form>
@@ -115,14 +117,16 @@
         var btn = document.getElementById('hm-off-btn'), off = document.getElementById('hm-off-form');
         if (!btn || !window.bdh || !bdh.hold) return;
         bdh.hold(btn, function () {
-            // getAttribute: the form's own input named "action" shadows off.action.
+            var no = { state: 'err', label: 'Not turned off', sub: 'Try again in a minute.', reset: 5000 };
+            // Only the hub's own "ok" counts: a signed-out session lands on the sign-in page with a 200.
             return fetch(off.getAttribute('action'), { method: 'POST', body: new FormData(off), credentials: 'same-origin',
                                        headers: { 'Accept': 'application/json' } })
-                .then(function (r) {
-                    if (!r.ok) return { state: 'err', label: 'Not turned off', sub: 'Try again in a minute.', reset: 5000 };
+                .then(hubReply)
+                .then(function (res) {
+                    if (!res.ok) return no;
                     setTimeout(function () { location.reload(); }, 600);
                     return 'ok';
-                });
+                }, function () { return no; });
         });
     });
 })();

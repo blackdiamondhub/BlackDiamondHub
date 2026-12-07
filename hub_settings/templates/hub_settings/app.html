@@ -31,7 +31,7 @@
             </div>
             <div class="ctl">
                 {% if r.saved %}
-                <button type="submit" name="reset" value="{{ r.s.key }}" class="hst-reset" formnovalidate title="Use the default">Reset</button>
+                <button type="submit" name="_use_default" value="{{ r.s.key }}" class="hst-reset" formnovalidate title="Use the default">Reset</button>
                 {% else %}
                 <input type="hidden" name="{{ r.s.key }}__unset" value="1">
                 {% endif %}
@@ -54,7 +54,7 @@
             </label>
             {% if r.saved %}
             <div class="ctl">
-                <button type="submit" name="reset" value="{{ r.s.key }}" class="hst-reset" formnovalidate title="Use the default">Reset</button>
+                <button type="submit" name="_use_default" value="{{ r.s.key }}" class="hst-reset" formnovalidate title="Use the default">Reset</button>
             </div>
             {% endif %}
             {# Ids are hst-text-N, never built from the key: textsetting.js puts them in CSS selectors. #}
@@ -96,7 +96,7 @@
             </label>
             <div class="ctl">
                 {% if r.saved %}
-                <button type="submit" name="reset" value="{{ r.s.key }}" class="hst-reset" formnovalidate
+                <button type="submit" name="_use_default" value="{{ r.s.key }}" class="hst-reset" formnovalidate
                         title="Use the default ({{ r.default }})">Reset</button>
                 {% endif %}
                 {% if r.s.type == 'bool' %}

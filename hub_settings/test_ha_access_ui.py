@@ -486,36 +486,57 @@ class ModeTests(HaScreens):
 
     def test_block_is_refused_until_the_gate_opens(self):
         self.assertIn('value="enforce" disabled', self.page())
-        self.post(action="mode", mode="enforce")
+        self.post(op="mode", mode="enforce")
         self.assertEqual(ha_policy.mode(), "log")
         self.assertIn("isn&#x27;t ready to block yet. Nothing changed.", self.page())
 
     def test_block_anyway_and_undo(self):
         self.assertIn("Block anyway", self.page())
-        self.post(action="waive", app="hello")
+        self.post(op="waive", app="hello")
         self.assertTrue(HaGateWaiver.objects.filter(app_id="hello").exists())
         page = self.page()
         self.assertIn("Counted as ready by stefan", page)
         self.assertIn(">Undo<", page)
-        self.post(action="unwaive", app="hello")
+        self.post(op="unwaive", app="hello")
         self.assertFalse(HaGateWaiver.objects.filter(app_id="hello").exists())
 
     def test_off_and_back(self):
-        r = self.client.post(reverse("hub_settings_ha_mode"), {"action": "mode", "mode": "off"},
+        r = self.client.post(reverse("hub_settings_ha_mode"), {"op": "mode", "mode": "off"},
                              HTTP_ACCEPT="application/json")
         self.assertEqual(json.loads(r.content), {"ok": True})
         self.assertEqual(ha_policy.mode(), "off")
         self.assertIn("Choose Allow or Block and save to turn them back on.", self.page())
-        self.post(action="mode", mode="log")
+        self.post(op="mode", mode="log")
         self.assertEqual(ha_policy.mode(), "log")
 
     def test_a_bad_mode_is_refused(self):
-        self.post(action="mode", mode="everything")
+        self.post(op="mode", mode="everything")
+        self.assertEqual(ha_policy.mode(), "log")
+
+    def test_json_says_ok_only_when_something_was_saved(self):
+        def js(**data):
+            r = self.client.post(reverse("hub_settings_ha_mode"), data, HTTP_ACCEPT="application/json")
+            return r.status_code, json.loads(r.content)
+        self.assertEqual(js(op="mode", mode="enforce"), (409, {"ok": False}))  # the gate is closed
+        self.assertEqual(js(op="mode", mode="everything"), (400, {"ok": False, "error": "mode"}))
+        self.assertEqual(js(op="waive", app="nope"), (409, {"ok": False}))
+        self.assertEqual(js(op="nope"), (409, {"ok": False}))
+        # The old field name is not read any more: nothing is saved.
+        self.assertEqual(js(action="mode", mode="off"), (409, {"ok": False}))
+        self.assertEqual(ha_policy.mode(), "log")
+
+    def test_a_signed_out_hold_gets_no_json(self):
+        # What the Off hold's fetch sees once the session has expired: the sign-in page.
+        self.client.logout()
+        r = self.client.post(reverse("hub_settings_ha_mode"), {"op": "mode", "mode": "off"},
+                             HTTP_ACCEPT="application/json", follow=True)
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn("application/json", r.get("Content-Type", ""))
         self.assertEqual(ha_policy.mode(), "log")
 
     def test_guests_cannot_post(self):
         self.client.logout()
-        r = self.post(action="mode", mode="off")
+        r = self.post(op="mode", mode="off")
         self.assertNotEqual(ha_policy.mode(), "off")
         self.assertIn(r.status_code, (302, 403))
 
@@ -719,7 +740,7 @@ class UxReturnTests(HaScreens):
         services.install("hello")
         url = reverse("hub_settings_ha")
         self.assertIn("Block anyway", self.client.get(url).content.decode())
-        self.client.post(reverse("hub_settings_ha_mode"), {"action": "waive", "app": "hello"})
+        self.client.post(reverse("hub_settings_ha_mode"), {"op": "waive", "app": "hello"})
         page = self.client.get(url).content.decode()
         self.assertRegex(page, r"No calls in the last 7 days\. Counted as ready by stefan, Today, \d{1,2}:\d\d [AP]M\.")
         self.assertIn(">Undo<", page)

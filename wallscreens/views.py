@@ -319,7 +319,8 @@ def sign_in(request, public_id):
 
 
 def _grant_json(grant):
-    return {"op": grant.op, "state": grant.state, "name": grant.screen.name,
+    # "ok": the hub handled it (hubReply); "state" says how it went.
+    return {"ok": True, "op": grant.op, "state": grant.state, "name": grant.screen.name,
             "as": core.display_name(grant.principal),
             "already": grant.detail if grant.state == ScreenGrant.ALREADY else "",
             "detail": "" if grant.state == ScreenGrant.ALREADY else grant.detail}

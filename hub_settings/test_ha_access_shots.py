@@ -606,7 +606,7 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
         services.install("hello")
         self.shoot("81_mode_block_anyway", ha, anchor="#ha-mode")
         assert "Block anyway" in self.client.get(ha).content.decode(), "81 block anyway"
-        self.client.post(reverse("hub_settings_ha_mode"), {"action": "waive", "app": "hello"})
+        self.client.post(reverse("hub_settings_ha_mode"), {"op": "waive", "app": "hello"})
         self.shoot("81_mode_after_block_anyway", ha, anchor="#ha-mode")
         after = self.client.get(ha).content.decode()
         assert "Counted as ready by stefan, Today," in after and "hm-mark ok" in after and ">Undo<" in after, "81 waive"
@@ -621,6 +621,72 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
             assert not any(s.proposed for s in HaPickState.objects.filter(install=rec)), "MI got seeds"
             self.shoot("46_mi_install_no_seeds", reverse("hub_settings_app_manage", args=[dc]), anchor="#ha")
         self.report()
+
+    def test_off_hold(self):
+        # Settings -> Home Assistant -> "Turn off all limits": the fold open with the hold idle, the
+        # hold mid-fill, "Not turned off" (the session expired: the post lands on the sign-in page),
+        # and the page after Off with its banner.
+        self.reset()
+        self.publish(ver("1.0.0", LEGACY))
+        services.install("hello")
+        ha = reverse("hub_settings_ha")
+        for w, h in ((1920, 1080), (1280, 800), (390, 844)):
+            ha_policy._store_mode("log")
+            pg = self.page(w, h)
+            pg.goto(self.live_server_url + ha)
+            pg.wait_for_load_state("networkidle")
+            pg.add_style_tag(content=".hst-dirty:not(.on){display:none!important}")
+            pg.click("#hm-off summary")
+            pg.wait_for_timeout(400)
+            pg.evaluate("document.getElementById('hm-off').scrollIntoView({block: 'center'})")
+            pg.wait_for_selector("#hm-off-btn[data-hold='idle']")
+            over = pg.evaluate("() => {" + OVERFLOW + "}")
+            if over[0] or over[1]:
+                self.problems.append(("90_off", w, over))
+            pg.screenshot(path=f"{OUT}/90_off_fold_open_{w}.png")
+            box = pg.locator("#hm-off-btn").bounding_box()
+            x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+            pg.mouse.move(x, y)
+            pg.mouse.down()
+            pg.wait_for_timeout(650)
+            pg.screenshot(path=f"{OUT}/91_off_mid_fill_{w}.png")
+            pg.mouse.move(x, y - 400)  # off the button: cancelled
+            pg.mouse.up()
+            pg.wait_for_selector("#hm-off-btn[data-hold='idle']", timeout=8000)
+            # Signed out while the page was open.
+            pg.context.clear_cookies()
+            pg.mouse.move(x, y)
+            pg.mouse.down()
+            pg.wait_for_selector("#hm-off-btn[data-hold='err']", timeout=8000)
+            pg.mouse.up()
+            pg.wait_for_timeout(300)
+            assert "Not turned off" in pg.inner_text("#hm-off-btn"), pg.inner_text("#hm-off-btn")
+            assert ha_policy.mode() == "log", "92: a signed-out hold turned limits off"
+            pg.screenshot(path=f"{OUT}/92_off_not_turned_off_{w}.png")
+            pg.context.close()
+            # And the real thing.
+            pg = self.page(w, h)
+            pg.goto(self.live_server_url + ha)
+            pg.wait_for_load_state("networkidle")
+            pg.add_style_tag(content=".hst-dirty:not(.on){display:none!important}")
+            pg.click("#hm-off summary")
+            pg.wait_for_timeout(400)
+            pg.evaluate("document.getElementById('hm-off').scrollIntoView({block: 'center'})")
+            box = pg.locator("#hm-off-btn").bounding_box()
+            pg.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            with pg.expect_navigation(timeout=15000):
+                pg.mouse.down()
+                pg.wait_for_selector("#hm-off-btn[data-hold='ok']", timeout=8000)
+                pg.mouse.up()
+            pg.wait_for_load_state("networkidle")
+            assert ha_policy.mode() == "off", "93: the hold didn't turn limits off"
+            pg.add_style_tag(content=".hst-dirty:not(.on){display:none!important}")
+            pg.evaluate("document.getElementById('ha-mode').scrollIntoView()")
+            pg.wait_for_timeout(200)
+            pg.screenshot(path=f"{OUT}/93_off_after_banner_{w}.png")
+            pg.context.close()
+        ha_policy._store_mode("log")
+        self.report("problems_off.json")
 
     def report(self, name="problems.json"):
         with open(f"{OUT}/{name}", "w") as f:
