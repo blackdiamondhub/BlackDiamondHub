@@ -298,6 +298,10 @@ KINDS = {
                                      "setpoint": 45.0, "cop_source": "measured", "defrost_on": False,
                                      "fault_codes": []},
                     "readings": {"online": True, "operation": "heating", "supply_temp": 44.0}},
+    "lights/1": {"not_readings": {"online": False},
+                 "readings": {"online": True, "on": True, "brightness_pct": 40}},
+    "pet_feeder/1": {"not_readings": {"online": False},
+                     "readings": {"online": True, "food_low": False, "last_fed_portions": 2}},
 }
 PAYLOADS = Path(__file__).parent / "decoder_payloads" / "payloads.json"
 
