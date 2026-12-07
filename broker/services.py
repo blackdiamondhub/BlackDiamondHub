@@ -43,6 +43,10 @@ class InstallFailed(ServiceError):
     """The supervisor reported the install as failed (not merely slow)."""
 
 
+class AutoUpdateOff(ServiceError):
+    """An automatic pass listed an app whose auto-update was turned off before it acted."""
+
+
 class ReapprovalRequired(ServiceError):
     """The new version wants more than the admin approved; ``widened`` says what."""
 
@@ -564,8 +568,12 @@ def _by_default(asked, have=()):
 
 
 def install(app_id, version=None, *, network=None, allow_lan=None, approve=False, permissions=None,
-            wait=True, timeout=INSTALL_TIMEOUT, show_to_guests=False, scene_seen=None, by=""):
+            wait=True, timeout=INSTALL_TIMEOUT, show_to_guests=False, scene_seen=None, by="",
+            auto_update=None):
     """Install ``app_id`` from the catalog, or update it when it is installed.
+
+    ``auto_update`` False installs it with auto-update off from its first row (the e2e fixtures:
+    a nightly pass must never see one on); None keeps the default (on) or what it has.
 
     A fresh install approves what the version asks for, narrowed by
     ``network`` and ``permissions`` (``allow_lan`` None means off). An
@@ -593,16 +601,17 @@ def install(app_id, version=None, *, network=None, allow_lan=None, approve=False
         raise ServiceError(f"{app_id} is an external app; remove it with broker_app --remove first")
     if not supervisor.enabled():
         raise supervisor.SupervisorDisabled("the supervisor isn't configured on this hub")
+    off = auto_update is False
     if existing is not None:
         return update_to(app_id, version, approve=approve, network=network, allow_lan=allow_lan,
-                         permissions=permissions, wait=wait, timeout=timeout)
+                         permissions=permissions, wait=wait, timeout=timeout, disable_autoupdate=off)
     _refuse_unlimited(app_id, _entry(app_id, version))
     with leases.held(app_id, "install") as lease:
         if AppInstall.objects.filter(app_id=app_id).exists():  # installed while we waited
             return update_to(app_id, version, approve=approve, network=network, allow_lan=allow_lan,
-                             permissions=permissions, wait=wait, timeout=timeout)
+                             permissions=permissions, wait=wait, timeout=timeout, disable_autoupdate=off)
         record = _install_new(app_id, version, network, allow_lan, permissions, show_to_guests,
-                              scene_seen=scene_seen, by=by)
+                              scene_seen=scene_seen, by=by, auto_update=not off)
         if wait:
             _finish(record, timeout)
         else:
@@ -612,7 +621,7 @@ def install(app_id, version=None, *, network=None, allow_lan=None, approve=False
 
 
 def _install_new(app_id, version, network, allow_lan, permissions, show_to_guests=False, *, scene_seen=None,
-                 by=""):
+                 by="", auto_update=True):
     entry = _entry(app_id, version)
     want = requested(entry)
     approved = want["network"] if network is None else network
@@ -628,7 +637,7 @@ def _install_new(app_id, version, network, allow_lan, permissions, show_to_guest
             granted_permissions=_grantable(_by_default(want["permissions"]) if permissions is None
                                            else _narrow(want["permissions"], permissions)),
             approved_network=approved, allow_lan=bool(allow_lan), approved_companions=want["companions"],
-            network=want["network"], lifecycle=entry.get("lifecycle") or "",
+            network=want["network"], lifecycle=entry.get("lifecycle") or "", auto_update=bool(auto_update),
             memory_mb=entry.get("memory_mb") if isinstance(entry.get("memory_mb"), int) else None,
             # Staged, not admitted: the image is admitted once a manifest is verified against it
             # running (appliances.bindings.admit_running).
@@ -718,7 +727,7 @@ def _reconnect(record):
 
 
 def update_to(app_id, version=None, *, approve=False, network=None, allow_lan=None, permissions=None,
-              disable_autoupdate=False, wait=True, timeout=INSTALL_TIMEOUT):
+              disable_autoupdate=False, wait=True, timeout=INSTALL_TIMEOUT, only_auto=False):
     """Upgrade, downgrade or reinstall installed container app ``app_id``.
 
     The one update path for Settings, "Update all", the nightly auto-update
@@ -727,13 +736,17 @@ def update_to(app_id, version=None, *, approve=False, network=None, allow_lan=No
     version asks for more and ``approve`` is given; approving a new ``lan``
     network is the admin's LAN grant.
 
+    ``only_auto`` (an automatic pass): the app's auto-update is read again under the lease, and
+    :class:`AutoUpdateOff` is raised with nothing sent when it was turned off after the pass
+    listed the app.
+
     Holds the app's lease (:mod:`broker.leases`); raises :class:`Busy` while
     another install, update or uninstall of it runs.
     """
     with leases.held(app_id, "update") as lease:
         record = update_to_locked(app_id, version, approve=approve, network=network, allow_lan=allow_lan,
                                   permissions=permissions, disable_autoupdate=disable_autoupdate,
-                                  wait=wait, timeout=timeout)
+                                  wait=wait, timeout=timeout, only_auto=only_auto)
         if not wait:
             lease.hand_off()
             record.lease_token = lease.token
@@ -741,10 +754,12 @@ def update_to(app_id, version=None, *, approve=False, network=None, allow_lan=No
 
 
 def update_to_locked(app_id, version=None, *, approve=False, network=None, allow_lan=None, permissions=None,
-                     disable_autoupdate=False, wait=True, timeout=INSTALL_TIMEOUT):
+                     disable_autoupdate=False, wait=True, timeout=INSTALL_TIMEOUT, only_auto=False):
     record = AppInstall.objects.get(app_id=app_id)
     if not record.is_container:
         raise ServiceError(f"{app_id} isn't a container app")
+    if only_auto and not record.auto_update:
+        raise AutoUpdateOff(f"{app_id}: auto-update is off")
     entry = _entry(app_id, version)
     _refuse_unlimited(app_id, entry, record)
     extra = widened(record, entry)
@@ -1155,11 +1170,13 @@ def update_all(*, only_auto=False, timeout=INSTALL_TIMEOUT, views=None, by="", b
                                                hub_driven=hub_driven):
         try:
             if kind == NEW_BUILD:
-                update_build(record.app_id, timeout=timeout, by=by)
+                update_build(record.app_id, timeout=timeout, by=by, only_auto=only_auto)
                 results[record.app_id] = f"updated {entry['version']} (new build)"
             else:
-                update_to(record.app_id, entry["version"], timeout=timeout)
+                update_to(record.app_id, entry["version"], timeout=timeout, only_auto=only_auto)
                 results[record.app_id] = f"updated {entry['version']}"
+        except AutoUpdateOff:
+            results[record.app_id] = "skipped: auto-update off"
         except ReapprovalRequired:
             results[record.app_id] = "needs approval"
         except Busy:
@@ -1260,7 +1277,7 @@ class RebuildRefused(ServiceError):
         self.kind = kind
 
 
-def update_build(app_id, *, timeout=INSTALL_TIMEOUT, by="", on_attempt=None):
+def update_build(app_id, *, timeout=INSTALL_TIMEOUT, by="", on_attempt=None, only_auto=False):
     """Install the catalog's current build of ``app_id``'s running version now
     (an admin's Update; the nightly window doesn't apply). ``by`` is the
     admin who asked (audited).
@@ -1300,6 +1317,8 @@ def update_build(app_id, *, timeout=INSTALL_TIMEOUT, by="", on_attempt=None):
         record = AppInstall.objects.get(app_id=app_id)
         if not record.is_container:
             raise ServiceError(f"{app_id} isn't a container app")
+        if only_auto and not record.auto_update:
+            raise AutoUpdateOff(f"{app_id}: auto-update is off")
         view = supervisor.get_app(app_id)
         live = view.get("installed_version") or ""
         if not live:

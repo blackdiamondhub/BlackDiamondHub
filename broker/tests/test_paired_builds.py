@@ -513,6 +513,26 @@ class NightlyTests(PairedTestCase):
         self.assertEqual((rebuild[0]["expect_image"], rebuild[0]["generation"]), (IMG_B, G(2)))
         self.assertEqual(self.sup.at_request[-1], ("rebuild", G(2), IMG_B))
 
+    def test_a_connector_switched_off_after_the_nightly_list_keeps_its_build(self):
+        self.publish(version("1.0.0", image=IMG_B))
+        self.connector()
+        self.sup.state["hello"]["hub_builds"] = True
+        self.sup.offer(image=IMG_B)
+        real = services.pending_updates
+
+        def listed_then_switched_off(*args, **kwargs):
+            listed = real(*args, **kwargs)
+            self.assertEqual([(r.app_id, kind) for r, _, kind in listed], [("hello", services.NEW_BUILD)])
+            AppInstall.objects.update(auto_update=False)
+            return listed
+
+        out = StringIO()
+        with patch.object(services, "pending_updates", listed_then_switched_off), \
+                patch("broker.management.commands.app_autoupdate.local_hour", return_value=3):
+            call_command("app_autoupdate", "--nightly", stdout=out, stderr=StringIO())
+        self.assertEqual(out.getvalue().strip(), "hello: skipped: auto-update off")
+        self.assertEqual(self.sup.rebuild_puts(), [])
+
     def test_not_an_ordinary_app_nor_a_failed_or_pinned_build(self):
         self.publish(version("1.0.0", image=IMG_B))
         for case in ("ordinary", "failed", "pinned", "auto-update off"):

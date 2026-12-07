@@ -754,6 +754,31 @@ class OwnedSettingsTests(RebuildTestCase):
         self.assertIs(self.sup.puts()[-1]["auto_update"], False)
         self.assertFalse(AppInstall.objects.get().auto_update)
 
+    def test_switched_off_between_the_list_and_the_update_moves_nothing(self):
+        # A nightly pass lists the app, then the admin turns auto-update off before the pass reaches it:
+        # the pass reads the switch again under the app's lease and sends nothing (the e2e setup race too).
+        self.publish(version("1.1.0"), version("1.0.0"))
+        self.make()
+        real = services.pending_updates
+
+        def listed_then_switched_off(*args, **kwargs):
+            listed = real(*args, **kwargs)
+            self.assertEqual([r.app_id for r, _, _ in listed], ["hello"])  # never vacuous
+            AppInstall.objects.update(auto_update=False)
+            return listed
+
+        sent = len(self.sup.puts())
+        with patch.object(services, "pending_updates", listed_then_switched_off):
+            results = services.update_all(only_auto=True, views=services.bulk_views(), builds=False,
+                                          hub_driven=True, by="nightly")
+        self.assertEqual(results, {"hello": "skipped: auto-update off"})
+        self.assertEqual(len(self.sup.puts()), sent)
+        record = AppInstall.objects.get()
+        self.assertEqual((record.version, record.auto_update), ("1.0.0", False))
+        self.assertEqual(self.sup.state["hello"]["installed_version"], "1.0.0")
+        # An admin's own Update all is not an automatic pass: it still updates.
+        self.assertEqual(services.update_all(views=services.bulk_views(), builds=False), {"hello": "updated 1.1.0"})
+
     def test_the_nightly_turn_off_still_owns_it(self):
         self.publish(version("1.1.0"), version("1.0.0"))
         self.make()
