@@ -137,14 +137,46 @@ def guest_target(appliance, shares):
     return bool(app_id) and app_id in shares
 
 
-def visible(install, op, appliance, *, shares=None, control=None):
-    """Whether ``install`` may ``op`` (read, history, control) ``appliance``, the guest cap applied."""
+#: Base types a guest may never command, shared or not (M8 ruling (a)), nor any extension of them.
+GUEST_CONTROL_FORBIDDEN = frozenset({"water_heater"})
+GUEST_P, ADMIN_P = "guest", "admin"
+
+
+def _base_name(type_id):
+    return (type_id or "").partition("/")[0]
+
+
+def guest_control_forbidden(appliance_or_contract):
+    """Whether a guest may never command this appliance or contract (M8 plan §2.6): a water heater, or
+    anything that extends one. Hard, whatever the guest list or the grants say."""
+    contract = appliance_or_contract if hasattr(appliance_or_contract, "controls") else _contract(appliance_or_contract)
+    if contract is None:
+        return True  # unknown: nothing a guest can command
+    names = {_base_name(contract.id), _base_name(getattr(contract, "extends", None))}
+    return bool(names & GUEST_CONTROL_FORBIDDEN)
+
+
+def visible(install, op, appliance, *, shares=None, control=None, principal=None):
+    """Whether ``install`` may ``op`` (read, history, control) ``appliance``, the guest cap applied.
+
+    ``principal`` (M8 plan §2.1) is who a ticket says is asking: None keeps the app's own view (capped when
+    the app is guest-usable); ``"guest"`` always applies the guest cap, and for control the hard
+    no-water-heater rule; ``"admin"`` lifts only the app-level cap. Grants are checked the same way for all
+    three: a ticket never adds a grant."""
     ok = granted(perms(install), op, appliance, control)
     if not ok and op in (READ, CONTROL):
         ok = connector_of(appliance.pk)[0] == install.pk
     if not ok:
         return False
+    if principal == ADMIN_P:
+        return True
     shares = shared_list() if shares is None else shares
+    if principal == GUEST_P:
+        if op == CONTROL and guest_control_forbidden(appliance):
+            return False
+        return guest_target(appliance, shares)
+    if principal is not None:
+        return False
     if capped(install.app_id, shares):
         return guest_target(appliance, shares)
     return True

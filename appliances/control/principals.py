@@ -58,22 +58,23 @@ def _session_row(sk, lock):
         return cur.fetchone()
 
 
-def _lease_row(public_id):
+def _lease_row(public_id, lock=True):
     from wallscreens.models import ScreenLease, WallScreen
 
     lease, screen = ScreenLease._meta.db_table, WallScreen._meta.db_table
     with connection.cursor() as cur:
         cur.execute(f"SELECT l.session_key, l.expires FROM {lease} l JOIN {screen} s ON s.id = l.screen_id "
-                    f"WHERE s.public_id = %s FOR SHARE OF l", [public_id])
+                    f"WHERE s.public_id = %s" + (" FOR SHARE OF l" if lock else ""), [public_id])
         return cur.fetchone()
 
 
-def _lock_user(uid):
-    table = get_user_model()._meta.db_table
-    with connection.cursor() as cur:
-        cur.execute(f"SELECT id FROM {table} WHERE id = %s FOR SHARE", [uid])
-        if cur.fetchone() is None:
-            return None
+def _lock_user(uid, lock=True):
+    if lock:
+        table = get_user_model()._meta.db_table
+        with connection.cursor() as cur:
+            cur.execute(f"SELECT id FROM {table} WHERE id = %s FOR SHARE", [uid])
+            if cur.fetchone() is None:
+                return None
     return get_user_model().objects.filter(pk=uid).first()
 
 
@@ -89,6 +90,17 @@ def _hash_ok(user, got):
 def hold(sk, uid, cls, now=None):
     """Lock and re-validate the principal (module docstring); its ``principal_until``. In a transaction.
     Raises :class:`Gone`."""
+    return _stands(sk, uid, cls, now, lock=True)
+
+
+def check(sk, uid, cls, now=None):
+    """:func:`hold`'s checks with plain reads and no row lock (plan §2.1): for read ops, which hold no
+    locks and must not take any. The same predicate as :func:`hold` (one function, so the two can't
+    drift); the answer is as of now, and a write re-checks with :func:`hold`. Raises :class:`Gone`."""
+    return _stands(sk, uid, cls, now, lock=False)
+
+
+def _stands(sk, uid, cls, now, *, lock):
     from wallscreens.core import SESSION_DEVICE
 
     now = now or timezone.now()
@@ -100,8 +112,8 @@ def hold(sk, uid, cls, now=None):
     screen = _decode(first[0]).get(SESSION_DEVICE) or None
     lease = None
     if screen:
-        lease = _lease_row(screen)
-    row = _session_row(sk, lock=True)
+        lease = _lease_row(screen, lock=lock)
+    row = _session_row(sk, lock=lock) if lock else first
     if row is None or row[1] is None or row[1] <= now:
         raise Gone()
     data = _decode(row[0])
@@ -125,7 +137,7 @@ def hold(sk, uid, cls, now=None):
         raise Gone() from None
     if session_uid is None or session_uid != uid:
         raise Gone()
-    user = _lock_user(session_uid)
+    user = _lock_user(session_uid, lock=lock)
     if user is None or not user.is_active or not user.is_staff or not _hash_ok(user, data.get(HASH_SESSION_KEY)):
         raise Gone()
     return until

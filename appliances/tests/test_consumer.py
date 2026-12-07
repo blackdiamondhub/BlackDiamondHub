@@ -599,6 +599,12 @@ def guest_mode(test):
         patcher = mock.patch.object(module, "contract_of", contract_of)
         patcher.start()
         test.addCleanup(patcher.stop)
+    if not getattr(test, "heater_rule", False):
+        # The water heater stands in for a guest-commandable type here; M8's hard rule that a guest never
+        # commands one (access.GUEST_CONTROL_FORBIDDEN) is tested on its own, unpatched (HeaterRuleTests).
+        patcher = mock.patch.object(access, "GUEST_CONTROL_FORBIDDEN", frozenset())
+        patcher.start()
+        test.addCleanup(patcher.stop)
 
 
 class GuestTests(ConsumerBase):

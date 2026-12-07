@@ -25,6 +25,9 @@ SLOW = {
     "appliances.command_status": (2.0, 10.0),
     # Page tickets, keyed by session (broker.ticket_views).
     "tickets.page": (2.0, 10.0),
+    # M8 (plan §2.1): read and action tickets, per session.
+    "tickets.read": (1.0, 5.0),
+    "tickets.action": (1.0, 5.0),
 }
 
 

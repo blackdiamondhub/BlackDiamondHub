@@ -113,7 +113,9 @@ class MintTests(ConsumerBase):
     def test_a_guest_page_gets_a_guest_ticket_for_a_guest_target_only(self):
         guest = Client(enforce_csrf_checks=True)
         self.csrf = self.token_for(guest)
-        with mock.patch.object(guest_access, "guest_can_use", return_value=True):
+        # The water heater stands in for a guest-commandable type (M8's no-heater rule is tested on its own).
+        with mock.patch.object(guest_access, "guest_can_use", return_value=True), \
+                mock.patch("appliances.control.access.GUEST_CONTROL_FORBIDDEN", frozenset()):
             self.assertNo(self.post(client=guest), "not_granted", 403)  # rheem_hpwh isn't shared
             with mock.patch("appliances.control.access.guest_target", return_value=True):
                 resp = self.post(client=guest)

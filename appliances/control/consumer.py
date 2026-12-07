@@ -282,8 +282,8 @@ class _Gate:
         caller = _shim(self.rows[self.install.pk])
         if not access.visible(caller, access.CONTROL, appliance, shares=self.shares, control=self.control):
             return "not_granted"
-        if self.guest and not access.normal(appliance):
-            return "not_granted"
+        if self.guest and (not access.normal(appliance) or access.guest_control_forbidden(appliance)):
+            return "not_granted"  # M8 ruling (a): never a guest's water heater command
         if TicketUse.objects.filter(pk=self.claim.tid_hash).exists():
             return "bad_ticket"  # spent already (its request id expired): the same answer as any bad ticket
         TicketUse.objects.create(tid_hash=self.claim.tid_hash, app_id=self.install.app_id,
@@ -460,4 +460,6 @@ class FinalPrincipal:
         appliance = Appliance.objects.filter(pk=cmd.appliance_id).first()
         if appliance is None or not self._caller(cmd, appliance):
             return "authority_changed", until
+        if self.guest and access.guest_control_forbidden(appliance):
+            return "not_shared", until
         return None, until

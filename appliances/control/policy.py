@@ -219,6 +219,6 @@ def guest_ok(caller_row, target_row, appliance, shares, views):
 
     if target_row is None or not target_row.get("enabled") or target_row.get("app_id") not in shares:
         return False
-    if not access.normal(appliance):
-        return False
+    if not access.normal(appliance) or access.guest_control_forbidden(appliance):
+        return False  # M8 ruling (a): a guest never commands a water heater, shared or not
     return guest_access.row_guest_can_use(caller_row, shares, views)
