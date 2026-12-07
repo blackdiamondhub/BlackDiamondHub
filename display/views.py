@@ -479,6 +479,7 @@ def settings_page(request):
         has_errors=bool(errors), just_saved=request.GET.get("saved") == "1", status=status,
         connect_password_set="connect_password" in vault.names(spec.id),
         kiosk_tint=kiosk_tint(current.get("home_dim")),
+        opt=options.BY_KEY,
     )
 
 

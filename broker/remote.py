@@ -691,6 +691,11 @@ def static_url(app_id, icon):
 
 
 def _fix_status(app_id, value):
+    from hub.status import clean_remote_status
+
+    # Checked here as for in-process apps: an invalid action or row is left
+    # out, an invalid stepper drops only itself (#542).
+    value = clean_remote_status(value)
     if isinstance(value, dict):
         for row in value.get("rows") or ():
             if isinstance(row, dict):

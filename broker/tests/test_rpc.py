@@ -731,6 +731,27 @@ class AuditTests(TestCase):
         self.assertEqual(details, [str(i) for i in range(70, 120)])
 
 
+# Ops bdh_sdk.testing.PERMISSION_RULES knows that this hub doesn't serve yet: the SDK ships first.
+SDK_AHEAD_OPS = {
+    "ha.targets": "Home Assistant targets: its hub op lands in its own hub PR",
+    "appliances.register": "connector-side op (seam S4): the M5 hub PR serves it",
+    "appliances.mine": "connector-side op (seam S4): the M5 hub PR serves it",
+    "appliances.describe": "connector-side op (seam S4): the M5 hub PR serves it",
+    "appliances.preflight": "the pre-write check and write permit (seam S4, S15.4): the M5 hub PR serves it",
+    "appliances.command": "consumer op (seam S6): the M3 hub PR serves it",
+    "appliances.command_status": "consumer op (seam S6): the M3 hub PR serves it",
+    "appliances.state": "consumer op (seam S6): the M3 hub PR serves it",
+    "appliances.history": "consumer op (seam S6): the M3 hub PR serves it",
+    "appliances.next_allowed": "consumer op (seam S6): the M3 hub PR serves it",
+    "appliances.open_commands": "consumer op (seam S6): the M3 hub PR serves it",
+}
+# Ops this hub serves that the SDK fake leaves out on purpose.
+HUB_ONLY_OPS = {
+    "ha.ws_commands": "no longer available to apps from SDK 0.65.0b4 (it reached all of Home Assistant); "
+                      "the fake refuses it as unknown",
+}
+
+
 class GrantTests(TestCase):
     def test_grammar(self):
         grants = {"ha.read:sensor.*", "ha.call:light.*", "events.subscribe:ha/state/+/kitchen"}
@@ -757,7 +778,12 @@ class GrantTests(TestCase):
 
         from broker import rpc
 
-        self.assertEqual(set(rpc.OPS), set(PERMISSION_RULES))
+        # Exact parity, except ops on one side only, each listed with why. A listed op that becomes
+        # served (or stops being served) fails here, and so does any op that isn't listed.
+        self.assertEqual(set(PERMISSION_RULES) - set(rpc.OPS), set(SDK_AHEAD_OPS))
+        self.assertEqual(set(rpc.OPS) - set(PERMISSION_RULES), set(HUB_ONLY_OPS))
+        for op, why in {**SDK_AHEAD_OPS, **HUB_ONLY_OPS}.items():
+            self.assertTrue(why.strip(), op)
         grants = {"ha.read:sensor.*", "ha.read:light.kitchen", "ha.call:light.*",
                   "ha.call:lock.lock", "events.subscribe:ha/state/+/kitchen",
                   "events.publish:shared/#"}

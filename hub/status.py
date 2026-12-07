@@ -10,10 +10,13 @@ after a while in another app doesn't wait on every hook.
 """
 import inspect
 import logging
+import math
 import re
+import secrets
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from importlib import import_module
 
 from bdh_sdk.hooks import countdown
@@ -50,6 +53,36 @@ _executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="hub-hook")
 _inflight = {}
 _inflight_lock = threading.Lock()
 
+# Status revisions (#542). A tile button bumps its app's revision before and
+# after it runs; each status carries the revision its hook started under, so
+# the home page knows which status was read after its press. In memory: the
+# tile endpoint and the homepage polls are served by ONE process (the web
+# daphne in docker/entrypoint.sh, "One daphne, several listeners"). Serving
+# them from several processes or workers needs a shared counter instead;
+# hub/tests/test_status_rev.py fails if the entrypoint changes that.
+# EPOCH is new per process, so a restart is a reset the page can recognise.
+EPOCH = secrets.token_hex(8)
+_REV = {}
+_REV_LOCK = threading.Lock()
+
+
+def bump(plugin_id):
+    """Advance ``plugin_id``'s revision; returns ``(EPOCH, n)`` for this caller."""
+    with _REV_LOCK:
+        n = _REV.get(plugin_id, 0) + 1
+        _REV[plugin_id] = n
+        return EPOCH, n
+
+
+def current_rev(plugin_id):
+    with _REV_LOCK:
+        return EPOCH, _REV.get(plugin_id, 0)
+
+
+def rev_value(rev):
+    """The JSON form of a revision."""
+    return {"epoch": rev[0], "n": rev[1]} if rev else None
+
 
 class ShortcutNotFound(Exception):
     pass
@@ -81,21 +114,154 @@ def _image_url(url):
     return url if re.match(r"(https?://|/(?!/))", url) else ""
 
 
+# The hub's copy of the SDK's wire rules for actions and row steppers
+# (bdh_sdk.hooks.clean_action / clean_stepper, SDK 0.65). The hub pins an
+# older SDK, so it checks what it receives itself; hub/tests/status_vectors.json
+# is the SDK's table of test vectors, run against both.
+STEPPER_TEXT_MAX = 8
+STEPPER_MAX_ACTIONS = 2
+_ROW_TEXT = ("title", "detail", "icon", "image", "art", "badge")
+
+
+def clean_action(d):
+    """The wire form of one action dict, or None when it breaks a rule."""
+    if not isinstance(d, dict):
+        return None
+    aid, icon, label = d.get("id"), d.get("icon", ""), d.get("label", "")
+    primary, disabled = d.get("primary", False), d.get("disabled", False)
+    if not isinstance(aid, str) or not _SLUG.fullmatch(aid):
+        return None
+    if not isinstance(icon, str) or not isinstance(label, str):
+        return None
+    if type(primary) is not bool or type(disabled) is not bool:
+        return None
+    out = {"id": aid, "icon": icon, "label": label, "primary": primary}
+    if disabled:
+        out["disabled"] = True
+    return out
+
+
+def clean_stepper(d, row_action_ids):
+    """The wire form of a row's stepper, or None (the row is kept without it)."""
+    if not isinstance(d, dict):
+        return None
+    ids = list(row_action_ids)
+    if len(ids) > STEPPER_MAX_ACTIONS:
+        return None
+    down, up = clean_action(d.get("down")), clean_action(d.get("up"))
+    text, icon = d.get("text"), d.get("icon", "")
+    if down is None or up is None or down["id"] == up["id"]:
+        return None
+    if down["id"] in ids or up["id"] in ids:
+        return None
+    if not isinstance(text, str) or len(text) > STEPPER_TEXT_MAX or not isinstance(icon, str):
+        return None
+    return {"down": down, "up": up, "text": text, "icon": icon}
+
+
+def _action_dict(a):
+    if not isinstance(a, Action):
+        raise TypeError(f"status action is {type(a).__name__}")
+    # No coercion: clean_action rejects a non-bool primary or disabled.
+    return {"id": a.id, "icon": a.icon, "label": a.label, "primary": a.primary,
+            "disabled": getattr(a, "disabled", False)}
+
+
 def _actions_value(actions):
     items = []
     for a in actions:
-        if not isinstance(a, Action):
-            raise TypeError(f"status action is {type(a).__name__}")
-        if not _SLUG.fullmatch(a.id):
+        item = clean_action(_action_dict(a))
+        if item is None:
             logger.warning("Skipping status action with invalid id %r", a.id)
             continue
-        items.append({"id": a.id, "icon": a.icon, "label": a.label,
-                      "primary": bool(a.primary)})
+        items.append(item)
     return items
+
+
+def _stepper_value(row, action_ids):
+    """An in-process row's stepper (duck-typed: the pinned SDK may predate Stepper)."""
+    s = getattr(row, "stepper", None)
+    if s is None:
+        return None
+    try:
+        d = {"down": _action_dict(s.down), "up": _action_dict(s.up),
+             "text": s.text, "icon": getattr(s, "icon", "")}
+    except (AttributeError, TypeError):
+        d = None
+    out = clean_stepper(d, action_ids)
+    if out is None:
+        logger.warning("Skipping invalid stepper on status row %r", row.id)
+    return out
+
+
+def _clean_countdown(d, key):
+    """Drop ``<key>_tpl``/``ends_at`` unless they make a countdown the screen can tick."""
+    tpl, ends = d.get(f"{key}_tpl"), d.get("ends_at")
+    try:  # a huge int (10**309) overflows isfinite: invalid, not a failed status
+        ok = (isinstance(tpl, str) and "{left}" in tpl and type(ends) in (int, float)
+              and math.isfinite(ends))
+    except (OverflowError, TypeError, ValueError):
+        ok = False
+    if not ok:
+        if f"{key}_tpl" in d or "ends_at" in d:
+            logger.warning("Ignoring invalid countdown on status %s", key)
+        d.pop(f"{key}_tpl", None)
+        d.pop("ends_at", None)
+
+
+def clean_remote_status(value):
+    """A container app's status dict with invalid rows, actions, steppers and
+    countdowns left out (an invalid stepper drops only itself, never its row).
+    A status that isn't an object raises, so the hook counts as failed and the
+    tile keeps its last good status."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        logger.warning("Rejecting status that is %s, not an object", type(value).__name__)
+        raise TypeError(f"status is {type(value).__name__}")
+    if "text" in value and not isinstance(value["text"], str):
+        del value["text"]
+    _clean_countdown(value, "text")
+    if "rows" in value:
+        rows = []
+        for row in value["rows"] if isinstance(value["rows"], list) else ():
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str) \
+                    or not _SLUG.fullmatch(row["id"]):
+                continue
+            # Text fields the tile draws: anything but text is left out.
+            for key in _ROW_TEXT:
+                if key in row and row[key] is not None and not isinstance(row[key], str):
+                    del row[key]
+            if not isinstance(row.get("title"), str):
+                row["title"] = ""
+            _clean_countdown(row, "detail")
+            raw = row.get("actions")
+            acts = [a for a in map(clean_action, raw if isinstance(raw, list) else ()) if a is not None]
+            row["actions"] = acts
+            if "stepper" in row:
+                stepper = clean_stepper(row["stepper"], [a["id"] for a in acts])
+                if stepper is None:
+                    del row["stepper"]
+                else:
+                    row["stepper"] = stepper
+            rows.append(row)
+        value["rows"] = rows
+    if "actions" in value:
+        raw = value["actions"]
+        value["actions"] = [a for a in map(clean_action, raw if isinstance(raw, list) else ()) if a is not None]
+    if "fresh" in value:
+        if value["fresh"] is False:
+            value["fresh"] = False
+        else:
+            del value["fresh"]
+    return value
 
 
 def _status_value(result):
     if _converted(result):
+        if result.value is not None and not isinstance(result.value, dict):
+            logger.warning("Rejecting status that is %s, not an object", type(result.value).__name__)
+            raise TypeError(f"status is {type(result.value).__name__}")
         return result.value
     if result is None:
         return None
@@ -112,14 +278,18 @@ def _status_value(result):
         if not _SLUG.fullmatch(row.id):
             logger.warning("Skipping status row with invalid id %r", row.id)
             continue
-        rows.append({
+        item = {
             "id": row.id,
             "title": row.title,
             **countdown("detail", row.detail, row.ends_at),
             "image": _image_url(row.image),
             "dimmed": bool(row.dimmed),
             "actions": _actions_value(row.actions),
-        })
+        }
+        stepper = _stepper_value(row, [a["id"] for a in item["actions"]])
+        if stepper is not None:
+            item["stepper"] = stepper
+        rows.append(item)
     actions = _actions_value(result.actions)
     readings = []
     for r in getattr(result, "readings", ()):
@@ -134,6 +304,8 @@ def _status_value(result):
         value["readings"] = readings
     if result.refresh:
         value["refresh"] = max(MIN_REFRESH, int(result.refresh))
+    if getattr(result, "fresh", True) is False:
+        value["fresh"] = False
     return value
 
 
@@ -274,6 +446,7 @@ def _run_hook(kind, plugin_id, path, convert, ttl, mode=None):
         raise Held(f"{plugin_id} {kind}: its running build isn't confirmed")
     fresh_key, last_key = _fresh_key(kind, plugin_id, mode, stamp), _last_key(kind, plugin_id, mode, stamp)
     failed_key = _failed_key(kind, plugin_id, mode, stamp)
+    start_rev = current_rev(plugin_id)
     try:
         hook = _resolve(path)
         try:
@@ -300,7 +473,13 @@ def _run_hook(kind, plugin_id, path, convert, ttl, mode=None):
         cache.set(failed_key, True, LAST_GOOD_TTL)
         raise
     else:
-        entry = {"value": value, "updated": time.time(), "stamp": stamp}
+        entry = {"value": value, "updated": time.time(), "stamp": stamp, "rev": start_rev}
+        if current_rev(plugin_id) != start_rev:
+            # A tile button ran during the call: this may predate its effect,
+            # so it's never cached as fresh; it serves as last good, stale.
+            cache.set(last_key, entry, _keep_for(hook))
+            cache.set(failed_key, True, LAST_GOOD_TTL)
+            return {**entry, "stale": True}
         cache.set(fresh_key, entry, ttl(value) if callable(ttl) else ttl)
         cache.set(last_key, entry, _keep_for(hook))
         cache.delete(failed_key)
@@ -383,7 +562,7 @@ def _gather(jobs, timeout, grace=None, executors=None, fallback=None):
         wait(pending.values(), timeout=max(0, timeout - (time.monotonic() - started)))
     for (kind, plugin_id), future in pending.items():
         if future.done() and future.exception() is None:
-            results[(kind, plugin_id)] = {**future.result(), "stale": False}
+            results[(kind, plugin_id)] = {"stale": False, **future.result()}
             continue
         if future.done():
             logger.warning("%s hook for %s failed: %s", kind, plugin_id, future.exception())
@@ -457,6 +636,8 @@ def home_data(mode, timeout=TIMEOUT):
                     **entry["value"],
                     "updated": entry["updated"],
                     "stale": entry["stale"],
+                    # The revision its hook started under (#542).
+                    "rev": rev_value(entry.get("rev")),
                 }
         elif quick.app_allows(bar, plugin_id, mode):
             for sc in _offered(entry["value"], mode):
@@ -595,13 +776,14 @@ def forget_units():
     cache.delete_many(keys)
 
 
-def run_action(plugin_id, row_id, action_id, mode, timeout=TIMEOUT):
+def run_action(plugin_id, row_id, action_id, mode, timeout=TIMEOUT, homepage=False):
     """Run a button from ``plugin_id``'s status as shown in ``mode``.
 
     ``row_id`` is "" for a tile-wide action. Raises ActionNotFound unless
     the app's current status (cached, as the homepage last saw it) offers
-    that button on a tile visible in ``mode``; anything the app's handler
-    raises propagates.
+    that button, enabled, on a tile visible in ``mode``; anything the app's
+    handler raises propagates. A row's stepper buttons count only with
+    ``homepage=True`` (the tile itself): never for the assistant or MCP.
     """
     spec = next((s for s in _usable(mode) if s.id == plugin_id), None)
     if spec is None or not (spec.status and spec.run_action) or not _visible(spec, mode):
@@ -610,10 +792,13 @@ def run_action(plugin_id, row_id, action_id, mode, timeout=TIMEOUT):
     status = (entry or {}).get("value") or {}
     if row_id:
         row = next((r for r in status.get("rows", ()) if r["id"] == row_id), None)
-        actions = row["actions"] if row else ()
+        actions = list(row["actions"]) if row else []
+        if row and homepage and isinstance(row.get("stepper"), dict):
+            actions += [row["stepper"]["down"], row["stepper"]["up"]]
     else:
         actions = status.get("actions", ())
-    if not any(a["id"] == action_id for a in actions):
+    found = next((a for a in actions if a["id"] == action_id), None)
+    if found is None or found.get("disabled"):
         raise ActionNotFound(f"{plugin_id}/{row_id}/{action_id}")
 
     hook = _resolve(spec.run_action)
@@ -623,3 +808,36 @@ def run_action(plugin_id, row_id, action_id, mode, timeout=TIMEOUT):
         message = hook(row_id, action_id)
     cache.delete_many([_fresh_key("status", spec.id, m) for m in (None, *ALL_MODES)])
     return message
+
+
+@dataclass
+class TileActionResult:
+    ok: bool
+    http_status: int
+    message: str = ""
+    error: str = ""
+    rev: tuple = None
+
+
+def run_tile_action(plugin_id, row_id, action_id, mode, timeout=TIMEOUT):
+    """A home tile's button press, with the revision the page waits for (#542).
+
+    The app's revision is bumped before the handler runs and again when it
+    has returned or failed; the second value goes back to the page, which
+    treats a status as showing the press only once it was read under that
+    revision or later.
+    """
+    bump(plugin_id)
+    rev = None
+    try:
+        message = run_action(plugin_id, row_id, action_id, mode, timeout, homepage=True)
+        result = TileActionResult(True, 200, message=message or "")
+    except ActionNotFound:
+        result = TileActionResult(False, 404, error="That isn't available any more")
+    except Exception:
+        logger.exception("Action %s/%s/%s failed", plugin_id, row_id, action_id)
+        result = TileActionResult(False, 502, error="That didn't work, please try again")
+    finally:
+        rev = bump(plugin_id)
+    result.rev = rev
+    return result
