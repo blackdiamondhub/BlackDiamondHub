@@ -380,6 +380,10 @@
                     <div class="ctl"><span class="hst-tog"><input type="checkbox" role="switch" id="dsp-burn" name="burn_in"{% if v.burn_in %} checked{% endif %}><span></span></span></div>
                 </div>
                 <div class="hst-row">
+                    <label class="lbl" for="dsp-restart-frozen"><b>Restart frozen screens</b><small>If a wall screen stops responding for 30 seconds, it restarts itself (at most 3 times an hour)</small></label>
+                    <div class="ctl"><span class="hst-tog"><input type="checkbox" role="switch" id="dsp-restart-frozen" name="restart_frozen"{% if v.restart_frozen %} checked{% endif %}><span></span></span></div>
+                </div>
+                <div class="hst-row">
                     <label class="lbl" for="dsp-night"><b>Dark overnight</b><small>Screensaver goes fully black; touch still wakes it</small></label>
                     <div class="ctl"><span class="hst-tog"><input type="checkbox" role="switch" id="dsp-night" name="night"{% if v.night %} checked{% endif %}><span></span></span></div>
                 </div>

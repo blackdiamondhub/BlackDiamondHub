@@ -264,6 +264,29 @@ class PhoneLayoutTest(SeleniumTestCase):
                 self.assertEqual({k: v for k, v in found.items() if set(v) - {"clipped"}}, {})
                 self.assert_tap_boxes(WALL, url)
 
+    def test_every_settings_page_loads_clean(self):
+        # A page that loads looking edited (the Save/Discard bar up, Save enabled with nothing
+        # changed) asks before every link out. Every Settings page, at rest, after a moment for
+        # late scripts, and scrolled to the end, at the wall size and on a phone.
+        login_via_browser(self.browser, self.live_server_url)
+        state = """
+        const bar = document.getElementById('hst-dirty');
+        const saves = [...document.querySelectorAll('button[data-save]')]
+            .filter(b => b.form && !b.form.hasAttribute('data-dirty'));
+        return [bar ? bar.classList.contains('on') : null, bar ? bar.getAttribute('aria-hidden') : null,
+                saves.filter(b => !b.disabled).map(b => b.form.id || b.form.action)];
+        """
+        for size in (WALL, PHONE):
+            self.size(*size)
+            for url in self.settings_urls():
+                with self.subTest(url=url, size=size):
+                    self.open(url)
+                    time.sleep(0.6)
+                    self.assertEqual(self.browser.execute_script(state), [False, "true", []])
+                    self.browser.execute_script("window.scrollTo(0, document.scrollingElement.scrollHeight)")
+                    time.sleep(0.3)
+                    self.assertEqual(self.browser.execute_script(state), [False, "true", []])
+
     # Controls a showing toast is over, at the middle of where they meet (the toast hidden
     # while it looks, so it isn't what is hit).
     UNDER_TOAST = """

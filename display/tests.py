@@ -30,7 +30,7 @@ from hub.plugins import PluginSpec
 from hub_settings import store
 from tests.phone_layout import check_layout
 from tests.selenium_helpers import SeleniumTestCase, login_via_browser
-from . import catalog, connect, views
+from . import catalog, connect, options, views
 from hub_settings.models import AppSetting
 from .models import DisplayLoad, DisplaySample, Heartbeat, SaverPhoto, UploadLink
 from .options import DEFAULT_STARTS, SEASONS, STOCK_EXTRAS, STOCK_STYLES
@@ -484,7 +484,7 @@ class ViewTests(TestCase):
             data[s["start_key"]] = s["start"]
             data[f"source_{s['id']}"] = s["source"]
             data.update({slot["key"]: slot["value"] for slot in s["slots"]})
-        data.update(idle_minutes="10", burn_in="on", winter_on_lifts="on", rotate_seconds="45", saver_pick="", tab="fall",
+        data.update(idle_minutes="10", burn_in="on", restart_frozen="on", winter_on_lifts="on", rotate_seconds="45", saver_pick="", tab="fall",
                     night="on", night_from="23:00", night_until="06:00", chime_volume="70",
                     home_bg="mountains", home_tiles="solid", home_dim="45")
         data.update(overrides)
@@ -507,12 +507,28 @@ class ViewTests(TestCase):
         self.assertEqual(saved["winter_start"], "11-01")
         self.assertEqual(saved["idle_minutes"], 15)
         self.assertNotIn("burn_in", saved)  # unchanged defaults stay unsaved
+        self.assertNotIn("restart_frozen", saved)
         self.assertNotIn("slot_winter_1", saved)  # so slots follow the site's apps
 
         self.client.post(reverse("display_settings"), self.form(slot_winter_1="lift_status.groomed"))
         self.assertEqual(store.saved("display")["slot_winter_1"], "lift_status.groomed")
         response = self.client.post(reverse("display_settings"), self.form(slot_winter_1="<b>"))
         self.assertEqual(response.status_code, 400)
+
+    def test_restart_frozen_screens(self):
+        """The opt-out for the kiosk's stall restart (bdh-display 1.19), under Burn-in protection."""
+        self.assertIs(options.value("restart_frozen"), True)
+        self.client.force_login(self.staff)
+        html = self.client.get(reverse("display_settings")).content.decode()
+        self.assertIn("<b>Restart frozen screens</b><small>If a wall screen stops responding for 30 seconds, "
+                      "it restarts itself (at most 3 times an hour)</small>", html)
+        self.assertLess(html.index('id="dsp-burn"'), html.index('id="dsp-restart-frozen"'))
+        self.assertLess(html.index('id="dsp-restart-frozen"'), html.index('id="dsp-night"'))
+        data = self.form()
+        del data["restart_frozen"]
+        self.client.post(reverse("display_settings"), data)
+        self.assertIs(store.saved("display")["restart_frozen"], False)
+        self.assertIs(options.value("restart_frozen"), False)
 
     def test_night_times(self):
         response = self.client.post(reverse("display_settings"), self.form(night_from="25:00"))

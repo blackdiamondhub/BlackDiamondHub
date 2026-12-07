@@ -9,6 +9,8 @@ urlpatterns = [
     path("device/check-in/", views.device_check_in, name="wallscreens_check_in"),
     path("device/redeem/", views.device_redeem, name="wallscreens_redeem"),
     path("device/enrol/", views.device_enrol, name="wallscreens_enrol"),
+    path("device/render-key/", views.device_render_key, name="wallscreens_render_key"),
+    path("device/render/", views.device_render, name="wallscreens_render"),
 ]
 
 # Settings -> Wall screens (included by hub_settings.urls).
