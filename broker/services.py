@@ -2955,7 +2955,7 @@ def settle_presented(install):
         return install
     deadline = time.monotonic() + supervisor.FENCE_DEADLINE
     install.fence_deadline, install.settle_tried = deadline, True
-    with supervisor.within(deadline):
+    with supervisor.asks_by(deadline):
         fresh = settle_on_use(install, deadline)
     if fresh is None:
         _queue_settle(install.app_id, install.pk, generation)
@@ -3175,7 +3175,7 @@ def ha_access_now(install, generation):
     deadline = getattr(install, "fence_deadline", None) or time.monotonic() + supervisor.FENCE_DEADLINE
     # Every ask below, however deep (a capability probe, a stale lease's
     # busy check), shares it: supervisor.within bounds the thread's asks.
-    with supervisor.within(deadline):
+    with supervisor.asks_by(deadline):
         return _ha_access_now(install, generation, deadline)
 
 

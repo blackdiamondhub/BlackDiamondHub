@@ -224,14 +224,14 @@ _NO_REPLY = (httpx.ReadTimeout, httpx.WriteTimeout, httpx.WriteError, httpx.Read
 
 # The broker's request path (a Home Assistant write's fence, a pending
 # swap's settlement): every supervisor ask the thread makes inside
-# ``within(deadline)`` (a capability probe, a lease's busy check, a status
+# ``asks_by(deadline)`` (a capability probe, a lease's busy check, a status
 # read) is answered by that one deadline or fails as no reply. Only reads:
 # the request path never changes anything at the supervisor.
 _scope = threading.local()
 
 
 @contextmanager
-def within(deadline):
+def asks_by(deadline):
     """Bound every supervisor ask this thread makes in the block by
     ``deadline`` (monotonic). Nested scopes keep the earlier deadline."""
     outer = getattr(_scope, "deadline", None)

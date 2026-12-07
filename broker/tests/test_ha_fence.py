@@ -760,7 +760,7 @@ class RequestPathDeadlineTests(BoundBase):
         self.assertIsNotNone(self.record().pending_access)
 
     def test_a_scoped_request_path_never_changes_anything_at_the_supervisor(self):
-        with supervisor.within(time.monotonic() + 1):
+        with supervisor.asks_by(time.monotonic() + 1):
             with self.assertRaises(supervisor.NotSent):
                 supervisor.request("POST", "/apps/hello/start")
         self.assertFalse(any(r.method != "GET" for r in self.sup.requests if r.url.path == "/apps/hello/start"))
