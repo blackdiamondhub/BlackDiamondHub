@@ -119,6 +119,7 @@ def _image_url(url):
 # is the SDK's table of test vectors, run against both.
 STEPPER_TEXT_MAX = 8
 STEPPER_MAX_ACTIONS = 2
+_ROW_TEXT = ("title", "detail", "icon", "image", "art", "badge")
 
 
 def clean_action(d):
@@ -160,8 +161,9 @@ def clean_stepper(d, row_action_ids):
 def _action_dict(a):
     if not isinstance(a, Action):
         raise TypeError(f"status action is {type(a).__name__}")
-    return {"id": a.id, "icon": a.icon, "label": a.label, "primary": bool(a.primary),
-            "disabled": bool(getattr(a, "disabled", False))}
+    # No coercion: clean_action rejects a non-bool primary or disabled.
+    return {"id": a.id, "icon": a.icon, "label": a.label, "primary": a.primary,
+            "disabled": getattr(a, "disabled", False)}
 
 
 def _actions_value(actions):
@@ -196,13 +198,20 @@ def clean_remote_status(value):
     left out (an invalid stepper drops only itself, never its row)."""
     if not isinstance(value, dict):
         return value
-    if isinstance(value.get("rows"), list):
+    if "rows" in value:
         rows = []
-        for row in value["rows"]:
+        for row in value["rows"] if isinstance(value["rows"], list) else ():
             if not isinstance(row, dict) or not isinstance(row.get("id"), str) \
                     or not _SLUG.fullmatch(row["id"]):
                 continue
-            acts = [a for a in map(clean_action, row.get("actions") or ()) if a is not None]
+            # Text fields the tile draws: anything but text is left out.
+            for key in _ROW_TEXT:
+                if key in row and row[key] is not None and not isinstance(row[key], str):
+                    del row[key]
+            if not isinstance(row.get("title"), str):
+                row["title"] = ""
+            raw = row.get("actions")
+            acts = [a for a in map(clean_action, raw if isinstance(raw, list) else ()) if a is not None]
             row["actions"] = acts
             if "stepper" in row:
                 stepper = clean_stepper(row["stepper"], [a["id"] for a in acts])
@@ -212,8 +221,9 @@ def clean_remote_status(value):
                     row["stepper"] = stepper
             rows.append(row)
         value["rows"] = rows
-    if isinstance(value.get("actions"), list):
-        value["actions"] = [a for a in map(clean_action, value["actions"]) if a is not None]
+    if "actions" in value:
+        raw = value["actions"]
+        value["actions"] = [a for a in map(clean_action, raw if isinstance(raw, list) else ()) if a is not None]
     if "fresh" in value:
         if value["fresh"] is False:
             value["fresh"] = False

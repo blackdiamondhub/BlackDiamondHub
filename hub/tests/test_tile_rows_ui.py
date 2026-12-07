@@ -29,7 +29,7 @@ from tests.selenium_helpers import SeleniumTestCase, wait_for_paint
 # Viewport sizes (not window sizes: headless Chrome's window is taller than its page).
 # "laptop-browser" is a laptop browser under its toolbars: the shortest tiles.
 SIZES = {"wall": (1920, 1080), "desktop": (1440, 900), "laptop": (1280, 800),
-         "laptop-browser": (1280, 680), "phone": (390, 844), "phone-small": (360, 800)}
+         "laptop-browser": (1280, 680), "narrow": (1100, 800), "phone": (390, 844), "phone-small": (360, 800)}
 PHONES = ("phone", "phone-small")
 
 PAUSE = {"id": "pause", "icon": "fa-solid fa-pause", "label": "Pause", "primary": True}
@@ -120,7 +120,7 @@ STEP_TILES = PLAIN_TILES
 STEPS = {
     "speakers": status("2 playing", [
         playing(KITCHEN, "Kitchen + Dining", "Holocene · Bon Iver", "35%"),
-        playing(LIVING, "Living room", "Re: Stacks · Bon Iver", "60%", up_off=True),
+        playing(LIVING, "Living room", "Re: Stacks · Bon Iver", "Max 60%", up_off=True),
         paused(DEN, "Den", "Paused · Skinny Love")]),
     # At the quiet-hours cap: + is off.
     "music": status("1 playing", [playing(KITCHEN, "Kitchen + Dining", "Holocene · Bon Iver", "40%", up_off=True),
@@ -292,6 +292,13 @@ class TileRowsTest(SeleniumTestCase):
                 continue
             self.assertTrue(tile["rows"], where)
             for row in tile["rows"]:
+                # UI rule 52: a tile too narrow for [- NN% +] sheds the whole
+                # stepper (never the number alone), and only in desktop browsers.
+                shed = [b for b in row["got"] if b["id"] in ("vol_down", "vol_up") and not b["w"] and not b["h"]]
+                if len(shed) == 2:
+                    self.assertNotIn(size, ("wall",) + PHONES, (where, row["id"]))
+                    row["got"] = [b for b in row["got"] if b not in shed]
+                    row["want"] = [i for i in row["want"] if i not in ("vol_down", "vol_up")]
                 self.assertEqual(sorted(str(b["id"]) for b in row["got"]), row["want"], (where, row["id"]))
                 for b in row["got"]:
                     self.assertGreaterEqual(min(b["w"], b["h"]), 47.5, (where, row["id"], b))
@@ -336,6 +343,9 @@ class TileRowsTest(SeleniumTestCase):
                 if size in PHONES:
                     for plugin in ("speakers", "music"):
                         self.shot_tile(plugin, f"{size}-{plugin}")
+        self.open("laptop-browser")
+        self.browser.execute_script("document.body.classList.add('theme-night');")
+        self.shot("laptop-browser-1280x680-night")
         self.open("wall")
         self.shot_tile("music", "wall-M-music")
         self.shot_tile("speakers", "wall-L-speakers")
@@ -413,17 +423,17 @@ class TileRowsTest(SeleniumTestCase):
         post = self.press("vol_up")
         self.assertEqual(self.browser.execute_script("return __posts[arguments[0]].body", post),
                          {"row": KITCHEN, "action": "vol_up"})
-        self.assertEqual(self.readout(), ["40%", True, [True, True]])
+        self.assertEqual(self.readout(), ["35%", True, [True, True]])
         n = self.browser.execute_script("return __polls.length")
         self.answer_post(post, 200, {"ok": True, "message": "", "rev": {"epoch": "e1", "n": 6}})
         self.wait("return __polls.length > arguments[0]", n)  # the press asks for a poll
         after = n
         # The poll from before the press: even at the press's revision it can't confirm it.
         self.answer_poll(before, self.with_vol("35%", {"epoch": "e1", "n": 6}))
-        self.assertEqual(self.readout(), ["40%", True, [True, True]])
+        self.assertEqual(self.readout(), ["35%", True, [True, True]])
         # An earlier revision doesn't either.
         self.answer_poll(after, self.with_vol("35%", {"epoch": "e1", "n": 5}))
-        self.assertEqual(self.readout(), ["40%", True, [True, True]])
+        self.assertEqual(self.readout(), ["35%", True, [True, True]])
         self.answer_poll(self.new_poll(), self.with_vol("40%", {"epoch": "e1", "n": 6}))
         self.assertEqual(self.readout(), ["40%", False, [False, False]])
         self.shot_tile("speakers", "after-confirm")
@@ -432,7 +442,7 @@ class TileRowsTest(SeleniumTestCase):
         self.fixture(STEP_TILES, STEPS)
         self.open("wall", shim=True)
         self.press("vol_up")
-        self.assertEqual(self.readout()[:2], ["40%", True])
+        self.assertEqual(self.readout()[:2], ["35%", True])
         self.browser.execute_script("document.getAnimations().forEach(function (a) { a.pause(); a.currentTime = 0; });")
         self.shot_tile("speakers", "wall-L-pending")
 

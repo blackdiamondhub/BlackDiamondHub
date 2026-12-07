@@ -44,7 +44,8 @@ def music_status(mode):
     STATE["status_calls"] = STATE.get("status_calls", 0) + 1
     if "during_status" in STATE:
         STATE["during_status"]()
-    rows = [NewRow(id="rincon_1_g2", title="Kitchen", detail="Song", actions=(PAUSE, NEXT),
+    nxt = NewAction("next", "fa-solid fa-forward-step", "Next", disabled=True) if STATE.get("next_off") else NEXT
+    rows = [NewRow(id="rincon_1_g2", title="Kitchen", detail="Song", actions=(PAUSE, nxt),
                    stepper=step(up_off=STATE.get("up_off", False)))]
     return Status("1 playing", ON, rows=rows, refresh=3)
 
@@ -145,6 +146,28 @@ class RemoteStatusTests(SimpleTestCase):
         self.assertEqual([a["id"] for a in value["actions"]], ["pause_all"])
         self.assertNotIn("fresh", value)
 
+    def test_malformed_shapes_never_raise(self):
+        """Any JSON an app sends: the hub keeps what it can draw, never raises."""
+        cases = [{"rows": "junk"}, {"rows": 5}, {"rows": {"a": 1}}, {"actions": "pause"}, {"actions": 7},
+                 {"rows": [self.row(actions="pause")]}, {"rows": [self.row(actions={"id": "x"})]},
+                 {"rows": [self.row(actions=None)]}, {"rows": [self.row(title=7, detail=["x"], art=3)]},
+                 {"rows": [{"id": "g1"}]}, {"rows": [self.row(actions=[{"id": "p", "icon": "", "primary": "yes"},
+                                                                         {"id": "q", "icon": "", "disabled": 1}])]}]
+        for case in cases:
+            with self.subTest(case=case):
+                value = clean_remote_status({"text": "x", **json.loads(json.dumps(case))})
+                self.assertIsInstance(value.get("rows", []), list)
+                self.assertIsInstance(value.get("actions", []), list)
+                for row in value.get("rows", []):
+                    self.assertIsInstance(row["title"], str)
+                    self.assertIsInstance(row["actions"], list)
+                    for key in ("detail", "art", "icon"):
+                        self.assertIsInstance(row.get(key, ""), (str, type(None)))
+                    self.assertEqual([a for a in row["actions"] if a["id"] in ("p", "q")], [])
+
+    def test_in_process_actions_are_not_coerced(self):
+        odd = Action("odd", "fa-solid fa-x", "Odd", primary="yes")
+        self.assertEqual(status._actions_value([odd, NEXT])[0]["id"], "next")
     def test_through_the_broker(self):
         from broker import remote
 
@@ -250,6 +273,22 @@ class TileActionTests(TestCase):
 class ToolsExclusionTests(TestCase):
     """The assistant's button tools list a row's actions only, never its stepper."""
 
+    @override_settings(HUB_PLUGINS=PLUGINS)
+    def test_disabled_actions_are_not_tools(self):
+        from hub import tools
+        from hub_settings import store as hub_store
+        from hub_settings.models import AppSetting
+
+        cache.clear()
+        STATE.clear()
+        STATE["next_off"] = True
+        AppSetting.objects.update_or_create(app_id="hub", key="assistant_apps", defaults={"value": ["music"]})
+        hub_store.clear()
+        tools.forget()
+        self.addCleanup(tools.forget)
+        self.addCleanup(hub_store.clear)
+        acts = {n.rsplit("__", 1)[-1] for n in tools.catalog(ADMIN) if n.startswith("music__action__")}
+        self.assertEqual(acts, {"pause"})
     @override_settings(HUB_PLUGINS=PLUGINS)
     def test_tools_never_list_stepper_buttons(self):
         from hub import tools

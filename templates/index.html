@@ -196,6 +196,28 @@
     .hub-tile.has-rows { border-color: var(--acc); }
     .hub-tile.has-rows .hub-tile-in { display: none; }
     .hub-tile:has(.hub-act:active) { transform: none; }
+    /* A press on a row button is the button's, not the tile's: no tile tint. */
+    .hub-tile.has-rows, .hub-act { -webkit-tap-highlight-color: transparent; }
+    body.tiles-solid .hub-tile.has-rows:has(.hub-act:hover), body.tiles-solid .hub-tile.has-rows:has(.hub-act:active),
+    body.tiles-solid .hub-tile.has-rows:has(.hub-act:focus),
+    body.tiles-solid .hub-tile.has-rows:has(.hub-act:disabled) { background: var(--card); }
+    body.hub-home:not(.tiles-solid) .hub-tile.has-rows:has(.hub-act:hover),
+    body.hub-home:not(.tiles-solid) .hub-tile.has-rows:has(.hub-act:active),
+    body.hub-home:not(.tiles-solid) .hub-tile.has-rows:has(.hub-act:focus),
+    body.hub-home:not(.tiles-solid) .hub-tile.has-rows:has(.hub-act:disabled) {
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, .25), 0 8px 24px rgba(0, 0, 0, .25);
+    }
+    .hub-act:focus { outline: none; }
+    .hub-act:focus-visible { outline: 3px solid var(--acc); outline-offset: 2px; }
+    .hub-rows-s .hub-act { z-index: 2; }
+    /* The M title ends in an ellipsis before the "+N" badge, never under it. */
+    .hub-rows-m.has-badge .hub-row-txt { padding-right: 44px; }
+    .hub-rows-m.has-badge .hub-row.is-two .hub-row-txt { padding-right: 0; }
+    .hub-rows-m.has-badge .hub-row.is-two .hub-row-top { padding-right: 44px; }
+    /* Room for "Max 60%" between - and +. */
+    .hub-step-val { padding: 0 4px; }
+    .hub-step-val.is-long { font-size: 15px; }
+    .hub-step-val.is-long i { display: none; }
     .hub-rows { display: flex; flex-direction: column; gap: 8px; height: 100%; padding: 14px 14px 10px; }
     .hub-rows-head { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 0 4px 2px; font-size: 20px; font-weight: 600; }
     /* .hub-rows prefix: outrank the tile-icon sizes (.hub-tile-l img etc). */
@@ -247,7 +269,7 @@
         font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap;
     }
     .hub-step-val i { font-size: 14px; color: var(--mut); }
-    .hub-step.is-pending .hub-step-val { color: var(--mut); }
+    .hub-step.is-pending .hub-act { opacity: .5; }
     .hub-step.is-pending .hub-step-val i { animation: hub-step-wait 1s ease-in-out infinite alternate; }
     @keyframes hub-step-wait { from { opacity: 1; } to { opacity: .3; } }
     .hub-tile-note {
@@ -400,9 +422,11 @@
         .hub-rows-solo.has-step .hub-row-ctl .hub-act { width: 48px; height: 48px; font-size: 19px; }
         .hub-rows-m .hub-row.is-two .hub-row-top { padding-right: 40px; }
     }
+    /* Too narrow for [- NN% +] and the buttons: the whole stepper goes, never
+       just its number (UI rule 52); Pause and Skip stay. */
     @container (max-width: 260px) {
         .hub-rows-solo { padding-left: 10px; padding-right: 10px; }
-        .hub-step-val { display: none; }
+        .hub-step { display: none; }
         /* A medium row's text needs the art's room. */
         .hub-rows-m .hub-row-art { display: none; }
     }
@@ -921,16 +945,6 @@ function textOf(node) {
             epoch = e;
         }
 
-        function stepText(text, dir) {
-            var m = /(\d+)%/.exec(text || '');
-            if (!m) return text;
-            var v = +m[1];
-            // Up goes to the next multiple of 5; the app may stop short of it
-            // at its limit, and the confirmed status then shows the truth.
-            v = dir > 0 ? Math.min(100, Math.floor(v / 5) * 5 + 5) : Math.max(0, v - 5);
-            return text.replace(m[0], v + '%');
-        }
-
         function tileFor(plugin) {
             return document.querySelector('.hub-tile[data-plugin="' + CSS.escape(plugin) + '"]');
         }
@@ -945,11 +959,12 @@ function textOf(node) {
             });
             tile.querySelectorAll('.hub-step[data-key]').forEach(function (box) {
                 var p = pending[box.getAttribute('data-key')];
-                var show = p && !p.err && p.text;
+                // Never a guessed level: the number is the app's last report
+                // until a status read after the press replaces it.
                 var num = box.querySelector('.hub-step-num');
-                var want = show ? p.text : box.getAttribute('data-text');
+                var want = box.getAttribute('data-text');
                 if (num.textContent !== want) num.textContent = want;
-                box.classList.toggle('is-pending', !!show);
+                box.classList.toggle('is-pending', !!p && !p.err);
             });
         }
 
@@ -984,10 +999,6 @@ function textOf(node) {
             var key = [plugin, rowId, control].join('|');
             if (pending[key]) return;
             var p = { plugin: plugin, act: act.id, rev: null, after: Infinity, err: false };
-            if (dir) {
-                var box = btn.closest('.hub-step');
-                p.text = stepText(box.querySelector('.hub-step-num').textContent, dir);
-            }
             pending[key] = p;
             decorate(tile);
             // No answer in time: stop waiting and show what the app reports.
@@ -1053,6 +1064,7 @@ function textOf(node) {
             var val = el('span', 'hub-step-val');
             if (st.icon) val.appendChild(el('i', st.icon));
             val.appendChild(el('span', 'hub-step-num', st.text));
+            if ((st.text || '').length > 4) val.classList.add('is-long');  // "Max 60%"
             box.appendChild(val);
             box.appendChild(button(s, rowId, st.up, 'step', 1));
             return box;
@@ -1088,7 +1100,7 @@ function textOf(node) {
         // One row. Two lines when it has a stepper, and always on phones
         // (the room and song, then the controls), so no button is squeezed out.
         function row(s, r, icon, extra) {
-            var two = !!r.stepper || narrow.matches;
+            var two = !!r.stepper;
             var node = el('div', 'hub-row' + (r.dimmed ? ' is-dimmed' : '') + (two ? ' is-two' : ''));
             node.setAttribute('data-row', r.id);
             var top = two ? el('div', 'hub-row-top') : node;
@@ -1233,7 +1245,10 @@ function textOf(node) {
             } else if (layout === 'm') {
                 // Beside the text, not in it: the detail is optional.
                 box.appendChild(row(s, rows[0], icon, s.stale ? glyph('stale') : null));
-                if (rows.length > 1) box.appendChild(el('span', 'hub-rows-badge', '+' + (rows.length - 1)));
+                if (rows.length > 1) {
+                    box.appendChild(el('span', 'hub-rows-badge', '+' + (rows.length - 1)));
+                    box.classList.add('has-badge');
+                }
             } else {
                 box.classList.add('hub-rows-s');
                 var lead = rows[0];
