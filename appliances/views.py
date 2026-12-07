@@ -128,7 +128,19 @@ def _card(appliance, now):
         "source": (mapping.source if mapping else "") or "",
         "error": mapping.last_error if mapping else "",
         "identity": identity.header(appliance),
-    } | (_loose_card(appliance) if (not connected or removing) else {})
+    } | (_loose_card(appliance) if (not connected or removing) else {}) | _control_card(appliance, now)
+
+
+def _control_card(appliance, now):
+    """The Controls section and the Changes list (plan §7), for an appliance whose contract has
+    controls."""
+    from .control import common, ui
+
+    contract = common.contract_of(appliance)
+    if contract is None or not contract.controls:
+        return {"controls": None, "changes": [], "changes_more": False}
+    rows, more = ui.changes(appliance, now=now)
+    return {"controls": ui.section(appliance, now=now), "changes": rows, "changes_more": more}
 
 
 def _loose_card(appliance):
@@ -335,7 +347,9 @@ def _notes(request):
     flash = request.session.pop(FLASH, None) or {}
     out = {"removed": flash.get("removed", ""), "connected": flash.get("connected", ""), "gone": flash.get("gone", ""),
            "connected_to": flash.get("to", ""), "remove_failed": q.get("remove_failed") == "1",
-           "remove_partial": "", "retry_failed": "", "retry_reason": ""}
+           "remove_partial": "", "retry_failed": "", "retry_reason": "",
+           "control_on": flash.get("control_on", ""), "control_off": flash.get("control_off", ""),
+           "control_err": flash.get("control_err", ""), "control_why": flash.get("control_why", "")}
     key, ident = q.get("key", ""), q.get("id", "")
     removing = (Appliance.objects.filter(key=key, pk=int(ident), remove_requested_at__isnull=False)
                 .values_list("name", flat=True).first() if key and ident.isdigit() else None)
@@ -346,6 +360,21 @@ def _notes(request):
         if reason:
             out["retry_failed"], out["retry_reason"] = removing, reason
     return out
+
+
+def _control_row(appliance):
+    """Settings → Connectors: allowing control of ``appliance`` (plan §7.7), or None when its contract
+    has no controls."""
+    from .control import common, gate, policy
+
+    contract = common.contract_of(appliance)
+    if contract is None or not contract.controls:
+        return None
+    can = ", ".join((c.label or n).lower() for n, c in contract.controls.items())
+    if not gate.is_open():
+        return {"state": "gate_closed", "can": can}
+    state = policy.approval_state(appliance.pk)
+    return {"state": {"ok": "on", "renew": "renew"}.get(state, "allow"), "can": can}
 
 
 @staff_page
@@ -360,7 +389,7 @@ def connectors(request, errors=None, form=None, status=200):
         for a in bindings.bound_to(install).select_related("mapping"):
             items.append({"appliance": a, "status": _status(a), "type_title": _type_title(a.type),
                           "approved": bool(getattr(a, "mapping", None) and a.mapping.approved),
-                          "change": bool(bindings.candidates(a))})
+                          "change": bool(bindings.candidates(a)), "control": _control_row(a)})
         rows.append({"install": install, "name": _install_name(install), "types": [(t, _type_title(t)) for t in types],
                      "appliances": items})
     form = form or {}
@@ -1008,3 +1037,127 @@ def _save_mapping(request, appliance, stamp, data, secret, key_set, host, port, 
         binding.sources = bindings._sources(locked)
         binding.save(update_fields=["spec_digest", "sources"])
     return key_set
+
+
+# -- Controls (plan §7) -------------------------------------------------------------------------------
+
+MAX_OFFSET = 2000
+
+
+def _body(request):
+    import json
+
+    try:
+        data = json.loads(request.body or b"{}")
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _label(user):
+    return (user.get_full_name() or user.first_name or user.username or "")[:80]
+
+
+def _controls_of(key):
+    appliance = Appliance.objects.filter(key=key).prefetch_related("values").first()
+    if appliance is None:
+        raise Http404("no such appliance")
+    return appliance
+
+
+@staff_page
+def controls_json(request, key):
+    from .control import ui
+
+    return JsonResponse({"controls": ui.section(_controls_of(key))})
+
+
+@staff_page
+@require_POST
+def controls_send(request, key):
+    """Stage, then Set (§7.2): accept one command and return at once with its first state. Nothing
+    here waits for the device; the page polls ``controls.json``."""
+    from .control import pipeline, results, ui
+    from .models import ControlOverride
+
+    appliance = _controls_of(key)
+    data = _body(request)
+    if data is None or not isinstance(data.get("control"), str):
+        return JsonResponse({"error": "bad request"}, status=400)
+    request_id = data.get("request_id")
+    if request_id is not None and not (isinstance(request_id, str) and 0 < len(request_id) <= 64
+                                       and request_id.isprintable()):
+        return JsonResponse({"error": "bad request id"}, status=400)
+    try:
+        cmd = pipeline.accept(appliance, data["control"], data.get("value"), user=request.user, via="screen",
+                              origin="ui", request_id=request_id, force=data.get("force") is True,
+                              label=_label(request.user),
+                              override_how=ControlOverride.SET_BACK if data.get("set_back") is True else None)
+    except Appliance.DoesNotExist:
+        raise Http404("no such appliance")
+    appliance = _controls_of(key)
+    return JsonResponse({"command": results.to_dict(cmd, appliance, device=ui.device(appliance)),
+                         "controls": ui.section(appliance)})
+
+
+@staff_page
+@require_POST
+def controls_keep(request, key):
+    """"Keep <value>" on the override banner (§7.5)."""
+    from .control import policy, ui
+
+    appliance = _controls_of(key)
+    data = _body(request)
+    if data is None or not isinstance(data.get("control"), str):
+        return JsonResponse({"error": "bad request"}, status=400)
+    policy.keep(appliance.pk, data["control"], request.user)
+    return JsonResponse({"controls": ui.section(_controls_of(key))})
+
+
+@staff_page
+def changes_json(request, key):
+    """The next page of the Changes list (§7.6)."""
+    from .control import ui
+
+    try:
+        offset = min(max(0, int(request.GET.get("offset", "0"))), MAX_OFFSET)
+    except ValueError:
+        offset = 0
+    rows, more = ui.changes(_controls_of(key), offset=offset)
+    return JsonResponse({"rows": rows, "more": more})
+
+
+@staff_page
+@require_POST
+def control_allow(request, key):
+    """Settings → Connectors: the hold "Allow control of <name>" (§7.7)."""
+    from .control import gate, policy
+
+    appliance = _posted_appliance(request, key)
+    back = reverse("appliances_connectors")
+    if appliance is None:
+        return redirect(back)
+    if not gate.is_open():
+        _flash(request, control_err=appliance.name, control_why="control is off for this hub")
+    else:
+        try:
+            policy.approve(appliance.pk, request.user)
+            _flash(request, control_on=appliance.name)
+        except policy.NotApprovable as exc:
+            _flash(request, control_err=appliance.name, control_why=str(exc))
+    return redirect(back + f"#appliance-{appliance.key}")
+
+
+@staff_page
+@require_POST
+def control_off(request, key):
+    """Settings → Connectors: "Turn off control" (a plain tap, §7.7)."""
+    from .control import policy
+
+    appliance = _posted_appliance(request, key)
+    back = reverse("appliances_connectors")
+    if appliance is None:
+        return redirect(back)
+    policy.revoke(appliance.pk, request.user)
+    _flash(request, control_off=appliance.name)
+    return redirect(back + f"#appliance-{appliance.key}")

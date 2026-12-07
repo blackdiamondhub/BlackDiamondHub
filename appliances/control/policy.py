@@ -115,6 +115,26 @@ def live_override(appliance_pk, control):
     return ControlOverride.objects.filter(appliance_id=appliance_pk, control=control, cleared_at__isnull=True).first()
 
 
+def keep(appliance_pk, control, user, now=None):
+    """"Keep <value>" on the override banner (§7.5): the change made at the device stands. Clears the
+    override and ends the intent it was against. Returns whether there was one."""
+    from django.db import transaction
+
+    from ..models import Intent
+    from .pipeline import _lock_appliance
+
+    now = now or timezone.now()
+    with transaction.atomic():
+        if _lock_appliance(appliance_pk) is None:
+            return False
+        # Lock order: the appliance, then intents, then the override.
+        Intent.objects.filter(appliance_id=appliance_pk, control=control, ended_at__isnull=True).update(
+            ended_at=now, ended_how="kept")
+        return bool(ControlOverride.objects.filter(appliance_id=appliance_pk, control=control,
+                                                   cleared_at__isnull=True).update(
+            cleared_at=now, cleared_by_id=getattr(user, "pk", None), cleared_how=ControlOverride.KEEP))
+
+
 def failures(cmd, ctl, *, transport=INHUB, role=None, captured=True, now=None):
     """Every reason ``cmd`` (a :class:`~appliances.models.Command`, saved or not) may not be sent now.
 

@@ -894,3 +894,11 @@ def events(appliance_key, since, until, kinds=None):
     if kinds:
         q = q.filter(kind__in=list(kinds))
     return list(q.order_by("observed_at").values("kind", "observed_at", "data", "source", "provenance"))
+
+
+def latest_events(appliance_key, kinds, limit):
+    """The newest ``limit`` events of ``kinds``, newest first (a bounded read for lists that page)."""
+    from .models import Event
+
+    q = Event.objects.filter(appliance_key=appliance_key, kind__in=list(kinds))
+    return list(q.order_by("-observed_at", "-pk").values("kind", "observed_at", "data", "source")[:limit])

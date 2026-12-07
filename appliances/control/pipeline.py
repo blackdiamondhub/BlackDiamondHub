@@ -87,7 +87,7 @@ class _Reused:
 
 def accept(appliance, control, value, *, user=None, principal_class=ADMIN, via="screen", origin="ui",
            request_id=None, scope=None, force=False, label="", install_id=None, app_id="", deadline_s=None,
-           confirmation_id=None, ticket_hash="", correlation_id=None, now=None):
+           confirmation_id=None, ticket_hash="", correlation_id=None, override_how=None, now=None):
     """Accept a command; returns the :class:`~appliances.models.Command` (a refused one too). The same
     (scope, request_id) with the same payload returns the first command, never a second."""
     contract = contract_of(appliance)
@@ -112,7 +112,8 @@ def accept(appliance, control, value, *, user=None, principal_class=ADMIN, via="
                                       user=user, principal_class=principal_class, via=via, origin=origin,
                                       request_id=request_id, scope=scope, force=force, label=label,
                                       install_id=install_id, app_id=app_id, confirmation_id=confirmation_id,
-                                      ticket_hash=ticket_hash, correlation_id=correlation_id, now=now)
+                                      ticket_hash=ticket_hash, correlation_id=correlation_id,
+                                      override_how=override_how, now=now)
         except IntegrityError:
             if not (scope and request_id) or _try:
                 raise
@@ -122,7 +123,7 @@ def accept(appliance, control, value, *, user=None, principal_class=ADMIN, via="
 
 def _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadline, *, user, principal_class, via,
                    origin, request_id, scope, force, label, install_id, app_id, confirmation_id, ticket_hash,
-                   correlation_id, now):
+                   correlation_id, override_how, now):
     if _lock_appliance(appliance.pk) is None:
         raise Appliance.DoesNotExist(appliance.pk)
     now = now or timezone.now()
@@ -175,7 +176,7 @@ def _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadli
                                   label=cmd.label, start=now, until=now + INTENT_FOR, command=cmd)
         if principal_class == ADMIN:
             ControlOverride.objects.filter(appliance_id=appliance.pk, control=control, cleared_at__isnull=True).update(
-                cleared_at=now, cleared_by_id=cmd.user_id, cleared_how=ControlOverride.ADMIN_COMMAND)
+                cleared_at=now, cleared_by_id=cmd.user_id, cleared_how=override_how or ControlOverride.ADMIN_COMMAND)
         transaction.on_commit(wake)
     return cmd
 

@@ -29,10 +29,19 @@ def value_words(appliance, control, value):
     return f"{value}{(' ' + ctl.unit) if ctl is not None and ctl.unit else ''}"
 
 
-def _local(dt):
+def clock(dt):
+    """"2:05 PM" in the hub's zone (§7.1: 12-hour, no "Today")."""
+    if dt is None:
+        return ""
     from django.utils import timezone
 
-    return timezone.localtime(dt).strftime("%I:%M %p").lstrip("0") if dt else ""
+    from ..rules import _local_tz
+
+    local = timezone.localtime(dt, _local_tz())
+    return f"{local.hour % 12 or 12}:{local.minute:02d} {'AM' if local.hour < 12 else 'PM'}"
+
+
+_local = clock
 
 
 def checking(cmd, now=None):

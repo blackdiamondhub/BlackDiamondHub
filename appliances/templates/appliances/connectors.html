@@ -16,6 +16,13 @@
     .ap-new .fld small.err { color: var(--red); }
     .ap-new .hst-btn { height: 48px; }
     .ap-del .bdh-hold { width: auto; max-width: 100%; }
+    /* Control (plan §7.7): its own block under the appliance's row. */
+    .ap-ctl { padding: 0 22px 16px; display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+    .ap-ctl .can { font-size: 16px; color: var(--fg, #eef3fa); }
+    .ap-ctl .hst-note { margin: 0; align-self: stretch; }
+    .ap-ctl form { margin: 0; }
+    .ap-ctl .hst-btn { min-height: 48px; }
+    .ap-allow .bdh-hold { width: auto; max-width: 100%; }
     @media (max-width: 760px) {
         .ap-con .hst-row { flex-wrap: wrap; }
         .ap-con .hst-row .lbl { flex: 1 0 100%; }
@@ -25,6 +32,8 @@
         .ap-con .acts > form.ap-del { flex: 1 0 100%; }
         .ap-con .acts > form.ap-del .bdh-hold { width: 100%; }
         .ap-loose .acts > a.hst-btn { flex: 1 0 100%; }
+        .ap-ctl { align-items: stretch; padding-left: 16px; padding-right: 16px; }
+        .ap-ctl .bdh-hold, .ap-ctl .hst-btn { width: 100%; }
     }
 </style>
 <div class="ap-con">
@@ -43,6 +52,9 @@
     {% if remove_partial %}<div class="hst-note warn" role="status"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> {{ remove_partial }}'s history is deleted, but the rest isn't removed yet. The hub finishes it by itself.</div>{% endif %}
     {% if retry_failed %}<div class="hst-note bad" role="alert"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> {{ retry_failed }} isn't removed yet: {{ retry_reason }}. The hub keeps trying.</div>{% endif %}
     {% if remove_failed %}<div class="hst-note" role="alert"><i class="fas fa-circle-info" aria-hidden="true"></i> Couldn't remove it: the history database didn't answer. Nothing was deleted; try again.</div>{% endif %}
+    {% if control_on %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Control of {{ control_on }} is on.</div>{% endif %}
+    {% if control_off %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Control of {{ control_off }} is off.</div>{% endif %}
+    {% if control_err %}<div class="hst-note" role="alert"><i class="fas fa-circle-info" aria-hidden="true"></i> Control of {{ control_err }} isn't on: {{ control_why }}.</div>{% endif %}
 
     {% if loose %}
     <section class="hst-card ap-loose" id="no-connector">
@@ -103,6 +115,31 @@
                 </form>
             </div>
         </div>
+        {% if item.control %}
+        <div class="ap-ctl" id="control-{{ item.appliance.key }}">
+            {% if item.control.state == 'gate_closed' %}
+            <div class="hst-note info"><i class="fas fa-circle-info" aria-hidden="true"></i> Control is off for this hub. It can't be allowed here yet.</div>
+            {% elif item.control.state == 'on' %}
+            <div class="can">Control is on: {{ item.control.can }}</div>
+            <form method="post" action="{% url 'appliances_control_off' item.appliance.key %}" class="ap-off">
+                {% csrf_token %}
+                <input type="hidden" name="pk" value="{{ item.appliance.pk }}">
+                <button type="submit" class="hst-btn ghost">Turn off control</button>
+            </form>
+            {% else %}
+            {% if item.control.state == 'renew' %}<div class="hst-note info"><i class="fas fa-circle-info" aria-hidden="true"></i> The connector was updated, so control is off until you allow it again.</div>{% endif %}
+            <div class="can">Can change: {{ item.control.can }}</div>
+            <div class="hst-note warn"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> It heats water. Changes affect hot water for anyone staying.</div>
+            <div class="hst-note warn"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Not yet tested on this heater.</div>
+            <form method="post" action="{% url 'appliances_control_allow' item.appliance.key %}" class="ap-allow">
+                {% csrf_token %}
+                <input type="hidden" name="pk" value="{{ item.appliance.pk }}">
+                <button type="button" data-bdh-hold data-hold-variant="compact" data-hold-pending="Allowing…"
+                        aria-label="Press and hold to allow control of {{ item.appliance.name }}"><span class="lbl">Allow control of {{ item.appliance.name }}</span></button>
+            </form>
+            {% endif %}
+        </div>
+        {% endif %}
         {% empty %}
         <div class="hst-row"><span class="hst-none">No appliances yet.</span></div>
         {% endfor %}
@@ -143,7 +180,7 @@
     // and the button reads "Removing…" until the page comes back with "<Name> removed.".
     // Retry now is a plain tap (the removal was already confirmed); it reads "Retrying…" while it runs.
     document.addEventListener('DOMContentLoaded', function () {
-        document.querySelectorAll('.ap-del [data-bdh-hold]').forEach(function (btn) {
+        document.querySelectorAll('.ap-del [data-bdh-hold], .ap-allow [data-bdh-hold]').forEach(function (btn) {
             window.bdh.hold(btn, function () {
                 var form = btn.form;
                 if (form.requestSubmit) form.requestSubmit(); else form.submit();
