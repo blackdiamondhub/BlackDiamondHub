@@ -1,4 +1,4 @@
-"""Migrations 0004-0006 and rollback compatibility (plan §2.3, §2.5, §12.4).
+"""Migrations 0004-0006 and 0009 and rollback compatibility (plan §2.3, §2.5, §12.4).
 
 Release A keeps the previous image (milestone 1) working on its schema: that image still writes
 ``appliances_appliance.install_id`` and deletes rows without knowing ``appliances_binding``. These tests
@@ -178,3 +178,18 @@ class MigrationTests(TransactionTestCase):
         self.assertIsNone(bindings.active(heater))
         self.assertIsNone(Appliance.objects.get(key="heater").legacy_install_id)
         self.assertEqual(Binding.objects.filter(appliance=heater).count(), 1)
+
+    def test_0009_gives_each_existing_appliance_its_epoch_row_before_any_approval(self):
+        """S15: an appliance from before control has its epoch row as soon as 0009 runs, at 0. Without
+        it every command on it would be refused authority_changed."""
+        self._seed()
+        _migrate(AFTER)
+        _migrate([("appliances", "0009_control")])
+        from appliances.control import epoch
+        from appliances.models import Appliance, AuthEpoch, ControlApproval
+
+        self.assertFalse(ControlApproval.objects.exists())
+        self.assertEqual(dict(AuthEpoch.objects.values_list("appliance__key", "auth_epoch")),
+                         {"heater": 0, "heater2": 0, "hp1": 0})
+        for pk in Appliance.objects.values_list("pk", flat=True):
+            self.assertTrue(epoch.usable(epoch.current(pk)), pk)

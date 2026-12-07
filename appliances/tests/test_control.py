@@ -376,9 +376,10 @@ class EpochRowTests(ControlBase):
         self.assertEqual(self.submit("mode", "eco").state, ACCEPTED)
 
     def test_approval_never_resets_an_existing_epoch(self):
-        epoch_before = epoch.current(self.heater.pk)[1]
+        # Start well above 0: a reset to 0 followed by the bump would read 1, not 6.
+        AuthEpoch.objects.filter(appliance=self.heater).update(auth_epoch=5)
         policy.approve(self.heater.pk, self.admin)  # replaces the live approval: one bump, never a reset
-        self.assertEqual(epoch.current(self.heater.pk)[1], epoch_before + 1)
+        self.assertEqual(epoch.current(self.heater.pk)[1], 6)
 
 
 class RateTests(ControlBase):
