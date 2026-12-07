@@ -210,6 +210,22 @@ def _memory(record, view, with_stats=False):
     return {"used": used, "limit": limit}
 
 
+def _state(record, view):
+    """The lifecycle word Settings → Apps shows (``hub_settings.apps_views.app_state``); None for an
+    in-process app or when the view doesn't say whether the container runs (the supervisor's list
+    inspects no container, so a guess there would call a running app asleep); ``unknown`` when the
+    supervisor didn't answer."""
+    from hub_settings.apps_views import app_state
+
+    if not record.is_container:
+        return None
+    if view is None:
+        return app_state(record, {"unreachable": True})
+    if "running" not in view and "container_status" not in view:
+        return None
+    return app_state(record, view)
+
+
 def _app_row(record, view, data, with_stats=False):
     from broker import names
 
@@ -220,6 +236,10 @@ def _app_row(record, view, data, with_stats=False):
         running = view.get("running")
         if running is None and view.get("container_status"):
             running = view.get("container_status") == "running"
+    state = _state(record, view)
+    healthy = (view or {}).get("healthy")
+    if state == "sleeping" and healthy is False:
+        healthy = None  # asleep as designed: not a health failure
     return {
         "id": record.app_id,
         "name": names.install_name(record, data=data),
@@ -231,8 +251,9 @@ def _app_row(record, view, data, with_stats=False):
         "allow_lan": record.allow_lan,
         "auto_update": record.auto_update,
         "status": status,
+        "state": state,
         "running": running,
-        "healthy": (view or {}).get("healthy"),
+        "healthy": healthy,
         "memory_mb": _memory(record, view, with_stats),
         "version_changed": _iso(record.version_changed),
         "update": _update_row(record, data, view if _rebuild(view) is not None else None),
@@ -307,6 +328,11 @@ def app_get(args):
             except Exception as exc:  # noqa: BLE001
                 health = {"error": str(exc)[:300]}
     row = _app_row(record, view, data, with_stats=True)
+    if row["state"] == "sleeping" and isinstance(health, dict) and health.get("healthy") is False \
+            and not health.get("running"):
+        # The raw fields stay (running, status "missing"/"exited"...); only the verdict changes: an
+        # on-demand app that is asleep isn't unhealthy, it has nothing to check until it wakes.
+        health = {**health, "healthy": None, "expected": "sleeping"}
     supervisor_out = None
     if view is not None:
         supervisor_out = {k: view.get(k) for k in ("status", "desired", "installed_version", "network", "lifecycle",
@@ -505,7 +531,11 @@ register(Tool(
     name="apps_list", title="Installed apps", scope=SUPPORT_READ, handler=apps_list,
     description="Every installed app: version, runtime, enabled, lifecycle, network and LAN access, auto-update, "
                 "live status from the supervisor, memory limit, available update (kind new_version | new_build) "
-                "and permissions. rebuild is the supervisor's new-build state (available, image, catalog_image, "
+                "and permissions. state (null here: the supervisor's list inspects no container; app_get has "
+                "it) is what Settings -> Apps shows: running | sleeping (an on-demand app "
+                "asleep as designed; its container may be missing, which is normal, and healthy is null) | "
+                "stopped | crashed | install_failed | finishing_install | unknown | a supervisor status word "
+                "(installing...). rebuild is the supervisor's new-build state (available, image, catalog_image, "
                 "blocked, pinned, failed, last_poll), null from a supervisor that doesn't report it."))
 register(Tool(
     name="app_get", title="App details", scope=SUPPORT_READ, handler=app_get,
@@ -513,7 +543,8 @@ register(Tool(
                   "additionalProperties": False},
     description="One installed app in detail: the apps_list row plus the supervisor's view, health and memory "
                 "use, a manifest summary, which settings and secrets are configured (never their values) and "
-                "the last 20 broker audit rows." + UNTRUSTED))
+                "the last 20 broker audit rows. For a sleeping app health keeps its raw fields but healthy is "
+                "null and expected is \"sleeping\"." + UNTRUSTED))
 register(Tool(
     name="catalog_versions", title="Catalog versions", scope=SUPPORT_READ, handler=catalog_versions,
     input_schema={"type": "object", "properties": {"app": APP_ID}, "required": ["app"],
