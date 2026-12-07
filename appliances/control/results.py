@@ -44,6 +44,86 @@ def clock(dt):
 _local = clock
 
 
+def reported(appliance, control):
+    """The value ``control`` reads now (its ``observe`` sensor's current value), or None."""
+    contract = contract_of(appliance)
+    ctl = contract.controls.get(control) if contract is not None else None
+    sensor = (ctl.observe or {}).get("sensor") if ctl is not None else None
+    if not sensor:
+        return None
+    from ..models import CurrentValue
+
+    row = CurrentValue.objects.filter(appliance_id=appliance.pk, sensor=sensor).first()
+    return row.value if row is not None else None
+
+
+def state_line(appliance, control, value, device, still=False):
+    """What ``control`` is at, as a result's second line (UX): "The water heater is on Energy Saver",
+    "Vacation is still Off", "The water heater is still set to 52°C". "" for no value."""
+    if value is None:
+        return ""
+    contract = contract_of(appliance)
+    ctl = contract.controls.get(control) if contract is not None else None
+    if ctl is not None and ctl.type == "bool":
+        return f"{ctl.label or 'It'} is {'still ' if still else ''}{ON_OFF.get(bool(value))}"
+    words = value_words(appliance, control, value)
+    if ctl is not None and ctl.type == "enum":
+        return f"The {device} is on {words}"  # A7's approved words
+    return f"The {device} is {'still ' if still else ''}set to {words}"
+
+
+def _period(seconds):
+    return {3600: "hourly", 86400: "daily"}.get(seconds, "")
+
+
+def _limit_words(appliance, cmd):
+    """"Not changed: the hourly limit was reached" (UX), naming the window of the limit it hit."""
+    from bdh_sdk.appliance_contracts import parse_rate
+
+    contract = contract_of(appliance)
+    ctl = contract.controls.get(cmd.control) if contract is not None else None
+    rate = (ctl.rate or {}) if ctl is not None else {}
+    if cmd.reason == "cap_reached":
+        spec = rate.get("cap") or (getattr(contract, "rate", None) or {}).get("appliance_cap")
+    else:
+        spec = rate.get(getattr(cmd, "principal_class", "") or "admin")
+    try:
+        period = _period(parse_rate(spec)[1]) if spec else ""
+    except ValueError:
+        period = ""
+    return f"Not changed: the {period + ' ' if period else ''}limit was reached"
+
+
+#: The hub's words where they differ from the SDK's generic ones (UX review of the control UI).
+_HUB_WORDS = {"control_not_approved": "Not changed: an admin hasn't allowed this control yet"}
+
+
+def _named(text, device):
+    """No line the hub shows says "the device": it names the device (UX)."""
+    if not text:
+        return text
+    return text.replace("the device", f"the {device}").replace("The device", f"The {device}")
+
+
+def _hub_words(cmd, words, appliance, device):
+    """The hub's result words: :func:`bdh_sdk.appliances.result_text`'s (which refuses any code without
+    words), with the device named, the limit and approval wording UX set, and the current state as the
+    second line of every "Not changed" result."""
+    head, detail = words.words, words.detail
+    if cmd.state == "refused":
+        if cmd.reason in ("rate_limited", "cap_reached"):
+            head = _limit_words(appliance, cmd)
+        elif cmd.reason in _HUB_WORDS:
+            head = _HUB_WORDS[cmd.reason]
+        elif cmd.reason == "source_unavailable":
+            detail = f"The hub lost its link to the {device}. Try again in a minute."
+        if head.startswith("Not changed"):
+            control = getattr(cmd, "control", None)
+            now_is = reported(appliance, control) if control else None
+            detail = state_line(appliance, control, now_is, device) or detail
+    return ap.ResultText(words.icon, _named(head, device), words.tone, _named(detail, device))
+
+
 def checking(cmd, now=None):
     """An ``accepted`` command the hub can't place (§7.1 "Checking"): its write may have left (an
     ``uncertain`` attempt) or its send deadline passed with nothing confirmed. It stays locked and ends
@@ -69,13 +149,19 @@ def to_dict(cmd, appliance=None, device="water heater", now=None):
     observed = ""
     if state == "observed" and appliance is not None and cmd.value_observed is not None:
         observed = f"{value_words(appliance, cmd.control, cmd.value_observed)} · {_local(cmd.observed_at)}"
-    elif state == "failed" and reason == "not_applied" and appliance is not None and cmd.value_observed is not None:
-        observed = f"The {device} is on {value_words(appliance, cmd.control, cmd.value_observed)}"
+    elif state == "failed" and reason == "not_applied" and appliance is not None:
+        # What it is instead (A7, UX): the value read back, else what it reads now.
+        seen = cmd.value_observed if cmd.value_observed is not None else reported(appliance, cmd.control)
+        observed = state_line(appliance, cmd.control, seen, device, still=True)
     waiting = f"Waiting for the {device}" if state == "dispatched" else ""
     if checking(cmd, now):
         words = ap.ResultText("spinner", "Checking", "pending", f"Waiting to hear from the {device}")
     else:
         words = ap.result_text(state, reason, waiting=waiting, observed=observed, device=device)
+        if appliance is not None:
+            words = _hub_words(cmd, words, appliance, device)
+        else:
+            words = ap.ResultText(words.icon, _named(words.words, device), words.tone, _named(words.detail, device))
     out = {
         "command_id": str(cmd.command_id) if cmd.command_id else None,
         "state": state,

@@ -194,6 +194,19 @@
             var f = this.root.querySelector('[data-f="' + focus + '"]');
             if (f && !f.disabled) f.focus({ preventScroll: true });
         }
+        this.fit();
+    };
+
+    // A button label never wraps (UX rule 45): one that won't fit on one line takes its short form
+    // ("Set", "Limit · 1:26 AM") and the full words go on the line under it.
+    Section.prototype.fit = function () {
+        this.root.querySelectorAll('.apc-act .apc-set[data-short]').forEach(function (b) {
+            if (b.scrollWidth <= b.clientWidth + 1) return;
+            var full = b.textContent;
+            b.textContent = b.getAttribute('data-short');
+            b.setAttribute('aria-label', full);
+            b.closest('.apc-act').insertAdjacentElement('afterend', el('div', { class: 'apc-sub apc-full', text: full }));
+        });
     };
 
     Section.prototype.clock = function (on) {
@@ -224,7 +237,7 @@
                     disabled: !this.data.enabled || (c && c.locked) || this.busy[o.control],
                     onclick: function () { self.send(c, o.value, { set_back: true, rid: requestId() }); } }),
                 el('button', { type: 'button', class: 'apc-set ghost', 'data-f': 'keep-' + o.control, text: o.keep,
-                    disabled: this.busy[o.control], onclick: function () { self.keep(o.control); } }),
+                    disabled: this.busy[o.control], onclick: function () { self.keep(o); } }),
             ]),
         ]);
     };
@@ -286,11 +299,19 @@
     };
 
     Section.prototype.toggle = function (c, box) {
-        var self = this, on = !!this.shown(c);
+        var self = this, v = this.shown(c), staged = this.staged(c), on = !!v;
+        if (v === null || v === undefined) {  // no reading: a neutral track, no knob, "—" (UX)
+            box.appendChild(el('button', { type: 'button', role: 'switch', 'aria-checked': 'false', 'data-f': 'sw-' + c.name,
+                'aria-label': c.label + ': no reading', class: 'apc-sw none', disabled: true }, [el('i'), el('span', { text: '—' })]));
+            return;
+        }
         box.appendChild(el('button', { type: 'button', role: 'switch', 'aria-checked': String(on), 'data-f': 'sw-' + c.name,
             'aria-labelledby': 'apc-l-' + this.data.key + '-' + c.name,
-            class: 'apc-sw' + (on ? ' on' : '') + (this.staged(c) ? ' stg' : ''), disabled: !this.usable(c),
-            onclick: function () { self.pick(c, !on); } }, [el('i'), el('span', { text: on ? 'On' : 'Off' })]));
+            class: 'apc-sw' + (on ? ' on' : '') + (staged ? ' stg' : ''), disabled: !this.usable(c),
+            onclick: function () { self.pick(c, !on); } },
+            [el('i'), el('span', { text: (on ? 'On' : 'Off') + (staged ? ' (not set yet)' : '') })]));
+        // Staged: what it reads now stays in view until Set (UX).
+        if (staged) box.appendChild(el('div', { class: 'apc-sub', text: 'Now ' + c.reported_text }));
     };
 
     Section.prototype.act = function (c, box) {
@@ -300,13 +321,13 @@
         if (warn && this.data.stay) box.appendChild(note('warn', { text: this.data.stay }));
         var main;
         if (c.cap) {
-            main = el('button', { type: 'button', class: 'apc-set', disabled: true, text: c.cap });
+            main = el('button', { type: 'button', class: 'apc-set', disabled: true, text: c.cap, 'data-short': c.cap_short });
         } else if (c.budget) {
             main = el('button', { type: 'button', class: 'apc-set ghost', 'data-f': 'force-' + c.name, text: 'Send anyway',
                 disabled: this.confirm === c.name, onclick: function () { self.ask(c); } });
         } else {
             main = el('button', { type: 'button', class: 'apc-set', 'data-f': 'set-' + c.name, text: setLabel(c, st.value),
-                onclick: function () { self.send(c, st.value, { rid: st.rid }); } });
+                'data-short': 'Set', onclick: function () { self.send(c, st.value, { rid: st.rid }); } });
         }
         box.appendChild(el('div', { class: 'apc-act' }, [main,
             el('button', { type: 'button', class: 'apc-txt', 'data-f': 'cancel-' + c.name, text: 'Cancel',
@@ -391,11 +412,12 @@
             });
     };
 
-    Section.prototype.keep = function (control) {
-        var self = this;
+    Section.prototype.keep = function (o) {
+        var self = this, control = o.control;
         this.busy[control] = true;
         this.render();
-        post(this.data.urls.keep, { control: control })
+        // The override this banner showed: if another screen acted first, the hub changes nothing.
+        post(this.data.urls.keep, { control: control, override: o.id, reported: o.reported })
             .then(function (j) { delete self.busy[control]; self.raw = ''; self.update(j.controls); })
             .catch(function () {
                 delete self.busy[control];

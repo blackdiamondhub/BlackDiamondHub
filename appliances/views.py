@@ -20,6 +20,7 @@ from broker.models import AppInstall
 from hub_settings.views import _render, staff_page
 
 from . import connector, howto, identity, outbox, rules, worker
+from .control import results
 from .models import FAILED, LIVE_STATES, OPEN, PENDING, Appliance, Delivery, Incident, Mapping
 
 VERDICT_LABELS = {ap.GOOD: "Good", ap.CHECK: "Worth a look", ap.PROBLEM: "Problem", ap.CRITICAL: "Urgent",
@@ -64,12 +65,16 @@ def _value_text(value):
     return "—" if value is None else str(value)
 
 
+def _clock12(dt):
+    """"Dec 6, 2:05 PM": the card never shows a 24-hour time (UX)."""
+    return f"{dt:%b} {dt.day}, {dt.hour % 12 or 12}:{dt.minute:02d} {'AM' if dt.hour < 12 else 'PM'}"
+
+
 def _event(e):
     at = e.get("at")
     text = ""
     if isinstance(at, (int, float)):
-        dt = datetime.fromtimestamp(at, tz=outbox.site_tz())
-        text = f"{dt:%b} {dt.day}, {dt:%H:%M}"
+        text = _clock12(datetime.fromtimestamp(at, tz=outbox.site_tz()))
     data = e.get("data") if isinstance(e.get("data"), dict) else {}
     return {"kind": str(e.get("kind", "")).replace("_", " "), "at_text": text,
             "data": ", ".join(f"{k} {_value_text(v)}" for k, v in data.items())}
@@ -98,6 +103,8 @@ def _card(appliance, now):
         level = ap.CRITICAL
     for i in alerts:
         i.icon = ICONS.get(i.severity, "check")
+    for i in incidents:
+        i.opened_text = _clock12(timezone.localtime(i.opened_at, outbox.site_tz())) if i.opened_at else ""
     connected = getattr(appliance, "connected", True)
     removing = appliance.remove_requested_at is not None
     since = ""
@@ -116,7 +123,7 @@ def _card(appliance, now):
         "icon": ICONS.get(level, "unknown"),
         "verdict_label": ("Not set up" if level == ap.UNKNOWN and not (mapping and mapping.approved)
                           else VERDICT_LABELS.get(level, level)),
-        "checked": rules.local_hhmm(appliance.verdict_at) if appliance.verdict_at else "",
+        "checked": results.clock(appliance.verdict_at) if appliance.verdict_at else "",
         "pct": round(pct) if isinstance(pct, (int, float)) and not isinstance(pct, bool) else None,
         "maintenance": maintenance,
         "alerts": alerts,
@@ -1077,7 +1084,7 @@ def controls_json(request, key):
 def controls_send(request, key):
     """Stage, then Set (§7.2): accept one command and return at once with its first state. Nothing
     here waits for the device; the page polls ``controls.json``."""
-    from .control import pipeline, results, ui
+    from .control import pipeline, ui
     from .models import ControlOverride
 
     appliance = _controls_of(key)
@@ -1103,15 +1110,17 @@ def controls_send(request, key):
 @staff_page
 @require_POST
 def controls_keep(request, key):
-    """"Keep <value>" on the override banner (§7.5)."""
+    """"Keep <value>" on the override banner (§7.5). The banner sends the override it showed; if that
+    one is no longer live (another screen acted), nothing changes and the page refreshes."""
     from .control import policy, ui
 
     appliance = _controls_of(key)
     data = _body(request)
-    if data is None or not isinstance(data.get("control"), str):
+    if (data is None or not isinstance(data.get("control"), str) or type(data.get("override")) is not int
+            or "reported" not in data):
         return JsonResponse({"error": "bad request"}, status=400)
-    policy.keep(appliance.pk, data["control"], request.user)
-    return JsonResponse({"controls": ui.section(_controls_of(key))})
+    kept = policy.keep(appliance.pk, data["control"], data["override"], data["reported"], request.user)
+    return JsonResponse({"kept": kept, "controls": ui.section(_controls_of(key))})
 
 
 @staff_page

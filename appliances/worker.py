@@ -585,29 +585,44 @@ class Runner:
         await asyncio.to_thread(self._decode_apply_observe, snapshot, source, fence)
 
     def _decode_apply_observe(self, snapshot, source, fence):
-        decoded = self._decode_apply(snapshot, source)
-        if fence is None or not isinstance(decoded, ap.Decoded):
-            return
+        """Decode (overlapping), then apply and match in frame order.
+
+        Flushes overlap (each decodes in its own thread) and may finish out of order. The order is
+        checked after the decode and before any write: a decode older than the newest applied is
+        dropped whole (no values, signals, events or readback match). Every snapshot holds all the
+        roles' latest states, so a dropped older one loses nothing; applying it would re-raise cleared
+        signals, repeat events, rewind the baseline and log a change that never happened."""
+        mark = fence_mark(fence) if fence is not None else None
+        if self._decode_apply == self._default_decode_apply:
+            self._default_decode_apply(snapshot, source, ordered=lambda write: self._ordered(mark, fence, write))
+        else:  # an injected decode_apply (tests) has already written: only the match is ordered
+            decoded = self._decode_apply(snapshot, source)
+            self._ordered(mark, fence, lambda: decoded)
+
+    def _ordered(self, mark, fence, write):
+        """Run ``write`` (it returns the Decoded, or None if nothing was written), then match it to the
+        commands, one at a time and never for a decode older than the newest already applied."""
+        if mark is None:  # not the board's own frames (Home Assistant): no frame order to keep
+            return write()
         from django.db import close_old_connections
 
         from .control import observe
 
-        mark = fence_mark(fence)
-        try:
-            # Flushes overlap (each decodes in its own thread) and may finish out of order: one matching
-            # at a time, and never one older than the newest already matched. Every snapshot holds all
-            # the roles' latest states, so a skipped older one loses nothing; matching it would rewind
-            # the baseline and log a change that never happened.
-            with self._observe_lock:
-                if mark < self._observed_mark:
-                    log.debug("appliance %s: an older decode finished late; not matched", self.appliance_key)
-                    return
-                self._observed_mark = mark
+        with self._observe_lock:
+            if mark < self._observed_mark:
+                log.debug("appliance %s: an older decode finished late; dropped", self.appliance_key)
+                return None
+            decoded = write()
+            if not isinstance(decoded, ap.Decoded):
+                return decoded
+            self._observed_mark = mark
+            try:
                 observe.on_readings(self.ticket, decoded, fence, self.clock(), baseline=self.reported)
-        except Exception:  # noqa: BLE001 - never kill the loop
-            log.exception("appliance %s: matching readings to commands failed", self.appliance_key)
-        finally:
-            close_old_connections()
+            except Exception:  # noqa: BLE001 - never kill the loop
+                log.exception("appliance %s: matching readings to commands failed", self.appliance_key)
+            finally:
+                close_old_connections()
+            return decoded
 
     # -- control: the in-hub handoff (appliances.control.transport.InHubEsphome) -------------------------
 
@@ -695,7 +710,9 @@ class Runner:
             client.select_command(key, cmd.option)
         return Sent(self.session_no, seq, f"{peer[0]}:{peer[1]}")
 
-    def _default_decode_apply(self, snapshot, source):
+    def _default_decode_apply(self, snapshot, source, ordered=None):
+        """Decode ``snapshot`` and apply it. ``ordered(write)``, if given, runs the write (and decides
+        whether it runs at all: see :meth:`_decode_apply_observe`)."""
         from django.db import close_old_connections
 
         from broker.models import AppInstall
@@ -711,10 +728,14 @@ class Runner:
                 raise apply.Stale(f"{self.appliance_key}: its connector is gone")
             with connector.answered_by() as served:
                 decoded = connector.decode(appliance, snapshot, install=install, image=self.ticket.image)
-            apply.apply(appliance, decoded, source, ticket=self.ticket, served=served)
-            if self.error.startswith("connector"):
-                self.error = ""
-            return decoded
+
+            def write():
+                apply.apply(appliance, decoded, source, ticket=self.ticket, served=served)
+                if self.error.startswith("connector"):
+                    self.error = ""
+                return decoded
+
+            return ordered(write) if ordered else write()
         except apply.Stale as exc:
             log.info("appliance %s: reading dropped (%s)", self.appliance_key, exc)
         except connector.ConnectorError as exc:

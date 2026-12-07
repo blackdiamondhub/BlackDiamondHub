@@ -107,6 +107,7 @@ def on_grid(value, grid):
     k = round(value / step)
     return abs(k * step - value) <= GRID_EPS and k * step > lo + GRID_EPS and k * step <= hi + GRID_EPS
 
+
 def _names(items):
     return {getattr(m, "name", str(m)).lower() for m in (items or ())}
 

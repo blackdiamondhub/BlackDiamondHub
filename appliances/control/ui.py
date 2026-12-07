@@ -233,7 +233,7 @@ def _override(appliance, name):
         return None
     was, now_is = results.value_words(appliance, name, o.value_intended), results.value_words(
         appliance, name, o.value_reported)
-    return {"control": name, "value": o.value_intended,
+    return {"control": name, "value": o.value_intended, "id": o.pk, "reported": o.value_reported,
             "text": f"Changed at the {noun(appliance)} to {now_is} at {clock(o.since)}. "
                     f"It was set to {was} from the hub.",
             "set_back": f"Set back to {was}", "keep": f"Keep {now_is}"}
@@ -296,7 +296,7 @@ def section(appliance, now=None, link_fn=None):
         c["command"] = cmd
         c["locked"] = bool(cmd and cmd["state"] == ACCEPTED)
         open_cmd = open_cmd or bool(cmd and not cmd["final"])
-        c["budget"], c["cap"] = "", ""
+        c["budget"], c["cap"], c["cap_short"] = "", "", ""
         if state == OK:
             ok, nxt = rate.class_quota(appliance.pk, name, ctl, ADMIN, now)
             if not ok:
@@ -304,6 +304,7 @@ def section(appliance, now=None, link_fn=None):
             ok, until = rate.caps(appliance.pk, name, ctl, contract, now)
             if not ok:
                 c["cap"] = f"Limit reached · try at {clock(until)}"
+                c["cap_short"] = f"Limit · {clock(until)}"
         controls.append(c)
     if grid_ctl is not None:
         state = NOT_READY

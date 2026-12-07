@@ -115,9 +115,14 @@ def live_override(appliance_pk, control):
     return ControlOverride.objects.filter(appliance_id=appliance_pk, control=control, cleared_at__isnull=True).first()
 
 
-def keep(appliance_pk, control, user, now=None):
-    """"Keep <value>" on the override banner (§7.5): the change made at the device stands. Clears the
-    override and ends the intent it was against. Returns whether there was one."""
+def keep(appliance_pk, control, override_id, reported, user, now=None):
+    """"Keep <value>" on the override banner (§7.5): the change made at the device stands.
+
+    The banner names one override (``override_id``) and the value it showed (``reported``). Under the
+    appliance's lock this changes nothing unless that override is still live for ``control`` and still
+    shows that value: a banner left on another screen can't end a newer command's intent. Then it clears
+    the override and ends the intents it was raised against (those started before it). Returns whether
+    it did."""
     from django.db import transaction
 
     from ..models import Intent
@@ -127,12 +132,16 @@ def keep(appliance_pk, control, user, now=None):
     with transaction.atomic():
         if _lock_appliance(appliance_pk) is None:
             return False
+        o = ControlOverride.objects.filter(pk=override_id, appliance_id=appliance_pk, control=control,
+                                           cleared_at__isnull=True).first()
+        if o is None or o.value_reported != reported:
+            return False
         # Lock order: the appliance, then intents, then the override.
-        Intent.objects.filter(appliance_id=appliance_pk, control=control, ended_at__isnull=True).update(
-            ended_at=now, ended_how="kept")
-        return bool(ControlOverride.objects.filter(appliance_id=appliance_pk, control=control,
-                                                   cleared_at__isnull=True).update(
-            cleared_at=now, cleared_by_id=getattr(user, "pk", None), cleared_how=ControlOverride.KEEP))
+        Intent.objects.filter(appliance_id=appliance_pk, control=control, ended_at__isnull=True,
+                              start__lte=o.since).update(ended_at=now, ended_how="kept")
+        ControlOverride.objects.filter(pk=o.pk).update(cleared_at=now, cleared_by_id=getattr(user, "pk", None),
+                                                       cleared_how=ControlOverride.KEEP)
+        return True
 
 
 def failures(cmd, ctl, *, transport=INHUB, role=None, captured=True, now=None):

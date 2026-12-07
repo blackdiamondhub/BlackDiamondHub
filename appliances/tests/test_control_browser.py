@@ -4,6 +4,7 @@
 with ``BDH_SHOTS=<dir>`` set and writes one PNG per state, width and theme there.
 """
 import base64
+import json
 import math
 import os
 import time
@@ -66,7 +67,8 @@ class ControlsRig:
                 ("hub.status.current_stay", {"side_effect": lambda *a, **k: self.stay}),
                 ("appliances.control.ui._external", {"side_effect": lambda a, n: self.external}),
                 ("appliances.control.ui.rate.class_quota", {"side_effect": lambda *a: (
-                    (False, timezone.now() + timedelta(minutes=17)) if self.budget else real_quota(*a))}),
+                    # ``budget``: the control whose admin budget is used up (only that one; UX)
+                    (False, timezone.now() + timedelta(minutes=17)) if self.budget == a[1] else real_quota(*a))}),
                 ("appliances.control.ui.rate.caps", {"side_effect": lambda *a, **k: (
                     (False, timezone.now() + timedelta(minutes=41)) if self.cap else real_caps(*a, **k))})):
             p = mock.patch(target, **kw)
@@ -163,38 +165,33 @@ class ControlsFlowTests(ControlsRig, SeleniumTestCase):
         self.imperial = True
         self.values(setpoint=GRID_C[0])
         self.open()
-        val = lambda: self.ctl("setpoint").find_element(By.CSS_SELECTOR, ".apc-val").text  # noqa: E731
-        self.assertEqual(val(), "110°F")
-        self.assertIn("Lowest: 110°F", self.ctl("setpoint").text)
-        self.assertFalse(self.ctl("setpoint").find_element(By.CSS_SELECTOR, '[data-f="down-setpoint"]').is_enabled())
-        seen = [val()]
-        while True:
-            up = self.ctl("setpoint").find_element(By.CSS_SELECTOR, '[data-f="up-setpoint"]')
-            if not up.is_enabled():
-                break
-            before = val()
-            up.click()
-            self.wait(lambda d: val() != before)
-            seen.append(val())
         want = [f"{round(c * 9 / 5 + 32)}°F" for c in GRID_C]
-        self.assertEqual(seen, want)
         self.assertEqual(want[:4] + want[-1:], ["110°F", "111°F", "113°F", "115°F", "140°F"])
-        self.assertIn("Highest: 140°F", self.ctl("setpoint").text)
-        self.assertIn("Scald risk above 120°F", self.ctl("setpoint").text)
-        self.assertEqual(self.ctl("setpoint").find_element(By.CSS_SELECTOR, ".apc-val").get_attribute("aria-label"),
-                         "140 degrees Fahrenheit")
-        self.assertEqual(self.ctl("setpoint").find_element(By.CSS_SELECTOR, '[data-f="set-setpoint"]').text,
-                         "Set to 140°F")
+
+        def shows(text):  # each tap re-renders the section: read only inside a wait
+            return lambda d: self.ctl("setpoint").find_element(By.CSS_SELECTOR, ".apc-val").text == text
+
+        def enabled(f):
+            return lambda d: self.ctl("setpoint").find_element(By.CSS_SELECTOR, f'[data-f="{f}"]').is_enabled()
+
+        self.wait(shows(want[0]))
+        self.wait(lambda d: not enabled("down-setpoint")(d))
+        self.wait(lambda d: "Lowest: 110°F" in self.ctl("setpoint").text)
+        for expected in want[1:]:
+            self.click('[data-f="up-setpoint"]')
+            self.wait(shows(expected))
+        self.wait(lambda d: not enabled("up-setpoint")(d))
+        self.wait(lambda d: "Highest: 140°F" in self.ctl("setpoint").text)
+        self.wait(lambda d: "Scald risk above 120°F" in self.ctl("setpoint").text)
+        self.wait(lambda d: self.ctl("setpoint").find_element(By.CSS_SELECTOR, ".apc-val")
+                  .get_attribute("aria-label") == "140 degrees Fahrenheit")
+        self.wait(lambda d: self.ctl("setpoint").find_element(By.CSS_SELECTOR, '[data-f="set-setpoint"]').text
+                  == "Set to 140°F")
         # And down again, one board step a tap, ending on the board's own minimum.
-        while True:
-            down = self.ctl("setpoint").find_element(By.CSS_SELECTOR, '[data-f="down-setpoint"]')
-            if not down.is_enabled():
-                break
-            before = val()
-            down.click()
-            self.wait(lambda d: val() != before)
-            seen.append(val())
-        self.assertEqual(seen[len(want) - 1:], list(reversed(want)))
+        for expected in reversed(want[:-1]):
+            self.click('[data-f="down-setpoint"]')
+            self.wait(shows(expected))
+        self.wait(lambda d: not enabled("down-setpoint")(d))
         self.assertFalse(Command.objects.exists())
 
     def test_the_minimum_is_sent_as_the_board_value(self):
@@ -208,9 +205,11 @@ class ControlsFlowTests(ControlsRig, SeleniumTestCase):
         self.assertTrue(math.isclose(Command.objects.get().value, 43.33333, abs_tol=1e-6))
 
     def test_send_anyway_popover_then_sheet_focus_and_escape(self):
-        self.budget = True
+        self.budget = "mode"
         self.open()
         self.assertIn("The next normal change is at", self.ctl("mode").text)
+        self.assertEqual(len(self.browser.find_elements(By.CSS_SELECTOR, ".apc-ctl .apc-note.info")), 1,
+                         "the budget note shows only under the control that used its budget")
         self.click('.apc-seg [data-f="seg-mode-electric"]')
         self.assertEqual(self.browser.find_element(By.CSS_SELECTOR, '[data-f="force-mode"]').text, "Send anyway")
         self.click('[data-f="force-mode"]')  # opening the popover re-renders the section
@@ -274,9 +273,34 @@ class ControlsFlowTests(ControlsRig, SeleniumTestCase):
 WIDTHS = (1920, 1680, 1440, 1280, 390)
 # Words each state must show before it is captured, so a mis-set state can't pass as the right one.
 EXPECT = {"A3": "Sending", "A3b": "Checking", "A4": "Sent", "A5": "Set", "A6": "Not confirmed", "A7": "Not set",
-          "A8": "hasn't allowed this control", "A10b": "Allow it in Settings", "A10c": "no direct link",
-          "A10f-noreading": "Waiting for its first reading", "C4": "limit reached", "D1": "Changed at the heater",
+          "A8": "Not changed: an admin hasn't allowed this control yet", "A9": "lost its link to the water heater",
+          "A10b": "Allow it in Settings", "A10c": "no direct link", "A10f-noreading": "Waiting for its first reading",
+          "A11-vacation": "On (not set yet)", "C1": "The next normal change is at", "C3": "Limit",
+          "C4": "Not changed: the hourly limit was reached", "D1": "Changed at the heater",
           "E1": "Changed at the heater", "R1-reload-sending": "Sending", "F3": "Turn off control"}
+
+# The tap boxes UX asked for (rule: 48 px or more), by what they say; measured on every shot.
+TAP_BOXES = {"Changes and readings": ".ap-card details > summary", "Cancel": ".apc-txt", "Show more": ".apc-more",
+             "Note link (Allow it in Settings ›)": ".apc-note a", "Details ›": ".ap-top .idl a",
+             "Mapping": "a.ap-map, .ap-ctl a[href*='mapping'], a.hst-btn[href*='mapping']"}
+PROBE = """
+const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+const wrapped = [];
+document.querySelectorAll('.apc-set, .apc-txt, .ap-btn, .apc-seg button, .hst-btn, .apc-more').forEach(b => {
+    if (!vis(b)) return;
+    const rg = document.createRange(); rg.selectNodeContents(b);
+    const tops = new Set(Array.from(rg.getClientRects()).filter(r => r.width > 1).map(r => Math.round(r.top)));
+    if (tops.size > 1) wrapped.push(b.textContent.trim());
+});
+const taps = {};
+for (const [k, css] of Object.entries(arguments[0])) {
+    const els = Array.from(document.querySelectorAll(css)).filter(vis);
+    if (!els.length) continue;
+    const rs = els.map(e => e.getBoundingClientRect());
+    taps[k] = [Math.min(...rs.map(r => r.width)), Math.min(...rs.map(r => r.height))].map(v => Math.round(v * 10) / 10);
+}
+return [wrapped, taps];
+"""
 
 
 @tag("selenium")
@@ -292,6 +316,8 @@ class ControlsShotsTests(ControlsRig, SeleniumTestCase):
         login_via_browser(self.browser, self.live_server_url)
         self.out = Path(SHOTS)
         self.out.mkdir(parents=True, exist_ok=True)
+        self.tapboxes = {}
+        self.addCleanup(lambda: (self.out / "tapboxes.json").write_text(json.dumps(self.tapboxes, indent=1)))
 
     def reset(self):
         for model in (CommandAttempt, CommandRequest, Intent, ControlOverride):
@@ -322,6 +348,12 @@ class ControlsShotsTests(ControlsRig, SeleniumTestCase):
                 if want:
                     self.assertIn(want, self.js("return document.body.innerText"), (name, width, night))
                 time.sleep(0.25)  # transitions settle; nothing here is read back
+                wrapped, taps = self.js(PROBE, TAP_BOXES)
+                self.tapboxes.setdefault(f"{name}{('-' + unit) if unit else ''}", {}).setdefault(
+                    "phone" if width == 390 else str(width), taps)
+                self.assertEqual(wrapped, [], f"button labels on two lines: {name} {width}")
+                small = {k: v for k, v in taps.items() if min(v) < 48}
+                self.assertEqual(small, {}, f"tap boxes under 48 px: {name} {width}")
                 h = self.js("return Math.ceil(Math.max(innerHeight, ...Array.from(document.querySelectorAll("
                             "'body *')).filter(function (e) { return e.getClientRects().length; })"
                             ".map(function (e) { return e.getBoundingClientRect().bottom + scrollY; })) + 24)")
@@ -402,8 +434,8 @@ class ControlsShotsTests(ControlsRig, SeleniumTestCase):
         B.append(("B7-celsius", b7c, None))
 
         C = []
-        C.append(("C1", lambda: setattr(self, "budget", True), lambda w: self.stage("mode", "electric", w)))
-        C.append(("C2", lambda: setattr(self, "budget", True),
+        C.append(("C1", lambda: setattr(self, "budget", "mode"), lambda w: self.stage("mode", "electric", w)))
+        C.append(("C2", lambda: setattr(self, "budget", "mode"),
                   lambda w: (self.stage("mode", "electric", w), self.click('[data-f="force-mode"]'))))
         C.append(("C3", lambda: setattr(self, "cap", True), lambda w: self.stage("mode", "electric", w)))
         C.append(("C4", lambda: self.settle(self.submit("mode", "electric"), "refused", "cap_reached"), None))
@@ -417,11 +449,15 @@ class ControlsShotsTests(ControlsRig, SeleniumTestCase):
         def e1():
             states = [(OBSERVED, "", "high_demand"), ("timed_out", "", None), ("failed", "not_applied", "eco"),
                       ("refused", "cap_reached", None), ("failed", "superseded", None)]
+            # What each control read back when a change didn't take (A7, E1-f: "Vacation is still Off").
+            back = {"mode": "eco", "setpoint": 55.0, "vacation": False}
             for i in range(24):
                 control, value = [("mode", "high_demand"), ("setpoint", 52.0), ("vacation", True)][i % 3]
                 c = self.submit(control, value, force=(i == 4))
                 state, reason, obs = states[i % len(states)]
-                self.settle(c, state, reason, observed=obs if control == "mode" else None)
+                if obs is not None:
+                    obs = obs if control == "mode" else (back[control] if reason == "not_applied" else value)
+                self.settle(c, state, reason, observed=obs)
                 cls = {1: GUEST, 2: HUB}.get(i % 4, "admin")
                 Command.objects.filter(pk=c.pk).update(issued_at=timezone.now() - timedelta(minutes=7 * i + 3),
                                                        principal_class=cls)

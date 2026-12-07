@@ -35,7 +35,9 @@
     .ap-top h2 { font-size: 22px; margin: 0 0 4px; font-weight: 600; }
     .ap-top .head { font-size: 16px; color: var(--fg); }
     .ap-top .idl { font-size: 13px; color: var(--mut); margin: -2px 0 6px; }
-    .ap-top .idl a { color: var(--acc); text-decoration: none; white-space: nowrap; }
+    .ap-top .idl a { color: var(--acc); text-decoration: none; white-space: nowrap; display: inline-flex; align-items: center;
+                     min-height: 48px; min-width: 48px; margin: -16px 0; vertical-align: middle; }
+    .ap .det .ap-map { display: inline-flex; align-items: center; min-height: 48px; min-width: 48px; color: var(--acc); }
     .ap-top .meta { font-size: 13px; color: var(--mut); margin-top: 4px; }
     /* Phones: name and message take the full width; the % and the pill go on the row below. */
     @media (max-width: 600px) {
@@ -70,7 +72,7 @@
     .ap-btn { height: 38px; padding: 0 16px; border-radius: 12px; border: 0; font-size: 14px; font-weight: 600; background: rgba(255,255,255,.07); color: var(--fg); cursor: pointer; }
     .ap-btn:hover { background: rgba(91,164,230,.2); }
     .ap details { border-top: 1px solid rgba(255,255,255,.06); }
-    .ap summary { padding: 12px 22px; color: var(--mut); cursor: pointer; font-size: 14px; }
+    .ap summary { padding: 12px 22px; min-height: 48px; box-sizing: border-box; line-height: 24px; color: var(--mut); cursor: pointer; font-size: 14px; }
     .ap .det { padding: 0 22px 16px; font-size: 13.5px; color: var(--mut); }
     .ap .det table { width: 100%; border-collapse: collapse; margin-bottom: 12px; }
     .ap .det td, .ap .det th { padding: 4px 8px 4px 0; border-bottom: 1px solid rgba(255,255,255,.05); text-align: left; vertical-align: top; }
@@ -192,7 +194,7 @@
         {% endif %}
 
         <details>
-            <summary>Details</summary>
+            <summary>Changes and readings</summary>
             <div class="det">
                 {% if c.error %}<p class="err">{{ c.error }}</p>{% endif %}
                 {% if c.changes %}
@@ -215,7 +217,7 @@
                 {% if c.incidents %}
                 <h4>Open incidents</h4>
                 <table>
-                    {% for i in c.incidents %}<tr><td>{{ i.family }}</td><td>{{ i.severity }}</td><td>{{ i.headline }}{% if i.hidden %} <em>(explained by {{ i.hidden_by }})</em>{% endif %}</td><td>{{ i.opened_at|date:"M j, H:i" }}</td></tr>{% endfor %}
+                    {% for i in c.incidents %}<tr><td>{{ i.family }}</td><td>{{ i.severity }}</td><td>{{ i.headline }}{% if i.hidden %} <em>(explained by {{ i.hidden_by }})</em>{% endif %}</td><td>{{ i.opened_text }}</td></tr>{% endfor %}
                 </table>
                 {% endif %}
                 {% if c.events %}
@@ -230,7 +232,7 @@
                     {% for d in c.deliveries %}<tr><td>{{ d.title }}</td><td>{{ d.status }}</td><td class="err">{{ d.last_error }}</td><td>{{ d.attempts }} tr{{ d.attempts|pluralize:"y,ies" }}</td></tr>{% endfor %}
                 </table>
                 {% endif %}
-                <p><a href="{% url 'appliances_mapping' c.appliance.key %}">Mapping</a></p>
+                <p><a class="ap-map" href="{% url 'appliances_mapping' c.appliance.key %}">Mapping</a></p>
             </div>
         </details>
     </section>

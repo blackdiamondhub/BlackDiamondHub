@@ -20,15 +20,15 @@ from appliances import bindings, connector, worker
 from appliances.control import common, gate, observe, pipeline, policy, rate, results
 from appliances.control.common import (ACCEPTED, DISPATCHED, FAILED, NOT_SENT, OBSERVED, REFUSED, SENT,
                                        TIMED_OUT, UNCERTAIN)
-from appliances.control.transport import (Handoff, InHubEsphome, NotSent, Sent, Transport, Translated,
+from appliances.control.transport import (InHubEsphome, NotSent, Sent, Transport, Translated,
                                           check_on_board, climate_grid, on_grid)
-from appliances.models import (AuthEpoch, Binding, Command, CommandAttempt, ControlApproval, ControlOverride,
-                               Intent, Mapping)
+from appliances.models import (ActiveSignal, AuthEpoch, Command, CommandAttempt, ControlApproval,
+                               ControlOverride, CurrentValue, Intent, Mapping)
 from broker import tokens
 from broker.models import AppInstall
 from broker.tests.base import make_install, manifest
 
-from .base import SPEC, TYPE, appliance, approved_mapping, supervisor_runs_admitted
+from .base import SPEC, TYPE, appliance, approved_mapping, signal, supervisor_runs_admitted
 
 IMAGE = "ghcr.io/blackdiamondhub/rheem-hpwh@sha256:" + "c" * 64
 FAKE = "127.0.0.1:16053"
@@ -454,7 +454,6 @@ class ObserveTests(ControlBase):
         self.assertEqual(cond.family, ap.CONTROL_FAILED)
         self.assertIn("couldn't set", cond.headline)
 
-
     def test_an_uncertain_send_shows_checking_and_ends_set_never_sent(self):
         cmd = self.submit()
         self.transport.raise_on_send = RuntimeError("socket reset mid-write")
@@ -606,6 +605,43 @@ class ExternalChangeTests(ControlBase):
         self.assertEqual(self.baseline["mode_setting"], "electric")
         self.assertEqual([e["data"]["changes"] for e in self.events()],
                          [[{"control": "mode", "from": "high_demand", "to": "electric"}]])
+
+    def test_an_older_decode_finishing_late_writes_nothing_on_the_real_apply_path(self):
+        """The production decode-and-apply path (only the connector's decode RPC is stubbed): the newer
+        decode applies, then the older one finishes. It is dropped before any write: no signal raised,
+        no event appended, no value or baseline rewound, and no external change logged."""
+        runner = worker.Runner(next(iter(worker.Manager().wanted().values())),
+                               write_status=lambda status, evaluate: None)
+        self.assertEqual(runner._decode_apply, runner._default_decode_apply)
+        runner.reported = self.baseline
+        t, s = timezone.now().timestamp(), worker.next_session()
+        decodes = {
+            "newer": ap.Decoded(values={"mode_setting": "electric"}, observed_at=t - 1),
+            "older": ap.Decoded(values={"mode_setting": "high_demand"}, observed_at=t - 2,
+                                events=(ap.Event("alarm", t - 2, {"code": "E7"}),),
+                                signals=(ap.Signal.from_dict(signal("E7", ap.VENDOR_ALARM, ap.CHECK)),)),
+        }
+
+        def state():
+            self.heater.refresh_from_db()
+            return (sorted(CurrentValue.objects.values_list("sensor", "value", "observed_at")),
+                    sorted(ActiveSignal.objects.values_list("code", flat=True)),
+                    list(self.heater.recent_events or []), dict(self.baseline))
+
+        def decode(appliance, snap, **kw):  # the connector answers (recorded as the real RPC does)
+            row = AppInstall.objects.get(pk=self.install.pk)
+            connector._record((row.admitted_image, tokens.fingerprint(tokens.token_for(row))))
+            return decodes[snap]
+
+        with mock.patch.object(connector, "decode", side_effect=decode), \
+                mock.patch("django.db.close_old_connections"):  # the test's transaction stays open
+            runner._decode_apply_observe("newer", ap.ESPHOME, {"water_heater": (s, 3, t - 1)})
+            after_newer = state()
+            runner._decode_apply_observe("older", ap.ESPHOME, {"water_heater": (s, 2, t - 2)})
+        self.assertEqual(after_newer[3]["mode_setting"], "electric")
+        self.assertEqual(state(), after_newer)
+        self.assertFalse(ActiveSignal.objects.filter(code="E7").exists())
+        self.assertEqual(len(self.events()), 1)  # only the newer decode's change
 
 
 class SessionTests(SimpleTestCase):
@@ -787,6 +823,7 @@ class GridTests(SimpleTestCase):
         g = climate_grid(CLIMATE)
         for target in (math.nan, math.inf, -math.inf):
             self.assertFalse(on_grid(target, g), target)
+
 
 class WordsTests(SimpleTestCase):
     HERE = Path(__file__).resolve().parent.parent / "control"

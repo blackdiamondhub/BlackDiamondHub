@@ -17,7 +17,7 @@ from datetime import timezone as dt_timezone
 from django.db import transaction
 from django.utils import timezone
 
-from ..models import Appliance, Command, CommandAttempt, ControlOverride, Intent
+from ..models import Command, CommandAttempt, ControlOverride, Intent
 from .common import (DISPATCHED, FAILED, OBSERVE_GRACE, OBSERVED, OPEN, OUTSTANDING, SENT, SETTLE, TIMED_OUT,
                      UNCERTAIN, contract_of)
 
@@ -121,8 +121,8 @@ def on_readings(ticket, decoded, fence, now_ts=None, baseline=None):
                 busy.discard(cmd.control)
                 ours.add(cmd.control)
             elif attempt.outcome == SENT and attempt.sent_at and seen >= attempt.sent_at + SETTLE:
-                Command.objects.filter(pk=cmd.pk, settled_at__isnull=True).update(value_observed=reading,
-                                                                                    observed_at=seen)
+                Command.objects.filter(pk=cmd.pk, settled_at__isnull=True).update(
+                    value_observed=reading, observed_at=seen)
         changes = _changes(contract, values, baseline, busy | ours)
         if changes:
             _classify(appliance, contract, changes, at)
@@ -193,6 +193,7 @@ def _record_changes(appliance, changes, at):
             log.exception("appliances: history of an external change failed for %s", appliance.key)
 
     transaction.on_commit(write)
+
 
 def expire(now=None):
     """Open commands past ``observe_by`` (+ the S16.5 grace) end: ``not_applied`` when a fenced reading

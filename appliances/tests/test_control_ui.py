@@ -245,17 +245,27 @@ class OverrideViewTests(UIBase):
     def override(self):
         cmd = self.submit("mode", "high_demand")
         Command.objects.filter(pk=cmd.pk).update(state=OBSERVED, settled_at=timezone.now())
+        Intent.objects.filter(command=cmd).update(start=timezone.now() - timedelta(seconds=60))
         return ControlOverride.objects.create(appliance_id=self.heater.pk, control="mode", value_reported="eco",
-                                              value_intended="high_demand", since=timezone.now())
+                                              value_intended="high_demand",
+                                              since=timezone.now() - timedelta(seconds=30))
+
+    def keep(self, o, reported="eco"):
+        return self.post("appliances_controls_keep", {"control": "mode", "override": o.pk, "reported": reported})
+
+    def live_intents(self):
+        return list(Intent.objects.filter(appliance_id=self.heater.pk, control="mode", ended_at__isnull=True)
+                    .values_list("command_id", "value"))
 
     def test_the_banner_names_both_values(self):
-        self.override()
+        made = self.override()
         with LINK_OK:
             (o,) = self.section()["overrides"]
         self.assertRegex(o["text"], r"^Changed at the heater to Energy Saver at \d{1,2}:\d\d [AP]M\. "
                                     r"It was set to High demand from the hub\.$")
         self.assertEqual((o["set_back"], o["keep"], o["value"]),
                          ("Set back to High demand", "Keep Energy Saver", "high_demand"))
+        self.assertEqual((o["id"], o["reported"]), (made.pk, "eco"))
 
     def test_set_back_clears_the_override_as_set_back(self):
         o = self.override()
@@ -266,16 +276,60 @@ class OverrideViewTests(UIBase):
 
     def test_keep_clears_the_override_and_ends_the_intent(self):
         o = self.override()
-        r = self.post("appliances_controls_keep", {"control": "mode"})
+        r = self.keep(o)
         self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.json()["kept"])
         o.refresh_from_db()
         self.assertEqual((o.cleared_how, o.cleared_by_id), (ControlOverride.KEEP, self.admin.pk))
-        self.assertFalse(Intent.objects.filter(appliance_id=self.heater.pk, control="mode",
-                                               ended_at__isnull=True).exists())
+        self.assertEqual(self.live_intents(), [])
         self.assertEqual(r.json()["controls"]["overrides"], [])
 
+    def test_a_stale_keep_from_another_screen_leaves_the_newer_command_alone(self):
+        """Screen A sends a new mode (that clears the override); screen B still shows the old banner and
+        presses Keep. Nothing changes: the new command's intent stays live and the override stays as A
+        left it. B's page refreshes to the current state."""
+        o = self.override()
+        a = self.post("appliances_controls_send", {"control": "mode", "value": "electric", "request_id": "a1"})
+        newer = Command.objects.get(pk=a.json()["command"]["command_id"])
+        self.assertEqual(self.live_intents(), [(newer.pk, "electric")])
+        r = self.keep(o)
+        self.assertEqual(r.status_code, 200)
+        self.assertFalse(r.json()["kept"])
+        self.assertEqual(r.json()["controls"]["overrides"], [])
+        self.assertEqual(self.live_intents(), [(newer.pk, "electric")])
+        o.refresh_from_db()
+        self.assertEqual(o.cleared_how, ControlOverride.ADMIN_COMMAND)
+
+    def test_keep_never_ends_an_intent_newer_than_the_override(self):
+        """A guest's newer command replaces the intent but doesn't clear the override (only an admin's
+        does). Keep on that banner clears the override and leaves the guest's intent."""
+        o = self.override()
+        now = timezone.now()
+        Intent.objects.filter(appliance_id=self.heater.pk, ended_at__isnull=True).update(
+            ended_at=now, ended_how="replaced")
+        guest = Intent.objects.create(appliance_id=self.heater.pk, control="mode", value="electric", source=GUEST,
+                                      start=now, until=now + timedelta(hours=24))
+        self.assertTrue(self.keep(o).json()["kept"])
+        self.assertEqual(self.live_intents(), [(None, "electric")])
+        guest.refresh_from_db()
+        self.assertIsNone(guest.ended_at)
+
+    def test_keep_changes_nothing_when_the_reported_value_moved_on(self):
+        o = self.override()
+        ControlOverride.objects.filter(pk=o.pk).update(value_reported="electric")  # the panel changed again
+        self.assertFalse(self.keep(o, reported="eco").json()["kept"])
+        o.refresh_from_db()
+        self.assertIsNone(o.cleared_at)
+        self.assertEqual(len(self.live_intents()), 1)
+
+    def test_keep_needs_the_override_it_showed(self):
+        self.override()
+        r = self.post("appliances_controls_keep", {"control": "mode"})
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(len(self.live_intents()), 1)
+
     def test_keep_is_harmless_without_an_override(self):
-        self.assertFalse(policy.keep(self.heater.pk, "mode", self.admin))
+        self.assertFalse(policy.keep(self.heater.pk, "mode", 999_999, "eco", self.admin))
 
 
 class ChangesTests(UIBase):
@@ -362,3 +416,102 @@ class CardTests(UIBase):
         self.assertIn("appliances/controls.js", html)
         self.assertIn("appliances/controls.css", html)
         self.assertIn('id="apc-csrf"', html)
+
+
+class ResultWordsTests(UIBase):
+    """The UX review's result words: every line names the device, a "Not changed" result says what the
+    control is at now, and the limit, approval and lost-link lines read as UX set them."""
+
+    def cmd(self, state, reason=None, control="mode", observed=None, principal_class="admin"):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(state=state, reason=reason, control=control, value="high_demand",
+                               value_observed=observed,
+                               observed_at=timezone.now(), send_by=timezone.now() + timedelta(seconds=9), pk=None,
+                               command_id=None, principal_class=principal_class, label="Stefan", via="screen",
+                               issued_at=timezone.now(), settled_at=None)
+
+    def words(self, *a, **kw):
+        from appliances.control import results
+
+        with mock.patch("bdh_sdk.units.system", return_value="metric"):
+            got = results.to_dict(self.cmd(*a, **kw), self.heater, device=ui.device(self.heater))
+        return got["words"], got["detail"]
+
+    def test_no_result_line_says_the_device(self):
+        from bdh_sdk import appliances as ap
+
+        from appliances.control import results
+
+        shown = 0
+        for appliance in (self.heater, None):
+            for control in ("mode", "setpoint", "vacation"):
+                for state in sorted(ap.STATES):
+                    for reason in [None] + sorted(ap.REASONS):
+                        try:
+                            got = results.to_dict(self.cmd(state, reason, control), appliance, device="water heater")
+                        except ValueError:  # not a pair any command can hold
+                            continue
+                        shown += 1
+                        text = f"{got['words']} / {got['detail']}"
+                        with self.subTest(state=state, reason=reason, control=control, appliance=bool(appliance)):
+                            self.assertNotIn("the device", text.lower())
+        self.assertGreater(shown, 150, "every refusal reason was rendered")
+
+    def test_a_limit_says_which_limit_and_what_it_is_now(self):
+        self.assertEqual(self.words(REFUSED, "rate_limited"),
+                         ("Not changed: the hourly limit was reached", "The water heater is on Energy Saver"))
+        self.assertEqual(self.words(REFUSED, "cap_reached", control="setpoint"),
+                         ("Not changed: the hourly limit was reached", "The water heater is set to 50°C"))
+
+    def test_not_approved_and_every_not_changed_says_the_current_state(self):
+        self.assertEqual(self.words(REFUSED, "control_not_approved", control="vacation"),
+                         ("Not changed: an admin hasn't allowed this control yet", "Vacation is Off"))
+        for reason in ("local_override", "connector_changed", "authority_changed"):
+            words, detail = self.words(REFUSED, reason)
+            if words.startswith("Not changed"):
+                self.assertEqual(detail, "The water heater is on Energy Saver", reason)
+
+    def test_a_lost_link_names_the_water_heater(self):
+        self.assertEqual(self.words(REFUSED, "source_unavailable"),
+                         ("Not sent", "The hub lost its link to the water heater. Try again in a minute."))
+
+    def test_not_set_says_what_it_still_is(self):
+        self.assertEqual(self.words("failed", "not_applied", control="vacation"), ("Not set", "Vacation is still Off"))
+        self.assertEqual(self.words("failed", "not_applied", observed="eco"),
+                         ("Not set", "The water heater is on Energy Saver"))
+        CurrentValue.objects.filter(appliance=self.heater).update(value=None)  # nothing to say: the generic line
+        self.assertEqual(self.words("failed", "not_applied", control="vacation"),
+                         ("Not set", "The water heater shows another value."))
+
+
+class BudgetNoteTests(UIBase):
+    def test_only_the_control_that_used_its_budget_carries_the_note(self):
+        for v in ("heat_pump", "high_demand", "electric", "eco", "heat_pump", "high_demand"):
+            self.submit("mode", v)
+        with LINK_OK:
+            sec = self.section()
+        self.assertTrue(self.ctl(sec, "mode")["budget"])
+        self.assertEqual([self.ctl(sec, n)["budget"] for n in ("setpoint", "vacation")], ["", ""])
+
+
+class CardClockTests(UIBase):
+    def test_the_card_shows_no_24_hour_time(self):
+        import re
+
+        from appliances.models import Appliance, Incident
+        from appliances.rules import _local_tz
+
+        at = timezone.localtime(timezone.now(), _local_tz()).replace(hour=13, minute=42, second=0, microsecond=0)
+        Appliance.objects.filter(pk=self.heater.pk).update(
+            verdict="good", headline="Hot water ready", verdict_at=at,
+            recent_events=[{"kind": "external_change", "at": at.timestamp(), "data": {"mode": "eco"}}])
+        Incident.objects.create(appliance=self.heater, family="offline", severity="warning", headline="Offline",
+                                opened_at=at)
+        with LINK_OK, mock.patch("appliances.outbox.site_tz", return_value=_local_tz()):
+            html = self.client.get(reverse("appliances")).content.decode()
+        card = html[html.index('id="appliance-heater"'):]
+        card = card[:card.index("</section>")]
+        self.assertIn("checked 1:42 PM", card)
+        self.assertEqual(re.findall(r"\b(?:1[3-9]|2[0-3]|0\d):\d\d\b", card), [], "a 24-hour time on the card")
+        self.assertIn("<summary>Changes and readings</summary>", card)

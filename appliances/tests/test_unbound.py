@@ -100,6 +100,28 @@ class NoConnectorPagesTests(_Admin, TestCase):
         response = self.client.get(reverse("appliances_connect", args=["heater"]))
         self.assertRedirects(response, reverse("appliances_connectors"), fetch_redirect_response=False)
 
+    def test_control_routes_with_no_connector_change_nothing(self):
+        import json
+
+        from appliances.control import policy
+        from appliances.models import Command, ControlApproval
+
+        def post(name, body):
+            return self.client.post(reverse(name, args=["heater"]), data=json.dumps(body),
+                                    content_type="application/json")
+
+        self.assertEqual(self.client.get(reverse("appliances_controls", args=["heater"])).json(), {"controls": None})
+        sent = post("appliances_controls_send", {"control": "mode", "value": "eco"}).json()
+        self.assertEqual((sent["command"]["state"], sent["controls"]), ("refused", None))
+        self.assertFalse(Command.objects.exclude(state="refused").exists())
+        kept = post("appliances_controls_keep", {"control": "mode", "override": 1, "reported": "eco"}).json()
+        self.assertEqual(kept, {"kept": False, "controls": None})
+        self.assertEqual(self.client.get(reverse("appliances_changes", args=["heater"])).status_code, 200)
+        self.client.post(reverse("appliances_control_allow", args=["heater"]), {"pk": self.heater.pk})
+        self.assertIsNone(policy.live_approval(self.heater.pk))
+        self.client.post(reverse("appliances_control_off", args=["heater"]), {"pk": self.heater.pk})
+        self.assertFalse(ControlApproval.objects.filter(revoked_at__isnull=True).exists())
+
     def test_no_page_uses_the_words_the_ui_avoids(self):
         """Messages built in views.py are covered too (UX suggestion 10)."""
         AppInstall.objects.filter(pk=self.install.pk).delete()
@@ -124,6 +146,9 @@ ROUTES = {
     "appliances_mapping": "read-only with no connector", "appliances_details": "history",
     "appliances_delete": "hold to confirm", "appliances_delete_retry": "post",
     "appliances_connect": "review, then post with token",
+    "appliances_controls": "no controls section", "appliances_controls_send": "refused, nothing sent",
+    "appliances_controls_keep": "no-op", "appliances_changes": "read-only list",
+    "appliances_control_allow": "not approvable", "appliances_control_off": "harmless revoke",
 }
 
 
