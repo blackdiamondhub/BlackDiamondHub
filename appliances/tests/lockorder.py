@@ -222,9 +222,23 @@ class SuiteRecorder(LockRecorder):
         self.op = "suite"
         self.pause = 0
         self.mutex = threading.Lock()
+        # Set in a thread while the test framework itself sets up or tears down the test database there
+        # (see install): its statements are not the code under test.
+        self.framework = threading.local()
 
     def paused(self):
-        return self.pause > 0
+        return self.pause > 0 or getattr(self.framework, "depth", 0) > 0
+
+    @contextmanager
+    def framework_phase(self):
+        """Ignore this thread's statements meanwhile: a ``TransactionTestCase`` loading fixtures, or
+        emptying every table after the test. On SQLite that flush is ``DELETE FROM`` each table, all in
+        one transaction and in no lock order (#543); on Postgres it is one ``TRUNCATE``, never recorded."""
+        self.framework.depth = getattr(self.framework, "depth", 0) + 1
+        try:
+            yield
+        finally:
+            self.framework.depth -= 1
 
     def _key(self, context):
         conn = context["connection"]
@@ -282,9 +296,28 @@ def install():
 
     enter._lockorder = True
     transaction.Atomic.__enter__ = enter
+    _skip_framework_phases()
     connection_created.connect(_created, weak=False, dispatch_uid="appliances.lockorder")
     for conn in connections.all(initialized_only=True):
         _install_on(conn)
+
+
+def _skip_framework_phases():
+    """Don't record what ``TransactionTestCase`` runs around a test (loading fixtures before it,
+    flushing every table after it). Django flushes in ``_post_teardown``, after the test's cleanups,
+    so a recorded flush would be blamed on the next test, whatever that test did (#543). Only the
+    thread running the phase is skipped; the test's own statements and other threads are still seen."""
+    from django.test import TransactionTestCase
+
+    for name in ("_fixture_setup", "_fixture_teardown"):
+        real = getattr(TransactionTestCase, name)
+
+        def phase(self, _real=real):
+            with SUITE.framework_phase():
+                return _real(self)
+
+        phase._lockorder = True
+        setattr(TransactionTestCase, name, phase)
 
 
 def _created(sender, connection, **kwargs):
