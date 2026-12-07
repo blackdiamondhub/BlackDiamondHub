@@ -919,6 +919,39 @@ class HoldCancelTests(SeleniumTestCase):
 
     # -- a hold's success is the hub's own JSON "ok", never just a 2xx (hubReply) ----------------
 
+    # Holds that post a plain form: signed out, the browser itself goes to the sign-in page.
+    FORM_POST_HOLDS = {"leftover", "connectors", "connectors_no_connector"}
+
+    def test_every_fetch_hold_signed_out_says_sign_in_again(self):
+        # Each hold that posts by fetch and reads the reply with hubReply: the session ended while the
+        # page was open, so the post is redirected to the sign-in page. The hold says so, and nothing acts.
+        from pathlib import Path
+
+        from django.conf import settings
+
+        fetch_cases = {c for f, cases in HOLD_PAGES.items()
+                       if "hubReply" in (Path(settings.BASE_DIR) / f).read_text(encoding="utf-8") for c in cases}
+        every = {c for cases in HOLD_PAGES.values() for c in cases}
+        self.assertEqual(every - fetch_cases, self.FORM_POST_HOLDS, "a hold neither reads hubReply nor posts a form")
+
+        def check(name, path, selector, acted):
+            if name in self.FORM_POST_HOLDS:
+                return
+            # Each page starts signed in (the previous one ended its session), with touch off so the
+            # hub's on-screen keyboard doesn't cover the sign-in button (as in setUp).
+            self.browser.delete_cookie("sessionid")
+            self.set_touch(False)
+            login_via_browser(self.browser, self.live_server_url)
+            btn, x, y, ms = self.open(path, selector)
+            self.browser.delete_cookie("sessionid")
+            self.full_hold(x, y, ms)
+            WebDriverWait(self.browser, 15).until(
+                lambda d: "Sign in again." in d.find_element(By.TAG_NAME, "body").text,
+                f"{name}: a signed-out hold didn't say 'Sign in again.': {btn.text!r}")
+            self.assertNotIn("Try again in a minute.", btn.text, name)
+            self.assertFalse(acted(), f"{name}: acted while signed out")
+        self.each_page(check)
+
     def test_ha_off_hold_signed_out_says_not_turned_off(self):
         # The session expired while the page was open: the post lands on the sign-in page,
         # a 200 with HTML. That is not "turned off".
@@ -931,6 +964,8 @@ class HoldCancelTests(SeleniumTestCase):
         self.full_hold(x, y, ms)
         self.wait_state(btn, "err")
         self.assertIn("Not turned off", btn.text)
+        self.assertIn("Sign in again.", btn.text)
+        self.assertNotIn("Try again in a minute.", btn.text)
         self.assertEqual(ha_policy.mode(), "log")
         time.sleep(1)  # and no reload pretends it worked
         self.assertIn("Not turned off", btn.text)
@@ -938,6 +973,7 @@ class HoldCancelTests(SeleniumTestCase):
     def test_ha_off_hold_shows_each_answer(self):
         from broker import ha_policy
 
+        # Not signed out (no redirect): the hub said no, or no reply at all, is "Try again in a minute."
         for case, answer, want in (
             ("the hub said no", "(409, {ok: false})", "err"),
             ("a 200 that isn't the hub's ok", "(200, {saved: true})", "err"),
@@ -954,6 +990,7 @@ class HoldCancelTests(SeleniumTestCase):
                 self.js(f"window.__gate.shift(){answer}")
                 self.wait_state(btn, want)
                 self.assertIn("Not turned off", btn.text)
+                self.assertIn("Try again in a minute.", btn.text)
                 self.assertEqual(ha_policy.mode(), "log")
 
     def test_hub_reply_counts_only_the_hubs_own_ok(self):
@@ -969,6 +1006,8 @@ class HoldCancelTests(SeleniumTestCase):
                 html_200: new Response('<html>Sign in</html>', {status: 200, headers: {'Content-Type': 'text/html'}}),
                 json_typed_html: new Response('<html>', {status: 200, headers: json}),
                 array: new Response('[1]', {status: 200, headers: json}),
+                signed_out_403: new Response('{"ok": false, "signed_in": false}', {status: 403, headers: json}),
+                guest_403: new Response('{"ok": false, "signed_in": true}', {status: 403, headers: json}),
                 redirected: (function () {
                     const r = new Response('{"ok": true}', {status: 200, headers: json});
                     Object.defineProperty(r, 'redirected', {value: true});
@@ -978,12 +1017,15 @@ class HoldCancelTests(SeleniumTestCase):
             const names = Object.keys(cases);
             Promise.all(names.map(n => hubReply(cases[n]))).then(rs => {
                 const out = {};
-                names.forEach((n, i) => { out[n] = [rs[i].ok, rs[i].d === null ? null : 'd']; });
+                names.forEach((n, i) => { out[n] = [rs[i].ok, rs[i].d === null ? null : 'd', rs[i].sub]; });
                 done(out);
             });
         """)
+        retry, sign_in = "Try again in a minute.", "Sign in again."
         self.assertEqual(got, {
-            "ok": [True, "d"], "said_no": [False, "d"], "no_ok_field": [False, "d"], "ok_but_500": [False, "d"],
-            "html_200": [False, None], "json_typed_html": [False, None], "array": [False, None],
-            "redirected": [False, None],
+            "ok": [True, "d", ""], "said_no": [False, "d", retry], "no_ok_field": [False, "d", retry],
+            "ok_but_500": [False, "d", retry], "html_200": [False, None, retry],
+            "json_typed_html": [False, None, retry], "array": [False, None, retry],
+            "signed_out_403": [False, "d", sign_in], "guest_403": [False, "d", retry],
+            "redirected": [False, None, sign_in],
         })

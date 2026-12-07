@@ -141,7 +141,9 @@ def staff_json(view):
     """Staff only; anyone else gets a 403 (these are fetched, never visited)."""
     def wrapped(request, *args, **kwargs):
         if not _staff(request.user):
-            return JsonResponse({"ok": False, "error": "forbidden"}, status=403)
+            # signed_in: a page whose session ended says "Sign in again." (hub/reply.js), not "try again".
+            return JsonResponse({"ok": False, "error": "forbidden", "signed_in": request.user.is_authenticated},
+                                status=403)
         return view(request, *args, **kwargs)
     wrapped.__name__ = view.__name__
     wrapped.__doc__ = view.__doc__

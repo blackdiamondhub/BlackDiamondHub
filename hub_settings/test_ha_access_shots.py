@@ -661,6 +661,7 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
             pg.mouse.up()
             pg.wait_for_timeout(300)
             assert "Not turned off" in pg.inner_text("#hm-off-btn"), pg.inner_text("#hm-off-btn")
+            assert "Sign in again." in pg.inner_text("#hm-off-btn"), pg.inner_text("#hm-off-btn")
             assert ha_policy.mode() == "log", "92: a signed-out hold turned limits off"
             pg.screenshot(path=f"{OUT}/92_off_not_turned_off_{w}.png")
             pg.context.close()
@@ -683,6 +684,9 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
             pg.add_style_tag(content=".hst-dirty:not(.on){display:none!important}")
             pg.evaluate("document.getElementById('ha-mode').scrollIntoView()")
             pg.wait_for_timeout(200)
+            card = pg.inner_text("#ha-mode")
+            assert "Saved." not in card, "93: a green Saved. next to the Off banner"
+            assert "Block can be chosen after Allow has recorded what apps do." in card, "93: Block greyed with no reason"
             pg.screenshot(path=f"{OUT}/93_off_after_banner_{w}.png")
             pg.context.close()
         ha_policy._store_mode("log")

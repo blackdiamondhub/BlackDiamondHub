@@ -360,7 +360,8 @@ def ha_mode(request):
                 messages.error(request, "Not saved: choose Allow or Block.", extra_tags="ha-mode")
                 return JsonResponse({"ok": False, "error": "mode"}, status=400) if wants_json(request) else to
             ha_policy.set_mode(value, by=by)
-            messages.success(request, "Saved.", extra_tags="ha-mode")
+            if value != "off":  # after Off the page's amber banner is the only note
+                messages.success(request, "Saved.", extra_tags="ha-mode")
             done = True
         elif op == "waive":
             ha_policy.waive(request.POST.get("app", ""), by=by)

@@ -24,6 +24,8 @@
             // _status 200 only for the hub's own ok: a signed-out session's sign-in page is 0.
             var j = res.d || {};
             j._status = res.ok ? 200 : (res.d && res.status !== 200 ? res.status : 0);
+            j._redirected = res.signedOut;   // signed out: the hub didn't act (res.sub says "Sign in again.")
+            j._sub = res.sub;
             return j;
         });
     }
@@ -219,7 +221,7 @@
                 }
             }
             post(url(self.id, 'sign-in')).then(function (j) {
-                if (j._status !== 200) { done('err', FAILED, null); return; }
+                if (j._status !== 200) { done('err', j._redirected ? j._sub : FAILED, null); return; }
                 settle(j);
             }, function () { done('err', 'Couldn\u2019t reach the hub. Try again.', null); });
         });
@@ -302,6 +304,7 @@
     Row.prototype.remove = function () {
         var self = this, mine = card.dataset['this'] === this.id;
         return post(url(this.id, 'remove')).then(function (j) {
+            if (j._redirected) return { state: 'err', label: 'Not removed', sub: j._sub, reset: 5000 };
             if (j._status !== 200) return { state: 'err', label: 'Not removed', reset: 5000 };
             var text = j.was_in ? j.name + ' is removed and signed out' : j.name + ' is removed';
             if (mine) {

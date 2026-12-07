@@ -151,7 +151,7 @@
             opts.signal = ctrl.signal;
             opts.credentials = 'same-origin';
             return fetch(url, opts).then(hubReply).then(function (res) {
-                return { status: res.status, d: res.d };
+                return { status: res.status, d: res.d, signedOut: res.signedOut, sub: res.sub };
             }).finally(function () { clearTimeout(timer); });
         }
         // After no reply: is the server still on the page? true, false or null (couldn't tell).
@@ -191,6 +191,8 @@
                     headers: { 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
                 }, Number(form.dataset.waitMs) || 20000).then(function (res) {
                     if (res.d && res.d.ok) return deleted(res.d.next);
+                    // Signed out: the hub didn't act on it, so nothing was deleted.
+                    if (res.signedOut) return { state: 'err', label: 'Not deleted', sub: res.sub, reset: 5000 };
                     if (res.d && res.d.ok === false) return failed;  // the hub said no
                     return null;                                     // an answer we can't read
                 }, function () { return null; }).then(function (out) {

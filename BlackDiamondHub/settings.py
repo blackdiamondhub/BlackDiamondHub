@@ -68,6 +68,8 @@ ALLOWED_HOSTS = allowed_hosts(os.getenv('ALLOWED_HOSTS', '').split(','))
 # on other ports of this host and cookies aren't port-scoped, so their JS could
 # read (or plant) a CSRF cookie. Pages take the token from {% csrf_token %}.
 CSRF_USE_SESSIONS = True
+# So the session ending under an open page reaches a fetch as JSON it can read (hub/csrf.py).
+CSRF_FAILURE_VIEW = 'hub.csrf.csrf_failure'
 # Needed for logins through the HTTPS reverse proxy (HOST is the public URL).
 CSRF_TRUSTED_ORIGINS = [
     origin.strip()

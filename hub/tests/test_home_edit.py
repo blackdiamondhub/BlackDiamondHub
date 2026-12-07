@@ -69,6 +69,8 @@ class LayoutApiTests(TestCase):
                 response = self.post(body, client)
                 self.assertEqual(response.status_code, 403)
                 self.assertEqual(response.json()["code"], "not_staff")
+                # Only a session that has ended is told to sign in again (hub/reply.js).
+                self.assertIs(response.json()["signed_in"], who is not None)
         self.assertFalse(AppSetting.objects.exists())
 
     def test_save_needs_csrf(self):

@@ -51,8 +51,12 @@
         <div class="hst-row"><div class="lbl"><b>Apps that aren't limited yet</b>
             <small>Apps that list what they control are always limited. This is for older apps that can still control anything.</small></div></div>
         <label class="hm-choice"><input type="radio" name="mode" value="log"{% if hm.mode == 'log' %} checked{% endif %}> Allow, and record what they do</label>
-        <label class="hm-choice{% if not hm.ready and hm.mode != 'enforce' %} off{% endif %}"><input type="radio" name="mode" value="enforce"{% if hm.mode == 'enforce' %} checked{% endif %}{% if not hm.ready and hm.mode != 'enforce' %} disabled aria-describedby="hm-gate"{% endif %}> Block</label>
-        {% if hm.mode == 'log' and not hm.ready %}<p class="hm-sub">Block can be chosen once the hub is ready (below).</p>{% endif %}
+        {% if not hm.ready and hm.mode != 'enforce' %}{# Block is greyed out: always say why, in Allow and in Off #}
+        <label class="hm-choice off"><input type="radio" name="mode" value="enforce" disabled aria-describedby="hm-block-why{% if hm.mode == 'log' %} hm-gate{% endif %}"> Block</label>
+        <p class="hm-sub" id="hm-block-why">{% if hm.mode == 'off' %}Block can be chosen after Allow has recorded what apps do.{% else %}Block can be chosen once the hub is ready (below).{% endif %}</p>
+        {% else %}
+        <label class="hm-choice"><input type="radio" name="mode" value="enforce"{% if hm.mode == 'enforce' %} checked{% endif %}> Block</label>
+        {% endif %}
         {% if hm.unlimited_note %}<p class="hm-warn" data-on-block hidden>{{ hm.unlimited_note }}</p>{% endif %}
         {% if hm.would_note %}<p class="hm-warn" data-on-block hidden>{{ hm.would_note }}</p>{% endif %}
         <div class="hm-save"><button class="hst-btn" type="submit" data-save disabled>Save</button></div>
@@ -117,13 +121,13 @@
         var btn = document.getElementById('hm-off-btn'), off = document.getElementById('hm-off-form');
         if (!btn || !window.bdh || !bdh.hold) return;
         bdh.hold(btn, function () {
-            var no = { state: 'err', label: 'Not turned off', sub: 'Try again in a minute.', reset: 5000 };
+            var no = { state: 'err', label: 'Not turned off', sub: hubReply.RETRY, reset: 5000 };
             // Only the hub's own "ok" counts: a signed-out session lands on the sign-in page with a 200.
             return fetch(off.getAttribute('action'), { method: 'POST', body: new FormData(off), credentials: 'same-origin',
                                        headers: { 'Accept': 'application/json' } })
                 .then(hubReply)
                 .then(function (res) {
-                    if (!res.ok) return no;
+                    if (!res.ok) return { state: 'err', label: 'Not turned off', sub: res.sub, reset: 5000 };
                     setTimeout(function () { location.reload(); }, 600);
                     return 'ok';
                 }, function () { return no; });

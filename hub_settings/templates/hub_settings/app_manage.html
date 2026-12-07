@@ -250,8 +250,16 @@ document.addEventListener('DOMContentLoaded', function () {
         if (box) box.disabled = true;  // from pending on, the choice is made
         lockChoice(true);
         return timed(form.action, { method: 'POST', body: body, headers: { 'Accept': 'application/json' } }, Number(form.dataset.waitMs) || 180000)
-            .then(function (res) { return res.d; }, function () { return null; })
+            .then(function (res) {
+                // Signed out: the hub never saw it, so nothing was uninstalled.
+                if (res.signedOut) return { signedOut: { state: 'err', label: 'Not uninstalled', sub: res.sub, reset: 5000 } };
+                return res.d;
+            }, function () { return null; })
             .then(function (d) {
+                if (d && d.signedOut) {
+                    setTimeout(function () { if (box) box.disabled = false; lockChoice(false); }, failed.reset);
+                    return d.signedOut;
+                }
                 if (d && d.ok) {
                     if (purge && d.purged_data === false) {
                         // Uninstalled, but its data stayed: shown here briefly, and on the Apps page.

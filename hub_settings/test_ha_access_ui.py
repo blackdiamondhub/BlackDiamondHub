@@ -513,6 +513,47 @@ class ModeTests(HaScreens):
         self.post(op="mode", mode="everything")
         self.assertEqual(ha_policy.mode(), "log")
 
+    def test_off_leaves_the_banner_as_the_only_note(self):
+        page = self.client.post(reverse("hub_settings_ha_mode"), {"op": "mode", "mode": "off"}, follow=True)
+        page = page.content.decode()
+        self.assertEqual(ha_policy.mode(), "off")
+        self.assertIn("Limits on what apps control in Home Assistant are off.", page)
+        self.assertNotIn("Saved.", page)
+        self.assertNotIn('hst-note ok', page.split('id="ha-mode"')[1].split("</section>")[0])
+        # Allow and Block saves still say so.
+        page = self.client.post(reverse("hub_settings_ha_mode"), {"op": "mode", "mode": "log"}, follow=True)
+        self.assertIn("Saved.", page.content.decode())
+
+    def assert_block_says_why(self, page, why):
+        block = re.search(r'<input type="radio" name="mode" value="enforce"[^>]*>', page).group(0)
+        self.assertIn(" disabled", block)
+        ids = re.search(r'aria-describedby="([^"]+)"', block).group(1).split()
+        self.assertEqual(ids[0], "hm-block-why")
+        for i in ids:  # each line it points at is on the page, and not hidden
+            self.assertRegex(page, rf'<[^>]+ id="{i}"(?![^>]*\bhidden\b)[^>]*>')
+        self.assertRegex(page, rf'<p class="hm-sub" id="hm-block-why">{re.escape(why)}</p>')
+
+    def test_a_greyed_out_block_always_says_why(self):
+        self.assert_block_says_why(self.page(), "Block can be chosen once the hub is ready (below).")
+        ha_policy._store_mode("off")
+        page = self.page()
+        self.assert_block_says_why(page, "Block can be chosen after Allow has recorded what apps do.")
+        self.assertNotIn('id="hm-gate"', page)  # Off has no gate panel: the reason line alone
+        self.assertIn('aria-describedby="hm-block-why"', page)
+
+    def test_a_block_that_can_be_chosen_has_no_reason_line(self):
+        real = ha_policy.gate
+
+        def ready(day=None):
+            return {**real(day), "ok": True, "problems": []}
+        for mode in ("log", "off"):
+            with self.subTest(mode=mode), mock.patch("broker.ha_policy.gate", ready):
+                ha_policy._store_mode(mode)
+                page = self.page()
+                block = re.search(r'<input type="radio" name="mode" value="enforce"[^>]*>', page).group(0)
+                self.assertNotIn("disabled", block)
+                self.assertNotIn("hm-block-why", page)
+
     def test_json_says_ok_only_when_something_was_saved(self):
         def js(**data):
             r = self.client.post(reverse("hub_settings_ha_mode"), data, HTTP_ACCEPT="application/json")
