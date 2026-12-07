@@ -201,7 +201,7 @@
     /* .hub-rows prefix: outrank the tile-icon sizes (.hub-tile-l img etc). */
     .hub-rows .hub-rows-head img { width: 28px; height: 28px; margin: 0; }
     .hub-rows-count { margin-left: auto; font-size: 15px; font-weight: 400; color: var(--acc); white-space: nowrap; }
-    .hub-row { display: flex; align-items: center; gap: 12px; min-height: 0; padding: 8px 10px; background: var(--chip, var(--card2)); box-shadow: var(--chip-edge, none); border-radius: 14px; }
+    .hub-row { display: flex; align-items: center; gap: 12px; flex-shrink: 0; min-height: 0; padding: 8px 10px; background: var(--chip, var(--card2)); box-shadow: var(--chip-edge, none); border-radius: 14px; }
     .hub-rows .hub-row-art { flex: none; margin: 0; width: 58px; height: 58px; border-radius: 10px; object-fit: cover; background: var(--line); }
     .hub-row-txt { flex: 1; min-width: 0; }
     .hub-row-title, .hub-row-detail { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -222,14 +222,48 @@
         background: rgba(255, 255, 255, .08); color: var(--fg); font-size: 19px;
     }
     .hub-act.is-primary { background: var(--acc); color: #0c1622; }
+    /* Waiting for the app (a press in flight): faded. */
     .hub-act:disabled { opacity: .5; }
-    .hub-act.is-error { background: #c0392b; color: #fff; }
+    /* Not available now (e.g. + at the volume limit): an outline and dim
+       glyph, so it never looks like a button that's waiting. */
+    .hub-act.is-off, .hub-act.is-primary.is-off {
+        background: transparent; color: var(--mut); opacity: 1;
+        box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--mut) 55%, transparent);
+    }
+    .hub-act.is-error, .hub-act.is-error:disabled { background: #c0392b; color: #fff; opacity: 1; box-shadow: none; }
+    /* Two-line rows (#542): the room and song, then [- 35% +] and the buttons. */
+    .hub-row.is-two { flex-direction: column; align-items: stretch; gap: 8px; }
+    .hub-row-top { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .hub-row-ctl { display: flex; align-items: center; gap: 8px; min-width: 0; }
+    .hub-row-ctl .hub-acts { margin-left: auto; }
+    .hub-step {
+        flex: none; display: inline-flex; align-items: center; border-radius: 999px;
+        background: rgba(255, 255, 255, .04); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .18);
+    }
+    .hub-step .hub-act { background: transparent; }
+    .hub-step .hub-act.is-off { box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--mut) 55%, transparent); }
+    .hub-step-val {
+        display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 72px;
+        font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap;
+    }
+    .hub-step-val i { font-size: 14px; color: var(--mut); }
+    .hub-step.is-pending .hub-step-val { color: var(--mut); }
+    .hub-step.is-pending .hub-step-val i { animation: hub-step-wait 1s ease-in-out infinite alternate; }
+    @keyframes hub-step-wait { from { opacity: 1; } to { opacity: .3; } }
+    .hub-tile-note {
+        position: absolute; left: 50%; bottom: 10px; z-index: 3; transform: translateX(-50%);
+        max-width: calc(100% - 24px); padding: 6px 14px; border-radius: 999px;
+        background: rgba(12, 18, 30, .92); color: #fff; font-size: 15px; white-space: nowrap;
+        overflow: hidden; text-overflow: ellipsis; pointer-events: none;
+    }
     .hub-rows-more { margin-top: auto; text-align: center; color: var(--mut); font-size: 15px; }
     .hub-rows-m { justify-content: center; padding: 0 16px; }
     .hub-rows-m .hub-row { background: transparent; box-shadow: none; padding: 0; }
     .hub-rows-m .hub-row-art { width: 86px; height: 86px; border-radius: 14px; }
     .hub-rows-m .hub-row-title { font-size: 20px; }
     .hub-rows-m .hub-row-detail { font-size: 16px; }
+    .hub-rows-m .hub-row.is-two .hub-row-art { width: 64px; height: 64px; border-radius: 12px; }
+    .hub-rows-m .hub-row.is-two .hub-row-top { padding-right: 34px; }
     .hub-rows-badge {
         position: absolute; top: 10px; right: 12px; padding: 2px 8px; border-radius: 999px;
         font-size: 13px; color: var(--acc); background: color-mix(in srgb, var(--acc) 15%, transparent);
@@ -237,7 +271,7 @@
     .hub-rows-s { align-items: center; justify-content: center; gap: 6px; padding: 12px; text-align: center; }
     .hub-rows-s .hub-row-art { width: 64px; height: 64px; border-radius: 12px; }
     .hub-rows-s .hub-rows-count { margin: 0; font-size: 14px; }
-    .hub-rows-s .hub-act { position: absolute; top: 10px; right: 10px; width: 44px; height: 44px; }
+    .hub-rows-s .hub-act { position: absolute; top: 8px; right: 8px; width: 48px; height: 48px; }
     .hub-rows-solo { align-items: center; gap: 4px; text-align: center; }
     .hub-rows-solo .hub-rows-head { align-self: stretch; }
     .hub-rows-solo .hub-row-txt { flex: none; max-width: 100%; }
@@ -246,6 +280,9 @@
     .hub-rows-solo .hub-row-detail { font-size: 17px; }
     .hub-rows-solo .hub-acts { gap: 18px; margin-top: auto; }
     .hub-rows-solo .hub-act { width: 60px; height: 60px; font-size: 24px; }
+    .hub-rows-solo .hub-row-ctl { margin-top: auto; gap: 12px; }
+    .hub-rows-solo .hub-row-ctl .hub-acts { margin: 0; gap: 12px; }
+    .hub-rows-solo .hub-step .hub-act { width: 48px; height: 48px; font-size: 19px; }
 
     /* Readings without rows (e.g. resort temperatures): the first big, the others as minis. */
     .hub-tile.has-readings .hub-tile-in { display: none; }
@@ -309,6 +346,8 @@
     }
     @container (max-height: 330px) {
         .hub-tile-l img { width: 84px; height: 84px; }
+        /* A lone row's art shrinks first, so its buttons keep their room. */
+        .hub-rows .hub-rows-bigart { width: 84px; height: 84px; }
         .hub-tile-l .hub-tile-title { font-size: 24px; }
         .hub-tile-l .hub-tile-sub { font-size: 17px; -webkit-line-clamp: 2; }
         .hub-wx-big { font-size: 64px; }
@@ -322,11 +361,50 @@
     }
     @container (max-height: 260px) {
         .hub-tile-l img { width: 64px; height: 64px; }
+        .hub-rows .hub-rows-bigart { width: 64px; height: 64px; }
+        /* A lone row with a volume stepper: its controls keep their room. */
+        .hub-rows-solo.has-step .hub-rows-bigart { width: 56px; height: 56px; margin: 0; }
+        .hub-rows-solo.has-step .hub-row-title { font-size: 20px; }
+        .hub-rows-solo.has-step .hub-row-ctl .hub-act { width: 48px; height: 48px; font-size: 19px; }
         .hub-tile-l .hub-tile-in { padding: 16px 18px; }
         .hub-wx-big { font-size: 52px; }
         .hub-wx-head { font-size: 17px; }
         .hub-wx-sub { font-size: 16px; }
         .hub-card-alerts { display: none; }
+    }
+    /* Short large tiles (a laptop browser): two-line rows tighten, a lone
+       row with a stepper drops its art. */
+    @container (max-height: 230px) {
+        .hub-rows-l { padding: 10px 12px 8px; gap: 6px; }
+        .hub-rows-l .hub-row.is-two { padding: 6px 10px; }
+        .hub-rows-l .hub-row.is-two .hub-row-art { width: 44px; height: 44px; }
+        .hub-rows-solo.has-step .hub-rows-bigart { display: none; }
+    }
+    /* Short medium tiles: a two-line row keeps both lines and loses its art. */
+    @container (max-height: 119px) {
+        .hub-rows-m .hub-row.is-two { gap: 4px; }
+        .hub-rows-m .hub-row.is-two .hub-row-art { display: none; }
+        .hub-rows-m .hub-row.is-two .hub-row-title,
+        .hub-rows-m .hub-row.is-two .hub-row-detail { line-height: 1.2; }
+    }
+    /* Narrow tiles (desktop and laptop browsers): the second line tightens so
+       every 48 px button keeps its place; the readout loses its icon, and on
+       the narrowest tiles the readout itself goes (the buttons stay). */
+    @container (max-width: 340px) {
+        .hub-rows-l, .hub-rows-m { padding-left: 10px; padding-right: 10px; }
+        .hub-rows-l .hub-row.is-two { padding-left: 8px; padding-right: 8px; }
+        .hub-row-ctl, .hub-rows-solo .hub-row-ctl { gap: 6px; }
+        .hub-row-ctl .hub-acts, .hub-rows-solo .hub-row-ctl .hub-acts { gap: 4px; }
+        .hub-step-val { min-width: 44px; }
+        .hub-step-val i { display: none; }
+        .hub-rows-solo.has-step .hub-row-ctl .hub-act { width: 48px; height: 48px; font-size: 19px; }
+        .hub-rows-m .hub-row.is-two .hub-row-top { padding-right: 40px; }
+    }
+    @container (max-width: 260px) {
+        .hub-rows-solo { padding-left: 10px; padding-right: 10px; }
+        .hub-step-val { display: none; }
+        /* A medium row's text needs the art's room. */
+        .hub-rows-m .hub-row-art { display: none; }
     }
     @container (max-height: 150px) {
         .hub-tile-m .hub-tile-in { gap: 14px; padding: 0 16px; }
@@ -449,6 +527,10 @@
         .hub-tiles { grid-template-rows: none; grid-auto-flow: row dense; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: auto; gap: 12px; }
         .hub-tile-s, .hub-tile-m { grid-row: auto; grid-column: span 1; }
         .hub-tile-l { grid-row: auto; grid-column: span 2; }
+        /* A medium tile listing rows keeps its layout across both columns
+           rather than shrinking to the small summary (#542). */
+        .hub-tile-m.has-row-list { grid-column: span 2; }
+        .hub-rows-m { padding: 14px 16px; }
         .hub-tile-in, .hub-tile-m .hub-tile-in, .hub-tile-l .hub-tile-in {
             flex-direction: column; align-items: center; justify-content: center;
             gap: 10px; padding: 18px 12px; text-align: center; min-height: 150px;
@@ -701,6 +783,8 @@
         return {
             add: function (nodes) { Array.prototype.forEach.call(nodes, add); },
             refresh: function () { document.querySelectorAll('.hub-mq-host').forEach(run); },
+            // After its text was replaced.
+            redo: function (node) { if (node.classList.contains('hub-mq-host')) run(node); },
             // Edit mode stops the scrolling text so the wiggle has the frames.
             pause: function () {
                 document.querySelectorAll('.hub-mq-host').forEach(function (n) {
@@ -819,36 +903,158 @@ function textOf(node) {
             return img;
         }
 
-        function runAction(btn, s, rowId, act) {
-            btn.disabled = true;
+        // Tile button presses (#542). Each press waits, per control, for a
+        // status that shows it: one read under the revision the hub returned
+        // for the press (or, after a hub restart, from the new process),
+        // from a poll that started after the press came back. Until then the
+        // button shows it's busy and a stepper shows the value it asked for.
+        var pending = {};
+        var pollSeq = 0;
+        var epoch = null, retired = {};
+        var PRESS_MS = 6000, ERROR_MS = 1500, NOTE_MS = 4000;
+
+        // The first new process seen replaces the old one; the old one's
+        // revisions never confirm anything again.
+        function adoptEpoch(e) {
+            if (!e || e === epoch || retired[e]) return;
+            if (epoch) retired[epoch] = true;
+            epoch = e;
+        }
+
+        function stepText(text, dir) {
+            var m = /(\d+)%/.exec(text || '');
+            if (!m) return text;
+            var v = +m[1];
+            // Up goes to the next multiple of 5; the app may stop short of it
+            // at its limit, and the confirmed status then shows the truth.
+            v = dir > 0 ? Math.min(100, Math.floor(v / 5) * 5 + 5) : Math.max(0, v - 5);
+            return text.replace(m[0], v + '%');
+        }
+
+        function tileFor(plugin) {
+            return document.querySelector('.hub-tile[data-plugin="' + CSS.escape(plugin) + '"]');
+        }
+
+        // Show each control's pending state on the tile as drawn.
+        function decorate(tile) {
+            if (!tile) return;
+            tile.querySelectorAll('.hub-act[data-key]').forEach(function (btn) {
+                var p = pending[btn.getAttribute('data-key')];
+                btn.disabled = !!p && !p.err;
+                btn.classList.toggle('is-error', !!p && !!p.err && p.act === btn.getAttribute('data-act'));
+            });
+            tile.querySelectorAll('.hub-step[data-key]').forEach(function (box) {
+                var p = pending[box.getAttribute('data-key')];
+                var show = p && !p.err && p.text;
+                var num = box.querySelector('.hub-step-num');
+                var want = show ? p.text : box.getAttribute('data-text');
+                if (num.textContent !== want) num.textContent = want;
+                box.classList.toggle('is-pending', !!show);
+            });
+        }
+
+        function settle(key, p) {
+            if (pending[key] !== p) return;
+            delete pending[key];
+            decorate(tileFor(p.plugin));
+        }
+
+        // A status for ``plugin`` from poll ``seq`` confirms the presses it shows.
+        function confirmPresses(plugin, s, seq) {
+            var rev = s && s.rev;
+            if (!rev || s.stale || s.fresh === false || retired[rev.epoch]) return;
+            Object.keys(pending).forEach(function (key) {
+                var p = pending[key];
+                if (p.plugin !== plugin || p.err || !p.rev || seq <= p.after) return;
+                if (rev.epoch === p.rev.epoch ? rev.n >= p.rev.n : rev.epoch === epoch) delete pending[key];
+            });
+        }
+
+        function note(tile, text) {
+            var old = tile.querySelector('.hub-tile-note');
+            if (old) old.remove();
+            var n = el('div', 'hub-tile-note', text);
+            n.setAttribute('role', 'status');
+            tile.appendChild(n);
+            setTimeout(function () { n.remove(); }, NOTE_MS);
+        }
+
+        function runAction(btn, s, rowId, act, control, dir) {
+            var tile = btn.closest('.hub-tile'), plugin = tile.getAttribute('data-plugin');
+            var key = [plugin, rowId, control].join('|');
+            if (pending[key]) return;
+            var p = { plugin: plugin, act: act.id, rev: null, after: Infinity, err: false };
+            if (dir) {
+                var box = btn.closest('.hub-step');
+                p.text = stepText(box.querySelector('.hub-step-num').textContent, dir);
+            }
+            pending[key] = p;
+            decorate(tile);
+            // No answer in time: stop waiting and show what the app reports.
+            setTimeout(function () { if (pending[key] === p && !p.err) { settle(key, p); refresh(); } }, PRESS_MS);
             var body = new FormData();
             body.append('row', rowId);
             body.append('action', act.id);
             fetch(s.action_url, { method: 'POST', body: body, headers: { 'X-CSRFToken': csrf }, credentials: 'same-origin' })
-                .then(function (r) { return r.json().then(function (d) { return r.ok && d.ok; }); })
-                .catch(function () { return false; })
-                .then(function (ok) {
-                    if (ok) { refresh(); return; }
-                    btn.classList.add('is-error');
-                    setTimeout(function () { btn.classList.remove('is-error'); btn.disabled = false; refresh(); }, 1500);
+                .then(function (r) { return r.json().then(function (d) { return { ok: r.ok && d.ok, d: d }; }); })
+                .catch(function () { return { ok: false, d: {} }; })
+                .then(function (res) {
+                    if (pending[key] !== p) { refresh(); return; }
+                    var rev = res.d.rev;
+                    if (rev && rev.epoch) {
+                        adoptEpoch(rev.epoch);
+                        p.rev = rev;
+                        // Only polls started from now on can show the press.
+                        p.after = pollSeq;
+                    }
+                    if (!res.ok) {
+                        p.err = true;
+                        decorate(tile);
+                        setTimeout(function () { settle(key, p); refresh(); }, ERROR_MS);
+                        return;
+                    }
+                    if (!p.rev) settle(key, p);
+                    else if (dir && res.d.message) note(tile, res.d.message);
+                    refresh();
                 });
+        }
+
+        function button(s, rowId, act, control, dir) {
+            var plugin = s.plugin;
+            var off = !!act.disabled;
+            var btn = el('button', 'hub-act' + (act.primary ? ' is-primary' : '') + (off ? ' is-off' : ''));
+            btn.type = 'button';
+            btn.setAttribute('aria-label', act.label || act.id);
+            btn.setAttribute('data-key', [plugin, rowId, control].join('|'));
+            btn.setAttribute('data-act', act.id);
+            if (off) btn.setAttribute('aria-disabled', 'true');
+            btn.appendChild(el('i', act.icon));
+            btn.addEventListener('click', function (e) {
+                // The button sits inside the tile's link.
+                e.preventDefault();
+                e.stopPropagation();
+                if (!btn.classList.contains('is-off')) runAction(btn, s, rowId, act, control, dir);
+            });
+            return btn;
         }
 
         function actions(s, rowId, list) {
             var box = el('span', 'hub-acts');
-            list.forEach(function (act) {
-                var btn = el('button', 'hub-act' + (act.primary ? ' is-primary' : ''));
-                btn.type = 'button';
-                btn.setAttribute('aria-label', act.label || act.id);
-                btn.appendChild(el('i', act.icon));
-                btn.addEventListener('click', function (e) {
-                    // The button sits inside the tile's link.
-                    e.preventDefault();
-                    e.stopPropagation();
-                    runAction(btn, s, rowId, act);
-                });
-                box.appendChild(btn);
-            });
+            list.forEach(function (act) { box.appendChild(button(s, rowId, act, act.id, 0)); });
+            return box;
+        }
+
+        // [- 35% +]: the app's level between its two buttons.
+        function stepper(s, rowId, st) {
+            var box = el('span', 'hub-step');
+            box.setAttribute('data-key', [s.plugin, rowId, 'step'].join('|'));
+            box.setAttribute('data-text', st.text);
+            box.appendChild(button(s, rowId, st.down, 'step', -1));
+            var val = el('span', 'hub-step-val');
+            if (st.icon) val.appendChild(el('i', st.icon));
+            val.appendChild(el('span', 'hub-step-num', st.text));
+            box.appendChild(val);
+            box.appendChild(button(s, rowId, st.up, 'step', 1));
             return box;
         }
 
@@ -858,9 +1064,12 @@ function textOf(node) {
 
         function rowText(row) {
             var txt = el('span', 'hub-row-txt');
-            txt.appendChild(el('span', 'hub-row-title', row.title));
+            var title = el('span', 'hub-row-title', row.title);
+            title.setAttribute('data-text', row.title);
+            txt.appendChild(title);
             if (row.detail) {
                 var detail = el('span', 'hub-row-detail');
+                detail.setAttribute('data-text', row.detail);
                 txt.appendChild(setCount(detail, row.detail, row.detail_tpl, row.ends_at));
             }
             return txt;
@@ -876,57 +1085,154 @@ function textOf(node) {
             return h;
         }
 
-        // Large lists up to three rows (or one in full), medium shows the
-        // first, small a summary with the tile-wide action.
+        // One row. Two lines when it has a stepper, and always on phones
+        // (the room and song, then the controls), so no button is squeezed out.
+        function row(s, r, icon, extra) {
+            var two = !!r.stepper || narrow.matches;
+            var node = el('div', 'hub-row' + (r.dimmed ? ' is-dimmed' : '') + (two ? ' is-two' : ''));
+            node.setAttribute('data-row', r.id);
+            var top = two ? el('div', 'hub-row-top') : node;
+            top.appendChild(art(r.image, icon, 'hub-row-art'));
+            if (extra) top.appendChild(extra);
+            top.appendChild(rowText(r));
+            if (!two) {
+                node.appendChild(actions(s, r.id, r.actions));
+                return node;
+            }
+            node.appendChild(top);
+            node.appendChild(controls(s, r));
+            return node;
+        }
+
+        function controls(s, r) {
+            var ctl = el('div', 'hub-row-ctl');
+            if (r.stepper) ctl.appendChild(stepper(s, r.id, r.stepper));
+            ctl.appendChild(actions(s, r.id, r.actions));
+            return ctl;
+        }
+
+        // Touches on the tiles. While a finger is down (and briefly after),
+        // nothing under it moves: a status that would change the buttons
+        // waits, and only text is updated in place.
+        // A finger "down" for over 10 s is a lost release: stop waiting for it.
+        var touches = {}, lastUp = 0, deferred = false, HOLD_MS = 600, LOST_MS = 10000;
+        function touching() {
+            var now = Date.now();
+            Object.keys(touches).forEach(function (id) { if (now - touches[id] > LOST_MS) delete touches[id]; });
+            return Object.keys(touches).length > 0 || now - lastUp < HOLD_MS;
+        }
+        function release(e) {
+            if (!(e.pointerId in touches)) return;
+            delete touches[e.pointerId];
+            lastUp = Date.now();
+            setTimeout(function () {
+                if (!deferred || touching()) return;
+                deferred = false;
+                applyStatus(lastStatus);
+            }, HOLD_MS + 20);
+        }
+        document.addEventListener('pointerdown', function (e) {
+            if (e.target.closest && e.target.closest('.hub-tiles')) touches[e.pointerId] = Date.now();
+        }, true);
+        document.addEventListener('pointerup', release, true);
+        document.addEventListener('pointercancel', release, true);
+
+        // Everything that decides where buttons are; text is left out.
+        function shape(layout, s, rows, tileActs) {
+            var acts = function (list) {
+                return (list || []).map(function (a) { return [a.id, a.icon, a.label, !!a.primary, !!a.disabled]; });
+            };
+            return JSON.stringify([layout, narrow.matches, !!s.stale, !!s.text_tpl, acts(tileActs), rows.map(function (r) {
+                var st = r.stepper;
+                return [r.id, r.image, !!r.dimmed, !!r.detail, !!r.detail_tpl, acts(r.actions),
+                    st ? [st.icon, acts([st.down, st.up])] : null];
+            })]);
+        }
+
+        // Same buttons, new words: update the text where it is.
+        function patchText(box, s, rows) {
+            box.querySelectorAll('.hub-rows-count').forEach(function (n) { statusText(n, s); });
+            rows.forEach(function (r) {
+                var node = box.querySelector('[data-row="' + CSS.escape(r.id) + '"]');
+                if (!node) return;
+                var t = node.querySelector('.hub-row-title');
+                if (t && t.getAttribute('data-text') !== r.title) {
+                    t.setAttribute('data-text', r.title);
+                    t.textContent = r.title;
+                    hubMarquee.redo(t);
+                }
+                var d = node.querySelector('.hub-row-detail');
+                if (d && r.detail_tpl) setCount(d, r.detail, r.detail_tpl, r.ends_at);
+                else if (d && d.getAttribute('data-text') !== r.detail) {
+                    d.setAttribute('data-text', r.detail);
+                    d.textContent = r.detail;
+                    hubMarquee.redo(d);
+                }
+                var st = node.querySelector('.hub-step');
+                if (st && r.stepper) st.setAttribute('data-text', r.stepper.text);
+            });
+        }
+
+        // Large: up to three rows that fit (a lone row in full); medium: the
+        // first; small: a summary with the tile-wide action.
         function renderRows(tile, s) {
             var old = tile.querySelector('.hub-rows');
+            var plugin = tile.getAttribute('data-plugin');
             var rows = (s && s.rows) || [];
             var tileActs = (s && s.actions) || [];
             if (!rows.length && !tileActs.length) {
+                if (old && touching()) { deferred = true; return; }
                 if (old) old.remove();
-                tile.classList.remove('has-rows');
+                tile.classList.remove('has-rows', 'has-row-list');
                 tile.removeAttribute('data-rows-key');
+                tile.removeAttribute('data-rows-shape');
                 return;
             }
+            s = Object.assign({ plugin: plugin }, s);
             var size = tile.classList.contains('hub-tile-l') ? 'l' : tile.classList.contains('hub-tile-m') ? 'm' : 's';
-            if (size === 'm' && narrow.matches) size = 's';
+            // A medium tile with no rows (only a tile-wide action) is a summary.
+            if (size === 'm' && !rows.length) size = 's';
             var layout = size === 'l' && rows.length === 1 ? 'solo' : size;
             // Countdown text changes every poll; key on the template so the
             // tile (and its marquees) isn't rebuilt each time.
             var keyRows = rows.map(function (r) { return r.detail_tpl ? Object.assign({}, r, { detail: null }) : r; });
-            var key = JSON.stringify([layout, s.text_tpl || s.text, s.ends_at, s.stale, keyRows, tileActs]);
-            if (tile.getAttribute('data-rows-key') === key) return;
+            var key = JSON.stringify([layout, narrow.matches, s.text_tpl || s.text, s.ends_at, s.stale, keyRows, tileActs]);
+            if (tile.getAttribute('data-rows-key') === key) { decorate(tile); return; }
+            var form = shape(layout, s, rows, tileActs);
+            if (old && tile.getAttribute('data-rows-shape') === form) {
+                tile.setAttribute('data-rows-key', key);
+                patchText(old, s, rows);
+                decorate(tile);
+                return;
+            }
+            if (old && touching()) {
+                patchText(old, s, rows);
+                decorate(tile);
+                deferred = true;
+                return;
+            }
             tile.setAttribute('data-rows-key', key);
+            tile.setAttribute('data-rows-shape', form);
 
             var icon = tile.querySelector('.hub-tile-in img').src;
             var box = el('div', 'hub-rows hub-rows-' + layout + (s.stale ? ' is-stale' : ''));
             if (layout === 'solo') {
                 var r = rows[0];
                 box.classList.toggle('is-dimmed', !!r.dimmed);
+                box.classList.toggle('has-step', !!r.stepper);
                 box.appendChild(head(tile, s));
                 box.appendChild(art(r.image, icon, 'hub-rows-bigart'));
-                box.appendChild(rowText(r));
-                box.appendChild(actions(s, r.id, r.actions));
+                var txt = rowText(r);
+                txt.setAttribute('data-row', r.id);
+                box.appendChild(txt);
+                box.appendChild(r.stepper ? controls(s, r) : actions(s, r.id, r.actions));
             } else if (layout === 'l') {
                 box.appendChild(head(tile, s));
-                rows.slice(0, 3).forEach(function (r) {
-                    var row = el('div', 'hub-row' + (r.dimmed ? ' is-dimmed' : ''));
-                    row.appendChild(art(r.image, icon, 'hub-row-art'));
-                    row.appendChild(rowText(r));
-                    row.appendChild(actions(s, r.id, r.actions));
-                    box.appendChild(row);
-                });
+                rows.slice(0, 3).forEach(function (r) { box.appendChild(row(s, r, icon)); });
                 if (!rows.length) box.appendChild(actions(s, '', tileActs));
-                if (rows.length > 3) box.appendChild(el('div', 'hub-rows-more', '+' + (rows.length - 3) + ' more'));
-            } else if (layout === 'm' && rows.length) {
-                var first = rows[0];
-                var mrow = el('div', 'hub-row' + (first.dimmed ? ' is-dimmed' : ''));
-                mrow.appendChild(art(first.image, icon, 'hub-row-art'));
+            } else if (layout === 'm') {
                 // Beside the text, not in it: the detail is optional.
-                if (s.stale) mrow.appendChild(glyph('stale'));
-                mrow.appendChild(rowText(first));
-                mrow.appendChild(actions(s, first.id, first.actions));
-                box.appendChild(mrow);
+                box.appendChild(row(s, rows[0], icon, s.stale ? glyph('stale') : null));
                 if (rows.length > 1) box.appendChild(el('span', 'hub-rows-badge', '+' + (rows.length - 1)));
             } else {
                 box.classList.add('hub-rows-s');
@@ -941,7 +1247,29 @@ function textOf(node) {
             }
             if (old) old.replaceWith(box); else tile.appendChild(box);
             tile.classList.add('has-rows');
+            tile.classList.toggle('has-row-list', layout === 'm');
+            if (layout === 'l') fitRows(box, rows.length);
+            decorate(tile);
             hubMarquee.add(box.querySelectorAll('.hub-row-title, .hub-row-detail'));
+        }
+
+        // Large tiles: drop rows from the end until the rest fit, and say how
+        // many more there are (two-line rows are taller).
+        function fitRows(box, total) {
+            var shown = box.querySelectorAll('.hub-row');
+            var n = shown.length;
+            var more = null;
+            function setMore() {
+                if (more) more.remove();
+                more = total > n ? el('div', 'hub-rows-more', '+' + (total - n) + ' more') : null;
+                if (more) box.appendChild(more);
+            }
+            setMore();
+            if (narrow.matches) return;
+            while (n > 1 && box.scrollHeight > box.clientHeight + 1) {
+                shown[--n].remove();
+                setMore();
+            }
         }
 
         function readingText(span, r, imperial) {
@@ -1005,6 +1333,19 @@ function textOf(node) {
         }
 
         narrow.addEventListener('change', function () { applyStatus(lastStatus); });
+        // Large tiles fitted their rows to their height: fit again when it changes.
+        var refit = null;
+        window.addEventListener('resize', function () {
+            clearTimeout(refit);
+            refit = setTimeout(function () {
+                document.querySelectorAll('.hub-tile[data-rows-shape]').forEach(function (tile) {
+                    if (!tile.querySelector('.hub-rows-l')) return;
+                    tile.removeAttribute('data-rows-key');
+                    tile.removeAttribute('data-rows-shape');
+                });
+                applyStatus(lastStatus);
+            }, 200);
+        });
 
         // Tiles with an "on" icon (e.g. animated flames) show it while the
         // app's status level is "on". Only touch src when it changes, so an
@@ -1016,8 +1357,17 @@ function textOf(node) {
             if (img.getAttribute('src') !== want) img.setAttribute('src', want);
         }
 
-        function applyStatus(status) {
+        // ``seq`` is the poll the status came from (none when drawing the
+        // last one again, e.g. after a resize).
+        function applyStatus(status, seq) {
             lastStatus = status;
+            if (seq !== undefined) {
+                Object.keys(status).forEach(function (k) {
+                    var rev = status[k] && status[k].rev;
+                    if (rev) adoptEpoch(rev.epoch);
+                });
+                Object.keys(status).forEach(function (k) { confirmPresses(k, status[k], seq); });
+            }
             document.querySelectorAll('.hub-tile[data-plugin]').forEach(function (tile) {
                 var sub = tile.querySelector('.hub-tile-sub');
                 var s = status[tile.getAttribute('data-plugin')];
@@ -1314,10 +1664,10 @@ function textOf(node) {
             timer = setTimeout(refresh, ms);
         }
 
-        function apply(d) {
+        function apply(d, seq) {
             var status = d.status || {};
             if (d.now) skew = d.now - Date.now() / 1000;
-            applyStatus(status);
+            applyStatus(status, seq || 0);
             renderShortcuts(d.shortcuts || [], d.grouped);
             // Live tiles (e.g. music) ask for a faster poll.
             var ms = POLL_MS;
@@ -1327,9 +1677,9 @@ function textOf(node) {
             schedule(d.refreshing ? Math.min(ms, REFRESH_MS) : ms);
         }
 
-        var held = false, heldData = null;
-        function show(d) {
-            apply(d);
+        var held = false, heldData = null, heldSeq = 0;
+        function show(d, seq) {
+            apply(d, seq);
             if ('card' in d) renderCard(d.card);
             if ('assistant' in d) showAssistant(d.assistant);
         }
@@ -1348,11 +1698,24 @@ function textOf(node) {
             window.location.reload();
         }
 
+        // Polls can overlap (a press asks for one at once) and answer out of
+        // order: a response older than one already seen is dropped before it
+        // does anything.
+        var newestSeq = 0, inFlight = 0;
         function refresh() {
+            var seq = ++pollSeq;
+            inFlight++;
             fetch(STATUS_URL, { credentials: 'same-origin' })
                 .then(function (r) { return r.ok ? r.json() : null; })
+                .catch(function () { return null; })
                 .then(function (d) {
+                    inFlight--;
+                    if (seq < newestSeq) {
+                        if (!inFlight) schedule(POLL_MS);
+                        return;
+                    }
                     if (!d) { schedule(POLL_MS); return; }
+                    newestSeq = seq;
                     if (window.hubEdit) hubEdit.statusSeen(d);
                     if ((d.mode && d.mode !== HUB_MODE) || ('stay' in d && d.stay !== HUB_STAY)) {
                         reloadForMode();
@@ -1360,13 +1723,15 @@ function textOf(node) {
                         return;
                     }
                     // While the home screen is being edited, keep the latest for later.
-                    if (held) { heldData = d; schedule(POLL_MS); return; }
-                    show(d);
+                    if (held) { heldData = d; heldSeq = seq; schedule(POLL_MS); return; }
+                    show(d, seq);
                 })
                 .catch(function () { schedule(POLL_MS); });
         }
 
         window.hubHome = {
+            // Ask for the status now (as a press does).
+            refresh: refresh,
             // Draw a tile's live status again (after its size changed).
             rerender: function (tile) {
                 tile.removeAttribute('data-rows-key');
@@ -1382,7 +1747,7 @@ function textOf(node) {
                 if (held || !heldData) return;
                 var d = heldData;
                 heldData = null;
-                show(d);
+                show(d, heldSeq);
             },
         };
 
