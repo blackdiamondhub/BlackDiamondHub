@@ -198,30 +198,48 @@ def _live_all(app_ids):
         return dict(zip(app_ids, pool.map(_live, app_ids)))
 
 
+def app_state(record, live):
+    """One word for where an installed container app is, from the supervisor's view ``live``:
+    ``unknown``, ``install_failed``, a supervisor status word (``installing``, ``upgrading``...),
+    ``finishing_install``, ``running``, ``crashed``, ``sleeping`` (an on-demand app that isn't running,
+    as expected) or ``stopped``. Settings → Apps and the MCP tools both use it, so they never disagree."""
+    if "unreachable" in live:
+        return "unknown"
+    state = live.get("status")
+    if state == "failed" and live.get("rebuild_failed"):
+        state = "installed"  # a failed new build: the previous one is still there (the row says so)
+    if state == "failed":
+        return "install_failed"
+    if state and state != "installed":
+        return state
+    if not record.enabled:
+        return "finishing_install"
+    running = live.get("running")
+    if running is None and live.get("container_status"):
+        running = live["container_status"] == "running"
+    if running:
+        return "running"
+    if live.get("failures"):
+        return "crashed"
+    if (live.get("lifecycle") or record.lifecycle) == "on_demand":
+        return "sleeping"
+    return "stopped"
+
+
+_STATE_DOTS = {"unknown": ("", "Unknown"), "install_failed": ("r", "Install failed"),
+               "finishing_install": ("y", "Finishing install"), "running": ("g", "Running"),
+               "crashed": ("r", "Crashed · retrying"), "sleeping": ("y", "Sleeping"), "stopped": ("", "Stopped")}
+
+
 def _status(record, live, job):
     """``(colour, text)`` for the status dot."""
     if job and job["state"] == jobs.RUNNING:
         return "y", job["label"] + "…"
     if job and job["state"] == jobs.FAILED:
         return "r", f"{job['label']} failed"
-    if "unreachable" in live:
-        return "", "Unknown"
-    state = live.get("status")
-    if state == "failed" and live.get("rebuild_failed"):
-        state = "installed"  # a failed new build: the previous one is still there (the row says so)
-    if state == "failed":
-        return "r", "Install failed"
-    if state and state != "installed":
-        return "y", state.replace("_", " ").capitalize()  # id-ok: a supervisor status word, not an id
-    if not record.enabled:
-        return "y", "Finishing install"
-    if live.get("running"):
-        return "g", "Running"
-    if live.get("failures"):
-        return "r", "Crashed · retrying"
-    if (live.get("lifecycle") or record.lifecycle) == "on_demand":
-        return "y", "Sleeping"
-    return "", "Stopped"
+    state = app_state(record, live)
+    # A supervisor status word, not an id.
+    return _STATE_DOTS.get(state) or ("y", state.replace("_", " ").capitalize())  # id-ok
 
 
 def _live_fields(record, live, job):
