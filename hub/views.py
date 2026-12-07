@@ -101,14 +101,14 @@ def run_action(request, plugin):
     """Runs a status button: form fields ``row`` ("" for tile-wide) and ``action``."""
     mode = resolve_mode(request)
     row, action = request.POST.get("row", ""), request.POST.get("action", "")
-    try:
-        message = status.run_action(plugin, row, action, mode)
-    except status.ActionNotFound:
-        return JsonResponse({"ok": False, "error": "That isn't available any more"}, status=404)
-    except Exception:
-        logger.exception("Action %s/%s/%s failed", plugin, row, action)
-        return JsonResponse({"ok": False, "error": "That didn't work, please try again"}, status=502)
-    return JsonResponse({"ok": True, "message": message or ""})
+    result = status.run_tile_action(plugin, row, action, mode)
+    # Every outcome carries the revision the page waits for (#542).
+    body = {"ok": result.ok, "rev": status.rev_value(result.rev)}
+    if result.ok:
+        body["message"] = result.message
+    else:
+        body["error"] = result.error
+    return JsonResponse(body, status=result.http_status)
 
 
 @never_cache

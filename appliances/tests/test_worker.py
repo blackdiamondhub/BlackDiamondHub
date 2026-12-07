@@ -267,6 +267,64 @@ class RunnerTests(TestCase):
         self.assertEqual(first["source"], ap.ESPHOME)
         self.assertTrue(first["role_seen"]["upper_temp"]["ok"])
 
+    def test_a_restart_with_stored_readings_stays_judged_and_sends_nothing(self):
+        # The #463 trap, for "No readings yet": a restart's first status save comes before the board's first
+        # states, and the rules run on every save. The stored readings still count, so the verdict never
+        # drops to unknown and nothing is pushed.
+        from appliances import apply
+        from appliances.models import Delivery, Incident
+
+        from .base import GOOD_VALUES
+
+        heater = self.mapping.appliance
+        start = time.time()
+        self.now[0] = start
+        m = self.mapping
+        m.approved_at = timezone.now() - timedelta(days=5)
+        m.alive_at = start - 40
+        m.role_seen = {"upper_temp": {"at": start - 60, "ok": True}, "alarm": {"at": start - 60, "ok": True}}
+        m.save()
+        apply.apply(heater, ap.Decoded(values=GOOD_VALUES), "esphome", evaluate=False)
+        self.assertEqual(rules.evaluate(heater), ap.GOOD)
+        events = []  # the worker calls these from threads; the rules run here, in order, on the main thread
+
+        def write(status, evaluate):
+            self.statuses.append(status)
+            events.append(("status", status))
+
+        def decode_apply(snap, source):
+            self.decoded.append((source, snap))
+            events.append(("decode", snap))
+
+        runner = self.runner(False, write_status=write)
+        runner._decode_apply = decode_apply
+
+        async def go():
+            task = asyncio.ensure_future(runner.main())
+            await self.until(lambda: self.clients and self.clients[0].on_state)
+            await asyncio.sleep(0.1)
+            self.clients[0].on_state(State(1, 120.0))
+            self.clients[0].on_state(State(2, "OK"))
+            await self.until(lambda: self.decoded)
+            runner.stop()
+            await asyncio.wait_for(task, 2)
+
+        with mock.patch.object(worker, "HEARTBEAT", 5):
+            asyncio.run(go())
+        self.assertEqual(events[0][0], "status")  # the restart's first save comes before any new reading
+        seen = []
+        for kind, status in events:
+            if kind == "status":
+                for k, v in status.items():
+                    if v is not None or k == "source_down_since":
+                        setattr(m, k, v)
+                m.save()
+            seen.append((rules.evaluate(heater), type(heater).objects.get(pk=heater.pk).headline))
+        self.assertEqual({v for v, _h in seen}, {ap.GOOD}, seen)
+        self.assertNotIn(rules.NO_READINGS, {h for _v, h in seen})
+        self.assertFalse(Incident.objects.exists())
+        self.assertFalse(Delivery.objects.exists())
+
     def test_a_stalled_stream_is_dropped_and_counts_as_down_since_its_last_message(self):
         fail = [False]
         runner = self.runner(fail)

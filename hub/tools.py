@@ -502,6 +502,8 @@ def catalog(mode, timeout=LIST_TIMEOUT, session=None):
         buttons = [("", None, a) for a in current.get("actions", ())]
         buttons += [(r["id"], r, a) for r in current.get("rows", ()) for a in r.get("actions", ())]
         for row_id, row, action in buttons:
+            if action.get("disabled"):
+                continue  # not available now: not a tool either
             where = f"{labels[spec.id]}, {row['title']}" if row else labels[spec.id]
             _add(out, _entry(tool_name(spec.id, "action", row_id, action["id"]), action["label"][:60] or action["id"],
                              f"{where}: press the \"{action['label']}\" button."[:300],

@@ -484,7 +484,7 @@ class ViewTests(TestCase):
             data[s["start_key"]] = s["start"]
             data[f"source_{s['id']}"] = s["source"]
             data.update({slot["key"]: slot["value"] for slot in s["slots"]})
-        data.update(idle_minutes="10", burn_in="on", restart_frozen="on", winter_on_lifts="on", rotate_seconds="45", saver_pick="", tab="fall",
+        data.update(idle_minutes="10", burn_in="on", winter_on_lifts="on", rotate_seconds="45", saver_pick="", tab="fall",
                     night="on", night_from="23:00", night_until="06:00", chime_volume="70",
                     home_bg="mountains", home_tiles="solid", home_dim="45")
         data.update(overrides)
@@ -516,19 +516,32 @@ class ViewTests(TestCase):
         self.assertEqual(response.status_code, 400)
 
     def test_restart_frozen_screens(self):
-        """The opt-out for the kiosk's stall restart (bdh-display 1.19), under Burn-in protection."""
-        self.assertIs(options.value("restart_frozen"), True)
+        """The kiosk's stall restart (bdh-display 1.19+), under Burn-in protection. Off unless an
+        admin turns it on: a site enables it only once its screen is known to come back after one."""
+        self.assertIs(options.BY_KEY["restart_frozen"].default, False)  # pinned: never on by default
+        self.assertIs(options.value("restart_frozen"), False)
         self.client.force_login(self.staff)
         html = self.client.get(reverse("display_settings")).content.decode()
-        self.assertIn("<b>Restart frozen screens</b><small>If a wall screen stops responding for 30 seconds, "
-                      "it restarts itself (at most 3 times an hour)</small>", html)
+        self.assertNotRegex(html, r'id="dsp-restart-frozen" name="restart_frozen" checked')
+        self.assertIn("<b>Restart frozen screens</b><small>When a wall screen stops responding for 30 seconds, "
+                      "it restarts itself, at most 3 times an hour. Changes reach each screen within about "
+                      "30 seconds.</small>", html)
         self.assertLess(html.index('id="dsp-burn"'), html.index('id="dsp-restart-frozen"'))
         self.assertLess(html.index('id="dsp-restart-frozen"'), html.index('id="dsp-night"'))
-        data = self.form()
-        del data["restart_frozen"]
-        self.client.post(reverse("display_settings"), data)
+        self.client.post(reverse("display_settings"), self.form(restart_frozen="on"))
+        self.assertIs(store.saved("display")["restart_frozen"], True)
+        self.assertIs(options.value("restart_frozen"), True)
+        self.client.post(reverse("display_settings"), self.form())
         self.assertIs(store.saved("display")["restart_frozen"], False)
         self.assertIs(options.value("restart_frozen"), False)
+
+    def test_restart_frozen_text_has_one_source(self):
+        """The row renders the Setting's own label and help, so the page and MCP/API can't drift."""
+        self.client.force_login(self.staff)
+        with mock.patch.dict(options.BY_KEY, {"restart_frozen": options.BY_KEY["restart_frozen"].__class__(
+                "restart_frozen", "Label probe", options.BOOL, False, "Help probe")}):
+            html = self.client.get(reverse("display_settings")).content.decode()
+        self.assertIn("<b>Label probe</b><small>Help probe</small>", html)
 
     def test_night_times(self):
         response = self.client.post(reverse("display_settings"), self.form(night_from="25:00"))

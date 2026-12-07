@@ -700,7 +700,9 @@ class StatusActionApiTests(TestCase):
 
     def test_runs_row_and_tile_actions(self):
         response = self.client.post("/hub/api/action/music/", {"row": "kitchen", "action": "next"})
-        self.assertEqual(response.json(), {"ok": True, "message": "Paused"})
+        body = response.json()
+        self.assertEqual(set(body["rev"]), {"epoch", "n"})
+        self.assertEqual({k: body[k] for k in ("ok", "message")}, {"ok": True, "message": "Paused"})
         self.client.post("/hub/api/action/music/", {"row": "", "action": "pause_all"})
         self.assertEqual(HOOK_STATE["acted"],
                          [("kitchen", "next", GUEST), ("", "pause_all", GUEST)])
