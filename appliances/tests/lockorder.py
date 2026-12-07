@@ -5,9 +5,10 @@ mapping → incident → delivery, several rows of one table in pk order.
 every test the hub's test runner runs (``hub.test_runner``): a path that takes rows out of order fails
 the test that ran it, wherever that test lives."""
 import itertools
+import os
 import re
 import threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from unittest import mock
 
 from django.db import connection, transaction
@@ -43,6 +44,13 @@ CHILDREN = {"appliances_mapping", "appliances_incident", "appliances_delivery"}
 TOP = [t for t in ORDER if t not in CHILDREN]
 
 
+def _raw_cursor(context):
+    """The backend's own cursor, past the execute wrappers (so this recorder isn't re-entered), still
+    taking ``%s`` params on every backend. Closed with ``closing``: sqlite3's cursor is no context
+    manager (#543)."""
+    return closing(context["connection"].create_cursor())
+
+
 def _set_param(set_clause, column):
     """The index (among the SET clause's params) of ``"column" = %s``, or None."""
     m = re.search(rf'"{column}" = %s', set_clause)
@@ -69,7 +77,7 @@ class LockRecorder:
         by the database's own transaction id: a decorator's Atomic object is reused across calls."""
         if not context["connection"].atomic_blocks:
             return None
-        with context["connection"].connection.cursor() as raw:
+        with _raw_cursor(context) as raw:
             raw.execute("SELECT txid_current()")
             return (self.op, raw.fetchone()[0])
 
@@ -110,7 +118,7 @@ class LockRecorder:
             if i is None or params[i] is None:
                 continue  # not set, or set to NULL: no lock on a parent
             if by_pk:  # unchanged keys aren't checked again
-                with context["connection"].connection.cursor() as raw:
+                with _raw_cursor(context) as raw:
                     raw.execute(f'SELECT "{col}" FROM "{table}" WHERE id = %s', [params[-1]])
                     row = raw.fetchone()
                 if row is not None and row[0] == params[i]:
@@ -141,7 +149,7 @@ class LockRecorder:
             if m and m.group(1) in ORDER:
                 # The database's own transaction id: a decorator's Atomic object is reused across calls.
                 table = m.group(1)
-                with context["connection"].connection.cursor() as raw:
+                with _raw_cursor(context) as raw:
                     # The rows it locked (already ours, so this can't wait), in the order it locked them.
                     # Its pks, whatever it selects (.exists() selects a constant, values_list() a column).
                     head = re.match(r'^\s*SELECT .*? FROM ', sql, re.S).group(0)
@@ -222,12 +230,26 @@ class SuiteRecorder(LockRecorder):
         self.op = "suite"
         self.pause = 0
         self.mutex = threading.Lock()
+        # Per thread: the connections Django is flushing in it right now (_skip_sqlite_flush).
+        self._flushing = threading.local()
 
     def paused(self):
         return self.pause > 0
 
+    @contextmanager
+    def flushing(self, conn):
+        """Ignore ``conn``'s statements in this thread meanwhile (Django's own flush, #543)."""
+        conns = self._flushing.__dict__.setdefault("conns", [])
+        conns.append(conn)
+        try:
+            yield
+        finally:
+            conns.remove(conn)
+
     def _key(self, context):
         conn = context["connection"]
+        if any(c is conn for c in getattr(self._flushing, "conns", ())):
+            return None
         blocks = conn.atomic_blocks
         if len(blocks) <= _testcase_blocks(blocks):
             return None
@@ -282,9 +304,38 @@ def install():
 
     enter._lockorder = True
     transaction.Atomic.__enter__ = enter
+    if os.environ.get("BDH_LOCKORDER_RECORD_SQLITE_FLUSH") != "1":  # "1": test_lockorder_suite's control
+        _skip_sqlite_flush()
     connection_created.connect(_created, weak=False, dispatch_uid="appliances.lockorder")
     for conn in connections.all(initialized_only=True):
         _install_on(conn)
+
+
+def _skip_sqlite_flush():
+    """Don't record the statements of Django's own SQLite flush (``execute_sql_flush``): a
+    ``DELETE FROM`` per table, in set order, in one transaction. ``TransactionTestCase`` flushes in
+    ``_post_teardown``, after the test's cleanups, so a recorded flush was blamed on the next test,
+    whatever that test did (#543). Only that call's SQL on that connection in that thread is skipped:
+    what runs around it (``post_migrate`` handlers, fixture loading), other threads and other
+    connections are still recorded. Other backends are untouched (Postgres flushes with one
+    ``TRUNCATE``, which is never recorded) and nothing is patched unless a database is SQLite."""
+    from django.conf import settings
+
+    if not any(db["ENGINE"] == "django.db.backends.sqlite3" for db in settings.DATABASES.values()):
+        return
+    from django.db.backends.sqlite3.base import DatabaseWrapper  # (operations alone is a circular import)
+
+    DatabaseOperations = DatabaseWrapper.ops_class
+    real = DatabaseOperations.execute_sql_flush
+    if getattr(real, "_lockorder", False):
+        return
+
+    def execute_sql_flush(self, sql_list):
+        with SUITE.flushing(self.connection):
+            return real(self, sql_list)
+
+    execute_sql_flush._lockorder = True
+    DatabaseOperations.execute_sql_flush = execute_sql_flush
 
 
 def _created(sender, connection, **kwargs):
