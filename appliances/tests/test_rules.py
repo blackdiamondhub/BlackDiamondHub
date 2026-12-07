@@ -292,7 +292,8 @@ class PhoneDeliverTests(TestCase):
 # For each kind: every sensor that isn't a reading, set as decoders send them with no reading in hand (a
 # computed link flag, a setting, an "unknown" default, an empty code list), and a few real readings.
 KINDS = {
-    "water_heater/1": {"not_readings": {"online": False, "mode": "eco", "setpoint": 52.0, "alarm_codes": []},
+    "water_heater/1": {"not_readings": {"online": False, "mode": "eco", "setpoint": 52.0, "alarm_codes": [],
+                                        "mode_setting": "eco", "vacation_on": False},
                        "readings": {"online": True, "hot_water_pct": 80, "upper_tank_temp": 51.0}},
     "heat_pump/1": {"not_readings": {"online": False, "working_mode": "heating", "operation": "unknown",
                                      "setpoint": 45.0, "cop_source": "measured", "defrost_on": False,

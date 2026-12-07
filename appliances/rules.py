@@ -183,7 +183,10 @@ READINGS = {
 #: and code lists (an empty list when no fault input arrived). For lights/1 and pet_feeder/1 that is only
 #: ``online``: a connector reports online=False when the vendor can't be read, with nothing read from the device.
 NOT_READINGS = {
-    "water_heater/1": frozenset({"online", "mode", "setpoint", "alarm_codes"}),
+    # mode_setting (the mode someone picked, which a decoder reports whatever the tank is doing) and
+    # vacation_on (whether someone set vacation) are settings, like mode and setpoint: a change to either
+    # is a choice, never the tank reporting in.
+    "water_heater/1": frozenset({"online", "mode", "setpoint", "alarm_codes", "mode_setting", "vacation_on"}),
     "heat_pump/1": frozenset({"online", "working_mode", "operation", "setpoint", "cop_source", "defrost_on",
                               "fault_codes"}),
     "lights/1": frozenset({"online"}),
