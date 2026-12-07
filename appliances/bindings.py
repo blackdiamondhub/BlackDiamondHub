@@ -288,13 +288,21 @@ def verified(install):
 def trusted_publisher(install):
     """``install``'s publisher when the hub can vouch for it, else "": recorded at admission from the
     catalog, and the manifest verified against the very image that admission named."""
+    if install is None or not install.publisher:
+        return ""
+    return install.publisher if admitted_build(install) else ""
+
+
+def admitted_build(install):
+    """Whether ``install`` is a container whose manifest was verified against the very image admission
+    named (whoever publishes it)."""
     from broker.services import _same_build
 
-    if install is None or not install.publisher or not install.is_container:
-        return ""
+    if install is None or not install.is_container:
+        return False
     if not install.manifest_image or not install.admitted_image:
-        return ""
-    return install.publisher if _same_build(install.manifest_image, install.admitted_image) else ""
+        return False
+    return bool(_same_build(install.manifest_image, install.admitted_image))
 
 
 def serves(install, type_id):
@@ -1227,7 +1235,7 @@ def check():
 
 
 __all__ = ["ACTIVE", "BindError", "KeyTaken", "Stale", "Ticket", "active", "active_for", "admit_due", "admit_running",
-           "admitted", "bind", "bound_to", "candidates", "capture", "check", "check_key", "connector_of",
+           "admitted", "admitted_build", "bind", "bound_to", "candidates", "capture", "check", "check_key", "connector_of",
            "create_appliance", "current_pin", "end", "mapping_stamp", "Pin", "pinned_mapping_spec", "pinned_spec", "reconcile", "reconnect_after_install",
            "live", "reconnect_due", "stage_image", "still", "ticket", "trusted_publisher", "unbind_all", "uninstall_snapshot",
            "uninstall_token", "PENDING", "CANCELLED"]

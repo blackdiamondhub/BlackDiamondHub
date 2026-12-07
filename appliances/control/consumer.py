@@ -208,12 +208,16 @@ def _consumer_ok(row, install):
 def _caller_ok(row, generation):
     """r1 H3: under the caller's install lock, the caller may submit a command now: it signed with its
     CURRENT generation's token (not the previous one a pending rotation still accepts) and that generation
-    was minted for the build admitted for it now. Who publishes the caller doesn't matter: the admin's
-    Control appliances grant is the gate (a third-party caller is only marked on the permission row)."""
+    was minted for the build admitted for it now. While a rotation is pending (``settings_pending``) not
+    even the current generation may command: the app hasn't confirmed it runs with that token yet (r2).
+    Who publishes the caller doesn't matter: the admin's Control appliances grant is the gate (a
+    third-party caller is only marked on the permission row)."""
     from broker import tokens
     from broker.models import AppInstall
 
     if row is None or not row["enabled"] or not generation or generation != row["generation"]:
+        return False
+    if row["settings_pending"]:
         return False
     obj = AppInstall.objects.filter(pk=row["pk"]).first()
     return obj is not None and tokens.minted_for(obj, generation)

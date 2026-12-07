@@ -51,8 +51,17 @@ def approval_state(appliance_pk, binding_pk=None, mapping=None):
     return "ok" if ok else "renew"
 
 
+def admitted_build(install):
+    """Whether ``install`` is a connector the hub may command through: a container whose verified manifest
+    came from the very build admitted for it. Any publisher."""
+    from ..bindings import admitted_build as _admitted
+
+    return _admitted(install)
+
+
 def first_party(install):
-    """Whether ``install`` is a connector the hub may command through (S12): its publisher verified."""
+    """Whether ``install`` comes from the verified first-party publisher: only the information-only
+    third-party marker on the permission rows reads it; it gates nothing."""
     from ..bindings import trusted_publisher
 
     return bool(install) and trusted_publisher(install) in tuple(getattr(settings, "FIRST_PARTY_PUBLISHERS", ()))
@@ -179,7 +188,9 @@ def failures(cmd, ctl, *, transport=INHUB, role=None, captured=True, now=None):
         if binding.pk != cmd.binding_id or (mapping is not None and mapping.version != cmd.mapping_version):
             out.append("connector_changed")
         install = AppInstall.objects.filter(pk=binding.install_id).first()
-        if not first_party(install):
+        # The target connector runs the build admitted for it (its publisher isn't checked: the admin's
+        # control approval and the caller's grant are the gates, r2 ruling).
+        if not admitted_build(install):
             out.append("not_admitted")
         if approval_state(cmd.appliance_id, binding.pk, mapping) != "ok":
             out.append("control_not_approved")

@@ -465,6 +465,18 @@ class ConsumerShotsTests(ConsumerRig, SeleniumTestCase):
         AppInstall.objects.filter(pk=app.pk).update(granted_permissions=[READ, HISTORY, CONTROL])
         self.shoot("P8-third-party-manage-on", manage, ".ap-3p", [*want, "Control appliances · Third-party app"])
 
+    def test_third_party_update_review(self):
+        """UX r2: the update review card of a third-party app whose update adds Control appliances."""
+        data = catalog_data(version("2.0.0", permissions=[READ, HISTORY, CONTROL], changelog="Water heater control"),
+                            version("1.2.0", permissions=[READ, HISTORY]), app_id="dash")
+        data["apps"]["dash"]["name"] = "Lodge Board"
+        self.quiet_settings(data)
+        self.consumer(perms=(READ, HISTORY), publisher="acme")
+        self.shoot("P10-third-party-update-review", reverse("hub_settings_app_manage", args=["dash"]),
+                   "#review .ap-3p", ["Water heater control", "Control appliances",
+                                      "Third-party app, not one of the hub's own."], widths=(1920, 390))
+        self.assertEqual(self.js("return document.querySelectorAll('#review .ap-3p').length"), 1)
+
     def test_first_party_has_no_marker(self):
         from django.conf import settings
 

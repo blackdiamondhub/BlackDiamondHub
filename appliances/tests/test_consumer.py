@@ -868,6 +868,42 @@ class CallerTests(ConsumerBase):
         self.assertEqual(resp.status_code, 200, resp.content)  # the old token still reads during the rotation
         self.assertNothingTaken(resp.json()["result"])
 
+    def test_an_admitted_third_party_target_with_approval_and_a_granted_caller_can_be_commanded(self):
+        """r2: the target connector's publisher isn't a gate either (its admitted build and approval are)."""
+        AppInstall.objects.filter(pk=self.install.pk).update(publisher="acme")
+        res = self.command()
+        self.assertEqual(res["state"], ACCEPTED, res)
+        self.dispatch(res)
+        self.assertEqual(self.cmd(res).state, DISPATCHED)
+        self.assertEqual(len(self.transport.writes), 1)
+
+    def test_the_current_token_cannot_command_while_its_rotation_is_pending(self):
+        """r2: a same-build update minted a new generation and the app hasn't confirmed it: even a ticket
+        and token of that CURRENT generation are refused at accept, nothing taken, nothing written."""
+        before = self.app.generation
+        rotate(self.app, pending=True)  # same build (tokens.build_of), rotation pending
+        # A same-build update that also swaps Home Assistant access: presenting the new token only marks
+        # it seen (tokens.confirm_token), the rotation stays pending until the swap settles.
+        AppInstall.objects.filter(pk=self.app.pk).update(pending_access={"generation": self.app.generation})
+        self.assertNotEqual(self.app.generation, before)
+        res = self.command()
+        row = AppInstall.objects.get(pk=self.app.pk)
+        self.assertTrue(row.settings_pending)  # still pending after the request signed with the new token
+        self.assertTrue(row.pending_access.get("seen"))
+        self.assertNothingTaken(res)
+        self.assertEqual(self.transport.writes, [])
+
+    def test_a_rotation_pending_before_the_final_check_refuses_with_zero_writes(self):
+        res = self.command()
+        self.assertEqual(res["state"], ACCEPTED, res)
+        # A same-build update that kept the generation (nothing minted) but waits on the app through
+        # settings_pending: the generation the command captured is still current, only the pending
+        # rotation stands between it and the send.
+        AppInstall.objects.filter(pk=self.app.pk).update(settings_pending=True,
+                                                         previous_generation=self.app.generation)
+        self.assertEqual(self.cmd(res).install_gen, AppInstall.objects.get(pk=self.app.pk).generation)
+        self.assertRefusedUnsent(res)
+
     def test_every_cli_change_after_accept_refuses_with_zero_writes(self):
         from django.core.management import call_command
 

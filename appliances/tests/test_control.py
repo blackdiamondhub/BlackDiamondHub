@@ -205,8 +205,23 @@ class PipelineTests(ControlBase):
         self.assertEqual(policy.approval_state(self.heater.pk), "renew")
         self.assertEqual(self.submit().reason, "control_not_approved")
 
-    def test_a_third_party_connector_is_not_admitted(self):
-        AppInstall.objects.filter(pk=self.install.pk).update(publisher="someoneelse")
+    def assertCommandsThrough(self, publisher):
+        """r2 ruling: the target's publisher isn't checked; its admitted build and the approval are."""
+        AppInstall.objects.filter(pk=self.install.pk).update(publisher=publisher)
+        cmd = self.submit()
+        self.assertEqual((cmd.state, cmd.reason), (ACCEPTED, ""))
+        self.assertEqual(self.send(cmd).outcome, SENT)
+        self.assertEqual(self.fresh(cmd).state, DISPATCHED)
+        self.assertEqual(len(self.transport.writes), 1)
+
+    def test_an_admitted_third_party_connector_can_be_commanded(self):
+        self.assertCommandsThrough("someoneelse")
+
+    def test_an_admitted_connector_with_no_publisher_can_be_commanded(self):
+        self.assertCommandsThrough("")
+
+    def test_a_connector_not_running_its_admitted_build_is_not_admitted(self):
+        AppInstall.objects.filter(pk=self.install.pk).update(admitted_image="ghcr.io/x/y@sha256:" + "e" * 64)
         self.assertEqual(self.submit().reason, "not_admitted")
 
     def test_authority_changed_between_accept_and_claim(self):
