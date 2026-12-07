@@ -749,7 +749,6 @@ class AuditTests(TestCase):
 
 # Ops bdh_sdk.testing.PERMISSION_RULES knows that this hub doesn't serve yet: the SDK ships first.
 SDK_AHEAD_OPS = {
-    "ha.targets": "Home Assistant targets: its hub op lands in its own hub PR",
     "appliances.register": "connector-side op (seam S4): the M5 hub PR serves it",
     "appliances.mine": "connector-side op (seam S4): the M5 hub PR serves it",
     "appliances.describe": "connector-side op (seam S4): the M5 hub PR serves it",
@@ -761,11 +760,9 @@ SDK_AHEAD_OPS = {
     "appliances.next_allowed": "consumer op (seam S6): the M3 hub PR serves it",
     "appliances.open_commands": "consumer op (seam S6): the M3 hub PR serves it",
 }
-# Ops this hub serves that the SDK fake leaves out on purpose.
-HUB_ONLY_OPS = {
-    "ha.ws_commands": "no longer available to apps from SDK 0.65.0b4 (it reached all of Home Assistant); "
-                      "the fake refuses it as unknown",
-}
+# Ops this hub serves that the SDK fake leaves out on purpose (none: ha.ws_commands, which reached all
+# of Home Assistant, is no longer an app op).
+HUB_ONLY_OPS = {}
 
 
 class GrantTests(TestCase):
