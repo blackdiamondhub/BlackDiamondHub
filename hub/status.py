@@ -10,6 +10,7 @@ after a while in another app doesn't wait on every hook.
 """
 import inspect
 import logging
+import math
 import re
 import secrets
 import threading
@@ -193,11 +194,31 @@ def _stepper_value(row, action_ids):
     return out
 
 
+def _clean_countdown(d, key):
+    """Drop ``<key>_tpl``/``ends_at`` unless they make a countdown the screen can tick."""
+    tpl, ends = d.get(f"{key}_tpl"), d.get("ends_at")
+    ok = (isinstance(tpl, str) and "{left}" in tpl and type(ends) in (int, float)
+          and math.isfinite(ends))
+    if not ok:
+        if f"{key}_tpl" in d or "ends_at" in d:
+            logger.warning("Ignoring invalid countdown on status %s", key)
+        d.pop(f"{key}_tpl", None)
+        d.pop("ends_at", None)
+
+
 def clean_remote_status(value):
-    """A container app's status dict with invalid rows, actions and steppers
-    left out (an invalid stepper drops only itself, never its row)."""
+    """A container app's status dict with invalid rows, actions, steppers and
+    countdowns left out (an invalid stepper drops only itself, never its row).
+    A status that isn't an object raises, so the hook counts as failed and the
+    tile keeps its last good status."""
+    if value is None:
+        return None
     if not isinstance(value, dict):
-        return value
+        logger.warning("Rejecting status that is %s, not an object", type(value).__name__)
+        raise TypeError(f"status is {type(value).__name__}")
+    if "text" in value and not isinstance(value["text"], str):
+        del value["text"]
+    _clean_countdown(value, "text")
     if "rows" in value:
         rows = []
         for row in value["rows"] if isinstance(value["rows"], list) else ():
@@ -210,6 +231,7 @@ def clean_remote_status(value):
                     del row[key]
             if not isinstance(row.get("title"), str):
                 row["title"] = ""
+            _clean_countdown(row, "detail")
             raw = row.get("actions")
             acts = [a for a in map(clean_action, raw if isinstance(raw, list) else ()) if a is not None]
             row["actions"] = acts
@@ -234,6 +256,9 @@ def clean_remote_status(value):
 
 def _status_value(result):
     if _converted(result):
+        if result.value is not None and not isinstance(result.value, dict):
+            logger.warning("Rejecting status that is %s, not an object", type(result.value).__name__)
+            raise TypeError(f"status is {type(result.value).__name__}")
         return result.value
     if result is None:
         return None

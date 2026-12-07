@@ -123,7 +123,7 @@ STEPS = {
         playing(LIVING, "Living room", "Re: Stacks · Bon Iver", "Max 60%", up_off=True),
         paused(DEN, "Den", "Paused · Skinny Love")]),
     # At the quiet-hours cap: + is off.
-    "music": status("1 playing", [playing(KITCHEN, "Kitchen + Dining", "Holocene · Bon Iver", "40%", up_off=True),
+    "music": status("1 playing", [playing(KITCHEN, "Kitchen + Dining", "Holocene · Bon Iver", "Max 40%", up_off=True),
                                   paused(DEN, "Den", "Paused")]),
     "radio": status("1 paused", [paused(DEN, "Den", "Paused · Skinny Love")]),
     "doors": status("2 playing", [playing(KITCHEN, "Kitchen", "Holocene", "35%")], actions=[PAUSE_ALL]),
@@ -311,6 +311,23 @@ class TileRowsTest(SeleniumTestCase):
                 self.assertEqual(tile["more"], f"+{len(rows) - drawn} more" if len(rows) > drawn else None, where)
         self.assertLessEqual(self.browser.execute_script(
             "return document.documentElement.scrollWidth - innerWidth;"), 0, size)
+        # UX: row titles end in an ellipsis (no fade mask, no marquee), and a
+        # disabled + (not just waiting) always sits next to "Max NN%".
+        odd = self.browser.execute_script("""
+            var out = [];
+            document.querySelectorAll('.hub-row-title').forEach(function (n) {
+                var cs = getComputedStyle(n);
+                if (cs.textOverflow !== 'ellipsis' || (cs.maskImage || 'none') !== 'none'
+                        || (cs.webkitMaskImage || 'none') !== 'none' || n.querySelector('.hub-mq'))
+                    out.push('title ' + n.textContent);
+            });
+            document.querySelectorAll('.hub-step:not(.is-pending)').forEach(function (st) {
+                var acts = st.querySelectorAll('.hub-act'), num = st.querySelector('.hub-step-num');
+                if (acts.length && acts[acts.length - 1].disabled && !/^Max /.test(num.textContent))
+                    out.push('bare ' + num.textContent);
+            });
+            return out;""")
+        self.assertEqual(odd, [], size)
         return audit
 
     def test_every_declared_row_action_is_drawn(self):
@@ -344,7 +361,13 @@ class TileRowsTest(SeleniumTestCase):
                     for plugin in ("speakers", "music"):
                         self.shot_tile(plugin, f"{size}-{plugin}")
         self.open("laptop-browser")
+        self.browser.execute_script("document.body.classList.remove('theme-night');")
+        self.shot("laptop-browser-1280x680")
         self.browser.execute_script("document.body.classList.add('theme-night');")
+        self.assertNotEqual(self.tile_paint(), self.browser.execute_script(
+            "document.body.classList.remove('theme-night'); var p = getComputedStyle(document.querySelector("
+            "'.hub-tile[data-plugin=\"speakers\"]')).backgroundColor; document.body.classList.add('theme-night');"
+            "return p;"))
         self.shot("laptop-browser-1280x680-night")
         self.open("wall")
         self.shot_tile("music", "wall-M-music")
@@ -438,11 +461,25 @@ class TileRowsTest(SeleniumTestCase):
         self.assertEqual(self.readout(), ["40%", False, [False, False]])
         self.shot_tile("speakers", "after-confirm")
 
+    def tile_paint(self, plugin="speakers"):
+        return self.browser.execute_script(
+            "var cs = getComputedStyle(document.querySelector('.hub-tile[data-plugin=\"' + arguments[0] + '\"]'));"
+            "return [cs.backgroundColor, cs.backgroundImage, cs.boxShadow];", plugin)
+
     def test_pending_readout_screenshot(self):
         self.fixture(STEP_TILES, STEPS)
         self.open("wall", shim=True)
         self.press("vol_up")
         self.assertEqual(self.readout()[:2], ["35%", True])
+        # Only the pressed control shows it's waiting: pointer on it, focused and
+        # disabled, the tile paints as before (no tint).
+        btn = self.browser.execute_script(
+            "var b = document.querySelector('.hub-tile[data-plugin=\"speakers\"] .hub-step .hub-act:last-child');"
+            "b.focus(); return b;")
+        ActionChains(self.browser).move_to_element(btn).perform()
+        time.sleep(0.4)  # past the tile's .15 s background transition
+        # Against an untouched row tile at the same moment (a poll may flip day/night).
+        self.assertEqual(self.tile_paint(), self.tile_paint("radio"))  # no disabled or focused buttons
         self.browser.execute_script("document.getAnimations().forEach(function (a) { a.pause(); a.currentTime = 0; });")
         self.shot_tile("speakers", "wall-L-pending")
 

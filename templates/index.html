@@ -151,7 +151,8 @@
         .hub-empty h1 { font-size: 24px; }
         .hub-empty p { font-size: 17px; }
     }
-    .hub-tile:hover, .hub-tile:focus-visible { color: var(--fg); background: var(--card2); }
+    /* Not while the pointer is on one of its row buttons: that press is the button's. */
+    .hub-tile:hover:not(:has(.hub-act:hover)), .hub-tile:focus-visible { color: var(--fg); background: var(--card2); }
     .hub-tile:active { transform: scale(.97); }
     /* The layout lives on the inner box so the container queries below,
        which can only style a container's descendants, can rearrange it. */
@@ -198,13 +199,9 @@
     .hub-tile:has(.hub-act:active) { transform: none; }
     /* A press on a row button is the button's, not the tile's: no tile tint. */
     .hub-tile.has-rows, .hub-act { -webkit-tap-highlight-color: transparent; }
-    body.tiles-solid .hub-tile.has-rows:has(.hub-act:hover), body.tiles-solid .hub-tile.has-rows:has(.hub-act:active),
-    body.tiles-solid .hub-tile.has-rows:has(.hub-act:focus),
-    body.tiles-solid .hub-tile.has-rows:has(.hub-act:disabled) { background: var(--card); }
     body.hub-home:not(.tiles-solid) .hub-tile.has-rows:has(.hub-act:hover),
     body.hub-home:not(.tiles-solid) .hub-tile.has-rows:has(.hub-act:active),
-    body.hub-home:not(.tiles-solid) .hub-tile.has-rows:has(.hub-act:focus),
-    body.hub-home:not(.tiles-solid) .hub-tile.has-rows:has(.hub-act:disabled) {
+    body.hub-home:not(.tiles-solid) .hub-tile.has-rows:has(.hub-act:focus) {
         box-shadow: inset 0 1px 0 rgba(255, 255, 255, .25), 0 8px 24px rgba(0, 0, 0, .25);
     }
     .hub-act:focus { outline: none; }
@@ -1170,8 +1167,7 @@ function textOf(node) {
                 var t = node.querySelector('.hub-row-title');
                 if (t && t.getAttribute('data-text') !== r.title) {
                     t.setAttribute('data-text', r.title);
-                    t.textContent = r.title;
-                    hubMarquee.redo(t);
+                    t.textContent = r.title;  // ends in an ellipsis; no marquee (UX)
                 }
                 var d = node.querySelector('.hub-row-detail');
                 if (d && r.detail_tpl) setCount(d, r.detail, r.detail_tpl, r.ends_at);
@@ -1265,7 +1261,7 @@ function textOf(node) {
             tile.classList.toggle('has-row-list', layout === 'm');
             if (layout === 'l') fitRows(box, rows.length);
             decorate(tile);
-            hubMarquee.add(box.querySelectorAll('.hub-row-title, .hub-row-detail'));
+            hubMarquee.add(box.querySelectorAll('.hub-row-detail'));
         }
 
         // Large tiles: drop rows from the end until the rest fit, and say how

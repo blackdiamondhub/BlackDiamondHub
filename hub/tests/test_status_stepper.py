@@ -42,6 +42,9 @@ NEXT = Action("next", "fa-solid fa-forward-step", "Next")
 
 def music_status(mode):
     STATE["status_calls"] = STATE.get("status_calls", 0) + 1
+    if "remote" in STATE:  # a container app's already-converted payload, via the broker's fix-up
+        from broker.remote import Converted, _fix_status
+        return Converted(_fix_status("music", json.loads(json.dumps(STATE["remote"]))))
     if "during_status" in STATE:
         STATE["during_status"]()
     nxt = NewAction("next", "fa-solid fa-forward-step", "Next", disabled=True) if STATE.get("next_off") else NEXT
@@ -232,6 +235,30 @@ class TileActionTests(TestCase):
         with patch("hub.tests.test_status_stepper.music_run", run):
             rev = self.post("next").json()["rev"]
         self.assertGreater(rev["n"], seen["during"])
+
+    def test_malformed_remote_status_on_the_homepage(self):
+        """A non-object status never breaks the homepage merge; a bad countdown
+        is dropped without losing the row's controls."""
+        good = {"text": "1 playing", "text_tpl": 5, "ends_at": "soon",
+                "rows": [{"id": "rincon_1_g2", "title": "Kitchen", "detail": "1:00", "detail_tpl": 7,
+                          "ends_at": 99.0, "actions": [{"id": "pause", "icon": "fa-solid fa-pause",
+                                                        "label": "Pause", "primary": True}]}]}
+        STATE["remote"] = good
+        data = self.client.get("/hub/api/status/").json()["status"]["music"]
+        self.assertNotIn("text_tpl", data)
+        self.assertNotIn("ends_at", data)
+        row = data["rows"][0]
+        self.assertNotIn("detail_tpl", row)
+        self.assertEqual(row["detail"], "1:00")
+        self.assertEqual([a["id"] for a in row["actions"]], ["pause"])
+        for bad in (["not", "an", "object"], "text", 7):
+            with self.subTest(bad=bad):
+                cache.clear()
+                STATE["remote"] = bad
+                with self.assertLogs("hub", level="WARNING"):
+                    response = self.client.get("/hub/api/status/")
+                self.assertEqual(response.status_code, 200)
+                self.assertIsInstance(response.json()["status"].get("music", {}), dict)
 
     def test_status_carries_the_revision_it_was_read_under(self):
         data = self.client.get("/hub/api/status/").json()["status"]["music"]
