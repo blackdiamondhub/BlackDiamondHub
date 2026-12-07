@@ -17,7 +17,7 @@ from django.utils import timezone
 from bdh_sdk import appliances as ap
 
 from appliances import bindings, connector, worker
-from appliances.control import common, gate, observe, pipeline, policy, rate, results
+from appliances.control import common, epoch, gate, observe, pipeline, policy, rate, results
 from appliances.control.common import (ACCEPTED, DISPATCHED, FAILED, NOT_SENT, OBSERVED, REFUSED, SENT,
                                        TIMED_OUT, UNCERTAIN)
 from appliances.control.transport import (InHubEsphome, NotSent, Sent, Transport, Translated,
@@ -355,6 +355,30 @@ class RequestIdTests(ControlBase):
         plain = results.to_dict(self.submit("mode", "eco"), self.heater)
         self.assertNotIn("replayed", plain)
         self.assertNotIn("request_id", plain)
+
+
+class EpochRowTests(ControlBase):
+    """S15: every appliance has its epoch row, or no command on it can pass (a missing row reads as
+    authority_changed)."""
+
+    def test_a_new_appliance_gets_its_epoch_row_when_it_is_made(self):
+        other = appliance(self.install, key="cellar", name="Cellar")
+        self.assertEqual(epoch.current(other.pk)[1], 0)
+        self.assertTrue(epoch.usable(epoch.current(other.pk)))
+
+    def test_one_an_older_image_made_gets_its_row_at_approval_then_commands_pass(self):
+        # A rollback: the previous image made this appliance, with no epoch row, and 0009 won't run again.
+        AuthEpoch.objects.filter(appliance=self.heater).delete()
+        ControlApproval.objects.all().delete()
+        self.assertEqual(self.submit("mode", "eco").reason, "authority_changed")
+        policy.approve(self.heater.pk, self.admin)
+        self.assertEqual(epoch.current(self.heater.pk)[1], 0)
+        self.assertEqual(self.submit("mode", "eco").state, ACCEPTED)
+
+    def test_approval_never_resets_an_existing_epoch(self):
+        epoch_before = epoch.current(self.heater.pk)[1]
+        policy.approve(self.heater.pk, self.admin)  # replaces the live approval: one bump, never a reset
+        self.assertEqual(epoch.current(self.heater.pk)[1], epoch_before + 1)
 
 
 class RateTests(ControlBase):

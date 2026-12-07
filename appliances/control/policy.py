@@ -83,6 +83,7 @@ def approve(appliance_pk, user, now=None):
         roles = command_roles(mapping.spec)
         if not roles:
             raise NotApprovable("its connector maps nothing it can command")
+        epoch.ensure(appliance_pk)  # one made by an older image (a rollback) has no epoch row yet
         if live_approval(appliance_pk) is not None:
             epoch.bump(appliance_pk)  # the appliance, then its epoch row, then the approval (lock order)
             ControlApproval.objects.filter(appliance_id=appliance_pk, revoked_at__isnull=True).update(

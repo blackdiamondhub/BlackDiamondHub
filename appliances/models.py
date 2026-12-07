@@ -281,9 +281,10 @@ class AuthEpoch(LockFirstDelete):
     the appliance. Shared with M5 (its ``appliances.preflight``); one row per appliance, created on
     first use."""
 
-    # PLACEHOLDER, shaped exactly as M5's (its hub PR owns this table and creates a row per appliance):
-    # deleted on rebase onto it. A missing row reads as authority_changed. No database FK (rollback
-    # rule, M5 plan §5): the previous image deletes appliances without knowing this table.
+    # Shaped as M5's plan has it (S15; M5's appliances.preflight reads it too). This PR makes it: 0009 seeds a
+    # row for each appliance there was, epoch.ensure() makes one with each new appliance and at approval.
+    # A missing row reads as authority_changed. No database FK (rollback rule, M5 plan §5): the previous
+    # image deletes appliances without knowing this table.
     objects = LockFirstQuerySet.as_manager()
     appliance = models.OneToOneField(Appliance, on_delete=models.CASCADE, primary_key=True, related_name="+",
                                      db_constraint=False)

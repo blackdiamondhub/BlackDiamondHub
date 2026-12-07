@@ -3,9 +3,9 @@
 - ``binding_gen`` is the pk of the appliance's active :class:`~appliances.models.Binding`. Every bind,
   rebind and unbind makes or ends a row, and pks are never reused, so it changes whenever the binding
   does.
-- ``auth_epoch`` is :class:`~appliances.models.AuthEpoch` (M5's table: one row per appliance, made with
-  the appliance). A missing row reads as ``authority_changed``: :func:`share` gives None for it, which
-  never equals a captured value.
+- ``auth_epoch`` is :class:`~appliances.models.AuthEpoch` (one row per appliance: 0009 seeds the ones
+  there were, :func:`ensure` makes it with each new one and again at approval). A missing row reads as
+  ``authority_changed``: :func:`share` gives None for it, which never equals a captured value.
 
 Lock order: the appliance row, then its epoch row (``FOR SHARE`` to read it for a command, ``FOR
 UPDATE`` in pk order to bump it, F() increment), then its binding. A bump waiting for a command's share
@@ -46,6 +46,14 @@ def current(appliance_pk):
 def usable(pair):
     """Whether a captured pair can authorise anything (a binding and an epoch row)."""
     return pair[0] is not None and pair[1] is not MISSING
+
+
+def ensure(appliance_pk):
+    """In a transaction, under the appliance's lock (or in the transaction that made it): give the
+    appliance its epoch row if it has none. :func:`~appliances.bindings.create_appliance` calls it, and so
+    does :func:`~appliances.control.policy.approve`, which every command needs first, so an appliance an
+    older image made during a rollback gets its row before it can be commanded."""
+    AuthEpoch.objects.bulk_create([AuthEpoch(appliance_id=appliance_pk)], ignore_conflicts=True)
 
 
 def bump(*appliance_pks):
