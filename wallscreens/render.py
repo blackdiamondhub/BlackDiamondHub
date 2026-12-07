@@ -10,7 +10,9 @@ kiosk app reports natively, from its own thread, and signs every sample.
   ephemeral one, and each side derives the key with HKDF-SHA256 bound to the
   screen id and both public keys (:func:`derive`). The key itself never
   crosses the wire. The hub keeps it encrypted with the vault, first one only.
-  An active man-in-the-middle during that first exchange is out of scope.
+  An active man-in-the-middle during that first exchange is out of scope. The
+  public exchange is kept, so a retry with the same kiosk public key (its reply
+  was lost) gets the same hub public key; a different one gets 409.
 - **Request.** ``Authorization: BDH-Render <public_id>:<hex>``, an HMAC-SHA256
   over the method, path, body hash, boot id, sequence and timestamp
   (:func:`request_mac`). No bearer token; a missing or bad signature is refused.
@@ -18,10 +20,14 @@ kiosk app reports natively, from its own thread, and signs every sample.
   :class:`RenderState`: the sequence must rise within a boot, a new boot retires
   the old one for good, and (screen, boot, seq) is unique. The newest sample is
   the one the state points to.
-- **Freshness.** The device clock must be within 30 s of the hub's.
-  ``observed_at`` is the earlier of hub receipt and the device's send time,
-  less the kiosk's own monotonic ``age_ms``. A sample more than 10 s in transit
-  is kept but not ``eligible`` to count toward an action.
+- **Freshness.** Never from the device clock (it is only checked to be within
+  30 s, as a replay window, and signed). Every signed reply carries a fresh
+  ``hub_nonce``; the next sample echoes it, and is dated
+  ``observed_at = nonce issued_at - age_ms`` (the kiosk measured before it sent,
+  and sent after the hub issued the nonce, so this is never newer than the
+  truth). A sample with no nonce, an unknown one, or whose ``observed_at`` was
+  over 90 s old on arrival (so also any nonce over 90 s old) is kept but not
+  ``eligible`` to count toward an action.
 
 Nothing in the page heartbeat path reads or writes these rows.
 """
@@ -32,8 +38,8 @@ import hmac
 import json
 import logging
 import re
+import secrets
 from datetime import datetime, timedelta
-from datetime import timezone as dt_timezone
 
 from django.db import IntegrityError, transaction
 from django.db.models import F, Q
@@ -51,8 +57,11 @@ KEY_BYTES = 32
 POINT_BYTES = 65  # uncompressed P-256 public key
 HKDF_SALT = b"BDH-Render-1"
 HKDF_INFO = b"BDH-Render-1 key\n"
-TS_SKEW_S = 30  # device clock vs hub, either way
-MAX_TRANSIT_S = 10  # hub receipt minus device send time; more and the sample can't count toward an action
+TS_SKEW_S = 30  # device clock vs hub, either way: a replay window only, never freshness
+NONCE_KEEP = 4  # hub nonces remembered per screen
+FRESH_S = 90  # a sample whose observed_at was older than this on arrival can't count toward an action
+# observed_at = issued - age <= issued, so FRESH_S also caps the nonce's own age at 90 s (the ruling's
+# 120 s limit, made stricter rather than kept as a second, never-binding check).
 MAX_AGE_MS = 60_000
 MAX_FAULT_LINES = 1000
 KEEP = 40
@@ -64,6 +73,7 @@ _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 _SIG = re.compile(r"[0-9a-f]{64}")
 _ID = re.compile(r"[0-9a-f]{1,32}")
 _B64URL = re.compile(r"[A-Za-z0-9_-]+")
+_NONCE = re.compile(r"[A-Za-z0-9_-]{22}")  # token_urlsafe(16)
 
 
 class Refused(Exception):
@@ -104,11 +114,16 @@ def _kinds(v):
             and len(set(v)) == len(v))
 
 
+def _nonce_or_null(v):
+    return v is None or (type(v) is str and _NONCE.fullmatch(v) is not None)
+
+
 SCHEMA = {
     "v": lambda v: type(v) is int and v == VERSION,
     "boot_id": _boot,
     "seq": _int(1, 2**62),
     "ts": _int(0, 2**40),
+    "hub_nonce": _nonce_or_null,
     "age_ms": _int(0, MAX_AGE_MS),
     "uptime_s": _int(0, 2**40),
     "screen_on": _bool_or_null,
@@ -205,7 +220,9 @@ def agree_key(screen, value, private=None):
     public key (unpadded base64url) for the reply. ``value``: the kiosk's public key.
 
     Only public keys cross the wire. An active man-in-the-middle on the LAN during this first
-    exchange is out of scope (trust on first use; plan section 1).
+    exchange is out of scope (trust on first use; plan section 1). The exchange is idempotent for
+    the same kiosk public key: if the reply was lost, the retry gets the same hub public key (so
+    the kiosk derives the same key); a different kiosk public key gets 409 ``key_set``.
     """
     from cryptography.hazmat.primitives.asymmetric import ec
 
@@ -214,8 +231,19 @@ def agree_key(screen, value, private=None):
     kiosk = _point(value)
     if kiosk is None:
         raise Refused(400, "bad_key", screen)
-    if RenderKey.objects.filter(screen=screen).exists():
+    kiosk_b64 = _b64(kiosk[0])  # canonical form
+
+    def again():
+        row = RenderKey.objects.filter(screen=screen).first()
+        if row is None:
+            return None
+        if row.kiosk_pub and hmac.compare_digest(row.kiosk_pub, kiosk_b64):
+            return row.hub_pub
         raise Refused(409, "key_set", screen)
+
+    stored = again()
+    if stored is not None:
+        return stored
     private = private or ec.generate_private_key(ec.SECP256R1())
     hub_pub = public_bytes(private)
     key = derive(private, kiosk[1], screen.public_id, kiosk[0], hub_pub)
@@ -225,10 +253,15 @@ def agree_key(screen, value, private=None):
         raise Refused(503, "no_vault", screen) from None
     try:
         with transaction.atomic():
-            RenderKey.objects.create(screen=screen, key_id=kid, nonce=nonce, ciphertext=ciphertext)
+            RenderKey.objects.create(screen=screen, key_id=kid, nonce=nonce, ciphertext=ciphertext,
+                                     kiosk_pub=kiosk_b64, hub_pub=_b64(hub_pub))
             RenderState.objects.get_or_create(screen=screen)
     except IntegrityError:
-        raise Refused(409, "key_set", screen) from None
+        # A concurrent agreement won: same kiosk key gets its answer, another gets 409.
+        stored = again()
+        if stored is None:
+            raise Refused(409, "key_set", screen) from None
+        return stored
     return _b64(hub_pub)
 
 
@@ -257,7 +290,8 @@ def _auth(header):
 
 @sensitive_variables("key")
 def accept(request, now=None):
-    """Check and store one sample. Returns ``(screen, sample, key)``; raises :class:`Refused`."""
+    """Check and store one sample. Returns ``(screen, sample, key, hub_nonce)``, where
+    ``hub_nonce`` is the fresh nonce for the signed reply; raises :class:`Refused`."""
     body = request.body or b""
     if len(body) > MAX_BODY:
         raise Refused(413, "too_big")
@@ -299,21 +333,39 @@ def accept(request, now=None):
                     state.retired = (list(state.retired) + [state.boot_id])[-RETIRED_KEEP:]
                 state.boot_id = boot
             state.last_seq = seq
-            state.save()
             # Receipt time is taken under the lock, so it never runs backwards against the state.
             received = now or timezone.now()
-            sent = datetime.fromtimestamp(data["ts"], dt_timezone.utc)
+            issued = _issued(state, data["hub_nonce"])
+            age = timedelta(milliseconds=data["age_ms"])
+            if issued is None:
+                observed, eligible = received - age, False
+            else:
+                observed = issued - age
+                eligible = (received - observed).total_seconds() <= FRESH_S
+            hub_nonce = secrets.token_urlsafe(16)
+            # Dated at receipt (before the reply goes out), so observed_at from it stays conservative.
+            state.nonces = (list(state.nonces) + [[hub_nonce, received.isoformat()]])[-NONCE_KEEP:]
+            state.save()
             sample = RenderSample.objects.create(
                 screen=screen, boot_id=boot, seq=seq, received_at=received,
-                observed_at=min(received, sent) - timedelta(milliseconds=data["age_ms"]),
-                eligible=(received - sent).total_seconds() <= MAX_TRANSIT_S, data=data)
+                observed_at=observed, eligible=eligible, data=data)
             old = list(RenderSample.objects.filter(screen=screen).order_by("-pk")
                        .values_list("pk", flat=True)[KEEP:])
             if old:
                 RenderSample.objects.filter(pk__in=old).delete()
     except IntegrityError:
         raise Refused(409, "replay", screen) from None
-    return screen, sample, key
+    return screen, sample, key, hub_nonce
+
+
+def _issued(state, nonce):
+    """When the hub issued ``nonce`` to this screen, or None if it isn't one of the last few."""
+    if nonce is None:
+        return None
+    for value, at in state.nonces:
+        if hmac.compare_digest(value, nonce):
+            return datetime.fromisoformat(at)
+    return None
 
 
 def note_refused(refused, now=None):

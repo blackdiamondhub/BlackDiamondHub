@@ -41,13 +41,17 @@ class RenderKey(models.Model):
     """The screen's render telemetry key, agreed once by ECDH and never sent.
 
     Encrypted with the hub vault (bound to ``wallscreens|render:<public_id>``):
-    the hub needs the key itself to check the HMAC on each sample.
+    the hub needs the key itself to check the HMAC on each sample. The public
+    exchange (both public keys, unpadded base64url) is kept so a kiosk whose
+    reply was lost can retry with the same public key and get the same answer.
     """
 
     screen = models.OneToOneField(WallScreen, on_delete=models.CASCADE, related_name="render_key")
     key_id = models.CharField(max_length=32)
     nonce = models.BinaryField()
     ciphertext = models.BinaryField()
+    kiosk_pub = models.CharField(max_length=100)
+    hub_pub = models.CharField(max_length=100)
     created = models.DateTimeField(auto_now_add=True)
 
     def vault_aad(self):
@@ -61,14 +65,18 @@ class RenderState(models.Model):
     boot_id = models.CharField(max_length=36, blank=True)
     last_seq = models.BigIntegerField(default=0)
     retired = models.JSONField(default=list)  # earlier boot ids, newest last
+    # The hub nonces sent in the last few signed replies: [[nonce, issued_at ISO], ...], newest last.
+    nonces = models.JSONField(default=list)
 
 
 class RenderSample(models.Model):
     """One signed, accepted render sample (the newest few per screen are kept).
 
-    ``eligible`` is False when the sample spent too long in transit (hub receipt
-    minus the device's send time): it is kept for the record but can't count
-    toward an action. The newest sample is the one :class:`RenderState` points to.
+    ``observed_at`` is dated from the hub nonce the sample echoes, never the
+    device clock. ``eligible`` is False without a known, recent nonce or when
+    the sample was already too old on arrival: it is kept for the record but
+    can't count toward an action. The newest sample is the one
+    :class:`RenderState` points to.
     """
 
     screen = models.ForeignKey(WallScreen, on_delete=models.CASCADE, related_name="render_samples")

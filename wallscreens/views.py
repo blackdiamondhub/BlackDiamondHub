@@ -96,8 +96,10 @@ def device_enrol(request):
 def device_render_key(request):
     """The kiosk app's one-time key agreement for render telemetry, with the
     screen credential: its P-256 public key in, the hub's ephemeral public key
-    out. Only public keys cross the wire. The first key stays; another gets
-    409 until the screen is removed and set up again (see :mod:`wallscreens.render`)."""
+    out. Only public keys cross the wire. The first key stays: a retry with the
+    same kiosk public key (its reply was lost) gets the same hub public key;
+    another gets 409 until the screen is removed and set up again (see
+    :mod:`wallscreens.render`)."""
     screen = core.device_from_request(request)
     if screen is None:
         return _no_store(JsonResponse({"ok": False, "error": "unknown screen"}, status=401))
@@ -115,15 +117,16 @@ def device_render_key(request):
 @sensitive_variables("key")
 def device_render(request):
     """One signed render sample from the kiosk app. The reply carries the
-    "Restart frozen screens" setting, signed the same way."""
+    "Restart frozen screens" setting and a fresh ``hub_nonce`` for the next
+    sample to echo (freshness), signed the same way."""
     from display.options import value
 
     try:
-        _screen, sample, key = render.accept(request)
+        _screen, sample, key, hub_nonce = render.accept(request)
     except render.Refused as no:
         render.note_refused(no)
         return _no_store(JsonResponse({"ok": False, "error": no.reason}, status=no.status))
-    resp = JsonResponse({"restart_frozen": bool(value("restart_frozen"))})
+    resp = JsonResponse({"restart_frozen": bool(value("restart_frozen")), "hub_nonce": hub_nonce})
     resp["X-BDH-Sig"] = render.response_mac(key, sample.boot_id, sample.seq, resp.content)
     return _no_store(resp)
 

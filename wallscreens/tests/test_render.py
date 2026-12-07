@@ -6,7 +6,6 @@ import io
 import json
 import threading
 from datetime import datetime, timedelta
-from datetime import timezone as dt_timezone
 
 from cryptography.hazmat.primitives.asymmetric import ec
 from django.core.management import call_command
@@ -40,7 +39,8 @@ V_KEY = "ef154f6fdd1595b5820f783902a49066306e393db50373640b61b04f53a0f680"
 
 
 def sample(**over):
-    data = {"v": 1, "boot_id": BOOT, "seq": 1, "ts": int(timezone.now().timestamp()), "age_ms": 0,
+    data = {"v": 1, "boot_id": BOOT, "seq": 1, "ts": int(timezone.now().timestamp()), "hub_nonce": None,
+            "age_ms": 0,
             "uptime_s": 100, "screen_on": True, "visible": True, "frame_age_s": 3, "main_stall_s": 0,
             "fault_lines": 0, "fault_kinds": [], "fault_inherited": False, "log_ok": True, "log_lines": 12,
             "stall_kills": 0}
@@ -69,17 +69,20 @@ class Kiosk:
         self.private = ec.generate_private_key(ec.SECP256R1())
         self.pub = render.public_bytes(self.private)
         self.key = None
+        self.hub_pub = None
         self.client = Client(REMOTE_ADDR=wall.ip)
         self.transcript = []  # (request body, response body) of the key exchange, as a LAN capture sees it
 
-    def provision(self, pub=OWN):
+    def provision(self, pub=OWN, lose_reply=False):
+        """``lose_reply``: the hub commits, but the reply never reaches the kiosk."""
         body = json.dumps({"pub": b64(self.pub) if pub is OWN else pub})
         resp = self.wall.webview().post(KEY_PATH, data=body, content_type="application/json")
         self.transcript.append((body.encode(), resp.content))
-        if resp.status_code == 200 and pub is OWN:
+        if resp.status_code == 200 and pub is OWN and not lose_reply:
             hub_pub = unb64(resp.json()["pub"])
             peer = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), hub_pub)
             self.key = render.derive(self.private, peer, self.wall.id, self.pub, hub_pub)
+            self.hub_pub = hub_pub
         return resp
 
     def post(self, data, *, key=None, body=None, path=PATH, sig=None, public_id=None, auth=None, **extra):
@@ -138,6 +141,42 @@ class RenderKeyTests(TestCase):
         again = Kiosk(self.wall).provision()
         self.assertEqual((again.status_code, again.json()["error"]), (409, "key_set"))
         self.assertEqual(render._key(self.wall.screen), self.kiosk.key)
+
+    def test_a_lost_reply_is_retried_to_the_same_key(self):
+        """The hub commits the key, the reply is lost, the kiosk retries with the same public key:
+        it gets the same hub public key (200) and derives the same key. Another key still gets 409."""
+        first = self.kiosk.provision(lose_reply=True)
+        self.assertEqual(first.status_code, 200)
+        self.assertIsNone(self.kiosk.key)
+        stored = render._key(self.wall.screen)
+        retry = self.kiosk.provision()
+        self.assertEqual(retry.status_code, 200)
+        self.assertEqual(retry.json()["pub"], first.json()["pub"])
+        self.assertEqual(self.kiosk.key, stored)
+        self.assertEqual(render._key(self.wall.screen), stored)
+        self.assertEqual(RenderKey.objects.count(), 1)
+        # A third time is still the same answer, and the key works for a signed sample.
+        self.assertEqual(self.kiosk.provision().json()["pub"], first.json()["pub"])
+        self.assertEqual(self.kiosk.post(sample()).status_code, 200)
+        # Any other kiosk key, including a fresh pair on the same wall, gets 409 and changes nothing.
+        other = Kiosk(self.wall)
+        self.assertEqual((other.provision().status_code, other.key), (409, None))
+        self.assertEqual(render._key(self.wall.screen), stored)
+        row = RenderKey.objects.get()
+        self.assertEqual((row.kiosk_pub, row.hub_pub), (b64(self.kiosk.pub), first.json()["pub"]))
+
+    def test_the_retry_answer_is_the_stored_exchange_not_a_new_one(self):
+        """Derive on the hub side with a fixed private key and check the retry returns its public key."""
+        hub = ec.derive_private_key(V_HUB_D, ec.SECP256R1())
+        pub = render.agree_key(self.wall.screen, b64(self.kiosk.pub), private=hub)
+        self.assertEqual(unb64(pub).hex(), V_HUB_PUB)
+        # A different private key on the retry must not be used: the stored answer wins.
+        again = render.agree_key(self.wall.screen, b64(self.kiosk.pub),
+                                 private=ec.generate_private_key(ec.SECP256R1()))
+        self.assertEqual(again, pub)
+        with self.assertRaises(render.Refused) as no:
+            render.agree_key(self.wall.screen, b64(Kiosk(self.wall).pub))
+        self.assertEqual((no.exception.status, no.exception.reason), (409, "key_set"))
 
     def test_a_passive_capture_cannot_reproduce_the_key(self):
         self.kiosk.provision()
@@ -199,17 +238,27 @@ class RenderSampleTests(TestCase):
         return self.wall.screen.render_rejects, self.wall.screen.render_reject_reason
 
     def test_signed_sample_is_stored_and_the_reply_is_signed(self):
+        # The first sample has no hub nonce yet: stored, dated at receipt, not eligible.
         data = sample(age_ms=4000, fault_lines=2, fault_kinds=["gsl_proto"])
         resp = self.kiosk.post(data)
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.json(), {"restart_frozen": True})
+        self.assertEqual(set(resp.json()), {"restart_frozen", "hub_nonce"})
+        self.assertIs(resp.json()["restart_frozen"], True)
+        self.assertRegex(resp.json()["hub_nonce"], r"^[A-Za-z0-9_-]{22}$")
         self.assertEqual(resp["X-BDH-Sig"], render.response_mac(self.kiosk.key, BOOT, 1, resp.content))
         self.assertIn("no-store", resp["Cache-Control"])
         row = RenderSample.objects.get()
         self.assertEqual(row.data, data)
+        self.assertFalse(row.eligible)
+        self.assertEqual(row.observed_at, row.received_at - timedelta(milliseconds=4000))
+        # The next one echoes the nonce: eligible, dated from when the hub issued it.
+        issued = row.received_at
+        resp2 = self.kiosk.post(sample(seq=2, age_ms=4000, hub_nonce=resp.json()["hub_nonce"]))
+        self.assertEqual(resp2.status_code, 200)
+        self.assertNotEqual(resp2.json()["hub_nonce"], resp.json()["hub_nonce"])
+        row = RenderSample.objects.get(seq=2)
         self.assertTrue(row.eligible)
-        sent = datetime.fromtimestamp(data["ts"], dt_timezone.utc)
-        self.assertEqual(row.observed_at, min(row.received_at, sent) - timedelta(milliseconds=4000))
+        self.assertEqual(row.observed_at, issued - timedelta(milliseconds=4000))
         self.assertEqual(self.rejects(), (0, ""))
 
     def test_reply_carries_the_setting(self):
@@ -217,7 +266,7 @@ class RenderSampleTests(TestCase):
 
         with mock.patch("display.options.value", return_value=False):
             resp = self.kiosk.post(sample())
-        self.assertEqual(resp.json(), {"restart_frozen": False})
+        self.assertIs(resp.json()["restart_frozen"], False)
         self.assertEqual(resp["X-BDH-Sig"], render.response_mac(self.kiosk.key, BOOT, 1, resp.content))
 
     def test_missing_or_bad_signature_is_refused_with_no_fallback(self):
@@ -268,6 +317,12 @@ class RenderSampleTests(TestCase):
             {"fault_kinds": "egl_swap"},
             {"age_ms": 60001},
             {"boot_id": "not-a-uuid"},
+            {"hub_nonce": ""},
+            {"hub_nonce": 1},
+            {"hub_nonce": True},
+            {"hub_nonce": "a" * 21},
+            {"hub_nonce": "a" * 22 + "\n"},
+            {"hub_nonce": "a" * 21 + "="},
         ]
         for i, over in enumerate(bad):
             with self.subTest(over=over):
@@ -321,38 +376,102 @@ class RenderSampleTests(TestCase):
         self.assertEqual(self.kiosk.post(sample(seq=4, ts=now + 25)).status_code, 200)
 
     def test_a_delayed_fault_never_counts(self):
-        """A fault measured 110 s before the hub got it can't look fresh or count toward an action."""
+        """Freshness comes from the hub nonce, never the device clock: a sample that is old on
+        arrival can't count toward an action however the device clock is set."""
         start = timezone.now().replace(microsecond=0)
-        held = int(start.timestamp())
 
         def at(seconds):
             return start + timedelta(seconds=seconds)
 
-        # Sent right away but held 110 s in transit: outside the clock window, refused.
+        # Held 110 s in transit with an honest clock: outside the replay window, refused.
         with self.assertRaises(render.Refused) as no:
-            render.accept(self._request(sample(seq=1, ts=held, fault_lines=3, fault_kinds=["gsl_proto"])),
-                          now=at(110))
+            render.accept(self._request(sample(seq=1, ts=int(start.timestamp()), fault_lines=3,
+                                               fault_kinds=["gsl_proto"])), now=at(110))
         self.assertEqual(no.exception.reason, "clock")
-        # Measured 60 s before sending and held 29 s (89 s old in all): stored, dated by its real age,
-        # and not eligible. Held 50 s plus 60 s of age (110 s) is refused by the clock again.
-        render.accept(self._request(sample(seq=2, ts=held, age_ms=60_000, fault_lines=3,
-                                           fault_kinds=["gsl_proto"])), now=at(29))
-        row = RenderSample.objects.get(seq=2)
+
+        # The reviewer's case. The hub issues a nonce at T; the kiosk clock is 25 s ahead; it sends at
+        # T+30 a fault measured 60 s earlier (age 60 s); the send is held 35 s, so it arrives at T+65.
+        # Its ts (T+55 by its clock) is within the window. It is 95 s old on arrival: not eligible,
+        # and dated no later than the truth (T-30).
+        t = 1000
+        nonce = self._issue(at(t))
+        render.accept(self._request(sample(seq=10, ts=int(at(t + 30 + 25).timestamp()), age_ms=60_000,
+                                           hub_nonce=nonce, fault_lines=3, fault_kinds=["gsl_proto"])),
+                      now=at(t + 65))
+        row = RenderSample.objects.get(seq=10)
         self.assertFalse(row.eligible)
-        self.assertEqual(row.observed_at, datetime.fromtimestamp(held, dt_timezone.utc) - timedelta(seconds=60))
-        self.assertGreaterEqual((at(29) - row.observed_at).total_seconds(), 89)
-        with self.assertRaises(render.Refused):
-            render.accept(self._request(sample(seq=3, ts=held, age_ms=60_000)), now=at(50))
-        # A device clock running ahead can't make a sample look newer than its receipt.
-        render.accept(self._request(sample(seq=4, ts=held + 25)), now=at(1))
-        row = RenderSample.objects.get(seq=4)
+        self.assertLessEqual(row.observed_at, at(t - 30))
+        self.assertEqual(row.observed_at, at(t - 60))
+
+        # Mutation control: the same skewed clock and the same nonce chain, but sent promptly with a
+        # fresh measurement (age 5 s, 2 s in transit), is eligible. So the case above fails on its age.
+        t = 2000
+        nonce = self._issue(at(t))
+        render.accept(self._request(sample(seq=12, ts=int(at(t + 30 + 25).timestamp()), age_ms=5_000,
+                                           hub_nonce=nonce, fault_lines=3, fault_kinds=["gsl_proto"])),
+                      now=at(t + 32))
+        row = RenderSample.objects.get(seq=12)
         self.assertTrue(row.eligible)
-        self.assertEqual(row.observed_at, at(1))
-        # Exactly at the transit limit still counts; one second over doesn't.
-        render.accept(self._request(sample(seq=5, ts=held + 2)), now=at(2 + render.MAX_TRANSIT_S))
-        render.accept(self._request(sample(seq=6, ts=held + 3)), now=at(4 + render.MAX_TRANSIT_S))
-        self.assertEqual(dict(RenderSample.objects.filter(seq__in=[5, 6]).values_list("seq", "eligible")),
-                         {5: True, 6: False})
+        self.assertEqual(row.observed_at, at(t - 5))
+
+        # Without a nonce the same prompt sample is not eligible (the first after boot or provisioning).
+        t = 3000
+        self._issue(at(t))
+        render.accept(self._request(sample(seq=14, ts=int(at(t + 30).timestamp()), age_ms=5_000)),
+                      now=at(t + 32))
+        self.assertFalse(RenderSample.objects.get(seq=14).eligible)
+
+    def test_nonce_rules(self):
+        start = timezone.now().replace(microsecond=0)
+
+        def at(seconds):
+            return start + timedelta(seconds=seconds)
+
+        def send(seq, when, nonce, age_ms=0):
+            render.accept(self._request(sample(seq=seq, ts=int(at(when).timestamp()), age_ms=age_ms,
+                                               hub_nonce=nonce)), now=at(when))
+            return RenderSample.objects.get(seq=seq)
+
+        # Unknown nonce (well formed, never issued, or issued to another screen): not eligible.
+        nonce = self._issue(at(0))
+        self.assertFalse(send(2, 10, "A" * 22).eligible)
+        other = Wall(name="Hall")
+        other_kiosk = Kiosk(other)
+        other_kiosk.provision()
+        foreign = other_kiosk.post(sample()).json()["hub_nonce"]
+        self.assertFalse(send(3, 11, foreign).eligible)
+        # The age limit: 90 s from issue to receipt counts, 91 s doesn't (with age 0). So any nonce
+        # older than the ruling's 120 s can't count either.
+        nonce = self._issue(at(100), seq=4)
+        self.assertTrue(send(5, 190, nonce).eligible)
+        nonce = self._issue(at(200), seq=6)
+        self.assertFalse(send(7, 291, nonce).eligible)
+        nonce = self._issue(at(300), seq=8)
+        self.assertFalse(send(9, 300 + 121, nonce).eligible)
+        # age_ms counts toward the same limit: 60 s after issue plus 31 s of age is too old.
+        nonce = self._issue(at(500), seq=10)
+        self.assertFalse(send(11, 560, nonce, age_ms=31_000).eligible)
+        # The last few nonces stay valid (a lost reply), dated from their own, earlier, issue time.
+        old = self._issue(at(700), seq=12)
+        self._issue(at(710), seq=13)
+        row = send(14, 720, old)
+        self.assertTrue(row.eligible)
+        self.assertEqual(row.observed_at, at(700))
+        # Older than the last NONCE_KEEP is forgotten.
+        stale = self._issue(at(800), seq=15)
+        for i in range(render.NONCE_KEEP):
+            self._issue(at(801 + i), seq=16 + i)
+        self.assertFalse(send(30, 810, stale).eligible)
+
+    def _issue(self, when, seq=None):
+        """Accept a plain sample at ``when`` and return the hub nonce issued with it."""
+        state = RenderState.objects.get(screen=self.wall.screen)
+        seq = seq or state.last_seq + 1
+        render.accept(self._request(sample(seq=seq, ts=int(when.timestamp()))), now=when)
+        state.refresh_from_db()
+        nonce, issued = state.nonces[-1]
+        self.assertEqual(datetime.fromisoformat(issued), when)
+        return nonce
 
     def _request(self, data):
         from django.test import RequestFactory
