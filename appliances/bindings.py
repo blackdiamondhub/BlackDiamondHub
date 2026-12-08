@@ -962,6 +962,31 @@ def admitted_now(install):
     return None
 
 
+def fence(install):
+    """Why the hub can't talk to connector ``install`` now, as a command reason, or None when it can: the
+    connector fence. It never changes what an appliance's contract allows (``registry.last_admitted`` is
+    the same in every install state); it only says the connector can't push, register or execute, so a
+    command to its appliances is refused with this reason instead of being sent.
+
+    ``no_connector`` (no install), ``not_bound`` (disabled), ``not_admitted`` (a container whose manifest
+    isn't verified against the image admission named, e.g. a held rebuild), ``not_ready`` (the supervisor
+    doesn't run the admitted build now: stopped, failed, mid-update, or no supervisor)."""
+    from broker.models import AppInstall
+
+    if install is None:
+        return "no_connector"
+    row = AppInstall.objects.filter(pk=getattr(install, "pk", install)).first()
+    if row is None:
+        return "no_connector"
+    if not row.enabled:
+        return "not_bound"
+    if row.is_container and not admitted_build(row):
+        return "not_admitted"
+    if admitted_now(row) is None:
+        return "not_ready"
+    return None
+
+
 def admitted(install):
     """Whether the hub may talk to ``install`` for appliances now (:func:`admitted_now`)."""
     return admitted_now(install) is not None

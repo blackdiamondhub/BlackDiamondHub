@@ -341,7 +341,9 @@ def dispatch(command_id, transport=None):
             raise NotSent("no_connector")
         t = bindings.capture(install, appliance.key)
         if t is None:
-            raise NotSent("connector_changed")
+            # The connector fence (disabled, held, stopped, failed, mid-update) reports why; a connector
+            # that is running and admitted yet gave no ticket changed under us.
+            raise NotSent(bindings.fence(install) or "connector_changed")
         mapping = Mapping.objects.filter(appliance_id=appliance.pk).first()
         spec = ap.MappingSpec.from_dict(mapping.spec)
         snapshot = transport.snapshot(appliance.pk, t)

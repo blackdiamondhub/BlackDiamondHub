@@ -380,7 +380,10 @@ class InstallStateTests(_Bound):
 
         self.fed_an_hour_ago()
         call_command("broker_app", "petkit", "--disable", stdout=StringIO())
-        live_only = lambda install, cid: [e for e in [registry.admitted_extension(install, cid)] if e]  # noqa: E731
+        def live_only(install, cid):  # the old enabled-gated live lookup, emulated
+            e = registry.last_admitted(install, cid) if install is not None and install.enabled else None
+            return [e] if e is not None else []
+
         with mock.patch.object(registry, "_admitted_schemas", side_effect=live_only):
             self.assertEqual(self.rebuild_to_base_only(), "admitted")
         call_command("broker_app", "petkit", "--enable", stdout=StringIO())
@@ -460,12 +463,20 @@ class InstallStateTests(_Bound):
                 with self.subTest(fn=fn.__name__, word=word):
                     self.assertNotIn(word, src.split('"""', 2)[-1])
 
-    def test_negative_control_the_live_lookup_is_state_gated(self):
-        """The live lookup does read ``enabled`` (a disabled connector's appliances follow nothing it
-        declares), which is why admission must not use it."""
-        AppInstall.objects.filter(pk=self.install.pk).update(enabled=False)
-        self.assertIsNone(registry.admitted_extension(AppInstall.objects.get(pk=self.install.pk), EXT_ID))
-        self.assertIsNotNone(registry.last_admitted(AppInstall.objects.get(pk=self.install.pk), EXT_ID))
+    def test_the_live_lookup_is_last_admitted_in_every_state(self):
+        """r2c ruling: install state never changes authority, so the live lookup every consumer uses is
+        the before side of admission, field by field."""
+        for name, value in self.states():
+            with self.subTest(field=name, value=value):
+                sid = transaction_savepoint()
+                try:
+                    AppInstall.objects.filter(pk=self.install.pk).update(**{name: value})
+                    row = AppInstall.objects.get(pk=self.install.pk)
+                    self.assertEqual(registry.admitted_extension(row, EXT_ID), registry.last_admitted(row, EXT_ID))
+                    self.assertEqual(self.contract().id, EXT_ID)
+                    self.assertEqual(self.contract().rate, registry._effective(DAILY).rate)
+                finally:
+                    transaction_rollback(sid)
 
 
 def transaction_savepoint():

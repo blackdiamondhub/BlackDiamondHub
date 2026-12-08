@@ -106,10 +106,12 @@ def _approved_for_image(install, contract_id):
 
 
 def admitted_extension(install, contract_id):
-    """Extension ``contract_id`` as ``install``'s admitted build declared it, approved, while the install
-    is enabled (the live lookup); else None. See :func:`last_admitted`."""
-    if install is None or not install.enabled:
-        return None
+    """Extension ``contract_id`` as ``install``'s admitted build declared it, approved; else None. The live
+    lookup every consumer uses (reads, history, view, command, guest filter) and the same answer as
+    :func:`last_admitted`: install state (enabled, disabled, stopped, failed, mid-update, held) never
+    changes an appliance's authority. A connector that isn't running is fenced separately
+    (``bindings.fence``): it can't push, register or execute, and commands to its appliances are refused
+    with the fence reason, never re-evaluated under a looser contract."""
     return last_admitted(install, contract_id)
 
 
