@@ -33,6 +33,18 @@ HUB = ""
 PERIOD = 1.0
 #: Installs sent to at once (each send ends by ``broker.remote.PUSH_DEADLINE``).
 WORKERS = 4
+#: Each lock :func:`deliver` takes after the guest list waits at most this long (``SET LOCAL lock_timeout``);
+#: then everything is released and the row waits for the next flush (r2 M2).
+LOCK_TIMEOUT_MS = 200
+#: The visibility fence (migration ``0012_feed``, ``appliances_visibility_fence``): its advisory lock class,
+#: how long a named hint tries for it, and after how many misses in a row it goes as ``"*"`` instead.
+VISIBILITY_CLASS = 0x0B0F
+FENCE_WAIT = 0.2
+FENCE_MISSES = 3
+#: Off only in the negative-control test, to show what the fence prevents.
+VISIBILITY_FENCE = True
+#: What :func:`_data` answers when the fence is busy: release everything, keep the row, try again.
+RETRY = object()
 
 #: The tables ``appliances.view`` reads for what it shows; each has the ``appliances_feed`` trigger
 #: (``0012_feed.TRIGGERS``; appliances/tests/test_app_feed.py holds the two to each other and to the view).
@@ -46,6 +58,7 @@ WATCHED = frozenset({
 _lock = threading.Lock()
 _thread = None
 _inflight = set()
+_misses = {}
 
 
 def settle():
@@ -57,9 +70,43 @@ def settle():
         cur.execute("SET CONSTRAINTS appliances_feed_commit DEFERRED")
 
 
+def _fence(keys):
+    """Hold the visibility fence of the appliances ``keys`` name, shared, to the end of the transaction
+    (r2 H1): no write that can change who sees them commits until the hint has gone. Returns ``{key: pk}``
+    of those that exist (a key without an appliance names nothing: it is dropped, never checked), None when
+    it can't be certain (no fence on this database, or a key moved to another appliance before the fence
+    was held), or :data:`RETRY` when a writer holds one of them for longer than :data:`FENCE_WAIT`.
+
+    Only tried, never waited on: a writer takes the fence after its own row locks, so waiting here could
+    close a cycle; trying can't, and the time the guest list is held stays bounded."""
+    from .models import Appliance
+
+    if connection.vendor != "postgresql" or not VISIBILITY_FENCE:
+        return None if VISIBILITY_FENCE else dict(Appliance.objects.filter(key__in=keys).values_list("key", "pk"))
+    pks = dict(Appliance.objects.filter(key__in=keys).values_list("key", "pk"))
+    todo = sorted(set(pks.values()))
+    end = time.monotonic() + FENCE_WAIT
+    while todo:
+        with connection.cursor() as cur:
+            cur.execute("SELECT x FROM unnest(%s::bigint[]) AS x "
+                        "WHERE NOT pg_try_advisory_xact_lock_shared(%s, (x %% 2147483647)::integer) ORDER BY x",
+                        [todo, VISIBILITY_CLASS])
+            todo = [r[0] for r in cur.fetchall()]
+        if todo:
+            if time.monotonic() >= end:
+                return RETRY
+            time.sleep(0.02)
+    # Held: none of these can be removed, re-keyed or re-bound now. One that changed before it was held is
+    # read as it is now; a key that moved to another appliance can't be vouched for.
+    if dict(Appliance.objects.filter(key__in=keys).values_list("key", "pk")) != pks:
+        return None
+    return pks
+
+
 def _data(fresh, row, shares):
     """``{rev, keys}`` for one PendingChange row as ``fresh`` may see it by itself (module docstring), or
-    None: nothing to send. Any doubt is ``"*"``: it names nothing."""
+    None: nothing to send, or :data:`RETRY`. Any doubt is ``"*"``: it names nothing. A named key is checked
+    and sent under its visibility fence (:func:`_fence`)."""
     from .control import access, view
 
     if row["all_keys"]:
@@ -68,10 +115,23 @@ def _data(fresh, row, shares):
         capped = access.capped(fresh.app_id, shares)
         keys, every = [], False
         app = view.Principal()
+        named = sorted({k for k in (row["keys"] or ()) if isinstance(k, str) and k != HUB})
+        held = _fence(named) if named else {}
+        if held is RETRY:
+            with _lock:
+                _misses[fresh.pk] = _misses.get(fresh.pk, 0) + 1
+                give_up = _misses[fresh.pk] >= FENCE_MISSES
+            if not give_up:
+                return RETRY
+            log.info("appliances: a live hint for install %s went as everything (an appliance stayed busy)",
+                     fresh.pk)
+            return {"rev": row["rev"], "keys": ALL}
+        if held is None:
+            return {"rev": row["rev"], "keys": ALL}
         for key in sorted(set(row["keys"] or ())):
             if key == HUB:
                 every = every or not capped
-            elif isinstance(key, str) and view.viewable(fresh, app, key):
+            elif key in held and view.viewable(fresh, app, key):
                 keys.append(key)
     except Exception:  # noqa: BLE001 - not certain what it may see: say only that rev moved
         log.exception("appliances: a live hint for install %s fell back to everything", fresh.pk)
@@ -96,7 +156,14 @@ def deliver(install_pk):
     The row is cleared only after the app answered 2xx (or when there is nothing to send to), and only at
     the rev that was sent (r1 M4): a refusal, a timeout, a crash or a restart before the send keeps it for
     the next flush. A token change in flight keeps it too; it goes out signed with the new token once the
-    change has settled. A hint sent twice is harmless (the app re-reads)."""
+    change has settled. A hint sent twice is harmless (the app re-reads).
+
+    A key it names is checked and sent under that appliance's visibility fence, held shared (r2 H1): an
+    unbind, rebind or removal commits only after the send, and its own ``"*"`` follows. Every lock after
+    the guest list waits at most :data:`LOCK_TIMEOUT_MS` (the fence: :data:`FENCE_WAIT`), so the guest list
+    is held at most about their sum plus ``remote.PUSH_DEADLINE`` (r2 M2); a lock that isn't free in time
+    releases everything and the row waits for the next flush (an appliance busy for
+    :data:`FENCE_MISSES` flushes in a row: ``"*"``)."""
     from broker import events_bridge, fence
     from broker.models import AppInstall
     from hub import guest_access
@@ -106,6 +173,9 @@ def deliver(install_pk):
 
     with transaction.atomic():
         shares = guest_access.share_row_for_share()
+        if connection.vendor == "postgresql":
+            with connection.cursor() as cur:  # every lock after the guest list: bounded (r2 M2)
+                cur.execute(f"SET LOCAL lock_timeout = '{int(LOCK_TIMEOUT_MS)}ms'")
         fence.install(install_pk, shared=True)
         access.lock_installs([install_pk])
         row = PendingChange.objects.filter(install_id=install_pk).values("pk", "keys", "all_keys", "rev").first()
@@ -117,6 +187,10 @@ def deliver(install_pk):
             if fresh.settings_pending:
                 return False
             data = _data(fresh, row, shares)
+            if data is RETRY:
+                return False
+            with _lock:
+                _misses.pop(install_pk, None)
             if data is not None:
                 if not events_bridge.push_now(fresh, fresh.generation, TOPIC, data):
                     return False

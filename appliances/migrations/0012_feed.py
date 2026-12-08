@@ -11,11 +11,38 @@ from django.db import migrations, models
 #   - the one hot row (ViewRev) is locked last, at commit, by every writer alike, and PendingChange only
 #     after it (or alone, by the flusher's clear; an uninstall leaves the gone install's row to its fold):
 #     one lock order, no deadlock;
-#   - a transaction notes each key once, however many rows of it change (a multi-sensor report).
+#   - a transaction notes each key once, however many rows of it change (a multi-sensor report);
+#   - every write that can change who may see an appliance (its binding, its key, type, connector or removal,
+#     its mapping's state, its connector install) takes that appliance's visibility fence exclusively, in the
+#     same trigger: a live hint that names it holds the fence shared from the check to the send (r2 H1).
+#     Readings never take it.
 # The notes are written in READ COMMITTED only: a write inside a REPEATABLE READ snapshot (view.snapshot is
 # read-only) would make the commit-time bump a serialization failure, so it fails at once instead.
 
 FUNCTIONS = r"""
+-- The visibility fence of appliance ``pk`` (r2 H1; class 0x0B0F, ``appliances.feed.VISIBILITY_CLASS``):
+-- exclusive here, to the end of the writer's transaction; shared (and only tried, never waited on) by
+-- ``appliances.feed.deliver`` while it names the appliance. Two pks that share a lock id only wait more.
+CREATE OR REPLACE FUNCTION appliances_visibility_fence(pk bigint) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+    IF pk IS NOT NULL THEN
+        PERFORM pg_advisory_xact_lock(2831, (pk % 2147483647)::integer);
+    END IF;
+END $$;
+
+-- A binding (connect, rebind, unbind, a publisher change): who may see the appliance.
+CREATE OR REPLACE FUNCTION appliances_feed_binding() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP <> 'INSERT' THEN
+        PERFORM appliances_visibility_fence(OLD.appliance_id);
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        PERFORM appliances_visibility_fence(NEW.appliance_id);
+    END IF;
+    PERFORM appliances_feed_note('*');
+    RETURN NULL;
+END $$;
+
 -- What this transaction has noted already ("|k|" for a key, "|#pk|" for an appliance looked up), so a
 -- report that writes a dozen sensors of one appliance notes it once (r1 L6). A transaction-local setting:
 -- a rolled-back savepoint takes its marks back with its notes, and the fold clears them with the notes.
@@ -123,6 +150,12 @@ BEGIN
             AND OLD.install_id IS NOT DISTINCT FROM NEW.install_id THEN
         PERFORM appliances_feed_note(NEW.key);
     ELSE
+        IF TG_OP <> 'INSERT' THEN
+            PERFORM appliances_visibility_fence(OLD.id);
+        END IF;
+        IF TG_OP <> 'DELETE' THEN
+            PERFORM appliances_visibility_fence(NEW.id);
+        END IF;
         PERFORM appliances_feed_note('*');
     END IF;
     RETURN NULL;
@@ -136,6 +169,12 @@ BEGIN
             = (to_jsonb(NEW) - '{alive_at,role_seen,device_info,source,source_down_since}'::text[]) THEN
         PERFORM appliances_feed_appliance(NEW.appliance_id);
     ELSE
+        IF TG_OP <> 'INSERT' THEN
+            PERFORM appliances_visibility_fence(OLD.appliance_id);
+        END IF;
+        IF TG_OP <> 'DELETE' THEN
+            PERFORM appliances_visibility_fence(NEW.appliance_id);
+        END IF;
         PERFORM appliances_feed_note('*');
     END IF;
     RETURN NULL;
@@ -143,11 +182,20 @@ END $$;
 
 -- An install: its grants, token, publisher, image or enabled state. Only the save stamp: nothing. An
 -- install that could read appliances before the change is told too ("@<pk>"), even when it can't now: a
--- manifest that drops its last appliance permission still gets its "*" (r1 M5).
+-- manifest that drops its last appliance permission still gets its "*" (r1 M5). A connector install's change
+-- (its publisher, its state) fences the appliances it reads (r2 H1), in pk order.
 CREATE OR REPLACE FUNCTION appliances_feed_install() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    a bigint;
 BEGIN
     IF TG_OP <> 'UPDATE' OR (to_jsonb(OLD) - '{updated,manifest_fetched_at}'::text[])
             IS DISTINCT FROM (to_jsonb(NEW) - '{updated,manifest_fetched_at}'::text[]) THEN
+        IF TG_OP <> 'INSERT' THEN
+            FOR a IN SELECT DISTINCT appliance_id FROM appliances_binding
+                      WHERE install_id = OLD.id AND until IS NULL ORDER BY 1 LOOP
+                PERFORM appliances_visibility_fence(a);
+            END LOOP;
+        END IF;
         PERFORM appliances_feed_note('*');
         IF TG_OP = 'UPDATE' AND OLD.enabled
                 AND appliances_feed_wants(OLD.requested_permissions, OLD.granted_permissions) THEN
@@ -238,7 +286,7 @@ TRIGGERS = [
     ("appliances_intent", "appliances_feed_keyed"),
     ("appliances_controloverride", "appliances_feed_keyed"),
     ("appliances_mapping", "appliances_feed_mapping"),
-    ("appliances_binding", "appliances_feed_all"),
+    ("appliances_binding", "appliances_feed_binding"),
     ("broker_appinstall", "appliances_feed_install"),
     ("hub_settings_guestshares", "appliances_feed_all"),
     ("hub_settings_appsetting", "appliances_feed_setting"),
@@ -274,7 +322,8 @@ def _remove(apps, schema_editor):
                    "appliances_feed_delivery_of(bigint)", "appliances_feed_attempt()",
                    "appliances_feed_command_of(uuid)", "appliances_feed_keyed()",
                    "appliances_feed_appliance(bigint)", "appliances_feed_note(text)",
-                   "appliances_feed_seen(text)"):
+                   "appliances_feed_seen(text)", "appliances_feed_binding()",
+                   "appliances_visibility_fence(bigint)"):
             cur.execute(f"DROP FUNCTION IF EXISTS {fn}")
 
 

@@ -29,7 +29,8 @@ from django.utils import timezone
 
 from appliances import feed
 from appliances.control import pipeline
-from appliances.models import (OPEN, Appliance, AuthEpoch, Command, CommandAttempt, CurrentValue, FeedTouch,
+from appliances.models import (OPEN, Appliance, AuthEpoch, Binding, Command, CommandAttempt, CurrentValue,
+                               FeedTouch,
                                Incident, PendingChange, ViewRev)
 from broker import events_bridge, visitor
 from broker.models import AppInstall
@@ -285,6 +286,7 @@ class HintTests(FeedBase):
     def test_two_installs_each_get_only_their_own_keys(self):
         """The filter is the install's own ticketless view: each is told the keys it may read, no other."""
         reader = consumer_install("reader", perms=(READ,))
+        appliance(self.install, key="pump", name="Pump")  # a name with no appliance behind it is dropped (r2 H1)
         mine = {self.app.pk: {"heater"}, reader.pk: {"pump"}}
         feed.settle()
         PendingChange.objects.filter(install_id__in=mine).delete()
@@ -444,12 +446,13 @@ class DeliveryTests(FeedBase):
 
 
 @override_settings(BDH_DEVICE_WRITE_HOSTS=FAKE)
-class LockTests(TransactionTestCase):
-    """Two real connections (r1 H1, M2)."""
+class LockBase(TransactionTestCase):
+    """Two real connections."""
 
     def setUp(self):
         if not PG:
             self.skipTest("Postgres only")
+        feed._misses.clear()
         reset_broker()
         self.addCleanup(reset_broker)
         supervisor_runs_admitted(self, spec=CTRL_SPEC)
@@ -488,6 +491,11 @@ class LockTests(TransactionTestCase):
                     return True
             time.sleep(0.05)
         return False
+
+
+@override_settings(BDH_DEVICE_WRITE_HOSTS=FAKE)
+class LockTests(LockBase):
+    """r1 H1, M2."""
 
     def test_a_report_and_an_uninstall_do_not_deadlock(self):
         """The real uninstall holds its transaction open after deleting the install; a report's commit folds
@@ -570,6 +578,294 @@ class LockTests(TransactionTestCase):
             feed.deliver(self.app.pk)
         self.assertEqual([d["keys"] for d in sent], [feed.ALL])
 
+
+
+def _pid():
+    with connection.cursor() as cur:
+        cur.execute("SELECT pg_backend_pid()")
+        return cur.fetchone()[0]
+
+
+@override_settings(BDH_DEVICE_WRITE_HOSTS=FAKE)
+class VisibilityFenceTests(LockBase):
+    """r2 H1, the class: every write that can hide an appliance from a guest-capped app, raced against a
+    named hint paused after its check, before its send. Either the write waits and the name goes out before
+    it commits, or the name doesn't go out. Without the fence (the negative control) the name leaks."""
+
+    def setUp(self):
+        super().setUp()
+        set_shares(("home_appliances", "rheem_hpwh"), [self.install])  # guest-capped; the heater shared
+        PendingChange.objects.all().delete()
+        self.publisher = self.install.publisher
+
+    # Each hides the heater from the capped app (the guest projection), as the hub does it.
+    def unbind(self):
+        from appliances import bindings
+        bindings.end(Appliance.objects.get(pk=self.heater.pk), Binding.ADMIN)
+
+    def rebind(self):
+        from .base import connector_install
+        other = connector_install("econet2")
+        Binding.objects.filter(appliance_id=self.heater.pk, until__isnull=True).update(install=other,
+                                                                                       app_id="econet2")
+
+    def remove_request(self):
+        from appliances import remove
+        remove.mark(Appliance.objects.get(pk=self.heater.pk))
+
+    def delete(self):
+        Appliance.objects.filter(pk=self.heater.pk).delete()
+
+    def publisher_change(self):
+        AppInstall.objects.filter(pk=self.install.pk).update(publisher="someone-else")
+
+    WRITERS = ("unbind", "rebind", "remove_request", "delete", "publisher_change")
+
+    def race(self, writer):
+        """Deliver a named hint; once it has decided (in the send), run ``writer`` on another connection.
+        Returns (what was sent, whether the write had committed before the send returned)."""
+        self.value(5)
+        in_send, release, sent, pids, done = threading.Event(), threading.Event(), [], set(), threading.Event()
+
+        def push(row, generation, topic, data):
+            if row.pk != self.app.pk:
+                return True
+            sent.append(data)
+            in_send.set()
+            release.wait(15)
+            return True
+
+        def write():
+            pids.add(_pid())
+            with transaction.atomic():
+                getattr(self, writer)()
+            done.set()
+
+        with mock.patch.object(events_bridge, "push_now", side_effect=push):
+            d = self.thread(lambda: feed.deliver(self.app.pk))
+            self.assertTrue(in_send.wait(15), self.errors)
+            w = self.thread(write)
+            end = time.monotonic() + 3
+            while time.monotonic() < end and not done.is_set() and not self.waiting_on_a_lock(pids, 0.05):
+                pass
+            committed = done.is_set()
+            release.set()
+            d.join(30)
+            w.join(30)
+        self.assertEqual(self.errors, [])
+        return sent, committed
+
+    def test_every_hiding_write_waits_for_a_named_hint_in_flight(self):
+        for writer in self.WRITERS:
+            with self.restored(), self.subTest(writer):
+                sent, committed = self.race(writer)
+                self.assertEqual([d["keys"] for d in sent], [["heater"]])  # decided before the write
+                self.assertFalse(committed, f"{writer} committed while the hint naming the heater was in flight")
+                after = []
+                with mock.patch.object(events_bridge, "push_now",
+                                       side_effect=lambda *a: (a[0].pk != self.app.pk or after.append(a[3])) or True):
+                    feed.deliver(self.app.pk)
+                self.assertEqual([d["keys"] for d in after], [feed.ALL])  # its "*" follows, never the name
+
+    def restored(self):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def cm():
+            try:
+                yield
+            finally:
+                self.tearDown_case()
+        return cm()
+
+    def tearDown_case(self):
+        """Back to the shared, bound heater for the next writer."""
+        Appliance.objects.filter(key="heater").delete()
+        AppInstall.objects.filter(app_id="econet2").delete()
+        AppInstall.objects.filter(pk=self.install.pk).update(publisher=self.publisher)
+        self.install.refresh_from_db()
+        self.heater = appliance(self.install)
+        AuthEpoch.objects.get_or_create(appliance=self.heater)
+        approved_mapping(self.heater, host="127.0.0.1", spec=CTRL_SPEC, roles=CTRL_ROLES)
+        set_shares(("home_appliances", "rheem_hpwh"), [self.install])
+        PendingChange.objects.all().delete()
+
+    def test_without_the_fence_the_name_leaks(self):
+        """The negative control: the same race with delivery not taking the fence."""
+        for writer in self.WRITERS:
+            with self.restored(), self.subTest(writer), mock.patch.object(feed, "VISIBILITY_FENCE", False):
+                sent, committed = self.race(writer)
+                self.assertTrue(committed, writer)
+                self.assertEqual([d["keys"] for d in sent], [["heater"]])  # named after it was hidden
+
+    def test_every_hiding_write_takes_the_fence(self):
+        """The trigger side of the class, cheaply: each writer holds the heater's fence exclusively."""
+        for writer in self.WRITERS:
+            with self.restored(), self.subTest(writer):
+                pk = self.heater.pk
+                with transaction.atomic():
+                    getattr(self, writer)()
+                    with connection.cursor() as cur:
+                        cur.execute("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = "
+                                    "pg_backend_pid() AND classid = %s AND objid = %s AND mode = 'ExclusiveLock'",
+                                    [feed.VISIBILITY_CLASS, pk % 2147483647])
+                        self.assertEqual(cur.fetchone()[0], 1, writer)
+
+    def test_a_key_that_moved_to_another_appliance_goes_as_everything(self):
+        """The heater is replaced under the same key while delivery waits for the old one's fence: the name
+        can't be vouched for (the new one was never fenced), so "*"."""
+        self.value(13)
+        held, go = threading.Event(), threading.Event()
+
+        def replace():
+            with transaction.atomic():
+                Appliance.objects.filter(pk=self.heater.pk).delete()
+                Appliance.objects.create(key="heater", type=self.heater.type, name="Another")  # the key moved
+                held.set()
+                go.wait(15)
+
+        sent = []
+
+        def let_it_commit(_seconds):
+            go.set()
+            t.join(15)
+
+        with self.restored():
+            t = self.thread(replace)
+            self.assertTrue(held.wait(15), self.errors)
+            with mock.patch.object(feed.time, "sleep", side_effect=let_it_commit), \
+                    mock.patch.object(events_bridge, "push_now",
+                                      side_effect=lambda *a: (a[0].pk != self.app.pk or sent.append(a[3])) or True):
+                feed.deliver(self.app.pk)
+            self.assertEqual(self.errors, [])
+            self.assertEqual([d["keys"] for d in sent], [feed.ALL])
+
+    def test_a_reading_does_not_take_the_fence(self):
+        with transaction.atomic():
+            self.value(8)
+            with connection.cursor() as cur:
+                cur.execute("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() "
+                            "AND classid = %s", [feed.VISIBILITY_CLASS])
+                self.assertEqual(cur.fetchone()[0], 0)
+
+
+@override_settings(BDH_DEVICE_WRITE_HOSTS=FAKE)
+class BoundedDeliveryTests(LockBase):
+    """r2 M2: a lock held elsewhere makes delivery give up quickly, keep the row and try again; the guest
+    list is never held past the lock timeouts plus the push."""
+
+    def setUp(self):
+        super().setUp()
+        PendingChange.objects.all().delete()
+        self.value(9)
+        self.assertTrue(PendingChange.objects.filter(install_id=self.app.pk).exists())
+
+    def hold(self, sql, params):
+        """Hold a lock on another connection until the returned release() is called."""
+        held, go = threading.Event(), threading.Event()
+
+        def run():
+            with transaction.atomic():
+                with connection.cursor() as cur:
+                    cur.execute(sql, params)
+                held.set()
+                go.wait(30)
+
+        t = self.thread(run)
+        self.assertTrue(held.wait(10), self.errors)
+
+        def release():
+            go.set()
+            t.join(30)
+        return release
+
+    def timed_flush(self):
+        sent = []
+        with mock.patch.object(events_bridge, "push_now",
+                               side_effect=lambda *a: (a[0].pk != self.app.pk or sent.append(a[3])) or True):
+            t = time.monotonic()
+            feed.flush()
+            return sent, time.monotonic() - t
+
+    def guest_list_free(self):
+        """True if the guest list can be locked FOR UPDATE at once (nothing holds it)."""
+        from hub_settings.models import GuestShares
+        try:
+            with transaction.atomic():
+                with connection.cursor() as cur:
+                    cur.execute("SET LOCAL lock_timeout = '50ms'")
+                list(GuestShares.objects.select_for_update().all())
+            return True
+        except Exception:  # noqa: BLE001 - a lock timeout
+            return False
+
+    def test_a_held_install_fence_or_row_gives_up_quickly_and_retries(self):
+        from broker import fence
+        cases = {
+            "install fence": ("SELECT pg_advisory_xact_lock(%s, %s)", [fence.CLASS, self.app.pk]),
+            "install row": ("SELECT id FROM broker_appinstall WHERE id = %s FOR UPDATE", [self.app.pk]),
+        }
+        for name, (sql, params) in cases.items():
+            with self.subTest(name):
+                release = self.hold(sql, params)
+                try:
+                    sent, took = self.timed_flush()
+                    self.assertEqual(sent, [])
+                    self.assertLess(took, 1.0)  # LOCK_TIMEOUT_MS, not the holder's time
+                    self.assertTrue(PendingChange.objects.filter(install_id=self.app.pk).exists())
+                    self.assertTrue(self.guest_list_free())  # released with everything else
+                finally:
+                    release()
+                sent, _took = self.timed_flush()  # free again: it goes
+                self.assertEqual([d["keys"] for d in sent], [["heater"]])
+                self.value(10 + len(name))
+
+    def test_a_busy_appliance_retries_then_goes_as_everything(self):
+        release = self.hold("SELECT pg_advisory_xact_lock(%s, %s)", [feed.VISIBILITY_CLASS, self.heater.pk])
+        try:
+            for _ in range(feed.FENCE_MISSES - 1):
+                sent, took = self.timed_flush()
+                self.assertEqual(sent, [])  # not downgraded on a miss
+                self.assertLess(took, 1.0)
+                self.assertTrue(PendingChange.objects.filter(install_id=self.app.pk).exists())
+            sent, _took = self.timed_flush()
+            self.assertEqual([d["keys"] for d in sent], [feed.ALL])  # never the name it couldn't vouch for
+        finally:
+            release()
+        self.value(11)
+        sent, _took = self.timed_flush()
+        self.assertEqual([d["keys"] for d in sent], [["heater"]])  # the count started over
+
+    def test_the_guest_list_is_held_no_longer_than_the_timeouts_and_the_push(self):
+        """A send that takes the whole PUSH_DEADLINE: an unshare waits for it, and not much longer."""
+        from broker import remote
+        from hub import guest_access
+
+        in_send = threading.Event()
+
+        def slow(row, generation, topic, data):
+            in_send.set()
+            time.sleep(remote.PUSH_DEADLINE)
+            return True
+
+        set_shares(("home_appliances", "rheem_hpwh"), [self.install])
+        PendingChange.objects.all().delete()
+        self.value(12)
+        took = {}
+
+        def unshare():
+            in_send.wait(15)
+            t = time.monotonic()
+            guest_access.share_connector(self.install.pk, False, by="test")
+            took["s"] = time.monotonic() - t
+
+        with mock.patch.object(events_bridge, "push_now", side_effect=slow):
+            u = self.thread(unshare)
+            feed.deliver(self.app.pk)
+            u.join(30)
+        self.assertEqual(self.errors, [])
+        bound = remote.PUSH_DEADLINE + 3 * feed.LOCK_TIMEOUT_MS / 1000 + feed.FENCE_WAIT + 1.0
+        self.assertLess(took["s"], bound)
 
 class CommitTests(TransactionTestCase):
     """Real commits: the fold runs at COMMIT, last, and a rolled-back transaction leaves nothing."""
