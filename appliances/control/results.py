@@ -26,7 +26,19 @@ def value_words(appliance, control, value):
         return units.units().temp_text(float(value))
     if isinstance(value, float) and value.is_integer():
         value = int(value)
-    return f"{value}{(' ' + ctl.unit) if ctl is not None and ctl.unit else ''}"
+    unit = unit_words(ctl.unit, value) if ctl is not None else ""
+    return f"{value}{(' ' + unit) if unit else ''}"
+
+
+def unit_words(unit, value):
+    """``unit`` as it reads after ``value``: a counted word unit is singular for exactly one ("1 portion",
+    "2 portions"); symbols ("%", "°C", "kWh") never change."""
+    if not unit:
+        return ""
+    if unit.isalpha() and unit.islower() and unit.endswith("s") and len(unit) > 2 \
+            and not isinstance(value, bool) and isinstance(value, (int, float)) and abs(value) == 1:
+        return unit[:-1]
+    return unit
 
 
 def clock(dt):
@@ -139,6 +151,32 @@ REASON_WORDS = {
 }
 
 
+#: §11 quiesce copy (UX). The guest line is also every guest's ``writes_disabled`` line, whatever the cause:
+#: no guest string names the hub, maintenance or rollback.
+PAUSED_GUEST = "Control is paused for now. Try again later."
+PAUSED_ADMIN = "Control is paused for maintenance."
+PAUSED_VOICE = "Appliance control is paused right now. Try again later."
+#: The wire reason set this hub can speak: 1 is the SDK 0.66 set, 2 adds ``paused`` (P1, SDK 0.67.0b1).
+REASONS_LEVEL = 2
+
+
+def wire_reason(cmd, reasons=1):
+    """The reason a consumer sees for ``cmd`` (P1): ``paused`` for a quiesce refusal when the caller said it
+    understands reason set 2, else the stored reason (``writes_disabled``). Every consumer op and push goes
+    through here (``test_m5_h2``: a static check over the module)."""
+    reason = getattr(cmd, "reason", "") or None
+    if reason == "writes_disabled" and getattr(cmd, "cause", "") == "paused" and (reasons or 1) >= 2:
+        return "paused"
+    return reason
+
+
+def paused_line(cmd):
+    """The second line for a command refused because control is paused, else None."""
+    if getattr(cmd, "reason", "") == "writes_disabled" and getattr(cmd, "cause", "") == "paused":
+        return PAUSED_GUEST
+    return None
+
+
 def reason_line(reason, device):
     """The hub's second line for ``reason`` (:data:`REASON_WORDS`), naming the device. A reason the hub
     hasn't worded yet (a newer SDK) falls back to the SDK's words; ``test_control_ui`` fails on that in CI."""
@@ -197,8 +235,9 @@ def checking(cmd, now=None):
     return CommandAttempt.objects.filter(command_id=cmd.pk, outcome=UNCERTAIN).exists()
 
 
-def to_dict(cmd, appliance=None, device="water heater", now=None):
-    """A command (or the ``_Reused`` stand-in) for the JSON the admin page and apps read."""
+def to_dict(cmd, appliance=None, device="water heater", now=None, guest=False):
+    """A command (or the ``_Reused`` stand-in) for the JSON the admin page and apps read. ``guest``: the
+    reader is a guest, so a ``writes_disabled`` line never names the hub (§11)."""
     state, reason = cmd.state, (cmd.reason or None)
     observed = ""
     if state == "observed" and appliance is not None and cmd.value_observed is not None:
@@ -217,6 +256,10 @@ def to_dict(cmd, appliance=None, device="water heater", now=None):
         else:
             words = ap.ResultText(words.icon, _named(words.words, device), words.tone,
                                   _named(_hub_detail(words, reason, device), device))
+        if state == "refused" and reason == "writes_disabled" and (guest or paused_line(cmd)):
+            # §11 UX: red "Not sent" + the guest line. The SDK's head for writes_disabled ("Not allowed: Control
+            # is off for this hub") names the hub, so the head is replaced too, not only the second line.
+            words = ap.ResultText("x", "Not sent", "bad", PAUSED_GUEST)
     out = {
         "command_id": str(cmd.command_id) if cmd.command_id else None,
         "state": state,
@@ -238,13 +281,14 @@ def to_dict(cmd, appliance=None, device="water heater", now=None):
     return out
 
 
-def wire(cmd):
+def wire(cmd, reasons=1):
     """A command (or the ``_Reused`` stand-in) as the broker's S9 ``CommandResult``: exactly
     ``{command_id, state, reason, at, value_observed}``, plus ``replayed`` and the caller's ``request_id``
-    when a request id was given. Every state but ``refused`` has a command id (the stand-in is refused)."""
+    when a request id was given. Every state but ``refused`` has a command id (the stand-in is refused).
+    ``reasons``: the reason set the caller understands (:func:`wire_reason`)."""
     at = cmd.settled_at or getattr(cmd, "dispatched_at", None) or cmd.issued_at
     out = {"command_id": str(cmd.command_id) if cmd.command_id else None, "state": cmd.state,
-           "reason": cmd.reason or None, "at": at.timestamp() if at else None,
+           "reason": wire_reason(cmd, reasons), "at": at.timestamp() if at else None,
            "value_observed": cmd.value_observed if cmd.state == "observed" else None}
     if out["command_id"] is None and out["state"] != "refused":
         raise AssertionError("a command result without a command id")

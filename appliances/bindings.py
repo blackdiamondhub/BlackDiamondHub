@@ -1084,7 +1084,22 @@ def _still_running(row, image):
     return True
 
 
-def admit_running(install, expect_image=None):
+class _Abort(Exception):
+    """Roll admission's transaction back and return ``outcome`` (an approval that didn't hold)."""
+
+    def __init__(self, outcome):
+        super().__init__(outcome)
+        self.outcome = outcome
+
+
+def admit_running(install, expect_image=None, approval=None, by=None, via=""):
+    try:
+        return _admit_running(install, expect_image, approval, by, via)
+    except _Abort as exc:
+        return exc.outcome
+
+
+def _admit_running(install, expect_image=None, approval=None, by=None, via=""):
     """After a manifest was verified against the running image (committed): admit that image.
 
     The admitted image already: nothing. The staged one: admitted with its staged publisher. Any other
@@ -1102,7 +1117,12 @@ def admit_running(install, expect_image=None):
 
     ``expect_image``: admit that build and no other (an admin's approval names one): when the install
     runs another by the time the lease is taken, or after settling, or under the row lock, nothing is
-    admitted and :data:`MISMATCH` is returned."""
+    admitted and :data:`MISMATCH` is returned.
+
+    ``approval`` (M5 H2 §2.3: an admin's :class:`~.approval.Snapshot`, with ``expect_image``): in the
+    admitting transaction, under the identity and appliance locks, the snapshot is read again (a different
+    token: ``approval.CHANGED``), exactly its pairs are approved, the build is admitted and its carried
+    execute approvals move to the new authority. If any step fails, nothing of it commits."""
     from broker import catalog, leases, oplog, tokens
     from broker.models import AdmittedBuild, AppInstall, AuditEntry
     from broker.services import _same_build
@@ -1166,11 +1186,31 @@ def admit_running(install, expect_image=None):
                 return HELD  # another fetch replaced it meanwhile; that one admits
             fields, ended = [], []
             admitting = not _same_build(locked.admitted_image, image)
+            again = None
+            if approval is not None:
+                from . import approval as approval_mod
+
+                if not admitting:
+                    raise _Abort(approval_mod.CHANGED)
+                again = approval_mod.snapshot(locked, publisher=new)
+                if again is None or again.token != approval.token:
+                    raise _Abort(approval_mod.CHANGED)
+                registry.approve_exact(row.app_id, image, again.writes, by)
+                # Admission judges the row as it is after the write, never the copy read before it: a
+                # build or manifest that changed by now admits nothing, and the approvals roll back.
+                now = AppInstall.objects.filter(pk=row.pk).values("manifest_image", "manifest").first()
+                if now is None or not _same_build(now["manifest_image"], image):
+                    raise _Abort(MISMATCH)
+                if now["manifest"] != locked.manifest:
+                    raise _Abort(HELD)
             if admitting:
                 # Its contracts are bound to this build (M5 plan §12.6): an extension not approved for
                 # (this image digest, its schema digest) holds the image, so it gets no ticket and no
                 # dispatch until an admin approves it.
                 verdict = registry.admission(row.app_id, image, locked.manifest, new)
+                if not verdict.ok and again is not None:
+                    log.warning("%s: image %s held after approval: %s", row.app_id, image[-19:], verdict.reason)
+                    raise _Abort(HELD)  # the schema approvals roll back with it
                 if not verdict.ok:
                     log.warning("%s: image %s held: %s", row.app_id, image[-19:], verdict.reason)
                     detail = f"{image[-19:]}: {verdict.reason}"[:300]
@@ -1187,6 +1227,15 @@ def admit_running(install, expect_image=None):
                 if _same_build(locked.pending_image, image):
                     locked.pending_publisher, locked.pending_image = "", ""
                     fields += ["pending_publisher", "pending_image"]
+                if again is not None:
+                    from . import approval as approval_mod
+
+                    who = getattr(by, "get_username", lambda: "")() or via or "an admin"
+                    if not approval_mod.carry_forward(again, who):
+                        raise _Abort(approval_mod.CHANGED)
+                    what = "; ".join(f"{cid} ({', '.join(ch)})" for cid, ch in again.review)
+                    AuditEntry.record(row.app_id, "apps.approve_types", True,
+                                      f"{image[-19:]}: {what}; by {who}"[:300])
             if fields:
                 locked.save(update_fields=[*fields, "updated"])
             retoken = _needs_token(locked, image)

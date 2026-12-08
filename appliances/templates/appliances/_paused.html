@@ -1,0 +1,17 @@
+{% comment %}M5 H2 §11: the admin notice while appliance control is paused. Admins only (both pages are staff
+pages), full width, above every other note, no dismiss button, never names the command.{% endcomment %}
+{% if paused %}
+<style>
+    .bdh-paused { display: flex; align-items: flex-start; gap: 12px; box-sizing: border-box; width: 100%; margin: 0 0 16px;
+        padding: 14px 18px; border-radius: 12px; border: 1px solid rgba(255,193,77,.55); background: rgba(255,193,77,.12);
+        color: var(--fg, #eef3fa); font-size: 15px; line-height: 1.45; }
+    .bdh-paused > i { color: #ffc94d; font-size: 20px; flex: none; margin-top: 1px; }
+    .bdh-paused b { display: block; color: #ffc94d; font-size: 16px; margin-bottom: 2px; }
+    .bdh-paused span { display: block; }
+    .bdh-paused span .bdh-paused-at { display: inline; white-space: nowrap; }
+</style>
+<div class="bdh-paused" id="appliances-paused" role="status">
+    <i class="fa-solid fa-circle-pause" aria-hidden="true"></i>
+    <div><b>Appliance control is paused</b><span>Apps, voice and guests can't change appliances right now. Readings still update. An admin turns it back on with the hub tools.{% if paused.at %} <span class="bdh-paused-at">· Paused {{ paused.at }}</span>{% endif %}</span></div>
+</div>
+{% endif %}

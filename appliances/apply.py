@@ -71,13 +71,17 @@ def _lock(appliance_id, ticket, served=None, auth=None):
     return locked, now
 
 
-def apply(appliance, decoded, source, evaluate=True, ticket=None, served=None, auth=None):
+def apply(appliance, decoded, source, evaluate=True, ticket=None, served=None, auth=None, evidence=None):
     """Store ``decoded`` (a checked ``bdh_sdk.appliances.Decoded``) for ``appliance`` from ``source``.
 
     ``ticket`` is what the work was started under (``bindings.ticket``); None checks only that the
     appliance has a connector now. ``served``: who answered the decode; ``auth``: the token a write
     the connector sent itself was signed with (:func:`_lock`). Raises :class:`Stale` (nothing
-    written)."""
+    written).
+
+    ``evidence`` (M5 H2, S16.3): ``callable(locked, held)`` run in the same transaction after the values
+    are written, under the same lock and binding/token re-check, so the report, its evidence and any
+    reconciliation commit together or not at all."""
     observed = decoded.observed_at or time.time()
     at = _dt(observed)
     now = timezone.now()
@@ -111,6 +115,8 @@ def apply(appliance, decoded, source, evaluate=True, ticket=None, served=None, a
                       "explains": list(s.explains), "updated": now}
             if not ActiveSignal.objects.filter(appliance=appliance, code=s.code).update(**fields):
                 ActiveSignal.objects.create(appliance=appliance, code=s.code, since=now, **fields)
+        if evidence is not None:
+            evidence(locked, held)
         _history_on_commit(locked, held, dict(decoded.values), observed, list(decoded.events), source)
     if evaluate:
         from . import rules

@@ -154,7 +154,7 @@ def last_admitted(install, contract_id):
     return None
 
 
-def _owner_install(contract_id):
+def owner_install(contract_id):
     """The install of the app whose namespace ``contract_id`` is in (``petkit`` for ``petkit.feeder/1``)."""
     from broker.models import AppInstall
 
@@ -187,7 +187,7 @@ def get(what):
             return contracts.BASE[what]
         if not contracts.is_extension_id(what):
             return None
-        ext = admitted_extension(_owner_install(what), what)
+        ext = admitted_extension(owner_install(what), what)
         return _effective(ext) if ext is not None else None
     base = getattr(what, "type", None)
     ext = _active_extension(what)

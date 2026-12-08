@@ -434,23 +434,23 @@ class PreflightTests(OpsBase):
     """S15.4 then the S4 permit, under the appliance's lock and its epoch row FOR SHARE."""
 
     def setUp(self):
-        super().setUp()
+        from . import h2_rig
+
+        h2_rig.container_setup(self)  # not OpsMixin's in-process install: its RPCs must sign as a container
         self.register()
         self.feeder = self.connect()
+        h2_rig.execute_ready(self, self.install, self.feeder, self.admin)  # H2: an admitted build, Allow control
         self.cmd, self.attempt = self.sending()
 
     def sending(self, send_by=timedelta(seconds=30)):
-        now = timezone.now()
-        gen, ep = epoch.current(self.feeder.pk)
-        cmd = Command.objects.create(
-            command_id=uuid.uuid4(), correlation_id=uuid.uuid4(), appliance_id=self.feeder.pk, binding_id=gen,
-            contract=EXT_ID, control="feed", value=1, kind="action", principal_class="admin", via="screen",
-            origin="ui", binding_gen=gen, auth_epoch=ep, transport=common.EXECUTE, state=common.ACCEPTED,
-            issued_at=now, send_by=now + send_by)
-        attempt = CommandAttempt.objects.create(
-            attempt_id=uuid.uuid4(), command=cmd, n=1, binding_id=gen, mapping_version=0,
-            transport=common.EXECUTE, outcome="sending", claimed_at=now, send_by=now + send_by)
-        return cmd, attempt
+        from . import h2_rig
+
+        return h2_rig.sending(self.install, Appliance.objects.get(pk=self.feeder.pk), send_in=send_by)
+
+    def permitted(self):
+        from . import h2_rig
+
+        return {"ok": True, "authority": h2_rig.authority(Appliance.objects.get(pk=self.feeder.pk))}
 
     def preflight(self, attempt=None, **over):
         a = attempt or self.attempt
@@ -459,7 +459,7 @@ class PreflightTests(OpsBase):
         return self.ok("appliances.preflight", payload)
 
     def test_the_bound_connector_gets_the_one_permit(self):
-        self.assertEqual(self.preflight(), {"ok": True})
+        self.assertEqual(self.preflight(), self.permitted())
         cmd = Command.objects.get(pk=self.cmd.pk)
         self.assertEqual(cmd.permit_attempt, self.attempt.pk)
         self.assertIsNotNone(CommandAttempt.objects.get(pk=self.attempt.pk).preflight_at)
@@ -475,7 +475,7 @@ class PreflightTests(OpsBase):
         """The refusal above is the bump alone: a fresh command captured after it is permitted."""
         epoch.bump(self.feeder.pk)
         _cmd, attempt = self.sending()
-        self.assertEqual(self.preflight(attempt), {"ok": True})
+        self.assertEqual(self.preflight(attempt), self.permitted())
 
     def test_values_that_are_not_the_commands_are_authority_changed(self):
         self.assertEqual(self.preflight(auth_epoch=self.cmd.auth_epoch + 1)["reason"], "authority_changed")
@@ -486,13 +486,17 @@ class PreflightTests(OpsBase):
         self.assertEqual(self.preflight(), {"ok": False, "reason": "deadline"})
         self.assertIsNone(Command.objects.get(pk=self.cmd.pk).permit_attempt)
 
-    def test_an_older_attempt_or_a_settled_command_is_stale(self):
-        newer = CommandAttempt.objects.create(
-            attempt_id=uuid.uuid4(), command=self.cmd, n=2, binding_id=self.attempt.binding_id, mapping_version=0,
-            transport=common.EXECUTE, outcome="sending", claimed_at=timezone.now(), send_by=self.attempt.send_by)
-        self.assertEqual(self.preflight(), {"ok": False, "reason": "stale_attempt"})
+    def test_a_second_execute_attempt_cant_exist_and_a_settled_command_is_stale(self):
+        from django.db import IntegrityError, transaction
+
+        # H2 §6: one claim per command; an execute attempt is only ever the first (the constraint).
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            CommandAttempt.objects.create(
+                attempt_id=uuid.uuid4(), command=self.cmd, n=2, binding_id=self.attempt.binding_id,
+                mapping_version=0, transport=common.EXECUTE, outcome="sending", claimed_at=timezone.now(),
+                send_by=self.attempt.send_by)
         Command.objects.filter(pk=self.cmd.pk).update(state=common.REFUSED)
-        self.assertEqual(self.preflight(newer), {"ok": False, "reason": "stale_attempt"})
+        self.assertEqual(self.preflight(), {"ok": False, "reason": "stale_attempt"})
         self.assertEqual(self.preflight(attempt=None, attempt_id=str(uuid.uuid4()))["reason"], "stale_attempt")
 
     def test_another_connector_or_an_unbound_appliance_is_not_bound(self):
@@ -511,6 +515,8 @@ class PreflightTests(OpsBase):
         from bdh_sdk import appliances as ap
 
         reasons = re.findall(r'no\("([a-z_]+)"\)', inspect.getsource(connector_ops.preflight))
+        reasons += list(connector_ops._TO_CONNECTOR.values())  # a recorded refusal's answer (H2)
+        self.assertIn("_refuse_attempt(", inspect.getsource(connector_ops.preflight))
         self.assertGreaterEqual(len(set(reasons)), 5)
         for reason in reasons:
             self.assertIn(reason, ap.CONNECTOR_REASONS)

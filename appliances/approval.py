@@ -78,6 +78,9 @@ class Snapshot:
     refused_title: str = ""
     had_approved: bool = False  # an admitted build exists (keeps working)
     held: bool = False
+    #: M5 H2 §2.3: the live execute approvals of this app's appliances this build carries forward, each
+    #: ``(appliance pk, approval pk, binding pk, old digest, new digest, old controls, new controls)``.
+    carry: tuple = ()
 
     @property
     def pending(self):
@@ -89,7 +92,8 @@ class Snapshot:
 
         body = [registry._image_key(self.image), self.publisher or "",
                 sorted([cid, digest] for cid, digest, _ in self.writes),
-                [[cid, list(ch)] for cid, ch in self.review], bool(self.refused)]
+                [[cid, list(ch)] for cid, ch in self.review], bool(self.refused),
+                [[a, ap_, b, od, nd, list(oc), list(nc)] for a, ap_, b, od, nd, oc, nc in self.carry]]
         return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:40]
 
     @property
@@ -284,9 +288,66 @@ def _publisher(row, image, data=None):
     return listed.publisher if listed is not None else (row.publisher or "")
 
 
-def snapshot(row, data=None):
+def _carry(row, declared):
+    """The live execute approvals of ``row``'s appliances that are ``ok`` against the admitted build and
+    whose authority this build changes (M5 H2 §2.3), sorted by appliance. Revoked, stale (``renew``),
+    in-hub and other apps' approvals are never in it."""
+    from . import registry
+    from .control import policy
+    from .control.common import EXECUTE, authority_digest, control_names
+    from .models import Binding
+
+    new_by_id = {d.contract.id: registry._effective(d.contract) for d in declared or ()}
+    out = []
+    for b in (Binding.objects.filter(install_id=row.pk, until__isnull=True).select_related("appliance")
+              .order_by("appliance_id")):
+        a = policy.live_approval(b.appliance_id)
+        if a is None or a.transport != EXECUTE or not policy.execute_approval_ok(a, b.appliance_id, b.pk):
+            continue
+        new = new_by_id.get(b.contract) if ac.is_extension_id(b.contract) else None
+        if new is None:
+            new = ac.BASE.get(b.appliance.type)  # a base type, or an extension this build drops
+        digest, names = authority_digest(new), tuple(control_names(new))
+        if digest == a.spec_digest and names == tuple(a.controls or ()):
+            continue
+        out.append((b.appliance_id, a.pk, b.pk, a.spec_digest, digest, tuple(a.controls or ()), names))
+    return tuple(out)
+
+
+def carried_names(snap):
+    """``(names, total)`` of the appliances ``snap`` carries forward, in the card's order (names only)."""
+    from .models import Appliance
+
+    pks = [c[0] for c in (snap.carry if snap is not None else ())]
+    names = dict(Appliance.objects.filter(pk__in=pks).values_list("pk", "name"))
+    return [(names.get(pk) or "").strip() for pk in pks], len(pks)
+
+
+def carry_forward(snap, who, now=None):
+    """In admission's transaction (``bindings.admit_running(approval=...)``), under the identity and
+    appliance locks: move each carried approval to the new authority with a conditional UPDATE. Returns
+    False (the caller rolls everything back) when any of them changed since the snapshot."""
+    from django.utils import timezone
+
+    from broker.models import AuditEntry
+
+    from .models import ControlApproval
+
+    now = now or timezone.now()
+    for appliance_pk, approval_pk, binding_pk, old, new, _oc, names in snap.carry:
+        if not ControlApproval.objects.filter(pk=approval_pk, appliance_id=appliance_pk, revoked_at__isnull=True,
+                                              binding_id=binding_pk, spec_digest=old).update(
+                spec_digest=new, controls=list(names)):
+            return False
+        AuditEntry.record(snap.app_id, "appliances.control_carried", True,
+                          f"appliance {appliance_pk}: Allow control kept under build {snap.image[-19:]}; by {who}"[:300])
+    return True
+
+
+def snapshot(row, data=None, publisher=None):
     """The :class:`Snapshot` of the build ``row`` runs (its verified manifest), or None when it isn't a
-    container with one. Read only; never raises for a bad declaration (that is a refusal)."""
+    container with one. Read only; never raises for a bad declaration (that is a refusal). ``publisher``:
+    the one admission settled on already (no catalog lookup: admission calls this under its locks)."""
     from broker.services import _same_build
 
     from . import registry
@@ -295,7 +356,7 @@ def snapshot(row, data=None):
         return None
     app_id, image = row.app_id, row.manifest_image
     held = not _same_build(image, row.admitted_image)
-    publisher = _publisher(row, image, data)
+    publisher = publisher if publisher is not None else _publisher(row, image, data)
     snap = Snapshot(app_id, image, publisher, row.version or "", [], [], [], held=held,
                     had_approved=bool(row.admitted_image))
     try:
@@ -336,6 +397,8 @@ def snapshot(row, data=None):
         digest = registry._drop_digest(cid)
         if digest not in approved:
             snap.writes.append((cid, digest, None))
+    if held and declared is not None and not snap.refused:
+        snap.carry = _carry(row, declared)
     if snap.refused:
         cid = snap.refused.partition(":")[0]
         known = {i.cid: i.title for i in snap.items}
@@ -368,10 +431,9 @@ def approve(install, by, seen=None, via="", expect_image=None):
     from django.db import transaction
 
     from broker import leases
-    from broker.models import AuditEntry
     from broker.services import _same_build
 
-    from . import bindings, registry
+    from . import bindings
 
     try:
         with leases.held(install.app_id, "approve"):
@@ -388,11 +450,9 @@ def approve(install, by, seen=None, via="", expect_image=None):
                     return snap, CHANGED
                 if snap.refused:
                     return snap, REFUSED
-                registry.approve_exact(row.app_id, snap.image, snap.writes, by)
-                who = getattr(by, "get_username", lambda: "")() or via or "an admin"
-                what = "; ".join(f"{cid} ({', '.join(ch)})" for cid, ch in snap.review)
-                AuditEntry.record(row.app_id, "apps.approve_types", True,
-                                  f"{snap.image[-19:]}: {what}; by {who}"[:300])
-            return snap, bindings.admit_running(row, expect_image=snap.image)
+            # M5 H2 §2.3: nothing is written here. Admission re-reads the snapshot under its locks and, in
+            # its one transaction, approves exactly these pairs, admits this build and carries the
+            # approvals forward, or commits nothing (HELD, MISMATCH, CHANGED).
+            return snap, bindings.admit_running(row, expect_image=snap.image, approval=snap, by=by, via=via)
     except leases.Busy:
         return None, BUSY

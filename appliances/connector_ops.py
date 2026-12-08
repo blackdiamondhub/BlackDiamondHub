@@ -197,15 +197,22 @@ def _gen(value):
 
 
 def preflight(install, grants, payload):
-    """S15.4 then the S4 permit. ``{"ok": true}`` or ``{"ok": false, "reason"}``; the order is fixed:
-    an unknown attempt, a caller that isn't the bound connector, a changed authority (including an
-    attempt claimed for another build than the caller's admitted one, and a contract other than the one
-    the command was accepted under), an attempt that isn't the command's newest one sending, a passed
-    send-by, a value the appliance's descriptor no longer allows, then the permit taken already."""
-    from . import apply, bindings, registry
-    from .control import epoch
-    from .control.common import ACCEPTED, EXECUTE, SENDING
-    from .models import Appliance, CommandAttempt
+    """S15.4 then the S4 permit. ``{"ok": true, "authority"}`` or ``{"ok": false, "reason"}``.
+
+    M5 H2 §3.2: the principal's locks first (``FinalPrincipal.before()``: the guest list FOR SHARE, then the
+    caller's and the connector's installs in one pk-ordered lock), then the appliance, its epoch row FOR
+    SHARE and its binding (``apply._lock``: the ticket and the token this request was signed with). Then the
+    fixed order: an unknown attempt, a caller that isn't the bound connector, a changed authority (the
+    generation and epoch, the build the attempt was claimed for), an attempt that isn't the command's
+    newest one sending, a passed send-by, then :func:`~.control.execute_path.execute_check`, the same full
+    check the claim and the hand-off ran (the write policy with overrides and the quiesce flag, the
+    transport, the admitted contract and its authority digest, the live execute approval, the binding, the
+    value, the caps, the principal), then the permit taken already. A refusal with no permit taken records
+    the true reason on the attempt and the command in the same transaction."""
+    from . import apply, bindings
+    from .control import consumer, epoch, execute_path
+    from .control.common import ACCEPTED, EXECUTE, SENDING, authority_digest
+    from .models import Appliance, Command, CommandAttempt
 
     rpc = _rpc()
     _connector(install, check_image=False)
@@ -224,9 +231,13 @@ def preflight(install, grants, payload):
     held = bindings.capture(install, key) if key else None
     if held is None:
         return no("not_bound")
+    # Built before the transaction: a guest's views are read with no lock held (no network call under locks).
+    principal = consumer.FinalPrincipal.for_command(head.command)
     with transaction.atomic():
+        if principal is not None:
+            principal.before()
         # The one lock order (control.epoch): the appliance, its epoch row FOR SHARE, then its binding.
-        locked = Appliance.objects.select_for_update().filter(pk=head.command.appliance_id).first()
+        locked = Appliance.objects.select_for_update(of=("self",)).filter(pk=head.command.appliance_id).first()
         if locked is None:
             return no("not_bound")
         now_gen, now_epoch = epoch.share(locked.pk)
@@ -242,15 +253,15 @@ def preflight(install, grants, payload):
             return no("authority_changed")
         if (gen, ep) != (cmd.binding_gen, cmd.auth_epoch) or (gen, ep) != (now_gen, now_epoch):
             return no("authority_changed")
-        # The attempt was claimed for one build of the connector; only that build may take its permit
-        # (a rebuild admitted meanwhile runs other code under the same binding). Both come from
-        # bindings.capture, so they compare as they are.
+        # The attempt was claimed for one build of the connector; only that build may take its permit.
         if (attempt.image or "") != (held.image or ""):
             return no("authority_changed")
-        # The contract, with the other authority checks (r2 ruling 2): a stale authority always reports
-        # authority_changed, never a later reason such as a passed deadline.
-        contract = registry.get(locked)  # under the lock, with the epoch row held (r2 (a))
-        if contract is None or contract.id != cmd.contract:
+        # A changed authority is reported as such before a stale attempt or a passed deadline (the same
+        # check execute_check repeats below): the effective contract's id and its authority digest.
+        contract = execute_path.effective_contract(locked)
+        if contract is None or contract.id != cmd.contract or authority_digest(contract) != cmd.authority:
+            if attempt.outcome == SENDING and cmd.state == ACCEPTED:
+                return _refuse_attempt(cmd, attempt, ["authority_changed"], timezone.now())
             return no("authority_changed")
         newest = CommandAttempt.objects.filter(command_id=cmd.pk).order_by("-n").values_list("pk", flat=True).first()
         if (newest != attempt.pk or attempt.outcome != SENDING or attempt.transport != EXECUTE
@@ -258,20 +269,36 @@ def preflight(install, grants, payload):
             return no("stale_attempt")
         now = timezone.now()
         if now >= min(attempt.send_by, cmd.send_by):
-            return no("deadline")
-        # The value against the appliance's latest descriptor, read under its lock (it may have narrowed
-        # since the command was accepted).
-        from .control import pipeline
-
-        if pipeline.value_reason(contract, cmd.control, cmd.value, locked.descriptor):
-            return no("invalid_value")
-        from .models import Command
-
+            return _refuse_attempt(cmd, attempt, ["deadline"], now)
+        reasons = execute_path.execute_check(cmd, attempt, locked, held, principal, now, exclude=attempt.pk)
+        if reasons:
+            return _refuse_attempt(cmd, attempt, reasons, now)
         if not Command.objects.filter(pk=cmd.pk, permit_attempt__isnull=True).update(
                 permit_attempt=attempt.pk, permitted_at=now):
             return no("already_permitted")
         CommandAttempt.objects.filter(pk=attempt.pk).update(preflight_at=now)
-    return {"ok": True}
+        authority = cmd.authority
+    return {"ok": True, "authority": authority}
+
+
+#: What the connector is told for a hub-side reason (its closed set, ``ap.CONNECTOR_REASONS``); the
+#: command itself records the true one.
+_TO_CONNECTOR = {"deadline": "deadline", "invalid_value": "invalid_value", "not_bound": "not_bound",
+                 "connector_changed": "connector_changed", "authority_changed": "authority_changed",
+                 "no_connector": "not_bound"}
+
+
+def _refuse_attempt(cmd, attempt, reasons, now):
+    """A preflight refusal with no permit taken (the caller holds the appliance's lock): the attempt
+    ``not_sent`` and the command refused with the true reason, in this transaction."""
+    from .control import execute_path, pipeline, policy
+    from .control.common import NOT_SENT
+
+    reason = policy.first(reasons)
+    if cmd.permit_attempt is None:
+        pipeline._attempt(attempt, NOT_SENT, reason)
+        execute_path.refuse(cmd, reasons, now)
+    return no(_TO_CONNECTOR.get(reason, "authority_changed"))
 
 
 def no(reason):

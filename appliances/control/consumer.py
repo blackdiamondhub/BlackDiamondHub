@@ -70,6 +70,45 @@ def _gen(install):
     return auth[0]
 
 
+def _reasons(install, payload):
+    """The reason set the caller understands (P1): ``reasons`` on the op, default 1. Level 2 is recorded on
+    the caller's token generation, so an asynchronous push to it may say ``paused`` (push._queue)."""
+    raw = payload.get("reasons")
+    if raw is None:
+        return 1
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise _invalid("reasons must be a positive integer")
+    level = min(raw, results.REASONS_LEVEL)
+    if level >= 2:
+        record_reasons(install.pk, _gen(install), level)
+    return level
+
+
+def record_reasons(install_pk, generation, level):
+    from django.db import IntegrityError
+
+    from ..models import ConsumerReasons
+
+    if ConsumerReasons.objects.filter(install_id=install_pk, generation=generation, level__gte=level).exists():
+        return
+    try:
+        with transaction.atomic():
+            row, made = ConsumerReasons.objects.get_or_create(install_id=install_pk, generation=generation,
+                                                             defaults={"level": level})
+            if not made and row.level < level:
+                ConsumerReasons.objects.filter(pk=row.pk, level__lt=level).update(level=level)
+    except IntegrityError:  # a concurrent op recorded it
+        pass
+
+
+def reasons_for(install_pk, generation):
+    """The reason set an install generation negotiated (1 when it never said)."""
+    from ..models import ConsumerReasons
+
+    return ConsumerReasons.objects.filter(install_id=install_pk, generation=generation).values_list(
+        "level", flat=True).first() or 1
+
+
 def _live(qs):
     return qs.filter(remove_requested_at__isnull=True)
 
@@ -171,16 +210,18 @@ def _mine(install):
 def open_commands(install, payload):
     key = _key(payload)
     _no_ticket(payload)
+    level = _reasons(install, payload)
     a = _visible(install, key, access.READ)
     now = timezone.now()
     rows = [c for c in _mine(install).filter(appliance_id=a.pk).order_by("issued_at")
             if c.state in OPEN or (c.settled_at is not None and now - c.settled_at < RECENT)]
-    return {"commands": [results.wire(c) for c in rows]}
+    return {"commands": [results.wire(c, level) for c in rows]}
 
 
 def command_status(install, payload):
     raw = _shape(ap._id, "command id", payload.get("id"))
     _no_ticket(payload)
+    level = _reasons(install, payload)
     try:
         cid = uuid.UUID(raw)
     except ValueError:
@@ -188,7 +229,7 @@ def command_status(install, payload):
     cmd = _mine(install).filter(pk=cid).first()
     if cmd is None:
         raise _err("not_found", "no such command")
-    return results.wire(cmd)
+    return results.wire(cmd, level)
 
 
 # -- command -----------------------------------------------------------------------------------------
@@ -343,6 +384,7 @@ def command(install, payload):
         raise _invalid("ticket must be a string")
     value = payload["value"]
     gen = _gen(install)
+    level = _reasons(install, payload)
     appliance = _live(Appliance.objects.filter(key=key)).first()
 
     claim, why = None, None
@@ -368,7 +410,7 @@ def command(install, payload):
                     why = "bad_ticket"
         res = pipeline.unrecorded(why or "not_granted", now)
         res.request_id = request_id
-        return results.wire(res)
+        return results.wire(res, level)
 
     views = None
     if claim is not None and claim.cls == GUEST:
@@ -391,8 +433,8 @@ def command(install, payload):
     except Appliance.DoesNotExist:
         res = pipeline.unrecorded(why or "not_granted", now)
         res.request_id = request_id
-        return results.wire(res)
-    return results.wire(cmd)
+        return results.wire(res, level)
+    return results.wire(cmd, level)
 
 
 # -- the final check (txn B) for an app's command -----------------------------------------------------
@@ -413,7 +455,11 @@ class FinalPrincipal:
 
     @classmethod
     def for_command(cls, cmd):
-        if cmd is None or cmd.install_id is None or cmd.via != "page":
+        from . import policy
+
+        # An app's page command, or an S14 screen redemption of one (M5 H2 §5): the same locked caller,
+        # session and sharing checks. policy.failures skips its own user re-check for exactly these.
+        if cmd is None or not policy.covered_by_principal(cmd):
             return None
         views = None
         if cmd.principal_class == GUEST:

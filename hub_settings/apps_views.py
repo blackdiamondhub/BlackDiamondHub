@@ -817,9 +817,16 @@ def _types(record, data):
         snap = approval.snapshot(record, data)
         if snap is None or not (snap.items or snap.refused):
             return None
+        carry = ""
+        if snap.pending and snap.carry:
+            from appliances.control import nouns
+
+            names, total = approval.carried_names(snap)
+            carry = nouns.carry_line(names, total)
         return {"items": snap.items, "pending": snap.pending, "refused": bool(snap.refused),
                 "refused_title": snap.refused_title, "keeps_working": snap.had_approved,
-                "token": snap.token if snap.pending else "", "version": snap.version, "summary": snap.summary}
+                "token": snap.token if snap.pending else "", "version": snap.version, "summary": snap.summary,
+                "carry": carry}
     except Exception:  # noqa: BLE001 - the rest of the page still works
         log.exception("Appliance types card for %s", record.app_id)
         return None
@@ -862,7 +869,13 @@ def manage_approve_types(request, app_id):
     elif outcome == approval.BUSY:
         messages.error(request, f"{name} is busy with another change. Try again when it's finished.")
     elif outcome in ("admitted", "unchanged", bindings.RETOKENED):
-        messages.success(request, f"Approved. {name} can use its new controls.")
+        note = ""
+        if outcome == "admitted" and snap is not None and snap.carry:
+            from appliances.control import nouns
+
+            names, total = approval.carried_names(snap)
+            note = " " + nouns.carried_note(names, total)
+        messages.success(request, f"Approved. {name} can use its new controls.{note}")
     else:  # HELD for a reason that isn't its types (the catalog can't vouch for the build yet)
         messages.success(request, f"Approved. {name} can use its new controls once the hub has checked "
                                   "this build; that happens on its own within a few minutes.")

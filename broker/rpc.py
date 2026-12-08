@@ -7,7 +7,9 @@ in-process SDK functions. Ops raise :class:`OpError` to refuse.
 import base64
 import binascii
 import re
+import time
 from datetime import datetime
+from datetime import timezone as dt_timezone
 
 from bdh_sdk import events as bus
 from bdh_sdk.plugins import stay_is_admin
@@ -332,13 +334,13 @@ def _appliance(install, grants, payload):
     return appliance, held
 
 
-def _apply(install, appliance, ticket, decoded, source):
+def _apply(install, appliance, ticket, decoded, source, evidence=None):
     from appliances import apply
 
     try:
         # The token this request was signed with, re-checked under the binding's lock at the commit: a
         # token retired (or rotated away) while the request was in flight writes nothing.
-        apply.apply(appliance, decoded, source=source, ticket=ticket, auth=install.auth)
+        apply.apply(appliance, decoded, source=source, ticket=ticket, auth=install.auth, evidence=evidence)
     except apply.Stale:
         raise OpError("not_found", f"no appliance {appliance.key!r} for this app") from None
 
@@ -377,7 +379,18 @@ def appliances_report(install, grants, payload):
             ap.check_source(source)  # a vendor connection the connector holds itself (design §5.2)
         except ValueError as exc:
             raise invalid(str(exc)) from None
-    _apply(install, appliance, ticket, ap.Decoded(values=values, observed_at=observed_at), source)
+    evidence = None
+    if payload.get("command_id") is not None or payload.get("attempt_id") is not None:
+        # S16.3: a report the connector bound to one execute attempt. Stored as evidence (and reconciled) in
+        # the same transaction and under the same lock and token re-check as its values; one that doesn't
+        # authenticate is ordinary data only.
+        from appliances.control import execute_path
+
+        at = datetime.fromtimestamp(observed_at if observed_at is not None else time.time(), tz=dt_timezone.utc)
+
+        def evidence(locked, held):
+            execute_path.store_evidence(locked, held, install, payload, values, at)
+    _apply(install, appliance, ticket, ap.Decoded(values=values, observed_at=observed_at), source, evidence)
     return {"accepted": True}
 
 

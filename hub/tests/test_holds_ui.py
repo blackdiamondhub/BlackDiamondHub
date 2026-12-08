@@ -296,6 +296,18 @@ class HoldCancelTests(SeleniumTestCase):
         return (reverse("appliances_connectors"), "#control-hold-ctl .ap-allow [data-bdh-hold]",
                 lambda: policy.live_approval(heater.pk) is not None)
 
+    def case_confirm_sheet(self):
+        # M5 H2 S14: the hub's own sheet over an app page, for a control marked confirm: "screen" (PetKit's
+        # feed). The app frame asks bdh.confirm; the hold redeems it and the hub submits the command.
+        from appliances.models import Command
+        from appliances.tests import h2_rig
+
+        user = get_user_model().objects.get(username="testuser")
+        _install, feeder, path = h2_rig.s14_stage(self, user)
+        return (path, "#bdh-confirm .bdh-cf-hold",
+                lambda: Command.objects.filter(appliance_id=feeder.pk, via="screen").exists(),
+                lambda: h2_rig.open_sheet(self))
+
     def case_home_assistant(self):
         from hub_settings.models import HAInstance
 
@@ -528,8 +540,9 @@ class HoldCancelTests(SeleniumTestCase):
         self.measured = {}
         not_danger = set()
         self.each_page(check)
-        # Only the blue holds aren't removals: the wall screen's sign-in and "Allow control" (it grants).
-        self.assertEqual(not_danger, {"wall_screen_sign_in", "connectors_allow_control"})
+        # Only the blue holds aren't removals: the wall screen's sign-in, "Allow control" (it grants) and
+        # the S14 sheet's action (it sends what the person asked for).
+        self.assertEqual(not_danger, {"wall_screen_sign_in", "connectors_allow_control", "confirm_sheet"})
         # The home screen's quick-controls popover header (.hub-pop-h), day and night, in the
         # page's own popover (one is made with the page's classes when the test hub has no
         # grouped quick actions to open).
@@ -919,6 +932,72 @@ class HoldCancelTests(SeleniumTestCase):
 
         self.addCleanup(self.browser.execute_cdp_cmd, "Emulation.clearDeviceMetricsOverride", {})
         self.each_page(check)
+
+    # -- M5 H2 S14: what the hub's confirm sheet answers the app frame ------------------------------
+
+    def s14_open(self):
+        from appliances.tests import h2_rig
+
+        user = get_user_model().objects.get(username="testuser")
+        _install, feeder, path = h2_rig.s14_stage(self, user)
+        self.prepare = lambda: h2_rig.open_sheet(self)
+        return feeder, path
+
+    def s14_commands(self, feeder):
+        from appliances.models import Command
+
+        return Command.objects.filter(appliance_id=feeder.pk, via="screen").count()
+
+    def s14_replies(self, n=1):
+        from appliances.tests import h2_rig
+
+        return WebDriverWait(self.browser, 15).until(
+            lambda d: (lambda r: r if r and len(r) >= n else None)(h2_rig.frame_replies(self)))
+
+    def test_s14_a_full_hold_sends_once_and_tells_the_frame(self):
+        feeder, path = self.s14_open()
+        btn, x, y, ms = self.open(path, "#bdh-confirm .bdh-cf-hold")
+        self.touch("touchStart", x, y)
+        time.sleep(ms / 1000 + 0.4)
+        self.touch("touchEnd")
+        replies = self.s14_replies()
+        self.assertEqual(len(replies), 1)
+        self.assertTrue(replies[0]["ok"])
+        self.assertIsInstance(replies[0]["command_id"], str)
+        self.assertEqual(self.s14_commands(feeder), 1)
+
+    def test_s14_cancel_and_escape_send_nothing(self):
+        feeder, path = self.s14_open()
+        for how in ("button", "escape"):
+            with self.subTest(how=how):
+                self.open(path, "#bdh-confirm .bdh-cf-hold")
+                if how == "button":
+                    self.browser.find_element(By.CSS_SELECTOR, "#bdh-confirm .bdh-cf-cancel").click()
+                else:
+                    ActionChains(self.browser).send_keys("\ue00c").perform()
+                WebDriverWait(self.browser, 5).until(lambda d: d.execute_script(
+                    "return document.getElementById('bdh-confirm').hidden"))
+                last = self.s14_replies()[-1]
+                self.assertEqual((last["ok"], last["error"], last["request_id"]), (False, "cancelled", "r1"))
+                self.assertEqual(self.s14_commands(feeder), 0)
+
+    def test_s14_paused_opens_no_sheet(self):
+        from appliances.control import quiesce
+
+        feeder, path = self.s14_open()
+        quiesce.pause("test")
+        self.addCleanup(quiesce.resume)
+        b = self.browser
+        b.get(self.live_server_url + path)
+        frame = WebDriverWait(b, 15).until(lambda d: d.find_element(By.ID, "bdh-app-frame"))
+        b.switch_to.frame(frame)
+        WebDriverWait(b, 15).until(lambda d: d.execute_script("return !!window.ask"))
+        b.execute_script("window.ask('r1', 1)")
+        b.switch_to.default_content()
+        reply = self.s14_replies()[0]
+        self.assertEqual((reply["ok"], reply["error"]), (False, "paused"))
+        self.assertTrue(b.execute_script("return document.getElementById('bdh-confirm').hidden"))
+        self.assertEqual(self.s14_commands(feeder), 0)
 
     def test_a_full_hold_acts(self):
         # The control: the same press, held to the end, does act.

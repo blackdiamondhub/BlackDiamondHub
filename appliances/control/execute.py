@@ -52,7 +52,7 @@ def fence(install, image, binding_pk):
     return {"image": digest, "version": install.version or "", "binding": int(binding_pk)}
 
 
-def body(install, image, appliance, binding, command):
+def body(install, image, appliance, binding, command, authority=None):
     """The request body: ``{"seam": 1, "appliance", "command", "fence"}``. ``command`` is the S2/S4
     envelope (``bdh_sdk.appliances.Command``); ``binding`` the active binding (its contract names an
     extension, when the connector declared one)."""
@@ -63,8 +63,12 @@ def body(install, image, appliance, binding, command):
                           local_id=appliance.local_id).to_dict()
     if not isinstance(command, ap.Command):
         raise TypeError("command must be a bdh_sdk.appliances.Command")
-    return {"seam": 1, "appliance": ref, "command": command.to_dict(),
-            "fence": fence(install, image, binding.pk)}
+    cmd = command.to_dict()
+    if authority:
+        # §12: the admitted authority the command was accepted under. SDKs before the fence ignore it
+        # (``Command.from_dict`` reads only its own fields); the fenced SDK checks preflight's echo of it.
+        cmd["authority"] = authority
+    return {"seam": 1, "appliance": ref, "command": cmd, "fence": fence(install, image, binding.pk)}
 
 
 def classify(status, data):
@@ -113,7 +117,7 @@ class ExecuteTransport(Transport):
     def send(self, appliance_pk, ticket, translated, send_by_ts, wait=None):
         raise NotSent("invalid_translation", "the execute transport is called through execute()")
 
-    def execute(self, install, image, appliance, binding, command, now_ts):
+    def execute(self, install, image, appliance, binding, command, now_ts, authority=None):
         """Send ``command`` (one attempt) to ``install`` pinned to ``image``. Returns an :class:`Outcome`;
         raises :class:`NotSent` only when nothing can have reached the handler. Called with no
         transaction open (the connector's preflight takes the appliance's lock)."""
@@ -127,7 +131,8 @@ class ExecuteTransport(Transport):
             raise RuntimeError("execute() must not run inside a transaction: the preflight needs the lock")
         if not image:
             raise NotSent("not_admitted", "no admitted build to pin the call to")
-        payload = json.dumps(body(install, image, appliance, binding, command), separators=(",", ":")).encode()
+        payload = json.dumps(body(install, image, appliance, binding, command, authority),
+                             separators=(",", ":")).encode()
         timeout = max(MIN_TIMEOUT, min(MAX_TIMEOUT, float(command.send_by) - now_ts + ANSWER_GRACE))
         tokens = (self._tokens or signing_tokens)(install)
         if not tokens:

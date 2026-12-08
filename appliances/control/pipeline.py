@@ -26,8 +26,9 @@ from bdh_sdk import appliances as ap
 from ..models import (Appliance, Binding, Command, CommandAttempt, CommandRequest, ControlApproval,
                       ControlOverride, Intent, Mapping)
 from . import epoch, policy, push, rate
-from .common import (ACCEPTED, ADMIN, CLAIMED, DISPATCHED, FAILED, INHUB, INTENT_FOR, NOT_SENT, OPEN, OUTSTANDING,
-                     REFUSED, REQUEST_FOR, SEND_WITHIN, SENDING, SENT, UNCERTAIN, contract_of, payload_digest)
+from .common import (ACCEPTED, ADMIN, CLAIMED, DISPATCHED, EXECUTE, FAILED, INHUB, INTENT_FOR, NOT_SENT, OPEN,
+                     OUTSTANDING, REFUSED, REQUEST_FOR, SEND_WITHIN, SENDING, SENT, UNCERTAIN, authority_digest,
+                     contract_of, payload_digest, transport_for)
 from .transport import NotSent
 
 log = logging.getLogger(__name__)
@@ -195,7 +196,18 @@ def _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadli
     # auth epoch captured below. Admission (bindings.lock_identity) and every rebind lock the appliance and
     # bump its epoch, so the contract read here is the one that generation and epoch were current with;
     # the one read before the lock may be another build's.
-    contract = contract_of(locked)
+    # M5 H2: the transport, from the appliance's binding under its lock (one server-side rule, §1). An
+    # execute appliance's contract is the admitted effective one with no base fallback (fails closed),
+    # and its authority digest is captured with the command.
+    transport = transport_for(locked)
+    authority = ""
+    if transport == EXECUTE:
+        from . import execute_path
+
+        contract = execute_path.effective_contract(locked)
+        authority = authority_digest(contract) if contract is not None else ""
+    else:
+        contract = contract_of(locked)
     ctl = contract.controls.get(control) if contract is not None else None
     if not pre:
         # Again under the lock: the contract and the descriptor may have changed since accept read them.
@@ -232,8 +244,8 @@ def _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadli
         kind=ctl.kind if ctl is not None else "state", principal_class=principal_class, via=via,
         user_id=getattr(user, "pk", None), label=(label or "")[:80], origin=origin,
         confirmation_id=confirmation_id, binding_gen=gen or 0, auth_epoch=ep if ep is not None else -1,
-        ticket_hash=ticket_hash or "", forced=bool(force), transport=INHUB, state=ACCEPTED, issued_at=now,
-        send_by=send_by, observe_by=send_by + _observe_within(ctl))
+        ticket_hash=ticket_hash or "", forced=bool(force), transport=transport or INHUB, authority=authority,
+        state=ACCEPTED, issued_at=now, send_by=send_by, observe_by=send_by + _observe_within(ctl))
     if gate is not None:
         for field, v in gate.fields().items():
             setattr(cmd, field, v)
@@ -244,6 +256,10 @@ def _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadli
         if gen is None:
             reasons.append("no_connector")
         elif ep is None:
+            reasons.append("authority_changed")
+        elif transport is None:
+            reasons.append("source_unavailable")  # bound, but neither an in-hub source nor an execute connector
+        elif transport == EXECUTE and contract is None:
             reasons.append("authority_changed")
         else:
             reasons += policy.failures(cmd, ctl, captured=False, now=now)
@@ -257,6 +273,11 @@ def _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadli
             reasons.append("cap_reached")
     if reasons:
         cmd.state, cmd.reason, cmd.settled_at = REFUSED, policy.first(reasons), now
+        if cmd.reason == "writes_disabled" and transport == EXECUTE:
+            from . import quiesce
+
+            if quiesce.is_paused():
+                cmd.cause = quiesce.PAUSED  # §11 / P1: the result says "paused" to clients that know it
         cmd.principal_ref = ""  # r1 M6: settled at once, so nothing needs the session again
     cmd.save(force_insert=True)
     if scope and request_id:
@@ -300,6 +321,8 @@ def _checks(cmd, ctl, contract, t, served, role, transport, now, exclude=None):
     contract = contract_of(row) if row is not None else None
     ctl = contract.controls.get(cmd.control) if contract is not None else None
     reasons = policy.failures(cmd, ctl, transport=transport.name, role=role, now=now)
+    if row is None or transport_for(row) != transport.name or cmd.transport != transport.name:
+        reasons.append("authority_changed")  # one server-side transport rule at every stage (§1)
     if contract is None or contract.id != cmd.contract:
         reasons.append("authority_changed")
     if not bindings.still(t) or not bindings.served_ok(t.binding, served):
@@ -322,10 +345,16 @@ def dispatch(command_id, transport=None):
 
     from .. import bindings, connector
 
-    transport = transport or default_transport()
     cmd = _fresh(command_id)
-    if cmd is None or cmd.state != ACCEPTED or cmd.transport != transport.name or cmd.attempts.exists():
+    if cmd is None or cmd.state != ACCEPTED or cmd.attempts.exists():
         return None
+    transport = transport or transport_named(cmd.transport)
+    if transport is None or cmd.transport != transport.name:
+        return None
+    if transport.name == EXECUTE:
+        from . import execute_path
+
+        return execute_path.dispatch(cmd, transport)
     appliance = Appliance.objects.filter(pk=cmd.appliance_id).first()
     if appliance is None:
         return None
@@ -508,8 +537,13 @@ def startup_sweep():
     """At process start, before the dispatcher runs: a ``claimed``/``sending`` attempt may have been
     sent by the process that died. It becomes ``uncertain``, keeps its reservation and is never sent
     again; its command stays open until observed or timed out (S16.5)."""
+    from . import execute_path
+
     with transaction.atomic():
-        return CommandAttempt.objects.filter(outcome__in=OUTSTANDING).update(outcome=UNCERTAIN)
+        n = CommandAttempt.objects.filter(outcome__in=OUTSTANDING).exclude(transport=EXECUTE).update(
+            outcome=UNCERTAIN)
+    # Execute attempts (M5 H2 §3.4): only an earlier boot's, by whether a permit was issued, then S16.5.
+    return n + execute_path.startup_recover()
 
 
 def _try_lock_appliance(pk):
@@ -533,6 +567,9 @@ def sweep(now=None):
             _lock_appliance(appliance_pk)
             if not CommandAttempt.objects.filter(command_id=pk).exists():
                 _refuse(pk, "deadline", now)
+    from . import execute_path
+
+    execute_path.sweep(now)  # live execute attempts only once their preflight can no longer get a permit
     observe.expire(now)
     CommandRequest.objects.filter(expires__lt=now).delete()  # keyed by request, no appliance rows
     from broker.models import TicketUse
@@ -565,27 +602,55 @@ def prune(now=None):
 def sweep_orphans():
     """Rows of appliances the previous image deleted without knowing these tables (rollback rule)."""
     live = Appliance.objects.values("pk")
+    from ..models import AttemptEvidence
+
     for model in (Command, ControlApproval, Intent, ControlOverride):
         orphans = model.objects.exclude(appliance_id__in=live)
         if orphans.exists():
             orphans.delete()
+    # Evidence has no FK: it goes with its command (pruned or orphaned).
+    gone = AttemptEvidence.objects.exclude(command_id__in=Command.objects.values("pk"))
+    if gone.exists():
+        gone.delete()
 
 
 # -- the dispatcher thread -------------------------------------------------------------------------------
 
-_transport = None
+_transports = {}
 _dispatcher = None
 _wake = threading.Event()
 
 
-def default_transport():
-    global _transport
-    if _transport is None:
-        from .. import worker
-        from .transport import InHubEsphome
+def set_transport(name, transport):
+    """Tests: use ``transport`` for commands of ``name`` (None: the default again)."""
+    if transport is None:
+        _transports.pop(name, None)
+    else:
+        _transports[name] = transport
 
-        _transport = InHubEsphome(worker.runner_for)
-    return _transport
+
+def transport_named(name):
+    """The transport commands of ``name`` (``Command.transport``) are sent through, or None."""
+    t = _transports.get(name)
+    if t is None:
+        if name == INHUB:
+            from .. import worker
+            from .transport import InHubEsphome
+
+            t = InHubEsphome(worker.runner_for)
+        elif name == EXECUTE:
+            from .execute import ExecuteTransport
+
+            t = ExecuteTransport()
+        else:
+            return None
+        _transports[name] = t
+    return t
+
+
+def default_transport():
+    """The in-hub transport (kept for callers that predate M5 H2)."""
+    return transport_named(INHUB)
 
 
 def wake():
@@ -593,7 +658,7 @@ def wake():
 
 
 def _pending():
-    return list(Command.objects.filter(state=ACCEPTED, transport=INHUB, attempts__isnull=True,
+    return list(Command.objects.filter(state=ACCEPTED, transport__in=(INHUB, EXECUTE), attempts__isnull=True,
                                        send_by__gt=timezone.now()).order_by("issued_at").values_list("pk", flat=True))
 
 

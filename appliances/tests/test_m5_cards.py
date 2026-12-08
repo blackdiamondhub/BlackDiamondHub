@@ -68,8 +68,8 @@ class CardTests(OpsBase):
 
 class ConnectorsRowTests(OpsBase):
     """Settings → Connectors for a connector that registers its own appliances: no hand mapping, no
-    Add-appliance form, and none of the M3 Allow-control text (Connect is the grant; sends go through
-    the app's confirm sheet)."""
+    Add-appliance form, none of the water heater's facts, and (M5 H2) its own Allow control: the admitted
+    contract plus the admin's Allow control is the execute authority."""
 
     def setUp(self):
         super().setUp()
@@ -84,14 +84,15 @@ class ConnectorsRowTests(OpsBase):
         start = html.index(f'id="connector-{self.install.app_id}"')
         return html[start:html.index("</section>", start)]
 
-    def test_a_registering_connector_has_no_mapping_add_form_or_m3_control_text(self):
+    def test_a_registering_connector_has_no_mapping_add_form_or_water_heater_text(self):
         sec = self.section()
         self.assertIn("Kitchen feeder", sec)
         self.assertIn("Connected", sec)
         for absent in ("Not mapped yet", "Mapping</a>", "Add appliance", 'class="ap-new"',
-                       "Control is off for this hub", "It heats water", "Allow control"):
+                       "Control is off for this hub", "It heats water", "Not yet tested on this heater"):
             self.assertNotIn(absent, sec)
         self.assertIn("finds its appliances by itself", sec)
+        self.assertIn("Allow control of Kitchen feeder", sec)  # H2: the execute Allow control
 
     def test_a_row_an_older_hub_added_offers_connect_not_connected(self):
         Appliance.objects.filter(pk=self.feeder.pk).update(approved_at=None)

@@ -77,6 +77,7 @@
     {% endfor %}
     {% if types.refused %}<div class="hst-note bad" id="ap-types-refused"><i class="fas fa-circle-exclamation" aria-hidden="true"></i> This build can't be approved. It changes {{ types.refused_title|default:"its appliance types" }} in a way the hub can't accept as an update. A new build of {{ app.label }} is needed.{% if types.keeps_working %} {{ app.label }} keeps working as before.{% endif %}</div>{% endif %}
     {% if types.pending %}
+    {% if types.carry %}<div class="hst-row ap-carry" id="ap-types-carry"><i class="fa-solid fa-circle-info" aria-hidden="true"></i><div class="lbl"><small>{{ types.carry }}</small></div></div>{% endif %}
     <form method="post" action="{% url 'hub_settings_app_approve_types' app.id %}" class="hst-row" id="ap-types-approve">{% csrf_token %}<input type="hidden" name="seen" value="{{ types.token }}">
         <div class="lbl"><small>v{{ types.version }}</small></div>
         <button class="hst-btn amber" type="submit">Approve changes</button>

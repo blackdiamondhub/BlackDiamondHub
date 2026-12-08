@@ -136,6 +136,7 @@
             }
             var url = frame.dataset.ticketUrl;
             if (!url || !window.fetch) { reply({ok: false, error: 'unavailable'}); return; }
+            // Not a hold's result (hubReply guard): the app's ticket request; the app reads the JSON error.
             fetch(url, {
                 method: 'POST', credentials: 'same-origin', cache: 'no-store',
                 headers: {'Content-Type': 'application/json', 'X-CSRFToken': frame.dataset.csrf || ''},
@@ -155,7 +156,131 @@
                 reply({ok: false, error: 'unavailable'});
             });
         },
+        // A screen confirmation for one exact command (seam S14): the hub prepares it for this frame's
+        // app and the signed-in session (appliances.control.confirm), shows its own hold sheet in the
+        // hub's words and, after a full hold, submits the command itself. The answer goes to this frame
+        // only: {ok: true, command_id} or {ok: false, error: cancelled|refused|paused|..., message}.
+        'bdh.confirm': function (d) {
+            if (typeof d.request_id !== 'string' || !d.request_id || d.request_id.length > 64) return;
+            var rid = d.request_id;
+            var win = frame.contentWindow;
+            function reply(body) {
+                body.type = 'bdh.confirm.result';
+                body.request_id = rid;
+                if (win) win.postMessage(body, appOrigin);
+            }
+            var url = frame.dataset.confirmUrl;
+            if (confirmOpen) { reply({ok: false, error: 'busy'}); return; }
+            if (!url || !window.fetch || !confirmSheet || !(window.bdh && window.bdh.hold)) {
+                reply({ok: false, error: 'unavailable'});
+                return;
+            }
+            confirmOpen = true;
+            fetch(url, {
+                method: 'POST', credentials: 'same-origin', cache: 'no-store',
+                headers: {'Content-Type': 'application/json', 'X-CSRFToken': frame.dataset.csrf || ''},
+                body: JSON.stringify({app_id: frame.dataset.appId, key: d.key, control: d.control,
+                                      value: d.value, request_id: rid}),
+            }).then(hubReply).then(function (res) {
+                var j = res.d;
+                if (res.signedOut) j = {ok: false, error: 'signed_out', message: hubReply.SIGN_IN};
+                if (res.ok && j.sheet && typeof j.redeem === 'string') {
+                    openConfirm(j, reply);
+                    return;
+                }
+                confirmOpen = false;
+                var out = {ok: false, error: (j && typeof j.error === 'string') ? j.error : 'unavailable'};
+                if (j && typeof j.message === 'string') out.message = j.message;
+                if (j && typeof j.retry_after === 'number') out.retry_after = j.retry_after;
+                reply(out);
+            }).catch(function () {
+                confirmOpen = false;
+                reply({ok: false, error: 'unavailable'});
+            });
+        },
     };
+
+    // The S14 sheet (broker/_confirm_sheet.html): one at a time. Cancel, Escape or its time running
+    // out closes it unsent; a full hold redeems it once.
+    var confirmSheet = document.getElementById('bdh-confirm');
+    var confirmOpen = false;
+
+    function postJSON(url) {
+        return fetch(url, {
+            method: 'POST', credentials: 'same-origin', cache: 'no-store',
+            headers: {'Content-Type': 'application/json', 'X-CSRFToken': frame.dataset.csrf || ''}, body: '{}',
+        }).then(hubReply);
+    }
+
+    function openConfirm(j, reply) {
+        var sheet = confirmSheet;
+        var hold = sheet.querySelector('.bdh-cf-hold');
+        var cancelBtn = sheet.querySelector('.bdh-cf-cancel');
+        var err = sheet.querySelector('.bdh-cf-err');
+        var answered = false, timer = null;
+        sheet.querySelector('.bdh-cf-title').textContent = j.sheet.title || '';
+        sheet.querySelector('.bdh-cf-line').textContent = j.sheet.line || '';
+        err.hidden = true;
+        hold.setAttribute('data-hold-pending', j.sheet.pending || 'Sending…');
+        window.bdh.hold.label(hold, j.sheet.hold || 'Confirm');
+        window.bdh.hold.state(hold, 'idle');
+        function answer(body) {
+            if (answered) return;
+            answered = true;
+            reply(body);
+        }
+        function close(body) {
+            if (timer) clearTimeout(timer);
+            timer = null;
+            window.bdh.hold.cancel(hold);
+            window.bdh.hold(hold, null);
+            cancelBtn.onclick = null;
+            document.removeEventListener('keydown', onKey, true);
+            sheet.hidden = true;
+            confirmOpen = false;
+            if (body) answer(body);
+        }
+        function cancel() {
+            if (!answered && typeof j.cancel === 'string') postJSON(j.cancel).catch(function () {});
+            close({ok: false, error: 'cancelled'});
+        }
+        function onKey(e) {
+            if (e.key === 'Escape') { e.preventDefault(); cancel(); }
+        }
+        window.bdh.hold(hold, function () {
+            return postJSON(j.redeem).then(function (reply_) {
+                var res = reply_.d;
+                if (reply_.ok && typeof res.command_id === 'string') {
+                    answer({ok: true, command_id: res.command_id});
+                    setTimeout(function () { close(null); }, 900);
+                    return 'ok';
+                }
+                if (!res && !reply_.signedOut) {
+                    // No answer the hub wrote: it may or may not have been sent. The app reads the result.
+                    answer({ok: false, error: 'unavailable'});
+                    return {state: 'maybe', reset: 0};
+                }
+                var msg = reply_.signedOut ? hubReply.SIGN_IN
+                    : (typeof res.message === 'string') ? res.message : 'It wasn\u2019t sent.';
+                answer({ok: false, error: 'refused', reason: (res && typeof res.reason === 'string') ? res.reason : '',
+                        message: msg});
+                err.querySelector('span').textContent = msg;
+                err.hidden = false;
+                cancelBtn.textContent = 'Close';
+                return {state: 'err', reset: 0};
+            }, function () {
+                // No answer: it may or may not have been sent. The app reads the command's result.
+                answer({ok: false, error: 'unavailable'});
+                return {state: 'maybe', reset: 0};
+            });
+        });
+        cancelBtn.textContent = 'Cancel';
+        cancelBtn.onclick = function () { if (answered) close(null); else cancel(); };
+        document.addEventListener('keydown', onKey, true);
+        sheet.hidden = false;
+        timer = setTimeout(cancel, Math.max(5, (typeof j.expires_in === 'number' ? j.expires_in : 60) - 2) * 1000);
+        hold.focus();
+    }
 
     window.addEventListener('message', function (e) {
         if (e.origin !== appOrigin || e.source !== frame.contentWindow) return;

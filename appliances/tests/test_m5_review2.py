@@ -18,7 +18,6 @@ from unittest import mock
 
 from bdh_sdk import appliance_contracts as contracts
 from bdh_sdk.appliance_contracts import NUM, ControlDef, Extension, SensorDef
-from django.contrib.auth import get_user_model
 from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 
@@ -27,7 +26,7 @@ from appliances.control import common, epoch, pipeline, rate
 from appliances.models import Appliance, Command, CommandAttempt, ContractApproval
 from broker import catalog
 from broker.models import AppInstall
-from broker.tests.base import make_install, reset_broker
+from broker.tests.base import make_install
 
 from .base import supervisor_runs_admitted
 from .test_m5_registry import DIGEST_A, DIGEST_B, DIGEST_C, EXT_ID, FEEDER, WITH_CONTROL, OpsBase, feeder_manifest
@@ -519,16 +518,17 @@ class _Nothing(_DropBeforeLock):
 
 class ContractUnderLockTests(OpsBase):
     def setUp(self):
-        reset_broker()
-        self.addCleanup(reset_broker)
-        from .test_m5_registry import feeder_connector
+        from . import h2_rig
 
-        self.install = feeder_connector(extensions=(WITH_CONTROL,))
-        registry.record("petkit", "", self.install.manifest)
-        self.admin = get_user_model().objects.create_user("stefan", is_staff=True)
+        h2_rig.container_setup(self, WITH_CONTROL)  # a container from the start (H2 preflight signs as one)
         self.register()
         self.feeder = self.connect()
         self.assertEqual(registry.get(Appliance.objects.get(pk=self.feeder.pk)).id, EXT_ID)
+
+    def execute_ready(self):
+        from . import h2_rig
+
+        h2_rig.execute_ready(self, self.install, Appliance.objects.get(pk=self.feeder.pk), self.admin)
 
     def accept(self, control, value, gate):
         return pipeline.accept(Appliance.objects.get(pk=self.feeder.pk), control, value, user=self.admin,
@@ -548,18 +548,11 @@ class ContractUnderLockTests(OpsBase):
         self.assertEqual(self.accept("feed", 1, _Nothing()).contract, EXT_ID)
 
     def sending(self, send_in=30):
-        now = timezone.now()
-        gen, ep = epoch.current(self.feeder.pk)
-        held = bindings.capture(self.install, self.feeder.key)
-        cmd = Command.objects.create(
-            command_id=uuid.uuid4(), correlation_id=uuid.uuid4(), appliance_id=self.feeder.pk, binding_id=gen,
-            contract=EXT_ID, control="feed", value=1, kind="action", principal_class="admin", via="screen",
-            origin="ui", binding_gen=gen, auth_epoch=ep, transport=common.EXECUTE, state=common.ACCEPTED,
-            issued_at=now - timedelta(seconds=60), send_by=now + timedelta(seconds=send_in))
-        return CommandAttempt.objects.create(
-            attempt_id=uuid.uuid4(), command=cmd, n=1, binding_id=gen, mapping_version=0, image=held.image,
-            transport=common.EXECUTE, outcome="sending", claimed_at=now - timedelta(seconds=60),
-            send_by=now + timedelta(seconds=send_in))
+        from . import h2_rig
+
+        self.execute_ready()
+        return h2_rig.sending(self.install, Appliance.objects.get(pk=self.feeder.pk),
+                              send_in=timedelta(seconds=send_in))[1]
 
     def preflight(self, attempt):
         return self.ok("appliances.preflight", {"attempt_id": str(attempt.pk),
@@ -573,7 +566,11 @@ class ContractUnderLockTests(OpsBase):
         self.assertIsNone(Command.objects.get(pk=attempt.command_id).permit_attempt)
 
     def test_negative_control_preflight_with_the_same_contract(self):
-        self.assertEqual(self.preflight(self.sending()), {"ok": True})
+        attempt = self.sending()
+        from . import h2_rig
+
+        self.assertEqual(self.preflight(attempt),
+                         {"ok": True, "authority": h2_rig.authority(Appliance.objects.get(pk=self.feeder.pk))})
 
     # ruling 2: a stale authority reports authority_changed before any deadline
 
@@ -589,7 +586,7 @@ class ContractUnderLockTests(OpsBase):
         src = inspect.getsource(connector_ops.preflight)
         at = src.index("contract.id != cmd.contract")
         self.assertLess(at, src.index('no("stale_attempt")', src.index("newest =")))
-        self.assertLess(at, src.index('no("deadline")'))
+        self.assertLess(at, src.index('["deadline"]'))
 
     def checks(self, attempt):
         stale = registry.get(Appliance.objects.get(pk=self.feeder.pk))  # what dispatch read before the lock
