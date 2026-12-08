@@ -466,6 +466,19 @@ class PendingChange(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
 
+class FeedTouch(models.Model):
+    """What one open transaction changed in what ``appliances.view`` shows (plan §2.4): written by the
+    tables' own triggers (``appliances.feed``), folded into ``ViewRev`` and ``PendingChange`` and deleted
+    at that transaction's commit. Empty between transactions. ``key``: an appliance, ``""`` the hub's own
+    incidents, ``"*"`` anything that can change which appliances someone sees."""
+
+    tx = models.BigIntegerField()
+    key = models.CharField(max_length=64)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["tx", "key"], name="feed_touch_once")]
+
+
 class ActionReceipt(models.Model):
     """An admin action's request id (plan §2.3.1): the same (scope, request_id) from the same caller with
     the same op and args gets the same answer for 24 h; anyone else gets ``request_id_reused``."""

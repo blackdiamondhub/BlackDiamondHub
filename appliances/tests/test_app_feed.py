@@ -1,0 +1,351 @@
+"""M8a-1 (f): the view revision and the live hints (plan §2.4).
+
+- the database keeps them: every table the view reads has the feed trigger, and the view reads no other table
+  for what it shows (the class test); a rolled-back writer or savepoint leaves no rev and no pending hint;
+- each install is told only what it may see by itself under its effective cap: two installs get their own
+  keys, a guest-capped app never gets an unshared appliance, a revoked one gets "*";
+- every grant, share and unshare change and every accepted command (any path) bumps the rev, and the next
+  authorize sees it even when the push was dropped;
+- the flusher: coalescing, the generation pin, a row merged into while sending survives, rows written while
+  it was down go out on start.
+"""
+import re
+from unittest import mock
+
+from django.db import connection, transaction
+from django.test import TransactionTestCase
+from django.test.utils import CaptureQueriesContext
+from django.utils import timezone
+
+from appliances import feed
+from appliances.control import pipeline
+from appliances.models import (OPEN, Appliance, Command, CurrentValue, FeedTouch, Incident, PendingChange,
+                               ViewRev)
+from broker import events_bridge, visitor
+from broker.models import AppInstall
+
+from .test_app_view import ViewBase
+from .test_consumer import HISTORY, READ, consumer_install, session_for, set_shares
+
+PG = connection.vendor == "postgresql"
+
+
+def rev():
+    feed.settle()
+    return int(ViewRev.objects.filter(pk=1).values_list("rev", flat=True).first() or 0)
+
+
+def pending(install):
+    feed.settle()
+    return PendingChange.objects.filter(install_id=install.pk).values("keys", "all_keys", "rev").first()
+
+
+class FeedBase(ViewBase):
+    def setUp(self):
+        if not PG:
+            self.skipTest("the feed is kept by Postgres triggers")
+        super().setUp()
+        feed.settle()
+        PendingChange.objects.all().delete()
+
+    def value(self, v, key="heater"):
+        a = Appliance.objects.get(key=key)
+        CurrentValue.objects.update_or_create(appliance=a, sensor="upper_tank_temp",
+                                              defaults={"value": v, "observed_at": timezone.now(),
+                                                        "source": "esphome"})
+
+    def hints(self):
+        """What a flush sends now: ``{install pk: data}`` (the send itself is patched by ConsumerBase)."""
+        feed.settle()
+        self.pushed.clear()
+        feed.flush()
+        return {pk: data for pk, _gen, topic, data in self.pushed if topic == feed.TOPIC}
+
+
+class TriggerCoverageTests(FeedBase):
+    """The class test: a table the view reads that the feed doesn't watch would be a change no app hears of."""
+
+    #: Read for who is asking, not for what is shown: a change to them never changes a view.
+    EXEMPT = {"appliances_viewrev", "django_session", "auth_user", "broker_ticketuse", "broker_issuedgeneration",
+              "appliances_authepoch"}
+
+    def test_every_table_the_view_reads_is_watched(self):
+        Incident.objects.create(appliance=self.heater, family="fault", severity="problem", state=OPEN,
+                                headline="Fault", opened_at=timezone.now())
+        Incident.objects.create(appliance=None, family="hub", severity="check", state=OPEN, headline="Hub",
+                                opened_at=timezone.now())
+        gsk = session_for(None)
+        set_shares(("home_appliances", "rheem_hpwh"), [self.install])
+        guest = {"ticket": self.read_ticket(sk=gsk, user=None), "vid": visitor.vid(gsk)}
+        read = set()
+        with CaptureQueriesContext(connection) as q:
+            self.ok("view", {})
+            self.ok("view", self.as_admin(detail=True, key="heater"))
+            self.ok("view", self.as_admin())
+            self.ok("view", guest)
+            self.ok("authorize", {"op": "view", "key": "heater", **self.as_admin()})
+        for sql in (x["sql"] for x in q.captured_queries):
+            read |= set(re.findall(r'(?:FROM|JOIN)\s+"([a-z0-9_]+)"', sql))
+        self.assertIn("appliances_currentvalue", read)  # the capture works
+        self.assertEqual(read - feed.WATCHED - self.EXEMPT, set())
+
+    def test_every_watched_table_has_the_trigger(self):
+        from importlib import import_module
+
+        mig = import_module("appliances.migrations.0012_feed")
+        self.assertEqual({t for t, _fn in mig.TRIGGERS}, set(feed.WATCHED))
+        with connection.cursor() as cur:
+            cur.execute("SELECT c.relname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+                        "WHERE t.tgname = 'appliances_feed' AND NOT t.tgisinternal")
+            self.assertEqual({r[0] for r in cur.fetchall()}, set(feed.WATCHED))
+
+
+class RevTests(FeedBase):
+    def test_a_value_change_bumps_once_per_transaction(self):
+        before = rev()
+        with transaction.atomic():
+            self.value(1)
+            self.value(2)
+        self.assertEqual(rev(), before + 1)
+        self.assertEqual(pending(self.app), {"keys": ["heater"], "all_keys": False, "rev": before + 1})
+
+    def test_a_writer_raising_after_its_touch_leaves_nothing(self):
+        before = rev()
+        with self.assertRaises(RuntimeError), transaction.atomic():
+            self.value(7)
+            Appliance.objects.filter(key="heater").update(remove_requested_at=timezone.now())
+            raise RuntimeError("after the touch")
+        self.assertEqual(rev(), before)
+        self.assertIsNone(pending(self.app))
+        self.assertFalse(FeedTouch.objects.exists())
+
+    def test_an_identity_edit_is_keyed_but_a_removal_is_everything(self):
+        Appliance.objects.filter(key="heater").update(name="Tank")
+        self.assertEqual(pending(self.app)["keys"], ["heater"])
+        PendingChange.objects.all().delete()
+        Appliance.objects.filter(key="heater").update(remove_requested_at=timezone.now())
+        self.assertTrue(pending(self.app)["all_keys"])
+
+    def test_a_hub_incident_is_the_hub_key(self):
+        Incident.objects.create(appliance=None, family="hub", severity="check", state=OPEN, headline="Hub",
+                                opened_at=timezone.now())
+        self.assertEqual(pending(self.app)["keys"], [feed.HUB])
+
+    def test_only_installs_that_ask_for_appliances_are_queued(self):
+        other = consumer_install("weather", perms=("alerts",))
+        self.value(4)
+        self.assertIsNotNone(pending(self.app))
+        self.assertIsNone(pending(other))
+
+    def test_the_save_stamp_alone_is_nothing(self):
+        before = rev()
+        AppInstall.objects.filter(pk=self.app.pk).update(updated=timezone.now())
+        self.assertEqual(rev(), before)
+
+
+class AuthorityChangeTests(FeedBase):
+    """Each grant change, share change and unshare bumps the rev; the next authorize sees it with the push
+    dropped (the push is only a hint)."""
+
+    def authorized_rev(self):
+        return self.ok("authorize", {"op": "view", **self.as_admin()})["rev"]
+
+    def check_bumps(self, change):
+        events_bridge.send_to_install.side_effect = lambda *a: False  # every push dropped
+        seen = self.authorized_rev()
+        change()
+        feed.settle()
+        self.assertGreater(self.authorized_rev(), seen)
+        self.assertTrue(pending(self.app)["all_keys"])
+
+    def test_a_grant_change(self):
+        from broker import services
+
+        self.check_bumps(lambda: services.set_permissions("home_appliances", [READ, HISTORY]))
+
+    def test_a_share_and_an_unshare(self):
+        from hub import guest_access
+
+        self.check_bumps(lambda: set_shares(("home_appliances",), ()))
+        PendingChange.objects.all().delete()
+        self.check_bumps(lambda: guest_access.share_connector(self.install.pk, True, by="test"))
+        PendingChange.objects.all().delete()
+        self.check_bumps(lambda: guest_access.share_connector(self.install.pk, False, by="test"))
+
+    def test_units_and_time_zone(self):
+        from hub_settings.models import AppSetting
+
+        self.check_bumps(lambda: AppSetting.objects.update_or_create(
+            app_id="hub", key="units", defaults={"value": "imperial"}))
+        PendingChange.objects.all().delete()
+        self.check_bumps(lambda: AppSetting.objects.update_or_create(
+            app_id="hub", key="location", defaults={"value": {"timezone": "America/Vancouver"}}))
+
+
+class CommandTests(FeedBase):
+    """A command accepted through any path bumps the rev: the Command row's own trigger is the choke point."""
+
+    def test_every_accept_path(self):
+        paths = {
+            "hub ui": lambda: pipeline.accept(self.heater, "mode", "eco", user=self.admin),
+            "app broker": lambda: self.command(request_id="feed-1"),
+            "any row": lambda: Command.objects.filter(appliance_id=self.heater.pk).update(label="x"),
+        }
+        for name, accept in paths.items():
+            with self.subTest(path=name):
+                PendingChange.objects.all().delete()
+                before = rev()
+                accept()
+                self.assertGreater(rev(), before)
+                self.assertIn("heater", pending(self.app)["keys"])
+
+
+class HintTests(FeedBase):
+    def test_two_installs_each_get_only_their_own_keys(self):
+        """The filter is the install's own ticketless view: each is told the keys it may read, no other."""
+        reader = consumer_install("reader", perms=(READ,))
+        mine = {self.app.pk: {"heater"}, reader.pk: {"pump"}}
+        feed.settle()
+        PendingChange.objects.filter(install_id__in=mine).delete()
+        for pk in mine:
+            PendingChange.objects.create(install_id=pk, keys=["heater", "pump"], rev=rev())
+        with mock.patch("appliances.control.view.viewable", side_effect=lambda fresh, who, key: (
+                who.cls is None and key in mine[fresh.pk])):
+            got = self.hints()
+        self.assertEqual(got[self.app.pk]["keys"], ["heater"])
+        self.assertEqual(got[reader.pk]["keys"], ["pump"])
+
+    def test_an_install_that_may_not_read_it_is_told_nothing(self):
+        reader = consumer_install("reader", perms=(READ,))
+        self.hints()  # its install: "*"
+        self.value(5)
+        got = self.hints()
+        self.assertEqual((got[self.app.pk]["keys"], got[reader.pk]["keys"]), (["heater"], ["heater"]))
+        AppInstall.objects.filter(pk=reader.pk).update(granted_permissions=[])
+        self.hints()  # its revocation: "*"
+        self.value(6)
+        got = self.hints()
+        self.assertIn(self.app.pk, got)
+        self.assertNotIn(reader.pk, got)
+        self.assertFalse(PendingChange.objects.filter(install_id=reader.pk).exists())
+
+    def test_a_revoked_install_gets_everything(self):
+        AppInstall.objects.filter(pk=self.app.pk).update(granted_permissions=[])
+        self.assertEqual(self.hints()[self.app.pk]["keys"], feed.ALL)
+
+    def test_a_guest_capped_app_never_gets_an_unshared_appliance(self):
+        set_shares(("home_appliances",), ())  # the app usable by guests; the connector's data not shared
+        self.hints()
+        for change in (lambda: self.value(8),
+                       lambda: Incident.objects.create(appliance=self.heater, family="fault", severity="problem",
+                                                       state=OPEN, headline="F", opened_at=timezone.now()),
+                       lambda: Incident.objects.create(appliance=None, family="hub", severity="check",
+                                                       state=OPEN, headline="Hub", opened_at=timezone.now())):
+            change()
+            self.assertNotIn(self.app.pk, self.hints())
+        set_shares(("home_appliances", "rheem_hpwh"), [self.install])
+        self.hints()
+        self.value(9)
+        self.assertEqual(self.hints()[self.app.pk]["keys"], ["heater"])
+
+    def test_a_hub_incident_is_everything_for_an_uncapped_app(self):
+        Incident.objects.create(appliance=None, family="hub", severity="check", state=OPEN, headline="Hub",
+                                opened_at=timezone.now())
+        self.assertEqual(self.hints()[self.app.pk]["keys"], feed.ALL)
+
+    def test_coalesced_and_pinned_to_the_generation(self):
+        self.value(10)
+        self.value(11)
+        Appliance.objects.filter(key="heater").update(name="Tank")
+        feed.settle()
+        self.pushed.clear()
+        feed.flush()
+        mine = [p for p in self.pushed if p[0] == self.app.pk]
+        self.assertEqual(len(mine), 1)
+        self.app.refresh_from_db()
+        self.assertEqual(mine[0][1], self.app.generation)
+        self.assertEqual(mine[0][3], {"rev": rev(), "keys": ["heater"]})
+        self.assertFalse(PendingChange.objects.exists())
+
+    def test_a_change_merged_while_sending_is_kept(self):
+        self.value(12)
+        feed.settle()
+
+        def send(*a):
+            self.value(13)  # lands between the read and the clear
+            feed.settle()
+            return True
+
+        events_bridge.send_to_install.side_effect = send
+        feed.flush()
+        self.assertTrue(PendingChange.objects.filter(install_id=self.app.pk).exists())
+
+    def test_a_full_queue_keeps_the_row(self):
+        self.value(14)
+        events_bridge.send_to_install.side_effect = lambda *a: False
+        feed.settle()
+        feed.flush()
+        self.assertTrue(PendingChange.objects.filter(install_id=self.app.pk).exists())
+
+    def test_a_disabled_install_is_cleared_unsent(self):
+        self.value(15)
+        AppInstall.objects.filter(pk=self.app.pk).update(enabled=False)
+        self.assertNotIn(self.app.pk, self.hints())
+        self.assertFalse(PendingChange.objects.filter(install_id=self.app.pk).exists())
+
+
+class CommitTests(TransactionTestCase):
+    """Real commits: the fold runs at COMMIT, last, and a rolled-back transaction leaves nothing."""
+
+    def setUp(self):
+        if not PG:
+            self.skipTest("Postgres only")
+        self.app = consumer_install("home_appliances", perms=(READ,))
+        self.a = Appliance.objects.create(key="tank", type="water_heater/1", name="Tank")
+        PendingChange.objects.all().delete()
+
+    def stored_rev(self):
+        return int(ViewRev.objects.filter(pk=1).values_list("rev", flat=True).first() or 0)
+
+    def test_commit_folds_and_rollback_does_not(self):
+        before = self.stored_rev()
+        with transaction.atomic():
+            CurrentValue.objects.create(appliance=self.a, sensor="t", value=1, observed_at=timezone.now(),
+                                        source="esphome")
+            self.assertEqual(self.stored_rev(), before)  # not until commit
+        self.assertEqual(self.stored_rev(), before + 1)
+        self.assertEqual(PendingChange.objects.get(install_id=self.app.pk).keys, ["tank"])
+        self.assertFalse(FeedTouch.objects.exists())
+        with self.assertRaises(RuntimeError), transaction.atomic():
+            CurrentValue.objects.filter(appliance=self.a).update(value=2)
+            raise RuntimeError
+        self.assertEqual(self.stored_rev(), before + 1)
+        with transaction.atomic():
+            try:
+                with transaction.atomic():
+                    CurrentValue.objects.filter(appliance=self.a).update(value=3)
+                    raise RuntimeError
+            except RuntimeError:
+                pass
+            Appliance.objects.filter(pk=self.a.pk).update(name="Big tank")
+        self.assertEqual(self.stored_rev(), before + 2)
+        self.assertFalse(FeedTouch.objects.exists())
+
+    def test_rows_from_before_a_restart_go_out(self):
+        CurrentValue.objects.create(appliance=self.a, sensor="t", value=1, observed_at=timezone.now(),
+                                    source="esphome")
+        sent = []
+        with mock.patch.object(events_bridge, "send_to_install", side_effect=lambda *a: sent.append(a) or True):
+            feed.flush()
+        self.assertEqual([(s[0], s[2], s[3]["keys"]) for s in sent], [(self.app.pk, feed.TOPIC, ["tank"])])
+
+    def test_a_write_in_the_view_snapshot_fails_at_once(self):
+        """Not a serialization failure at some later commit: the view's snapshot is read-only for its tables."""
+        from django.db import DatabaseError
+
+        from appliances.control import view
+
+        with self.assertRaisesRegex(DatabaseError, "appliances feed"):
+            with view.snapshot():
+                CurrentValue.objects.create(appliance=self.a, sensor="t", value=1, observed_at=timezone.now(),
+                                            source="esphome")
