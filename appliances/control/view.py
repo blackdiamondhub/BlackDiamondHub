@@ -11,7 +11,14 @@ Who is asking decides what comes back (plan §2.1):
 
 A ticket never adds a grant: each appliance, control, incident and History flag goes through
 :func:`access.visible` with the principal. The answer is one snapshot: ``ViewRev`` is read first, in a
-REPEATABLE READ transaction on Postgres, so the projection holds every change up to its ``rev``.
+REPEATABLE READ transaction on Postgres, and the caller's install (grants, guest cap, token), its ticket's
+session, the guest list, the site's units and time zone are all read in that same snapshot, so the
+projection holds every change up to its ``rev``. Nothing in it waits on a device: link states are asked
+before it, all at once, with one deadline.
+
+The guest-safe projection applies to a guest, and to the app itself (no ticket) whenever the app-level guest
+cap applies: ``role`` still says ``"app"``, but what comes back is what a guest would get. A pending
+command's receipt (its id and value) goes only to the install, at the generation, that submitted it.
 """
 from contextlib import contextmanager
 
@@ -214,19 +221,47 @@ def _override(appliance, name):
             "since": _epoch(o.since)}
 
 
-def controls(install, appliance, contract, who, shares, now):
-    """``(control_state, {name: control}, override, stay, force_text)`` for the controls ``who`` may
+class Ctx:
+    """One view's facts, read once: the install re-read in the snapshot, the principal, the guest list,
+    ``safe`` (the guest-safe projection applies: a guest, or the app itself while the guest cap applies),
+    the caller's token generation, the link states and stay words asked before the snapshot."""
+
+    def __init__(self, install, who, shares, safe, generation, now, links=None, stay=""):
+        self.install, self.who, self.shares, self.safe = install, who, shares, safe
+        self.token_gen, self.now, self.links, self.stay = generation, now, links or {}, stay
+        self.seen, self.by_pk = None, {}
+
+
+def _pending(ctx, cmd):
+    """An open command on a control. Everyone who may see the control sees that one is pending (its state);
+    the receipt (command id and value) only the install, at the generation, that submitted it, and never
+    in the guest-safe projection (M8 r1 M4)."""
+    from ..models import Command
+
+    if not cmd or cmd.get("final"):
+        return None
+    out = {"state": cmd.get("state")}
+    if not ctx.safe and cmd.get("command_id") and Command.objects.filter(
+            pk=cmd["command_id"], install_id=ctx.install.pk, install_gen=ctx.token_gen).exists():
+        out.update(command_id=cmd.get("command_id"), value=cmd.get("value"))
+    return out
+
+
+def controls(ctx, appliance, contract):
+    """``(control_state, {name: control}, override, stay, force_text)`` for the controls ``ctx.who`` may
     command, or None when there are none (or no connector, or it's being removed)."""
     from . import rate, ui
     from .common import ADMIN
 
+    install, who, shares, now = ctx.install, ctx.who, ctx.shares, ctx.now
     names = [n for n in contract.controls
              if access.visible(install, access.CONTROL, appliance, shares=shares, control=n, principal=who.cls)]
-    if who.cls == GUEST_P:
-        names = [n for n in names if contract.controls[n].guest]
+    if ctx.safe:
+        names = [] if access.guest_control_forbidden(contract) else [n for n in names if contract.controls[n].guest]
     if not names:
         return None
-    section = ui.section(appliance, now=now)
+    link = ctx.links.get(appliance.pk, (ui.NO_LINK, None))
+    section = ui.section(appliance, now=now, link_fn=lambda _a, _role: link, stay=ctx.stay)
     if section is None:
         return None
     rows = {c["name"]: c for c in section["controls"]}
@@ -245,10 +280,8 @@ def controls(install, appliance, contract, who, shares, now):
                 c["dynamic"] = True
             else:
                 c["values"] = values
-        cmd = row.get("command")
-        c["pending"] = ({"command_id": cmd.get("command_id"), "value": cmd.get("value"), "state": cmd.get("state")}
-                        if cmd and not cmd.get("final") else None)
-        if who.cls != GUEST_P:
+        c["pending"] = _pending(ctx, row.get("command"))
+        if not ctx.safe:
             c["soft"] = ADMIN in (ctl.rate or {})
             c["budget"], c["cap"], c["cap_short"] = row.get("budget", ""), row.get("cap", ""), row.get("cap_short", "")
             c["next_allowed_at"] = None
@@ -258,7 +291,7 @@ def controls(install, appliance, contract, who, shares, now):
             if ok and override is None:
                 override = _override(appliance, name)
         out[name] = c
-    if who.cls == GUEST_P:
+    if ctx.safe:
         return section["state"], out, None, "", ""
     return section["state"], out, override, section["stay"], section["force_text"]
 
@@ -345,9 +378,10 @@ def detail(appliance):
 
 # -- the projection -----------------------------------------------------------------------------------
 
-def appliance_view(install, a, who, shares, seen, by_pk, now, with_detail):
+def appliance_view(ctx, a, with_detail):
     from .. import bindings
 
+    seen, shares = ctx.seen, ctx.shares
     contract = contract_of(a)
     binding = bindings.active(a)
     mapping = Mapping.objects.filter(appliance_id=a.pk).first()
@@ -363,9 +397,9 @@ def appliance_view(install, a, who, shares, seen, by_pk, now, with_detail):
         d["extends"] = contract.extends
     live = (Incident.objects.filter(appliance_id=a.pk, state__in=LIVE_STATES)
             .prefetch_related("children").order_by("hidden", "-opened_at"))
-    d["incidents"] = [incident(i, history_access) for i in live if incident_visible(i, seen, by_pk)]
+    d["incidents"] = [incident(i, history_access) for i in live if incident_visible(i, seen, ctx.by_pk)]
     if contract is not None and contract.controls and not d["removing"]:
-        got = controls(install, a, contract, who, shares, now)
+        got = controls(ctx, a, contract)
         if got is not None:
             d["control_state"], d["controls"], d["override"], d["stay"], d["force_text"] = got
     if with_detail:
@@ -406,36 +440,79 @@ def found():
         return []
 
 
-def project(install, who, key=None, with_detail=False, now=None):
+def _fresh(install):
+    """``install`` re-read in the snapshot (M8 r1 M3): its grants, its guest cap and its token as they are in
+    the same snapshot as ``rev``, never as the broker read them before. Gone, disabled, or a token it may
+    no longer sign with: the same answer as any unknown token."""
+    from broker import tokens
+    from broker.models import AppInstall
+
+    auth = getattr(install, "auth", None)
+    row = AppInstall.objects.filter(pk=install.pk).first()
+    if row is None or not row.enabled or not tokens.still_current(install.pk, auth, build=False):
+        raise _err("not_found", "unknown or disabled app token")
+    row.auth = auth
+    return row
+
+
+def _asked_before(install, now):
+    """``(links, stay)``: the link state of every appliance ``install`` could command and the stay words,
+    asked before the snapshot with one deadline for the lot (M8 r1 M5). An install that can't command
+    anything asks nothing. Only a hint for the snapshot: what may be commanded is decided in it."""
+    from . import ui
+
+    pks = access.commandable(install.pk, access.perms(install))
+    if not pks:
+        return {}, ""
+    pairs = [(a, ui.climate_role(Mapping.objects.filter(appliance_id=a.pk).first()))
+             for a in Appliance.objects.filter(pk__in=pks, remove_requested_at__isnull=True).order_by("pk")]
+    return ui.links(pairs), ui.stay_text(now)
+
+
+#: Test seam: called after the caller's install was read and before the snapshot (M8 r1 M3).
+_before_snapshot = None
+
+
+def project(install, payload, generation, key=None, with_detail=False, now=None):
     from bdh_sdk import units
 
+    from ..rules import _local_tz
+
     now = now or timezone.now()
+    links, stay = _asked_before(install, now)
+    if _before_snapshot is not None:
+        _before_snapshot()
     with snapshot():
         current = rev()
         if _after_rev is not None:
             _after_rev()
+        fresh = _fresh(install)
+        who = principal(fresh, payload, generation)
+        if with_detail and not who.detail:
+            raise _err("not_admitted", "detail needs an admin's read ticket")
         shares = access.shared_list()
-        seen = Seen(install, who, shares)
+        safe = who.cls == GUEST_P or (who.cls is None and access.capped(fresh.app_id, shares))
+        ctx = Ctx(fresh, who, shares, safe, generation, now, links=links, stay=stay)
+        ctx.seen = seen = Seen(fresh, who, shares)
         every = list(Appliance.objects.all().order_by("key"))
-        by_pk = {a.pk: a for a in every}
+        ctx.by_pk = {a.pk: a for a in every}
         targets = [a for a in every if (key is None or a.key == key) and seen(a)]
         if key is not None and not targets:
             raise _err("not_found", "no such appliance")
-        if who.cls == GUEST_P:
+        if safe:
             targets = [a for a in targets if access.guest_target(a, shares)]
-        apps = [appliance_view(install, a, who, shares, seen, by_pk, now, with_detail) for a in targets]
+        apps = [appliance_view(ctx, a, with_detail) for a in targets]
         hub_incidents = []
-        if who.cls != GUEST_P and key is None:
+        if not safe and key is None:
             for i in (Incident.objects.filter(appliance__isnull=True, state__in=LIVE_STATES)
                       .prefetch_related("children").order_by("-opened_at")):
-                if incident_visible(i, seen, by_pk):
+                if incident_visible(i, seen, ctx.by_pk):
                     hub_incidents.append(incident(i, False))
-    if who.cls == GUEST_P:
+        unit_system = "imperial" if units.units().imperial else "metric"
+        tz = str(_local_tz())
+    if safe:
         apps = [g for g in (guest_view(d) for d in apps) if g is not None]
         if key is not None and not apps:
             raise _err("not_found", "no such appliance")
-    from ..rules import _local_tz
-
-    return {"rev": current, "units": "imperial" if units.units().imperial else "metric",
-            "tz": str(_local_tz()), "role": who.cls or "app", "appliances": apps, "hub_incidents": hub_incidents,
-            "found": found() if who.cls == ADMIN_P else []}
+    return {"rev": current, "units": unit_system, "tz": tz, "role": who.cls or "app", "appliances": apps,
+            "hub_incidents": hub_incidents, "found": found() if who.cls == ADMIN_P else []}

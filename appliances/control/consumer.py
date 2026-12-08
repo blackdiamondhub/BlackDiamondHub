@@ -119,10 +119,8 @@ def view(install, payload):
     want = payload.get("detail", False)
     if not isinstance(want, bool):
         raise _invalid("detail must be true or false")
-    who = projection.principal(install, payload, _gen(install))
-    if want and not who.detail:
-        raise _err("not_admitted", "detail needs an admin's read ticket")
-    return projection.project(install, who, key=key, with_detail=want)
+    # The principal is decided in the projection's snapshot (M8 r1 M3).
+    return projection.project(install, payload, _gen(install), key=key, with_detail=want)
 
 
 def history(install, payload):

@@ -26,7 +26,7 @@ from broker import ticket_views, tickets, visitor
 from broker.models import TicketUse
 from hub import guest_access
 
-from .test_consumer import READ, ConsumerBase, GuestTests, consumer_install, session_for
+from .test_consumer import READ, ConsumerBase, GuestTests, consumer_install, data_shared, session_for
 
 ORIGIN = "http://testserver"
 
@@ -329,13 +329,13 @@ class PrincipalVisibilityTests(ConsumerBase):
         return access.visible(install, op, self.heater, shares=shares, principal=principal)
 
     def test_the_matrix(self):
-        shared = frozenset({"rheem_hpwh"})
+        shared = data_shared(self.install)
         self.assertTrue(self.vis(self.reader, None))
         self.assertTrue(self.vis(self.reader, "admin"))
         self.assertFalse(self.vis(self.reader, "guest"), "a guest ticket narrows even an uncapped app")
         self.assertTrue(self.vis(self.reader, "guest", shares=shared))
         # The app itself is guest-usable: its own view is capped; an admin ticket lifts only that.
-        capped = frozenset({"reader"})
+        capped = data_shared(apps={"reader"})
         self.assertFalse(self.vis(self.reader, None, shares=capped))
         self.assertTrue(self.vis(self.reader, "admin", shares=capped))
         self.assertFalse(self.vis(self.reader, "guest", shares=capped))
@@ -387,7 +387,7 @@ class HeaterRuleTests(GuestTests):
         self.assertFalse(TicketUse.objects.exists())
 
     def test_guest_visibility_for_control_is_false_but_reading_stays(self):
-        shared = frozenset({"rheem_hpwh"})
+        shared = data_shared(self.install)
         self.app.refresh_from_db()
         self.assertFalse(access.visible(self.app, access.CONTROL, self.heater, shares=shared, control="mode",
                                         principal="guest"))
@@ -396,7 +396,7 @@ class HeaterRuleTests(GuestTests):
     def test_policy_guest_ok_refuses(self):
         rows = access.lock_installs({self.app.pk, self.install.pk})
         self.assertFalse(policy.guest_ok(rows[self.app.pk], rows[self.install.pk], self.heater,
-                                         frozenset({"dash", "rheem_hpwh"}), {}))
+                                         data_shared(self.install, apps={"dash", "rheem_hpwh"}), {}))
 
     def test_a_guest_command_accepted_before_the_rule_is_refused_at_the_final_check(self):
         self.share("dash", "rheem_hpwh")

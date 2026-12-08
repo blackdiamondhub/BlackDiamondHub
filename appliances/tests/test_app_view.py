@@ -21,7 +21,7 @@ from appliances.models import OPEN, RESOLVED, CurrentValue, Incident, ViewRev
 from broker import tickets, visitor
 from hub_settings.models import GuestShares
 
-from .test_consumer import CONTROL, HISTORY, READ, ConsumerBase, consumer_install, session_for
+from .test_consumer import CONTROL, HISTORY, READ, ConsumerBase, consumer_install, session_for, set_shares
 
 
 class ViewBase(ConsumerBase):
@@ -195,7 +195,8 @@ class CapTests(ViewBase):
         self.gsk = session_for(None)
 
     def share(self, *apps):
-        GuestShares.objects.update_or_create(pk=1, defaults={"apps": sorted(apps)})
+        """Naming the connector gives both opt-ins: its pages and its appliance data."""
+        set_shares(apps, [self.install] if "rheem_hpwh" in apps else ())
 
     def guest(self, **payload):
         return {"ticket": self.read_ticket(sk=self.gsk, user=None), "vid": visitor.vid(self.gsk), **payload}
@@ -337,10 +338,15 @@ class SnapshotTests(ViewBase):
     def test_the_rev_is_read_before_anything_it_covers(self):
         seen = {}
 
-        def barrier():
-            seen["sql"] = [q["sql"] for q in ctx.captured_queries]
+        def start():
+            seen["start"] = len(ctx.captured_queries)
 
-        with CaptureQueriesContext(connection) as ctx, mock.patch.object(view, "_after_rev", barrier):
+        def barrier():
+            seen["sql"] = [q["sql"] for q in ctx.captured_queries][seen["start"]:]
+
+        # Before the snapshot only the link hints are asked (M8 r1 M5); from there, the rev comes first.
+        with CaptureQueriesContext(connection) as ctx, mock.patch.object(view, "_after_rev", barrier), \
+                mock.patch.object(view, "_before_snapshot", start):
             self.ok("view", {})
         table = ViewRev._meta.db_table
         before = [s for s in seen["sql"] if "appliances_" in s or table in s]
