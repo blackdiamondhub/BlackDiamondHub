@@ -360,8 +360,10 @@ def _observed_at(payload):
 def _sample_time(payload):
     """§13.3: when this report's values were sampled. A 0.67 envelope declares ``report_sample_time`` and
     carries ``sampled_at`` (the vendor read time); without it the report is no evidence (None). An older
-    connector's report counts from the hub's receipt time, never its own ``observed_at`` (which may be when a
-    cached value was packaged)."""
+    connector's report has no sample time: it counts from the hub's receipt time, or from its own
+    ``observed_at`` when that is earlier. ``observed_at`` may be when a cached value was packaged, so it is
+    never a reason to count a report as later than it arrived, but a value it says is older than the permit
+    can't be the write's."""
     from bdh_sdk import appliances as ap
 
     if payload.get("report_sample_time"):
@@ -373,7 +375,9 @@ def _sample_time(payload):
         except ValueError as exc:
             raise invalid(str(exc)) from None
         return datetime.fromtimestamp(ts, tz=dt_timezone.utc)
-    return datetime.fromtimestamp(time.time(), tz=dt_timezone.utc)
+    received = time.time()
+    claimed = _observed_at(payload)
+    return datetime.fromtimestamp(received if claimed is None else min(received, claimed), tz=dt_timezone.utc)
 
 
 def appliances_report(install, grants, payload):

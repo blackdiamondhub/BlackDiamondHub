@@ -154,6 +154,8 @@ ROUTES = {
     "appliances_found_connect": "post; refused when the install is gone",
     "appliances_found_ignore": "post, hides the proposal", "appliances_ignored_forget": "post",
     "appliances_approve": "post; only a row an older image added",
+    # §13.5: per connector install, not per appliance; staff only (test_h2_settle NoteTests).
+    "appliances_settle_note_dismiss": "post, clears a connector's settle note",
 }
 
 

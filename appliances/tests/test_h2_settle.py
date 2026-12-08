@@ -304,16 +304,22 @@ class ClassATests(SettleBase):
         self.assertEqual(CurrentValue.objects.get(appliance_id=self.feeder.pk, sensor="petkit_light").value, True)
 
     def test_a_066_report_counts_from_receipt_not_its_own_time(self):
-        """A 0.66 connector's ``observed_at`` may be when it packaged a cached value: the hub's receipt time
-        decides (here after the permit, so it counts)."""
+        """A 0.66 connector has no sample time: its ``observed_at`` may be when it packaged a cached value,
+        so it never makes a report count as later than its receipt (a future one counts from receipt), but an
+        ``observed_at`` before the permit says the value predates the write (not evidence)."""
         self.connector()
         c = self.accept("petkit_light", True)
         self.seam.send(c)
         old = (self.cmd(c).permitted_at - timedelta(seconds=30)).timestamp()
         self.report({"petkit_light": True}, observed_at=old)
+        self.assertEqual(self.cmd(c).state, common.DISPATCHED)
+        self.assertFalse(AttemptEvidence.objects.filter(command_id=c.pk).exists())
+        self.report({"petkit_light": True}, observed_at=time.time() + 3600)
         got = self.cmd(c)
         self.assertEqual(got.state, common.OBSERVED)
-        self.assertGreaterEqual(AttemptEvidence.objects.get(command_id=c.pk).observed_at, got.permitted_at)
+        ev = AttemptEvidence.objects.get(command_id=c.pk).observed_at
+        self.assertGreaterEqual(ev, got.permitted_at)
+        self.assertLessEqual(ev, timezone.now())
 
     def test_current_value_alone_settles_nothing(self):
         self.connector()
