@@ -26,6 +26,7 @@
     const TYPES = ['text', 'password', 'email', 'search', 'url', 'number', 'tel'];
     const LETTERS = ['1234567890', 'qwertyuiop', 'asdfghjkl', 'zxcvbnm'];
     const SYMBOLS = ['1234567890', '!@#$%^&*()', '-_=+/\\|:;~', '[]{}<>\'"?'];
+    const TOP = 62; // the hub's fixed top bar
 
     let kb, chip, showBtn, keys;
     let field = null, page = 'abc', shift = false, caps = false, lastShift = 0;
@@ -86,11 +87,15 @@
     // line breaks, so its Enter key moves on like a one-line field's, but never submits.
     function paragraph(el) { return el.tagName === 'TEXTAREA' && el.hasAttribute('data-bdh-text'); }
 
+    function submitButton(form) {
+        return form ? form.querySelector('button[type=submit], input[type=submit], button:not([type])') : null;
+    }
+
     function enterLabel(el) {
         if (paragraph(el)) return nextField(el) ? 'Next' : 'Done';
         if (el.tagName === 'TEXTAREA') return '↵';
         if (nextField(el)) return 'Next';
-        const btn = el.form && el.form.querySelector('button[type=submit], input[type=submit], button:not([type])');
+        const btn = submitButton(el.form);
         const txt = btn && (btn.textContent || btn.value || '').trim();
         if (txt && txt.length <= 12) return txt;
         return el.form ? 'Submit' : 'Done';
@@ -350,12 +355,26 @@
 
         requestAnimationFrame(() => {
             const h = kb.offsetHeight;
-            document.body.style.paddingBottom = h + 'px';
+            // Room to scroll the last field and its submit button clear of the keyboard.
+            document.body.style.paddingBottom = (h + 16) + 'px';
             // Fixed-position dialogs ignore the body padding; they can size to
             // the space above the keyboard with calc(100vh - var(--hub-kb-h, 0px)).
             document.documentElement.style.setProperty('--hub-kb-h', h + 'px');
+            // Keep the field in view, and its form's submit button too (the
+            // sign-in page's Sign in) when both fit above the keyboard.
+            const limit = window.innerHeight - h - 16;
             const r = el.getBoundingClientRect();
-            if (r.bottom > window.innerHeight - h - 16 || r.top < 0) {
+            const btn = el.tagName === 'INPUT' ? submitButton(el.form) : null;
+            const b = btn && btn.getClientRects().length ? btn.getBoundingClientRect() : null;
+            if (b && b.top >= r.top && b.bottom - r.top <= limit - TOP && b.bottom > limit) {
+                // Whatever scrolls the page (the hub's body, an app's window), bring
+                // the button's bottom up to just above the keyboard. At once, not
+                // smoothly: the button must not be moving when it's tapped.
+                const was = btn.style.scrollMarginBottom;
+                btn.style.scrollMarginBottom = (h + 16) + 'px';
+                btn.scrollIntoView({ block: 'end' });
+                btn.style.scrollMarginBottom = was;
+            } else if (r.bottom > limit || r.top < 0) {
                 el.scrollIntoView({ block: 'center', behavior: 'smooth' });
             }
         });

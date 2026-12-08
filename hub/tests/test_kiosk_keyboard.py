@@ -39,16 +39,16 @@ class KioskKeyboardTest(SeleniumTestCase):
             self.browser.execute_cdp_cmd('Page.removeScriptToEvaluateOnNewDocument', {'identifier': self.marker})
         self.browser.execute_cdp_cmd('Emulation.clearDeviceMetricsOverride', {})
 
-    def load(self, kiosk=True, width=1000):
+    def load(self, kiosk=True, width=1000, height=800):
         # A desktop Chrome (mouse, hover) at a width the touch heuristic alone
         # wouldn't turn the keyboard on for; the kiosk is told apart by the
         # APK's window.BDHDisplay bridge, which it adds to every frame.
         self.browser.execute_cdp_cmd('Page.enable', {})
-        if kiosk:
+        if kiosk and not self.marker:
             self.marker = self.browser.execute_cdp_cmd(
                 'Page.addScriptToEvaluateOnNewDocument', {'source': 'window.BDHDisplay = {};'})['identifier']
         self.browser.execute_cdp_cmd('Emulation.setDeviceMetricsOverride', {
-            'width': width, 'height': 800, 'deviceScaleFactor': 1, 'mobile': False})
+            'width': width, 'height': height, 'deviceScaleFactor': 1, 'mobile': False})
         self.browser.get(f'{self.live_server_url}/accounts/login/')
         self.browser.execute_script("localStorage.removeItem('hub-kb')")
         wait_for_paint(self.browser)
@@ -106,3 +106,57 @@ class KioskKeyboardTest(SeleniumTestCase):
                 self.js(RERENDER, html, 'f')
                 self.assertEqual(
                     self.js("return document.querySelector('.hub-kb-keys').classList.contains('num')"), num)
+
+    # -- the keyboard never hides the button that sends the form (PR #563) ----------------------
+
+    def submit_clear_of_keyboard(self, button_id):
+        """Wait for the keyboard to finish opening and the page to stop scrolling, then
+        [the button sits wholly above the keyboard, a tap at its centre lands on it]."""
+        state = """
+            const b = document.getElementById(arguments[0]).getBoundingClientRect();
+            const kb = document.querySelector('.hub-kb.open');
+            if (!kb) return null;
+            const top = kb.getBoundingClientRect().top;
+            const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+            return [b.bottom <= top, !!hit && document.getElementById(arguments[0]).contains(hit),
+                    Math.round(top), Math.round(b.bottom), Math.round(scrollY)];
+        """
+        last = {}
+
+        def settled(d):
+            now = self.js(state, button_id)
+            done = now is not None and now == last.get('v') and now[2] + 1 >= self.js(
+                "return innerHeight - document.querySelector('.hub-kb').offsetHeight")
+            last['v'] = now
+            return now if done else False
+
+        got = WebDriverWait(self.browser, 5, poll_frequency=0.25).until(settled)
+        return got[:2]
+
+    def test_sign_in_stays_above_the_keyboard(self):
+        # The wall screen and a smaller kiosk; the username and the password each bring
+        # the keyboard up, and Sign in must stay tappable for both.
+        for width, height in ((1920, 1080), (1280, 800), (1280, 720)):
+            for field in ('id_username', 'id_password'):
+                with self.subTest(size=(width, height), field=field):
+                    self.load(width=width, height=height)
+                    self.browser.find_element(By.ID, field).click()
+                    self.assertEqual(self.submit_clear_of_keyboard('login-submit'), [True, True])
+                    # Raises if anything (a key row) would take the tap instead.
+                    self.browser.find_element(By.ID, 'login-submit').click()
+
+    def test_any_form_low_on_the_page_keeps_its_submit_above_the_keyboard(self):
+        self.load(width=1920)
+        self.js("""
+            const f = document.createElement('form');
+            f.id = 'low'; f.style.cssText = 'margin: 0 auto; width: 400px';
+            f.onsubmit = () => { window.__sent = true; return false; };
+            f.innerHTML = '<input id="low-name" type="text"><p style="height: 120px"></p>' +
+                          '<button id="low-go">Save</button>';
+            document.querySelector('.content-wrapper').appendChild(f);
+            f.scrollIntoView({block: 'end'});
+        """)
+        self.browser.find_element(By.ID, 'low-name').click()
+        self.assertEqual(self.submit_clear_of_keyboard('low-go'), [True, True])
+        self.browser.find_element(By.ID, 'low-go').click()
+        self.assertTrue(self.js('return window.__sent === true'))
