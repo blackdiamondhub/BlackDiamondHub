@@ -199,9 +199,9 @@ def _gen(value):
 def preflight(install, grants, payload):
     """S15.4 then the S4 permit. ``{"ok": true}`` or ``{"ok": false, "reason"}``; the order is fixed:
     an unknown attempt, a caller that isn't the bound connector, a changed authority (including an
-    attempt claimed for another build than the caller's admitted one), an attempt that isn't the
-    command's newest one sending, a passed send-by, a value the appliance's descriptor no longer allows,
-    then the permit taken already."""
+    attempt claimed for another build than the caller's admitted one, and a contract other than the one
+    the command was accepted under), an attempt that isn't the command's newest one sending, a passed
+    send-by, a value the appliance's descriptor no longer allows, then the permit taken already."""
     from . import apply, bindings, registry
     from .control import epoch
     from .control.common import ACCEPTED, EXECUTE, SENDING
@@ -247,6 +247,11 @@ def preflight(install, grants, payload):
         # bindings.capture, so they compare as they are.
         if (attempt.image or "") != (held.image or ""):
             return no("authority_changed")
+        # The contract, with the other authority checks (r2 ruling 2): a stale authority always reports
+        # authority_changed, never a later reason such as a passed deadline.
+        contract = registry.get(locked)  # under the lock, with the epoch row held (r2 (a))
+        if contract is None or contract.id != cmd.contract:
+            return no("authority_changed")
         newest = CommandAttempt.objects.filter(command_id=cmd.pk).order_by("-n").values_list("pk", flat=True).first()
         if (newest != attempt.pk or attempt.outcome != SENDING or attempt.transport != EXECUTE
                 or cmd.state != ACCEPTED or attempt.binding_id != now_gen):
@@ -258,9 +263,6 @@ def preflight(install, grants, payload):
         # since the command was accepted).
         from .control import pipeline
 
-        contract = registry.get(locked)  # under the lock, with the epoch row held (r2 (a))
-        if contract is None or contract.id != cmd.contract:
-            return no("authority_changed")
         if pipeline.value_reason(contract, cmd.control, cmd.value, locked.descriptor):
             return no("invalid_value")
         from .models import Command

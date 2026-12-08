@@ -20,11 +20,13 @@ each extension an active binding follows now, against the new image's, or agains
 when the new image drops it. A drop or merge that loosens anything waits for an admin too.
 
 **Live lookups** (:func:`get`, :func:`allowed`) resolve an extension only through the install that
-declares it: the schema in the manifest verified against its *admitted* image, and only while the pair
-(that image, that schema digest) is approved. The stored :class:`~appliances.models.ApplianceContract`
-row (the schema last admitted, mutable) is read by admission alone, to compare a new build with the one
-in use; :class:`~appliances.models.ContractApproval` rows keep every approved schema, for rollbacks.
-Neither is ever a live fallback: with nothing admitted and approved an appliance follows its base type.
+declares it. A container: the schema approved for its *admitted* image (the approval rows are bound to
+that image digest at admission), so while a rebuild is held its appliances keep the admitted build's
+contract and caps. An in-process app: the schema its manifest declares, while that pair is approved.
+The stored :class:`~appliances.models.ApplianceContract` row (the schema last admitted, mutable) is read
+by admission alone, to compare a new build with the one in use; approvals for any image other than the
+admitted one (older builds) are never read live, only once a rollback re-admits that image. With no
+approved build an appliance follows its base type.
 """
 import hashlib
 import logging
@@ -70,27 +72,64 @@ def stored(contract_id):
 
 
 def _admitted_manifest(install):
-    """``(image key, manifest)`` of what ``install`` runs as admitted: a container's manifest only when it
-    was verified against the very image admission named; an in-process app's as it is (key ""). None
-    when nothing is admitted."""
-    from . import bindings
-
-    if install is None or not install.enabled or install.manifest is None:
+    """``(image key, manifest)`` of an in-process app (key ""; the hub runs what it has), whatever its
+    state. None for a container (its authority comes from its admitted image's approvals) and when there
+    is no manifest."""
+    if install is None or install.manifest is None or install.is_container:
         return None
-    if install.is_container:
-        if not bindings.admitted_build(install):
-            return None
-        return _image_key(install.admitted_image), install.manifest
     return "", install.manifest
 
 
-def admitted_extension(install, contract_id):
-    """Extension ``contract_id`` exactly as ``install``'s admitted image declares it, when that pair
-    (image, schema digest) is approved; else None."""
+def _approved_for_image(install, contract_id):
+    """Extension ``contract_id`` as approved for ``install``'s admitted image (the newest approval when
+    there is more than one), or None. Whatever the install's state (r2 ruling 1: a held rebuild keeps the
+    last approved authority; disabling or stopping an install changes nothing here)."""
     from .models import ContractApproval
 
+    if install is None or not install.admitted_image:
+        return None
+    key = _image_key(install.admitted_image)
+    if not key:
+        return None
+    rows = (ContractApproval.objects.filter(image_digest=key, contract_id=contract_id).exclude(schema={})
+            .order_by("-approved_at", "-pk").values_list("schema", "schema_digest"))
+    for schema, digest in rows:
+        try:
+            c = contracts.Contract.from_dict(schema)
+            contracts.validate_extension(c, install.app_id)
+            if c.id != contract_id or contracts.schema_digest(c) != digest:
+                continue
+        except (TypeError, ValueError, KeyError):
+            continue
+        return c
+    return None
+
+
+def admitted_extension(install, contract_id):
+    """Extension ``contract_id`` as ``install``'s admitted build declared it, approved, while the install
+    is enabled (the live lookup); else None. See :func:`last_admitted`."""
+    if install is None or not install.enabled:
+        return None
+    return last_admitted(install, contract_id)
+
+
+def last_admitted(install, contract_id):
+    """Extension ``contract_id`` as the build ``install`` last admitted declared it, approved; else None.
+    Never depends on the install's state (enabled, disabled, stopped, failed, mid-update): it is both what
+    an enabled install's appliances follow and the "before" side of every admission.
+
+    A container: the schema approved for its *admitted image* (``ContractApproval``, bound to that image
+    digest at admission), never the manifest of what it runs now: while a rebuild is held, its appliances
+    keep the admitted build's contract and every cap, not their base type. An in-process app: its
+    manifest's declaration, when that pair is approved."""
+    from .models import ContractApproval
+
+    if install is None or not contracts.is_extension_id(contract_id):
+        return None
+    if install.is_container:
+        return _approved_for_image(install, contract_id)
     got = _admitted_manifest(install)
-    if got is None or not contracts.is_extension_id(contract_id):
+    if got is None:
         return None
     key, manifest = got
     for item in manifest.get("extensions") or ():
@@ -421,28 +460,17 @@ def bound_changes(app_id, items):
 
 
 def _admitted_schemas(install, contract_id):
-    """Extension ``contract_id`` as the build ``install`` has admitted declared it (approved), [] when
-    that build doesn't (its appliances follow their base type already: nothing to lose). A container's
-    comes from the approval rows of its admitted image (the image it runs may be a newer one, held: its
-    manifest is that one's); an in-process app's manifest is the admitted one (:func:`admitted_extension`)."""
-    from .models import ContractApproval
-
-    if not install.is_container:
-        ext = admitted_extension(install, contract_id)
-        return [ext] if ext is not None else []
-    key = _image_key(install.admitted_image)
-    if not key or not install.enabled:
-        return []
-    out = []
-    for schema in (ContractApproval.objects.filter(image_digest=key, contract_id=contract_id)
-                   .exclude(schema={}).values_list("schema", flat=True)):
-        try:
-            c = contracts.Contract.from_dict(schema)
-        except (TypeError, ValueError):
-            continue
-        if c.extends is not None:
-            out.append(c)
-    return out
+    """The "before" side of an admission for a retained binding on extension ``contract_id``: the schema
+    the install's last admitted build declared (approved), whatever the install's state
+    (:func:`last_admitted`; never the live, enabled-only lookup). A container with no admitted image yet
+    that still holds such a binding (a row from before admissions were kept) compares against the
+    contract's last approved schema: the stricter side. [] when there is nothing to lose."""
+    ext = last_admitted(install, contract_id)
+    if ext is None and install.is_container and not install.admitted_image:
+        ext = _last_approved(contract_id)
+        if ext is not None and ext.extends is None:
+            ext = None
+    return [ext] if ext is not None else []
 
 
 # -- admission -----------------------------------------------------------------------------------------

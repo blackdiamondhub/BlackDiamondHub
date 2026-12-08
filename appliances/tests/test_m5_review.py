@@ -4,7 +4,8 @@ negative control showing the check is what refuses.
 - HIGH 1 rates: any rolling-window limit that may let more through over some window waits for an admin;
   both appliance caps (base and extension) are enforced.
 - HIGH 2 live lookup: an appliance's contract comes from its connector's admitted, approved image, never
-  from the mutable registry row; a held image gives the base; a rollback gives the old build's schema.
+  from the mutable registry row; a held image keeps the admitted build's schema; a rollback gives the old
+  build's schema; no approved build gives the base.
 - HIGH 3 Connect authorises the proposal and build the admin saw (the stamp), rechecked under the locks.
 - HIGH 4 descriptors: accept, the lock-time recheck, the final checks and preflight all apply them;
   describe is fenced.
@@ -250,11 +251,14 @@ class LiveLookupTests(TestCase):
         self.assertEqual(self.controls(), {"feed"})
         self.assertIn("petkit_desiccant_days", registry.sensors(Appliance.objects.get(pk=self.feeder.pk)))
 
-    def test_a_held_image_gets_the_base_never_its_schema(self):
+    def test_a_held_image_keeps_the_admitted_builds_schema_never_its_own(self):
+        """Ruling: a held rebuild keeps the last approved authority (A's), never B's, never the base."""
         self.runs(self.m_b, DIGEST_B, DIGEST_A)  # B verified, still A admitted: held
         got = registry.get(Appliance.objects.get(pk=self.feeder.pk))
-        self.assertEqual(got.id, FEEDER)
+        self.assertEqual(got.id, EXT_ID)
+        self.assertEqual(set(got.controls), {"feed"})
         self.assertNotIn("petkit_light", got.controls)
+        self.assertIn("petkit_desiccant_days", got.sensors)
 
     def test_an_approved_rebuild_then_a_rollback(self):
         self.runs(self.m_b, DIGEST_B, DIGEST_B)
@@ -262,9 +266,20 @@ class LiveLookupTests(TestCase):
         self.runs(self.m_a, DIGEST_A, DIGEST_A)
         self.assertEqual(self.controls(), {"feed"})
 
-    def test_an_unapproved_pair_gets_the_base(self):
-        """The same image with a schema nobody approved for it (a manifest edited in place)."""
+    def test_an_unapproved_pair_never_gives_its_schema(self):
+        """The same image with a schema nobody approved for it (a manifest edited in place): the appliance
+        follows what was approved for that image, never the edit."""
         self.runs(self.m_b, DIGEST_A, DIGEST_A)
+        got = registry.get(Appliance.objects.get(pk=self.feeder.pk))
+        self.assertNotIn("petkit_light", got.controls)
+        self.assertEqual(set(got.controls), {"feed"})
+
+    def test_no_approved_build_gets_the_base(self):
+        from appliances.models import ContractApproval
+
+        ContractApproval.objects.filter(image_digest=registry._image_key(DIGEST_A)).delete()
+        self.assertEqual(registry.get(Appliance.objects.get(pk=self.feeder.pk)).id, FEEDER)
+        self.runs(self.m_b, DIGEST_B, DIGEST_A)  # held, and still nothing approved for A: base
         self.assertEqual(registry.get(Appliance.objects.get(pk=self.feeder.pk)).id, FEEDER)
 
     def test_an_ended_binding_gets_the_base(self):

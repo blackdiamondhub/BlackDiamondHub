@@ -5,6 +5,11 @@
   can't silently put its appliances on a looser contract. A narrowing stays automatic.
 - (a) The contract a command is checked against is read under the appliance's lock, the same fence as
   the binding generation and auth epoch it captures: accept, the claim/final checks and preflight.
+- Ruling 1: while a rebuild is held the appliance keeps the admitted build's contract and every cap; the
+  base only when no build was approved. Ruling 2: preflight reports a changed contract as
+  authority_changed before stale_attempt or deadline.
+- r2b HIGH: the "before" side of admission is the last admitted schema whatever the install's state
+  (disabled, stopped, failed, mid-update, any field of the row).
 """
 import inspect
 import uuid
@@ -78,7 +83,7 @@ class EffectiveChangesTests(SimpleTestCase):
         self.assertEqual(registry.effective_changes(registry._effective(DAILY), None), ["no contract"])
 
 
-class BoundAuthorityTests(TestCase):
+class _Bound(TestCase):
     """A container connector admitted at A (``DAILY``: a 1/d appliance cap) with a feeder bound to it."""
 
     databases = {"default", "history"}
@@ -125,6 +130,8 @@ class BoundAuthorityTests(TestCase):
         c = self.contract()
         return rate.caps(self.feeder.pk, "feed", c.controls["feed"], c, timezone.now())[0]
 
+
+class BoundAuthorityTests(_Bound):
     # dropping the whole extension
 
     def test_a_base_only_rebuild_waits_for_an_admin(self):
@@ -141,13 +148,16 @@ class BoundAuthorityTests(TestCase):
 
     def test_held_through_admission_and_the_cap_still_holds(self):
         """The reviewer's repro: a base-only PetKit rebuild must not let a second feed past 1/d. Held, the
-        rebuild gets no token (nothing is dispatched for it); back on A, the cap is A's."""
+        rebuild gets no token (nothing is dispatched for it), and while it is held the appliance keeps A's
+        contract and cap (ruling 1), not the base."""
         self.fed_an_hour_ago()
         self.assertFalse(self.second_feed_fits())
         self.run_image(DIGEST_B, base_only())
         with self.listed(DIGEST_B):
             self.assertEqual(bindings.admit_running(self.install), bindings.HELD)
         self.assertEqual(AppInstall.objects.get().admitted_image, DIGEST_A)
+        self.assertEqual(self.contract().id, EXT_ID)  # during the hold
+        self.assertFalse(self.second_feed_fits())
         self.run_image(DIGEST_A, self.m_a)  # the rebuild is rolled back while it waits
         self.assertEqual(self.contract().id, EXT_ID)
         self.assertFalse(self.second_feed_fits())
@@ -237,6 +247,239 @@ class BoundAuthorityTests(TestCase):
         self.assertIn("bound_changes(", inspect.getsource(registry.approve))
 
 
+# -- ruling 1: a held rebuild keeps the admitted build's authority -------------------------------------
+
+HEATER_ID = "rheemx.water_heater/1"
+HEATER = Extension(HEATER_ID, "Heater", extends="water_heater/1", owner="rheemx",
+                   rate={"appliance_cap": "1/min"})
+H_A = "ghcr.io/blackdiamondhub/rheemx@sha256:" + "a" * 64
+H_B = "ghcr.io/blackdiamondhub/rheemx@sha256:" + "b" * 64
+
+
+class HeldKeepsAdmittedTests(TestCase):
+    """While a rebuild is held, the appliance's effective contract and every cap equal the admitted
+    build's; the base only when no build was ever approved."""
+
+    databases = {"default", "history"}
+
+    def setUp(self):
+        patcher = mock.patch("appliances.worker.nudge")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        supervisor_runs_admitted(self, answer_mapping=False)
+        self.m_a = feeder_manifest("rheemx", extensions=[HEATER], types=["water_heater/1", HEATER_ID])
+        registry.record("rheemx", H_A, self.m_a)
+        self.install = make_install(
+            "rheemx", manifest=self.m_a, runtime=AppInstall.CONTAINER, manifest_fetched_at=timezone.now(),
+            manifest_image=H_A, publisher="blackdiamondhub", admitted_image=H_A)
+        self.heater = bindings.create_appliance("hpwh", self.install, "water_heater/1", "Water heater",
+                                                local_id="w1")
+        self.admitted = self.contract()
+        self.assertEqual(self.admitted.id, HEATER_ID)
+        self.assertEqual(self.admitted.rate["appliance_caps"], ["20/h", "1/min"])
+
+    def contract(self):
+        return registry.get(Appliance.objects.get(pk=self.heater.pk))
+
+    def hold(self, manifest):
+        AppInstall.objects.filter(pk=self.install.pk).update(manifest_image=H_B, manifest=manifest)
+        self.install.refresh_from_db()
+        entry = catalog.Admitted({"version": "0.3.0", "image": H_B})
+        entry.publisher = "blackdiamondhub"
+        with mock.patch.object(catalog, "by_image", return_value=entry):
+            self.assertEqual(bindings.admit_running(self.install), bindings.HELD)
+        self.assertEqual(AppInstall.objects.get(pk=self.install.pk).admitted_image, H_A)
+
+    def assert_admitted_authority(self):
+        got = self.contract()
+        self.assertEqual(got.id, self.admitted.id)
+        self.assertEqual(got.rate, self.admitted.rate)  # every cap, both windows
+        self.assertEqual(set(got.controls), set(self.admitted.controls))
+        for name, ctl in self.admitted.controls.items():
+            self.assertEqual(got.controls[name], ctl)
+        self.assertEqual(set(got.sensors), set(self.admitted.sensors))
+
+    def test_a_base_only_rebuild_held_keeps_both_caps(self):
+        self.hold(feeder_manifest("rheemx", extensions=[], types=["water_heater/1"]))
+        self.assert_admitted_authority()
+
+    def test_a_looser_rebuild_held_keeps_the_admitted_caps(self):
+        looser = Extension(HEATER_ID, "Heater", extends="water_heater/1", owner="rheemx", minor=1,
+                           rate={"appliance_cap": "10/min"})
+        self.hold(feeder_manifest("rheemx", extensions=[looser], types=["water_heater/1", HEATER_ID]))
+        self.assert_admitted_authority()
+
+    def test_no_approved_build_follows_the_base(self):
+        ContractApproval.objects.filter(contract_id=HEATER_ID).delete()
+        self.assertEqual(self.contract().id, "water_heater/1")
+        self.assertEqual(self.contract().rate, contracts.BASE["water_heater/1"].rate)
+
+    def test_negative_control_the_held_images_own_schema_would_differ(self):
+        """What following the held image (or the base) would have given: a looser contract."""
+        base = contracts.BASE["water_heater/1"]
+        self.assertNotEqual(registry._effective(HEATER).rate, base.rate)
+        self.assertIn("appliance cap loosened", registry.effective_changes(self.admitted, base))
+
+
+# -- r2b HIGH: the "before" side of admission never depends on the install's state ----------------------
+
+class _View:
+    """A supervisor view of the install (what ``remote.running_image`` parses), per state."""
+
+    def __init__(self, test, **view):
+        self.view = view
+        p = mock.patch("broker.remote.running_image", side_effect=self.running)
+        p.start()
+        test.addCleanup(p.stop)
+
+    def running(self, install, any_version=False):
+        from hub import guest_access
+
+        if not install.is_container:
+            return ""
+        row = AppInstall.objects.get(pk=install.pk)
+        return guest_access.running_image({"installed_version": row.version, **self.view},
+                                          None if any_version else row.version)
+
+
+class InstallStateTests(_Bound):
+    """Disabling, stopping or a failed update keeps the appliance bindings, so it must not turn off the
+    comparison against the last admitted schema (reviewer's builder repro: broker_app --disable, a base-only
+    rebuild admitted unreviewed, --enable, a second feed past 1/d)."""
+
+    def rebuild_to_base_only(self):
+        self.run_image(DIGEST_B, base_only())
+        with self.listed(DIGEST_B):
+            return bindings.admit_running(self.install)
+
+    def assert_cap_kept(self):
+        self.assertEqual(AppInstall.objects.get(pk=self.install.pk).admitted_image, DIGEST_A)
+        self.assertEqual(self.contract().id, EXT_ID)
+        self.assertFalse(self.second_feed_fits())
+
+    def test_disable_rebuild_enable_through_the_commands(self):
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        self.fed_an_hour_ago()
+        call_command("broker_app", "petkit", "--disable", stdout=StringIO())
+        self.install.refresh_from_db()
+        self.assertFalse(self.install.enabled)
+        self.assertEqual(self.rebuild_to_base_only(), bindings.HELD)
+        call_command("broker_app", "petkit", "--enable", stdout=StringIO())
+        self.install.refresh_from_db()
+        self.assertTrue(self.install.enabled)
+        self.assert_cap_kept()
+
+    def test_negative_control_the_enabled_only_lookup_let_it_through(self):
+        """The class of bug: the before side read through the live (enabled-only) lookup."""
+        from io import StringIO
+
+        from django.core.management import call_command
+
+        self.fed_an_hour_ago()
+        call_command("broker_app", "petkit", "--disable", stdout=StringIO())
+        live_only = lambda install, cid: [e for e in [registry.admitted_extension(install, cid)] if e]  # noqa: E731
+        with mock.patch.object(registry, "_admitted_schemas", side_effect=live_only):
+            self.assertEqual(self.rebuild_to_base_only(), "admitted")
+        call_command("broker_app", "petkit", "--enable", stdout=StringIO())
+        self.assertEqual(self.contract().id, FEEDER)
+        self.assertTrue(self.second_feed_fits())
+
+    def test_a_stopped_install(self):
+        self.fed_an_hour_ago()
+        _View(self, status="installed", state="stopped", image=DIGEST_B)
+        self.assertEqual(self.rebuild_to_base_only(), bindings.HELD)
+        self.assert_cap_kept()
+
+    def test_a_failed_install_still_running_the_rebuild(self):
+        self.fed_an_hour_ago()
+        _View(self, status="failed", rebuild_failed=True, image=DIGEST_B)
+        self.assertEqual(self.rebuild_to_base_only(), bindings.HELD)
+        self.assert_cap_kept()
+
+    def test_mid_update(self):
+        self.fed_an_hour_ago()
+        AppInstall.objects.filter(pk=self.install.pk).update(pending_image=DIGEST_B,
+                                                             pending_publisher="blackdiamondhub")
+        self.assertEqual(self.rebuild_to_base_only(), bindings.HELD)
+        self.assert_cap_kept()
+
+    # every state the row can be in: a new field can't open a way around the check
+
+    SKIP = {"id", "app_id", "port", "runtime", "admitted_image", "created", "updated"}
+
+    def states(self):
+        """One variant per AppInstall field: each boolean flipped, each nullable field null, each blank
+        string blank, each choice field at every choice."""
+        out = []
+        for f in AppInstall._meta.concrete_fields:
+            if f.name in self.SKIP:
+                continue
+            cur = getattr(AppInstall.objects.get(pk=self.install.pk), f.attname)
+            values = []
+            if f.get_internal_type() == "BooleanField":
+                values.append(not cur)
+            if f.null:
+                values.append(None)
+            if f.blank and f.get_internal_type() == "CharField":
+                values.append("" if cur else "x")
+            if f.choices:
+                values += [c for c, _ in f.choices]
+            out += [(f.attname, v) for v in values if v != cur]
+        # and the meaningful ones by value: mid-update, an on-demand app stopped
+        out += [("pending_image", DIGEST_B), ("pending_publisher", "blackdiamondhub"),
+                ("lifecycle", "on_demand"), ("manifest_image", DIGEST_B)]
+        return out
+
+    def test_every_install_state_keeps_the_before_side(self):
+        states = self.states()
+        for must in (("enabled", False), ("settings_pending", True), ("manifest", None),
+                     ("manifest_image", None), ("pending_image", DIGEST_B)):
+            self.assertIn(must, states)
+        for name, value in states:
+            with self.subTest(field=name, value=value):
+                sid = transaction_savepoint()
+                try:
+                    AppInstall.objects.filter(pk=self.install.pk).update(**{name: value})
+                    got = registry.bound_changes("petkit", [])
+                    self.assertEqual([b.contract_id for b in got], [EXT_ID])
+                    self.assertIn("appliance cap loosened", got[0].changes)
+                    self.assertFalse(registry.admission("petkit", DIGEST_B, base_only()).ok)
+                finally:
+                    transaction_rollback(sid)
+
+    def test_the_before_side_reads_no_state_field(self):
+        """Source guard: the before-side functions never look at a state of the install."""
+        for fn in (registry.last_admitted, registry._approved_for_image, registry._admitted_schemas,
+                   registry.bound_changes):
+            src = inspect.getsource(fn)
+            for word in (".enabled", "lifecycle", "pending_", "settings_pending", "manifest_image",
+                         "running_image", "live_image", "admitted_build", "admitted_extension("):
+                with self.subTest(fn=fn.__name__, word=word):
+                    self.assertNotIn(word, src.split('"""', 2)[-1])
+
+    def test_negative_control_the_live_lookup_is_state_gated(self):
+        """The live lookup does read ``enabled`` (a disabled connector's appliances follow nothing it
+        declares), which is why admission must not use it."""
+        AppInstall.objects.filter(pk=self.install.pk).update(enabled=False)
+        self.assertIsNone(registry.admitted_extension(AppInstall.objects.get(pk=self.install.pk), EXT_ID))
+        self.assertIsNotNone(registry.last_admitted(AppInstall.objects.get(pk=self.install.pk), EXT_ID))
+
+
+def transaction_savepoint():
+    from django.db import transaction
+
+    return transaction.savepoint()
+
+
+def transaction_rollback(sid):
+    from django.db import transaction
+
+    transaction.savepoint_rollback(sid)
+
+
 # -- (a): the contract under the appliance's lock --------------------------------------------------------
 
 class _DropBeforeLock:
@@ -293,7 +536,7 @@ class ContractUnderLockTests(OpsBase):
         self.assertNotEqual(cmd.reason, "unknown_control")
         self.assertEqual(self.accept("feed", 1, _Nothing()).contract, EXT_ID)
 
-    def sending(self):
+    def sending(self, send_in=30):
         now = timezone.now()
         gen, ep = epoch.current(self.feeder.pk)
         held = bindings.capture(self.install, self.feeder.key)
@@ -301,10 +544,11 @@ class ContractUnderLockTests(OpsBase):
             command_id=uuid.uuid4(), correlation_id=uuid.uuid4(), appliance_id=self.feeder.pk, binding_id=gen,
             contract=EXT_ID, control="feed", value=1, kind="action", principal_class="admin", via="screen",
             origin="ui", binding_gen=gen, auth_epoch=ep, transport=common.EXECUTE, state=common.ACCEPTED,
-            issued_at=now, send_by=now + timedelta(seconds=30))
+            issued_at=now - timedelta(seconds=60), send_by=now + timedelta(seconds=send_in))
         return CommandAttempt.objects.create(
             attempt_id=uuid.uuid4(), command=cmd, n=1, binding_id=gen, mapping_version=0, image=held.image,
-            transport=common.EXECUTE, outcome="sending", claimed_at=now, send_by=now + timedelta(seconds=30))
+            transport=common.EXECUTE, outcome="sending", claimed_at=now - timedelta(seconds=60),
+            send_by=now + timedelta(seconds=send_in))
 
     def preflight(self, attempt):
         return self.ok("appliances.preflight", {"attempt_id": str(attempt.pk),
@@ -319,6 +563,22 @@ class ContractUnderLockTests(OpsBase):
 
     def test_negative_control_preflight_with_the_same_contract(self):
         self.assertEqual(self.preflight(self.sending()), {"ok": True})
+
+    # ruling 2: a stale authority reports authority_changed before any deadline
+
+    def test_a_changed_contract_past_its_deadline_is_authority_changed(self):
+        attempt = self.sending(send_in=-5)
+        ContractApproval.objects.all().delete()
+        self.assertEqual(self.preflight(attempt), {"ok": False, "reason": "authority_changed"})
+
+    def test_negative_control_past_its_deadline_with_the_same_contract_is_deadline(self):
+        self.assertEqual(self.preflight(self.sending(send_in=-5)), {"ok": False, "reason": "deadline"})
+
+    def test_the_contract_check_comes_before_stale_attempt_and_deadline(self):
+        src = inspect.getsource(connector_ops.preflight)
+        at = src.index("contract.id != cmd.contract")
+        self.assertLess(at, src.index('no("stale_attempt")', src.index("newest =")))
+        self.assertLess(at, src.index('no("deadline")'))
 
     def checks(self, attempt):
         stale = registry.get(Appliance.objects.get(pk=self.feeder.pk))  # what dispatch read before the lock
