@@ -574,7 +574,7 @@ class StatusTests(FeedBase):
 
     def test_a_wake_only_for_what_the_app_may_see_by_itself(self):
         """r1 H2, the live-hint rule for wakes: a guest-capped app never wakes for an unshared appliance, nor
-        for the hub's own incident; it does for a change to its own view ("*")."""
+        for the hub's own incident; nor for a change to its own view ("*") by itself (r2 H1)."""
         set_shares(("home_appliances",), ())  # guests can use the app; the heater's data isn't shared
         self.hints()
         self.asleep()
@@ -586,9 +586,55 @@ class StatusTests(FeedBase):
                 self.hints()
                 self.assertFalse(PendingChange.objects.filter(install_id=self.app.pk).exists())
                 self.assertIsNone(self.wake_scope())
-        set_shares(("home_appliances",), [self.install])  # its view changed: everything
+        set_shares(("home_appliances",), [self.install])  # its view changed: "*", invalidated, no wake
+        self.invalidated.clear()
         self.hints()
-        self.assertEqual(self.wake_scope(), (True, {feed.WAKE_CHECK: [feed.ALL]}))
+        self.assertIn(((self.app.app_id,), None), self.invalidated)
+        self.assertIsNone(self.wake_scope())
+        Appliance.objects.filter(key="heater").update(verdict="ok")  # now shared: a key it sees
+        self.hints()
+        self.assertEqual(self.wake_scope(), (True, {feed.WAKE_CHECK: ["heater"]}))
+
+    def test_a_keyless_change_invalidates_but_wakes_nobody(self):
+        """r2 H1, the class: whatever raises "*" alone (an unrelated install's update, a mapping change of an
+        appliance the app isn't shared, a guest-list change, a grant) invalidates the tile and never asks a
+        wake; the wake needs a status key the app may see. Each sleeping recipient: the uncapped admin app
+        and a guest-capped one."""
+        from appliances.models import Mapping
+
+        self.assertTrue(Mapping.objects.filter(appliance=self.heater).exists())  # approved in setUp
+        capped = consumer_install("guestview", perms=(READ,))
+        set_shares(("home_appliances", "guestview"), ())  # both guest-capped; the heater unshared
+        other = consumer_install("weather", perms=("alerts",))
+        self.hints()
+        p = mock.patch.object(feed, "_asleep", side_effect=lambda fresh: fresh.pk in (self.app.pk, capped.pk))
+        p.start()
+        self.addCleanup(p.stop)
+        from broker.models import WakeState
+
+        cases = (
+            ("an unrelated install's update", lambda: AppInstall.objects.filter(pk=other.pk).update(
+                enabled=False)),  # a real change (a save stamp alone notes nothing)
+            ("a mapping change of an unshared appliance", lambda: Mapping.objects.filter(
+                appliance=self.heater).update(approved_at=None)),
+            ("a guest-list change", lambda: set_shares(("home_appliances", "guestview", "weather"), ())),
+            ("a grant change", lambda: AppInstall.objects.filter(pk=capped.pk).update(
+                granted_permissions=[READ, HISTORY])),
+        )
+        for name, change in cases:
+            with self.subTest(name):
+                WakeState.objects.all().delete()
+                self.invalidated.clear()
+                change()
+                feed.settle()
+                rows = dict(PendingChange.objects.filter(install_id__in=(self.app.pk, capped.pk))
+                            .values_list("install_id", "all_keys"))
+                self.assertTrue(rows and all(rows.values()), name)  # "*" alone
+                self.hints()
+                woke = {a for ids, _m in self.invalidated for a in ids}
+                self.assertTrue(woke & {self.app.app_id, capped.app_id}, name)  # invalidated
+                self.assertFalse(PendingChange.objects.filter(install_id__in=(self.app.pk, capped.pk)).exists())
+                self.assertFalse(WakeState.objects.exists(), name)
 
     def test_the_wake_and_the_clear_are_one_transaction(self):
         """r1 M5: a failure handing over the wake keeps the row (it is tried again), never a cleared row
@@ -626,13 +672,13 @@ class StatusTests(FeedBase):
         """``wake_scope_ok`` is what ``broker.wake`` asks when the wake runs: an unshare, a lost grant or a
         removed appliance since the request leaves nothing to wake for."""
         self.assertTrue(feed.wake_scope_ok(self.app, ["heater"]))
-        self.assertTrue(feed.wake_scope_ok(self.app, [feed.ALL]))
+        self.assertFalse(feed.wake_scope_ok(self.app, [feed.ALL]))  # never a cause by itself (r2 H1)
         self.assertTrue(feed.wake_scope_ok(self.app, [feed.HUB]))
         self.assertFalse(feed.wake_scope_ok(self.app, ["nope"]))
         set_shares(("home_appliances",), ())  # now guest-capped, heater unshared
         self.assertFalse(feed.wake_scope_ok(self.app, ["heater"]))
         self.assertFalse(feed.wake_scope_ok(self.app, [feed.HUB]))
-        self.assertTrue(feed.wake_scope_ok(self.app, ["nope", feed.ALL]))
+        self.assertFalse(feed.wake_scope_ok(self.app, ["nope", feed.ALL]))
         set_shares(("home_appliances",), [self.install])
         self.assertTrue(feed.wake_scope_ok(self.app, ["heater"]))
         AppInstall.objects.filter(pk=self.app.pk).update(granted_permissions=[])
@@ -652,6 +698,7 @@ class StatusTests(FeedBase):
         # window between the two).
         set_shares(("home_appliances",), ())
         with mock.patch.object(wake, "_why_not", return_value=(None, {})), \
+                mock.patch.object(wake, "_static_why_not", return_value=None), \
                 mock.patch.object(supervisor, "start") as start:
             out = wake.run_due(now=timezone.now() + timedelta(seconds=wake.WINDOW + 1))
         start.assert_not_called()
@@ -975,6 +1022,143 @@ class VisibilityFenceTests(LockBase):
                 cur.execute("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() "
                             "AND classid = %s", [feed.VISIBILITY_CLASS])
                 self.assertEqual(cur.fetchone()[0], 0)
+
+
+@override_settings(BDH_DEVICE_WRITE_HOSTS=FAKE)
+class WakeHandoffTests(VisibilityFenceTests):
+    """r2 H2, the class: every revocation (each write that hides the heater from the guest-capped app, an
+    unshare and a lost grant) raced against a scoped wake at both hand-offs. During the supervisor read
+    (no lock held yet): the hand-off sees it and starts nothing. After the scope check: the write waits and
+    the start is handed off before it commits. Without the hand-off locks and the fences (the negative
+    control) the write commits between the check and the start."""
+
+    def unshare(self):
+        from hub import guest_access
+        guest_access.share_connector(self.install.pk, False, by="test")
+
+    def revoke(self):
+        AppInstall.objects.filter(pk=self.app.pk).update(granted_permissions=[])
+
+    WRITERS = VisibilityFenceTests.WRITERS + ("unshare", "revoke")
+    # Only the writers and their reset are shared; the delivery tests run once, in VisibilityFenceTests.
+    test_every_hiding_write_waits_for_a_named_hint_in_flight = None
+    test_without_the_fence_the_name_leaks = None
+    test_every_hiding_write_takes_the_fence = None
+    test_a_key_that_moved_to_another_appliance_goes_as_everything = None
+    test_a_reading_does_not_take_the_fence = None
+
+    def tearDown_case(self):
+        AppInstall.objects.filter(pk=self.app.pk).update(granted_permissions=[READ])
+        super().tearDown_case()
+
+    def wake(self, on_read=None, after_scope=None):
+        """One scoped wake for the heater, through ``broker.wake._wake``. Returns (outcome, [whether the
+        write had committed when the start was handed off])."""
+        from broker import supervisor, wake
+
+        starts = []
+
+        def read(app_id, **kw):
+            if on_read:
+                on_read()
+            return {"running": False, "desired": "idle"}
+
+        with mock.patch.object(wake, "_static_why_not", side_effect=lambda i, g: None if i else "not_installed"), \
+                mock.patch.object(supervisor, "get_app", side_effect=read), \
+                mock.patch.object(supervisor, "health", return_value={"healthy": True}), \
+                mock.patch.object(supervisor, "start", side_effect=lambda *a, **kw: starts.append(
+                    self.done.is_set()) or {}), \
+                mock.patch.object(wake, "_after_scope", after_scope), \
+                mock.patch("hub.status.pull"):
+            _app, outcome = wake._wake(self.app.pk, None, "appliances_changed", 0, {feed.WAKE_CHECK: ["heater"]})
+        return outcome, starts
+
+    def writer(self, name):
+        self.done, pids = threading.Event(), set()
+
+        def write():
+            pids.add(_pid())
+            with transaction.atomic():
+                getattr(self, name)()
+            self.done.set()
+        return write, pids
+
+    def test_a_revocation_during_the_supervisor_read_is_seen(self):
+        for name in self.WRITERS:
+            with self.restored(), self.subTest(name):
+                write, _pids = self.writer(name)
+                outcome, starts = self.wake(on_read=lambda: self.thread(write).join(30))
+                self.assertEqual(self.errors, [])
+                self.assertTrue(self.done.is_set())
+                self.assertEqual((outcome, starts), ("out_of_scope", []), name)
+
+    def race_after_scope(self, name):
+        write, pids = self.writer(name)
+        seen = {}
+
+        def paused():
+            w = self.thread(write)
+            end = time.monotonic() + 3
+            while time.monotonic() < end and not self.done.is_set() and not self.waiting_on_a_lock(pids, 0.05):
+                pass
+            seen["w"] = w
+
+        outcome, starts = self.wake(after_scope=paused)
+        seen["w"].join(30)
+        self.assertEqual(self.errors, [])
+        self.assertTrue(self.done.is_set())  # it commits in the end
+        return outcome, starts
+
+    def test_a_revocation_after_the_scope_check_waits_for_the_hand_off(self):
+        for name in self.WRITERS:
+            with self.restored(), self.subTest(name):
+                outcome, starts = self.race_after_scope(name)
+                self.assertEqual((outcome, starts), ("woken", [False]), f"{name} committed before the start")
+                self.assertFalse(feed.wake_scope_ok(AppInstall.objects.get(pk=self.app.pk), ["heater"]))
+
+    def test_without_the_hand_off_locks_a_revocation_slips_in(self):
+        """The negative control: the same race with no hand-off locks and no visibility fence."""
+        from broker import wake
+
+        for name in self.WRITERS:
+            with self.restored(), self.subTest(name), mock.patch.object(wake, "HANDOFF_LOCKS", False), \
+                    mock.patch.object(feed, "VISIBILITY_FENCE", False):
+                outcome, starts = self.race_after_scope(name)
+                self.assertEqual((outcome, starts), ("woken", [True]), name)  # started after it was revoked
+
+    def test_a_busy_fence_keeps_the_claim(self):
+        """A writer holding the heater's fence past the hand-off's wait: "busy", nothing started, the claim
+        kept for a retry after its lease (not dropped, not finished)."""
+        from broker import wake
+        from broker.models import WakeState
+
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with transaction.atomic():
+                with connection.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", [feed.VISIBILITY_CLASS, self.heater.pk])
+                held.set()
+                release.wait(15)
+
+        h = self.thread(hold)
+        self.assertTrue(held.wait(15))
+        try:
+            now = timezone.now()
+            wake.request(self.app, "appliances_changed", now=now, scope={feed.WAKE_CHECK: ["heater"]})
+            self.done = threading.Event()
+            from broker import supervisor
+            with mock.patch.object(wake, "_static_why_not", return_value=None), \
+                    mock.patch.object(supervisor, "get_app", return_value={"running": False, "desired": "idle"}), \
+                    mock.patch.object(supervisor, "start") as start:
+                self.assertEqual(wake.run_due(now=now), [(self.app.app_id, "busy")])
+            start.assert_not_called()
+            state = WakeState.objects.get(install_id=self.app.pk)
+            self.assertIsNotNone(state.claim)
+            self.assertGreater(state.claimed_until, now)
+        finally:
+            release.set()
+            h.join(30)
 
 
 @override_settings(BDH_DEVICE_WRITE_HOSTS=FAKE)

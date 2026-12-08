@@ -591,9 +591,11 @@ def _asleep_status(plugin_id, stamp, mode, asleep, ttl, start_inv):
     """A sleeping app's status (M8 plan §2.10, r1 H3): never a wake from here.
 
     Served from its last good line: as it is while younger than its
-    ``wake_every``; "Checking..." when invalidated (the change's own scoped wake
-    is the hub's business, ``broker.wake``); stale when older, with a
-    time-driven wake asked for. With no last good line (a restart, or it aged
+    ``wake_every``; "Checking..." when invalidated (a change the app may see
+    asks for its own scoped wake, ``broker.wake``; a keyless one never does,
+    r2 H1); stale when older, with a time-driven wake asked for. The age alone
+    decides that ask, invalidated or not, so its timing says nothing about any
+    change. With no last good line (a restart, or it aged
     out) nothing is shown and a wake is asked for. Every wake asked for here is
     ``broker.wake``'s: rechecked, capped and conditional on the supervisor's
     desired state being idle, so an admin's stop or a crash backoff stands."""
@@ -606,13 +608,17 @@ def _asleep_status(plugin_id, stamp, mode, asleep, ttl, start_inv):
         last = cache.get(last_key)
         if last is not None and _inv(plugin_id, mode) != start_inv and not last.get("invalidated"):
             last = {**last, "invalidated": True}  # invalidated as it was read (belt and braces)
+        young = last is not None and time.time() - last["updated"] < asleep.wake_every
         if last is not None and last.get("invalidated"):
             cache.set(fresh_key, last, CHECKING_TTL)
-            return last
-        if last is not None and time.time() - last["updated"] < asleep.wake_every:
+            if young:
+                return last
+        elif young:
             cache.set(fresh_key, last, ttl(last["value"]) if callable(ttl) else ttl)
             return last
     _ask_wake(plugin_id)
+    if last is not None and last.get("invalidated"):
+        return last
     if last is not None:
         return {**last, "stale": True}
     raise NoStatus(f"{plugin_id} is asleep with no status line")

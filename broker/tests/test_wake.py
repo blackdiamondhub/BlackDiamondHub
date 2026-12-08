@@ -18,7 +18,8 @@ from datetime import timedelta
 from unittest import mock
 
 import httpx
-from django.test import TestCase
+from django.db import transaction
+from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 
 from broker import ratelimit, rpc, supervisor, wake
@@ -41,7 +42,7 @@ def scoped(*keys):
     return {CHECK: list(keys)}
 
 
-class WakeBase(TestCase):
+class _WakeSetup:
     def setUp(self):
         reset_broker()
         self.addCleanup(reset_broker)
@@ -51,10 +52,12 @@ class WakeBase(TestCase):
                                     manifest_image=TEST_IMAGE, generation=3)
         supervisor_runs_installs(self)
         self.view = {"running": False, "desired": "idle"}
+        self.healthy = True
         self.started, self.pulled = [], []
         for p in (mock.patch("broker.supervisor.enabled", return_value=True),
                   mock.patch("broker.supervisor.get_app", side_effect=lambda app_id, **kw: dict(self.view)),
                   mock.patch("broker.supervisor.start", side_effect=self.start),
+                  mock.patch("broker.supervisor.health", side_effect=lambda app_id: {"healthy": self.healthy}),
                   mock.patch("hub.status.pull", side_effect=lambda app_id, **kw: self.pulled.append(app_id) or 1)):
             p.start()
             self.addCleanup(p.stop)
@@ -70,6 +73,10 @@ class WakeBase(TestCase):
 
     def audits(self):
         return list(AuditEntry.objects.filter(op=wake.OP).order_by("id").values_list("allowed", "detail"))
+
+
+class WakeBase(_WakeSetup, TestCase):
+    pass
 
 
 class CapTests(WakeBase):
@@ -286,6 +293,32 @@ class ScopeTests(WakeBase):
         self.assertEqual(wake.request(self.install, "x", scope={CHECK: []}), "empty")
         self.assertFalse(WakeState.objects.exists())
 
+    def test_a_token_rotation_never_merges_old_scope(self):
+        """r2 M3: deferred work asked for one generation isn't merged into a request for the next; only the
+        new request stands (whatever the old one was: scoped or unscoped)."""
+        for old in (scoped("heater"), None):
+            with self.subTest(old=old):
+                WakeState.objects.all().delete()
+                AppInstall.objects.filter(pk=self.install.pk).update(generation=3)
+                self.install.refresh_from_db()
+                WakeState.objects.create(install_id=self.install.pk, last_wake_at=self.t0)
+                wake.request(self.install, "old", now=self.at(1), scope=old)
+                AppInstall.objects.filter(pk=self.install.pk).update(generation=4)  # a token rotation
+                self.install.refresh_from_db()
+                wake.request(self.install, "new", now=self.at(2), scope=scoped("pump"))
+                state = WakeState.objects.get()
+                self.assertEqual((state.deferred_gen, state.deferred_scope, state.deferred_event),
+                                 (4, scoped("pump"), "new"))
+                VISIBLE.discard("pump")
+                self.assertEqual(wake.run_due(now=self.at(300)), [("appl", "out_of_scope")])  # never "heater"
+                VISIBLE.add("pump")
+        # Same generation: still merged.
+        WakeState.objects.all().delete()
+        WakeState.objects.create(install_id=self.install.pk, last_wake_at=self.t0)
+        wake.request(self.install, "a", now=self.at(1), scope=scoped("heater"))
+        wake.request(self.install, "b", now=self.at(2), scope=scoped("pump"))
+        self.assertEqual(WakeState.objects.get().deferred_scope, scoped("heater", "pump"))
+
     def test_an_unscoped_wake_is_not_narrowed_by_a_scoped_one(self):
         WakeState.objects.create(install_id=self.install.pk, last_wake_at=self.t0)
         wake.request(self.install, "status_read", now=self.at(1))
@@ -367,6 +400,75 @@ class LeaseTests(WakeBase):
         wake.request(self.install, "x", now=self.t0, scope=scoped("heater"))
         wake.run_due(now=self.t0, wake=lambda *a: got.append(a) or ("appl", "ok"))
         self.assertEqual(got, [(self.install.pk, self.install.generation, "x", 0, scoped("heater"))])
+
+
+class HandoffTests(WakeBase):
+    def test_the_start_is_handed_off_then_health_waited_for_outside_the_locks(self):
+        calls = []
+        self.start = lambda app_id, wait=True, if_desired=None: calls.append(("start", wait, if_desired)) or {}
+        supervisor.start.side_effect = self.start
+        supervisor.health.side_effect = lambda app_id: calls.append(("health",)) or {"healthy": True}
+        wake.request(self.install, "x", now=self.t0)
+        self.assertEqual(wake.run_due(now=self.t0), [("appl", "woken")])
+        self.assertEqual(calls, [("start", False, "idle"), ("health",)])
+
+    def test_an_app_that_never_gets_healthy(self):
+        self.healthy = False
+        with mock.patch.object(wake, "HEALTH_WAIT", 0.05), mock.patch.object(wake, "HEALTH_POLL", 0.01):
+            wake.request(self.install, "x", now=self.t0)
+            self.assertEqual(wake.run_due(now=self.t0), [("appl", "unhealthy")])
+
+    def test_a_check_that_says_busy_keeps_the_claim(self):
+        VISIBLE.add("heater")
+        self.addCleanup(VISIBLE.clear)
+        wake.request(self.install, "x", now=self.t0, scope=scoped("heater"))
+        with mock.patch(f"{__name__}.visible", side_effect=wake.Busy("fence")):
+            self.assertEqual(wake.run_due(now=self.t0), [("appl", "busy")])
+        self.assertIsNotNone(WakeState.objects.get().claim)
+        self.assertEqual(self.started, [])
+        self.assertEqual(wake.run_due(now=self.at(wake.LEASE + 1)), [("appl", "woken")])
+
+
+class HandoffLockTests(_WakeSetup, TransactionTestCase):
+    """r2 H2: the hand-off holds the install's row FOR SHARE; a writer holding it (a grant change in
+    progress) makes the wake give up within the lock timeout and keep its claim, never wait or start."""
+
+    def test_a_held_install_row_is_busy_quickly(self):
+        from django.db import connection
+
+        if connection.vendor != "postgresql":
+            self.skipTest("Postgres only")
+        import threading
+        import time as _time
+
+        held, release, errors = threading.Event(), threading.Event(), []
+
+        def hold():
+            try:
+                with transaction.atomic():
+                    list(AppInstall.objects.select_for_update().filter(pk=self.install.pk))
+                    held.set()
+                    release.wait(15)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+            finally:
+                connection.close()
+
+        t = threading.Thread(target=hold, daemon=True)
+        t.start()
+        self.assertTrue(held.wait(15))
+        try:
+            wake.request(self.install, "x", now=self.t0)
+            began = _time.monotonic()
+            self.assertEqual(wake.run_due(now=self.t0), [("appl", "busy")])
+            self.assertLess(_time.monotonic() - began, 2.0)
+            self.assertEqual(self.started, [])
+            self.assertIsNotNone(WakeState.objects.get().claim)
+        finally:
+            release.set()
+            t.join(30)
+        self.assertEqual(errors, [])
+        self.assertEqual(wake.run_due(now=self.at(wake.LEASE + 1)), [("appl", "woken")])
 
 
 class OnlyTheHubWakesTests(WakeBase):

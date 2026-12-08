@@ -22,6 +22,15 @@ knows any app.
 - **Rechecked before every start** (:func:`_why_not`, then the scope): the install is enabled, its build
   confirmed (``remote.dispatchable``), still on the token generation the request was made for, has a status
   hook, and the supervisor's view says it is idle (an admin's stop or a crash backoff is never undone).
+- **Handed off under the authority locks** (r2 H2, :func:`_handoff`): after the supervisor's view is read,
+  the install and the scope are read again, and the start handed to the supervisor, in one transaction
+  holding what every revocation orders against, in the live hints' order: the guest list ``FOR SHARE``
+  (sharing), the install's fence shared (its token) and its row ``FOR SHARE`` (its grants, enabled state),
+  then whatever the scope check takes (``appliances.feed``: the appliances' visibility fences). A revocation
+  either commits before (seen: nothing starts) or waits until the start is handed off (it then revokes a
+  running app, as any revocation does). Each lock after the guest list waits at most
+  :data:`LOCK_TIMEOUT_MS`; a busy one (or a check raising :class:`Busy`) keeps the claim for a retry after
+  the lease. Health is waited for after the locks are released.
 - **Conditional start:** ``supervisor.start(if_desired="idle")`` goes to the supervisor's conditional route,
   which compares the desired state under the app's lock. An admin stop between the check and the hand-off
   wins (409 ``desired_changed``). A supervisor without the route (an old or rolled-back one) answers 404 and
@@ -57,9 +66,23 @@ MAX_KEYS = 256
 IDLE = "idle"
 OP = "app.wake"
 
+#: Each lock :func:`_handoff` takes after the guest list waits at most this long.
+LOCK_TIMEOUT_MS = 200
+#: Seconds to wait for a woken app's health check, after the hand-off.
+HEALTH_WAIT = 45.0
+HEALTH_POLL = 0.5
+#: Off only in the negative-control test, to show what the hand-off locks prevent.
+HANDOFF_LOCKS = True
+#: Tests: called inside the hand-off, after the scope check and before the start.
+_after_scope = None
+
 _lock = threading.Lock()
 _thread = None
 _kick = threading.Event()
+
+
+class Busy(Exception):
+    """A lock the hand-off needs is held by a writer: try again later (the claim stays)."""
 
 
 def merge_scope(a, b):
@@ -102,7 +125,10 @@ def request(install, event, now=None, scope=None):
                     state = WakeState.objects.create(install_id=install.pk)
                 if state.deferred_until is not None:
                     state.coalesced += 1
-                    state.deferred_scope = merge_scope(state.deferred_scope, scope)
+                    # Never merged across a token rotation (r2 M3): what was asked for the old generation
+                    # would be dropped anyway (generation_changed); only this request stands.
+                    same = state.deferred_gen == install.generation
+                    state.deferred_scope = merge_scope(state.deferred_scope, scope) if same else scope
                     outcome = "coalesced"
                 else:
                     state.deferred_scope = scope
@@ -187,28 +213,40 @@ def run_due(now=None, wake=None):
                 _audit(install.app_id, False, "abandoned", claim["event"], claim["coalesced"])
             out.append((install.app_id if install is not None else f"#{install_pk}", "abandoned"))
         else:
-            out.append((wake or _wake)(install_pk, claim["gen"], claim["event"], claim["coalesced"],
-                                       claim.get("scope")))
+            got = (wake or _wake)(install_pk, claim["gen"], claim["event"], claim["coalesced"], claim.get("scope"))
+            out.append(got)
+            if got[1] == "busy":
+                continue  # the claim stays: tried again once its lease has passed (at most MAX_TRIES)
         _finish(pk, claim["token"])
     return out
 
 
-def _why_not(install, generation):
-    """Why ``install`` mustn't be woken now (a short reason), else None, and the supervisor's view of it."""
-    from . import remote, supervisor
+def _static_why_not(install, generation):
+    """The reasons not to wake that the hub's own rows decide (no supervisor), else None."""
+    from . import remote
 
     if install is None:
-        return "not_installed", None
+        return "not_installed"
     if not install.enabled:
-        return "disabled", None
+        return "disabled"
     if not remote.can_sleep(install):
-        return "not_on_demand", None
+        return "not_on_demand"
     if generation is not None and install.generation != generation:
-        return "generation_changed", None
+        return "generation_changed"
     if not remote.dispatchable(install):
-        return "held", None
+        return "held"
     if "status" not in ((install.manifest or {}).get("hooks") or ()):
-        return "no_status", None
+        return "no_status"
+    return None
+
+
+def _why_not(install, generation):
+    """Why ``install`` mustn't be woken now (a short reason), else None, and the supervisor's view of it."""
+    from . import supervisor
+
+    reason = _static_why_not(install, generation)
+    if reason is not None:
+        return reason, None
     try:
         view = supervisor.get_app(install.app_id)
     except supervisor.SupervisorError:
@@ -231,6 +269,8 @@ def in_scope(install, scope):
             mod, _, name = check.rpartition(".")
             if getattr(import_module(mod), name)(install, list(keys)):
                 return True
+        except Busy:
+            raise
         except Exception:  # noqa: BLE001 - not certain: no wake
             log.exception("%s: wake scope check %s failed", install.app_id, check)
     return False
@@ -253,8 +293,6 @@ def _wake(install_pk, generation, event, coalesced, scope=None):
     install = AppInstall.objects.filter(pk=install_pk).first()
     app_id = install.app_id if install is not None else f"#{install_pk}"
     reason, _view = _why_not(install, generation)
-    if reason is None and not in_scope(install, scope):
-        reason = "out_of_scope"
     if reason == "awake":
         # Absorbed: it got the change itself; only its tile needs reading again.
         lifecycle.seen(install)
@@ -265,7 +303,10 @@ def _wake(install_pk, generation, event, coalesced, scope=None):
         log.info("%s: hub wake dropped (%s)", app_id, reason)
         return app_id, reason
     try:
-        view = supervisor.start(app_id, wait=True, if_desired=IDLE)
+        reason = _handoff(install_pk, generation, scope)
+    except Busy:
+        log.info("%s: hub wake waits (a lock it needs is busy)", app_id)
+        return app_id, "busy"
     except supervisor.Unsupported:
         reason = "supervisor_unsupported"
     except supervisor.Conflict as exc:
@@ -273,9 +314,8 @@ def _wake(install_pk, generation, event, coalesced, scope=None):
     except supervisor.SupervisorError as exc:
         log.info("%s: hub wake failed: %s", app_id, exc)
         reason = "start_failed"
-    else:
-        if view.get("healthy") is False:
-            reason = "unhealthy"
+    if reason is None and not _healthy(app_id):
+        reason = "unhealthy"
     if reason is not None:
         _audit(app_id, False, reason, event, coalesced)
         log.info("%s: hub wake dropped (%s)", app_id, reason)
@@ -284,6 +324,60 @@ def _wake(install_pk, generation, event, coalesced, scope=None):
     _audit(app_id, True, "event", event, coalesced)
     _pull(status, app_id)
     return app_id, "woken"
+
+
+def _handoff(install_pk, generation, scope):
+    """Read the install and the scope again and hand the start to the supervisor, in one transaction under
+    the authority locks (module docstring, r2 H2). Returns the reason it wasn't handed off, or None. Raises
+    :class:`Busy` when a lock isn't free in time, and the supervisor's errors."""
+    from django.db import OperationalError, connection
+
+    from hub import guest_access
+
+    from . import fence, supervisor
+    from .models import AppInstall
+
+    try:
+        with transaction.atomic():
+            if HANDOFF_LOCKS:
+                guest_access.share_row_for_share()
+                if connection.vendor == "postgresql":
+                    with connection.cursor() as cur:
+                        cur.execute(f"SET LOCAL lock_timeout = '{int(LOCK_TIMEOUT_MS)}ms'")
+                        fence.install(install_pk, shared=True)
+                        cur.execute(f"SELECT id FROM {AppInstall._meta.db_table} WHERE id = %s FOR SHARE",
+                                    [install_pk])
+                        cur.fetchall()
+            install = AppInstall.objects.filter(pk=install_pk).first()
+            reason = _static_why_not(install, generation)
+            if reason is None and not in_scope(install, scope):
+                reason = "out_of_scope"
+            if reason is not None:
+                return reason
+            if _after_scope is not None:
+                _after_scope()
+            supervisor.start(install.app_id, wait=False, if_desired=IDLE)
+    except OperationalError as exc:
+        if "lock" in str(exc).lower():
+            raise Busy(str(exc)) from exc
+        raise
+    return None
+
+
+def _healthy(app_id):
+    """Whether ``app_id`` answers its health check within :data:`HEALTH_WAIT` (no lock held)."""
+    from . import supervisor
+
+    end = time.monotonic() + HEALTH_WAIT
+    while True:
+        try:
+            if supervisor.health(app_id).get("healthy"):
+                return True
+        except supervisor.SupervisorError:
+            pass
+        if time.monotonic() >= end:
+            return False
+        time.sleep(HEALTH_POLL)
 
 
 def _pull(status, app_id):

@@ -212,7 +212,8 @@ class _Remote:
         self.starts = 0
         for p in (mock.patch("broker.remote.requests.request", side_effect=self.request),
                   mock.patch("broker.supervisor.enabled", return_value=True),
-                  mock.patch("broker.supervisor.start", side_effect=self.start)):
+                  mock.patch("broker.supervisor.start", side_effect=self.start),
+                  mock.patch("broker.supervisor.health", side_effect=lambda app_id: {"healthy": self.awake})):
             p.start()
             self.addCleanup(p.stop)
 
@@ -363,14 +364,31 @@ class SleepingStatusTests(_Remote, TransactionTestCase):
         self.assertEqual(self.starts, 0)
 
     def test_an_aged_invalidated_line_never_starts_it(self):
-        """"Checking..." for a change: the change's own scoped wake is the hub's business, not the tile's."""
+        """"Checking..." stays; the line's age alone asks for the time-driven (unscoped) wake, which is
+        conditional, so the admin's stop stands."""
         from broker.models import WakeState
 
         self.age(invalidated=True)
         self.stopped_by_admin()
         self.assertEqual(self.poll(GUEST)["text"], status.CHECKING_TEXT)
         self.assertEqual((self.starts, self.conditions), (0, []))
+        self.assertIsNone(WakeState.objects.get(install_id=self.install.pk).deferred_scope)
+        self.assertEqual(self.wake_runs(), [("cams", "desired_stopped")])
+        self.assertEqual(self.starts, 0)
+
+    def test_an_invalidation_alone_never_asks_for_a_wake(self):
+        """r2 H1: a keyless invalidation of a young line shows "Checking..." and asks nothing, so a wake's
+        timing never tells an app of a change it may not see (only the line's age asks)."""
+        from broker.models import WakeState
+
+        self.poll(GUEST)
+        self.awake = False
+        lifecycle.forget("cams")
+        status.invalidate(["cams"], "test")
+        for _ in range(3):
+            self.assertEqual(self.poll(GUEST)["text"], status.CHECKING_TEXT)
         self.assertFalse(WakeState.objects.exists())
+        self.assertEqual(self.starts, 0)
 
     def test_a_status_read_asks_for_a_wake_at_most_every_so_often(self):
         from broker.models import WakeState

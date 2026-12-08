@@ -205,12 +205,14 @@ WAKE_CHECK = "appliances.feed.wake_scope_ok"
 
 
 def wake_keys(fresh, row):
-    """The keys a wake for ``row`` may stand for: what ``fresh`` may see by itself under its effective cap
-    (the live-hint rule: a wake must not tell an app of a change its own reads wouldn't show). ``[ALL]``
-    for a change to its own view (a share, a grant); ``[]`` when nothing it may see changed its status, or
-    when that can't be told (no wake: fails closed)."""
-    if row["all_keys"]:
-        return [ALL]
+    """The keys a wake for ``row`` may stand for: the status keys ``fresh`` may see by itself under its
+    effective cap (the live-hint rule: a wake must not tell an app of a change its own reads wouldn't show).
+    ``[]`` when nothing it may see changed its status, or when that can't be told (no wake: fails closed).
+
+    ``"*"`` never stands for a wake by itself (r2 H1): it is raised by changes the app may not see (an
+    unrelated install's update, a mapping of an appliance it isn't shared). It invalidates the tile
+    (keyless, harmless) and the tile is read again on its own clock (``hub.status``: an aged line asks for
+    a time-driven wake). A row that is ``"*"`` and also names status keys the app may see wakes for those."""
     try:
         return [k for k in sorted(set(row.get("status_keys") or ())) if _sees(fresh, k)]
     except Exception:  # noqa: BLE001 - not certain: no wake
@@ -222,7 +224,7 @@ def _sees(install, key, shares=None):
     from .control import access, view
 
     if key == ALL:
-        return True
+        return False  # never a cause by itself (r2 H1; wake_keys)
     if key == HUB:
         return not access.capped(install.app_id, shares)  # the hub's own incidents: uncapped apps only
     return bool(view.viewable(install, view.Principal(), key))
@@ -236,13 +238,26 @@ def _recipient(install):
 def wake_scope_ok(install, keys):
     """``broker.wake``'s recheck when a scoped wake runs: ``install`` still reads appliances and still may
     see one of ``keys`` by itself (an unshare, an unbind, a removal or a lost grant since the request
-    leaves nothing to wake for)."""
+    leaves nothing to wake for).
+
+    Called inside ``broker.wake``'s hand-off, which holds the guest list, the install's fence and its row
+    (r2 H2). The named appliances are checked under their visibility fences, held shared to the end of
+    that transaction like a live hint's (:func:`_fence`), so an unbind, a rebind or a removal can't commit
+    between this check and the start. A fence a writer holds: ``broker.wake.Busy`` (tried again later); one
+    that can't be vouched for (no fence, or the key moved): that key doesn't count (fails closed)."""
     if not _recipient(install):
         return False
+    from broker import wake
+
     from .control import access
 
     shares = access.shared_list()
-    return any(_sees(install, k, shares) for k in keys)
+    named = sorted({k for k in keys if isinstance(k, str) and k not in (HUB, ALL)})
+    held = _fence(named) if named else {}
+    if held is RETRY:
+        raise wake.Busy("an appliance's visibility fence is held")
+    held = held or {}
+    return any(_sees(install, k, shares) for k in keys if k == HUB or k in held)
 
 
 def _asleep(fresh):
