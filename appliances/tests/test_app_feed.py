@@ -34,7 +34,7 @@ from appliances.models import (OPEN, Appliance, AuthEpoch, Binding, Command, Com
                                Incident, PendingChange, ViewRev)
 from broker import events_bridge, visitor
 from broker.models import AppInstall
-from broker.tests.base import reset_broker
+from broker.tests.base import make_install, manifest, reset_broker
 
 from .base import appliance, approved_mapping, supervisor_runs_admitted
 from .test_app_view import ViewBase
@@ -311,6 +311,24 @@ class HintTests(FeedBase):
         self.assertIn(self.app.pk, got)
         self.assertNotIn(reader.pk, got)
         self.assertFalse(PendingChange.objects.filter(install_id=reader.pk).exists())
+
+    def test_a_report_only_connector_gets_no_hints(self):
+        """Recipients are installs that may read appliances (read, history, control), never a connector
+        that only reports (f2 ruling); a reader still gets them, for named and for "*" changes alike."""
+        self.assertIn("appliances.report", AppInstall.objects.get(pk=self.install.pk).requested_permissions)
+        self.hints()
+        for change in (lambda: self.value(31), lambda: set_shares(("home_appliances",), ())):
+            change()
+            feed.settle()
+            self.assertFalse(PendingChange.objects.filter(install_id=self.install.pk).exists())
+            got = self.hints()
+            self.assertIn(self.app.pk, got)
+            self.assertNotIn(self.install.pk, got)
+        for perm in ("appliances.history:water_heater/1", "appliances.control:water_heater/1"):
+            other = consumer_install(perm.split(":")[0].split(".")[1], perms=(perm,))
+            self.hints()  # its install: "*"
+            set_shares(("home_appliances", perm), ())  # a guest-list change: "*" to every recipient
+            self.assertEqual(self.hints().get(other.pk, {}).get("keys"), feed.ALL, perm)
 
     def test_a_revoked_install_gets_everything(self):
         AppInstall.objects.filter(pk=self.app.pk).update(granted_permissions=[])
@@ -747,6 +765,139 @@ class VisibilityFenceTests(LockBase):
                 cur.execute("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() "
                             "AND classid = %s", [feed.VISIBILITY_CLASS])
                 self.assertEqual(cur.fetchone()[0], 0)
+
+
+@override_settings(BDH_DEVICE_WRITE_HOSTS=FAKE)
+class ConnectorFenceTests(LockBase):
+    """r3 H1: a raw rebind of the heater to connector D while D's authority (its publisher) changes. Both
+    writers in flight, a named hint paused in its send, each commit order: the name never goes out under an
+    authority that is gone by the time it is sent. Without the connector fence it does."""
+
+    def setUp(self):
+        super().setUp()
+        from .test_control import IMAGE
+        m = manifest(id="econet2", name="EcoNet 2", kind="connector", appliance_types=[self.heater.type], tiles=[],
+                     hooks=[], settings=[], settings_pages=[], permissions=["appliances.report"])
+        self.d = make_install("econet2", manifest=m, runtime=AppInstall.CONTAINER, manifest_fetched_at=timezone.now(),
+                              manifest_image=IMAGE, publisher="blackdiamondhub", admitted_image=IMAGE)
+        set_shares(("home_appliances", "rheem_hpwh"), [self.install, self.d])  # capped; both connectors shared
+        PendingChange.objects.all().delete()
+
+    def visible_now(self):
+        """Whether the capped app may see the heater in what is committed now."""
+        from appliances.control import view
+        return view.viewable(AppInstall.objects.get(pk=self.app.pk), view.Principal(), "heater")
+
+    def scenario(self, first):
+        """``first``: which writer is let commit first ("publisher" or "rebind"). Returns (sent keys, whether
+        the heater was still visible when the paused send was let go)."""
+        self.assertTrue(self.visible_now())
+        self.value(40)
+        opened, go_pub, pub_done, rebind_done = (threading.Event() for _ in range(4))
+        in_send, release, sent = threading.Event(), threading.Event(), []
+
+        def publisher():
+            with transaction.atomic():
+                AppInstall.objects.filter(pk=self.d.pk).update(publisher="someone-else")
+                opened.set()
+                go_pub.wait(15)
+            pub_done.set()
+
+        def rebind():
+            with transaction.atomic():
+                Binding.objects.filter(appliance_id=self.heater.pk, until__isnull=True).update(
+                    install=self.d, app_id="econet2")
+            rebind_done.set()
+
+        def push(row, generation, topic, data):
+            if row.pk == self.app.pk:
+                sent.append(data["keys"])
+                in_send.set()
+                release.wait(15)
+            return True
+
+        p = self.thread(publisher)
+        self.assertTrue(opened.wait(15), self.errors)
+        r = self.thread(rebind)
+        rebind_done.wait(1.0)  # with the fence it waits for the publisher change
+        with mock.patch.object(events_bridge, "push_now", return_value=True):
+            feed.flush()  # what is pending now (without the fence, the rebind's own "*") has gone
+        self.value(41)  # a reading: the next hint names the heater
+        with mock.patch.object(events_bridge, "push_now", side_effect=push):
+            d = self.thread(lambda: feed.deliver(self.app.pk))
+            in_send.wait(3)
+            if first == "publisher":
+                go_pub.set()
+                pub_done.wait(3)
+                rebind_done.wait(1.0)
+            else:
+                rebind_done.wait(1.0)
+                go_pub.set()
+                pub_done.wait(3)
+            visible = self.visible_now()  # everything that could commit meanwhile has
+            release.set()
+            go_pub.set()
+            for t in (d, p, r):
+                t.join(30)
+        self.assertEqual(self.errors, [])
+        return sent, visible
+
+    def test_the_name_never_goes_out_under_a_gone_authority(self):
+        for first in ("publisher", "rebind"):
+            with self.subTest(first):
+                sent, visible = self.scenario(first)
+                self.assertEqual(sent, [["heater"]])  # decided under the authority it had (connector C) ...
+                self.assertTrue(visible, first)  # ... and still had when it was let go
+                self.reset()
+
+    def test_without_the_connector_fence_the_name_leaks(self):
+        """The negative control: the connector fence made a no-op for the test (restored after)."""
+        from importlib import import_module
+        mig = import_module("appliances.migrations.0012_feed")
+        with connection.cursor() as cur:
+            cur.execute("CREATE OR REPLACE FUNCTION appliances_connector_fence(pk bigint, exclusive boolean) "
+                        "RETURNS void LANGUAGE plpgsql AS $$ BEGIN RETURN; END $$")
+        try:
+            sent, visible = self.scenario("publisher")
+        finally:
+            with connection.cursor() as cur:
+                cur.execute(mig.FUNCTIONS)
+        self.assertEqual(sent, [["heater"]])
+        self.assertFalse(visible)  # named after D's authority was gone: the leak
+
+    def reset(self):
+        Appliance.objects.filter(key="heater").delete()
+        AppInstall.objects.filter(pk=self.d.pk).update(publisher="blackdiamondhub")
+        self.heater = appliance(self.install)
+        AuthEpoch.objects.get_or_create(appliance=self.heater)
+        approved_mapping(self.heater, host="127.0.0.1", spec=CTRL_SPEC, roles=CTRL_ROLES)
+        set_shares(("home_appliances", "rheem_hpwh"), [self.install, self.d])
+        PendingChange.objects.all().delete()
+
+    def connector_locks(self):
+        with connection.cursor() as cur:
+            cur.execute("SELECT objid, mode FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() "
+                        "AND classid = %s ORDER BY objid", [feed.CONNECTOR_CLASS])
+            return cur.fetchall()
+
+    def test_raw_and_bulk_binding_writes_take_the_connector_fence(self):
+        old, new = self.install.pk, self.d.pk
+        with transaction.atomic():
+            Binding.objects.filter(appliance_id=self.heater.pk, until__isnull=True).update(install=self.d,
+                                                                                           app_id="econet2")
+            self.assertEqual(self.connector_locks(), sorted([(old, "ShareLock"), (new, "ShareLock")]))
+            transaction.set_rollback(True)
+        spare = Appliance.objects.create(key="spare", type=self.heater.type, name="Spare")  # no connector yet
+        b = Binding.objects.get(appliance_id=self.heater.pk, until__isnull=True)
+        with transaction.atomic():
+            b.pk, b.appliance, b.install, b.app_id = None, spare, self.d, "econet2"
+            Binding.objects.bulk_create([b])
+            self.assertEqual(self.connector_locks(), [(new, "ShareLock")])
+            transaction.set_rollback(True)
+        with transaction.atomic():
+            AppInstall.objects.filter(pk=self.install.pk).update(publisher="someone-else")
+            self.assertIn((old, "ExclusiveLock"), self.connector_locks())
+            transaction.set_rollback(True)
 
 
 @override_settings(BDH_DEVICE_WRITE_HOSTS=FAKE)

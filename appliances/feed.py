@@ -39,6 +39,9 @@ LOCK_TIMEOUT_MS = 200
 #: The visibility fence (migration ``0012_feed``, ``appliances_visibility_fence``): its advisory lock class,
 #: how long a named hint tries for it, and after how many misses in a row it goes as ``"*"`` instead.
 VISIBILITY_CLASS = 0x0B0F
+#: The connector fence's class (``appliances_connector_fence``): binding writes hold it shared, a change of
+#: the connector install exclusively, before any appliance fence. Delivery never takes it.
+CONNECTOR_CLASS = 0x0B10
 FENCE_WAIT = 0.2
 FENCE_MISSES = 3
 #: Off only in the negative-control test, to show what the fence prevents.

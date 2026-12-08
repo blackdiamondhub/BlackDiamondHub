@@ -15,24 +15,57 @@ from django.db import migrations, models
 #   - every write that can change who may see an appliance (its binding, its key, type, connector or removal,
 #     its mapping's state, its connector install) takes that appliance's visibility fence exclusively, in the
 #     same trigger: a live hint that names it holds the fence shared from the check to the send (r2 H1).
-#     Readings never take it.
+#     Readings never take it;
+#   - who reads an appliance and that connector's authority are serialised by a per-connector fence, before
+#     any appliance fence (r3 H1): a binding write (any path, bulk and raw included) holds its old and new
+#     connectors' fences shared; a connector install's change holds its own exclusively, then fences the
+#     appliances it reads. Connector fence, then appliance fence, everywhere.
 # The notes are written in READ COMMITTED only: a write inside a REPEATABLE READ snapshot (view.snapshot is
 # read-only) would make the commit-time bump a serialization failure, so it fails at once instead.
 
 FUNCTIONS = r"""
+-- The connector fence of install ``pk`` (r3 H1; class 0x0B10, ``appliances.feed.CONNECTOR_CLASS``): shared
+-- by every write of a binding to or from it, exclusive by a change of the install itself. So a binding can't
+-- join or leave a connector while that connector's authority (its publisher, its state) is changing.
+CREATE OR REPLACE FUNCTION appliances_connector_fence(pk bigint, exclusive boolean) RETURNS void
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF pk IS NULL THEN
+        RETURN;
+    END IF;
+    IF exclusive THEN
+        PERFORM pg_advisory_xact_lock(2832, (pk % 2147483647)::integer);
+    ELSE
+        PERFORM pg_advisory_xact_lock_shared(2832, (pk % 2147483647)::integer);
+    END IF;
+END $$;
+
 -- The visibility fence of appliance ``pk`` (r2 H1; class 0x0B0F, ``appliances.feed.VISIBILITY_CLASS``):
 -- exclusive here, to the end of the writer's transaction; shared (and only tried, never waited on) by
 -- ``appliances.feed.deliver`` while it names the appliance. Two pks that share a lock id only wait more.
+-- Its connector's fence first, shared (r3 H1: connector, then appliance).
 CREATE OR REPLACE FUNCTION appliances_visibility_fence(pk bigint) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE
+    c bigint;
 BEGIN
     IF pk IS NOT NULL THEN
+        FOR c IN SELECT DISTINCT install_id FROM appliances_binding
+                  WHERE appliance_id = pk AND until IS NULL AND install_id IS NOT NULL ORDER BY 1 LOOP
+            PERFORM appliances_connector_fence(c, false);
+        END LOOP;
         PERFORM pg_advisory_xact_lock(2831, (pk % 2147483647)::integer);
     END IF;
 END $$;
 
--- A binding (connect, rebind, unbind, a publisher change): who may see the appliance.
+-- A binding (connect, rebind, unbind, a publisher change): who may see the appliance. Its old and new
+-- connectors' fences first, shared, in id order (r3 H1), whatever wrote it (bulk and raw writes too).
 CREATE OR REPLACE FUNCTION appliances_feed_binding() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    a bigint := CASE WHEN TG_OP = 'INSERT' THEN NULL ELSE OLD.install_id END;
+    b bigint := CASE WHEN TG_OP = 'DELETE' THEN NULL ELSE NEW.install_id END;
 BEGIN
+    PERFORM appliances_connector_fence(least(a, b), false);
+    PERFORM appliances_connector_fence(greatest(a, b), false);
     IF TG_OP <> 'INSERT' THEN
         PERFORM appliances_visibility_fence(OLD.appliance_id);
     END IF;
@@ -191,6 +224,8 @@ BEGIN
     IF TG_OP <> 'UPDATE' OR (to_jsonb(OLD) - '{updated,manifest_fetched_at}'::text[])
             IS DISTINCT FROM (to_jsonb(NEW) - '{updated,manifest_fetched_at}'::text[]) THEN
         IF TG_OP <> 'INSERT' THEN
+            -- Exclusive first: no binding joins or leaves it until this commits; then the ones it has now.
+            PERFORM appliances_connector_fence(OLD.id, true);
             FOR a IN SELECT DISTINCT appliance_id FROM appliances_binding
                       WHERE install_id = OLD.id AND until IS NULL ORDER BY 1 LOOP
                 PERFORM appliances_visibility_fence(a);
@@ -221,13 +256,15 @@ BEGIN
     RETURN NULL;
 END $$;
 
+-- Whether an install may read appliances (or asked to): a consumer grant, never a connector's report
+-- (f2 ruling: a report-only connector gets no hints).
 CREATE OR REPLACE FUNCTION appliances_feed_wants(req jsonb, granted jsonb) RETURNS boolean
 LANGUAGE sql IMMUTABLE AS $$
     SELECT EXISTS (
         SELECT 1 FROM jsonb_array_elements_text(
             (CASE WHEN jsonb_typeof(req) = 'array' THEN req ELSE '[]'::jsonb END)
             || (CASE WHEN jsonb_typeof(granted) = 'array' THEN granted ELSE '[]'::jsonb END)) p
-        WHERE p LIKE 'appliances.%')
+        WHERE p ~ '^appliances\.(read|history|control)(:|$)')
 $$;
 
 -- At commit: this transaction's notes, folded. Fired once per note; the first does the work.
@@ -323,7 +360,7 @@ def _remove(apps, schema_editor):
                    "appliances_feed_command_of(uuid)", "appliances_feed_keyed()",
                    "appliances_feed_appliance(bigint)", "appliances_feed_note(text)",
                    "appliances_feed_seen(text)", "appliances_feed_binding()",
-                   "appliances_visibility_fence(bigint)"):
+                   "appliances_visibility_fence(bigint)", "appliances_connector_fence(bigint, boolean)"):
             cur.execute(f"DROP FUNCTION IF EXISTS {fn}")
 
 
