@@ -149,6 +149,11 @@ ROUTES = {
     "appliances_controls": "no controls section", "appliances_controls_send": "refused, nothing sent",
     "appliances_controls_keep": "no-op", "appliances_changes": "read-only list",
     "appliances_control_allow": "not approvable", "appliances_control_off": "harmless revoke",
+    # M5 proposals: POSTs that redirect to Connectors (swept above); a gone install is refused
+    # (test_m5_registry RegisterTests / ProposalViewTests).
+    "appliances_found_connect": "post; refused when the install is gone",
+    "appliances_found_ignore": "post, hides the proposal", "appliances_ignored_forget": "post",
+    "appliances_approve": "post; only a row an older image added",
 }
 
 

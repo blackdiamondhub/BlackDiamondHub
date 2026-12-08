@@ -81,10 +81,15 @@ def _event(e):
 
 
 def _card(appliance, now):
-    try:
-        units = {s: d.unit for s, d in ap.get_type(appliance.type).sensors.items()}
-    except ValueError:
-        units = {}
+    from . import registry
+
+    # The effective contract's units: an extension's sensors have theirs too.
+    units = {s: d.unit for s, d in registry.sensors(appliance).items()}
+    if not units:
+        try:
+            units = {s: d.unit for s, d in ap.get_type(appliance.type).sensors.items()}
+        except ValueError:
+            units = {}
     values = [{"sensor": v.sensor, "text": _value_text(v.value), "unit": units.get(v.sensor, "") if v.value is not None
                and not isinstance(v.value, (bool, list)) else "", "source": v.source,
                "age": _age((now - v.observed_at).total_seconds())} for v in appliance.values.all()]
@@ -135,7 +140,24 @@ def _card(appliance, now):
         "source": (mapping.source if mapping else "") or "",
         "error": mapping.last_error if mapping else "",
         "identity": identity.header(appliance),
-    } | (_loose_card(appliance) if (not connected or removing) else {}) | _control_card(appliance, now)
+    } | _reported_card(appliance) | (_loose_card(appliance) if (not connected or removing) else {}) \
+        | _control_card(appliance, now)
+
+
+def _reported_card(appliance):
+    """An appliance its connector found and an admin connected (M5): the readings are the connector's own
+    ("Reported by PetKit", §5.5 layer 2, never shown as verified), the card is read-only, and "Open
+    PetKit ›" goes to the app's own page when it has one. One an older hub image added during a rollback
+    is fenced until an admin connects it on Settings → Connectors."""
+    if not appliance.source_app:
+        return {"reported_by": "", "open_url": "", "open_name": "", "not_approved": False}
+    from broker import remote
+
+    install = AppInstall.objects.filter(app_id=appliance.source_app).first()
+    name = _install_name(install) if install is not None else appliance.source_app
+    has_ui = install is not None and "ui" in remote.capabilities(install.manifest or {})
+    return {"reported_by": name, "open_url": f"/apps/{appliance.source_app}/" if has_ui else "",
+            "open_name": name, "not_approved": appliance.approved_at is None, "source": ""}
 
 
 def _control_card(appliance, now):
@@ -147,7 +169,10 @@ def _control_card(appliance, now):
     if contract is None or not contract.controls:
         return {"controls": None, "changes": [], "changes_more": False}
     rows, more = ui.changes(appliance, now=now)
-    return {"controls": ui.section(appliance, now=now), "changes": rows, "changes_more": more}
+    # An appliance its connector registered (M5) is read-only here: its app's page sends, through the
+    # hub confirm sheet (H2). Its Changes list stays.
+    controls = None if appliance.source_app else ui.section(appliance, now=now)
+    return {"controls": controls, "changes": rows, "changes_more": more}
 
 
 def _loose_card(appliance):
@@ -260,8 +285,9 @@ def acknowledge(request, pk):
 # -- Settings → Connectors ---------------------------------------------------------------------------
 
 def _connector_installs():
-    return [i for i in AppInstall.objects.order_by("app_id")
-            if isinstance(i.manifest, dict) and i.manifest.get("kind") == "connector"]
+    from broker.remote import is_connector
+
+    return [i for i in AppInstall.objects.order_by("app_id") if is_connector(i.manifest)]
 
 
 def _types(install):
@@ -356,7 +382,8 @@ def _notes(request):
            "connected_to": flash.get("to", ""), "remove_failed": q.get("remove_failed") == "1",
            "remove_partial": "", "retry_failed": "", "retry_reason": "",
            "control_on": flash.get("control_on", ""), "control_off": flash.get("control_off", ""),
-           "control_err": flash.get("control_err", ""), "control_why": flash.get("control_why", "")}
+           "control_err": flash.get("control_err", ""), "control_why": flash.get("control_why", ""),
+           "ignored_name": flash.get("ignored", ""), "connect_err": flash.get("connect_err", "")}
     key, ident = q.get("key", ""), q.get("id", "")
     removing = (Appliance.objects.filter(key=key, pk=int(ident), remove_requested_at__isnull=False)
                 .values_list("name", flat=True).first() if key and ident.isdigit() else None)
@@ -386,7 +413,9 @@ def _control_row(appliance):
 
 @staff_page
 def connectors(request, errors=None, form=None, status=200):
-    from . import bindings
+    from broker import grants
+
+    from . import bindings, connector_ops
 
     now = timezone.now()
     rows = []
@@ -394,16 +423,131 @@ def connectors(request, errors=None, form=None, status=200):
         types = _types(install)
         items = []
         for a in bindings.bound_to(install).select_related("mapping"):
-            items.append({"appliance": a, "status": _status(a), "type_title": _type_title(a.type),
-                          "approved": bool(getattr(a, "mapping", None) and a.mapping.approved),
-                          "change": bool(bindings.candidates(a)), "control": _control_row(a)})
+            own = bool(a.local_id)  # its connector found it (M5): no mapping; connected or fenced
+            items.append({"appliance": a, "type_title": _type_title(a.type),
+                          "status": ("Connected" if a.approved_at else "") if own else _status(a),
+                          "approved": (a.approved_at is not None) if own
+                          else bool(getattr(a, "mapping", None) and a.mapping.approved),
+                          "change": bool(bindings.candidates(a)),
+                          # M5: Connect is the grant; the app sends through the confirm sheet (H2).
+                          "control": None if own else _control_row(a),
+                          "unapproved": a.approved_at is None,
+                          "source": _source_line(install) if own else ""})
+        # An app that finds its appliances itself (appliances.register) adds none by hand here.
+        finds = grants.APPLIANCES_REGISTER in (install.requested_permissions or ())
         rows.append({"install": install, "name": _install_name(install), "types": [(t, _type_title(t)) for t in types],
-                     "appliances": items})
+                     "appliances": items, "finds": finds})
     form = form or {}
     q = request.GET
     return _render(request, "appliances/connectors.html", "connectors", rows=rows, loose=_loose_rows(now),
+                   found=_found_rows(connector_ops.found()), ignored=_ignored_rows(connector_ops.ignored()),
                    errors_for=(errors or {}).get(form.get("app_id"), {}), form=form, created=q.get("created", ""),
                    deleted=q.get("deleted") == "1", status=status, **_notes(request))
+
+
+# -- proposals (M5: a connector's appliances.register; an admin connects or ignores each) ----------------
+
+CONNECT_ERRORS = {
+    "gone": "It's no longer waiting. Nothing has changed.",
+    "bad_name": "Give it a name of at most 80 characters.",
+    "not_a_connector": "Its app can't read it now. Nothing has changed.",
+    "key_taken": "The hub couldn't give it an id. Try again.",
+    "type_changed": "Its app now says it's another kind of appliance. Nothing has changed.",
+    "other_connector": "Another app reads it now. Nothing has changed.",
+    "busy": "Its app is updating. Nothing has changed. Try again in a minute.",
+}
+
+
+def _source_line(install):
+    return f"Reading from: {_install_name(install)}"
+
+
+def _app_names():
+    from broker.models import AppInstall
+
+    return {i.app_id: _install_name(i) for i in AppInstall.objects.all()}
+
+
+def _found_rows(proposals):
+    names = _app_names()
+    return [{"p": p, "app": names.get(p.app_id, p.app_id), "noun": _type_title(p.type).lower()} for p in proposals]
+
+
+def _ignored_rows(pairs):
+    names = _app_names()
+    return [{"row": r, "p": p, "app": names.get(r.app_id, r.app_id),
+             "type_title": _type_title(p.type) if p is not None else ""} for r, p in pairs]
+
+
+def _posted_proposal(request, pk):
+    from .models import ApplianceProposal
+
+    return ApplianceProposal.objects.filter(pk=pk).first()
+
+
+@staff_page
+@require_POST
+def proposal_connect(request, pk):
+    from broker import leases
+
+    from . import connector_ops
+
+    p = _posted_proposal(request, pk)
+    if p is None:
+        _flash(request, connect_err=CONNECT_ERRORS["gone"])
+        return redirect(reverse("appliances_connectors"))
+    name = request.POST.get("appliance_name")
+    try:
+        appliance = connector_ops.connect(p.pk, request.user, name=name if name is not None else None)
+    except connector_ops.ConnectError as exc:
+        _flash(request, connect_err=CONNECT_ERRORS.get(exc.code, CONNECT_ERRORS["gone"]))
+        return redirect(reverse("appliances_connectors") + "#found")
+    except leases.Busy:
+        _flash(request, connect_err=CONNECT_ERRORS["busy"])
+        return redirect(reverse("appliances_connectors") + "#found")
+    _flash(request, connected=appliance.name, to=_app_names().get(p.app_id, p.app_id))
+    return redirect(reverse("appliances_connectors") + f"#appliance-{appliance.key}")
+
+
+@staff_page
+@require_POST
+def proposal_ignore(request, pk):
+    from . import connector_ops
+
+    p = connector_ops.ignore(pk)
+    if p is not None:
+        _flash(request, ignored=p.name)
+    return redirect(reverse("appliances_connectors"))
+
+
+@staff_page
+@require_POST
+def ignored_forget(request, pk):
+    """"Stop ignoring" an ignored device its app doesn't propose now (after a reinstall): it comes back
+    under Found the next time the app reports it."""
+    from . import connector_ops
+
+    connector_ops.unignore(pk)
+    return redirect(reverse("appliances_connectors"))
+
+
+@staff_page
+@require_POST
+def appliance_approve(request, key):
+    """Connect again an appliance that is bound but not connected (an older hub image added it)."""
+    from . import connector_ops
+
+    appliance = _posted_appliance(request, key)
+    if appliance is not None and connector_ops.approve_existing(appliance.pk, request.user):
+        _flash(request, connected=appliance.name, to=_status_app(appliance))
+    return redirect(reverse("appliances_connectors") + f"#appliance-{key}")
+
+
+def _status_app(appliance):
+    from . import bindings
+
+    b = bindings.active(appliance)
+    return _install_name(b.install) if b is not None else ""
 
 
 def _key_from(name):
@@ -423,7 +567,9 @@ def appliance_new(request, app_id):
         # Only a name the hub knows (its catalog), never text from the URL.
         _flash(request, gone=names._clean(names._catalog_app(app_id, None).get("name")) or "That connector")
         return redirect(reverse("appliances_connectors"))
-    if (install.manifest or {}).get("kind") != "connector":
+    from broker.remote import is_connector
+
+    if not is_connector(install.manifest):
         raise Http404("not a connector")
     name = request.POST.get("label", "").strip()
     key = request.POST.get("key", "").strip().lower() or _key_from(name)

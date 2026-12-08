@@ -1052,12 +1052,41 @@ def _saver_sources(app_id, manifest):
     return tuple(out)
 
 
+CAPABILITIES = ("ui", "tools", "connector")
+
+
+def capabilities(manifest):
+    """What an app's manifest says it does: a frozenset of ``ui``, ``tools`` and ``connector``.
+
+    bdh-sdk 0.66+ manifests list ``capabilities``; older ones only say ``kind: "connector"`` (a
+    headless connector) or nothing (an app with pages). Unknown capabilities are dropped. The only
+    place that reads ``kind`` (a static test keeps it so).
+    """
+    if not isinstance(manifest, dict):
+        return frozenset()
+    caps = manifest.get("capabilities")
+    if isinstance(caps, (list, tuple)):
+        return frozenset(c for c in caps if c in CAPABILITIES)
+    return frozenset({"connector"}) if manifest.get("kind") == "connector" else frozenset({"ui"})
+
+
+def is_connector(manifest):
+    """True when the app reads or controls appliances for the hub (with or without pages)."""
+    return "connector" in capabilities(manifest)
+
+
+def headless_connector(manifest):
+    """A connector with no pages of its own: hidden from guests and from the app list's tiles."""
+    caps = capabilities(manifest)
+    return "connector" in caps and "ui" not in caps
+
+
 def _kind(manifest):
-    return "connector" if manifest.get("kind") == "connector" else "app"
+    return "connector" if headless_connector(manifest) else "app"
 
 
 def _appliance_types(manifest):
-    if _kind(manifest) != "connector":
+    if not is_connector(manifest):
         return ()
     return tuple(t for t in manifest.get("appliance_types") or () if isinstance(t, str))
 

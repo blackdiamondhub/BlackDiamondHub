@@ -48,7 +48,8 @@ def contract_of(appliance):
         registry = None
     if registry is not None and hasattr(registry, "get"):
         try:
-            got = registry.get(type_id)
+            # An appliance: the contract its connector was bound with (an extension id or its base type).
+            got = registry.get(appliance)
         except Exception:  # noqa: BLE001 - an unknown or broken registration: no controls
             got = None
         if got is not None:

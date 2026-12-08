@@ -29,7 +29,13 @@ MAX_EVIDENCE = 50
 # Without an approved mapping (values pushed by the connector only), how fresh its values must be.
 PUSH_FRESHNESS = 600
 
-NOUNS = {"water_heater": "heater", "heat_pump": "heat pump"}
+NOUNS = {"water_heater": "heater", "heat_pump": "heat pump", "lights": "light", "pet_feeder": "feeder"}
+
+#: Families a connector names whose loudness the hub fixes (M5): the connector says what holds, the hub how
+#: much it matters. A feeder's desiccant is routine maintenance, so it never pushes, whatever the signal says;
+#: a lapsed vendor sign-in and low food are a check, an empty feeder a problem.
+LOGIN_EXPIRED, FOOD_LOW, FOOD_EMPTY, DESICCANT = "login_expired", "food_low", "food_empty", "desiccant"
+FAMILY_SEVERITY = {LOGIN_EXPIRED: ap.CHECK, FOOD_LOW: ap.CHECK, FOOD_EMPTY: ap.PROBLEM, DESICCANT: ap.MAINTENANCE}
 
 # Rules run from the worker, the tick and broker requests: one at a time.
 _lock = threading.RLock()
@@ -154,11 +160,12 @@ def maintenance_headline(appliance, text):
 def _signal_condition(appliance, family, signals):
     top = max(signals, key=lambda s: ap.severity_rank(s.severity))
     explains = tuple(sorted({f for s in signals for f in (s.explains or ())}))
-    if top.severity == ap.MAINTENANCE:
+    severity = FAMILY_SEVERITY.get(family, top.severity)
+    if severity == ap.MAINTENANCE:
         headline = maintenance_headline(appliance, top.text)
     else:
         headline = top.text or f"{appliance.name} reports {top.code}."
-    return Condition(family, top.severity, headline[:400], text=top.text, howto=top.howto,
+    return Condition(family, severity, headline[:400], text=top.text, howto=top.howto,
                      codes=sorted(s.code for s in signals), explains=explains)
 
 
