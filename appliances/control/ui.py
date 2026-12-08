@@ -17,7 +17,7 @@ from bdh_sdk.appliance_contracts import parse_rate
 
 from ..models import Command, Mapping
 from . import gate, policy, rate, results
-from .common import ACCEPTED, ADMIN, GUEST, HUB, REFUSED, contract_of
+from .common import ACCEPTED, ADMIN, EXECUTE, GUEST, HUB, REFUSED, contract_of, transport_for
 from .transport import GRID_EPS, NotSent, climate_grid
 
 log = logging.getLogger(__name__)
@@ -44,6 +44,10 @@ NO_HOT_WATER = {("mode", "off"), ("vacation", True)}
 # Section states, in the order they win (§7.2 table).
 OK, GATE_CLOSED, NOT_ALLOWED, RENEW, STOPPED, NO_READING, NO_LINK, NOT_READY = (
     "ok", "gate_closed", "not_allowed", "renew", "stopped", "no_reading", "no_link", "not_ready")
+# M5 H2 review r1-5: a connector appliance (execute) is sent from its app's page, never from this card, and
+# never through the hub's ESPHome gate or link. Its card shows its controls read-only and one of these.
+IN_APP, PAUSED = "in_app", "paused"
+PAUSED_ADMIN = "Control is paused for maintenance."
 
 
 clock = results.clock
@@ -215,7 +219,51 @@ def _note(state, appliance, install):
         return {"text": f"Can't change it right now: the hub has no direct link to the {noun(appliance)}."}
     if state == NOT_READY:
         return {"text": f"Waiting for the {noun(appliance)} to report its settings."}
+    if state == PAUSED:
+        return {"text": PAUSED_ADMIN, "kind": "warn"}
+    if state == IN_APP:
+        from broker.names import install_name
+
+        name = install_name(install)
+        return {"text": f"Change it from {name}.", "link": f"Open {name} →", "url": f"/apps/{install.app_id}/"}
     return None
+
+
+def _execute_section(appliance, binding, now):
+    """The read-only section of a connector appliance (``execute``): its admitted effective contract's
+    controls with their labels, and its state. Never asks the ESPHome gate or link: neither sends it."""
+    from . import execute_path, quiesce
+
+    contract = execute_path.effective_contract(appliance)
+    if contract is None or not contract.controls:
+        return None
+    install = binding.install
+    approval = policy.approval_state(appliance.pk, binding.pk, None, transport=EXECUTE)
+    if quiesce.is_paused():
+        state = PAUSED  # first: while paused nothing is sent, whatever else is true
+    elif approval == "none":
+        state = NOT_ALLOWED
+    elif approval == "renew":
+        state = RENEW
+    elif install is None or not install.enabled:
+        state = STOPPED
+    else:
+        state = IN_APP
+    controls = []
+    for name, ctl in contract.controls.items():
+        c = {"name": name, "label": ctl.label or name, "type": ctl.type, "reported": None,
+             "reported_text": "", "source": "", "budget": "", "cap": "", "cap_short": "", "locked": True}
+        cmd = _command(appliance, name, now)
+        c["command"] = cmd
+        controls.append(c)
+    return {
+        "key": appliance.key, "state": state, "enabled": False, "readonly": True,
+        "note": _note(state, appliance, install), "clock": False, "controls": controls, "overrides": [],
+        "stay": "", "warn_on": [], "force_text": "", "poll_ms": POLL_IDLE_MS,
+        "urls": {"json": reverse("appliances_controls", args=[appliance.key]),
+                 "send": reverse("appliances_controls_send", args=[appliance.key]),
+                 "keep": reverse("appliances_controls_keep", args=[appliance.key])},
+    }
 
 
 def _command(appliance, name, now):
@@ -244,8 +292,14 @@ def section(appliance, now=None, link_fn=None):
     from .. import bindings
 
     now = now or timezone.now()
+    if appliance.remove_requested_at is not None:
+        return None
+    transport = transport_for(appliance)
+    if transport == EXECUTE:
+        binding = bindings.active(appliance)
+        return None if binding is None else _execute_section(appliance, binding, now)
     contract = contract_of(appliance)
-    if contract is None or not contract.controls or appliance.remove_requested_at is not None:
+    if contract is None or not contract.controls:
         return None
     binding = bindings.active(appliance)
     if binding is None:

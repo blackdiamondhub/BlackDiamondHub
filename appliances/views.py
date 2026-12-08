@@ -166,12 +166,16 @@ def _control_card(appliance, now):
     from .control import common, ui
 
     contract = common.contract_of(appliance)
+    if common.transport_for(appliance) == common.EXECUTE:
+        from .control import execute_path
+
+        contract = execute_path.effective_contract(appliance)  # what it may be sent, not what it declares
     if contract is None or not contract.controls:
         return {"controls": None, "changes": [], "changes_more": False}
     rows, more = ui.changes(appliance, now=now)
     # An appliance its connector registered (M5) is read-only here: its app's page sends, through the
-    # hub confirm sheet (H2). Its Changes list stays.
-    controls = None if appliance.source_app else ui.section(appliance, now=now)
+    # hub confirm sheet (H2). Its section says so (or that control is paused); its Changes list stays.
+    controls = ui.section(appliance, now=now)
     return {"controls": controls, "changes": rows, "changes_more": more}
 
 

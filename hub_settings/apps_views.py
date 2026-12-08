@@ -861,7 +861,8 @@ def manage_approve_types(request, app_id):
     if outcome == approval.NOTHING:
         messages.info(request, f"Nothing is waiting for approval for {name}.")
     elif outcome == bindings.MISMATCH:
-        messages.error(request, f"Approved what you saw, but {name} is running a newer build now. Check it again.")
+        # M5 H2 §2.3: nothing is committed unless the build is admitted in the same transaction.
+        messages.error(request, f"Not approved: {name} is running a newer build now. Nothing changed. Check it again.")
     elif outcome == approval.CHANGED:
         messages.error(request, f"What {name} asks for changed since this page loaded. Check it again.")
     elif outcome == approval.REFUSED:
@@ -876,9 +877,9 @@ def manage_approve_types(request, app_id):
             names, total = approval.carried_names(snap)
             note = " " + nouns.carried_note(names, total)
         messages.success(request, f"Approved. {name} can use its new controls.{note}")
-    else:  # HELD for a reason that isn't its types (the catalog can't vouch for the build yet)
-        messages.success(request, f"Approved. {name} can use its new controls once the hub has checked "
-                                  "this build; that happens on its own within a few minutes.")
+    else:  # HELD (the catalog can't vouch for the build yet): rolled back with the admission (§2.3)
+        messages.warning(request, f"Not approved yet: the hub hasn't checked this build of {name}. Nothing "
+                                  "changed. Try again in a few minutes.")
     return redirect(reverse("hub_settings_app_manage", args=[app_id]))  # the message shows above the card
 
 def _talks_to(request, record):

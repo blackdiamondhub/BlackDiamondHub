@@ -186,7 +186,8 @@
         (d.overrides || []).forEach(function (o) { kids.push(self.banner(o)); });
         var sec = el('div', { class: 'apc-sec' }, [el('h3', { text: 'Controls' })]);
         d.controls.forEach(function (c) { sec.appendChild(self.ctl(c)); });
-        if (d.note) sec.appendChild(note('info', d.note));
+        if (d.readonly) sec.classList.add('apc-ro', 'apc-ro-' + d.state);
+        if (d.note) sec.appendChild(note(d.note.kind || 'info', d.note));
         kids.push(sec);
         this.root.replaceChildren.apply(this.root, kids);
         this.clock(d.clock);
@@ -244,11 +245,16 @@
 
     Section.prototype.ctl = function (c) {
         var box = el('div', { class: 'apc-ctl', 'data-control': c.name }, [el('div', { class: 'apc-lbl', id: 'apc-l-' + this.data.key + '-' + c.name, text: c.label })]);
+        if (this.data.readonly) return this.result(c, box);  // a connector appliance: its app's page sends
         if (c.type === 'enum') this.mode(c, box);
         else if (c.type === 'num') this.temp(c, box);
         else this.toggle(c, box);
         if (c.budget && this.data.enabled) box.appendChild(note('info', { text: c.budget }));
         this.act(c, box);
+        return this.result(c, box);
+    };
+
+    Section.prototype.result = function (c, box) {
         var cmd = c.command;
         if (cmd && !(this.stage[c.name] && cmd.final)) {
             box.appendChild(el('div', { class: 'apc-resrow' }, [el('div', { class: 'apc-res t-' + cmd.tone, role: 'status' }, [
