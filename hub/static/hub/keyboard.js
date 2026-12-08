@@ -1,7 +1,13 @@
 /* On-screen keyboard for the hub's own wall display.
  *
- * Only runs on the hub screen: a wide touch-only device (coarse pointer, no
- * hover). Override with localStorage 'hub-kb' = 'on' | 'off'.
+ * Runs in the BDH Display kiosk (the app puts window.BDHDisplay in every
+ * frame, app iframes included) at any width, and on other wide touch-only
+ * devices (coarse pointer, no hover). Override with localStorage 'hub-kb' =
+ * 'on' | 'off'. Wherever it runs, Android's own keyboard is kept away by
+ * inputmode="none" on each field it covers, set before the field takes focus.
+ *
+ * The hub (hub/static/hub/keyboard.js) and bdh-sdk
+ * (bdh_sdk/runtime/static/bdh/keyboard.js) ship the same file: change both.
  */
 (function () {
     'use strict';
@@ -11,6 +17,7 @@
         try { pref = localStorage.getItem('hub-kb'); } catch (e) { /* private mode */ }
         if (pref === 'on') return true;
         if (pref === 'off') return false;
+        if ('BDHDisplay' in window) return true;
         const mq = (q) => window.matchMedia && window.matchMedia(q).matches;
         return window.innerWidth >= 1280 && mq('(any-pointer: coarse)') && !mq('(any-hover: hover)');
     }
@@ -31,9 +38,22 @@
         return TYPES.includes((el.dataset.kbType || el.getAttribute('type') || 'text').toLowerCase());
     }
 
+    // A digits-only pattern: [0-9]{4,8}, \d{6}, \d+ ...
+    const DIGITS = /^(\[0-9\]|\\d)(\{\d+(,\d*)?\}|[+*])?$/;
+
     function kind(el) {
-        const t = (el.dataset.kbType || el.getAttribute('type') || 'text').toLowerCase();
+        if (el.dataset.kbType) {
+            const k = el.dataset.kbType.toLowerCase();
+            return k === 'number' || k === 'tel' ? 'num' : k;
+        }
+        const t = (el.getAttribute('type') || 'text').toLowerCase();
         if (t === 'number' || t === 'tel') return 'num';
+        // inputmode="numeric" gets the number pad only on a field that takes digits
+        // alone (one-time codes, PINs); MM-DD or h:mm fields need the full keyboard.
+        const im = (el.hasAttribute('data-kb-im') ? el.getAttribute('data-kb-im') : el.getAttribute('inputmode')) || '';
+        if (t === 'text' && im.toLowerCase() === 'numeric' &&
+            ((el.getAttribute('autocomplete') || '').toLowerCase() === 'one-time-code' ||
+             DIGITS.test(el.getAttribute('pattern') || ''))) return 'num';
         return t;
     }
 
@@ -360,7 +380,12 @@
         });
     }
 
+    // Set by the first tap in this frame. A field focused by script before then
+    // (autofocus on load) gets no keyboard; after it, it opens like a tapped one.
+    let tapped = false;
+
     document.addEventListener('pointerdown', (e) => {
+        tapped = true;
         if (kb && kb.contains(e.target)) return;
         const el = e.target.closest && e.target.closest('input, textarea');
         if (el && eligible(el)) {
@@ -388,10 +413,16 @@
         t = setTimeout(done, 800);
     }
 
-    // Moving focus between fields (e.g. a page's own Tab handling) while open.
+    // Every way into a field (script focus(), autofocus, a label, Tab) passes
+    // here. Blink fires focusin before it decides whether to raise Android's
+    // keyboard, so inputmode="none" set now keeps it down even on a field the
+    // page has only just added, before the MutationObserver has seen it.
     document.addEventListener('focusin', (e) => {
-        if (field && e.target !== field && eligible(e.target)) open(e.target);
-    });
+        const el = e.target;
+        if (!eligible(el)) return;
+        suppressNative(el);
+        if (el !== field && (field || tapped)) open(el);
+    }, true);
 
     document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape' && field) close();
