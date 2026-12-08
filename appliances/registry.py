@@ -154,6 +154,31 @@ def last_admitted(install, contract_id):
     return None
 
 
+def admitted_drop(install, contract_id):
+    """Whether ``install``'s admitted build stops declaring extension ``contract_id`` with that drop
+    approved for that build (``_approve_drop``, by an admin or at admission): its appliances then follow
+    their base type, with the base type's authority and caps. False for a build that still declares it, and
+    for a drop nobody approved (no authority at all: see ``execute_path.effective_contract``)."""
+    from .models import ContractApproval
+
+    if install is None or not contracts.is_extension_id(contract_id):
+        return False
+    if install.is_container:
+        key = _image_key(install.admitted_image) if install.admitted_image else ""
+        if not key:
+            return False
+    else:
+        got = _admitted_manifest(install)
+        if got is None:
+            return False
+        key, manifest = got
+        if any(isinstance(i, dict) and isinstance(i.get("contract"), dict)
+               and i["contract"].get("id") == contract_id for i in manifest.get("extensions") or ()):
+            return False
+    return ContractApproval.objects.filter(image_digest=key, contract_id=contract_id,
+                                           schema_digest=_drop_digest(contract_id)).exists()
+
+
 def owner_install(contract_id):
     """The install of the app whose namespace ``contract_id`` is in (``petkit`` for ``petkit.feeder/1``)."""
     from broker.models import AppInstall
@@ -553,6 +578,13 @@ def record(app_id, image, manifest, publisher="", by=None):
         for d in items:
             _approve_pair(app_id, image, d, by)
             _store(app_id, d)
+        # Review r1-4: a bound extension this build drops is recorded as dropped for it, whether the drop
+        # needed an admin (approve_exact wrote it already) or narrowed and was admitted automatically. The
+        # bound appliances then follow their base type's authority on this build (``admitted_drop``) and
+        # never "no authority" because nobody had to approve.
+        for b in bound_changes(app_id, items):
+            if b.dropped:
+                _approve_drop(app_id, image, b.contract_id, by)
     return [d.contract.id for d in items]
 
 

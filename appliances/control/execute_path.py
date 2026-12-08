@@ -45,19 +45,29 @@ MAX_EVIDENCE = 20
 
 
 def effective_contract(appliance):
-    """The effective contract (base plus the approved extension for the admitted build), or None. Never the
-    base fallback: an appliance bound to an extension that isn't admitted and approved now has no
-    authority (``registry.get`` would answer the base type for reads). A base-type binding is its base."""
+    """The effective contract (base plus the approved extension for the admitted build), or None. A
+    base-type binding is its base. For a binding on an extension (review r1-4):
+
+    - the admitted build declares it, approved: base merged with that extension;
+    - the admitted build dropped it and that drop is approved for the build (``registry.admitted_drop``):
+      the base type, with the base type's authority and caps (what the admin approved);
+    - anything else (declared but not approved, its schema missing, dropped without approval): None, no
+      authority. Never a silent base fallback (``registry.get`` answers the base type for reads)."""
     from bdh_sdk import appliance_contracts as contracts
 
     from .. import registry
 
     try:
-        bound = (Binding.objects.filter(appliance_id=appliance.pk, until__isnull=True)
-                 .values_list("contract", flat=True).first())
+        b = (Binding.objects.filter(appliance_id=appliance.pk, until__isnull=True)
+             .select_related("install").first())
+        bound = b.contract if b is not None else None
         if bound and contracts.is_extension_id(bound):
             ext = registry._active_extension(appliance)
-            return registry._effective(ext) if ext is not None and ext.id == bound else None
+            if ext is not None:
+                return registry._effective(ext) if ext.id == bound else None
+            if registry.admitted_drop(b.install, bound):
+                return contracts.BASE.get(getattr(appliance, "type", None))
+            return None
         return registry.get(appliance)
     except Exception:  # noqa: BLE001 - an unknown or broken registration: no authority
         return None
