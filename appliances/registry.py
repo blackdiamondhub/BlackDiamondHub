@@ -14,6 +14,11 @@ flag, a removed confirmation, and also a narrowed numeric range (not refused as 
 approved automatically either). Sensors-only additions are approved automatically. An approval is never
 deleted, so a rollback to a build approved before is admitted at once.
 
+Admission also compares what the connector's **bound appliances run under** before and after
+(:func:`bound_changes`): the effective contract (base merged with extension, every appliance cap) of
+each extension an active binding follows now, against the new image's, or against the bare base type
+when the new image drops it. A drop or merge that loosens anything waits for an admin too.
+
 **Live lookups** (:func:`get`, :func:`allowed`) resolve an extension only through the install that
 declares it: the schema in the manifest verified against its *admitted* image, and only while the pair
 (that image, that schema digest) is approved. The stored :class:`~appliances.models.ApplianceContract`
@@ -21,6 +26,7 @@ row (the schema last admitted, mutable) is read by admission alone, to compare a
 in use; :class:`~appliances.models.ContractApproval` rows keep every approved schema, for rollbacks.
 Neither is ever a live fallback: with nothing admitted and approved an appliance follows its base type.
 """
+import hashlib
 import logging
 from dataclasses import dataclass, field
 
@@ -342,6 +348,103 @@ def authority_changes(old, new):
     return out
 
 
+def _appliance_caps(c):
+    """Every appliance cap an effective contract enforces (``control.rate.caps`` reads the same)."""
+    r = getattr(c, "rate", None) or {}
+    caps = [x for x in (r.get("appliance_caps") or ()) if x]
+    if not caps and r.get("appliance_cap"):
+        caps = [r["appliance_cap"]]
+    return caps
+
+
+def effective_changes(old, new):
+    """:func:`authority_changes` between two *effective* contracts (base merged with extension, what an
+    appliance follows at run time), with every appliance cap compared: each cap ``old`` enforced needs a
+    cap in ``new`` that is no looser over every window (:func:`looser_rate`), else it was loosened. ``new``
+    None (no contract at all) counts as a change."""
+    if new is None:
+        return ["no contract"]
+    out = authority_changes(old, new)
+    if old is None:
+        return out
+    new_caps = _appliance_caps(new)
+    if any(all(looser_rate(c, n) for n in new_caps) for c in _appliance_caps(old)) \
+            and "appliance cap loosened" not in out:
+        out.append("appliance cap loosened")
+    return out
+
+
+def _drop_digest(contract_id):
+    """The approval key (in place of a schema digest) for an image that stops declaring ``contract_id``:
+    its appliances fall back to their base type. Never a real schema's digest."""
+    return hashlib.sha256(f"dropped:{contract_id}".encode()).hexdigest()
+
+
+@dataclass
+class Bound:
+    contract_id: str
+    digest: str  # the new schema's digest, or _drop_digest when the new image drops it
+    dropped: bool
+    changes: list
+
+
+def bound_changes(app_id, items):
+    """For each extension an active binding of ``app_id``'s install follows *now* (its admitted image,
+    approved), how the authority those appliances run under changes if the image declaring ``items`` is
+    admitted: the effective contract now against the one after (the new declaration merged with its base,
+    or the bare base when the new image drops it). Read under the admission locks."""
+    from broker.models import AppInstall
+
+    from .models import Binding
+
+    install = AppInstall.objects.filter(app_id=app_id).first()
+    if install is None:
+        return []
+    ids = sorted({c for c in Binding.objects.filter(install_id=install.pk, until__isnull=True)
+                  .values_list("contract", flat=True) if contracts.is_extension_id(c)})
+    new = {d.contract.id: d for d in items}
+    out = []
+    for cid in ids:
+        for ext in _admitted_schemas(install, cid):
+            now = _effective(ext)
+            if now is None:
+                continue
+            d = new.get(cid)
+            if d is not None:
+                after = _effective(d.contract) if d.contract.extends == ext.extends else None
+                out.append(Bound(cid, d.digest, False, effective_changes(now, after)))
+            else:
+                changes = effective_changes(now, contracts.BASE.get(ext.extends))
+                out.append(Bound(cid, _drop_digest(cid), True,
+                                 [f"dropped: follows {ext.extends}", *changes] if changes else []))
+    return out
+
+
+def _admitted_schemas(install, contract_id):
+    """Extension ``contract_id`` as the build ``install`` has admitted declared it (approved), [] when
+    that build doesn't (its appliances follow their base type already: nothing to lose). A container's
+    comes from the approval rows of its admitted image (the image it runs may be a newer one, held: its
+    manifest is that one's); an in-process app's manifest is the admitted one (:func:`admitted_extension`)."""
+    from .models import ContractApproval
+
+    if not install.is_container:
+        ext = admitted_extension(install, contract_id)
+        return [ext] if ext is not None else []
+    key = _image_key(install.admitted_image)
+    if not key or not install.enabled:
+        return []
+    out = []
+    for schema in (ContractApproval.objects.filter(image_digest=key, contract_id=contract_id)
+                   .exclude(schema={}).values_list("schema", flat=True)):
+        try:
+            c = contracts.Contract.from_dict(schema)
+        except (TypeError, ValueError):
+            continue
+        if c.extends is not None:
+            out.append(c)
+    return out
+
+
 # -- admission -----------------------------------------------------------------------------------------
 
 @dataclass
@@ -375,6 +478,17 @@ def admission(app_id, image, manifest, publisher=""):
         changes = authority_changes(prior, d.contract)
         if changes:
             review.append((d.contract.id, changes))
+    # What the bound appliances run under, now against after (r2 HIGH): an extension the new image drops
+    # leaves them on their base type, which may lack the extension's caps; a declared one may merge into a
+    # looser effective contract than the raw comparison above shows.
+    for b in bound_changes(app_id, items):
+        if not b.changes or ContractApproval.objects.filter(image_digest=key, schema_digest=b.digest).exists():
+            continue
+        got = next((ch for cid, ch in review if cid == b.contract_id), None)
+        if got is None:
+            review.append((b.contract_id, list(b.changes)))
+        else:
+            got.extend(ch for ch in b.changes if ch not in got)
     if review:
         return Verdict(False, "needs approval: " + "; ".join(f"{cid} ({', '.join(ch)})" for cid, ch in review),
                        review=review)
@@ -424,7 +538,27 @@ def approve(app_id, image, manifest, by, publisher=""):
                     and not _approved_any(d.contract.id, d.digest):
                 raise RegistryError(f"{d.contract.id}: not an additive change of the one in use")
             _approve_pair(app_id, image, d, by)
+        for b in bound_changes(app_id, items):
+            if b.dropped and b.changes:
+                _approve_drop(app_id, image, b.contract_id, by)
     return [d.contract.id for d in items]
+
+
+def _approve_drop(app_id, image, contract_id, by):
+    """An admin approved that ``image`` drops ``contract_id`` (its appliances follow their base type).
+    Never deleted, like every approval: a rollback to this build is admitted at once."""
+    from .models import ContractApproval
+
+    key, digest = _image_key(image), _drop_digest(contract_id)
+    if ContractApproval.objects.filter(image_digest=key, schema_digest=digest).exists():
+        return
+    try:
+        with transaction.atomic():
+            ContractApproval.objects.create(
+                app_id=app_id, image_digest=key, schema_digest=digest, contract_id=contract_id, schema={},
+                approved_by_id=getattr(by, "pk", None), approved_at=timezone.now())
+    except IntegrityError:
+        pass
 
 
 def _approve_pair(app_id, image, d, by):

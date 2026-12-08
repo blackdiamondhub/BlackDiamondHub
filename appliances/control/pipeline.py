@@ -191,8 +191,14 @@ def _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadli
     locked = _lock_appliance(appliance.pk)
     if locked is None:
         raise Appliance.DoesNotExist(appliance.pk)
+    # r2 (a): the contract again, under the appliance's lock, the same fence as the binding generation and
+    # auth epoch captured below. Admission (bindings.lock_identity) and every rebind lock the appliance and
+    # bump its epoch, so the contract read here is the one that generation and epoch were current with;
+    # the one read before the lock may be another build's.
+    contract = contract_of(locked)
+    ctl = contract.controls.get(control) if contract is not None else None
     if not pre:
-        # Again under the lock: the descriptor may have narrowed since accept read it.
+        # Again under the lock: the contract and the descriptor may have changed since accept read them.
         pre = value_reason(contract, control, value, locked.descriptor) or None
     now = now or timezone.now()
     if scope and request_id:
@@ -286,12 +292,21 @@ def _fresh(cmd_id):
 def _checks(cmd, ctl, contract, t, served, role, transport, now, exclude=None):
     from .. import bindings
 
+    # The contract, read here under the appliance's lock the caller holds (r2 (a)), never the one the
+    # caller read before it: one that another build's admission or a rebind changed since the command was
+    # accepted (or since dispatch read it) is never the one checked. ``ctl``/``contract`` passed in are
+    # ignored for every check.
+    row = Appliance.objects.filter(pk=cmd.appliance_id).only("pk", "type", "descriptor").first()
+    contract = contract_of(row) if row is not None else None
+    ctl = contract.controls.get(cmd.control) if contract is not None else None
     reasons = policy.failures(cmd, ctl, transport=transport.name, role=role, now=now)
+    if contract is None or contract.id != cmd.contract:
+        reasons.append("authority_changed")
     if not bindings.still(t) or not bindings.served_ok(t.binding, served):
         reasons.append("connector_changed")
-    # The value against the appliance's latest descriptor (the caller holds its lock): a range the
-    # connector narrowed after the command was accepted refuses it here, before any write.
-    descriptor = Appliance.objects.filter(pk=cmd.appliance_id).values_list("descriptor", flat=True).first()
+    # The value against the appliance's latest descriptor: a range the connector narrowed after the
+    # command was accepted refuses it here, before any write.
+    descriptor = row.descriptor if row is not None else None
     why = value_reason(contract, cmd.control, cmd.value, descriptor)
     if why:
         reasons.append(why)

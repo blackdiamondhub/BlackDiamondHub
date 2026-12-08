@@ -115,6 +115,9 @@ class ConsumerBase(ControlBase):
         return pipeline.dispatch(uuid.UUID(result["command_id"]), self.transport)
 
     def cmd(self, result):
+        # r2 (b): a refusal that isn't recorded has no command id; say which, with the whole response,
+        # instead of a bare DoesNotExist.
+        self.assertTrue(result.get("command_id"), f"no command recorded; the full response: {result!r}")
         return Command.objects.get(pk=result["command_id"])
 
 
@@ -744,6 +747,7 @@ class PushTests(ConsumerBase):
         from bdh_sdk.identity import app_token
 
         res = self.command()
+        self.assertEqual(res.get("state"), ACCEPTED, f"not accepted; the full response: {res!r}")
         self.assertTrue(self.push(res))
         self.assertEqual(self.sent[0][1], app_token(settings.SECRET_KEY, "dash", self.app.generation))
         self.assertEqual(self.sent[0][2], "/_bdh/events")

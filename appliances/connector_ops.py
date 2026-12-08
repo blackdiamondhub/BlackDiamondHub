@@ -258,7 +258,10 @@ def preflight(install, grants, payload):
         # since the command was accepted).
         from .control import pipeline
 
-        if pipeline.value_reason(registry.get(locked), cmd.control, cmd.value, locked.descriptor):
+        contract = registry.get(locked)  # under the lock, with the epoch row held (r2 (a))
+        if contract is None or contract.id != cmd.contract:
+            return no("authority_changed")
+        if pipeline.value_reason(contract, cmd.control, cmd.value, locked.descriptor):
             return no("invalid_value")
         from .models import Command
 
