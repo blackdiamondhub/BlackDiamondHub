@@ -70,7 +70,7 @@ def end_open(now=None):
     from .common import EXECUTE, NOT_SENT, OPEN, OUTSTANDING, TIMED_OUT, UNCERTAIN
 
     counts = {"not_sent": 0, "not_confirmed": 0, "refused": 0}
-    rows = list(Command.objects.filter(transport=EXECUTE, state__in=OPEN).order_by("appliance_id", "issued_at")
+    rows = list(Command.objects.filter(transport=EXECUTE, state__in=OPEN, settled_at__isnull=True).order_by("appliance_id", "issued_at")
                 .values_list("pk", "appliance_id"))
     for pk, appliance_pk in rows:
         with transaction.atomic():

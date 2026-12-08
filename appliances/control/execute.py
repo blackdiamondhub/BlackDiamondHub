@@ -16,7 +16,10 @@ Exactly one send per attempt, and every failure is classified once:
 - :class:`Outcome` ``uncertain`` for everything else: a lost or unreadable reply, a 502 (the app didn't
   answer: it may have been mid-write), any 5xx, a malformed 200. Never retried: a retry is a second
   write.
-- :class:`Outcome` ``accepted`` for the connector's ``accepted``.
+- :class:`Outcome` ``accepted`` for the connector's ``accepted``; ``confirmed`` for its ``confirmed`` (SDK
+  0.67, §13.4: the vendor positively confirmed the write). Only a generation that declared
+  ``execute_results: 2`` at the attempt's preflight may settle a class-C command with it
+  (``execute_path.record``); for anyone else it counts as ``accepted``.
 """
 import json
 import logging
@@ -34,12 +37,12 @@ PATH = "/_bdh/appliances/execute"
 ANSWER_GRACE = 10.0
 MIN_TIMEOUT, MAX_TIMEOUT = 2.0, 30.0
 
-ACCEPTED, REFUSED, UNCERTAIN = "accepted", "refused", "uncertain"
+ACCEPTED, REFUSED, UNCERTAIN, CONFIRMED = "accepted", "refused", "uncertain", "confirmed"
 
 
 @dataclass(frozen=True)
 class Outcome:
-    result: str  # accepted | refused | uncertain
+    result: str  # accepted | confirmed | refused | uncertain
     reason: str = ""
     message: str = ""
     served: tuple = ()  # (image, token fingerprint) of the container that answered, per the supervisor
@@ -88,6 +91,8 @@ def classify(status, data):
     result = answer.get("result")
     if result == ACCEPTED:
         return Outcome(ACCEPTED)
+    if result == CONFIRMED:
+        return Outcome(CONFIRMED)
     if result == REFUSED:
         reason = answer.get("reason")
         if reason in ap.CONNECTOR_REASONS:

@@ -259,7 +259,9 @@
         if (cmd && !(this.stage[c.name] && cmd.final)) {
             box.appendChild(el('div', { class: 'apc-resrow' }, [el('div', { class: 'apc-res t-' + cmd.tone, role: 'status' }, [
                 icon('apc-i-' + cmd.tone),
-                el('div', null, [el('b', { text: cmd.words }), cmd.detail ? el('span', { text: cmd.detail }) : null]),
+                el('div', null, [el('b', { text: cmd.words }), cmd.detail ? el('span', null, [cmd.detail,
+                    // §13.6: "Confirmed by <App> · 2:05 PM" on the wall; the time is dropped on phones (CSS).
+                    cmd.detail_time ? el('span', { class: 'apc-at', text: ' · ' + cmd.detail_time }) : null]) : null]),
             ])]));
         }
         return box;

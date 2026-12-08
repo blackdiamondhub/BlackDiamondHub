@@ -474,7 +474,7 @@ def connectors(request, errors=None, form=None, status=200):
         # An app that finds its appliances itself (appliances.register) adds none by hand here.
         finds = grants.APPLIANCES_REGISTER in (install.requested_permissions or ())
         rows.append({"install": install, "name": _install_name(install), "types": [(t, _type_title(t)) for t in types],
-                     "appliances": items, "finds": finds})
+                     "appliances": items, "finds": finds, "settle_note": _settle_note(install)})
     form = form or {}
     q = request.GET
     found = _found_rows(connector_ops.found(), just_ignored=notes.pop("ignored_pk", ""))
@@ -483,6 +483,26 @@ def connectors(request, errors=None, form=None, status=200):
                    found=found, ignored=_ignored_rows(connector_ops.ignored()),
                    errors_for=(errors or {}).get(form.get("app_id"), {}), form=form, created=q.get("created", ""),
                    deleted=q.get("deleted") == "1", status=status, **notes)
+
+
+def _settle_note(install):
+    """§13.6: the muted note under a connector whose last build changed how results settle, or None."""
+    from .control import settle_notes
+
+    note = settle_notes.live(install.pk)
+    if note is None:
+        return None
+    return {"pk": note.pk, "text": settle_notes.note_text(note.version, note.changes)}
+
+
+@staff_page
+@require_POST
+def settle_note_dismiss(request, pk):
+    """Settings → Connectors: the ✕ on a connector's settle note. Idempotent; the next build clears it."""
+    from .models import SettleNote
+
+    SettleNote.objects.filter(pk=pk, dismissed_at__isnull=True).update(dismissed_at=timezone.now())
+    return redirect(reverse("appliances_connectors"))
 
 
 # -- proposals (M5: a connector's appliances.register; an admin connects or ignores each) ----------------

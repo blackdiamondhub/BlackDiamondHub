@@ -357,6 +357,25 @@ def _observed_at(payload):
         raise invalid(str(exc)) from None
 
 
+def _sample_time(payload):
+    """§13.3: when this report's values were sampled. A 0.67 envelope declares ``report_sample_time`` and
+    carries ``sampled_at`` (the vendor read time); without it the report is no evidence (None). An older
+    connector's report counts from the hub's receipt time, never its own ``observed_at`` (which may be when a
+    cached value was packaged)."""
+    from bdh_sdk import appliances as ap
+
+    if payload.get("report_sample_time"):
+        value = payload.get("sampled_at")
+        if value is None:
+            return None
+        try:
+            ts = ap._time("sampled_at", value)
+        except ValueError as exc:
+            raise invalid(str(exc)) from None
+        return datetime.fromtimestamp(ts, tz=dt_timezone.utc)
+    return datetime.fromtimestamp(time.time(), tz=dt_timezone.utc)
+
+
 def appliances_report(install, grants, payload):
     """A connector's current values for one of its appliances."""
     from bdh_sdk import appliances as ap
@@ -379,17 +398,15 @@ def appliances_report(install, grants, payload):
             ap.check_source(source)  # a vendor connection the connector holds itself (design §5.2)
         except ValueError as exc:
             raise invalid(str(exc)) from None
-    evidence = None
-    if payload.get("command_id") is not None or payload.get("attempt_id") is not None:
-        # S16.3: a report the connector bound to one execute attempt. Stored as evidence (and reconciled) in
-        # the same transaction and under the same lock and token re-check as its values; one that doesn't
-        # authenticate is ordinary data only.
-        from appliances.control import execute_path
+    # S16.3 / §13.3: a report may be evidence for an open execute command (one it names, or a class-A
+    # command whose frozen sensor it carries). Stored and reconciled in the same transaction and under the
+    # same lock and token re-check as its values; anything not eligible is ordinary data only.
+    from appliances.control import execute_path
 
-        at = datetime.fromtimestamp(observed_at if observed_at is not None else time.time(), tz=dt_timezone.utc)
+    at = _sample_time(payload)
 
-        def evidence(locked, held):
-            execute_path.store_evidence(locked, held, install, payload, values, at)
+    def evidence(locked, held):
+        execute_path.store_evidence(locked, held, install, payload, values, at)
     _apply(install, appliance, ticket, ap.Decoded(values=values, observed_at=observed_at), source, evidence)
     return {"accepted": True}
 

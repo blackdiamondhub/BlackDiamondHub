@@ -30,6 +30,15 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name='commandattempt', name='boot',
             field=models.CharField(blank=True, db_default='', default='', max_length=32)),
+        migrations.AddField(
+            model_name='command', name='settle_class',
+            field=models.CharField(blank=True, db_default='', default='', max_length=1)),
+        migrations.AddField(
+            model_name='command', name='observe_rule',
+            field=models.JSONField(blank=True, null=True)),
+        migrations.AddField(
+            model_name='commandattempt', name='results_level',
+            field=models.PositiveSmallIntegerField(db_default=1, default=1)),
         migrations.AddConstraint(
             model_name='commandattempt',
             constraint=models.UniqueConstraint(condition=Q(transport='execute'), fields=('command',),
@@ -49,11 +58,26 @@ class Migration(migrations.Migration):
                 ('observed_at', models.DateTimeField()),
                 ('values', models.JSONField(default=dict)),
                 ('received_at', models.DateTimeField()),
+                ('build', models.CharField(blank=True, default='', max_length=300)),
+                ('source', models.CharField(default='attempt', max_length=8)),
             ],
             options={
-                'constraints': [models.UniqueConstraint(fields=('attempt_id', 'observed_at'), name='evidence_once')],
+                'constraints': [models.UniqueConstraint(fields=('attempt_id', 'observed_at', 'source'),
+                                                        name='evidence_once')],
                 'indexes': [models.Index(fields=['command_id'], name='evidence_command')],
             },
+        ),
+        migrations.CreateModel(
+            name='SettleNote',
+            fields=[
+                ('id', models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
+                ('install_id', models.IntegerField(unique=True)),
+                ('image', models.CharField(blank=True, default='', max_length=300)),
+                ('version', models.CharField(blank=True, default='', max_length=40)),
+                ('changes', models.JSONField(default=list)),
+                ('created', models.DateTimeField()),
+                ('dismissed_at', models.DateTimeField(blank=True, null=True)),
+            ],
         ),
         migrations.CreateModel(
             name='ControlPause',

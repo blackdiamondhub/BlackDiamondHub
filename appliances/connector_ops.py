@@ -196,6 +196,20 @@ def _gen(value):
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+#: The execute-result levels the hub understands (§13.4): 1 = 0.66 (accepted/refused/uncertain), 2 adds
+#: ``confirmed``.
+EXECUTE_RESULTS = 2
+
+
+def results_level(payload):
+    """The ``execute_results`` level a preflight declares: 2 only for exactly the integer 2 (or more,
+    capped at what the hub knows), else 1."""
+    v = payload.get("execute_results")
+    if isinstance(v, int) and not isinstance(v, bool) and v >= 2:
+        return min(v, EXECUTE_RESULTS)
+    return 1
+
+
 def preflight(install, grants, payload):
     """S15.4 then the S4 permit. ``{"ok": true, "authority"}`` or ``{"ok": false, "reason"}``.
 
@@ -276,7 +290,10 @@ def preflight(install, grants, payload):
         if not Command.objects.filter(pk=cmd.pk, permit_attempt__isnull=True).update(
                 permit_attempt=attempt.pk, permitted_at=now):
             return no("already_permitted")
-        CommandAttempt.objects.filter(pk=attempt.pk).update(preflight_at=now)
+        # §13.4: the execute-result level this generation declares with its permit (0.67: 2, it may answer
+        # ``confirmed``). Recorded on the attempt, so only this attempt's answer is read at that level.
+        CommandAttempt.objects.filter(pk=attempt.pk).update(preflight_at=now,
+                                                            results_level=results_level(payload))
         authority = cmd.authority
     return {"ok": True, "authority": authority}
 

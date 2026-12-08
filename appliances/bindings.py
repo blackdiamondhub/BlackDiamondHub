@@ -1219,11 +1219,20 @@ def _admit_running(install, expect_image=None, approval=None, by=None, via=""):
                     if last_denial != (False, detail):
                         AuditEntry.record(row.app_id, "apps.admit", False, detail)
                     return HELD
+                from .control import settle_notes
+
+                settle_before = settle_notes.effective_by_binding(locked)  # §13.5(b): the build admitted until now
                 registry.record(row.app_id, image, locked.manifest, new)
                 old = locked.publisher or ""
                 ended = unbind_all(locked, Binding.PUBLISHER_CHANGED) if _publisher_changed(old, new) else []
                 locked.publisher, locked.admitted_image = new or "", image
                 fields += ["publisher", "admitted_image"]
+                # An auto-admitted build that changes how results settle (no prompt: the sensor rule isn't
+                # authority) leaves a note under the connector; a prompted one showed it on the card. Either
+                # way the previous note goes.
+                settle_after = settle_notes.effective_by_binding(locked) if again is None else settle_before
+                settle_notes.record(locked, settle_before, settle_after, locked.version or "", image,
+                                    timezone.now())
                 if _same_build(locked.pending_image, image):
                     locked.pending_publisher, locked.pending_image = "", ""
                     fields += ["pending_publisher", "pending_image"]

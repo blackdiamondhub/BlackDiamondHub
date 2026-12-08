@@ -214,7 +214,7 @@ def open_commands(install, payload):
     a = _visible(install, key, access.READ)
     now = timezone.now()
     rows = [c for c in _mine(install).filter(appliance_id=a.pk).order_by("issued_at")
-            if c.state in OPEN or (c.settled_at is not None and now - c.settled_at < RECENT)]
+            if (c.state in OPEN and c.settled_at is None) or (c.settled_at is not None and now - c.settled_at < RECENT)]
     return {"commands": [results.wire(c, level) for c in rows]}
 
 

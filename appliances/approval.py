@@ -270,6 +270,24 @@ def describe(app_id, text, ctxs, type_title):
 
 # -- the snapshot --------------------------------------------------------------------------------------
 
+def _settle_rows(app_id, before, after):
+    """§13.5(a): a line per control whose settle class this build changes ("Result confirmed by the app
+    (was checked by the hub)" or the reverse). Not an authority change: shown, never asked about."""
+    from .control import settle_notes
+
+    out = []
+    for ch in settle_notes.changes(before, after):
+        line = settle_notes.card_line(ch["kind"])
+        if line is None:
+            continue
+        n = (after.controls or {}).get(ch["control"]) if after is not None else None
+        rank = 8 if ch["kind"] == settle_notes.TO_APP else 9
+        out.append(Row(_label(app_id, ch["control"], n), [line], False, CHANGED_CONTROL,
+                       bool(n is not None and n.guest), [f"{ch['control']}: settle {ch['kind']}"],
+                       ("control", ch["control"]), rank))
+    return out
+
+
 def _publisher(row, image, data=None):
     """The publisher :func:`bindings.admit_running` would admit ``image`` with: the admitted one, the
     staged one, else the catalog listing's (``row.publisher`` when the catalog can't say; that hold isn't
@@ -382,7 +400,10 @@ def snapshot(row, data=None, publisher=None):
         before = registry.last_admitted(row, c.id)
         ctxs = [(prior, c), (registry._effective(before) if before else None, registry._effective(c))]
         item = Item(c.id, c.title, base.title if base else "", new=prior is None)
-        item.rows = _merge(describe(app_id, ch, ctxs, c.title) for ch in waiting.pop(c.id, ()))
+        rows = [describe(app_id, ch, ctxs, c.title) for ch in waiting.pop(c.id, ())]
+        if held and before is not None:
+            rows += _settle_rows(app_id, registry._effective(before), registry._effective(c))
+        item.rows = _merge(rows)
         snap.items.append(item)
         if held and d.digest not in approved:
             snap.writes.append((c.id, d.digest, c.to_dict()))

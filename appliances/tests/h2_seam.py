@@ -35,6 +35,8 @@ class Broker:
     def __init__(self, install):
         self.install_pk = install.pk
         self.calls = []
+        #: §13.4: the ``execute_results`` level this connector's preflight declares (None: a 0.66 connector).
+        self.execute_results = None
 
     def rpc(self, op, payload):
         install = AppInstall.objects.get(pk=self.install_pk)
@@ -64,6 +66,8 @@ class Broker:
         return self.rpc("appliances.describe", payload)
 
     def preflight(self, app_id, payload, timeout):
+        if self.execute_results is not None:
+            payload = {**payload, "execute_results": self.execute_results}
         return self.rpc("appliances.preflight", payload)
 
     def preflights(self):
@@ -153,6 +157,8 @@ class Loopback:
             raise supervisor.SupervisorError("bad gateway", 502) from None
         if isinstance(out, ap.Refused):
             data = {"result": "refused", "reason": out.reason}
+        elif isinstance(out, dict):
+            data = out  # a raw answer (a 0.67 ``confirmed``) the hub's SDK pin has no class for
         else:
             data = {"result": "accepted"}
         return (200, "application/json", json.dumps(data).encode(), image, "fp1")

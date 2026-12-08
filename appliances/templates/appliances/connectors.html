@@ -28,6 +28,11 @@
     .ap-found .nm { display: flex; flex-direction: column; gap: 4px; margin: 12px 0 8px; }
     .ap-found .nm label { color: var(--mut); font-size: 13px; }
     .ap-con .ap-src { color: var(--fg, #eef3fa); }
+    /* §13.6: a build's settle change, muted, under the connector's header; 48 px ✕. */
+    .ap-settle-note { display: flex; align-items: center; gap: 10px; padding: 0 10px 8px 22px; color: var(--mut); font-size: 14px; }
+    .ap-settle-note .txt { flex: 1 1 auto; min-width: 0; }
+    .ap-settle-note form { margin: 0; }
+    .ap-settle-note .ap-x { width: 48px; height: 48px; display: inline-flex; align-items: center; justify-content: center; background: none; border: 0; color: var(--mut); font-size: 16px; cursor: pointer; }
     .ap-found .acts .hst-btn, .ap-ign .acts .hst-btn, .ap-approve .hst-btn { min-height: 52px; height: 52px; padding: 0 26px; font-size: 16px; }
     .ap-ign summary { list-style: none; display: flex; align-items: center; min-height: 52px; padding: 0 22px; color: var(--acc2); cursor: pointer; font-size: 15px; }
     .ap-ign summary::-webkit-details-marker { display: none; }
@@ -158,6 +163,16 @@
     {% for row in rows %}
     <section class="hst-card" id="connector-{{ row.install.app_id }}">
         <h3>{{ row.name }}</h3>
+        {% if row.settle_note %}
+        <div class="ap-settle-note" id="settle-note-{{ row.settle_note.pk }}" role="status">
+            <i class="fas fa-circle-info" aria-hidden="true"></i>
+            <span class="txt">{{ row.settle_note.text }}</span>
+            <form method="post" action="{% url 'appliances_settle_note_dismiss' row.settle_note.pk %}">
+                {% csrf_token %}
+                <button type="submit" class="ap-x" aria-label="Dismiss"><i class="fas fa-xmark" aria-hidden="true"></i></button>
+            </form>
+        </div>
+        {% endif %}
         {% for item in row.appliances %}
         <div class="hst-row" id="appliance-{{ item.appliance.key }}">
             <div class="lbl">

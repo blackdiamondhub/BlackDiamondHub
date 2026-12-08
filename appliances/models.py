@@ -362,6 +362,11 @@ class Command(LockFirstDelete):
     # why the hub refused it when the reason alone doesn't say (``paused``: quiesced; results render it).
     authority = models.CharField(max_length=64, blank=True, default="", db_default="")
     cause = models.CharField(max_length=16, blank=True, default="", db_default="")
+    # M5 H2 §13.5: how it settles, frozen at accept from the same effective contract the authority check
+    # used (A value match, B attempt-bound only, C no sensor), and the observe rule (sensor, equals|changes,
+    # within, tolerance). Settlement, recovery and results read these, never the live contract.
+    settle_class = models.CharField(max_length=1, blank=True, default="", db_default="")
+    observe_rule = models.JSONField(null=True, blank=True)
 
     class Meta:
         indexes = [models.Index(fields=["appliance", "control", "issued_at"], name="command_control_issued"),
@@ -402,6 +407,9 @@ class CommandAttempt(LockFirstDelete):
     # M5 H2: the process boot that handed it off (pipeline.BOOT): start-up recovery takes only an
     # earlier boot's ``sending`` attempts, never one a live dispatcher is waiting on.
     boot = models.CharField(max_length=32, blank=True, default="", db_default="")
+    # M5 H2 §13.4: the execute-result level the connector's generation declared at this attempt's preflight
+    # (``execute_results: 2``: it may answer ``confirmed``). 1 for every 0.66 connector.
+    results_level = models.PositiveSmallIntegerField(default=1, db_default=1)
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["command", "n"], name="attempt_n_once"),
@@ -558,10 +566,30 @@ class AttemptEvidence(models.Model):
     observed_at = models.DateTimeField()
     values = models.JSONField(default=dict)
     received_at = models.DateTimeField()
+    # §13.3: the reporting build (image digest) and where it came from: ``attempt`` (a report naming the
+    # attempt, classes A and B) or ``reading`` (an ordinary report of the frozen sensor, class A only).
+    build = models.CharField(max_length=300, blank=True, default="")
+    source = models.CharField(max_length=8, default="attempt")
+
+    ATTEMPT, READING = "attempt", "reading"
 
     class Meta:
-        constraints = [models.UniqueConstraint(fields=["attempt_id", "observed_at"], name="evidence_once")]
+        constraints = [models.UniqueConstraint(fields=["attempt_id", "observed_at", "source"],
+                                               name="evidence_once")]
         indexes = [models.Index(fields=["command_id"], name="evidence_command")]
+
+
+class SettleNote(models.Model):
+    """§13.5(b): what an auto-admitted connector build changed in how its controls' results are settled,
+    shown once under that connector in Settings → Connectors. One per install; the next build replaces it.
+    ``changes``: ``[{"control", "label", "kind": "to_app"|"to_hub"|"rule"}]``."""
+
+    install_id = models.IntegerField(unique=True)
+    image = models.CharField(max_length=300, blank=True, default="")
+    version = models.CharField(max_length=40, blank=True, default="")
+    changes = models.JSONField(default=list)
+    created = models.DateTimeField()
+    dismissed_at = models.DateTimeField(null=True, blank=True)
 
 
 class ControlPause(models.Model):

@@ -317,6 +317,14 @@ def declared(app_id, manifest, publisher=""):
             contracts.validate_extension(c, app_id)
         except ValueError as exc:
             raise RegistryError(str(exc)) from None
+        # §13.1: every control of the effective contract has exactly one settle class (state + changes,
+        # a malformed observe: rejected here, never defaulted to "no sensor").
+        from .control.common import SettleClassError, check_settle_classes
+
+        try:
+            check_settle_classes(contracts.effective(c))
+        except (SettleClassError, ValueError) as exc:
+            raise RegistryError(f"{c.id}: {exc}") from None
         out.append(Declared(c, digest))
     types = [t for t in (manifest or {}).get("appliance_types") or () if isinstance(t, str)]
     for t in types:

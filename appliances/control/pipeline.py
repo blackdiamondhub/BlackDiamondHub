@@ -18,6 +18,7 @@ import uuid
 from datetime import timedelta
 
 from django.db import DatabaseError, IntegrityError, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from bdh_sdk import appliance_contracts as contracts
@@ -59,8 +60,8 @@ def settle(cmd_id, state, reason="", now=None, value_observed=None, observed_at=
         # The principal behind it is no longer needed: a final command is never re-checked.
         Command.objects.filter(pk=cmd_id).exclude(principal_ref="").update(principal_ref="")
         push.changed(cmd_id)
-    if changed and state != "observed":
-        # The intent it made stands only for a change the device took.
+    if changed and state not in ("observed", "confirmed"):
+        # The intent it made stands only for a change the device took (or its app confirmed, §13.2).
         Intent.objects.filter(command_id=cmd_id, ended_at__isnull=True).update(ended_at=now, ended_how="not_set")
     return changed
 
@@ -212,6 +213,19 @@ def _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadli
     if not pre:
         # Again under the lock: the contract and the descriptor may have changed since accept read them.
         pre = value_reason(contract, control, value, locked.descriptor) or None
+    # §13.5: how an execute command settles, frozen from this same contract snapshot under the lock.
+    klass, rule, within = "", None, _observe_within(ctl)
+    if transport == EXECUTE and ctl is not None:
+        from .common import NO_SENSOR, SettleClassError, freeze_rule, settle_class
+        from .execute_path import PREFLIGHT_TIMEOUT, SWEEP_MARGIN
+
+        try:
+            klass, rule = settle_class(ctl), freeze_rule(ctl)
+        except SettleClassError:
+            klass, pre = "", pre or "unknown_control"  # validation should have refused it: fail closed
+        if klass == NO_SENSOR:
+            # Nothing to observe: it ends once the sweep has resolved its attempt (§13.2).
+            within = PREFLIGHT_TIMEOUT + SWEEP_MARGIN
     now = now or timezone.now()
     if scope and request_id:
         req = CommandRequest.objects.filter(scope=scope, request_id=request_id).select_related("command").first()
@@ -245,7 +259,8 @@ def _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadli
         user_id=getattr(user, "pk", None), label=(label or "")[:80], origin=origin,
         confirmation_id=confirmation_id, binding_gen=gen or 0, auth_epoch=ep if ep is not None else -1,
         ticket_hash=ticket_hash or "", forced=bool(force), transport=transport or INHUB, authority=authority,
-        state=ACCEPTED, issued_at=now, send_by=send_by, observe_by=send_by + _observe_within(ctl))
+        settle_class=klass, observe_rule=rule,
+        state=ACCEPTED, issued_at=now, send_by=send_by, observe_by=send_by + within)
     if gate is not None:
         for field, v in gate.fields().items():
             setattr(cmd, field, v)
@@ -525,7 +540,7 @@ def supersede(cmd, now):
     """Newest wins: every earlier open command on the control ends ``failed(superseded)`` (§5.6). One
     still being dispatched sees that in its final check and sends nothing."""
     earlier = (Command.objects.filter(appliance_id=cmd.appliance_id, control=cmd.control, state__in=OPEN,
-                                      issued_at__lte=cmd.issued_at)
+                                      settled_at__isnull=True, issued_at__lte=cmd.issued_at)
                .exclude(pk=cmd.pk).values_list("pk", flat=True))
     for pk in list(earlier):
         settle(pk, FAILED, "superseded", now)
@@ -584,7 +599,7 @@ def prune(now=None):
     lock in pk order, skipping a locked one. Returns the appliance pks it skipped."""
     now = now or timezone.now()
     ended = Intent.objects.filter(ended_at__isnull=True, until__lt=now)
-    old = Command.objects.filter(issued_at__lt=now - KEEP_COMMANDS).exclude(state__in=OPEN)
+    old = Command.objects.filter(Q(settled_at__isnull=False) | ~Q(state__in=OPEN), issued_at__lt=now - KEEP_COMMANDS)
     pks = set(ended.values_list("appliance_id", flat=True)) | set(old.values_list("appliance_id", flat=True))
     skipped = []
     for appliance_pk in sorted(pks):

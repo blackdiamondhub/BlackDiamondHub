@@ -78,6 +78,8 @@ body.theme-night .apc { --acc: #f2a65a; --acc2: #ffc489; --pri: #1b2230; --pri-f
 .apc-res svg { width: 26px; height: 26px; flex: none; }
 .apc-res b { display: block; font-size: 18px; }
 .apc-res span { display: block; font-size: 15px; }
+.apc-res span.apc-at { display: inline; font-size: inherit; }
+@media (max-width: 600px) { .apc-res span.apc-at { display: none; } }
 .apc-res.t-good { background: #15803d; color: #fff; }
 .apc-res.t-warn { background: #b45309; color: #fff; }
 .apc-res.t-bad { background: #b91c1c; color: #fff; }

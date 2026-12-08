@@ -27,8 +27,9 @@ from bdh_sdk import appliances as ap
 
 from ..models import Appliance, AttemptEvidence, Binding, Command, CommandAttempt
 from . import policy, push, quiesce, rate
-from .common import (ACCEPTED, CLAIMED, DISPATCHED, EXECUTE, NOT_SENT, OBSERVED, OPEN, OUTSTANDING, SENDING,
-                     SENT, TIMED_OUT, UNCERTAIN, authority_digest, transport_for)
+from .common import (ACCEPTED, ATTEMPT_BOUND, CLAIMED, CONFIRMED, DISPATCHED, EXECUTE, NO_SENSOR, NOT_SENT, OBSERVED,
+                     OPEN, OUTSTANDING, SENDING, SENT, TIMED_OUT, UNCERTAIN, VALUE_MATCH, authority_digest,
+                     rule_matches, transport_for)
 from .transport import NotSent
 
 log = logging.getLogger(__name__)
@@ -239,9 +240,14 @@ def has_evidence(attempt_pk):
 
 
 def record(attempt_id, cmd_id, out, now=None):
-    """Txn C: the connector's answer for one attempt (plan §3.4). A final command never changes here."""
+    """Txn C: the connector's answer for one attempt (plan §3.4). A final command never changes here.
+
+    §13.4: ``confirmed`` settles a command ``confirmed`` only when all hold: its frozen class is C, the
+    attempt's generation declared ``execute_results: 2`` at its preflight, the attempt holds the command's
+    permit and was still live, and the command is open. Otherwise it counts as ``accepted``."""
     from . import pipeline
     from .execute import ACCEPTED as OK
+    from .execute import CONFIRMED as YES
 
     cmd = pipeline._fresh(cmd_id)
     if cmd is None:
@@ -273,13 +279,14 @@ def record(attempt_id, cmd_id, out, now=None):
                     # Its evidence may be stored already (it waited for this answer): S16.5 now.
                     reconcile(pipeline._fresh(cmd.pk), now)
             return attempt
-        if out.result == OK:
+        if out.result in (OK, YES):
             if not permitted:
                 log.warning("appliance command %s: accepted without a permit for attempt %s", str(cmd.pk)[:8],
                             str(attempt.pk)[:8])
                 if live:
                     pipeline._attempt(attempt, UNCERTAIN, "no_permit")
                 return attempt
+            confirmed = (out.result == YES and confirmable(cmd, attempt) and live and not final)
             if live or attempt.outcome == UNCERTAIN:
                 # A late ack (the attempt made uncertain meanwhile) records its outcome only.
                 pipeline._attempt(attempt, SENT, sent_at=now)
@@ -288,7 +295,9 @@ def record(attempt_id, cmd_id, out, now=None):
                     state=DISPATCHED, dispatched_at=now)
                 push.changed(cmd.pk)
                 pipeline.supersede(cmd, now)
-            if not final:
+            if confirmed:
+                pipeline.settle(cmd.pk, CONFIRMED, "", now)
+            elif not final:
                 reconcile(pipeline._fresh(cmd.pk), now)
             return attempt
         if live:
@@ -296,6 +305,12 @@ def record(attempt_id, cmd_id, out, now=None):
         if not final:
             reconcile(pipeline._fresh(cmd.pk), now)
         return attempt
+
+
+def confirmable(cmd, attempt):
+    """Whether a ``confirmed`` answer may settle ``cmd`` (§13.4): frozen class C, and the attempt's
+    generation negotiated ``execute_results: 2`` at its preflight. A 0.66 connector never can."""
+    return cmd.settle_class == NO_SENSOR and (attempt.results_level or 1) >= 2
 
 
 def _link_reason(reason):
@@ -306,18 +321,80 @@ def _link_reason(reason):
 # -- evidence (S16) --------------------------------------------------------------------------------------
 
 def store_evidence(locked, held, install, payload, values, observed_at, now=None):
-    """Inside ``apply.apply``'s transaction, after its lock and binding/token re-check: store the report as
-    evidence for the attempt it names, if it authenticates (S16.3), then reconcile. Returns whether it
-    was stored. A report that doesn't authenticate is ordinary data only (logged by id prefix)."""
-    raw_cmd, raw_att = payload.get("command_id"), payload.get("attempt_id")
-    if raw_cmd is None and raw_att is None:
-        return False
+    """Inside ``apply.apply``'s transaction, after its lock and binding/token re-check (§13.3): store what
+    in this report is eligible evidence, then reconcile. ``observed_at``: the report's sample time (0.67:
+    the vendor read time the envelope carries; a 0.66 connector: the hub's receipt time), None when a
+    0.67 report carries none (then nothing here is evidence).
+
+    - **Attempt-bound** (``command_id`` + ``attempt_id``, S16.3): for a class A or B command only.
+    - **Reading**: for every open class-A command on this appliance with a permit, a report carrying its
+      frozen sensor.
+
+    Either is stored only when eligible: sampled no earlier than the permit and no later than
+    ``observe_by``, through the command's frozen binding generation, from the build bound at its permit.
+    Returns whether anything was stored. A report that isn't evidence is ordinary data (logged by id)."""
     now = now or timezone.now()
+    stored = []
+    if payload.get("command_id") is not None or payload.get("attempt_id") is not None:
+        cmd = _attempt_bound(locked, held, install, payload, values, observed_at, now)
+        if cmd is not None:
+            stored.append(cmd)
+    if observed_at is not None and held is not None and held.install == install.pk:
+        for cmd in (Command.objects.filter(appliance_id=locked.pk, transport=EXECUTE, settle_class=VALUE_MATCH,
+                                           state__in=OPEN, settled_at__isnull=True, permit_attempt__isnull=False)
+                    .order_by("issued_at")):
+            rule = cmd.observe_rule or {}
+            sensor = rule.get("sensor")
+            if not sensor or sensor not in (values or {}):
+                continue
+            attempt = CommandAttempt.objects.filter(pk=cmd.permit_attempt, command_id=cmd.pk).first()
+            if attempt is None or _ineligible(cmd, attempt, held, observed_at):
+                continue
+            if _save(attempt, cmd, install, held, observed_at, {sensor: values[sensor]}, AttemptEvidence.READING,
+                     now):
+                stored.append(cmd)
+    for cmd in {c.pk: c for c in stored}.values():
+        reconcile(Command.objects.filter(pk=cmd.pk).first(), now)
+    return bool(stored)
+
+
+def _ineligible(cmd, attempt, held, at):
+    """Why a sample taken at ``at`` can't be evidence for ``cmd``'s permitted ``attempt`` (§13.3), or ""."""
+    if at is None:
+        return "no sample time"
+    if cmd.permitted_at is None or cmd.permit_attempt != attempt.pk:
+        return "no permit"
+    if at < cmd.permitted_at:
+        return "sampled before the permit"
+    if cmd.observe_by is not None and at > cmd.observe_by:
+        return "sampled after observe_by"
+    if held is None or held.binding is None or held.binding != cmd.binding_gen or attempt.binding_id != cmd.binding_gen:
+        return "another binding"
+    if (attempt.image or "") != (held.image or ""):
+        return "another build"
+    return ""
+
+
+def _save(attempt, cmd, install, held, at, values, source, now):
+    if AttemptEvidence.objects.filter(attempt_id=attempt.pk).count() >= MAX_EVIDENCE:
+        log.info("appliance report: evidence for attempt %s not counted (too much evidence)", str(attempt.pk)[:8])
+        return False
+    if AttemptEvidence.objects.filter(attempt_id=attempt.pk, observed_at=at, source=source).exists():
+        return False
+    AttemptEvidence.objects.create(attempt_id=attempt.pk, command_id=cmd.pk, install_id=install.pk,
+                                   binding_gen=held.binding, observed_at=at, values=dict(values),
+                                   received_at=now, build=held.image or "", source=source)
+    return True
+
+
+def _attempt_bound(locked, held, install, payload, values, observed_at, now):
+    """S16.3 + §13.3: a report naming one attempt. Returns its command when stored, else None."""
+    raw_cmd, raw_att = payload.get("command_id"), payload.get("attempt_id")
     try:
         cmd_id, att_id = uuid.UUID(str(raw_cmd)), uuid.UUID(str(raw_att))
     except (TypeError, ValueError, AttributeError):
         log.info("appliance report: evidence with malformed ids ignored")
-        return False
+        return None
     attempt = CommandAttempt.objects.filter(pk=att_id, command_id=cmd_id).select_related("command").first()
     why = None
     if attempt is None:
@@ -330,49 +407,54 @@ def store_evidence(locked, held, install, payload, values, observed_at, now=None
         why = "not the bound connector"
     elif attempt.binding_id != held.binding or attempt.command.binding_id != held.binding:
         why = "another binding"
-    elif observed_at < attempt.claimed_at:
-        why = "observed before the claim"
-    elif AttemptEvidence.objects.filter(attempt_id=att_id).count() >= MAX_EVIDENCE:
-        why = "too much evidence"
+    elif attempt.command.settle_class not in (VALUE_MATCH, ATTEMPT_BOUND):
+        why = "its control settles without evidence"
+    else:
+        why = _ineligible(attempt.command, attempt, held, observed_at) or None
     if why:
         log.info("appliance report: evidence for attempt %s not counted (%s)", str(att_id)[:8], why)
-        return False
-    if not AttemptEvidence.objects.filter(attempt_id=att_id, observed_at=observed_at).exists():
-        AttemptEvidence.objects.create(attempt_id=att_id, command_id=cmd_id, install_id=install.pk,
-                                       binding_gen=held.binding, observed_at=observed_at, values=dict(values),
-                                       received_at=now)
-    cmd = attempt.command
-    if cmd.settled_at is None and cmd.state in OPEN:
-        reconcile(cmd, now)
-    return True
+        return None
+    if not _save(attempt, attempt.command, install, held, observed_at, values, AttemptEvidence.ATTEMPT, now):
+        return None
+    return attempt.command
 
 
 def reconcile(cmd, now=None):
-    """S16.5 under the appliance's lock: an open command whose attempt is ``sent`` or ``uncertain`` with this
-    attempt's permit, and stored evidence that shows the command's value (the control's observe rule) no
-    later than ``observe_by``, becomes ``observed``. An attempt still ``sending`` waits for its ack. Final
-    states are never rewritten. Returns whether it settled."""
-    from . import observe, pipeline
+    """S16.5 + §13.3 under the appliance's lock: an open class A or B command whose attempt is ``sent`` or
+    ``uncertain`` with its permit becomes ``observed`` from **stored evidence only** (never the current
+    value), read with the rule frozen on it at accept (never the live contract): an eligible row (sampled
+    within ``permitted_at`` .. ``observe_by``, its frozen binding generation, the permitted build) whose
+    value matches. Class B counts attempt-bound rows only; class C never settles here. The binding must
+    still be the command's. An attempt still ``sending`` waits for its ack. Final states are never
+    rewritten. Returns whether it settled."""
+    from . import pipeline
 
     if cmd is None or cmd.settled_at is not None or cmd.state not in OPEN or cmd.transport != EXECUTE:
+        return False
+    rule = cmd.observe_rule or {}
+    if cmd.settle_class not in (VALUE_MATCH, ATTEMPT_BOUND) or not rule.get("sensor"):
         return False
     attempt = CommandAttempt.objects.filter(command_id=cmd.pk).order_by("-n").first()
     if attempt is None or attempt.outcome not in (SENT, UNCERTAIN) or cmd.permit_attempt != attempt.pk:
         return False
-    appliance = Appliance.objects.filter(pk=cmd.appliance_id).first()
-    contract = effective_contract(appliance) if appliance is not None else None
-    ctl = contract.controls.get(cmd.control) if contract is not None else None
-    sensor = ((ctl.observe or {}).get("sensor") if ctl is not None else None)
-    if not sensor:
+    if cmd.permitted_at is None:
         return False
-    for ev in AttemptEvidence.objects.filter(attempt_id=attempt.pk, binding_gen=attempt.binding_id).order_by(
-            "observed_at"):
-        if ev.observed_at < attempt.claimed_at or (cmd.observe_by is not None and ev.observed_at > cmd.observe_by):
-            continue
+    active = (Binding.objects.filter(appliance_id=cmd.appliance_id, until__isnull=True)
+              .values_list("pk", flat=True).first())
+    if active != cmd.binding_gen or attempt.binding_id != cmd.binding_gen:
+        return False  # rebound since: the old binding's evidence settles nothing
+    rows = AttemptEvidence.objects.filter(attempt_id=attempt.pk, command_id=cmd.pk, binding_gen=cmd.binding_gen,
+                                          build=attempt.image or "", observed_at__gte=cmd.permitted_at)
+    if cmd.observe_by is not None:
+        rows = rows.filter(observed_at__lte=cmd.observe_by)
+    if cmd.settle_class == ATTEMPT_BOUND:
+        rows = rows.filter(source=AttemptEvidence.ATTEMPT)
+    sensor = rule["sensor"]
+    for ev in rows.order_by("observed_at"):
         if sensor not in (ev.values or {}):
             continue
         reading = ev.values[sensor]
-        if observe.matches(ctl, cmd.value, reading):
+        if rule_matches(rule, cmd.value, reading):
             return pipeline.settle(cmd.pk, OBSERVED, "", now or timezone.now(), value_observed=reading,
                                    observed_at=ev.observed_at)
     return False
