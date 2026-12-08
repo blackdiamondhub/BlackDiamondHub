@@ -303,6 +303,11 @@ KINDS = {
                  "readings": {"online": True, "on": True, "brightness_pct": 40}},
     "pet_feeder/1": {"not_readings": {"online": False},
                      "readings": {"online": True, "food_low": False, "last_fed_portions": 2}},
+    "generator/1": {"not_readings": {"online": False, "state": "unknown", "utility_lost": None,
+                                     "exercise_due_at": None, "exercise_started_at": None,
+                                     "next_exercise_at": None, "exercise_result": None, "exercise_minutes": None,
+                                     "maintenance_due": None, "fault_codes": []},
+                    "readings": {"online": True, "state": "ready", "battery_v": 12.7, "run_hours": 77}},
 }
 PAYLOADS = Path(__file__).parent / "decoder_payloads" / "payloads.json"
 
