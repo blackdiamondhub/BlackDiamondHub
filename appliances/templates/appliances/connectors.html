@@ -23,6 +23,11 @@
     .ap-ctl form { margin: 0; }
     .ap-ctl .hst-btn { min-height: 48px; }
     .ap-allow .bdh-hold { width: auto; max-width: 100%; }
+    /* Guests can see its appliances (plan §2.5): one switch per connector card, saved on tap. */
+    .ap-guests { margin: 0; border-top: 1px solid var(--line, rgba(255,255,255,.08)); }
+    .ap-guests .hst-row { cursor: pointer; }
+    .ap-guests .hst-row.locked { cursor: default; }
+    .ap-guests .lock { color: var(--mut); width: 58px; text-align: center; }
     /* A compact hold keeps its right edge when its result is longer (hub hold rule): the row's right end. */
     .ap-ctl form.ap-allow { align-self: flex-end; }
     @media (max-width: 760px) {
@@ -58,6 +63,9 @@
     {% if control_on %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Control of {{ control_on }} is on.</div>{% endif %}
     {% if control_off %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Control of {{ control_off }} is off.</div>{% endif %}
     {% if control_err %}<div class="hst-note" role="alert"><i class="fas fa-circle-info" aria-hidden="true"></i> Control of {{ control_err }} isn't on: {{ control_why }}.</div>{% endif %}
+    {% if guests_on %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Guests can see {{ guests_on }}'s appliances.</div>{% endif %}
+    {% if guests_off %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Guests no longer see {{ guests_off }}'s appliances.</div>{% endif %}
+    {% if guests_err %}<div class="hst-note" role="alert"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ guests_err }}'s appliances can't be shown to guests: the hub can't confirm who made this connector. Nothing has changed.</div>{% endif %}
 
     {% if loose %}
     <section class="hst-card ap-loose" id="no-connector">
@@ -146,6 +154,29 @@
         {% empty %}
         <div class="hst-row"><span class="hst-none">No appliances yet.</span></div>
         {% endfor %}
+        {% with g=row.guests %}
+        {% if g.state == 'locked' %}
+        <div class="ap-guests" id="guests-{{ row.install.app_id }}">
+            <div class="hst-row locked">
+                <span class="lbl"><b>Guests can see its appliances</b>
+                    <small>The hub can't confirm who made this connector, so its appliances can't be shown to guests.</small></span>
+                <span class="lock"><i class="fas fa-lock" role="img" aria-label="Can't be shared"></i></span>
+            </div>
+        </div>
+        {% else %}
+        <form method="post" action="{% url 'appliances_connector_guests' row.install.app_id %}" class="ap-guests" id="guests-{{ row.install.app_id }}">
+            {% csrf_token %}
+            <input type="hidden" name="pk" value="{{ row.install.pk }}">
+            <input type="hidden" name="on" value="{% if g.state == 'on' %}0{% else %}1{% endif %}">
+            <label class="hst-row" for="guests-box-{{ row.install.app_id }}">
+                <span class="lbl"><b>Guests can see its appliances</b>
+                    <small data-on="On. Guests see these appliances and their history." data-off="Off. Guests don't see these appliances.">{% if g.state == 'on' %}On. Guests see these appliances and their history.{% elif g.state == 'lapsed' %}Off since the connector changed. Switch it on to share again.{% else %}Off. Guests don't see these appliances.{% endif %}</small></span>
+                <span class="ctl"><span class="hst-tog"><input type="checkbox" role="switch" id="guests-box-{{ row.install.app_id }}" aria-label="Guests can see {{ row.name }}'s appliances"{% if g.state == 'on' %} checked{% endif %}><span></span></span></span>
+            </label>
+            <noscript><div class="hst-row" style="justify-content:flex-end"><button type="submit" class="hst-btn">{% if g.state == 'on' %}Turn off{% else %}Turn on{% endif %}</button></div></noscript>
+        </form>
+        {% endif %}
+        {% endwith %}
         <form method="post" action="{% url 'appliances_new' row.install.app_id %}" class="ap-new">
             {% csrf_token %}
             {% if form.app_id == row.install.app_id and errors_for.form %}<div class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ errors_for.form }}</div>{% endif %}
@@ -179,6 +210,16 @@
     {% endfor %}
 </div>
 <script>
+    // Guests can see its appliances: a plain tap saves at once (no confirm); the form carries the wanted state.
+    document.querySelectorAll('form.ap-guests').forEach(function (form) {
+        var box = form.querySelector('input[role=switch]'), sub = form.querySelector('small[data-on]');
+        box.addEventListener('change', function () {
+            sub.textContent = box.checked ? sub.dataset.on : sub.dataset.off;
+            form.elements.on.value = box.checked ? '1' : '0';
+            box.disabled = true;
+            form.submit();
+        });
+    });
     // Remove is a 1.5 s hold (bdh/hold.js); a full hold posts the row's form
     // and the button reads "Removing…" until the page comes back with "<Name> removed.".
     // Retry now is a plain tap (the removal was already confirmed); it reads "Retrying…" while it runs.

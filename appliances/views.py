@@ -1212,7 +1212,7 @@ def connector_guests(request, app_id):
     on = request.POST.get("on") == "1"
     name = _install_name(install)
     try:
-        guest_access.share_connector(install.pk, on, by=request.user)
+        guest_access.share_connector(install.pk, on, by=request.user.get_username())
     except guest_access.NotEligible:
         _flash(request, guests_err=name)
     else:
