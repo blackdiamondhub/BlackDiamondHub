@@ -235,6 +235,42 @@ class ClassCTests(SettleBase):
         self.assertTrue(d.get("detail_time"))
         self.assertTrue(results.confirmed_voice(self.cmd(c)).endswith(" confirmed it."))
 
+    def test_the_push_carries_the_readers_level(self):
+        """§13.8-7 for the push: a level-2 generation is pushed ``confirmed``, a level-1 one ``dispatched``
+        with ``final: true`` (the same row)."""
+        from broker import events_bridge
+
+        from appliances.control import push
+        from appliances.models import ConsumerReasons
+
+        self.seam.broker.execute_results = 2
+        self.connector(answer={"result": "confirmed"})
+        c = self.accept("petkit_reset", {"n": 1})
+        self.seam.send(c)
+        Command.objects.filter(pk=c.pk).update(install_id=self.install.pk, install_gen=7)
+        sent = []
+        with mock.patch.object(events_bridge, "send_to_install", lambda i, g, t, p: sent.append(p)):
+            push._queue(c.pk)
+            ConsumerReasons.objects.create(install_id=self.install.pk, generation=7, level=2)
+            push._queue(c.pk)
+        self.assertEqual((sent[0]["state"], sent[0].get("final")), ("dispatched", True))
+        self.assertEqual(sent[1]["state"], "confirmed")
+
+
+class FreezeReverseTests(SettleBase):
+    def test_a_class_c_command_stays_c_when_the_live_contract_says_a(self):
+        """§13.8-5, the reverse case: accepted as C, a rebuild that now observes the control (A) changes
+        nothing; the level-2 ``confirmed`` still settles it, with no evidence needed."""
+        self.seam.broker.execute_results = 2
+        self.connector(answer={"result": "confirmed"})
+        c = self.accept("petkit_reset", {"n": 1})
+        self.assertEqual(c.settle_class, common.NO_SENSOR)
+        rule = {"sensor": "petkit_light", "equals": "value", "within": 60}
+        with mock.patch.object(common, "settle_class", return_value=common.VALUE_MATCH), \
+                mock.patch.object(common, "freeze_rule", return_value=rule):
+            self.seam.send(c)
+        self.assertEqual(self.cmd(c).state, common.CONFIRMED)
+
 
 class ClassATests(SettleBase):
     def test_evidence_before_the_ack(self):
@@ -437,6 +473,18 @@ class NoteTests(SettleBase):
         self.assertEqual(settle_notes.note_text("0.4.1", rule),
                          "Updated to v0.4.1. Light: the hub now checks the result differently.")
         self.assertEqual(settle_notes.changes(before, registry._effective(SETTLE_EXT)), [])
+
+    def test_a_same_class_sensor_change_is_noted(self):
+        """§13.5: a build that checks a control against another sensor (same class) is admissible and noted
+        as a rule change, after any class change."""
+        moved = Extension(EXT_ID, "PetKit feeder", extends=FEEDER, owner="petkit", minor=1,
+                          sensors={"petkit_light": SensorDef("bool"), "petkit_lamp": SensorDef("bool")},
+                          controls={"petkit_light": ControlDef(type="bool", kind="state", label="Light", guest=True,
+                                                               observe={"sensor": "petkit_lamp", "equals": "value"}),
+                                    "petkit_reset": RESET})
+        self.assertTrue(registry.additive(SETTLE_EXT, moved))
+        got = settle_notes.changes(registry._effective(SETTLE_EXT), registry._effective(moved))
+        self.assertEqual(got, [{"control": "petkit_light", "label": "Light", "kind": settle_notes.RULE}])
 
     def test_names_join_three_then_more(self):
         items = [{"control": f"c{i}", "label": f"L{i}", "kind": settle_notes.TO_APP} for i in range(5)]
