@@ -574,6 +574,30 @@ def approve(app_id, image, manifest, by, publisher=""):
     return [d.contract.id for d in items]
 
 
+def approve_exact(app_id, image, writes, by):
+    """An admin approved exactly these pairs for ``image`` (:mod:`appliances.approval`'s snapshot, checked
+    under the install's lock against what the admin was shown): ``writes`` is ``[(contract id, schema
+    digest, schema dict)]``, a schema of None approving that ``image`` drops the contract. Nothing is
+    re-derived from the install's current manifest."""
+    from .models import ContractApproval
+
+    key = _image_key(image)
+    with transaction.atomic():
+        for cid, digest, schema in writes:
+            if schema is None:
+                _approve_drop(app_id, image, cid, by)
+                continue
+            if ContractApproval.objects.filter(image_digest=key, schema_digest=digest).exists():
+                continue
+            try:
+                with transaction.atomic():
+                    ContractApproval.objects.create(
+                        app_id=app_id, image_digest=key, schema_digest=digest, contract_id=cid, schema=schema,
+                        approved_by_id=getattr(by, "pk", None), approved_at=timezone.now())
+            except IntegrityError:
+                pass  # approved meanwhile
+
+
 def _approve_drop(app_id, image, contract_id, by):
     """An admin approved that ``image`` drops ``contract_id`` (its appliances follow their base type).
     Never deleted, like every approval: a rollback to this build is admitted at once."""

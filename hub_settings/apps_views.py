@@ -803,8 +803,70 @@ def manage(request, app_id):
                    changelog=_changelog(record, data),
                    sharing=_sharing(record), receives=_receives(record),
                    review=_review(record, data, row["version"]), done=_done(record, job, settings_url),
-                   talks=_talks_to(request, record))
+                   talks=_talks_to(request, record), types=_types(record, data))
 
+
+def _types(record, data):
+    """The "Appliance types it adds" card, rendered from one :func:`appliances.approval.snapshot` of the
+    row the rest of the page shows (the token names exactly that), or None when the build declares no
+    types and nothing holds it. Plain words only: no ids, digests or hashes (the class test checks).
+    A failure hides only the card."""
+    from appliances import approval
+
+    try:
+        snap = approval.snapshot(record, data)
+        if snap is None or not (snap.items or snap.refused):
+            return None
+        return {"items": snap.items, "pending": snap.pending, "refused": bool(snap.refused),
+                "refused_title": snap.refused_title, "keeps_working": snap.had_approved,
+                "token": snap.token if snap.pending else "", "version": snap.version, "summary": snap.summary}
+    except Exception:  # noqa: BLE001 - the rest of the page still works
+        log.exception("Appliance types card for %s", record.app_id)
+        return None
+
+def admin_post(view):
+    """POST only, admins only: a signed-in non-admin gets 403, a signed-out visitor the sign-in page."""
+    from functools import wraps
+
+    from django.contrib.auth.views import redirect_to_login
+    from django.http import HttpResponseForbidden
+
+    @wraps(view)
+    def wrapped(request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return redirect_to_login(request.get_full_path())
+        if not (request.user.is_active and request.user.is_staff):
+            return HttpResponseForbidden("Admins only.")
+        return view(request, *args, **kwargs)
+
+    return require_POST(wrapped)
+
+
+@admin_post
+def manage_approve_types(request, app_id):
+    """Approve the appliance types holding the build an app runs (the Manage page's Approve changes): only
+    what the page showed (its snapshot token), else nothing."""
+    from appliances import approval, bindings
+
+    record = _record(app_id)
+    snap, outcome = approval.approve(record, request.user, seen=request.POST.get("seen", ""))
+    name = _app_name(record)
+    if outcome == approval.NOTHING:
+        messages.info(request, f"Nothing is waiting for approval for {name}.")
+    elif outcome == bindings.MISMATCH:
+        messages.error(request, f"Approved what you saw, but {name} is running a newer build now. Check it again.")
+    elif outcome == approval.CHANGED:
+        messages.error(request, f"What {name} asks for changed since this page loaded. Check it again.")
+    elif outcome == approval.REFUSED:
+        messages.error(request, f"This build of {name} can't be approved. A new build of {name} is needed.")
+    elif outcome == approval.BUSY:
+        messages.error(request, f"{name} is busy with another change. Try again when it's finished.")
+    elif outcome in ("admitted", "unchanged", bindings.RETOKENED):
+        messages.success(request, f"Approved. {name} can use its new controls.")
+    else:  # HELD for a reason that isn't its types (the catalog can't vouch for the build yet)
+        messages.success(request, f"Approved. {name} can use its new controls once the hub has checked "
+                                  "this build; that happens on its own within a few minutes.")
+    return redirect(reverse("hub_settings_app_manage", args=[app_id]))  # the message shows above the card
 
 def _talks_to(request, record):
     """The Talks to card (connection report), or its load-error state."""

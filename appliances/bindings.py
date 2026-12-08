@@ -1037,6 +1037,7 @@ def stage_image(record, entry):
 
 HELD = "held"
 RETOKENED = "retokened"
+MISMATCH = "mismatch"  # admit_running(expect_image=...): another build runs by now; nothing admitted
 
 
 def _needs_token(row, image):
@@ -1083,7 +1084,7 @@ def _still_running(row, image):
     return True
 
 
-def admit_running(install):
+def admit_running(install, expect_image=None):
     """After a manifest was verified against the running image (committed): admit that image.
 
     The admitted image already: nothing. The staged one: admitted with its staged publisher. Any other
@@ -1097,18 +1098,31 @@ def admit_running(install):
     write signed with it is committed as the new build's (``broker.tokens.still_current``). The new one
     is sent to the supervisor after the commit. Returns "admitted", :data:`RETOKENED` (admitted already;
     only the token was minted), "unchanged" or :data:`HELD`. Raises ``leases.Busy`` when another
-    operation holds the app (it admits itself)."""
+    operation holds the app (it admits itself).
+
+    ``expect_image``: admit that build and no other (an admin's approval names one): when the install
+    runs another by the time the lease is taken, or after settling, or under the row lock, nothing is
+    admitted and :data:`MISMATCH` is returned."""
     from broker import catalog, leases, oplog, tokens
     from broker.models import AdmittedBuild, AppInstall, AuditEntry
     from broker.services import _same_build
 
     from . import registry, rules
 
+    def other(img):
+        if expect_image is None or _same_build(img, expect_image):
+            return False
+        log.warning("%s: expected to admit %s, but %s runs now; nothing admitted", install.app_id,
+                    expect_image[-19:], (img or "nothing")[-19:])
+        return True
+
     with leases.held(install.app_id, "admit"):
         row = AppInstall.objects.filter(pk=install.pk).first()
         if row is None or not row.is_container or not row.manifest_image:
-            return "unchanged"
+            return MISMATCH if expect_image is not None else "unchanged"
         image = row.manifest_image
+        if other(image):
+            return MISMATCH
         new = row.publisher
         already = _same_build(image, row.admitted_image)
         if already and not _needs_token(row, image):
@@ -1121,6 +1135,8 @@ def admit_running(install):
         row = AppInstall.objects.filter(pk=install.pk).first()  # an applied one put its version on what runs
         if row is None:
             return "unchanged"
+        if other(row.manifest_image):
+            return MISMATCH
         if not _still_running(row, image):
             return HELD
         if already:
@@ -1144,6 +1160,8 @@ def admit_running(install):
             new = listed.publisher
         with history_fence(_bound_keys(row)), leases.fence(), rules._lock:
             locked = lock_identity(row.pk)
+            if locked is not None and other(locked.manifest_image):
+                return MISMATCH
             if locked is None or not _same_build(locked.manifest_image, image):
                 return HELD  # another fetch replaced it meanwhile; that one admits
             fields, ended = [], []
