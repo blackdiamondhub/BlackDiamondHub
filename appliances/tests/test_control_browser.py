@@ -336,6 +336,36 @@ class ControlsFlowTests(ControlsRig, SeleniumTestCase):
                 self.assertTrue(any(note in n.text for n in self.browser.find_elements(By.CSS_SELECTOR, ".hst-note")))
 
 
+    def test_the_control_block_and_guest_rows_line_up_at_every_width(self):
+        """UX (g r1): "Control is on: …", "Turn off control", the appliance's name and "Guests can see its
+        appliances" start at one left edge at every width, the control text clears the divider above it by
+        the rows' own padding, and on a phone a locked row's lock sits at that edge too."""
+        edges = ("const L = s => { const e = document.querySelector(s); return e ? e.getBoundingClientRect() : null; };"
+                 "const ctl = L('.ap-ctl'), can = L('.ap-ctl .can'), off = L('.ap-off .hst-btn'),"
+                 " name = L('.hst-card .hst-row[id^=appliance-] .lbl b'), g = L('.ap-guests .lbl b'),"
+                 " lock = L('.ap-guests .lock i');"
+                 "return {can: can && can.left, off: off && off.left, name: name && name.left, g: g && g.left,"
+                 " lock: lock && lock.left, gap: can && ctl && can.top - ctl.top};")
+        for width in (1920, 1440, 1280, 390):
+            for locked in (False, True):
+                with self.subTest(width=width, locked=locked):
+                    type(self.install).objects.filter(pk=self.install.pk).update(
+                        publisher="" if locked else "blackdiamondhub")
+                    if width == 390:
+                        self.phone(True)
+                    else:
+                        self.phone(False)
+                        self.browser.set_window_size(width, 1080)
+                    self.open("appliances_connectors", ".ap-ctl")
+                    got = self.js(edges)
+                    for k in ("can", "off", "g"):
+                        self.assertAlmostEqual(got[k], got["name"], delta=0.5, msg=(k, got))
+                    self.assertGreaterEqual(got["gap"], 14, got)  # the rows' 16 px, not flush to the divider
+                    if locked and width == 390:
+                        self.assertAlmostEqual(got["lock"], got["name"], delta=0.5, msg=got)
+        self.phone(False)
+
+
 # -- the screenshot sweep (§8.6, §7.10 item 9) -------------------------------------------------------------
 
 WIDTHS = (1920, 1680, 1440, 1280, 390)
@@ -347,7 +377,8 @@ EXPECT = {"A3": "Sending", "A3b": "Checking", "A4": "Sent", "A5": "Set", "A6": "
           "C4": "Not changed: the hourly limit was reached", "D1": "Changed at the heater",
           "E1": "Changed at the heater", "R1-reload-sending": "Sending", "F3": "Turn off control",
           "G1": "Off. Guests don't see these appliances.", "G2": "Guests can see",
-          "G3": "Off since the connector changed", "G4": "can't be shown to guests"}
+          "G3": "Off since the connector changed", "G4": "can't be shown to guests",
+          "G5": "changed since this page opened"}
 
 # The tap boxes UX asked for (rule: 48 px or more), by what they say; measured on every shot.
 TAP_BOXES = {"Changes and readings": ".ap-card details > summary", "Cancel": ".apc-txt", "Show more": ".apc-more",
@@ -569,6 +600,17 @@ class ControlsShotsTests(ControlsRig, SeleniumTestCase):
         plan.append(("G3", lapsed, None, "appliances_connectors", guests, ""))
         plan.append(("G4", lambda: type(self.install).objects.filter(pk=self.install.pk).update(publisher=""),
                      None, "appliances_connectors", guests, ""))
+
+        # G5 (r1 H2): the page was open, the connector's publisher changed, then the tap: refused, drawn again.
+        def stale(w):
+            GuestShares.objects.filter(pk=1).update(appliance_connectors=[])
+            type(self.install).objects.filter(pk=self.install.pk).update(publisher=self._publisher)  # each width
+            self.open("appliances_connectors", guests)
+            type(self.install).objects.filter(pk=self.install.pk).update(publisher="someone-else")
+            self.click(f"#guests-{self.install.app_id} label.hst-row")
+            self.wait(EC.presence_of_element_located((By.CSS_SELECTOR, ".hst-note.info[role=status]")))
+            self.js("document.body.classList.toggle('theme-night', arguments[0])", self._night)
+        plan.append(("G5", None, stale, "appliances_connectors", guests, ""))
 
         only = os.environ.get("BDH_SHOTS_ONLY", "")
         for name, setup, act, page, ready, unit in plan:

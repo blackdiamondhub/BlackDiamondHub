@@ -67,6 +67,11 @@ class NotEligible(Exception):
     """The app can't be shown to guests (missing, not a catalog app, or nothing for guests)."""
 
 
+class Stale(Exception):
+    """An enable drawn for a connector's previous publisher (f2/g r1 H2): the form no longer shows what
+    would be shared, so nothing changes."""
+
+
 class Conflict(Exception):
     """The list changed since the form was loaded."""
 
@@ -541,12 +546,16 @@ def share(app_id, on, *, by, why="", bump=True):
     return True
 
 
-def share_connector(install_pk, on, *, by, why=""):
+def share_connector(install_pk, on, *, by, why="", expect_publisher=None):
     """Show (``on``) or hide one connector's appliance data for guests (M8 plan §2.5); True when it changed.
     Apart from :func:`share` (its pages): the entry names the install pk and the publisher the hub verified
     for the build it runs now, so a reinstall, a publisher change or a rebind to another connector isn't
     shared until an admin shares it again. Raises :class:`NotEligible` when the hub can't vouch for the
-    connector's publisher. Lock order: the guest list, the install, its appliances, their epochs."""
+    connector's publisher. Lock order: the guest list, the install, its appliances, their epochs.
+
+    ``expect_publisher`` (an enable from a page): the publisher that page showed. It is compared with the
+    install's verified publisher under the install's row lock; any difference (a replacement build kept the
+    pk) raises :class:`Stale` and nothing changes. A disable never needs it: hiding is always safe."""
     from appliances.bindings import trusted_publisher
     from appliances.control import access, epoch
     from appliances.models import Appliance
@@ -561,6 +570,8 @@ def share_connector(install_pk, on, *, by, why=""):
             publisher = trusted_publisher(install)
             if not publisher:
                 raise NotEligible(getattr(install, "app_id", "") or str(install_pk))
+            if expect_publisher is not None and expect_publisher != publisher:
+                raise Stale(getattr(install, "app_id", "") or str(install_pk))
             after.add((install_pk, publisher))
         if frozenset(after) == before:
             return False

@@ -17,7 +17,8 @@
     .ap-new .hst-btn { height: 48px; }
     .ap-del .bdh-hold { width: auto; max-width: 100%; }
     /* Control (plan §7.7): its own block under the appliance's row. */
-    .ap-ctl { padding: 0 22px 16px; display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+    /* The row's own padding (.hst-row: 16px 22px), so its text and buttons start where the rows' do. */
+    .ap-ctl { padding: 16px 22px; display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
     .ap-ctl .can { font-size: 16px; color: var(--fg, #eef3fa); }
     .ap-ctl .hst-note { margin: 0; align-self: stretch; }
     .ap-ctl form { margin: 0; }
@@ -40,7 +41,9 @@
         .ap-con .acts > form.ap-del { flex: 1 0 100%; }
         .ap-con .acts > form.ap-del .bdh-hold { width: 100%; }
         .ap-loose .acts > a.hst-btn { flex: 1 0 100%; }
-        .ap-ctl { align-items: stretch; padding-left: 16px; padding-right: 16px; }
+        .ap-ctl { align-items: stretch; }
+        /* The switch sits under its label here; the lock takes its place at the text's left edge. */
+        .ap-guests .lock { width: auto; text-align: left; }
         .ap-ctl form.ap-allow { align-self: stretch; }
         .ap-ctl .bdh-hold, .ap-ctl .hst-btn { width: 100%; }
     }
@@ -67,6 +70,7 @@
     {% if guests_on %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Guests can see {{ guests_on }}'s appliances.</div>{% endif %}
     {% if guests_off %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Guests no longer see {{ guests_off }}'s appliances.</div>{% endif %}
     {% if guests_err %}<div class="hst-note" role="alert"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ guests_err }}'s appliances can't be shown to guests: the hub can't confirm who made this connector. Nothing has changed.</div>{% endif %}
+    {% if guests_stale %}<div class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ guests_stale }} changed since this page opened, so guests still can't see its appliances. Check it, then switch it on again.</div>{% endif %}
 
     {% if loose %}
     <section class="hst-card ap-loose" id="no-connector">
@@ -169,6 +173,7 @@
             {% csrf_token %}
             <input type="hidden" name="pk" value="{{ row.install.pk }}">
             <input type="hidden" name="on" value="{% if g.state == 'on' %}0{% else %}1{% endif %}">
+            <input type="hidden" name="publisher" value="{{ g.publisher }}">
             <label class="hst-row" for="guests-box-{{ row.install.app_id }}">
                 <span class="lbl"><b>Guests can see its appliances</b>
                     <small data-on="On. Guests see these appliances and their history." data-off="Off. Guests don't see these appliances.">{% if g.state == 'on' %}On. Guests see these appliances and their history.{% elif g.state == 'lapsed' %}Off since the connector changed. Switch it on to share again.{% else %}Off. Guests don't see these appliances.{% endif %}</small></span>

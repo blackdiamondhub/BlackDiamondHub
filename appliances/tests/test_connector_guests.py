@@ -38,8 +38,18 @@ class ConnectorGuestsTests(GuestBase):
     def shared(self):
         return access.connector_shared(self.install, access.shared_list())
 
-    def post(self, on, pk=None, url=None):
-        return self.client.post(url or self.url, {"pk": self.install.pk if pk is None else pk, "on": on})
+    def post(self, on, pk=None, url=None, publisher=None):
+        """As the page posts it: with the publisher it showed (default: the one the hub verifies now)."""
+        if publisher is None:  # what the page would show now (the page itself: test_the_form_names_...)
+            from appliances.bindings import trusted_publisher
+
+            publisher = trusted_publisher(AppInstall.objects.get(pk=self.install.pk))
+        return self.client.post(url or self.url, {"pk": self.install.pk if pk is None else pk, "on": on,
+                                                  "publisher": publisher})
+
+    def page_publisher(self):
+        m = re.search(r'name="publisher" value="([^"]*)"', self.block(self.page()))
+        return m.group(1) if m else ""
 
     def audits(self):
         return list(AuditEntry.objects.filter(op__in=("guest.share", "guest.hide"))
@@ -117,6 +127,85 @@ class ConnectorGuestsTests(GuestBase):
         self.assertFalse(self.shared())
         self.assertIn("can't be shown to guests", self.page())
         self.assertEqual(self.audits(), [])
+
+    def test_the_form_names_the_publisher_it_shows(self):
+        self.assertIn('name="publisher" value="blackdiamondhub"', self.block(self.page()))
+        self.post("1", publisher=self.page_publisher())  # the page's own post is taken
+        self.assertTrue(self.shared())
+
+    def replace_publisher(self, new="mallory"):
+        """A replacement build on the same install (same pk): the hub now verifies another publisher."""
+        AppInstall.objects.filter(pk=self.install.pk).update(publisher=new)
+        self.install.refresh_from_db()
+
+    def test_a_stale_enable_after_a_publisher_change_is_refused(self):
+        """r1 H2: the page was drawn for one publisher; a replacement on the same pk must not be opted in by
+        it. Nothing is shared, audited or bumped, and the card is drawn as it is now with a note."""
+        shown = self.page_publisher()
+        self.replace_publisher()
+        rev = GuestShares.objects.filter(pk=1).values_list("revision", flat=True).first() or 0
+        before = epoch.current(self.heater.pk)
+        r = self.post("1", publisher=shown)
+        self.assertRedirects(r, reverse("appliances_connectors") + f"#connector-{self.install.app_id}",
+                             fetch_redirect_response=False)
+        self.assertFalse(self.shared())
+        self.assertEqual(GuestShares.objects.filter(pk=1).values_list("revision", flat=True).first() or 0, rev)
+        self.assertEqual(epoch.current(self.heater.pk), before)
+        self.assertEqual(self.audits(), [])
+        html = self.page()
+        self.assertIn("changed since this page opened, so guests still can't see its appliances.", html)
+        block = self.block(html)
+        self.assertNotIn(" checked", block)
+        self.assertIn('name="publisher" value="mallory"', block, "drawn again for the publisher it has now")
+        self.post("1")  # from the fresh page: the admin saw it, so it's shared
+        self.assertTrue(self.shared())
+
+    def test_an_enable_without_a_publisher_is_refused(self):
+        for name, value in (("missing", None), ("empty", ""), ("another", "blackdiamondhub2")):
+            with self.subTest(name):
+                data = {"pk": self.install.pk, "on": "1"}
+                if value is not None:
+                    data["publisher"] = value
+                self.client.post(self.url, data)
+                self.assertFalse(self.shared())
+        self.assertEqual(self.audits(), [])
+
+    def test_a_stale_disable_is_still_taken(self):
+        """Hiding is always safe: a page drawn before the change may switch it off."""
+        shown = self.page_publisher()
+        self.post("1")
+        self.replace_publisher()
+        set_shares((), [self.install])  # shared under the new publisher (another admin, a fresh page)
+        self.assertTrue(self.shared())
+        self.post("0", publisher=shown)
+        self.assertFalse(self.shared())
+
+    def test_negative_control_without_the_publisher_check_a_stale_enable_shares_the_replacement(self):
+        from hub import guest_access
+
+        shown = self.page_publisher()
+        self.replace_publisher()
+        real = guest_access.share_connector
+
+        def unchecked(*a, expect_publisher=None, **kw):
+            return real(*a, **kw)
+
+        from unittest import mock
+
+        with mock.patch.object(guest_access, "share_connector", unchecked):
+            self.post("1", publisher=shown)
+        self.assertTrue(self.shared(), "the leak the check closes: the replacement got shared")
+        self.assertEqual(GuestShares.objects.get(pk=1).appliance_connectors, [[self.install.pk, "mallory"]])
+
+    def test_the_check_is_made_under_the_install_lock(self):
+        """The compare happens in ``share_connector``, after the install row is locked: a publisher change
+        that commits between the page and the post is caught even when the view's own read was fresh."""
+        from hub import guest_access
+
+        with self.assertRaises(guest_access.Stale):
+            AppInstall.objects.filter(pk=self.install.pk).update(publisher="mallory")
+            guest_access.share_connector(self.install.pk, True, by="t", expect_publisher="blackdiamondhub")
+        self.assertFalse(self.shared())
 
     def test_a_publisher_change_shows_lapsed_until_shared_again(self):
         set_shares((), [self.install])

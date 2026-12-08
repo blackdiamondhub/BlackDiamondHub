@@ -358,7 +358,7 @@ def _notes(request):
            "control_on": flash.get("control_on", ""), "control_off": flash.get("control_off", ""),
            "control_err": flash.get("control_err", ""), "control_why": flash.get("control_why", ""),
            "guests_on": flash.get("guests_on", ""), "guests_off": flash.get("guests_off", ""),
-           "guests_err": flash.get("guests_err", "")}
+           "guests_err": flash.get("guests_err", ""), "guests_stale": flash.get("guests_stale", "")}
     key, ident = q.get("key", ""), q.get("id", "")
     removing = (Appliance.objects.filter(key=key, pk=int(ident), remove_requested_at__isnull=False)
                 .values_list("name", flat=True).first() if key and ident.isdigit() else None)
@@ -395,13 +395,14 @@ def _guest_row(install, shares):
     from .bindings import trusted_publisher
     from .control import access
 
+    publisher = trusted_publisher(install)  # what an enable from this page shares (r1 H2: posted back)
     if access.connector_shared(install, shares):
-        return {"state": "on"}
-    if not trusted_publisher(install):
+        return {"state": "on", "publisher": publisher}
+    if not publisher:
         return {"state": "locked"}
     if any(pk == install.pk for pk, _pub in getattr(shares, "connectors", ())):
-        return {"state": "lapsed"}
-    return {"state": "off"}
+        return {"state": "lapsed", "publisher": publisher}
+    return {"state": "off", "publisher": publisher}
 
 
 @staff_page
@@ -1195,7 +1196,9 @@ def connector_guests(request, app_id):
 
     The form names the install it was drawn for (``pk``) and the wanted state (``on`` = "1" or "0"),
     never a toggle, so a stale page or a double post can't flip it the wrong way, and a page drawn for an
-    install that has since been replaced (reinstall: a new pk) changes nothing."""
+    install that has since been replaced (reinstall: a new pk) changes nothing. An enable also names the
+    publisher the page showed (``publisher``): one drawn before a publisher change on the same pk is refused
+    (``guests_stale``) and the card is drawn again as it is now. A disable is taken however stale."""
     from hub import guest_access
 
     back = reverse("appliances_connectors")
@@ -1212,9 +1215,12 @@ def connector_guests(request, app_id):
     on = request.POST.get("on") == "1"
     name = _install_name(install)
     try:
-        guest_access.share_connector(install.pk, on, by=request.user.get_username())
+        guest_access.share_connector(install.pk, on, by=request.user.get_username(),
+                                     expect_publisher=request.POST.get("publisher", "") if on else None)
     except guest_access.NotEligible:
         _flash(request, guests_err=name)
+    except guest_access.Stale:
+        _flash(request, guests_stale=name)
     else:
         _flash(request, **({"guests_on": name} if on else {"guests_off": name}))
     return redirect(back + f"#connector-{install.app_id}")
