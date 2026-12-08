@@ -27,6 +27,7 @@
     .ap-guests { margin: 0; border-top: 1px solid var(--line, rgba(255,255,255,.08)); }
     .ap-guests .hst-row { cursor: pointer; }
     .ap-guests .hst-row.locked { cursor: default; }
+    .ap-guests .hst-row.locked:last-child { border-bottom: 1px solid rgba(255,255,255,.05); } /* like the switch row */
     .ap-guests .lock { color: var(--mut); width: 58px; text-align: center; }
     /* A compact hold keeps its right edge when its result is longer (hub hold rule): the row's right end. */
     .ap-ctl form.ap-allow { align-self: flex-end; }

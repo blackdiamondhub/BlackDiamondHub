@@ -29,6 +29,7 @@ from appliances.control.common import ACCEPTED, GUEST, HUB, OBSERVED
 from appliances.models import (Appliance, AuthEpoch, Command, CommandAttempt, CommandRequest, ControlApproval,
                                ControlOverride, CurrentValue, Intent)
 from bdh_sdk import appliances as ap
+from hub_settings.models import GuestShares
 from hub.tests import test_home_edit_ui as home_ui
 from tests.selenium_helpers import SeleniumTestCase, login_via_browser
 
@@ -306,6 +307,34 @@ class ControlsFlowTests(ControlsRig, SeleniumTestCase):
         self.wait(EC.visibility_of_element_located((By.CSS_SELECTOR, ".ap-off")))
         self.assertIn("Control of Water heater is on.", self.browser.page_source)
 
+    def test_the_guest_switch_saves_on_tap_at_both_widths(self):
+        """M8a-1 (g): "Guests can see its appliances" saves on a plain tap (no confirm), the page comes back
+        with the note and the new state, the whole row is the 48 px target, and nothing overflows the card."""
+        from appliances.control import access
+
+        def shared():
+            return access.connector_shared(self.install, access.shared_list())
+
+        css = f"#guests-{self.install.app_id}"
+        for phone in (False, True):
+            with self.subTest(phone=phone):
+                self.phone(phone)
+                want = not shared()
+                self.open("appliances_connectors", css)
+                row = self.browser.find_element(By.CSS_SELECTOR, f"{css} label.hst-row")
+                self.assertGreaterEqual(row.size["height"], 48)
+                fits = self.js("const f = document.querySelector(arguments[0]), c = f.closest('.hst-card');"
+                               "return f.getBoundingClientRect().right <= c.getBoundingClientRect().right + 0.5"
+                               " && f.scrollWidth <= f.clientWidth + 1", css)
+                self.assertTrue(fits, "the switch row overflows its card")
+                row.click()
+                self.wait(lambda d: shared() is want)
+                self.wait(EC.presence_of_element_located((By.CSS_SELECTOR, f"{css} input[role=switch]")))
+                box = self.browser.find_element(By.CSS_SELECTOR, f"{css} input[role=switch]")
+                self.assertEqual(box.is_selected(), want)
+                note = "Guests can see" if want else "Guests no longer see"
+                self.assertTrue(any(note in n.text for n in self.browser.find_elements(By.CSS_SELECTOR, ".hst-note")))
+
 
 # -- the screenshot sweep (§8.6, §7.10 item 9) -------------------------------------------------------------
 
@@ -316,12 +345,15 @@ EXPECT = {"A3": "Sending", "A3b": "Checking", "A4": "Sent", "A5": "Set", "A6": "
           "A10b": "Allow it in Settings", "A10c": "no direct link", "A10f-noreading": "Waiting for its first reading",
           "A11-vacation": "On (not set yet)", "C1": "The next normal change is at", "C3": "Limit",
           "C4": "Not changed: the hourly limit was reached", "D1": "Changed at the heater",
-          "E1": "Changed at the heater", "R1-reload-sending": "Sending", "F3": "Turn off control"}
+          "E1": "Changed at the heater", "R1-reload-sending": "Sending", "F3": "Turn off control",
+          "G1": "Off. Guests don't see these appliances.", "G2": "Guests can see",
+          "G3": "Off since the connector changed", "G4": "can't be shown to guests"}
 
 # The tap boxes UX asked for (rule: 48 px or more), by what they say; measured on every shot.
 TAP_BOXES = {"Changes and readings": ".ap-card details > summary", "Cancel": ".apc-txt", "Show more": ".apc-more",
              "Note link (Allow it in Settings ›)": ".apc-note a", "Details ›": ".ap-top .idl a",
-             "Mapping": "a.ap-map, .ap-ctl a[href*='mapping'], a.hst-btn[href*='mapping']"}
+             "Mapping": "a.ap-map, .ap-ctl a[href*='mapping'], a.hst-btn[href*='mapping']",
+             "Guests can see its appliances": "form.ap-guests label.hst-row"}
 PROBE = """
 const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
 const wrapped = [];
@@ -355,6 +387,7 @@ class ControlsShotsTests(ControlsRig, SeleniumTestCase):
         login_via_browser(self.browser, self.live_server_url)
         self.out = Path(SHOTS)
         self.out.mkdir(parents=True, exist_ok=True)
+        self._publisher = self.install.publisher
         self.tapboxes = {}
         self.addCleanup(lambda: (self.out / "tapboxes.json").write_text(json.dumps(self.tapboxes, indent=1)))
 
@@ -364,7 +397,8 @@ class ControlsShotsTests(ControlsRig, SeleniumTestCase):
         Command.objects.all().delete()
         ControlApproval.objects.all().delete()
         self.approval = approve(self.heater, self.admin)
-        type(self.install).objects.filter(pk=self.install.pk).update(enabled=True)
+        type(self.install).objects.filter(pk=self.install.pk).update(enabled=True, publisher=self._publisher)
+        GuestShares.objects.filter(pk=1).update(appliance_connectors=[])
         self.values(mode="eco", setpoint=55.0, vacation=False)
         self.link_state, self.imperial, self.stay, self.budget, self.cap, self.external = (
             ui.OK, False, None, False, False, [])
@@ -518,6 +552,24 @@ class ControlsShotsTests(ControlsRig, SeleniumTestCase):
         plan += [(n, s, a, "appliances_connectors", ".ap-ctl", "") for n, s, a in F]
         plan.append(("R1-reload-sending", None, "reload", "appliances", ".apc-sec", ""))
 
+        # M8a-1 (g): "Guests can see its appliances" on the connector card: off, on (after a tap: with its
+        # note), lapsed after a publisher change, locked when the hub can't vouch for the connector.
+        def guests_on(w):
+            self.click(f"#guests-{self.install.app_id} label.hst-row")
+            self.wait(EC.presence_of_element_located((By.CSS_SELECTOR, ".hst-note.ok")))
+            self.js("document.body.classList.toggle('theme-night', arguments[0])", self._night)  # a new page
+
+        def lapsed():
+            GuestShares.objects.update_or_create(pk=1, defaults={
+                "appliance_connectors": [[self.install.pk, "someone-else"]]})
+
+        guests = f"#guests-{self.install.app_id}"
+        plan.append(("G1", None, None, "appliances_connectors", guests, ""))
+        plan.append(("G2", None, "guests_on", "appliances_connectors", guests, ""))
+        plan.append(("G3", lapsed, None, "appliances_connectors", guests, ""))
+        plan.append(("G4", lambda: type(self.install).objects.filter(pk=self.install.pk).update(publisher=""),
+                     None, "appliances_connectors", guests, ""))
+
         only = os.environ.get("BDH_SHOTS_ONLY", "")
         for name, setup, act, page, ready, unit in plan:
             if only and not any(name.startswith(o) for o in only.split(",")):
@@ -530,6 +582,9 @@ class ControlsShotsTests(ControlsRig, SeleniumTestCase):
                         setup()
                 if act == "reload":
                     act = self.reload_sending
+                elif act == "guests_on":
+                    act = lambda w: (GuestShares.objects.filter(pk=1).update(appliance_connectors=[]),  # noqa: E731
+                                     self.open("appliances_connectors", guests), guests_on(w))
                 with override_settings(BDH_DEVICE_WRITE_HOSTS=self._gate):
                     self.shoot(name, page, ready, act, unit)
 
