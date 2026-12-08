@@ -18,10 +18,12 @@
 import re
 import threading
 import time
+from datetime import timedelta
 from unittest import mock
 
 import requests
 from django.db import connection, transaction
+from django.db.models import F
 from django.db.models.signals import post_delete
 from django.test import TransactionTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
@@ -547,20 +549,113 @@ class StatusTests(FeedBase):
         Appliance.objects.filter(key="heater").update(verdict="ok")  # a new rev
         self.assertEqual(len(self.roles()), 1)
 
+    def asleep(self):
+        p = mock.patch.object(feed, "_asleep", side_effect=lambda fresh: fresh.pk == self.app.pk)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def wake_scope(self):
+        from broker.models import WakeState
+
+        row = WakeState.objects.filter(install_id=self.app.pk).first()
+        return None if row is None else (row.deferred_until is not None, row.deferred_scope)
+
     def test_a_sleeping_app_is_cleared_unsent_and_a_wake_asked_for(self):
+        """Through the real ``broker.wake``: the wake is scoped to the key that changed."""
+        self.asleep()
+        self.value(41)  # a reading: nothing for its tile
+        self.assertNotIn(self.app.pk, self.hints())
+        self.assertFalse(PendingChange.objects.filter(install_id=self.app.pk).exists())
+        self.assertIsNone(self.wake_scope())
+        Appliance.objects.filter(key="heater").update(verdict="problem")
+        self.assertNotIn(self.app.pk, self.hints())
+        self.assertFalse(PendingChange.objects.filter(install_id=self.app.pk).exists())
+        self.assertEqual(self.wake_scope(), (True, {feed.WAKE_CHECK: ["heater"]}))
+
+    def test_a_wake_only_for_what_the_app_may_see_by_itself(self):
+        """r1 H2, the live-hint rule for wakes: a guest-capped app never wakes for an unshared appliance, nor
+        for the hub's own incident; it does for a change to its own view ("*")."""
+        set_shares(("home_appliances",), ())  # guests can use the app; the heater's data isn't shared
+        self.hints()
+        self.asleep()
+        for name, change in (("verdict", lambda: Appliance.objects.filter(key="heater").update(verdict="problem")),
+                             ("incident", self.incident),
+                             ("hub incident", lambda: self.incident(appliance=False))):
+            with self.subTest(name):
+                change()
+                self.hints()
+                self.assertFalse(PendingChange.objects.filter(install_id=self.app.pk).exists())
+                self.assertIsNone(self.wake_scope())
+        set_shares(("home_appliances",), [self.install])  # its view changed: everything
+        self.hints()
+        self.assertEqual(self.wake_scope(), (True, {feed.WAKE_CHECK: [feed.ALL]}))
+
+    def test_the_wake_and_the_clear_are_one_transaction(self):
+        """r1 M5: a failure handing over the wake keeps the row (it is tried again), never a cleared row
+        with no wake."""
         from broker import wake
 
-        with mock.patch.object(feed, "_asleep", side_effect=lambda fresh: fresh.pk == self.app.pk), \
-                mock.patch.object(wake, "request") as request:
-            self.value(41)  # a reading: nothing for its tile
-            self.assertNotIn(self.app.pk, self.hints())
-            self.assertFalse(PendingChange.objects.filter(install_id=self.app.pk).exists())
-            request.assert_not_called()
-            Appliance.objects.filter(key="heater").update(verdict="problem")
-            self.assertNotIn(self.app.pk, self.hints())
-            self.assertFalse(PendingChange.objects.filter(install_id=self.app.pk).exists())
-            self.assertEqual([c.args[0].pk for c in request.call_args_list], [self.app.pk])
-            self.assertEqual(request.call_args.args[1], "appliances_changed")
+        self.asleep()
+        Appliance.objects.filter(key="heater").update(verdict="problem")
+        feed.settle()
+        with mock.patch.object(wake, "request", side_effect=RuntimeError("db gone")):
+            with self.assertRaises(RuntimeError):
+                feed._before(self.app.pk)
+        self.assertTrue(PendingChange.objects.filter(install_id=self.app.pk).exists())
+        self.assertIsNone(self.wake_scope())
+        self.assertTrue(feed._before(self.app.pk))
+        self.assertFalse(PendingChange.objects.filter(install_id=self.app.pk).exists())
+        self.assertEqual(self.wake_scope(), (True, {feed.WAKE_CHECK: ["heater"]}))
+
+    def test_a_row_that_moved_on_is_neither_cleared_nor_woken_for(self):
+        from broker import wake
+
+        Appliance.objects.filter(key="heater").update(verdict="problem")
+        feed.settle()
+
+        def moved(fresh):  # a newer change lands between the read and the clear
+            PendingChange.objects.filter(install_id=self.app.pk).update(rev=F("rev") + 1)
+            return True
+
+        with mock.patch.object(feed, "_asleep", side_effect=moved), mock.patch.object(wake, "request") as asked:
+            self.assertTrue(feed._before(self.app.pk))
+        asked.assert_not_called()
+        self.assertTrue(PendingChange.objects.filter(install_id=self.app.pk).exists())
+
+    def test_the_scope_check_at_wake_time(self):
+        """``wake_scope_ok`` is what ``broker.wake`` asks when the wake runs: an unshare, a lost grant or a
+        removed appliance since the request leaves nothing to wake for."""
+        self.assertTrue(feed.wake_scope_ok(self.app, ["heater"]))
+        self.assertTrue(feed.wake_scope_ok(self.app, [feed.ALL]))
+        self.assertTrue(feed.wake_scope_ok(self.app, [feed.HUB]))
+        self.assertFalse(feed.wake_scope_ok(self.app, ["nope"]))
+        set_shares(("home_appliances",), ())  # now guest-capped, heater unshared
+        self.assertFalse(feed.wake_scope_ok(self.app, ["heater"]))
+        self.assertFalse(feed.wake_scope_ok(self.app, [feed.HUB]))
+        self.assertTrue(feed.wake_scope_ok(self.app, ["nope", feed.ALL]))
+        set_shares(("home_appliances",), [self.install])
+        self.assertTrue(feed.wake_scope_ok(self.app, ["heater"]))
+        AppInstall.objects.filter(pk=self.app.pk).update(granted_permissions=[])
+        self.app.refresh_from_db()
+        self.assertFalse(feed.wake_scope_ok(self.app, ["heater", feed.ALL]))
+
+    def test_a_wake_revoked_before_it_runs_starts_nothing(self):
+        """End to end: the scoped wake is asked, the heater is unshared, the wake runs and is dropped."""
+        from broker import supervisor, wake
+
+        set_shares(("home_appliances",), [self.install])
+        self.hints()
+        self.asleep()
+        Appliance.objects.filter(key="heater").update(verdict="problem")
+        self.hints()
+        # Revoked before the wake runs (the share change's own "*" isn't handed over yet: this is the
+        # window between the two).
+        set_shares(("home_appliances",), ())
+        with mock.patch.object(wake, "_why_not", return_value=(None, {})), \
+                mock.patch.object(supervisor, "start") as start:
+            out = wake.run_due(now=timezone.now() + timedelta(seconds=wake.WINDOW + 1))
+        start.assert_not_called()
+        self.assertIn((self.app.app_id, "out_of_scope"), out)
 
     def test_asleep_only_when_the_supervisor_says_so(self):
         from broker import lifecycle, remote, supervisor

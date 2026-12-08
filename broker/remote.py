@@ -161,14 +161,16 @@ _wake_state = threading.local()
 
 
 @contextmanager
-def waking():
-    """Let tile hooks called in this block start a sleeping app."""
-    before = getattr(_wake_state, "on", False)
-    _wake_state.on = True
+def waking(if_desired=None):
+    """Let tile hooks called in this block start a sleeping app. With ``if_desired`` (the hub's reads pass
+    ``"idle"``) the start is conditional (``supervisor.start``): an app an admin stopped, or one in a crash
+    backoff, stays as it is, and a supervisor that can't compare starts nothing."""
+    before = getattr(_wake_state, "on", False), getattr(_wake_state, "if_desired", None)
+    _wake_state.on, _wake_state.if_desired = True, if_desired
     try:
         yield
     finally:
-        _wake_state.on = before
+        _wake_state.on, _wake_state.if_desired = before
 
 
 def can_sleep(install):
@@ -513,8 +515,12 @@ def _wake(install):
 
     if not getattr(install, "is_container", False) or not supervisor.enabled():
         return False
+    condition = getattr(_wake_state, "if_desired", None)
     try:
-        view = supervisor.start(install.app_id, wait=True)
+        if condition is None:
+            view = supervisor.start(install.app_id, wait=True)
+        else:
+            view = supervisor.start(install.app_id, wait=True, if_desired=condition)
     except supervisor.SupervisorError as exc:
         log.info("%s: couldn't start it: %s", install.app_id, exc)
         return False

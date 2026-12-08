@@ -638,3 +638,10 @@ class WakeState(models.Model):
     deferred_gen = models.PositiveIntegerField(null=True, blank=True)
     deferred_event = models.CharField(max_length=64, blank=True, default="", db_default="")
     coalesced = models.PositiveIntegerField(default=0, db_default=0)
+    #: What the deferred wake is for: None = unscoped (a time-driven status read), else ``{check: [keys]}``,
+    #: each ``check`` a dotted function ``(install, keys) -> bool`` asked again when it runs (``broker.wake``).
+    deferred_scope = models.JSONField(null=True, blank=True)
+    #: The wake being run (``broker.wake.run_due``): its request, a token, and how often it was tried. Kept
+    #: until it is finished, so a restart mid-wake runs it again once ``claimed_until`` has passed.
+    claim = models.JSONField(null=True, blank=True)
+    claimed_until = models.DateTimeField(null=True, blank=True)

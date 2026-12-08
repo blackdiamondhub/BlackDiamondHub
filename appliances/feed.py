@@ -200,6 +200,51 @@ def invalidate_status(fresh, row):
     return touched
 
 
+#: The check a scoped wake is asked again with when it runs (``broker.wake.in_scope``).
+WAKE_CHECK = "appliances.feed.wake_scope_ok"
+
+
+def wake_keys(fresh, row):
+    """The keys a wake for ``row`` may stand for: what ``fresh`` may see by itself under its effective cap
+    (the live-hint rule: a wake must not tell an app of a change its own reads wouldn't show). ``[ALL]``
+    for a change to its own view (a share, a grant); ``[]`` when nothing it may see changed its status, or
+    when that can't be told (no wake: fails closed)."""
+    if row["all_keys"]:
+        return [ALL]
+    try:
+        return [k for k in sorted(set(row.get("status_keys") or ())) if _sees(fresh, k)]
+    except Exception:  # noqa: BLE001 - not certain: no wake
+        log.exception("appliances: wake keys for install %s", fresh.pk)
+        return []
+
+
+def _sees(install, key, shares=None):
+    from .control import access, view
+
+    if key == ALL:
+        return True
+    if key == HUB:
+        return not access.capped(install.app_id, shares)  # the hub's own incidents: uncapped apps only
+    return bool(view.viewable(install, view.Principal(), key))
+
+
+def _recipient(install):
+    reads = ("appliances.read", "appliances.history", "appliances.control")
+    return any(p == r or p.startswith(r + ":") for p in install.grants for r in reads)
+
+
+def wake_scope_ok(install, keys):
+    """``broker.wake``'s recheck when a scoped wake runs: ``install`` still reads appliances and still may
+    see one of ``keys`` by itself (an unshare, an unbind, a removal or a lost grant since the request
+    leaves nothing to wake for)."""
+    if not _recipient(install):
+        return False
+    from .control import access
+
+    shares = access.shared_list()
+    return any(_sees(install, k, shares) for k in keys)
+
+
 def _asleep(fresh):
     """Whether ``fresh`` is an on-demand app the supervisor says is stopped (unknown: False)."""
     from broker import lifecycle, remote, supervisor
@@ -226,14 +271,16 @@ def _before(install_pk):
     fresh = AppInstall.objects.filter(pk=install_pk).first()
     if row is None or fresh is None or not fresh.enabled or not fresh.generation:
         return False
-    changed = invalidate_status(fresh, row) or bool(row["all_keys"] or row["status_keys"])
+    invalidate_status(fresh, row)
     if not _asleep(fresh):
         return False
-    # Nothing to push to: it re-reads everything when it starts. Cleared at the rev seen, never a newer one.
+    keys = wake_keys(fresh, row)
+    # Nothing to push to: it re-reads everything when it starts. Cleared at the rev seen, never a newer one,
+    # and in the same transaction as the wake it stands for (a restart between them loses neither).
     with transaction.atomic():
-        PendingChange.objects.filter(pk=row["pk"], rev=row["rev"]).delete()
-    if changed:
-        wake.request(fresh, "appliances_changed")
+        cleared = PendingChange.objects.filter(pk=row["pk"], rev=row["rev"]).delete()[0]
+        if cleared and keys:
+            wake.request(fresh, "appliances_changed", scope={WAKE_CHECK: keys})
     return True
 
 

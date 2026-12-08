@@ -95,7 +95,11 @@ def rev_value(rev):
 # serves the homepage, the broker and the appliances feed); a restart empties
 # the cache, so an invalidated line is never restored as good.
 _INV = {}
-_INV_LOCK = threading.Lock()
+# Held across an invalidation (counter, fresh delete, last good mark) and across
+# every status cache write in _run_hook (its check of the counter and the write):
+# a write either lands before an invalidation, which then marks it, or sees the
+# new counter and publishes nothing fresh. Reentrant: _inv() is called under it.
+_INV_LOCK = threading.RLock()
 CHECKING_TEXT = "Checking\u2026"
 # How long the homepage keeps serving an invalidated line from a sleeping app
 # before it asks again.
@@ -123,11 +127,11 @@ def invalidate(app_ids, reason="", modes=None):
         for mode in modes:
             with _INV_LOCK:
                 _INV[(plugin_id, mode)] = _INV.get((plugin_id, mode), 0) + 1
-            cache.delete(_fresh_key("status", plugin_id, mode, stamp))
-            last_key = _last_key("status", plugin_id, mode, stamp)
-            last = cache.get(last_key)
-            if last is not None and not last.get("invalidated"):
-                cache.set(last_key, {**last, "invalidated": True}, last.get("keep") or LAST_GOOD_TTL)
+                cache.delete(_fresh_key("status", plugin_id, mode, stamp))
+                last_key = _last_key("status", plugin_id, mode, stamp)
+                last = cache.get(last_key)
+                if last is not None and not last.get("invalidated"):
+                    cache.set(last_key, {**last, "invalidated": True}, last.get("keep") or LAST_GOOD_TTL)
         done.append(plugin_id)
     if done:
         logger.info("status invalidated for %s (%s)", ", ".join(done), reason or "unspecified")
@@ -507,15 +511,17 @@ def _run_hook(kind, plugin_id, path, convert, ttl, mode=None):
                 # Checked again before the fallback read (#505): the view may
                 # have gone during the call. No cache read, no wake.
                 raise Held(f"{plugin_id} {kind}: its running build isn't confirmed")
+            if kind == "status":
+                return _asleep_status(plugin_id, stamp, mode, asleep, ttl, start_inv)
             last = cache.get(last_key)
             if last is not None and time.time() - last["updated"] < asleep.wake_every \
                     and _deliverable(plugin_id, stamp):
                 # Keep showing what it said last time; don't start it just for a tile.
-                # Invalidated: "Checking..." until it answers (the hub wakes it, not a tile).
-                keep = CHECKING_TTL if last.get("invalidated") else (ttl(last["value"]) if callable(ttl) else ttl)
-                cache.set(fresh_key, last, keep)
+                cache.set(fresh_key, last, ttl(last["value"]) if callable(ttl) else ttl)
                 return last
-            with waking():
+            # Never an unconditional start from a read: an admin's stop or a
+            # crash backoff stands (r1 H3, the class beyond status lines).
+            with waking(if_desired="idle"):
                 value = convert(_call(hook, mode))
         if not _deliverable(plugin_id, stamp):
             # The build changed (or can't be confirmed) while it ran: this
@@ -528,24 +534,88 @@ def _run_hook(kind, plugin_id, path, convert, ttl, mode=None):
     else:
         keep = _keep_for(hook)
         entry = {"value": value, "updated": time.time(), "stamp": stamp, "rev": start_rev, "keep": keep}
-        if kind == "status" and _inv(plugin_id, mode) != start_inv:
-            # Invalidated while it ran: it may have read the state from before
-            # the change, so it's kept only as an invalidated last good line.
-            entry["invalidated"] = True
+        with _INV_LOCK:
+            # Checked and written under the invalidation lock (compare and set):
+            # an invalidation lands wholly before this (seen here) or after it
+            # (and marks what this wrote).
+            if kind == "status" and _inv(plugin_id, mode) != start_inv:
+                # Invalidated while it ran: it may have read the state from before
+                # the change, so it's kept only as an invalidated last good line.
+                entry["invalidated"] = True
+                cache.set(last_key, entry, keep)
+                return entry
+            if current_rev(plugin_id) != start_rev:
+                # A tile button ran during the call: this may predate its effect,
+                # so it's never cached as fresh; it serves as last good, stale.
+                cache.set(last_key, entry, keep)
+                cache.set(failed_key, True, LAST_GOOD_TTL)
+                return {**entry, "stale": True}
+            cache.set(fresh_key, entry, ttl(value) if callable(ttl) else ttl)
             cache.set(last_key, entry, keep)
+            cache.delete(failed_key)
             return entry
-        if current_rev(plugin_id) != start_rev:
-            # A tile button ran during the call: this may predate its effect,
-            # so it's never cached as fresh; it serves as last good, stale.
-            cache.set(last_key, entry, keep)
-            cache.set(failed_key, True, LAST_GOOD_TTL)
-            return {**entry, "stale": True}
-        cache.set(fresh_key, entry, ttl(value) if callable(ttl) else ttl)
-        cache.set(last_key, entry, keep)
-        cache.delete(failed_key)
-        return entry
     finally:
         close_old_connections()
+
+
+class NoStatus(Exception):
+    """A sleeping app with no status line the hub may show: nothing cached (a
+    restart) and no wake from a tile (``broker.wake`` was asked instead)."""
+
+
+#: Seconds between two time-driven wake requests for one app from this process.
+WAKE_ASK_EVERY = 30
+_asked = {}
+
+
+def _ask_wake(plugin_id):
+    """Ask ``broker.wake`` for an unscoped, conditional wake of ``plugin_id``
+    (at most once per WAKE_ASK_EVERY here; the wake itself is capped there)."""
+    now = time.monotonic()
+    with _INV_LOCK:
+        if now - _asked.get(plugin_id, -WAKE_ASK_EVERY) < WAKE_ASK_EVERY:
+            return
+        _asked[plugin_id] = now
+    try:
+        from broker import wake
+        from broker.models import AppInstall
+
+        install = AppInstall.objects.filter(app_id=plugin_id, enabled=True).first()
+        if install is not None:
+            wake.request(install, "status_read")
+    except Exception:  # noqa: BLE001 - the next poll asks again
+        logger.exception("%s: asking for a wake failed", plugin_id)
+
+
+def _asleep_status(plugin_id, stamp, mode, asleep, ttl, start_inv):
+    """A sleeping app's status (M8 plan §2.10, r1 H3): never a wake from here.
+
+    Served from its last good line: as it is while younger than its
+    ``wake_every``; "Checking..." when invalidated (the change's own scoped wake
+    is the hub's business, ``broker.wake``); stale when older, with a
+    time-driven wake asked for. With no last good line (a restart, or it aged
+    out) nothing is shown and a wake is asked for. Every wake asked for here is
+    ``broker.wake``'s: rechecked, capped and conditional on the supervisor's
+    desired state being idle, so an admin's stop or a crash backoff stands."""
+    fresh_key, last_key = _fresh_key("status", plugin_id, mode, stamp), _last_key("status", plugin_id, mode, stamp)
+    with _INV_LOCK:
+        if not _deliverable(plugin_id, stamp):
+            from broker.remote import Held
+
+            raise Held(f"{plugin_id} status: its running build isn't confirmed")
+        last = cache.get(last_key)
+        if last is not None and _inv(plugin_id, mode) != start_inv and not last.get("invalidated"):
+            last = {**last, "invalidated": True}  # invalidated as it was read (belt and braces)
+        if last is not None and last.get("invalidated"):
+            cache.set(fresh_key, last, CHECKING_TTL)
+            return last
+        if last is not None and time.time() - last["updated"] < asleep.wake_every:
+            cache.set(fresh_key, last, ttl(last["value"]) if callable(ttl) else ttl)
+            return last
+    _ask_wake(plugin_id)
+    if last is not None:
+        return {**last, "stale": True}
+    raise NoStatus(f"{plugin_id} is asleep with no status line")
 
 
 def _submit(kind, plugin_id, path, convert, ttl, mode=None, executor=None, stamp=None):
@@ -745,8 +815,11 @@ def pull(plugin_id, timeout=TIMEOUT):
 def wake_hidden(timeout=TIMEOUT):
     """Poll the status of apps with no tile, which the homepage never asks.
 
-    Background apps (a feed, say) refresh whenever they're woken; this wakes a
-    sleeping one once its last status is older than its ``wake_every``.
+    Background apps (a feed, say) refresh whenever they're woken; for a
+    sleeping one whose last status is older than its ``wake_every`` (or that
+    has none) this asks ``broker.wake`` for a wake, which is conditional on
+    the supervisor's desired state (an admin's stop stands). It never starts
+    an app itself.
     Returns the ids polled.
     """
     specs = [s for s in plugins() if s.status and not s.tiles]
