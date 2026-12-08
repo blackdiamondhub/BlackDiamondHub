@@ -65,8 +65,9 @@ class Principal:
         self.cls, self.detail = cls, detail
 
 
-def principal(install, payload, generation):
-    """Who the call is for, from its ``ticket`` and ``vid``; ``bad_ticket`` for any ticket that doesn't stand."""
+def principal(install, payload, generation, status=True):
+    """Who the call is for, from its ``ticket`` and ``vid``; ``bad_ticket`` for any ticket that doesn't stand.
+    ``status``: whether a status ticket (the hub's tile pull) is accepted too."""
     from broker import tickets
 
     ticket = payload.get("ticket")
@@ -85,6 +86,8 @@ def principal(install, payload, generation):
         except principals.Gone:
             raise _err("bad_ticket", "the ticket doesn't stand") from None
         return Principal(claim.cls, detail=claim.cls == ADMIN_P)
+    if not status:
+        raise _err("bad_ticket", "the ticket doesn't stand")
     try:
         claim = tickets.verify_status(ticket, **fence)
     except tickets.BadTicket:

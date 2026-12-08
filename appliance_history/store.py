@@ -887,6 +887,31 @@ def series_values(appliance_key, sensor, since, until, step=None):
                 .values("bucket", "mean", "min", "max", "last", "coverage", "gap", "low_res"))
 
 
+def iter_series(appliance_key, sensor, since, until, newest_first=False, chunk_size=2000):
+    """Raw observations ``(observed_at, value)`` with ``since <= observed_at <= until`` (both inclusive), streamed
+    through a server-side cursor so a long range is never one list (M8 plan §2.2). The caller stops reading
+    when it has enough; ``newest_first`` reads backwards from ``until``. At most :data:`MAX_OBS_RANGE`."""
+    from .models import Obs
+
+    if until < since:
+        return iter(())
+    if until - since > MAX_OBS_RANGE:
+        raise ValueError(f"raw history is limited to {MAX_OBS_RANGE.days} days per query")
+    order = ("-observed_at",) if newest_first else ("observed_at",)
+    return (Obs.objects.filter(series__appliance_key=appliance_key, series__sensor=sensor,
+                               observed_at__gte=since, observed_at__lte=until)
+            .order_by(*order).values_list("observed_at", "value").iterator(chunk_size=chunk_size))
+
+
+def value_before(appliance_key, sensor, at, within):
+    """The newest observation strictly before ``at`` and no older than ``within`` (a timedelta), or None."""
+    from .models import Obs
+
+    return (Obs.objects.filter(series__appliance_key=appliance_key, series__sensor=sensor,
+                               observed_at__lt=at, observed_at__gte=at - within)
+            .order_by("-observed_at").values_list("observed_at", "value").first())
+
+
 def events(appliance_key, since, until, kinds=None):
     from .models import Event
 

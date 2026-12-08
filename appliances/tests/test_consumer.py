@@ -325,11 +325,15 @@ class MatrixTests(ConsumerBase):
                          {k: v for k, v in missing_cmd.items() if k != "at"})
         self.assertEqual(hidden_cmd["reason"], "not_granted")
 
-    def test_a_ticket_on_a_read_op_is_invalid_and_never_verified(self):
+    def test_a_page_ticket_on_a_read_op_is_refused_and_never_verified(self):
+        """PR2's read ops take no ticket (``invalid``). M8's ``history`` takes a ``read`` ticket (plan §2.2), so
+        a page ticket there is a ticket that doesn't stand (``bad_ticket``). Neither verifies it as a page's."""
+        takes_read = {"history"}
         with mock.patch.object(tickets, "verify") as verify:
             for op, payload in self.payloads("heater").items():
                 with self.subTest(op):
-                    self.assertEqual(self.error(op, {**payload, "ticket": self.mint()})[1]["code"], "invalid")
+                    self.assertEqual(self.error(op, {**payload, "ticket": self.mint()})[1]["code"],
+                                     "bad_ticket" if op in takes_read else "invalid")
             self.assertEqual(self.error("command_status", {"id": str(uuid.uuid4()), "ticket": "x"})[1]["code"],
                              "invalid")
         verify.assert_not_called()
@@ -353,7 +357,7 @@ class MatrixTests(ConsumerBase):
     def test_history_limits(self):
         hist = consumer_install("hist", perms=(HISTORY,))
         now = timezone.now().timestamp()
-        with mock.patch("appliance_history.store.series_values", return_value=[]):
+        with mock.patch("appliance_history.store.iter_series", side_effect=lambda *a, **k: iter(())):
             self.assertEqual(self.ok("history", self.payloads("heater")["history"], hist)["points"], [])
             for bad in ({"since": now, "until": now - 1}, {"since": now - 32 * 86400, "until": now},
                         {"since": now - 60, "until": now, "step": 10}):

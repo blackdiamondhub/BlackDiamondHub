@@ -124,6 +124,13 @@ def view(install, payload):
 
 
 def history(install, payload):
+    """PR2's ``history`` plus M8 (plan §2.2): an optional ``read`` ticket (with ``vid``) picks the principal,
+    as for ``view``; ``shape`` ``"last"`` (PR2's points) or ``"changes"`` (segments of a bool or text sensor;
+    the feeder's ``last_fed_at`` answers ``feeds``). At most :data:`history.ROW_CAP` raw rows are read, newest
+    first, through a cursor: more answers ``truncated``."""
+    from . import history as shapes
+    from . import view as projection
+
     key = _key(payload)
     sensor = _shape(ap._name, "sensor id", payload.get("sensor"))
     since = _shape(ap._time, "since", payload.get("since"))
@@ -131,8 +138,18 @@ def history(install, payload):
     step = payload.get("step")
     if step is not None and (isinstance(step, bool) or not isinstance(step, (int, float)) or not math.isfinite(step)):
         raise _invalid("step must be seconds")
-    _no_ticket(payload)
-    a = _visible(install, key, access.HISTORY)
+    shape = payload.get("shape", "last")
+    if shape not in ("last", "changes"):
+        raise _invalid('shape must be "last" or "changes"')
+    if shape == "changes" and step is not None:
+        raise _invalid("changes take no step")
+    # As for ``view`` (M8 r1 M3): the install re-read, then the principal; a status ticket never reads history.
+    # The guest cap is ``visible``'s: a capped app (no ticket) and a guest reach only guest-shared appliances.
+    fresh = projection._fresh(install)
+    who = projection.principal(fresh, payload, _gen(fresh), status=False)
+    a = _live(Appliance.objects.filter(key=key)).first()
+    if a is None or not access.visible(fresh, access.HISTORY, a, principal=who.cls):
+        raise _missing()
     contract = contract_of(a)
     if contract is None or sensor not in contract.sensors:
         raise _err("not_found", "no such sensor")
@@ -140,26 +157,61 @@ def history(install, payload):
         raise _invalid("since..until must be 0-31 days")
     if step is not None and step < MIN_STEP:
         raise _invalid(f"step must be at least {MIN_STEP} seconds")
+    fed = sensor == FEED_SENSOR and FEED_PORTIONS in contract.sensors
+    if shape == "changes" and not fed and contract.sensors[sensor].kind not in (contracts.BOOL, contracts.STR):
+        raise _invalid("changes are for on/off and text sensors")
     from appliance_history import store
 
     start = datetime.fromtimestamp(since, tz=dt_tz.utc)
     end = datetime.fromtimestamp(until, tz=dt_tz.utc)
+    hold = timedelta(seconds=store.MAX_HOLD)
     try:
-        rows = store.series_values(a.key, sensor, start, end)
-        # ``until`` is inclusive: the store's range isn't, and takes at most MAX_OBS_RANGE, so the last
-        # instant is asked on its own (r1 M9: an exact 31-day range is answered, not refused).
-        rows = list(rows) + list(store.series_values(a.key, sensor, end, end + timedelta(microseconds=1)))
+        rows, truncated = _bounded(store.iter_series(a.key, sensor, start, end, newest_first=True))
+        before = None
+        if shape == "changes" and not truncated:
+            got = store.value_before(a.key, sensor, start, hold)
+            before = (got[0].timestamp(), got[1]) if got is not None else None
+        portions = []
+        if shape == "changes" and fed:
+            more, cut = _bounded(store.iter_series(
+                a.key, FEED_PORTIONS, start - hold,
+                min(end + timedelta(seconds=shapes.PORTIONS_WITHIN), start - hold + store.MAX_OBS_RANGE),
+                newest_first=True))
+            portions, truncated = more, truncated or cut
     except Exception:  # noqa: BLE001 - the history database didn't answer
         raise _err("unavailable", "history isn't available now") from None
-    points = [[at.timestamp(), v] for at, v in rows]
-    if step is not None:
-        buckets = {}
-        for t, v in points:
-            end = since + (math.floor((t - since) / step) + 1) * step
-            buckets[min(end, until)] = v  # the bucket's last value, at its end
-        points = [[t, buckets[t]] for t in sorted(buckets)]
-    return {"key": a.key, "sensor": sensor, "points": points[-MAX_POINTS:]}
+    out = {"key": a.key, "sensor": sensor, "shape": shape}
+    if truncated and rows:
+        since = rows[0][0]  # only the newest rows were read: the answer starts at the oldest of them
+    if shape == "last":
+        out["points"], cut = shapes.points(rows, since, until, step, MAX_POINTS)
+    elif fed:
+        out["feeds"] = shapes.feeds(rows, portions, since, until, before=before[1] if before else None,
+                                    limit=store.MAX_HOLD)
+        cut = len(out["feeds"]) > MAX_POINTS
+        out["feeds"] = out["feeds"][-MAX_POINTS:]
+    else:
+        segs = shapes.segments(rows, since, until, store.MAX_HOLD, before=before)
+        out["segments"], cut = segs[-MAX_POINTS:], len(segs) > MAX_POINTS
+    out["truncated"] = bool(truncated or cut)
+    return out
 
+
+#: The feeder's feed sensor and its portions (``pet_feeder/1``): ``changes`` of it answer ``feeds``.
+FEED_SENSOR, FEED_PORTIONS = "last_fed_at", "last_fed_portions"
+
+
+def _bounded(newest_first):
+    """At most :data:`history.ROW_CAP` rows from a newest-first stream, oldest first, as epoch seconds;
+    ``(rows, truncated)``."""
+    from .history import ROW_CAP
+
+    rows = []
+    for at, v in newest_first:
+        if len(rows) == ROW_CAP:
+            return rows[::-1], True
+        rows.append((at.timestamp(), v))
+    return rows[::-1], False
 
 def next_allowed(install, payload):
     from . import rate
