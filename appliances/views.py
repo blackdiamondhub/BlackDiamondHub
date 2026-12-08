@@ -1198,7 +1198,8 @@ def connector_guests(request, app_id):
     never a toggle, so a stale page or a double post can't flip it the wrong way, and a page drawn for an
     install that has since been replaced (reinstall: a new pk) changes nothing. An enable also names the
     publisher the page showed (``publisher``): one drawn before a publisher change on the same pk is refused
-    (``guests_stale``) and the card is drawn again as it is now. A disable is taken however stale."""
+    (``guests_stale``) and the card is drawn again as it is now. A disable is taken however stale. Every
+    outcome comes back to its note (``#guests-note``), which sits clear of the fixed navbar."""
     from hub import guest_access
 
     back = reverse("appliances_connectors")
@@ -1223,7 +1224,7 @@ def connector_guests(request, app_id):
         _flash(request, guests_stale=name)
     else:
         _flash(request, **({"guests_on": name} if on else {"guests_off": name}))
-    return redirect(back + f"#connector-{install.app_id}")
+    return redirect(back + "#guests-note")
 
 
 @staff_page

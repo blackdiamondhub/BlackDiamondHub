@@ -66,7 +66,7 @@ class ConnectorGuestsTests(GuestBase):
         before = epoch.current(self.heater.pk)
         with self.captureOnCommitCallbacks(execute=True):
             r = self.post("1")
-        self.assertRedirects(r, reverse("appliances_connectors") + f"#connector-{self.install.app_id}",
+        self.assertRedirects(r, reverse("appliances_connectors") + "#guests-note",
                              fetch_redirect_response=False)
         self.assertTrue(self.shared())
         self.assertEqual(GuestShares.objects.get(pk=1).revision, rev + 1)
@@ -146,14 +146,15 @@ class ConnectorGuestsTests(GuestBase):
         rev = GuestShares.objects.filter(pk=1).values_list("revision", flat=True).first() or 0
         before = epoch.current(self.heater.pk)
         r = self.post("1", publisher=shown)
-        self.assertRedirects(r, reverse("appliances_connectors") + f"#connector-{self.install.app_id}",
+        self.assertRedirects(r, reverse("appliances_connectors") + "#guests-note",
                              fetch_redirect_response=False)
         self.assertFalse(self.shared())
         self.assertEqual(GuestShares.objects.filter(pk=1).values_list("revision", flat=True).first() or 0, rev)
         self.assertEqual(epoch.current(self.heater.pk), before)
         self.assertEqual(self.audits(), [])
         html = self.page()
-        self.assertIn("changed since this page opened, so guests still can't see its appliances.", html)
+        self.assertIn("changed while this page was open, so guests still can't see its appliances. "
+                      "Check its appliances below, then switch it on again.", html)
         block = self.block(html)
         self.assertNotIn(" checked", block)
         self.assertIn('name="publisher" value="mallory"', block, "drawn again for the publisher it has now")

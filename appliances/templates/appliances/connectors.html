@@ -30,6 +30,10 @@
     .ap-guests .hst-row.locked { cursor: default; }
     .ap-guests .hst-row.locked:last-child { border-bottom: 1px solid rgba(255,255,255,.05); } /* like the switch row */
     .ap-guests .lock { color: var(--mut); width: 58px; text-align: center; }
+    /* A guests tap comes back to its note (#guests-note): it lands the fixed navbar's height + 8 px down,
+       so its first line is never under the bar (62 px; 118 px where a phone shows the fixed extras bar). */
+    #guests-note { scroll-margin-top: 70px; }
+    @media (max-width: 600px) { body:has(.navbar:not(.is-home) .navbar-extras) #guests-note { scroll-margin-top: 126px; } }
     /* A compact hold keeps its right edge when its result is longer (hub hold rule): the row's right end. */
     .ap-ctl form.ap-allow { align-self: flex-end; }
     @media (max-width: 760px) {
@@ -67,10 +71,10 @@
     {% if control_on %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Control of {{ control_on }} is on.</div>{% endif %}
     {% if control_off %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Control of {{ control_off }} is off.</div>{% endif %}
     {% if control_err %}<div class="hst-note" role="alert"><i class="fas fa-circle-info" aria-hidden="true"></i> Control of {{ control_err }} isn't on: {{ control_why }}.</div>{% endif %}
-    {% if guests_on %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Guests can see {{ guests_on }}'s appliances.</div>{% endif %}
-    {% if guests_off %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Guests no longer see {{ guests_off }}'s appliances.</div>{% endif %}
-    {% if guests_err %}<div class="hst-note" role="alert"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ guests_err }}'s appliances can't be shown to guests: the hub can't confirm who made this connector. Nothing has changed.</div>{% endif %}
-    {% if guests_stale %}<div class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ guests_stale }} changed since this page opened, so guests still can't see its appliances. Check it, then switch it on again.</div>{% endif %}
+    {% if guests_on %}<div id="guests-note" class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Guests can see {{ guests_on }}'s appliances.</div>{% endif %}
+    {% if guests_off %}<div id="guests-note" class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Guests no longer see {{ guests_off }}'s appliances.</div>{% endif %}
+    {% if guests_err %}<div id="guests-note" class="hst-note" role="alert"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ guests_err }}'s appliances can't be shown to guests: the hub can't confirm who made this connector. Nothing has changed.</div>{% endif %}
+    {% if guests_stale %}<div id="guests-note" class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ guests_stale }} changed while this page was open, so guests still can't see its appliances. Check its appliances below, then switch it on again.</div>{% endif %}
 
     {% if loose %}
     <section class="hst-card ap-loose" id="no-connector">

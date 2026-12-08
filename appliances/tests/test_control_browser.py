@@ -34,6 +34,7 @@ from hub.tests import test_home_edit_ui as home_ui
 from tests.selenium_helpers import SeleniumTestCase, login_via_browser
 
 from .base import appliance, approved_mapping, supervisor_runs_admitted
+from .test_app_view_r1 import other_connector
 from .test_control import CLIMATE, CTRL_ROLES, CTRL_SPEC, FAKE, approve, control_connector
 
 SHOTS = os.environ.get("BDH_SHOTS", "")
@@ -365,6 +366,42 @@ class ControlsFlowTests(ControlsRig, SeleniumTestCase):
                         self.assertAlmostEqual(got["lock"], got["name"], delta=0.5, msg=got)
         self.phone(False)
 
+    def test_the_guest_note_lands_below_the_navbar_on_a_phone(self):
+        """UX (g r2): a guests tap comes back to its note (#guests-note), and on a phone the note's first line
+        is fully below the fixed navbar, for the saved note (G2) and the stale refusal (G5) alike."""
+        css = f"#guests-{self.install.app_id} label.hst-row"
+        where = ("const n = document.getElementById('guests-note'), b = document.querySelector('nav.navbar');"
+                 "return n && {note: n.getBoundingClientRect().top, bar: b.getBoundingClientRect().bottom,"
+                 " hash: location.hash, scrolled: scrollY};")
+
+        def check(label):
+            self.wait(EC.presence_of_element_located((By.ID, "guests-note")))
+            self.wait(lambda d: self.js("return document.readyState") == "complete")
+            got = self.js(where)
+            self.assertEqual(got["hash"], "#guests-note", (label, got))
+            self.assertGreaterEqual(got["note"], got["bar"], (label, got))
+            self.assertLessEqual(got["note"] - got["bar"], 16, (label, got))  # landed on it, not left at the top
+            return got
+
+        self.phone(True)
+        try:
+            for i in range(4):  # a long page, so the anchor has to scroll: more connector cards below
+                other_connector(f"other{i}")
+            GuestShares.objects.filter(pk=1).update(appliance_connectors=[])
+            self.open("appliances_connectors", css)
+            self.click(css)
+            check("G2")
+            GuestShares.objects.filter(pk=1).update(appliance_connectors=[])
+            publisher = self.install.publisher
+            self.open("appliances_connectors", css)
+            type(self.install).objects.filter(pk=self.install.pk).update(publisher="someone-else")
+            self.click(css)
+            check("G5")
+            self.assertIn("changed while this page was open", self.browser.page_source)
+            type(self.install).objects.filter(pk=self.install.pk).update(publisher=publisher)
+        finally:
+            self.phone(False)
+
 
 # -- the screenshot sweep (§8.6, §7.10 item 9) -------------------------------------------------------------
 
@@ -378,7 +415,7 @@ EXPECT = {"A3": "Sending", "A3b": "Checking", "A4": "Sent", "A5": "Set", "A6": "
           "E1": "Changed at the heater", "R1-reload-sending": "Sending", "F3": "Turn off control",
           "G1": "Off. Guests don't see these appliances.", "G2": "Guests can see",
           "G3": "Off since the connector changed", "G4": "can't be shown to guests",
-          "G5": "changed since this page opened"}
+          "G5": "changed while this page was open"}
 
 # The tap boxes UX asked for (rule: 48 px or more), by what they say; measured on every shot.
 TAP_BOXES = {"Changes and readings": ".ap-card details > summary", "Cancel": ".apc-txt", "Show more": ".apc-more",
