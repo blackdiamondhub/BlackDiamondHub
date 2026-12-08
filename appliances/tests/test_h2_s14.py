@@ -7,18 +7,20 @@ is the SDK's ``tests/js/embed_bridge.test.js``; the browser round trip is ``test
 """
 import threading
 import uuid
+from unittest import mock
 
 from django.db import connection, transaction
 from django.middleware.csrf import CSRF_SESSION_KEY, _get_new_csrf_string
 from django.test import Client
 from django.utils import timezone
 
-from appliances import bindings
-from appliances.control import common, epoch, pipeline, quiesce
+from appliances import bindings, registry
+from appliances.control import common, confirm, epoch, pipeline, quiesce
 from appliances.models import Appliance, Command, Confirmation
 from broker import proxy
 
-from .test_seam_e2e import SeamBase
+from .test_m5_registry import DIGEST_A, EXT_ID, FEEDER, ext, feeder_manifest
+from .test_seam_e2e import GUEST_LIGHT, LIGHT, SeamBase
 
 ORIGIN = "http://testserver"
 
@@ -162,6 +164,59 @@ class RedeemTests(S14Base):
                 self.assertEqual(resp.status_code, 409, resp.content)
                 self.send_all()
                 self.assertEqual(self.vendor.writes, [])
+
+    def test_an_approval_landing_inside_prepare_is_refused_at_redeem(self):
+        """Review r1-2 barrier: an extension approval that widens the authority lands while prepare holds
+        its snapshot (between its contract read and the rest). The sheet the person held came from the old
+        authority, so the redeem must refuse ``authority_changed`` and nothing is sent, even though the
+        binding generation and auth epoch never moved (approval doesn't bump them)."""
+        from bdh_sdk.appliance_contracts import ControlDef, Extension
+
+        from broker.models import AppInstall
+
+        wider = Extension(EXT_ID, "PetKit feeder", extends=FEEDER, owner="petkit", minor=2,
+                          sensors=dict(GUEST_LIGHT.sensors),
+                          controls={"petkit_light": LIGHT,
+                                    "petkit_reset": ControlDef(type="bool", kind="action", label="Reset")})
+        real = confirm._contract
+        landed = []
+
+        def racing(appliance):
+            contract = real(appliance)
+            if not landed:
+                landed.append(True)
+                # The approval commits from another session (an admin's request) while prepare is mid-way.
+                errors = []
+
+                def approve():
+                    try:
+                        m = feeder_manifest(extensions=[ext(wider)])
+                        AppInstall.objects.filter(pk=self.install.pk).update(manifest=m)
+                        registry.approve("petkit", DIGEST_A, m, self.admin)
+                        registry.record("petkit", DIGEST_A, m)
+                    except BaseException as exc:  # noqa: BLE001
+                        errors.append(exc)
+                    finally:
+                        connection.close()
+
+                t = threading.Thread(target=approve)
+                t.start()
+                t.join(20)
+                self.assertFalse(t.is_alive(), "the approval blocked on prepare's locks")
+                if errors:
+                    raise errors[0]
+            return contract
+
+        before = epoch.current(self.feeder.pk)
+        with mock.patch.object(confirm, "_contract", side_effect=racing):
+            prep = self.prepared()
+        self.assertEqual(landed, [True])
+        self.assertEqual(epoch.current(self.feeder.pk), before)  # only the digest tells them apart
+        resp = self.redeem(prep)
+        self.assert_refused(resp, "authority_changed")
+        self.assertEqual(Command.objects.count(), 0)
+        self.send_all()
+        self.assertEqual(self.vendor.writes, [])
 
     def test_another_session_or_a_guest_browser_cant_redeem(self):
         prep = self.prepared()

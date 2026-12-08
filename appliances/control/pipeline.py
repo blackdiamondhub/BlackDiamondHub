@@ -657,23 +657,70 @@ def wake():
     _wake.set()
 
 
+#: Appliances dispatched at once (review r1-3). A connector may take up to its execute timeout (25 s) to
+#: answer; one slow appliance must not hold another's command past its send window (15 s). Per appliance
+#: there is never more than one dispatch in flight, in ``issued_at`` order.
+MAX_PARALLEL = 4
+_busy = set()
+_busy_lock = threading.Lock()
+_pool = None
+
+
 def _pending():
+    """``(command pk, appliance pk)`` of every command waiting to be sent, oldest first."""
     return list(Command.objects.filter(state=ACCEPTED, transport__in=(INHUB, EXECUTE), attempts__isnull=True,
-                                       send_by__gt=timezone.now()).order_by("issued_at").values_list("pk", flat=True))
+                                       send_by__gt=timezone.now()).order_by("issued_at")
+                .values_list("pk", "appliance_id"))
+
+
+def _dispatch_one(pk, appliance_pk):
+    from django.db import close_old_connections
+
+    try:
+        dispatch(pk)
+    except Exception:  # noqa: BLE001 - one command never stops the others
+        log.exception("appliance command %s: dispatch failed", pk)
+    finally:
+        with _busy_lock:
+            _busy.discard(appliance_pk)
+        close_old_connections()
+        _wake.set()  # that appliance's next command, if any
+
+
+def _submit_ready(submit):
+    """Hand each idle appliance's OLDEST waiting command to ``submit(fn, *args)``: at most one in flight per
+    appliance (so its commands go in order), at most ``MAX_PARALLEL`` in all. Returns the pks handed over."""
+    seen, handed = set(), []
+    for pk, appliance_pk in _pending():
+        if appliance_pk in seen:
+            continue  # only an appliance's oldest command may go; the rest wait their turn
+        seen.add(appliance_pk)
+        with _busy_lock:
+            if appliance_pk in _busy or len(_busy) >= MAX_PARALLEL:
+                continue
+            _busy.add(appliance_pk)
+        try:
+            submit(_dispatch_one, pk, appliance_pk)
+        except Exception:  # noqa: BLE001 - e.g. the pool is shutting down
+            with _busy_lock:
+                _busy.discard(appliance_pk)
+            raise
+        handed.append(pk)
+    return handed
 
 
 def _run():
+    from concurrent.futures import ThreadPoolExecutor
+
     from django.db import close_old_connections
 
+    global _pool
+    _pool = ThreadPoolExecutor(MAX_PARALLEL, thread_name_prefix="appliance-send")
     while True:
         _wake.wait(2.0)
         _wake.clear()
         try:
-            for pk in _pending():
-                try:
-                    dispatch(pk)
-                except Exception:  # noqa: BLE001 - one command never stops the others
-                    log.exception("appliance command %s: dispatch failed", pk)
+            _submit_ready(_pool.submit)
         except Exception:  # noqa: BLE001
             log.exception("appliance commands: dispatcher loop failed")
         finally:
