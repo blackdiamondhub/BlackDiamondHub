@@ -429,6 +429,27 @@ def guest_view(d):
     return out
 
 
+def guest_sees(appliance):
+    """:func:`guest_view`'s own test, from the rows: not being removed, and its connector in a guest state."""
+    from .. import bindings
+
+    if appliance.remove_requested_at is not None:
+        return False
+    mapping = Mapping.objects.filter(appliance_id=appliance.pk).first()
+    return _connector(appliance, bindings.active(appliance), mapping)["state"] in GUEST_CONNECTOR_STATES
+
+
+def viewable(fresh, who, key):
+    """Whether ``view`` with ``key`` answers this principal (``authorize``): the same tests as
+    :func:`project`, in the caller's snapshot. ``fresh`` is the install re-read in it."""
+    shares = access.shared_list()
+    a = Appliance.objects.filter(key=key).first()
+    if a is None or not access.visible(fresh, access.READ, a, shares=shares, principal=who.cls):
+        return False
+    safe = who.cls == GUEST_P or (who.cls is None and access.capped(fresh.app_id, shares))
+    return not safe or (access.guest_target(a, shares) and guest_sees(a))
+
+
 def found():
     """``[{connector, count}]``: appliances connectors found that aren't set up yet (F35). M5's registry
     keeps them; until it does, none."""

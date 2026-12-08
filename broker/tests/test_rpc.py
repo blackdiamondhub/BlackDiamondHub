@@ -758,6 +758,9 @@ SDK_AHEAD_OPS = {
 # is no longer an app op).
 HUB_ONLY_OPS = {
     "appliances.view": "M8a-1: the hub serves it first; the SDK's FakeBroker gains it with the app's SDK bump",
+    "appliances.authorize": "M8a-1: the hub serves it first; the SDK's FakeBroker gains it with the app's SDK bump",
+    "appliances.own_open_commands": "M8a-1: the hub serves it first; the SDK's FakeBroker gains it with the app's "
+                                    "SDK bump",
 }
 
 

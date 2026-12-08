@@ -1,7 +1,7 @@
 """The consumer broker ops (seam S6; M3 PR2, plan §5–§7): what an app reads and asks of appliances.
 
-``appliances.state``, ``history``, ``next_allowed``, ``open_commands``, ``command_status`` and
-``command``. Every op reads what the caller may see fresh (:mod:`.access`); a key it may not see answers
+``appliances.state``, ``view``, ``history``, ``authorize``, ``own_open_commands``, ``next_allowed``,
+``open_commands``, ``command_status`` and ``command``. Every op reads what the caller may see fresh (:mod:`.access`); a key it may not see answers
 exactly as a key that doesn't exist. Only ``command`` takes a page ticket (:mod:`broker.tickets`): a
 ``ticket`` on any other op is ``invalid``, with nothing verified.
 
@@ -237,6 +237,60 @@ def _still_authorised(install, payload, who, a):
     if now != (a.pk, a.type):
         return False
     return access.visible(fresh, access.HISTORY, Appliance.objects.get(pk=a.pk), principal=who.cls)
+
+
+#: ``authorize``'s ops: the data a cached answer came from (M8 plan §2.2 H1, §3.4).
+AUTHORIZE_OPS = ("view", "view_detail", "history", "changes")
+
+
+def authorize(install, payload):
+    """``appliances.authorize`` (M8 plan §2.2, H1): ``{ticket, vid, op, key?, sensor?}`` -> ``{ok, cls, rev}``.
+
+    The app asks it before serving anything it cached for a browser. It runs the checks the named op runs,
+    fresh and in one snapshot, with nothing memoised: the install re-read, the read ticket (``vid``
+    included) and its principal, the op's own grant under the guest cap, and the key (and sensor) it names.
+    A refusal is the op's own error. ``rev`` is the view revision in the same snapshot: newer than the
+    cache entry's means re-fetch."""
+    from . import view as projection
+
+    op = payload.get("op")
+    if op not in AUTHORIZE_OPS:
+        raise _invalid("op must be one of " + ", ".join(AUTHORIZE_OPS))
+    if payload.get("ticket") is None:
+        raise _invalid("authorize needs a read ticket")
+    key = _key(payload) if payload.get("key") is not None else None
+    sensor = _shape(ap._name, "sensor id", payload.get("sensor")) if op == "history" else None
+    if op in ("history", "changes") and key is None:
+        raise _invalid(f"{op} needs a key")
+    if op != "history" and payload.get("sensor") is not None:
+        raise _invalid("only history takes a sensor")
+    with projection.snapshot():
+        current = projection.rev()
+        fresh = projection._fresh(install)
+        who = projection.principal(fresh, payload, _gen(fresh), status=False)
+        if op in ("view_detail", "changes") and not who.detail:
+            raise _err("not_admitted", f"{op.replace('_', ' ')} needs an admin's read ticket")
+        if key is not None:
+            if op == "history":
+                a = _live(Appliance.objects.filter(key=key)).first()
+                if a is None or not access.visible(fresh, access.HISTORY, a, principal=who.cls):
+                    raise _missing()
+                contract = contract_of(a)
+                if contract is None or sensor not in contract.sensors:
+                    raise _err("not_found", "no such sensor")
+            elif not projection.viewable(fresh, who, key):
+                raise _missing()
+    return {"ok": True, "cls": who.cls, "rev": current}
+
+
+def own_open_commands(install, payload):
+    """``appliances.own_open_commands`` (M8 plan §3.2, M10): ``{}`` -> ``{commands: [{command_id, observe_by}]}``,
+    this install's own non-final commands of its current token generation, whatever the guest cap. Only
+    enough to keep the app awake for them: no key, control, value or principal."""
+    if payload:
+        raise _invalid("own_open_commands takes no parameters")
+    rows = _mine(install).filter(state__in=OPEN).order_by("issued_at")
+    return {"commands": [{"command_id": str(c.command_id), "observe_by": _epoch(c.observe_by)} for c in rows]}
 
 
 #: The feeder's feed sensor and its portions (``pet_feeder/1``): ``changes`` of it answer ``feeds``.

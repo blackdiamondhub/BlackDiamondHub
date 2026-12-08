@@ -1266,6 +1266,8 @@ OPS = {
     "appliances.state": _consumer("state"),
     "appliances.view": _consumer("view"),
     "appliances.history": _consumer("history"),
+    "appliances.authorize": _consumer("authorize"),
+    "appliances.own_open_commands": _consumer("own_open_commands"),
     "appliances.next_allowed": _consumer("next_allowed"),
     "appliances.open_commands": _consumer("open_commands"),
     "appliances.command_status": _consumer("command_status"),
