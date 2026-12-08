@@ -14,7 +14,7 @@
     <div class="act">
         <form method="post" action="{% url 'hub_settings_app_restart' app.id %}">{% csrf_token %}<button class="hst-btn ghost ap-restart" type="submit" aria-label="Restart {{ app.label }}"{% if app.busy %} disabled{% endif %}><i class="fas fa-rotate-right" aria-hidden="true"></i><span class="ap-btxt"> Restart</span></button></form>
         {% if review and not app.busy %}<a class="hst-btn amber" href="#review"><i class="fas fa-shield-alt" aria-hidden="true"></i> Review update</a>
-        {% elif types.pending %}<a class="hst-btn amber" href="#types" id="ap-types-jump"><i class="fas fa-shield-alt" aria-hidden="true"></i> Review<span class="ap-btxt"> appliance types</span></a>
+        {% elif types.pending %}<a class="hst-btn amber" href="#types" id="ap-types-jump"><i class="fas fa-shield-alt" aria-hidden="true"></i> <span>Review<span class="ap-btxt"> changes</span></span></a>
         {% elif app.update %}<form method="post" action="{% url 'hub_settings_app_update' app.id %}">{% csrf_token %}<button class="hst-btn" type="submit"{% if app.busy %} disabled{% endif %}>{% if app.busy and job.label == 'Updating' %}Updating…{% else %}Update to v{{ app.update }}{% if app.update_beta %} (beta){% endif %}{% endif %}</button></form>
         {% elif app.build %}<form method="post" action="{% url 'hub_settings_app_update' app.id %}">{% csrf_token %}<input type="hidden" name="kind" value="new_build"><button class="hst-btn" type="submit" id="ap-build"{% if app.busy %} disabled{% endif %} aria-label="{% if app.busy %}Updating {{ app.label }}{% elif app.retry %}Retry the update for {{ app.label }}{% else %}Update {{ app.label }} to the latest build{% endif %}">{% if app.busy and job.label == 'Updating' %}Updating…{% elif app.retry %}Retry{% else %}Update{% endif %}</button></form>{% endif %}
     </div>
@@ -67,18 +67,19 @@
 {% if types %}
 <section class="hst-card{% if types.pending %} appr{% endif %}" id="types">
     <h3>{% if types.pending %}<i class="fas fa-shield-alt" aria-hidden="true"></i> {% endif %}Appliance types it adds</h3>
-    {% if types.pending %}<div class="hst-row"><div class="lbl"><small style="white-space:normal;line-height:1.5">This build changes what {{ app.label }} can do with appliances. Until you approve, it can't control them; they keep the rules of the build you approved before.</small></div></div>{% endif %}
+    {% if types.pending %}<div class="hst-row"><div class="lbl"><small style="white-space:normal;line-height:1.5">This build of {{ app.label }} adds new ways to control appliances. Until you approve, {{ app.label }} keeps only what you approved before.</small></div></div>
+    {% if types.summary %}<div class="hst-row ap-types-count"><div class="lbl"><small>{{ types.summary }}</small></div></div>{% endif %}{% endif %}
     {% for t in types.items %}
-    <div class="hst-row ap-perm ap-type"><i class="fa-solid fa-plug" aria-hidden="true"></i><div class="lbl"><b>{{ t.title }}{% if t.changes %}<span class="new">{% if t.dropped %}REMOVED{% else %}CHANGED{% endif %}</span>{% endif %}</b><small>{{ t.id }}{% if t.dropped %} · its appliances go back to plain {{ t.base|default:"appliances" }}{% elif t.base %} · adds to {{ t.base }}{% endif %}</small></div></div>
-    {% for ch in t.changes %}
-    <div class="hst-row ap-perm ap-change"><i class="fa-solid fa-triangle-exclamation" style="color:#fcd34d" aria-hidden="true"></i><div class="lbl"><b>{{ ch.text }}</b>{% if ch.detail %}<small>{{ ch.detail }}</small>{% endif %}</div></div>
+    <div class="hst-row ap-perm ap-type"><i class="fa-solid fa-plug" aria-hidden="true"></i><div class="lbl"><b>{{ t.title }}{% if t.rows %}<span class="ap-pill trust">{% if t.dropped %}Removed{% elif t.new %}New{% else %}Changed{% endif %}</span>{% endif %}</b><small>{% if t.dropped %}Its appliances go back to plain {{ t.base|default:"appliances" }}{% elif t.base %}Adds to {{ t.base }}{% endif %}</small></div></div>
+    {% for r in t.rows %}
+    <div class="hst-row ap-perm ap-change"><i class="fa-solid {% if r.new_control %}fa-circle-plus{% else %}fa-circle-arrow-up{% endif %} {% if r.guest %}ap-g{% else %}ap-a{% endif %}" aria-hidden="true"></i><div class="lbl"><b>{{ r.title }}</b><small>{{ r.line }}</small></div></div>
     {% endfor %}
     {% endfor %}
-    {% if types.refused %}<div class="hst-note bad" id="ap-types-refused"><i class="fas fa-circle-exclamation" aria-hidden="true"></i> This build can't be approved: {{ types.refused }}. It needs a new build of {{ app.label }}.</div>{% endif %}
+    {% if types.refused %}<div class="hst-note bad" id="ap-types-refused"><i class="fas fa-circle-exclamation" aria-hidden="true"></i> This build can't be approved. It changes {{ types.refused_title|default:"its appliance types" }} in a way the hub can't accept as an update. A new build of {{ app.label }} is needed.{% if types.keeps_working %} {{ app.label }} keeps working as before.{% endif %}</div>{% endif %}
     {% if types.pending %}
     <form method="post" action="{% url 'hub_settings_app_approve_types' app.id %}" class="hst-row" id="ap-types-approve">{% csrf_token %}<input type="hidden" name="seen" value="{{ types.token }}">
-        <div class="lbl"><small>Build …{{ types.build }}</small></div>
-        <button class="hst-btn amber" type="submit">Approve</button>
+        <div class="lbl"><small>v{{ types.version }}</small></div>
+        <button class="hst-btn amber" type="submit">Approve changes</button>
     </form>
     {% endif %}
 </section>

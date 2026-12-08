@@ -298,7 +298,11 @@ class LiveLookupTests(TestCase):
         users = sorted(str(p.relative_to(root)) for p in root.rglob("*.py")
                        if "tests" not in p.parts and re.search(r"\bstored\(", p.read_text(encoding="utf-8"))
                        and p.name != "registry.py")
-        self.assertEqual(users, [])
+        self.assertEqual(users, ["approval.py"])
+        # the approval card: describes admission's own review (the same prior it compared against), in snapshot()
+        asrc = inspect.getsource(__import__("appliances.approval", fromlist=["x"]))
+        acallers = {m.group(1) for m in re.finditer(r"def (\w+)\([^)]*\):(?:(?!\ndef ).)*?\bstored\(", asrc, re.S)}
+        self.assertEqual(acallers, {"snapshot"})
         src = inspect.getsource(registry)
         callers = {m.group(1) for m in re.finditer(r"def (\w+)\([^)]*\):(?:(?!\ndef ).)*?\bstored\(", src, re.S)}
         self.assertEqual(callers - {"stored"}, {"admission", "approve"})  # both admission-time

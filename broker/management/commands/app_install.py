@@ -49,27 +49,29 @@ class Command(BaseCommand):
             self._approve_types(record, no_wait)
 
     def _approve_types(self, record, no_wait):
-        """--approve is the admin's consent: it also approves the appliance types holding the build
-        (what Settings -> Apps -> <app> -> Manage would), and says what it approved."""
-        from appliances import bindings
-        from broker.models import AppInstall
+        """--approve is the admin's consent: it also approves the appliance types holding the build this
+        install put in place (what Settings -> Apps -> <app> -> Manage would), and says what it approved.
+        Bound to that build: when another one runs by now, nothing is approved."""
+        from appliances import approval, bindings
 
-        row = AppInstall.objects.filter(app_id=record.app_id).first()
-        if row is None:
-            return
-        if no_wait or not row.manifest_current:
+        image = record.manifest_image
+        if no_wait or not record.manifest_current or not image:
             self.stdout.write("  appliance types: not checked yet (the build isn't verified); approve any "
                               "on Settings › Apps › Manage, or run this again")
             return
-        hold, outcome = bindings.approve_held(row, None, via="manage.py app_install --approve")
-        if outcome == bindings.NOTHING:
+        snap, outcome = approval.approve(record, None, via="manage.py app_install --approve", expect_image=image)
+        if outcome == approval.NOTHING:
             return
-        if outcome == bindings.REFUSED:
-            raise CommandError(f"{record.app_id}: build …{hold.image[-12:]} can't be approved: {hold.refused}")
-        if outcome == bindings.CHANGED:
-            raise CommandError(f"{record.app_id}: another build was verified meanwhile; run this again")
-        for cid, changes in hold.review:
-            self.stdout.write(f"  approved {cid} for build …{hold.image[-12:]}: {', '.join(changes)}")
+        if outcome == approval.REFUSED:
+            raise CommandError(f"{record.app_id}: build …{image[-12:]} can't be approved: {snap.refused}")
+        if outcome in (approval.CHANGED, bindings.MISMATCH):
+            raise CommandError(f"{record.app_id}: another build than the one installed runs now; nothing "
+                               "approved for it. Run this again")
+        if outcome == approval.BUSY:
+            raise CommandError(f"{record.app_id}: another operation holds the app; nothing approved. Run this "
+                               "again")
+        for cid, changes in snap.review:
+            self.stdout.write(f"  approved {cid} for build …{image[-12:]}: {', '.join(changes)}")
         state = {"admitted": "admitted", "unchanged": "admitted", bindings.RETOKENED: "admitted"}.get(
             outcome, "approved; admitted once the hub has checked the build")
         self.stdout.write(f"  appliance types: {state}")

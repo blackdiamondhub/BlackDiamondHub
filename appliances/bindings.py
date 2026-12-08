@@ -1037,6 +1037,7 @@ def stage_image(record, entry):
 
 HELD = "held"
 RETOKENED = "retokened"
+MISMATCH = "mismatch"  # admit_running(expect_image=...): another build runs by now; nothing admitted
 
 
 def _needs_token(row, image):
@@ -1083,7 +1084,7 @@ def _still_running(row, image):
     return True
 
 
-def admit_running(install):
+def admit_running(install, expect_image=None):
     """After a manifest was verified against the running image (committed): admit that image.
 
     The admitted image already: nothing. The staged one: admitted with its staged publisher. Any other
@@ -1097,18 +1098,31 @@ def admit_running(install):
     write signed with it is committed as the new build's (``broker.tokens.still_current``). The new one
     is sent to the supervisor after the commit. Returns "admitted", :data:`RETOKENED` (admitted already;
     only the token was minted), "unchanged" or :data:`HELD`. Raises ``leases.Busy`` when another
-    operation holds the app (it admits itself)."""
+    operation holds the app (it admits itself).
+
+    ``expect_image``: admit that build and no other (an admin's approval names one): when the install
+    runs another by the time the lease is taken, or after settling, or under the row lock, nothing is
+    admitted and :data:`MISMATCH` is returned."""
     from broker import catalog, leases, oplog, tokens
     from broker.models import AdmittedBuild, AppInstall, AuditEntry
     from broker.services import _same_build
 
     from . import registry, rules
 
+    def other(img):
+        if expect_image is None or _same_build(img, expect_image):
+            return False
+        log.warning("%s: expected to admit %s, but %s runs now; nothing admitted", install.app_id,
+                    expect_image[-19:], (img or "nothing")[-19:])
+        return True
+
     with leases.held(install.app_id, "admit"):
         row = AppInstall.objects.filter(pk=install.pk).first()
         if row is None or not row.is_container or not row.manifest_image:
-            return "unchanged"
+            return MISMATCH if expect_image is not None else "unchanged"
         image = row.manifest_image
+        if other(image):
+            return MISMATCH
         new = row.publisher
         already = _same_build(image, row.admitted_image)
         if already and not _needs_token(row, image):
@@ -1121,6 +1135,8 @@ def admit_running(install):
         row = AppInstall.objects.filter(pk=install.pk).first()  # an applied one put its version on what runs
         if row is None:
             return "unchanged"
+        if other(row.manifest_image):
+            return MISMATCH
         if not _still_running(row, image):
             return HELD
         if already:
@@ -1144,6 +1160,8 @@ def admit_running(install):
             new = listed.publisher
         with history_fence(_bound_keys(row)), leases.fence(), rules._lock:
             locked = lock_identity(row.pk)
+            if locked is not None and other(locked.manifest_image):
+                return MISMATCH
             if locked is None or not _same_build(locked.manifest_image, image):
                 return HELD  # another fetch replaced it meanwhile; that one admits
             fields, ended = [], []
@@ -1223,103 +1241,6 @@ def admit_due():
         except Exception:  # noqa: BLE001 - housekeeping
             log.exception("appliances: admitting %s failed", row.app_id)
     return out
-
-
-# -- an admin clears a contract hold (Settings -> Apps -> <app> -> Manage, app_install --approve) --------
-
-ContractHold = namedtuple("ContractHold", "image publisher review refused")
-ContractHold.__doc__ = """What keeps the build an install runs from admission by its appliance types (M5 H2).
-``review``: ``[(contract id, [authority changes])]`` an admin can approve (the strings admission logs);
-``refused``: admission's reason when no approval can clear it (a malformed or non-additive declaration:
-it needs a new build), else ""."""
-
-
-def hold_token(hold):
-    """What the admin was shown: an approval applies only while the hold is still exactly this."""
-    return hashlib.sha256(json.dumps([hold.image, hold.review, hold.refused]).encode()).hexdigest()[:32]
-
-
-def _admission_publisher(row, image, data=None):
-    """The publisher :func:`admit_running` would admit ``image`` with: the admitted one, the staged one,
-    else the catalog listing's (``row.publisher`` when the catalog can't say; that hold isn't a contract
-    hold and admit_running reports it)."""
-    from broker import catalog
-    from broker.services import _same_build
-
-    if _same_build(image, row.admitted_image):
-        return row.publisher or ""
-    if row.pending_image and _same_build(image, row.pending_image):
-        return row.pending_publisher or ""
-    try:
-        listed = catalog.by_image(row.app_id, image, data)
-    except catalog.CatalogError:
-        listed = None
-    return listed.publisher if listed is not None else (row.publisher or "")
-
-
-def contract_hold(install, data=None):
-    """The :class:`ContractHold` on the build ``install`` runs (its verified manifest), or None when that
-    build is admitted or its appliance types don't hold it. Read only."""
-    from broker.models import AppInstall
-    from broker.services import _same_build
-
-    from . import registry
-
-    row = AppInstall.objects.filter(pk=install.pk).first()
-    if row is None or not row.is_container or not row.manifest_image \
-            or _same_build(row.manifest_image, row.admitted_image):
-        return None
-    image = row.manifest_image
-    publisher = _admission_publisher(row, image, data)
-    verdict = registry.admission(row.app_id, image, row.manifest, publisher)
-    if verdict.ok:
-        return None
-    if verdict.review:
-        return ContractHold(image, publisher, [(cid, list(ch)) for cid, ch in verdict.review], "")
-    return ContractHold(image, publisher, [], verdict.reason)
-
-
-NOTHING, CHANGED, REFUSED, QUEUED = "nothing", "changed", "refused", "queued"
-
-
-def approve_held(install, by, seen=None, via=""):
-    """An admin approves the appliance types holding the build ``install`` runs: ``registry.approve`` for
-    that (image, schema) pair, then admission again, so the app is admitted without a reinstall.
-
-    ``seen`` is the :func:`hold_token` of what the admin was shown (the Manage page); when the hold is no
-    longer that, nothing is approved (:data:`CHANGED`). None (``app_install --approve``, itself the
-    consent) approves what holds it now and the caller prints it. Returns ``(hold, outcome)``: outcome is
-    :data:`NOTHING` (nothing held it), :data:`CHANGED`, :data:`REFUSED` (no approval clears it),
-    :data:`QUEUED` (approved; another operation holds the app and the worker's ``admit_due`` admits it)
-    or what :func:`admit_running` returned (``"admitted"``, ``HELD`` for a reason that isn't its types)."""
-    from broker import leases
-    from broker.models import AppInstall, AuditEntry
-    from broker.services import _same_build
-
-    from . import registry
-
-    hold = contract_hold(install)
-    if hold is None:
-        return None, NOTHING
-    if seen is not None and seen != hold_token(hold):
-        return hold, CHANGED
-    if hold.refused:
-        return hold, REFUSED
-    row = AppInstall.objects.get(pk=install.pk)
-    if not _same_build(row.manifest_image, hold.image):
-        return hold, CHANGED  # another build was verified meanwhile: the admin didn't see that one
-    try:
-        registry.approve(row.app_id, hold.image, row.manifest, by, hold.publisher)
-    except registry.RegistryError as exc:
-        return hold._replace(review=[], refused=str(exc)), REFUSED
-    who = getattr(by, "get_username", lambda: "")() or via or "an admin"
-    what = "; ".join(f"{cid} ({', '.join(ch)})" for cid, ch in hold.review)
-    AuditEntry.record(row.app_id, "apps.approve_types", True, f"{hold.image[-19:]}: {what}; by {who}"[:300])
-    try:
-        outcome = admit_running(row)
-    except leases.Busy:
-        outcome = QUEUED
-    return hold, outcome
 
 
 # -- repair and checks ----------------------------------------------------------------------------------

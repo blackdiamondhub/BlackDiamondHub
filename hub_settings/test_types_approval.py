@@ -1,16 +1,21 @@
 """Settings -> Apps -> <app> -> Manage: "Appliance types it adds", and ``app_install --approve`` (M5 H2).
 
-Class of bug: an install left HELD by its appliance types with no admin path that clears it
-(``registry.approve`` had no caller). So, for every authority change admission can hold a build for,
-both admin paths (the Manage page's Approve and ``app_install --approve``) admit it; a guard keeps that
-list in step with the code that produces the strings, and another with admission's kinds of "no". What
-no approval can clear (a malformed or non-additive declaration) is shown as such, with no Approve.
+Classes of bug:
+- an install left HELD by its appliance types with no admin path that clears it. For every authority
+  change admission can hold a build for, both admin paths (the Manage page's Approve changes and
+  ``app_install --approve``) admit it; a guard keeps that list in step with the code producing the
+  strings, another with admission's kinds of "no". What no approval clears is shown, with no Approve.
+- an approval that isn't what the admin saw. Every approval binds to one snapshot (image digest,
+  publisher, exact (contract, schema digest) pairs, the changes shown); a manifest or image replaced
+  at any point before the write approves nothing, and admission after it admits only that image.
+- ids, digests or hashes on screen. The card's rendered text never has one, for every case.
 """
 import ast
 import inspect
 import io
 import re
 import textwrap
+from html import unescape
 from unittest import mock
 
 from bdh_sdk import appliance_contracts as contracts
@@ -18,11 +23,11 @@ from bdh_sdk.appliance_contracts import NUM, ControlDef, Extension, SensorDef
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.core.management.base import CommandError
-from django.test import SimpleTestCase, TestCase
+from django.test import Client, SimpleTestCase, TestCase
 from django.urls import reverse
 from django.utils import timezone
 
-from appliances import bindings, registry
+from appliances import approval, bindings, registry
 from appliances.models import ContractApproval
 from appliances.tests.base import supervisor_runs_admitted
 from appliances.tests.test_m5_registry import DIGEST_A, DIGEST_B, DIGEST_C, EXT_ID, FEEDER, ext, feeder_manifest
@@ -34,18 +39,22 @@ FIELDS = {"petkit_x": {"type": "int", "min": 0, "max": 5}}
 
 
 def ctl_light(**kw):
-    d = dict(type="bool", kind="state", label="Light", confirm="screen", alert_external=True,
-             rate={"guest": "1/min", "cap": "2/min", "min_interval_s": 60})
+    d = {"type": "bool", "kind": "state", "label": "Light", "confirm": "screen", "alert_external": True,
+         "rate": {"guest": "1/min", "cap": "2/min", "min_interval_s": 60}}
     d.update(kw)
     return ControlDef.from_dict(d)
+
+
+def ctl(**kw):
+    return ControlDef.from_dict(kw)
 
 
 def old_controls():
     return {
         "petkit_light": ctl_light(),
-        "petkit_level": ControlDef.from_dict(dict(type="int", kind="state", label="Level", min=0, max=10, step=1)),
-        "petkit_mode": ControlDef.from_dict(dict(type="enum", kind="state", label="Mode", values=["a", "b"])),
-        "petkit_plan": ControlDef.from_dict(dict(type="object", kind="action", label="Plan", fields=FIELDS)),
+        "petkit_level": ctl(type="int", kind="state", label="Level", min=0, max=10, step=1),
+        "petkit_mode": ctl(type="enum", kind="state", label="Mode", values=["a", "b"]),
+        "petkit_plan": ctl(type="object", kind="action", label="Plan", fields=FIELDS),
     }
 
 
@@ -70,33 +79,67 @@ def lights_ext():
     return Extension(EXT_ID, "PetKit feeder", extends="lights/1", owner="petkit", minor=1)
 
 
-# (name, the build B's manifest, an authority change it must be held for)
+# (name, build B's manifest, the authority change it is held for, (title, plain line) the card shows)
 CASES = (
-    ("new_control", lambda: m(feeder_ext(petkit_extra=ControlDef(type="bool", kind="action"))),
-     "new control petkit_extra"),
-    ("range_widened", lambda: m(feeder_ext(petkit_level=ControlDef.from_dict(
-        dict(type="int", kind="state", min=0, max=20, step=1)))), "petkit_level: range widened"),
-    ("range_narrowed", lambda: m(feeder_ext(petkit_level=ControlDef.from_dict(
-        dict(type="int", kind="state", min=0, max=5, step=1)))), "petkit_level: range narrowed"),
-    ("more_values", lambda: m(feeder_ext(petkit_mode=ControlDef.from_dict(
-        dict(type="enum", kind="state", values=["a", "b", "c"])))), "petkit_mode: more values"),
-    ("guests_allowed", lambda: m(feeder_ext(petkit_light=ctl_light(guest=True))), "petkit_light: guests allowed"),
+    ("new_control", lambda: m(feeder_ext(petkit_extra=ctl(type="bool", kind="action", label="Extra"))),
+     "new control petkit_extra", ("Extra", "New control · Admins only")),
+    ("range_widened", lambda: m(feeder_ext(petkit_level=ctl(type="int", kind="state", label="Level", min=0, max=20,
+                                                            step=1))),
+     "petkit_level: range widened", ("Level", "Range 0–20 (was 0–10)")),
+    ("range_narrowed", lambda: m(feeder_ext(petkit_level=ctl(type="int", kind="state", label="Level", min=0, max=5,
+                                                             step=1))),
+     "petkit_level: range narrowed", ("Level", "Range 0–5 (was 0–10)")),
+    ("more_values", lambda: m(feeder_ext(petkit_mode=ctl(type="enum", kind="state", label="Mode",
+                                                         values=["a", "b", "c"]))),
+     "petkit_mode: more values", ("Mode", "Choices a, b, c (was a, b)")),
+    ("guests_allowed", lambda: m(feeder_ext(petkit_light=ctl_light(guest=True))), "petkit_light: guests allowed",
+     ("Light", "Guests can use it (was admins only)")),
     ("confirm_removed", lambda: m(feeder_ext(petkit_light=ctl_light(confirm=None))),
-     "petkit_light: screen confirmation removed"),
+     "petkit_light: screen confirmation removed", ("Light", "No confirm step (was confirm on screen)")),
     ("rate_loosened", lambda: m(feeder_ext(petkit_light=ctl_light(
-        rate={"guest": "10/min", "cap": "2/min", "min_interval_s": 60}))), "petkit_light: rate guest loosened"),
+        rate={"guest": "10/min", "cap": "2/min", "min_interval_s": 60}))), "petkit_light: rate guest loosened",
+     ("Light", "Guests: up to 10 a minute (was 1)")),
     ("cooldown_shortened", lambda: m(feeder_ext(petkit_light=ctl_light(
-        rate={"guest": "1/min", "cap": "2/min", "min_interval_s": 5}))), "petkit_light: cooldown shortened"),
+        rate={"guest": "1/min", "cap": "2/min", "min_interval_s": 5}))), "petkit_light: cooldown shortened",
+     ("Light", "Can repeat after 5 s (was after 1 min)")),
     ("alert_removed", lambda: m(feeder_ext(petkit_light=ctl_light(alert_external=False))),
-     "petkit_light: external-change alert removed"),
-    ("fields_changed", lambda: m(feeder_ext(petkit_plan=ControlDef.from_dict(dict(
-        type="object", kind="action", fields={**FIELDS, "petkit_y": {"type": "bool"}})))),
-     "petkit_plan: fields changed"),
-    ("sensitivity_lowered", lambda: m(feeder_ext(sensitivity="normal")), "sensitivity lowered"),
-    ("cap_loosened", lambda: m(feeder_ext(cap="10/d")), "appliance cap loosened"),
-    ("dropped", lambda: m(None), f"dropped: follows {FEEDER}"),
-    ("no_contract", lambda: m(lights_ext()), "no contract"),
+     "petkit_light: external-change alert removed", ("Light", "No alert when it's changed outside the hub (was an alert)")),
+    ("fields_changed", lambda: m(feeder_ext(petkit_plan=ctl(
+        type="object", kind="action", label="Plan", fields={**FIELDS, "petkit_y": {"type": "bool"}}))),
+     "petkit_plan: fields changed", ("Plan", "Takes 2 settings (was 1)")),
+    ("sensitivity_lowered", lambda: m(feeder_ext(sensitivity="normal")), "sensitivity lowered",
+     ("Privacy", "Normal (was sensitive)")),
+    ("cap_loosened", lambda: m(feeder_ext(cap="10/d")), "appliance cap loosened",
+     ("Limit per appliance", "Up to 10 a day (was 1)")),
+    ("dropped", lambda: m(None), f"dropped: follows {FEEDER}",
+     ("PetKit feeder", "Removed · its appliances go back to Pet feeder")),
+    ("no_contract", lambda: m(lights_ext()), "no contract",
+     ("PetKit feeder", "Its appliances would have no rules (was PetKit feeder)")),
 )
+
+# Never on screen: ids (the contract's, every control's), digests and hashes.
+_IDS = [EXT_ID, "petkit.", "pet_feeder", "lights/1", "petkit_", "sha256", "@"]
+_HEX = re.compile(r"[0-9a-f]{8,}")
+
+
+def leaks(text):
+    """What in ``text`` (the card as rendered, tags stripped) is an id, digest or hash."""
+    return [i for i in _IDS if i in text] + _HEX.findall(text)
+
+
+def card_html(html):
+    got = re.search(r'<section class="hst-card[^"]*" id="types">(.*?)</section>', html, re.S)
+    return got.group(1) if got else ""
+
+
+def card_text(html):
+    body = re.sub(r"<input[^>]*>", "", card_html(html))  # the form's hidden token isn't on screen
+    return unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", body)))
+
+
+def jump_text(html):
+    got = re.search(r'<a [^>]*id="ap-types-jump"[^>]*>(.*?)</a>', html, re.S)
+    return re.sub(r"<[^>]+>", "", got.group(1)) if got else ""
 
 
 class HoldFixture(TestCase):
@@ -113,7 +156,7 @@ class HoldFixture(TestCase):
         registry.record("petkit", DIGEST_A, m_a)
         self.install = make_install(
             "petkit", manifest=m_a, runtime=AppInstall.CONTAINER, manifest_fetched_at=timezone.now(),
-            manifest_image=DIGEST_A, publisher="blackdiamondhub", admitted_image=DIGEST_A)
+            manifest_image=DIGEST_A, publisher="blackdiamondhub", admitted_image=DIGEST_A, version="0.3.0b1")
         bindings.create_appliance("kitchen", self.install, FEEDER, "Kitchen", local_id="d1")
         entry = catalog.Admitted({"version": "0.3.0", "image": DIGEST_B})
         entry.publisher = "blackdiamondhub"
@@ -125,15 +168,18 @@ class HoldFixture(TestCase):
         self.addCleanup(patcher.stop)
         self.admin = get_user_model().objects.create_user("stefan", is_staff=True)
 
-    def run_b(self, manifest):
+    def run_b(self, manifest, image=DIGEST_B):
         if manifest["extensions"] and manifest["extensions"][0]["contract"]["extends"] == "lights/1":
             d = registry.declared("petkit", manifest)[0]
             registry._approve_pair("petkit", DIGEST_C, d, None)  # that schema was approved for another build
-        AppInstall.objects.filter(pk=self.install.pk).update(manifest_image=DIGEST_B, manifest=manifest)
+        AppInstall.objects.filter(pk=self.install.pk).update(manifest_image=image, manifest=manifest)
         self.assertEqual(bindings.admit_running(self.row()), bindings.HELD)
 
     def row(self):
         return AppInstall.objects.get(pk=self.install.pk)
+
+    def snap(self):
+        return approval.snapshot(self.row())
 
     def page(self):
         self.client.force_login(self.admin)
@@ -146,47 +192,61 @@ class HoldFixture(TestCase):
             seen = self.page().context["types"]["token"]
         return self.client.post(reverse("hub_settings_app_approve_types", args=["petkit"]), {"seen": seen})
 
-    def cli(self):
+    def cli(self, installed=None):
         out = io.StringIO()
-        with mock.patch.object(services, "install", return_value=self.row()), \
+        with mock.patch.object(services, "install", side_effect=installed or (lambda *a, **k: self.row())), \
                 mock.patch.object(AppInstall, "manifest_current", new_callable=mock.PropertyMock,
                                   return_value=True):
             call_command("app_install", "petkit", "--approve", stdout=out)
         return out.getvalue()
 
+    def assert_no_leaks(self, html):
+        self.assertEqual(leaks(card_text(html)), [], card_text(html))
+        self.assertEqual(leaks(jump_text(html)), [])
+
 
 class EveryHoldHasAnAdminPathTests(HoldFixture):
-    """Generated below: for each case, held for that change, then admitted by the page / by the CLI."""
+    """Generated below: for each case, held for that change, shown in plain words, then admitted by the
+    page / by the CLI."""
 
     def check_held_for(self, expect):
-        hold = bindings.contract_hold(self.row())
-        self.assertIsNotNone(hold)
-        self.assertEqual(hold.refused, "")
-        self.assertIn(expect, [ch for _, changes in hold.review for ch in changes])
-        return hold
+        snap = self.snap()
+        self.assertTrue(snap.pending)
+        self.assertEqual(snap.refused, "")
+        self.assertIn(expect, [ch for _, changes in snap.review for ch in changes])
+        return snap
 
     def admitted(self):
         row = self.row()
-        return row.admitted_image == DIGEST_B and bindings.contract_hold(row) is None
+        return row.admitted_image == DIGEST_B and not approval.snapshot(row).held
 
 
-def _page_test(manifest, expect):
+def _page_test(manifest, expect, shown):
     def test(self):
         self.run_b(manifest())
         self.check_held_for(expect)
-        page = self.page().content.decode()
-        self.assertIn(expect, page)
-        self.assertIn('id="ap-types-approve"', page)
+        html = self.page().content.decode()
+        text = card_text(html)
+        title, line = shown
+        self.assertIn(f"{title} {line}", text)
+        self.assertNotIn(" Changed ", f" {line} ")  # never the unknown-change fallback
+        self.assertIn('id="ap-types-approve"', html)
+        self.assertIn("Approve changes", text)
+        self.assertIn("v0.3.0b1", text)
+        self.assert_no_leaks(html)
         resp = self.approve_post()
         self.assertEqual(resp.status_code, 302)
         self.assertTrue(self.admitted())
         audit = AuditEntry.objects.filter(op="apps.approve_types").get()
         self.assertIn(expect, audit.detail)
         self.assertIn("stefan", audit.detail)
+        after = self.page().content.decode()
+        self.assertIn("Approved. PetKit can use its new controls.", after)
+        self.assert_no_leaks(after)
     return test
 
 
-def _cli_test(manifest, expect):
+def _cli_test(manifest, expect, shown):
     def test(self):
         self.run_b(manifest())
         self.check_held_for(expect)
@@ -198,9 +258,11 @@ def _cli_test(manifest, expect):
     return test
 
 
-for _name, _manifest, _expect in CASES:
-    setattr(EveryHoldHasAnAdminPathTests, f"test_{_name}_manage_page_admits", _page_test(_manifest, _expect))
-    setattr(EveryHoldHasAnAdminPathTests, f"test_{_name}_app_install_approve_admits", _cli_test(_manifest, _expect))
+for _name, _manifest, _expect, _shown in CASES:
+    setattr(EveryHoldHasAnAdminPathTests, f"test_{_name}_manage_page_admits",
+            _page_test(_manifest, _expect, _shown))
+    setattr(EveryHoldHasAnAdminPathTests, f"test_{_name}_app_install_approve_admits",
+            _cli_test(_manifest, _expect, _shown))
 
 
 class ApprovalNegativeTests(HoldFixture):
@@ -211,7 +273,7 @@ class ApprovalNegativeTests(HoldFixture):
 
     def still_held(self):
         self.assertEqual(self.row().admitted_image, DIGEST_A)
-        self.assertIsNotNone(bindings.contract_hold(self.row()))
+        self.assertTrue(self.snap().pending)
         self.assertEqual(ContractApproval.objects.count(), self.approvals)
         self.assertFalse(AuditEntry.objects.filter(op="apps.approve_types").exists())
 
@@ -230,24 +292,32 @@ class ApprovalNegativeTests(HoldFixture):
         self.assertEqual(resp.status_code, 302)
         self.still_held()
 
+    def test_a_post_without_the_csrf_token_is_refused_and_approves_nothing(self):
+        seen = self.page().context["types"]["token"]
+        strict = Client(enforce_csrf_checks=True)
+        strict.force_login(self.admin)
+        resp = strict.post(reverse("hub_settings_app_approve_types", args=["petkit"]), {"seen": seen})
+        self.assertEqual(resp.status_code, 403)
+        self.still_held()
+
     def test_get_is_refused(self):
         self.client.force_login(self.admin)
         resp = self.client.get(reverse("hub_settings_app_approve_types", args=["petkit"]))
         self.assertEqual(resp.status_code, 405)
         self.still_held()
 
-    def test_what_changed_since_the_page_loaded_isnt_approved(self):
+    def test_another_build_since_the_page_loaded_isnt_approved(self):
         seen = self.page().context["types"]["token"]
-        self.run_b(m(feeder_ext(petkit_light=ctl_light(guest=True), petkit_more=ControlDef(type="bool", kind="action"))))
-        resp = self.approve_post(seen=seen)
-        self.assertEqual(resp.status_code, 302)
+        self.run_b(m(feeder_ext(petkit_light=ctl_light(guest=True), petkit_more=ctl(type="bool", kind="action",
+                                                                                      label="More"))))
+        self.approve_post(seen=seen)
         self.still_held()
-        self.assertEqual(bindings.approve_held(self.row(), self.admin, seen="")[1], bindings.CHANGED)
+        self.assertEqual(approval.approve(self.row(), self.admin, seen="")[1], approval.CHANGED)
         self.still_held()
 
-    def test_negative_control_without_the_approval_the_post_leaves_it_held(self):
-        """The admitted assertions above come from registry.approve: with it a no-op, nothing admits."""
-        with mock.patch.object(registry, "approve", return_value=[]):
+    def test_negative_control_without_the_write_the_post_leaves_it_held(self):
+        """The admitted assertions come from registry.approve_exact: with it a no-op, nothing admits."""
+        with mock.patch.object(registry, "approve_exact"):
             self.approve_post()
         self.assertEqual(self.row().admitted_image, DIGEST_A)
 
@@ -257,11 +327,128 @@ class ApprovalNegativeTests(HoldFixture):
         self.still_held()
 
 
+class SnapshotBindingTests(HoldFixture):
+    """An approval is exactly the snapshot the admin saw: image digest, publisher, the (contract, schema
+    digest) pairs and the changes shown. Same-image replacements included (the reviewer's reproduction)."""
+
+    def light(self, guest_rate):
+        return m(feeder_ext(petkit_light=ctl_light(rate={"guest": guest_rate, "cap": "2/min",
+                                                         "min_interval_s": 60})))
+
+    def digest_of(self, manifest):
+        return manifest["extensions"][0]["schema_digest"]
+
+    def approved(self, manifest):
+        return ContractApproval.objects.filter(image_digest=DIGEST_B.rpartition("@")[2],
+                                               schema_digest=self.digest_of(manifest)).exists()
+
+    def test_two_changes_with_the_same_words_but_other_schemas_have_other_tokens(self):
+        five, fifty = self.light("5/min"), self.light("50/min")
+        self.run_b(five)
+        shown = self.page()
+        seen, text_5 = shown.context["types"]["token"], card_text(shown.content.decode())
+        review_5 = self.snap().review
+        AppInstall.objects.filter(pk=self.install.pk).update(manifest=fifty)  # same image, replaced manifest
+        self.assertEqual(self.snap().review, review_5)  # admission's words are identical...
+        self.assertNotEqual(self.snap().token, seen)  # ...the snapshot isn't
+        self.assertIn("Guests: up to 5 a minute (was 1)", text_5)
+        self.assertIn("Guests: up to 50 a minute (was 1)", card_text(self.page().content.decode()))
+        self.approve_post(seen=seen)
+        self.assertFalse(self.approved(five))
+        self.assertFalse(self.approved(fifty))
+        self.assertEqual(self.row().admitted_image, DIGEST_A)
+
+    def test_a_manifest_replaced_between_validation_and_the_locked_check_approves_nothing(self):
+        five, fifty = self.light("5/min"), self.light("50/min")
+        self.run_b(five)
+        seen = self.page().context["types"]["token"]
+        real = approval._locked_row
+
+        def swap_then_lock(pk):  # mid-request: after the page and the request's first read, before the lock
+            AppInstall.objects.filter(pk=pk).update(manifest=fifty)
+            return real(pk)
+
+        with mock.patch.object(approval, "_locked_row", side_effect=swap_then_lock):
+            _, outcome = approval.approve(self.row(), self.admin, seen=seen)
+        self.assertEqual(outcome, approval.CHANGED)
+        self.assertFalse(self.approved(five))
+        self.assertFalse(self.approved(fifty))
+        self.assertEqual(self.row().admitted_image, DIGEST_A)
+
+    def test_a_manifest_replaced_during_the_write_gets_only_the_shown_pairs_and_isnt_admitted(self):
+        five, fifty = self.light("5/min"), self.light("50/min")
+        self.run_b(five)
+        seen = self.page().context["types"]["token"]
+        real = registry.approve_exact
+
+        def swap_then_write(app_id, image, writes, by):
+            AppInstall.objects.filter(pk=self.install.pk).update(manifest=fifty)
+            return real(app_id, image, writes, by)
+
+        with mock.patch.object(registry, "approve_exact", side_effect=swap_then_write):
+            _, outcome = approval.approve(self.row(), self.admin, seen=seen)
+        self.assertTrue(self.approved(five))  # what the admin saw
+        self.assertFalse(self.approved(fifty))  # never re-derived from the current manifest
+        self.assertEqual(outcome, bindings.HELD)  # the replacement still needs its own approval
+        self.assertEqual(self.row().admitted_image, DIGEST_A)
+
+    def test_negative_control_with_a_token_blind_to_the_schema_the_replacement_would_be_approved(self):
+        """The refusals above come from the token covering the exact pairs: make it match whatever runs
+        (as round 1's summary-text token did for identical words) and the replaced schema is approved."""
+        five, fifty = self.light("5/min"), self.light("50/min")
+        self.run_b(five)
+        seen = self.page().context["types"]["token"]
+        AppInstall.objects.filter(pk=self.install.pk).update(manifest=fifty)
+        with mock.patch.object(approval.Snapshot, "token", new_callable=mock.PropertyMock, return_value=seen):
+            approval.approve(self.row(), self.admin, seen=seen)
+        self.assertTrue(self.approved(fifty))
+
+    def test_an_image_swapped_before_admission_admits_nothing(self):
+        five = self.light("5/min")
+        self.run_b(five)
+        seen = self.page().context["types"]["token"]
+        real = registry.approve_exact
+
+        def write_then_swap(app_id, image, writes, by):
+            real(app_id, image, writes, by)
+            AppInstall.objects.filter(pk=self.install.pk).update(manifest_image=DIGEST_C)
+
+        with mock.patch.object(registry, "approve_exact", side_effect=write_then_swap):
+            _, outcome = approval.approve(self.row(), self.admin, seen=seen)
+        self.assertEqual(outcome, bindings.MISMATCH)
+        self.assertEqual(self.row().admitted_image, DIGEST_A)
+
+    def test_admit_running_admits_only_the_expected_image(self):
+        self.run_b(self.light("5/min"))
+        registry.approve_exact("petkit", DIGEST_B, self.snap().writes, None)
+        self.assertEqual(bindings.admit_running(self.row(), expect_image=DIGEST_C), bindings.MISMATCH)
+        self.assertEqual(self.row().admitted_image, DIGEST_A)
+        self.assertEqual(bindings.admit_running(self.row(), expect_image=DIGEST_B), "admitted")
+        self.assertEqual(self.row().admitted_image, DIGEST_B)
+
+    def test_the_cli_approves_only_the_build_it_installed(self):
+        """An update lands between app_install's install and its approval: nothing is approved."""
+        five = self.light("5/min")
+        self.run_b(five)
+
+        def installed(*a, **k):
+            result = self.row()  # what this install put in place: build B
+            AppInstall.objects.filter(pk=self.install.pk).update(manifest_image=DIGEST_C)  # then an update
+            return result
+
+        before = ContractApproval.objects.count()
+        with self.assertRaisesRegex(CommandError, "another build than the one installed"):
+            self.cli(installed)
+        self.assertEqual(ContractApproval.objects.count(), before)
+        self.assertEqual(self.row().admitted_image, DIGEST_A)
+
+
 class RefusedBuildTests(HoldFixture):
-    """What no approval can clear (a new build is needed): shown, with no Approve; both paths refuse."""
+    """What no approval can clear (a new build is needed): shown in plain words, with no Approve and no
+    Review link; both paths refuse."""
 
     REFUSALS = (
-        ("non_additive", lambda: m(feeder_ext(petkit_level=ControlDef(type="bool", kind="state"))),
+        ("non_additive", lambda: m(feeder_ext(petkit_level=ctl(type="bool", kind="state", label="Level"))),
          "not an additive change"),
         ("malformed", lambda: feeder_manifest(extensions=[ext(OLD, digest="0" * 64)]), "digest doesn't match"),
     )
@@ -270,14 +457,20 @@ class RefusedBuildTests(HoldFixture):
         for name, manifest, reason in self.REFUSALS:
             with self.subTest(name):
                 AppInstall.objects.filter(pk=self.install.pk).update(manifest_image=DIGEST_B, manifest=manifest())
-                hold = bindings.contract_hold(self.row())
-                self.assertIn(reason, hold.refused)
-                self.assertEqual(hold.review, [])
-                page = self.page().content.decode()
-                self.assertIn('id="ap-types-refused"', page)
-                self.assertNotIn('id="ap-types-approve"', page)
+                snap = self.snap()
+                self.assertIn(reason, snap.refused)  # logged, not shown
+                self.assertFalse(snap.pending)
+                html = self.page().content.decode()
+                text = card_text(html)
+                self.assertIn("This build can't be approved. It changes PetKit feeder in a way the hub can't "
+                              "accept as an update. A new build of PetKit is needed. PetKit keeps working as "
+                              "before.", text)
+                self.assertNotIn(reason, text)
+                self.assertNotIn('id="ap-types-approve"', html)
+                self.assertNotIn('id="ap-types-jump"', html)
+                self.assert_no_leaks(html)
                 before = ContractApproval.objects.count()
-                self.approve_post(seen=bindings.hold_token(hold))
+                self.approve_post(seen=snap.token)
                 with self.assertRaisesRegex(CommandError, "can't be approved"):
                     self.cli()
                 self.assertEqual(ContractApproval.objects.count(), before)
@@ -285,43 +478,66 @@ class RefusedBuildTests(HoldFixture):
 
 
 class LongListTests(HoldFixture):
-    """Gemstone 0.3.0b1's hold names 8 new controls; every one is listed, with what it is."""
+    """Gemstone 0.3.0b1's hold names 8 new controls; every one is listed by title, guests first, counted."""
 
     NAMES = ("play", "undo", "keep_on", "preview", "tonight", "autopilot", "timer_edit", "dark_tonight", "scene")
+    GUEST = ("play", "keep_on")
 
     def test_nine_new_controls_are_all_listed_and_one_approve_admits(self):
-        extra = {f"petkit_{n}": ControlDef(type="bool", kind="action", label=n.replace("_", " ").title(),
-                                           guest=n in ("play", "keep_on")) for n in self.NAMES}
+        extra = {f"petkit_{n}": ctl(type="bool", kind="action", label=n.replace("_", " ").capitalize(),
+                                    guest=n in self.GUEST) for n in self.NAMES}
         self.run_b(m(feeder_ext(**extra)))
-        page = self.page().content.decode()
-        for n in self.NAMES:
-            self.assertIn(f"new control petkit_{n}", page)
-        self.assertEqual(page.count('class="hst-row ap-perm ap-change"'), len(self.NAMES))
-        self.assertIn("Play · guests can use it", page)
-        self.assertIn("Undo · not for guests", page)
+        html = self.page().content.decode()
+        text = card_text(html)
+        self.assertIn("9 new controls · 2 guests can use", text)
+        self.assertEqual(html.count('class="hst-row ap-perm ap-change"'), len(self.NAMES))
+        self.assertIn("Play New control · Guests can use it", text)
+        self.assertIn("Undo New control · Admins only", text)
+        self.assertEqual(html.count("fa-circle-plus ap-g"), 2)
+        self.assertEqual(html.count("fa-circle-plus ap-a"), 7)
+        self.assertNotIn("fa-triangle-exclamation", card_html(html))
+        rows = [r.title for i in self.snap().items for r in i.rows]
+        self.assertEqual(rows[:2], ["Play", "Keep on"])  # guest-usable first
+        self.assertEqual(jump_text(html).strip(), "Review changes")
+        self.assert_no_leaks(html)
         r = self.approve_post()
-        # Lands at the top of Manage (no #types jump), where the message renders above the card.
         self.assertEqual(r["Location"], reverse("hub_settings_app_manage", args=["petkit"]))
         self.assertEqual(self.row().admitted_image, DIGEST_B)
         after = self.page().content.decode()
-        self.assertIn("Approved.", after)
+        self.assertIn("Approved. PetKit can use its new controls.", after)
         self.assertNotIn('id="ap-types-approve"', after)
         self.assertIn("Appliance types it adds", after)
+
+    def test_a_control_with_no_title_is_unnamed_never_its_id(self):
+        self.run_b(m(feeder_ext(petkit_secret=ctl(type="bool", kind="action"))))
+        with self.assertLogs("appliances.approval", "WARNING") as logs:
+            html = self.page().content.decode()
+        self.assertIn("Unnamed control New control · Admins only", card_text(html))
+        self.assertTrue(any("petkit_secret" in line for line in logs.output))
+        self.assert_no_leaks(html)
 
 
 class NothingHeldTests(HoldFixture):
     def test_an_admitted_build_lists_its_types_with_no_approve(self):
-        page = self.page().content.decode()
-        self.assertIn("Appliance types it adds", page)
-        self.assertIn(EXT_ID, page)
-        self.assertNotIn('id="ap-types-approve"', page)
-        self.assertNotIn('id="ap-types-jump"', page)
+        html = self.page().content.decode()
+        text = card_text(html)
+        self.assertIn("PetKit feeder Adds to Pet feeder", text)
+        self.assertNotIn('id="ap-types-approve"', html)
+        self.assertNotIn('id="ap-types-jump"', html)
+        self.assert_no_leaks(html)
 
     def test_an_app_that_adds_none_has_no_card(self):
         AppInstall.objects.filter(pk=self.install.pk).update(manifest=m(None))
-        AppInstall.objects.filter(pk=self.install.pk).update(admitted_image=DIGEST_A)
         with mock.patch.object(registry, "bound_changes", return_value=[]):
             self.assertNotIn("Appliance types it adds", self.page().content.decode())
+
+
+class NoIdsOnScreenTests(SimpleTestCase):
+    def test_negative_control_the_leak_check_sees_ids_and_hashes(self):
+        self.assertTrue(leaks("new control petkit_light"))
+        self.assertTrue(leaks("Build …bbbbbbbbbbbb"))
+        self.assertTrue(leaks("petkit.feeder/1 · adds to Pet feeder"))
+        self.assertEqual(leaks("Light Guests: up to 10 a minute (was 1) v0.3.0b1"), [])
 
 
 # -- guards: the cases above stay in step with the code ------------------------------------------------
@@ -360,7 +576,8 @@ class GuardTests(SimpleTestCase):
                registry.bound_changes)
 
     def test_every_change_string_the_code_can_produce_has_a_case(self):
-        expects = [e for _, _, e in CASES]
+        """...and so a plain-words line the page tests check (never the "Changed" fallback)."""
+        expects = [e for _, _, e, _ in CASES]
         templates = [t for fn in self.SOURCES for t in _change_templates(fn)]
         self.assertGreaterEqual(len(templates), 14)
         missing = [t for t in templates if not any(re.fullmatch(t, e) for e in expects)]
