@@ -162,56 +162,82 @@ def history(install, payload):
         raise _invalid("changes are for on/off and text sensors")
     from appliance_history import store
 
+    from .. import rules
+
     start = datetime.fromtimestamp(since, tz=dt_tz.utc)
     end = datetime.fromtimestamp(until, tz=dt_tz.utc)
-    hold = timedelta(seconds=store.MAX_HOLD)
+    # Charts hold a value as long as the live state calls it current (r2 M3), never the store's own hold.
+    limit = shapes.hold(rules.freshness(a))
+    budget = shapes.ROW_CAP  # one row budget for the whole call (r2 M4), LIMIT pushed into SQL
+    retained = since  # the oldest time every stream read is complete from; the requested grid stays ``since``
+    before, portions = None, []
     try:
-        rows, truncated = _bounded(store.iter_series(a.key, sensor, start, end, newest_first=True))
-        before = None
-        if shape == "changes" and not truncated:
-            got = store.value_before(a.key, sensor, start, hold)
+        rows, cut = _bounded(store.iter_series(a.key, sensor, start, end, newest_first=True, limit=budget + 1),
+                             budget)
+        if cut:
+            retained = max(retained, rows[0][0])
+        if shape == "changes" and not cut:
+            got = store.value_before(a.key, sensor, start, timedelta(seconds=limit))
             before = (got[0].timestamp(), got[1]) if got is not None else None
-        portions = []
         if shape == "changes" and fed:
-            more, cut = _bounded(store.iter_series(
-                a.key, FEED_PORTIONS, start - hold,
-                min(end + timedelta(seconds=shapes.PORTIONS_WITHIN), start - hold + store.MAX_OBS_RANGE),
-                newest_first=True))
-            portions, truncated = more, truncated or cut
+            # A feed's portions come with it or within PORTIONS_WITHIN after it: the range plus that window,
+            # whatever is left of the budget. A cut there drops the feeds whose window it reaches.
+            window = timedelta(seconds=shapes.PORTIONS_WITHIN)
+            left = budget - len(rows)
+            got, pcut = _bounded(store.iter_series(
+                a.key, FEED_PORTIONS, start, end + window, newest_first=True, limit=left + 1,
+                max_range=store.MAX_OBS_RANGE + window), left)
+            portions = got
+            if pcut:
+                retained = max(retained, got[0][0] if got else until + shapes.PORTIONS_WITHIN)
+            cut = cut or pcut
     except Exception:  # noqa: BLE001 - the history database didn't answer
         raise _err("unavailable", "history isn't available now") from None
-    out = {"key": a.key, "sensor": sensor, "shape": shape}
-    if truncated and rows:
-        since = rows[0][0]  # only the newest rows were read: the answer starts at the oldest of them
+    # r2 M5: the rows were read by key. Answer only if the key still names the appliance that was authorised
+    # (same row, same type, so the same contract) and it is still visible to this principal: a key reused by a
+    # replacement mid-read, a retype, or a revocation meanwhile answers ``not_found``, never someone else's rows.
+    if not _still_authorised(install, payload, who, a):
+        raise _missing()
+    out = {"key": a.key, "sensor": sensor, "shape": shape, "from": retained}
     if shape == "last":
-        out["points"], cut = shapes.points(rows, since, until, step, MAX_POINTS)
+        out["points"], over = shapes.points([r for r in rows if r[0] >= retained], since, until, step, MAX_POINTS)
     elif fed:
-        out["feeds"] = shapes.feeds(rows, portions, since, until, before=before[1] if before else None,
-                                    limit=store.MAX_HOLD)
-        cut = len(out["feeds"]) > MAX_POINTS
-        out["feeds"] = out["feeds"][-MAX_POINTS:]
+        feeds = shapes.feeds(rows, portions, retained, until, before=before[1] if before else None)
+        over = len(feeds) > MAX_POINTS
+        out["feeds"] = feeds[-MAX_POINTS:]
     else:
-        segs = shapes.segments(rows, since, until, store.MAX_HOLD, before=before)
-        out["segments"], cut = segs[-MAX_POINTS:], len(segs) > MAX_POINTS
-    out["truncated"] = bool(truncated or cut)
+        segs = shapes.segments(rows, retained, until, limit, before=before)
+        out["segments"], over = segs[-MAX_POINTS:], len(segs) > MAX_POINTS
+    out["truncated"] = bool(cut or over)
     return out
+
+
+def _still_authorised(install, payload, who, a):
+    """After the read: the install re-read, the key's live appliance is the same row and type as ``a``, and
+    ``access.visible`` still lets ``who`` read its history."""
+    from . import view as projection
+
+    fresh = projection._fresh(install)  # gone, disabled or a retired token raises not_found
+    now = _live(Appliance.objects.filter(key=a.key)).values_list("pk", "type").first()
+    if now != (a.pk, a.type):
+        return False
+    return access.visible(fresh, access.HISTORY, Appliance.objects.get(pk=a.pk), principal=who.cls)
 
 
 #: The feeder's feed sensor and its portions (``pet_feeder/1``): ``changes`` of it answer ``feeds``.
 FEED_SENSOR, FEED_PORTIONS = "last_fed_at", "last_fed_portions"
 
 
-def _bounded(newest_first):
-    """At most :data:`history.ROW_CAP` rows from a newest-first stream, oldest first, as epoch seconds;
-    ``(rows, truncated)``."""
-    from .history import ROW_CAP
-
+def _bounded(newest_first, cap):
+    """At most ``cap`` rows from a newest-first stream, oldest first, as epoch seconds; ``(rows, truncated)``.
+    The stream is LIMITed to ``cap + 1`` in SQL, so one more row only says there was more."""
     rows = []
     for at, v in newest_first:
-        if len(rows) == ROW_CAP:
+        if len(rows) >= cap:
             return rows[::-1], True
         rows.append((at.timestamp(), v))
     return rows[::-1], False
+
 
 def next_allowed(install, payload):
     from . import rate

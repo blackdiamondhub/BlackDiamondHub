@@ -887,20 +887,25 @@ def series_values(appliance_key, sensor, since, until, step=None):
                 .values("bucket", "mean", "min", "max", "last", "coverage", "gap", "low_res"))
 
 
-def iter_series(appliance_key, sensor, since, until, newest_first=False, chunk_size=2000):
+def iter_series(appliance_key, sensor, since, until, newest_first=False, chunk_size=2000, limit=None,
+                max_range=MAX_OBS_RANGE):
     """Raw observations ``(observed_at, value)`` with ``since <= observed_at <= until`` (both inclusive), streamed
-    through a server-side cursor so a long range is never one list (M8 plan §2.2). The caller stops reading
-    when it has enough; ``newest_first`` reads backwards from ``until``. At most :data:`MAX_OBS_RANGE`."""
+    through a server-side cursor so a long range is never one list (M8 plan §2.2). ``newest_first`` reads
+    backwards from ``until``; ``limit`` caps the rows in SQL (``LIMIT``), so a capped read never scans past it.
+    At most ``max_range`` (:data:`MAX_OBS_RANGE`; a caller may add a small pairing window to it)."""
     from .models import Obs
 
-    if until < since:
+    if until < since or limit == 0:
         return iter(())
-    if until - since > MAX_OBS_RANGE:
+    if until - since > max_range:
         raise ValueError(f"raw history is limited to {MAX_OBS_RANGE.days} days per query")
-    order = ("-observed_at",) if newest_first else ("observed_at",)
-    return (Obs.objects.filter(series__appliance_key=appliance_key, series__sensor=sensor,
-                               observed_at__gte=since, observed_at__lte=until)
-            .order_by(*order).values_list("observed_at", "value").iterator(chunk_size=chunk_size))
+    order = ("-observed_at", "-pk") if newest_first else ("observed_at", "pk")
+    qs = (Obs.objects.filter(series__appliance_key=appliance_key, series__sensor=sensor,
+                             observed_at__gte=since, observed_at__lte=until)
+          .order_by(*order).values_list("observed_at", "value"))
+    if limit is not None:
+        qs = qs[:limit]
+    return qs.iterator(chunk_size=chunk_size)
 
 
 def value_before(appliance_key, sensor, at, within):

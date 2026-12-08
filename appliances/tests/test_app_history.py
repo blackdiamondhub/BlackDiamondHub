@@ -65,11 +65,36 @@ class SegmentTests(SimpleTestCase):
 
 
 class FeedTests(SimpleTestCase):
-    def test_portions_from_the_same_report_then_within_60_s_then_held_else_unknown(self):
+    def test_portions_from_the_same_report_then_within_60_s_else_unknown(self):
         fed = [(1000.0, 990.0), (2000.0, 1990.0), (3000.0, 2990.0), (9000.0, 8990.0)]
         portions = [(1000.0, 2), (2030.0, 3), (2900.0, 1)]
-        self.assertEqual(history.feeds(fed, portions, 0.0, 10000.0, limit=L),
-                         [[990, 2], [1990, 3], [2990, 1], [8990, None]])
+        self.assertEqual(history.feeds(fed, portions, 0.0, 10000.0),
+                         [[990, 2], [1990, 3], [2990, None], [8990, None]])
+
+    def test_an_unknown_feed_never_borrows_an_earlier_feeds_portions(self):
+        """r2 M2: the feed at 3000 has no portions of its own; the 2 held from the feed before is not its."""
+        fed = [(1000.0, 1000.0), (3000.0, 3000.0)]
+        self.assertEqual(history.feeds(fed, [(1000.0, 2)], 0.0, 4000.0), [[1000, 2], [3000, None]])
+
+    def test_the_merge_is_linear_and_matches_the_rule_on_random_streams(self):
+        import random
+
+        rnd = random.Random(11)
+
+        def rule(t, portions):
+            same = [v for pt, v in portions if pt == t]
+            if same:
+                return same[-1]
+            later = [v for pt, v in portions if t < pt <= t + history.PORTIONS_WITHIN]
+            return later[0] if later else None
+
+        for _ in range(200):
+            ts = sorted({round(rnd.uniform(0, 5000)) for _ in range(rnd.randint(0, 15))})
+            fed = [(float(t), float(t)) for t in ts]
+            portions = sorted(((float(rnd.choice(ts) + rnd.choice([0, 5, 59, 60, 61, -3])) if ts else 1.0,
+                                rnd.randint(1, 4)) for _ in range(rnd.randint(0, 15))), key=lambda p: p[0])
+            got = history.feeds(fed, portions, 0.0, 6000.0)
+            self.assertEqual(got, [[int(t), rule(t, portions)] for t, _v in fed])
 
     def test_one_feed_per_second_and_the_known_one_isnt_new(self):
         fed = [(100.0, 50.2), (400.0, 50.7), (700.0, 50.2), (1000.0, 900.0)]  # heartbeats re-record the same feed
@@ -177,11 +202,17 @@ class HistoryShapeTests(HistoryOpBase):
                 self.assertEqual(self.error("history", {**self.ask(), **extra})[1]["code"], "invalid")
 
     def test_changes_from_the_real_store(self):
+        from appliances import rules
+
+        L = history.hold(rules.freshness(self.heater))
+        self.assertLess(L, 700.0)  # the live state's (600 s here), never the store's own 900 s hold (r2 M3)
         u = self.until
         self.put("mode_setting", [(u - 3700, "eco"), (u - 3000, "eco"), (u - 2000, "high_demand")])
         out = self.ok("history", self.ask(shape="changes"))
         since = u - 3600
-        self.assertEqual(out["segments"], [[since, u - 3000 + L, "eco"], [u - 3000 + L, u - 2000, None],
+        # The value from before the range holds for L, the silence after it is a gap (L < 700 s here).
+        self.assertEqual(out["segments"], [[since, u - 3700 + L, "eco"], [u - 3700 + L, u - 3000, None],
+                                           [u - 3000, u - 3000 + L, "eco"], [u - 3000 + L, u - 2000, None],
                                            [u - 2000, u - 2000 + L, "high_demand"], [u - 2000 + L, u, None]])
         self.assertFalse(out["truncated"])
         self.assertNotIn("points", out)
@@ -227,3 +258,220 @@ class FeederHistoryTests(HistoryOpBase):
             self.assertEqual(out["feeds"], [[int(u - 1005), 2], [int(u - 505), 4]])
             self.assertEqual(self.error("history", self.ask("last_fed_portions", shape="changes"))[1]["code"],
                              "invalid")
+
+
+class GridTests(HistoryOpBase):
+    """r2 M1: a cut keeps the requested bucket grid; the answer says which range it covers (``from``)."""
+
+    def test_points_bucket_on_the_origin_not_the_first_row(self):
+        rows = [(130.0, 1), (250.0, 2), (370.0, 3)]
+        self.assertEqual(history.points(rows, 0.0, 600.0, 300, 10)[0], [[300.0, 2], [600.0, 3]])
+
+    def test_a_truncated_answer_has_the_untruncated_grid_and_a_straddled_bucket_keeps_its_newest_value(self):
+        u = self.until
+        # 12 rows, 100 s apart; with a 300 s step the cut (after the newest 5) runs through a bucket.
+        self.put("setpoint", [(u - 3500 + 100 * i + 7, float(i)) for i in range(12)])
+        full = self.ok("history", self.ask("setpoint", step=300))
+        self.assertFalse(full["truncated"])
+        self.assertEqual(full["from"], u - 3600)
+        with mock.patch.object(history, "ROW_CAP", 5):
+            cut = self.ok("history", self.ask("setpoint", step=300))
+        self.assertTrue(cut["truncated"])
+        oldest_kept = u - 3500 + 100 * 7 + 7
+        self.assertEqual(cut["from"], oldest_kept)
+        self.assertEqual(cut["points"], full["points"][-len(cut["points"]):])
+        self.assertTrue(any(end - 300 < oldest_kept < end for end, _v in cut["points"]),
+                        "the test must cut through a bucket")
+
+    def test_changes_after_a_cut_start_at_the_oldest_kept_row(self):
+        u = self.until
+        self.put("mode_setting", [(u - 300, "eco"), (u - 200, "high_demand"), (u - 100, "eco")])
+        with mock.patch.object(history, "ROW_CAP", 2):
+            out = self.ok("history", self.ask(shape="changes"))
+        self.assertTrue(out["truncated"])
+        self.assertEqual((out["from"], out["segments"][0][0]), (u - 200, u - 200))
+
+
+class FreshnessTests(HistoryOpBase):
+    """r2 M3: charts hold a value as long as the live state calls it current."""
+
+    def set_freshness(self, secs):
+        from appliances.models import Mapping
+
+        m = Mapping.objects.get(appliance=self.heater)
+        spec = dict(m.spec)
+        roles = spec.get("roles") or {}
+        spec["freshness"] = {r: secs for r, d in roles.items() if d.get("required", True) and r in (m.roles or {})}
+        self.assertTrue(spec["freshness"], "the test needs a required, bound role")
+        Mapping.objects.filter(pk=m.pk).update(spec=spec)
+
+    def test_the_rule_matches_the_live_states(self):
+        from appliances import rules
+        from appliances.models import Mapping
+
+        self.set_freshness(400)
+        self.assertEqual(rules.freshness(self.heater), 400.0)
+        Mapping.objects.filter(appliance=self.heater).update(approved_at=None)
+        self.assertEqual(rules.freshness(self.heater), float(rules.PUSH_FRESHNESS))
+
+    def test_a_source_fresher_than_the_stores_hold_ends_the_value_at_its_own_freshness(self):
+        self.set_freshness(400)
+        u = self.until
+        self.put("mode_setting", [(u - 3000, "eco")])
+        out = self.ok("history", self.ask(shape="changes"))
+        self.assertEqual(out["segments"], [[u - 3600, u - 3000, None], [u - 3000, u - 2600, "eco"], [u - 2600, u, None]])
+
+    def test_the_value_before_the_range_counts_only_within_that_freshness(self):
+        self.set_freshness(400)
+        u = self.until
+        self.put("mode_setting", [(u - 3600 - 500, "eco")])  # within the store's 900, not the source's 400
+        self.assertEqual(self.ok("history", self.ask(shape="changes"))["segments"], [[u - 3600, u, None]])
+
+    def test_a_freshness_under_the_heartbeat_spacing_never_breaks_a_healthy_flat_stream(self):
+        """The live state keeps an unchanged value current while the stream is alive; history shows that as a
+        heartbeat row at most every HEARTBEAT_SPACING, so the hold is never shorter."""
+        self.set_freshness(60)
+        self.assertEqual(history.hold(60), history.HEARTBEAT_SPACING)
+        u = self.until
+        self.put("mode_setting", [(u - 2000, "eco"), (u - 2000 + 330, "eco"), (u - 2000 + 660, "eco")])
+        segs = self.ok("history", self.ask(shape="changes"))["segments"]
+        self.assertIn([u - 2000, u - 2000 + 660 + history.HEARTBEAT_SPACING, "eco"], segs)
+
+
+class FeederRangeTests(HistoryOpBase):
+    """r2 M2 and M4: the feeder's portions over the whole range plus the pairing window, one row budget."""
+
+    def feeds(self, since=3600):
+        from bdh_sdk import appliance_contracts as contracts
+
+        from appliances.control import consumer
+
+        with mock.patch.object(consumer, "contract_of", lambda a: contracts.BASE["pet_feeder/1"]):
+            return self.ok("history", self.ask("last_fed_at", since=since, shape="changes"))
+
+    def test_the_newest_feed_of_a_31_day_range_keeps_its_portions(self):
+        u = self.until
+        self.put("last_fed_at", [(u - 31 * 86400 + 10, u - 31 * 86400 + 5), (u - 30, u - 35)])
+        self.put("last_fed_portions", [(u - 31 * 86400 + 10, 1), (u - 30 + 40, 3)])  # 40 s after: past until
+        out = self.feeds(since=31 * 86400)
+        self.assertEqual(out["feeds"], [[int(u - 31 * 86400 + 5), 1], [int(u - 35), 3]])
+        self.assertFalse(out["truncated"])
+
+    def test_an_unknown_feed_through_the_op_is_unknown(self):
+        u = self.until
+        self.put("last_fed_at", [(u - 1000, u - 1000), (u - 500, u - 500)])
+        self.put("last_fed_portions", [(u - 1000, 2)])
+        self.assertEqual(self.feeds()["feeds"], [[int(u - 1000), 2], [int(u - 500), None]])
+
+    def test_one_budget_for_both_streams_pushed_into_sql(self):
+        from appliance_history import store
+
+        u = self.until
+        self.put("last_fed_at", [(u - 3000, u - 3000), (u - 2000, u - 2000), (u - 1000, u - 1000)])
+        self.put("last_fed_portions", [(u - 3000, 1), (u - 2000 + 5, 2), (u - 1000 + 5, 3)])
+        asked, real = [], store.iter_series
+
+        def spy(*a, **kw):
+            asked.append((a[1], kw.get("limit")))
+            return real(*a, **kw)
+
+        with mock.patch.object(history, "ROW_CAP", 5), mock.patch.object(store, "iter_series", spy):
+            out = self.feeds()
+        self.assertEqual(asked, [("last_fed_at", 6), ("last_fed_portions", 3)])
+        self.assertTrue(out["truncated"])
+        # 2 portions rows fit (the newest two): the feed whose window the cut reaches is dropped, not unknown.
+        self.assertEqual(out["from"], u - 2000 + 5)
+        self.assertEqual(out["feeds"], [[int(u - 1000), 3]])
+
+    def test_the_limit_is_in_the_sql(self):
+        from django.db import connections
+        from django.test.utils import CaptureQueriesContext
+
+        from appliance_history import store
+
+        u = self.until
+        self.put("setpoint", [(u - 10 * i, float(i)) for i in range(5)])
+        start, end = (datetime.fromtimestamp(x, tz=dt_tz.utc) for x in (u - 100, u))
+        with CaptureQueriesContext(connections["history"]) as q:
+            got = list(store.iter_series("heater", "setpoint", start, end, newest_first=True, limit=2))
+        self.assertEqual([v for _t, v in got], [0.0, 1.0])
+        sql = " ".join(x["sql"] for x in q.captured_queries).upper()
+        if sql:  # a server-side cursor's statement is logged on Postgres
+            self.assertIn("LIMIT", sql)
+
+
+class IdentityTests(HistoryOpBase):
+    """r2 M5: the rows were read by key; the answer is for the appliance that was authorised, or nothing."""
+
+    SENSITIVE = "pet_feeder/1"
+
+    def setUp(self):
+        super().setUp()
+        import dataclasses
+
+        from appliances.control import access
+
+        real = access._contract
+
+        def contract(a):
+            c = real(a)
+            if c is not None and c.id == self.SENSITIVE:
+                return dataclasses.replace(c, sensitivity="sensitive")
+            return c
+
+        patcher = mock.patch.object(access, "_contract", contract)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.put("online", [(self.until - 100, True)])
+
+    def during_read(self, change):
+        from appliance_history import store
+
+        real, done = store.iter_series, []
+
+        def spy(*a, **kw):
+            if not done:
+                done.append(1)
+                change()
+            return real(*a, **kw)
+
+        return mock.patch.object(store, "iter_series", spy)
+
+    def replace(self):
+        from appliances.models import Appliance
+
+        # The old row leaves the key (as a finished removal does) and a new appliance takes it.
+        Appliance.objects.filter(pk=self.heater.pk).update(key="heater-gone", remove_requested_at=timezone.now())
+        Appliance.objects.create(key="heater", type=self.SENSITIVE, name="Feeder")
+
+    def grant(self, *perms):
+        from broker.models import AppInstall
+
+        AppInstall.objects.filter(pk=self.app.pk).update(granted_permissions=list(perms),
+                                                          requested_permissions=list(perms))
+
+    def test_a_denied_replacement_under_a_reused_key_answers_not_found(self):
+        self.grant("appliances.read:*", "appliances.history:*")  # the wildcard never covers the replacement
+        with self.during_read(self.replace):
+            self.assertEqual(self.error("history", self.ask("online"))[1]["code"], "not_found")
+        self.assertEqual(self.error("history", self.ask("online"))[1]["code"], "not_found")
+
+    def test_a_named_grant_still_never_answers_for_the_other_appliance(self):
+        """Even when the replacement is readable on its own, rows read for the old one are not its answer."""
+        self.grant(HISTORY, f"appliances.history:{self.SENSITIVE}")
+        with self.during_read(self.replace):
+            self.assertEqual(self.error("history", self.ask("online"))[1]["code"], "not_found")
+        self.assertEqual(self.ok("history", self.ask("online"))["key"], "heater")  # asked again: its own
+
+    def test_a_retype_to_a_contract_the_wildcard_doesnt_cover_answers_not_found(self):
+        from appliances.models import Appliance
+
+        self.grant("appliances.history:*")
+        with self.during_read(lambda: Appliance.objects.filter(pk=self.heater.pk).update(type=self.SENSITIVE)):
+            self.assertEqual(self.error("history", self.ask("online"))[1]["code"], "not_found")
+
+    def test_a_revocation_during_the_read_answers_not_found(self):
+        with self.during_read(lambda: self.grant(READ)):
+            self.assertEqual(self.error("history", self.ask("online"))[1]["code"], "not_found")
+        self.grant(READ, HISTORY, CONTROL)
+        self.assertEqual(self.ok("history", self.ask("online"))["points"], [[self.until - 100, True]])

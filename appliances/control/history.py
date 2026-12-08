@@ -1,9 +1,9 @@
 """``appliances.history`` shapes (M8 plan §2.2): PR2's ``last`` points, M6's ``changes`` segments and the
 feeder's ``feeds``. Pure functions over observations already read; :mod:`.consumer` reads them, bounded.
 
-Times are epoch seconds. A value holds until the next observation for at most ``limit`` seconds (the
-history store's own hold, :data:`appliance_history.store.MAX_HOLD`: an unchanged value is re-recorded
-every ``HEARTBEAT`` while its source is alive, so a longer silence is a gap, never a bridged value).
+Times are epoch seconds. A value holds until the next observation for at most ``limit`` seconds: the
+appliance's live-state freshness (:func:`appliances.rules.freshness`), so a chart calls a value current
+exactly as long as the live state does (:func:`hold`).
 """
 import math
 
@@ -11,16 +11,29 @@ import math
 ROW_CAP = 50_000
 #: How long after a feed's report its portions may still arrive in a later report.
 PORTIONS_WITHIN = 60.0
+#: The longest gap between two history rows of a healthy, unchanged value: the store re-records it every
+#: ``HEARTBEAT`` on the worker's tick (30 s), so a heartbeat can land up to a tick late.
+HEARTBEAT_SPACING = 300.0 + 60.0
 
 
-def points(rows, since, until, step, max_points):
-    """PR2's shape: ``[[t, v]]`` raw, or each ``step`` bucket's last value at the bucket's end. Buckets with
-    no rows are left out (the app draws a gap). ``(points, truncated)``."""
+def hold(freshness):
+    """How long a chart holds a value: the live state's ``freshness``. The live state keeps an unchanged value
+    current while its stream is alive; the history store shows that only as a heartbeat row every
+    :data:`HEARTBEAT_SPACING` at most, so a shorter freshness would break a healthy flat stretch into gaps the
+    live state never shows. Never less than that spacing."""
+    return max(float(freshness), HEARTBEAT_SPACING)
+
+
+def points(rows, origin, until, step, max_points):
+    """PR2's shape: ``[[t, v]]`` raw, or each ``step`` bucket's last value at the bucket's end. The bucket grid
+    starts at ``origin`` (the requested ``since``), whatever range the rows cover, so a truncated answer's
+    buckets line up with an untruncated one's (a bucket the cut runs through still ends with its newest value,
+    which is kept). Buckets with no rows are left out (the app draws a gap). ``(points, truncated)``."""
     pts = [[t, v] for t, v in rows]
     if step is not None:
         buckets = {}
         for t, v in pts:
-            end = since + (math.floor((t - since) / step) + 1) * step
+            end = origin + (math.floor((t - origin) / step) + 1) * step
             buckets[min(end, until)] = v
         pts = [[t, buckets[t]] for t in sorted(buckets)]
     return pts[-max_points:], len(pts) > max_points
@@ -69,15 +82,14 @@ def segments(rows, since, until, limit, before=None):
     return out
 
 
-def feeds(fed, portions, since, until, before=None, limit=900.0):
+def feeds(fed, portions, since, until, before=None):
     """The feeder's feeds in ``since..until``: ``[[last_fed_at, portions|None]]``, oldest first.
 
-    ``fed``: observations ``(t, last_fed_at)``; each new ``last_fed_at`` (to the second) is one feed, first
-    reported at ``t``. ``before``: the ``last_fed_at`` known before the range (not a new feed).
-    ``portions``: observations ``(t, last_fed_portions)``. A feed's portions are the ones reported with it
-    (the same ``t``), else the first reported within :data:`PORTIONS_WITHIN` after it, else the value held
-    at ``t`` (the store records an unchanged value only every heartbeat, so a feed of the same size as the
-    last one has no row of its own) when it is within ``limit``; otherwise unknown.
+    ``fed``: observations ``(t, last_fed_at)``, oldest first; each new ``last_fed_at`` (to the second) is one
+    feed, first reported at ``t``. ``before``: the ``last_fed_at`` known before the range (not a new feed).
+    ``portions``: observations ``(t, last_fed_portions)``, oldest first. A feed's portions are the ones
+    reported with it (the same ``t``), else the first reported within :data:`PORTIONS_WITHIN` after it;
+    otherwise unknown (plan §2.2), never an earlier feed's. One linear merge of the two streams.
     Days are the app's to bucket, in the site time zone the view gives (by ``last_fed_at``)."""
     seen = set()
     if before is not None and _num(before) is not None:
@@ -92,23 +104,26 @@ def feeds(fed, portions, since, until, before=None, limit=900.0):
             continue
         seen.add(sec)
         if since <= at <= until:
-            first.append((sec, t))
-    portions = sorted((t, _num(v)) for t, v in portions if _num(v) is not None)
-    out = []
-    for sec, t in sorted(first):
-        out.append([sec, _portions_for(portions, t, limit)])
+            first.append((t, sec))
+    first.sort()
+    known = [(t, v) for t, v in portions if _num(v) is not None]
+    known.sort(key=lambda p: p[0])
+    out, i, n = [], 0, len(known)
+    for t, sec in first:
+        while i < n and known[i][0] < t:
+            i += 1
+        j, same = i, None
+        while j < n and known[j][0] == t:
+            same, j = known[j][1], j + 1
+        if same is not None:
+            value = same
+        elif j < n and known[j][0] <= t + PORTIONS_WITHIN:
+            value = known[j][1]
+        else:
+            value = None
+        out.append([sec, value])
+    out.sort(key=lambda f: f[0])
     return out
-
-
-def _portions_for(portions, t, limit):
-    same = [v for pt, v in portions if pt == t]
-    if same:
-        return same[-1]
-    later = [v for pt, v in portions if t < pt <= t + PORTIONS_WITHIN]
-    if later:
-        return later[0]
-    held = [(pt, v) for pt, v in portions if t - limit <= pt < t]
-    return held[-1][1] if held else None
 
 
 def _num(v):
