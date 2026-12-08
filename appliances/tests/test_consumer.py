@@ -23,7 +23,7 @@ from broker.tests.base import auth, make_install, manifest, reset_broker
 from hub import guest_access
 from hub_settings.models import GuestShares
 
-from .base import TYPE, appliance
+from .base import TYPE, appliance, limiter_on_clock
 from .test_control import ControlBase, approve
 
 CONTROL = "appliances.control:water_heater/1"
@@ -1143,6 +1143,7 @@ class RpcTests(ConsumerBase):
         self.assertIn("appliances.command", rpc.AUDITED)
 
     def test_over_the_limit_is_rate_limited_with_retry_after(self):
+        limiter_on_clock(self, lambda: 1000.0)  # frozen: a slow runner must not refill the burst mid-loop
         for _ in range(10):
             self.call("state", {"key": "heater"})
         status, err = self.error("state", {"key": "heater"})

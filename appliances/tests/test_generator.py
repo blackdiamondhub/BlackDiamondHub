@@ -22,7 +22,7 @@ from appliances.models import LIVE_STATES, RESOLVED, ApplianceProposal, CurrentV
 from broker.models import AuditEntry
 from broker.tests.base import auth, make_install, manifest, reset_broker
 
-from .base import signal
+from .base import limiter_on_clock, signal
 
 GENERATOR = "generator/1"
 EXT_ID = "generac.generator/1"
@@ -63,6 +63,11 @@ class GeneratorBase(TestCase):
     def setUp(self):
         reset_broker()
         self.addCleanup(reset_broker)
+        # The clock the rules run on, and the broker's rate limiter too (production budgets): a 48 h replay
+        # is 48 h to the limiter, however fast the machine runs it.
+        self.t0 = timezone.now().timestamp() + 60
+        self.clock = self.t0
+        limiter_on_clock(self, lambda: self.clock)
         self.install = make_install("generac", manifest=generac_manifest())
         registry.record("generac", "", self.install.manifest)
         self.admin = get_user_model().objects.create_user("stefan", is_staff=True)
@@ -72,10 +77,8 @@ class GeneratorBase(TestCase):
         proposal = ApplianceProposal.objects.get(local_id="100001")
         self.gen = connector_ops.connect(proposal.pk, self.admin)
         self.key = self.gen.key
-        # The clock the rules run on. The evaluation each report or signal triggers (apply → rules.evaluate,
-        # which reads the real time) runs at that clock too, as it would on the hub at that moment.
-        self.t0 = timezone.now().timestamp() + 60
-        self.clock = self.t0
+        # The evaluation each report or signal triggers (apply → rules.evaluate, which reads the real time)
+        # runs at that clock too, as it would on the hub at that moment.
         real = rules.evaluate
         self._evaluate = real
         patcher = mock.patch.object(rules, "evaluate",
@@ -186,6 +189,30 @@ class ContractVerdictTests(GeneratorBase):
 
 class FreshnessTimelineTests(GeneratorBase):
     """Push freshness (rules.PUSH_FRESHNESS, 600 s) against the connector's polling timelines [R4]."""
+
+    def test_the_replay_runs_the_real_limiter_on_the_fake_clock(self):
+        """Guard for every timeline here: the broker limiter is live, at production budgets, on self.clock.
+
+        So no timeline can pass or fail with CPU speed: a 429 here means the connector's cadence would
+        really be throttled on a hub.
+        """
+        from broker import ratelimit
+
+        self.assertEqual(ratelimit.DEFAULT, (20.0, 60.0))  # production budgets, not loosened
+        self.assertNotIn("appliances.report", ratelimit.SLOW)
+        self.assertNotIn("allow", vars(ratelimit.limiter))  # not stubbed out
+        self.clock = self.t0 + 1000
+        self.assertEqual(ratelimit.time.monotonic(), self.clock)
+        ratelimit.limiter.reset()
+        burst = int(ratelimit.DEFAULT[1])
+        for _ in range(burst):  # all at one fake instant: however long they take for real, no refill
+            self.assertEqual(self.call("appliances.report", {"key": self.key, "values": {"online": True},
+                                                              "observed_at": self.clock}).status_code, 200)
+        resp = self.call("appliances.report", {"key": self.key, "values": {"online": True}, "observed_at": self.clock})
+        self.assertEqual((resp.status_code, resp.json()["error"]["code"]), (429, "rate_limited"))
+        self.assertEqual(resp.json()["error"]["retry_after"], round(1 / ratelimit.DEFAULT[0], 3))
+        self.clock += 1  # the fake clock, not the real one, refills the bucket
+        self.report(self.clock, {"online": True})
 
     def test_healthy_polling_with_a_daily_check_in_is_never_stale(self):
         # The generator checks in with the vendor once a day (lastSeen); the connector reports every 5 min.
