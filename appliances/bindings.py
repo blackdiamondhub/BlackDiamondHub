@@ -114,7 +114,10 @@ def _tickets(*extra):
     from django.db.models.functions import Coalesce
 
     version = Mapping.objects.filter(appliance=OuterRef("appliance_id")).values("version")[:1]
-    return (Binding.objects.filter(until__isnull=True, appliance__remove_requested_at__isnull=True)
+    # Only appliances an admin connected (M5): one the previous image inserted (approved_at NULL) is
+    # fenced like one with no connector until an admin connects it.
+    return (Binding.objects.filter(until__isnull=True, appliance__remove_requested_at__isnull=True,
+                                   appliance__approved_at__isnull=False)
             .annotate(v=Coalesce(Subquery(version, output_field=IntegerField()), Value(0)))
             .values_list("appliance_id", "pk", "install_id", "v", "install__runtime", "install__enabled",
                          "install__manifest_image", "install__admitted_image", *extra))
@@ -310,16 +313,21 @@ def serves(install, type_id):
     so) with a verified manifest listing the type, running an admitted image."""
     if install is None or not install.enabled or not verified(install):
         return False
-    if (install.manifest or {}).get("kind") != "connector" or type_id not in types(install):
+    from broker.remote import is_connector
+
+    if not is_connector(install.manifest) or type_id not in types(install):
         return False
     return admitted(install)
 
 
 def candidates(appliance):
     """Installed, enabled connectors with a verified manifest that read ``appliance``'s type, except the
-    one reading it now."""
+    one reading it now. None for an appliance a connector found by itself (``local_id``): it can't be
+    moved to another connector (:func:`bind` refuses ``registered``)."""
     from broker.models import AppInstall
 
+    if appliance.local_id:
+        return []
     current = Binding.objects.filter(appliance=appliance, until__isnull=True).values_list("install_id", flat=True).first()
     out = [i for i in AppInstall.objects.filter(enabled=True).order_by("app_id")
            if i.pk != current and serves(i, appliance.type)]
@@ -521,14 +529,15 @@ def check_key(key):
         raise KeyTaken("Another appliance has this id.")
 
 
-def create_appliance(key, install, type_id, name, by=None):
+def create_appliance(key, install, type_id, name, by=None, *, local_id="", identity=None):
     """A new appliance read by ``install``, in one transaction under the app's lease (an uninstall of
-    it can't run meanwhile). Raises :class:`KeyTaken`, :class:`BindError` or ``leases.Busy``."""
+    it can't run meanwhile). ``local_id``: the connector's own id for it, when it registered it
+    (``appliances.register``; the admin's Connect). Raises :class:`KeyTaken`, :class:`BindError` or
+    ``leases.Busy``."""
     from broker import leases
     from broker.models import AppInstall
 
     from . import rules
-    from .control import epoch
 
     with leases.held(install.app_id, "add"):
         # Checked again under the lease (an update or an uninstall of it can't run meanwhile): the form
@@ -546,17 +555,49 @@ def create_appliance(key, install, type_id, name, by=None):
                     fresh.manifest_image, fresh.install_attempt, fresh.enabled):
                 raise BindError("not_a_connector")
             check_key(key)
-            appliance = Appliance.objects.create(key=key, type=type_id, name=name, legacy_install=install)
-            _new_binding(appliance, install, Binding.ADDED, by, timezone.now())
-            epoch.ensure(appliance.pk)  # its S15 epoch row, in the same transaction
+            appliance = create_locked(key, install, type_id, name, by=by, local_id=local_id, identity=identity)
     return appliance
 
 
+def create_locked(key, install, type_id, name, by=None, *, local_id="", identity=None):
+    """The insert itself, for a caller that already holds the app's lease, ``rules._lock`` and the
+    install's row lock inside a transaction and has checked ``serves`` there (``create_appliance``, the
+    admin's Connect). Raises :class:`KeyTaken`."""
+    from .control import epoch
+
+    check_key(key)
+    appliance = Appliance.objects.create(key=key, type=type_id, name=name, legacy_install=install,
+                                         source_app=install.app_id if local_id else "",
+                                         local_id=local_id or "", identity=dict(identity or {}),
+                                         approved_at=timezone.now())
+    _new_binding(appliance, install, Binding.ADDED, by, timezone.now())
+    epoch.ensure(appliance.pk)  # its S15 epoch row, in the same transaction
+    return appliance
+
+
+def contract_for(install, type_id):
+    """The contract an appliance of ``type_id`` is bound with under ``install``: the extension of that base
+    its manifest lists (``petkit.feeder/1``), else the base type itself."""
+    from bdh_sdk.appliance_contracts import is_extension_id
+
+    for t in types(install):
+        if t != type_id and is_extension_id(t):
+            ext = next((e.get("contract") for e in (install.manifest or {}).get("extensions") or ()
+                        if isinstance(e, dict) and isinstance(e.get("contract"), dict)
+                        and e["contract"].get("id") == t), None)
+            if ext is not None and ext.get("extends") == type_id:
+                return t
+    return type_id
+
+
 def _new_binding(appliance, install, approval, by, now, spec=None, image=None):
+    sources = _sources(appliance)
+    if appliance.local_id:  # registered by its connector (M5): read and commanded through it
+        sources = {"primary": "connector", "fallback": None, "commands": "connector"}
     b = Binding.objects.create(
         appliance=appliance, install=install, app_id=install.app_id, publisher=trusted_publisher(install),
-        image=(install.manifest_image or "") if image is None else image, contract=appliance.type,
-        sources=_sources(appliance),
+        image=(install.manifest_image or "") if image is None else image,
+        contract=contract_for(install, appliance.type), sources=sources,
         spec_digest=spec_digest(spec) if spec is not None else _mapping_digest(appliance),
         since=now, approval=approval, approved_by=by if getattr(by, "pk", None) else None)
     Appliance.objects.filter(pk=appliance.pk).update(legacy_install=install)
@@ -700,6 +741,8 @@ def bind(appliance_key, app_id, *, by, token, approval=Binding.ADMIN, fetch=None
         target = AppInstall.objects.filter(app_id=app_id).first()
         if target is None:
             raise BindError("gone_install")
+        if Appliance.objects.filter(key=appliance_key).exclude(local_id="").exists():
+            raise BindError("registered")  # early, before asking the connector; again under the locks
         served = []
         spec, image = pinned_spec(target, fetch, served=served)
         # Strict: a connect starts reading under another connector and mapping, so no writer may race it;
@@ -718,6 +761,10 @@ def bind(appliance_key, app_id, *, by, token, approval=Binding.ADMIN, fetch=None
                 raise BindError("gone_install")
             if appliance.remove_requested_at is not None:
                 raise BindError("removing")
+            if appliance.local_id:
+                # Found by its connector: it stays with that app (its local id is that app's). Another
+                # connector takes it over only by its own proposal and Connect, never by a move.
+                raise BindError("registered")
             if not serves(install, appliance.type):
                 raise BindError("not_a_connector")
             if (install.manifest_image or "") != image or not live(install, image):
@@ -915,6 +962,31 @@ def admitted_now(install):
     return None
 
 
+def fence(install):
+    """Why the hub can't talk to connector ``install`` now, as a command reason, or None when it can: the
+    connector fence. It never changes what an appliance's contract allows (``registry.last_admitted`` is
+    the same in every install state); it only says the connector can't push, register or execute, so a
+    command to its appliances is refused with this reason instead of being sent.
+
+    ``no_connector`` (no install), ``not_bound`` (disabled), ``not_admitted`` (a container whose manifest
+    isn't verified against the image admission named, e.g. a held rebuild), ``not_ready`` (the supervisor
+    doesn't run the admitted build now: stopped, failed, mid-update, or no supervisor)."""
+    from broker.models import AppInstall
+
+    if install is None:
+        return "no_connector"
+    row = AppInstall.objects.filter(pk=getattr(install, "pk", install)).first()
+    if row is None:
+        return "no_connector"
+    if not row.enabled:
+        return "not_bound"
+    if row.is_container and not admitted_build(row):
+        return "not_admitted"
+    if admitted_now(row) is None:
+        return "not_ready"
+    return None
+
+
 def admitted(install):
     """Whether the hub may talk to ``install`` for appliances now (:func:`admitted_now`)."""
     return admitted_now(install) is not None
@@ -1030,7 +1102,7 @@ def admit_running(install):
     from broker.models import AdmittedBuild, AppInstall, AuditEntry
     from broker.services import _same_build
 
-    from . import rules
+    from . import registry, rules
 
     with leases.held(install.app_id, "admit"):
         row = AppInstall.objects.filter(pk=install.pk).first()
@@ -1077,6 +1149,19 @@ def admit_running(install):
             fields, ended = [], []
             admitting = not _same_build(locked.admitted_image, image)
             if admitting:
+                # Its contracts are bound to this build (M5 plan §12.6): an extension not approved for
+                # (this image digest, its schema digest) holds the image, so it gets no ticket and no
+                # dispatch until an admin approves it.
+                verdict = registry.admission(row.app_id, image, locked.manifest, new)
+                if not verdict.ok:
+                    log.warning("%s: image %s held: %s", row.app_id, image[-19:], verdict.reason)
+                    detail = f"{image[-19:]}: {verdict.reason}"[:300]
+                    last_denial = (AuditEntry.objects.filter(app_id=row.app_id, op="apps.admit")
+                                   .order_by("-pk").values_list("allowed", "detail").first())
+                    if last_denial != (False, detail):
+                        AuditEntry.record(row.app_id, "apps.admit", False, detail)
+                    return HELD
+                registry.record(row.app_id, image, locked.manifest, new)
                 old = locked.publisher or ""
                 ended = unbind_all(locked, Binding.PUBLISHER_CHANGED) if _publisher_changed(old, new) else []
                 locked.publisher, locked.admitted_image = new or "", image

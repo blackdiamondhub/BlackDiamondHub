@@ -78,6 +78,31 @@ def _refuse(cmd_id, reason, now=None):
 
 # -- accept ----------------------------------------------------------------------------------------------
 
+def _descriptor(contract, raw):
+    """The appliance's stored descriptor checked against ``contract`` (``ap.describe``), or None when it
+    has none. One that no longer fits its contract refuses every command (``invalid_value``): fail closed."""
+    if not raw:
+        return None
+    try:
+        return contracts.check_descriptor(contract, raw)
+    except ValueError:
+        raise contracts.CommandError("invalid_value", "its descriptor doesn't fit its contract") from None
+
+
+def value_reason(contract, control, value, descriptor):
+    """Why ``value`` can't be sent for ``control`` now, given the appliance's stored ``descriptor`` (the
+    dynamic values and narrowed ranges its connector reported), or "". Every stage that may lead to a
+    write checks this under the appliance's lock: accept, the claim, the final check, the connector's
+    preflight."""
+    if contract is None:
+        return "unknown_control"
+    try:
+        contracts.check_command(contract, control, value, _descriptor(contract, descriptor))
+    except contracts.CommandError as exc:
+        return exc.reason
+    return ""
+
+
 class _Reused:
     """A request id reused for another payload: refused, nothing stored."""
 
@@ -121,7 +146,9 @@ def accept(appliance, control, value, *, user=None, principal_class=ADMIN, via="
     try:
         if contract is None:
             raise contracts.CommandError("unknown_control", "no contract")
-        value = contracts.check_command(contract, control, value)
+        descriptor = _descriptor(contract, Appliance.objects.filter(pk=appliance.pk)
+                                 .values_list("descriptor", flat=True).first())
+        value = contracts.check_command(contract, control, value, descriptor)
     except contracts.CommandError as exc:
         pre = exc.reason
     if force and principal_class != ADMIN:
@@ -161,8 +188,18 @@ def _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadli
                    correlation_id, override_how, now, gate=None):
     if gate is not None:
         gate.before(appliance)
-    if _lock_appliance(appliance.pk) is None:
+    locked = _lock_appliance(appliance.pk)
+    if locked is None:
         raise Appliance.DoesNotExist(appliance.pk)
+    # r2 (a): the contract again, under the appliance's lock, the same fence as the binding generation and
+    # auth epoch captured below. Admission (bindings.lock_identity) and every rebind lock the appliance and
+    # bump its epoch, so the contract read here is the one that generation and epoch were current with;
+    # the one read before the lock may be another build's.
+    contract = contract_of(locked)
+    ctl = contract.controls.get(control) if contract is not None else None
+    if not pre:
+        # Again under the lock: the contract and the descriptor may have changed since accept read them.
+        pre = value_reason(contract, control, value, locked.descriptor) or None
     now = now or timezone.now()
     if scope and request_id:
         req = CommandRequest.objects.filter(scope=scope, request_id=request_id).select_related("command").first()
@@ -255,9 +292,24 @@ def _fresh(cmd_id):
 def _checks(cmd, ctl, contract, t, served, role, transport, now, exclude=None):
     from .. import bindings
 
+    # The contract, read here under the appliance's lock the caller holds (r2 (a)), never the one the
+    # caller read before it: one that another build's admission or a rebind changed since the command was
+    # accepted (or since dispatch read it) is never the one checked. ``ctl``/``contract`` passed in are
+    # ignored for every check.
+    row = Appliance.objects.filter(pk=cmd.appliance_id).only("pk", "type", "descriptor").first()
+    contract = contract_of(row) if row is not None else None
+    ctl = contract.controls.get(cmd.control) if contract is not None else None
     reasons = policy.failures(cmd, ctl, transport=transport.name, role=role, now=now)
+    if contract is None or contract.id != cmd.contract:
+        reasons.append("authority_changed")
     if not bindings.still(t) or not bindings.served_ok(t.binding, served):
         reasons.append("connector_changed")
+    # The value against the appliance's latest descriptor: a range the connector narrowed after the
+    # command was accepted refuses it here, before any write.
+    descriptor = row.descriptor if row is not None else None
+    why = value_reason(contract, cmd.control, cmd.value, descriptor)
+    if why:
+        reasons.append(why)
     ok, _until = rate.caps(cmd.appliance_id, cmd.control, ctl, contract, now, exclude=exclude)
     if not ok:
         reasons.append("cap_reached")
@@ -289,7 +341,9 @@ def dispatch(command_id, transport=None):
             raise NotSent("no_connector")
         t = bindings.capture(install, appliance.key)
         if t is None:
-            raise NotSent("connector_changed")
+            # The connector fence (disabled, held, stopped, failed, mid-update) reports why; a connector
+            # that is running and admitted yet gave no ticket changed under us.
+            raise NotSent(bindings.fence(install) or "connector_changed")
         mapping = Mapping.objects.filter(appliance_id=appliance.pk).first()
         spec = ap.MappingSpec.from_dict(mapping.spec)
         snapshot = transport.snapshot(appliance.pk, t)

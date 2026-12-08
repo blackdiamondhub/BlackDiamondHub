@@ -747,13 +747,9 @@ class AuditTests(TestCase):
         self.assertEqual(details, [str(i) for i in range(70, 120)])
 
 
-# Ops bdh_sdk.testing.PERMISSION_RULES knows that this hub doesn't serve yet: the SDK ships first.
-SDK_AHEAD_OPS = {
-    "appliances.register": "connector-side op (seam S4): the M5 hub PR serves it",
-    "appliances.mine": "connector-side op (seam S4): the M5 hub PR serves it",
-    "appliances.describe": "connector-side op (seam S4): the M5 hub PR serves it",
-    "appliances.preflight": "the pre-write check and write permit (seam S4, S15.4): the M5 hub PR serves it",
-}
+# Ops bdh_sdk.testing.PERMISSION_RULES knows that this hub doesn't serve yet: the SDK ships first (none now:
+# the M5 connector ops are served).
+SDK_AHEAD_OPS = {}
 # Ops this hub serves that the SDK fake leaves out on purpose (none: ha.ws_commands, which reached all
 # of Home Assistant, is no longer an app op).
 HUB_ONLY_OPS = {}

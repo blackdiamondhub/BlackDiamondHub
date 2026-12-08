@@ -96,8 +96,8 @@ def caps(appliance_pk, control, ctl, contract, now, exclude=None):
                       per_control, now, exclude)
         if not ok:
             until.append(at)
-    per_appliance = (getattr(contract, "rate", None) or {}).get("appliance_cap")
-    if per_appliance:
+    rate = getattr(contract, "rate", None) or {}
+    for per_appliance in rate.get("appliance_caps") or ([rate["appliance_cap"]] if rate.get("appliance_cap") else []):
         ok, at = _cap(CommandAttempt.objects.filter(command__appliance_id=appliance_pk), per_appliance, now, exclude)
         if not ok:
             until.append(at)

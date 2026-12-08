@@ -166,7 +166,9 @@ def hub_builds(install):
     with one build, so every build change is the hub's (minted first, then asked for by digest) and the
     supervisor never swaps its build by itself. Every connector, bound or not yet: a binding made between
     a nightly swap's check and the swap must not find a build the hub never minted for."""
-    return ((install.manifest or {}).get("kind") == "connector"
+    from .remote import is_connector
+
+    return (is_connector(install.manifest)
             or grants.APPLIANCES_REPORT in (install.requested_permissions or ()))
 
 
@@ -2026,6 +2028,9 @@ def finish_local_uninstall(record):
         bindings.unbind_all(record, bindings.Binding.UNINSTALL)
         guest_access.on_uninstall(record.app_id)
         bindings.release(record)
+        from appliances import connector_ops
+
+        connector_ops.forget_install(record)  # its proposals; its Ignored list stays for a reinstall
         record.delete()  # its credential generations stay issued: a reinstall draws a new one
 
 

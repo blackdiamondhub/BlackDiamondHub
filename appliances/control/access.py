@@ -141,7 +141,10 @@ def visible(install, op, appliance, *, shares=None, control=None):
     """Whether ``install`` may ``op`` (read, history, control) ``appliance``, the guest cap applied."""
     ok = granted(perms(install), op, appliance, control)
     if not ok and op in (READ, CONTROL):
-        ok = connector_of(appliance.pk)[0] == install.pk
+        # Its own connector, implicitly: only once an admin connected it (a row an older hub image added
+        # during a rollback has approved_at NULL and gets no implicit grant until Connect).
+        ok = (connector_of(appliance.pk)[0] == install.pk
+              and Appliance.objects.filter(pk=appliance.pk, approved_at__isnull=False).exists())
     if not ok:
         return False
     shares = shared_list() if shares is None else shares

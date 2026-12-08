@@ -15,7 +15,7 @@ from .common import ADMIN, GUEST, INHUB, command_roles, spec_digest
 ORDER = (
     "authority_changed", "bad_ticket", "not_granted", "not_shared", "guest_not_allowed", "needs_screen",
     "control_not_approved", "writes_disabled", "local_override", "connector_changed", "no_connector",
-    "not_admitted", "source_unavailable", "not_ready", "invalid_translation", "deadline", "cap_reached",
+        "not_bound", "not_admitted", "source_unavailable", "not_ready", "invalid_translation", "deadline", "cap_reached",
     "handoff_timeout",
 )
 _RANK = {r: i for i, r in enumerate(ORDER)}
@@ -190,6 +190,11 @@ def failures(cmd, ctl, *, transport=INHUB, role=None, captured=True, now=None):
         install = AppInstall.objects.filter(pk=binding.install_id).first()
         # The target connector runs the build admitted for it (its publisher isn't checked: the admin's
         # control approval and the caller's grant are the gates, r2 ruling).
+        # The connector fence, from rows (the supervisor is asked at dispatch, ``bindings.fence``): a
+        # disabled connector can't execute. Authority itself (the contract, every cap) never depends on
+        # this: a disabled connector's appliances keep their last admitted contract.
+        if install is not None and not install.enabled:
+            out.append("not_bound")
         if not admitted_build(install):
             out.append("not_admitted")
         if approval_state(cmd.appliance_id, binding.pk, mapping) != "ok":

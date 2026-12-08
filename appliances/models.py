@@ -2,6 +2,7 @@
 from django.conf import settings
 from django.db import models
 from django.db.models import Q
+from django.utils import timezone
 
 from broker.models import LockFirstDelete, LockFirstQuerySet
 
@@ -56,11 +57,23 @@ class Appliance(LockFirstDelete):
     # (a blank edit hides the field). See appliances.identity.
     identity = models.JSONField(default=dict, blank=True)
     identity_staff = models.JSONField(default=dict, blank=True)
+    # M5 (appliances.register): the connector app that proposed it and its own id for it (never the key,
+    # which is the hub's). Blank for one an admin added by hand.
+    source_app = models.CharField(max_length=64, blank=True, default="", db_default="")
+    local_id = models.CharField(max_length=128, blank=True, default="", db_default="")
+    # When an admin connected it (M5). New rows get it from Python; a row the previous image inserts
+    # (which doesn't know the column) gets NULL from the database and is fenced until an admin connects
+    # it (fail closed: bindings._tickets).
+    approved_at = models.DateTimeField(null=True, blank=True, default=timezone.now)
+    # The connector's dynamic allowed sets (appliances.describe), checked against the contract.
+    descriptor = models.JSONField(null=True, blank=True)
 
     objects = ApplianceQuerySet.as_manager()
 
     class Meta:
         ordering = ["name", "key"]
+        constraints = [models.UniqueConstraint(fields=["source_app", "local_id"], condition=~Q(local_id=""),
+                                               name="appliance_local_id_once")]
 
     @classmethod
     def lock_children(cls, using, pks):
@@ -437,3 +450,76 @@ class ControlOverride(LockFirstDelete):
     class Meta:
         constraints = [models.UniqueConstraint(fields=["appliance", "control"], condition=Q(cleared_at__isnull=True),
                                                name="one_live_override")]
+
+# -- M5: the contract registry and proposals (appliances.registry, appliances.connector_ops) ---------------
+# New tables only, with no database FK to a table the previous image knows (rollback rule, plan §5).
+
+class ApplianceContract(models.Model):
+    """An extension contract (``petkit.feeder/1``) as the admitted image declared it: one row per id, the
+    schema in use. Base types aren't stored (they are the hub's SDK's)."""
+
+    id = models.CharField(max_length=48, primary_key=True)
+    minor = models.PositiveIntegerField(default=0)
+    extends = models.CharField(max_length=48)
+    owner_app_id = models.CharField(max_length=64)
+    schema = models.JSONField()
+    digest = models.CharField(max_length=64)
+    sensitivity = models.CharField(max_length=12, default="normal")
+    first_seen = models.DateTimeField()
+    updated = models.DateTimeField()
+
+
+class ContractApproval(models.Model):
+    """An extension schema approved for one verified image (plan §12.6): admission admits an image only
+    when each (image digest, schema digest) it declares has a row. Never deleted (a rollback to a build
+    approved before is admitted at once). ``approved_by_id`` None: approved automatically (nothing in it
+    widens anyone's authority)."""
+
+    app_id = models.CharField(max_length=64)
+    image_digest = models.CharField(max_length=300)
+    schema_digest = models.CharField(max_length=64)
+    contract_id = models.CharField(max_length=48)
+    schema = models.JSONField(default=dict)
+    approved_by_id = models.IntegerField(null=True, blank=True)
+    approved_at = models.DateTimeField()
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["image_digest", "schema_digest"],
+                                               name="contract_approval_once")]
+        indexes = [models.Index(fields=["contract_id", "schema_digest"], name="contract_approval_schema")]
+
+
+class ApplianceProposal(models.Model):
+    """An appliance a connector found (``appliances.register``), waiting for an admin to Connect or Ignore
+    it in Settings → Connectors. Not an appliance yet: no readings, incidents or commands. ``appliance_id``
+    names an existing appliance of the same (app, local id) that Connect binds again."""
+
+    app_id = models.CharField(max_length=64)
+    install_id = models.IntegerField()  # the install that proposed it (no DB FK: rollback rule)
+    publisher = models.CharField(max_length=100, blank=True)
+    local_id = models.CharField(max_length=128)
+    type = models.CharField(max_length=48)  # the base type
+    contract = models.CharField(max_length=48)  # the extension id, or the base type
+    name = models.CharField(max_length=80)
+    identity = models.JSONField(default=dict, blank=True)
+    appliance_id = models.BigIntegerField(null=True, blank=True)
+    created = models.DateTimeField()
+    updated = models.DateTimeField()
+
+    class Meta:
+        ordering = ["app_id", "name", "local_id"]
+        constraints = [models.UniqueConstraint(fields=["app_id", "local_id"], name="proposal_once")]
+        indexes = [models.Index(fields=["install_id"], name="proposal_install")]
+
+
+class IgnoredProposal(models.Model):
+    """An admin's Ignore: the app's (local id) is never proposed again. Kept across a reinstall. ``name``:
+    what it was called, for the Ignored list once its proposal is gone (an uninstall)."""
+
+    app_id = models.CharField(max_length=64)
+    local_id = models.CharField(max_length=128)
+    name = models.CharField(max_length=80, blank=True, default="")
+    ignored_at = models.DateTimeField()
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["app_id", "local_id"], name="ignored_proposal_once")]
