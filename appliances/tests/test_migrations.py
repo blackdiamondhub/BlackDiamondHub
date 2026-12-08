@@ -22,6 +22,15 @@ def _migrate(targets):
     return executor.loader.project_state(targets).apps
 
 
+def _migrate_latest():
+    """Every app at its leaf. The hub's own code (bindings, reconcile) reads the live models, which query
+    every column of every later migration, so it only runs here: as on a deploy, after the old image's
+    writes on the ``AFTER`` schema, the new image migrates to the latest before its code runs."""
+    executor = MigrationExecutor(connection)
+    executor.loader.build_graph()
+    executor.migrate(executor.loader.graph.leaf_nodes())
+
+
 class MigrationTests(TransactionTestCase):
     databases = {"default"}
 
@@ -154,6 +163,7 @@ class MigrationTests(TransactionTestCase):
             c.execute("SELECT publisher, admitted_image FROM broker_appinstall WHERE id = %s", [new_install])
             self.assertEqual(c.fetchone(), ("", ""))
 
+        _migrate_latest()
         from appliances import bindings
         from appliances.models import Appliance, Binding
 
@@ -168,6 +178,7 @@ class MigrationTests(TransactionTestCase):
     def test_an_appliance_with_no_connector_is_not_brought_back_by_the_old_column(self):
         econet, _ = self._seed()
         _migrate(AFTER)
+        _migrate_latest()
         from appliances import bindings
         from appliances.models import Appliance, Binding
 

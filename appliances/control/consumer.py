@@ -111,6 +111,20 @@ def state(install, payload):
     return {"appliances": [_view(a) for a in seen]}
 
 
+def view(install, payload):
+    """``appliances.view`` (M8 plan §2.2): :mod:`.view`. ``{key?, detail?, ticket?, vid?}``."""
+    from . import view as projection
+
+    key = _key(payload) if payload.get("key") is not None else None
+    want = payload.get("detail", False)
+    if not isinstance(want, bool):
+        raise _invalid("detail must be true or false")
+    who = projection.principal(install, payload, _gen(install))
+    if want and not who.detail:
+        raise _err("not_admitted", "detail needs an admin's read ticket")
+    return projection.project(install, who, key=key, with_detail=want)
+
+
 def history(install, payload):
     key = _key(payload)
     sensor = _shape(ap._name, "sensor id", payload.get("sensor"))

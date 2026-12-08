@@ -38,7 +38,7 @@ SECRET_OPS = frozenset({"secrets.get", "secrets.set", "secrets.delete"})
 
 class OpError(Exception):
     STATUS = {"forbidden": 403, "invalid": 400, "unknown_op": 404, "not_found": 404,
-              "rate_limited": 429, "too_large": 413, "bad_session": 400, "ha_error": 500,
+              "rate_limited": 429, "too_large": 413, "bad_ticket": 403, "not_admitted": 403, "bad_session": 400, "ha_error": 500,
               "announce_error": 500, "unavailable": 503, "error": 500}
 
     def __init__(self, code, message, reason=None, entity_name=None):
@@ -1264,6 +1264,7 @@ OPS = {
     "appliances.event": appliances_event,
     "appliances.signal": appliances_signal,
     "appliances.state": _consumer("state"),
+    "appliances.view": _consumer("view"),
     "appliances.history": _consumer("history"),
     "appliances.next_allowed": _consumer("next_allowed"),
     "appliances.open_commands": _consumer("open_commands"),

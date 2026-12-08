@@ -18,6 +18,8 @@ SLOW = {
     "tools.open": (1.0, 10.0),
     # The consumer appliance ops (M3 PR2, plan §6).
     "appliances.state": (2.0, 10.0),
+    # M8 (plan §2.2): the Appliances app's one projection.
+    "appliances.view": (2.0, 10.0),
     "appliances.history": (1.0, 5.0),
     "appliances.command": (0.5, 5.0),
     "appliances.next_allowed": (2.0, 10.0),

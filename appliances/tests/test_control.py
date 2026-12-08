@@ -943,7 +943,7 @@ class WordsTests(SimpleTestCase):
 
     def test_value_words(self):
         heater = mock.Mock(type=TYPE)
-        self.assertEqual(results.value_words(heater, "mode", "eco"), "Energy Saver")
+        self.assertEqual(results.value_words(heater, "mode", "eco"), "Eco")
         self.assertEqual(results.value_words(heater, "vacation", True), "Vacation On")
         with mock.patch("bdh_sdk.units.system", return_value="imperial"):
             self.assertEqual(results.value_words(heater, "setpoint", 48.88889), "120°F")

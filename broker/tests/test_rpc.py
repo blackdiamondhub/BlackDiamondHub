@@ -754,9 +754,11 @@ SDK_AHEAD_OPS = {
     "appliances.describe": "connector-side op (seam S4): the M5 hub PR serves it",
     "appliances.preflight": "the pre-write check and write permit (seam S4, S15.4): the M5 hub PR serves it",
 }
-# Ops this hub serves that the SDK fake leaves out on purpose (none: ha.ws_commands, which reached all
-# of Home Assistant, is no longer an app op).
-HUB_ONLY_OPS = {}
+# Ops this hub serves that the SDK fake leaves out (ha.ws_commands, which reached all of Home Assistant,
+# is no longer an app op).
+HUB_ONLY_OPS = {
+    "appliances.view": "M8a-1: the hub serves it first; the SDK's FakeBroker gains it with the app's SDK bump",
+}
 
 
 class GrantTests(TestCase):
