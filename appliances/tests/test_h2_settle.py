@@ -480,7 +480,8 @@ class NoteTests(SettleBase):
         moved = Extension(EXT_ID, "PetKit feeder", extends=FEEDER, owner="petkit", minor=1,
                           sensors={"petkit_light": SensorDef("bool"), "petkit_lamp": SensorDef("bool")},
                           controls={"petkit_light": ControlDef(type="bool", kind="state", label="Light", guest=True,
-                                                               observe={"sensor": "petkit_lamp", "equals": "value"}),
+                                                               observe={"sensor": "petkit_lamp", "equals": "value",
+                                                                        "within": 60}),
                                     "petkit_reset": RESET})
         self.assertTrue(registry.additive(SETTLE_EXT, moved))
         got = settle_notes.changes(registry._effective(SETTLE_EXT), registry._effective(moved))
