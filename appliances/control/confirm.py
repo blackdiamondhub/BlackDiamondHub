@@ -23,6 +23,7 @@ import types
 import uuid
 from datetime import timedelta
 
+from django.db import transaction
 from django.http import JsonResponse
 from django.urls import reverse
 from django.utils import timezone
@@ -102,8 +103,7 @@ def prepare(request):
     from broker.models import AppInstall
     from hub import guest_access
 
-    from ..models import Appliance, Confirmation
-    from . import epoch
+    from ..models import Appliance
 
     guard, refusal = _guard(request)
     if refusal is not None:
@@ -124,33 +124,61 @@ def prepare(request):
     if (appliance is None or not access.visible(install, access.CONTROL, appliance, shares=shares, control=control)
             or (not who.admin and not access.guest_target(appliance, shares))):
         return _no("not_granted", 403)
-    contract = _contract(appliance)
+    with transaction.atomic():
+        snap = _snapshot(appliance.pk, control, value)
+        if isinstance(snap, str):
+            return _no(snap, _REFUSALS[snap])
+        appliance, contract, ctl, value, gen, ep, authority = snap
+        if not who.admin and not ctl.guest:
+            return _no("guest_not_allowed", 403, message=results.reason_line("guest_not_allowed", "appliance"))
+        if not ticket_views.limiter.allow(f"session:{sk}", OP):
+            return _no("rate_limited", 429, retry_after=ticket_views.limiter.retry_after(f"session:{sk}", OP))
+        now = timezone.now()
+        conf = _create(sk, who, install, key, control, value, request_id, gen, ep, authority, now)
+    log.info("appliances: confirmation %s prepared for %s.%s", str(conf.id)[:8], key, control)
+    return _yes(id=str(conf.id), expires_in=int(TTL.total_seconds()), sheet=sheet(appliance, ctl, control, value),
+                redeem=reverse("confirm_redeem", args=[conf.id]), cancel=reverse("confirm_cancel", args=[conf.id]))
+
+
+#: ``prepare``'s refusals from the snapshot, with their HTTP status.
+_REFUSALS = {"not_granted": 403, "unknown_control": 404, "invalid_value": 400, "not_needed": 409}
+
+
+def _snapshot(appliance_pk, control, value):
+    """ONE snapshot, under the appliance's lock (review r1-2): the binding generation and auth epoch (the
+    epoch row ``FOR SHARE``), then the contract the sheet, the normalized value and the authority digest
+    all come from. A refusal code, or ``(appliance, contract, ctl, value, gen, epoch, authority)``."""
+    from . import epoch, pipeline
+    from .common import authority_digest
+
+    locked = pipeline._lock_appliance(appliance_pk)
+    if locked is None:
+        return "not_granted"
+    gen, ep = epoch.share(locked.pk)
+    if not epoch.usable((gen, ep)):
+        return "not_granted"
+    contract = _contract(locked)
     ctl = (contract.controls or {}).get(control) if contract is not None else None
     if ctl is None:
-        return _no("unknown_control", 404)
+        return "unknown_control"
     try:
         value = contracts.check_command(contract, control, value)
     except contracts.CommandError:
-        return _no("invalid_value", 400)
+        return "invalid_value"
     if ctl.confirm != "screen":
-        return _no("not_needed", 409)  # the app should use a page ticket
-    if not who.admin and not ctl.guest:
-        return _no("guest_not_allowed", 403, message=results.reason_line("guest_not_allowed", "appliance"))
-    if not ticket_views.limiter.allow(f"session:{sk}", OP):
-        return _no("rate_limited", 429, retry_after=ticket_views.limiter.retry_after(f"session:{sk}", OP))
-    gen, ep = epoch.current(appliance.pk)
-    if not epoch.usable((gen, ep)):
-        return _no("not_granted", 403)
-    now = timezone.now()
-    conf = Confirmation.objects.create(
+        return "not_needed"  # the app should use a page ticket
+    return locked, contract, ctl, value, gen, ep, authority_digest(contract)
+
+
+def _create(sk, who, install, key, control, value, request_id, gen, ep, authority, now):
+    from ..models import Confirmation
+
+    return Confirmation.objects.create(
         id=uuid.uuid4(), session_hash=_session_hash(sk), user_id=who.user_id if who.admin else None,
         principal_class=ADMIN if who.admin else GUEST, principal_ref=principals.seal(sk), install_id=install.pk,
         install_gen=install.generation, binding_gen=gen, auth_epoch=ep, appliance_key=key, control=control,
         value=value, value_digest=contracts.value_digest(key, control, value), request_id=request_id,
-        state=Confirmation.PENDING, expires=now + TTL, created=now)
-    log.info("appliances: confirmation %s prepared for %s.%s", str(conf.id)[:8], key, control)
-    return _yes(id=str(conf.id), expires_in=int(TTL.total_seconds()), sheet=sheet(appliance, ctl, control, value),
-                redeem=reverse("confirm_redeem", args=[conf.id]), cancel=reverse("confirm_cancel", args=[conf.id]))
+        state=Confirmation.PENDING, expires=now + TTL, created=now, authority=authority)
 
 
 class ScreenGate:
@@ -181,6 +209,7 @@ class ScreenGate:
         confirmation used with one conditional UPDATE. A reason returned is refused and not recorded."""
         from ..models import Confirmation
         from . import epoch
+        from .common import authority_digest
         from .consumer import _caller_ok, _shim
 
         conf = self.conf
@@ -200,6 +229,10 @@ class ScreenGate:
             return "not_granted"
         if contracts.value_digest(appliance.key, conf.control, value) != conf.value_digest:
             return "bad_ticket"
+        # The person confirmed a sheet read from one authority: only that exact authority may send it.
+        contract = _contract(appliance)
+        if not conf.authority or contract is None or authority_digest(contract) != conf.authority:
+            return "authority_changed"
         try:
             self.until = principals.hold(self.sk, conf.user_id, conf.principal_class, now)
         except principals.Gone:

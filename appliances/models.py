@@ -611,3 +611,6 @@ class Confirmation(models.Model):
     created = models.DateTimeField()
     used_at = models.DateTimeField(null=True, blank=True)
     command_id = models.UUIDField(null=True, blank=True)
+    #: The authority digest of the contract the sheet, the value and the epoch were read from (one snapshot,
+    #: under the appliance's lock). The redeem requires the effective contract to still have it.
+    authority = models.CharField(max_length=64, blank=True, default="")

@@ -99,6 +99,7 @@ class Migration(migrations.Migration):
                 ('created', models.DateTimeField()),
                 ('used_at', models.DateTimeField(blank=True, null=True)),
                 ('command_id', models.UUIDField(blank=True, null=True)),
+                ('authority', models.CharField(blank=True, default='', max_length=64)),
             ],
         ),
     ]
