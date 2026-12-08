@@ -377,9 +377,33 @@ def narrowed(old, new):
     return out
 
 
+def _with_old_observe(old, new):
+    """``new`` with each control ``old`` has carrying ``old``'s observe rule (so the SDK's additivity check
+    judges everything but the rule), or None when that can't be built. Each rule must still have a settle
+    class (``declared`` checks the real one)."""
+    raw = new.to_dict()
+    changed = False
+    for name, c in (old.controls or {}).items():
+        d = raw["controls"].get(name)
+        if d is not None and d.get("observe") != c.observe:
+            d["observe"] = None if c.observe is None else dict(c.observe)
+            changed = True
+    if not changed:
+        return new
+    try:
+        return contracts.Contract.from_dict(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 def additive(old, new):
     """The SDK's ``is_additive``, except that a narrowed numeric control range isn't refused (it goes to an
-    admin like a widening: :func:`authority_changes`). Everything else non-additive still needs a new id."""
+    admin like a widening: :func:`authority_changes`) and a changed ``observe`` rule isn't either (§13.5: how
+    a result is checked isn't authority; the change is shown on the card or as a Connectors note, and every
+    command keeps the rule frozen on it at accept). Everything else non-additive still needs a new id."""
+    new = _with_old_observe(old, new)
+    if new is None:
+        return False
     if contracts.is_additive(old, new):
         return True
     names = narrowed(old, new)

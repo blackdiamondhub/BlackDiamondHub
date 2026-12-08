@@ -57,7 +57,7 @@ class ClassifierTests(SimpleTestCase):
                 with self.subTest(cid, control=name):
                     self.assertIn(common.settle_class(ctl), (common.VALUE_MATCH, common.ATTEMPT_BOUND))
         lights = contracts.BASE["lights/1"].controls
-        self.assertEqual(common.settle_class(lights["on"]), common.VALUE_MATCH)
+        self.assertEqual(common.settle_class(lights["power"]), common.VALUE_MATCH)
         self.assertEqual(common.settle_class(contracts.BASE["pet_feeder/1"].controls["feed"]), common.ATTEMPT_BOUND)
 
     def test_the_real_effective_contracts(self):
@@ -65,7 +65,7 @@ class ClassifierTests(SimpleTestCase):
         PetKit's feed is B (a feed record), its schedule edit C."""
         g = registry._effective(contracts.Contract.from_dict(REAL["gemstone"]))
         got = {n: common.settle_class(c) for n, c in g.controls.items()}
-        self.assertEqual(got.pop("on"), common.VALUE_MATCH)
+        self.assertEqual(got.pop("power"), common.VALUE_MATCH)
         self.assertEqual(got.pop("brightness_pct"), common.VALUE_MATCH)
         self.assertTrue(got)
         self.assertEqual(set(got.values()), {common.NO_SENSOR}, got)
@@ -403,6 +403,14 @@ def _variant(light):
 
 
 class NoteTests(SettleBase):
+    def test_a_rule_only_change_is_admissible(self):
+        """§13.5: how a result is checked isn't authority, so a build may change it under the same id; any
+        other non-additive change still needs a new id."""
+        self.assertTrue(registry.additive(SETTLE_EXT, _variant(LIGHT_C)))
+        self.assertTrue(registry.additive(SETTLE_EXT, _variant(LIGHT_SLOW)))
+        retyped = ControlDef(type="int", kind="state", label="Light", min=0, max=1, observe=None)
+        self.assertFalse(registry.additive(SETTLE_EXT, _variant(retyped)))
+
     def test_changes_weaker_direction_first(self):
         before = registry._effective(SETTLE_EXT)
         both = Extension(EXT_ID, "PetKit feeder", extends=FEEDER, owner="petkit", minor=1,
@@ -446,6 +454,7 @@ class NoteTests(SettleBase):
         registry.approve("petkit", image, m, self.admin)
         registry.record("petkit", image, m)
         install.admitted_image = image
+        AppInstall.objects.filter(pk=install.pk).update(admitted_image=image)
         after = settle_notes.effective_by_binding(install)
         return settle_notes.record(install, before, after, "0.4.0", image, timezone.now())
 
