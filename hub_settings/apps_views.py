@@ -803,7 +803,93 @@ def manage(request, app_id):
                    changelog=_changelog(record, data),
                    sharing=_sharing(record), receives=_receives(record),
                    review=_review(record, data, row["version"]), done=_done(record, job, settings_url),
-                   talks=_talks_to(request, record))
+                   talks=_talks_to(request, record), types=_types(record, data))
+
+
+def _change_detail(contract, change):
+    """A line under an authority change saying what the control is: its label, and who may use it."""
+    name = change[len("new control "):] if change.startswith("new control ") else change.partition(":")[0]
+    c = contract.controls.get(name) if contract is not None else None
+    if c is None:
+        return ""
+    label = c.label or name.replace("_", " ").capitalize()
+    return f"{label} · {'guests can use it' if c.guest else 'not for guests'}"
+
+
+def _types(record, data):
+    """The "Appliance types it adds" card: the extensions the running build declares, and what of them
+    waits for an admin (the strings admission logs), or None when it declares none and nothing holds it.
+    A failure hides only the card."""
+    from appliances import bindings, registry
+    from bdh_sdk import appliance_contracts as ac
+
+    try:
+        hold = bindings.contract_hold(record, data)
+        publisher = hold.publisher if hold else record.publisher
+        try:
+            declared = registry.declared(record.app_id, record.manifest, publisher)
+        except registry.RegistryError:
+            declared = []
+        waiting = {cid: list(ch) for cid, ch in (hold.review if hold else ())}
+        items = []
+        for d in declared:
+            c = d.contract
+            base = ac.BASE.get(c.extends)
+            items.append({"id": c.id, "title": c.title, "base": base.title if base else c.extends,
+                          "changes": [{"text": ch, "detail": _change_detail(c, ch)} for ch in waiting.pop(c.id, ())]})
+        for cid, changes in waiting.items():  # one the new build drops (its appliances follow their base type)
+            old = registry.stored(cid)
+            base = ac.BASE.get(old.extends) if old is not None else None
+            items.append({"id": cid, "title": old.title if old is not None else cid,
+                          "base": base.title if base else "", "dropped": True,
+                          "changes": [{"text": ch, "detail": _change_detail(old, ch)} for ch in changes]})
+        if not items and not (hold and hold.refused):
+            return None
+        return {"items": items, "pending": bool(hold and hold.review), "refused": hold.refused if hold else "",
+                "token": bindings.hold_token(hold) if hold else "", "build": hold.image[-12:] if hold else ""}
+    except Exception:  # noqa: BLE001 - the rest of the page still works
+        log.exception("Appliance types card for %s", record.app_id)
+        return None
+
+
+def admin_post(view):
+    """POST only, admins only: a signed-in non-admin gets 403, a signed-out visitor the sign-in page."""
+    from functools import wraps
+
+    from django.contrib.auth.views import redirect_to_login
+    from django.http import HttpResponseForbidden
+
+    @wraps(view)
+    def wrapped(request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            return redirect_to_login(request.get_full_path())
+        if not (request.user.is_active and request.user.is_staff):
+            return HttpResponseForbidden("Admins only.")
+        return view(request, *args, **kwargs)
+
+    return require_POST(wrapped)
+
+
+@admin_post
+def manage_approve_types(request, app_id):
+    """Approve the appliance types holding the build an app runs (the Manage page's Approve)."""
+    from appliances import bindings
+
+    record = _record(app_id)
+    hold, outcome = bindings.approve_held(record, request.user, seen=request.POST.get("seen", ""))
+    name = _app_name(record)
+    if outcome == bindings.NOTHING:
+        messages.info(request, f"Nothing is waiting for approval for {name}.")
+    elif outcome == bindings.CHANGED:
+        messages.error(request, f"What {name} asks for changed since this page loaded. Check it again.")
+    elif outcome == bindings.REFUSED:
+        messages.error(request, f"This build of {name} can't be approved: {hold.refused}")
+    elif outcome in ("admitted", "unchanged", bindings.RETOKENED):
+        messages.success(request, f"Approved. {name} can use its appliances now.")
+    else:  # QUEUED, or HELD for a reason that isn't its types (the catalog can't vouch for the build yet)
+        messages.success(request, f"Approved. {name} can use its appliances once the hub has checked "
+                                  "this build; that happens on its own within a few minutes.")
+    return redirect(reverse("hub_settings_app_manage", args=[app_id]))  # the message shows above the card
 
 
 def _talks_to(request, record):

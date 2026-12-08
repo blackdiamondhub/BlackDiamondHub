@@ -45,3 +45,31 @@ class Command(BaseCommand):
         if grants.needs_ha(record.requested_permissions) and not ha.instances():
             self.stderr.write(f"Warning: {app_id} works through Home Assistant, which isn't set up "
                               "on this hub (Settings › Home Assistant).")
+        if approve:
+            self._approve_types(record, no_wait)
+
+    def _approve_types(self, record, no_wait):
+        """--approve is the admin's consent: it also approves the appliance types holding the build
+        (what Settings -> Apps -> <app> -> Manage would), and says what it approved."""
+        from appliances import bindings
+        from broker.models import AppInstall
+
+        row = AppInstall.objects.filter(app_id=record.app_id).first()
+        if row is None:
+            return
+        if no_wait or not row.manifest_current:
+            self.stdout.write("  appliance types: not checked yet (the build isn't verified); approve any "
+                              "on Settings › Apps › Manage, or run this again")
+            return
+        hold, outcome = bindings.approve_held(row, None, via="manage.py app_install --approve")
+        if outcome == bindings.NOTHING:
+            return
+        if outcome == bindings.REFUSED:
+            raise CommandError(f"{record.app_id}: build …{hold.image[-12:]} can't be approved: {hold.refused}")
+        if outcome == bindings.CHANGED:
+            raise CommandError(f"{record.app_id}: another build was verified meanwhile; run this again")
+        for cid, changes in hold.review:
+            self.stdout.write(f"  approved {cid} for build …{hold.image[-12:]}: {', '.join(changes)}")
+        state = {"admitted": "admitted", "unchanged": "admitted", bindings.RETOKENED: "admitted"}.get(
+            outcome, "approved; admitted once the hub has checked the build")
+        self.stdout.write(f"  appliance types: {state}")
