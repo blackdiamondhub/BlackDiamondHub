@@ -33,6 +33,8 @@ SLOW = {
     # M8 (plan §2.1): read and action tickets, per session.
     "tickets.read": (1.0, 5.0),
     "tickets.action": (1.0, 5.0),
+    # M8 (plan §2.10): one tile re-read per 10 s per app.
+    "status.refresh": (0.1, 1.0),
 }
 
 

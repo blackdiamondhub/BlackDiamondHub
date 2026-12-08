@@ -20,6 +20,10 @@ from django.db import migrations, models
 #     any appliance fence (r3 H1): a binding write (any path, bulk and raw included) holds its old and new
 #     connectors' fences shared; a connector install's change holds its own exclusively, then fences the
 #     appliances it reads. Connector fence, then appliance fence, everywhere.
+#   - a change a tile's status line depends on (an appliance's verdict; an incident opening, closing, changing
+#     severity, family, visibility or acknowledgement; Offline is an incident) is noted again as "!<key>"
+#     ("!" for the hub's own): the fold keeps those apart, in PendingChange.status_keys, and the flusher
+#     invalidates the recipients' tile status for the roles that can see the key (f2, plan §2.10).
 # The notes are written in READ COMMITTED only: a write inside a REPEATABLE READ snapshot (view.snapshot is
 # read-only) would make the commit-time bump a serialization failure, so it fails at once instead.
 
@@ -115,6 +119,46 @@ BEGIN
     END IF;
 END $$;
 
+-- A change a status line depends on (f2, plan §2.10): "!<key>", "!" for the hub's own incidents. Once per
+-- appliance per transaction, like its key.
+CREATE OR REPLACE FUNCTION appliances_feed_status(pk bigint) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE
+    k text;
+BEGIN
+    IF pk IS NULL THEN
+        PERFORM appliances_feed_note('!');
+    ELSIF NOT appliances_feed_seen('!#' || pk) THEN
+        SELECT key INTO k FROM appliances_appliance WHERE id = pk;
+        -- Gone already (a cascade): the appliance's own delete noted "*", which invalidates every role.
+        IF k IS NOT NULL THEN
+            PERFORM appliances_feed_note('!' || k);
+        END IF;
+    END IF;
+END $$;
+
+-- An incident: its appliance's key, and a status note when what a status line says can change.
+CREATE OR REPLACE FUNCTION appliances_feed_incident() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP <> 'INSERT' THEN
+        PERFORM appliances_feed_appliance(OLD.appliance_id);
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        PERFORM appliances_feed_appliance(NEW.appliance_id);
+    END IF;
+    IF TG_OP <> 'UPDATE' OR OLD.state IS DISTINCT FROM NEW.state OR OLD.severity IS DISTINCT FROM NEW.severity
+            OR OLD.family IS DISTINCT FROM NEW.family OR OLD.appliance_id IS DISTINCT FROM NEW.appliance_id
+            OR OLD.hidden IS DISTINCT FROM NEW.hidden
+            OR OLD.acknowledged_at IS DISTINCT FROM NEW.acknowledged_at THEN
+        IF TG_OP <> 'INSERT' THEN
+            PERFORM appliances_feed_status(OLD.appliance_id);
+        END IF;
+        IF TG_OP <> 'DELETE' THEN
+            PERFORM appliances_feed_status(NEW.appliance_id);
+        END IF;
+    END IF;
+    RETURN NULL;
+END $$;
+
 -- A command's attempt (the caps the view shows): its command's appliance.
 CREATE OR REPLACE FUNCTION appliances_feed_command_of(c uuid) RETURNS void LANGUAGE plpgsql AS $$
 DECLARE
@@ -182,6 +226,9 @@ BEGIN
             AND OLD.remove_requested_at IS NOT DISTINCT FROM NEW.remove_requested_at
             AND OLD.install_id IS NOT DISTINCT FROM NEW.install_id THEN
         PERFORM appliances_feed_note(NEW.key);
+        IF OLD.verdict IS DISTINCT FROM NEW.verdict THEN
+            PERFORM appliances_feed_status(NEW.id);
+        END IF;
     ELSE
         IF TG_OP <> 'INSERT' THEN
             PERFORM appliances_visibility_fence(OLD.id);
@@ -273,14 +320,17 @@ DECLARE
     n integer;
     every boolean;
     ks jsonb;
+    st jsonb;
     was bigint[];
     r bigint;
 BEGIN
     WITH gone AS (DELETE FROM appliances_feedtouch WHERE tx = txid_current() RETURNING key)
     SELECT count(*), coalesce(bool_or(key = '*'), false),
-           coalesce(jsonb_agg(DISTINCT key) FILTER (WHERE key <> '*' AND key NOT LIKE '@%'), '[]'::jsonb),
+           coalesce(jsonb_agg(DISTINCT key) FILTER (WHERE key <> '*' AND key NOT LIKE '@%'
+                                                      AND key NOT LIKE '!%'), '[]'::jsonb),
+           coalesce(jsonb_agg(DISTINCT substr(key, 2)) FILTER (WHERE key LIKE '!%'), '[]'::jsonb),
            coalesce(array_agg(substr(key, 2)::bigint) FILTER (WHERE key LIKE '@%'), '{}'::bigint[])
-      INTO n, every, ks, was FROM gone;
+      INTO n, every, ks, st, was FROM gone;
     PERFORM set_config('appliances.feed_seen', '', true);
     IF n = 0 THEN
         RETURN NULL;
@@ -293,8 +343,8 @@ BEGIN
      WHERE NOT EXISTS (SELECT 1 FROM broker_appinstall i WHERE i.id = p.install_id);
     -- Installs that may read appliances, or asked to (a revoked one learns "*" too), and any that could
     -- before this transaction.
-    INSERT INTO appliances_pendingchange AS p (install_id, keys, all_keys, rev, updated_at)
-        SELECT i.id, CASE WHEN every THEN '[]'::jsonb ELSE ks END, every, r, now()
+    INSERT INTO appliances_pendingchange AS p (install_id, keys, all_keys, status_keys, rev, updated_at)
+        SELECT i.id, CASE WHEN every THEN '[]'::jsonb ELSE ks END, every, st, r, now()
           FROM broker_appinstall i
          WHERE (i.enabled AND appliances_feed_wants(i.requested_permissions, i.granted_permissions))
             OR i.id = ANY (was)
@@ -304,6 +354,8 @@ BEGIN
             keys = CASE WHEN p.all_keys OR EXCLUDED.all_keys THEN '[]'::jsonb
                         ELSE (SELECT coalesce(jsonb_agg(DISTINCT e), '[]'::jsonb)
                                 FROM jsonb_array_elements_text(p.keys || EXCLUDED.keys) e) END,
+            status_keys = (SELECT coalesce(jsonb_agg(DISTINCT e), '[]'::jsonb)
+                             FROM jsonb_array_elements_text(p.status_keys || EXCLUDED.status_keys) e),
             rev = EXCLUDED.rev,
             updated_at = now();
     RETURN NULL;
@@ -315,7 +367,7 @@ TRIGGERS = [
     ("appliances_appliance", "appliances_feed_appliance_row"),
     ("appliances_currentvalue", "appliances_feed_keyed"),
     ("appliances_activesignal", "appliances_feed_keyed"),
-    ("appliances_incident", "appliances_feed_keyed"),
+    ("appliances_incident", "appliances_feed_incident"),
     ("appliances_delivery", "appliances_feed_delivery"),
     ("appliances_controlapproval", "appliances_feed_keyed"),
     ("appliances_command", "appliances_feed_keyed"),
@@ -357,7 +409,8 @@ def _remove(apps, schema_editor):
                    "appliances_feed_all()", "appliances_feed_install()", "appliances_feed_mapping()",
                    "appliances_feed_appliance_row()", "appliances_feed_delivery()",
                    "appliances_feed_delivery_of(bigint)", "appliances_feed_attempt()",
-                   "appliances_feed_command_of(uuid)", "appliances_feed_keyed()",
+                   "appliances_feed_command_of(uuid)", "appliances_feed_keyed()", "appliances_feed_incident()",
+                   "appliances_feed_status(bigint)",
                    "appliances_feed_appliance(bigint)", "appliances_feed_note(text)",
                    "appliances_feed_seen(text)", "appliances_feed_binding()",
                    "appliances_visibility_fence(bigint)", "appliances_connector_fence(bigint, boolean)"):
@@ -385,5 +438,8 @@ class Migration(migrations.Migration):
             ],
             options={"constraints": [models.UniqueConstraint(fields=("tx", "key"), name="feed_touch_once")]},
         ),
+        # f2 (plan §2.10): what a tile's status line depends on, kept apart from the hint's keys.
+        migrations.AddField(model_name="pendingchange", name="status_keys",
+                            field=models.JSONField(default=list, db_default=[])),
         migrations.RunPython(_install, _remove),
     ]

@@ -152,7 +152,7 @@ def _values(appliance, contract):
 
 
 def _connector(appliance, binding, mapping):
-    from broker.names import install_name
+    from broker.names import install_name, name_for
 
     from .. import bindings
 
@@ -160,7 +160,7 @@ def _connector(appliance, binding, mapping):
         ended = bindings.last(appliance)
         return {"state": "none", "since": _epoch(ended.until) if ended is not None and ended.until else None}
     install = binding.install
-    title = install_name(install) if install is not None else binding.app_id
+    title = install_name(install) if install is not None else name_for(binding.app_id)
     if mapping is not None and mapping.last_error:
         return {"state": "mapping_error", "title": title, "mapping_error": mapping.last_error}
     if mapping is not None and not mapping.approved:
@@ -370,7 +370,7 @@ def detail(appliance):
         kind = str(e.get("kind") or "")
         at = e.get("at")
         events.append({"at": at if isinstance(at, (int, float)) and not isinstance(at, bool) else None,
-                       "label": EVENT_LABELS.get(kind) or kind.replace("_", " ").capitalize() or "Event",
+                       "label": EVENT_LABELS.get(kind) or kind.replace("_", " ").capitalize() or "Event",  # id-ok: an event kind, not an app id
                        "text": ""})
     undelivered = Delivery.objects.filter(incident__appliance=appliance, status__in=[PENDING, FAILED]) \
         .exclude(last_error="").count()

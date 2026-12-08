@@ -17,6 +17,12 @@ its effective cap (the ticketless view; plan §2.2, live-hints ruling), and clea
   says too.
 
 Nothing left: nothing is sent. A hint is only a hint: the app re-reads through the broker, which decides.
+
+Tile status lines (f2, plan §2.10): a row's ``status_keys`` (a verdict or an incident changed) or ``"*"``
+invalidate the install's cached status (``hub.status.invalidate``: "Checking...") for the roles that can see
+the key, once per row revision, before anything is sent. An on-demand app the supervisor reports stopped gets
+no push (it re-reads everything when it starts, plan §3.2): its row is cleared unsent and, when its status
+may have changed, the hub asks for a wake (``broker.wake``: capped, rechecked, conditional).
 """
 import logging
 import threading
@@ -62,6 +68,10 @@ _lock = threading.Lock()
 _thread = None
 _inflight = set()
 _misses = {}
+#: install pk -> the row rev whose status keys were invalidated (once per rev, however many retries).
+_status_done = {}
+#: Seconds to wait for the supervisor's view of a possibly sleeping app.
+ASLEEP_DEADLINE = 1.0
 
 
 def settle():
@@ -146,6 +156,87 @@ def _data(fresh, row, shares):
     return {"rev": row["rev"], "keys": keys}
 
 
+def _status_modes(fresh, row):
+    """The roles whose tile status the row can change: None for every one, else a set (maybe empty). Only
+    a role that can see a key is invalidated (no guest "Checking..." for an appliance guests can't see)."""
+    from hub.plugins import ADMIN, GUEST
+
+    from .control import view
+
+    if row["all_keys"]:
+        return None
+    modes = set()
+    try:
+        for key in row.get("status_keys") or ():
+            if key == HUB:
+                modes.add(ADMIN)  # the hub's own incidents: admins only
+                continue
+            if ADMIN not in modes and view.viewable(fresh, view.Principal(view.ADMIN_P), key):
+                modes.add(ADMIN)
+            if GUEST not in modes and view.viewable(fresh, view.Principal(view.GUEST_P), key):
+                modes.add(GUEST)
+    except Exception:  # noqa: BLE001 - not certain: every role re-reads ("Checking..." is harmless)
+        log.exception("appliances: status roles for install %s", fresh.pk)
+        return None
+    return modes
+
+
+def invalidate_status(fresh, row):
+    """Invalidate ``fresh``'s tile status for what ``row`` changed, once per row revision. Returns whether
+    anything was invalidated."""
+    from hub import status
+
+    with _lock:
+        if _status_done.get(fresh.pk) == row["rev"]:
+            return False
+    modes = _status_modes(fresh, row)
+    if modes is not None and not modes:
+        touched = False
+    else:
+        touched = bool(status.invalidate([fresh.app_id], "appliances",
+                                         modes=None if modes is None else (None, *sorted(modes))))
+    with _lock:
+        _status_done[fresh.pk] = row["rev"]
+    return touched
+
+
+def _asleep(fresh):
+    """Whether ``fresh`` is an on-demand app the supervisor says is stopped (unknown: False)."""
+    from broker import lifecycle, remote, supervisor
+
+    if not remote.can_sleep(fresh) or lifecycle.known_running(fresh.app_id):
+        return False
+    try:
+        view = supervisor.running_view(fresh.app_id, deadline=time.monotonic() + ASLEEP_DEADLINE)
+    except Exception:  # noqa: BLE001 - unknown: deliver as usual
+        return False
+    return view is not None and view.get("running") is False
+
+
+def _before(install_pk):
+    """The status and sleep handling that needs no lock (module docstring). True when the row was cleared
+    for an app that sleeps."""
+    from broker import wake
+    from broker.models import AppInstall
+
+    from .models import PendingChange
+
+    row = PendingChange.objects.filter(install_id=install_pk).values(
+        "pk", "keys", "all_keys", "status_keys", "rev").first()
+    fresh = AppInstall.objects.filter(pk=install_pk).first()
+    if row is None or fresh is None or not fresh.enabled or not fresh.generation:
+        return False
+    changed = invalidate_status(fresh, row) or bool(row["all_keys"] or row["status_keys"])
+    if not _asleep(fresh):
+        return False
+    # Nothing to push to: it re-reads everything when it starts. Cleared at the rev seen, never a newer one.
+    with transaction.atomic():
+        PendingChange.objects.filter(pk=row["pk"], rev=row["rev"]).delete()
+    if changed:
+        wake.request(fresh, "appliances_changed")
+    return True
+
+
 def deliver(install_pk):
     """Send install ``install_pk``'s pending hint now, in this thread; True if the app took one.
 
@@ -174,6 +265,8 @@ def deliver(install_pk):
     from .control import access
     from .models import PendingChange
 
+    if _before(install_pk):
+        return False
     with transaction.atomic():
         shares = guest_access.share_row_for_share()
         if connection.vendor == "postgresql":
@@ -258,8 +351,12 @@ def _run():
 
 
 def start():
-    """Start the flusher (once, in the server process). Rows written while it was down are sent then."""
+    """Start the flusher (once, in the server process). Rows written while it was down are sent then. Also
+    the hub's wake runner (``broker.wake``), whose deferred wakes outlive a restart."""
     global _thread
+    from broker import wake
+
+    wake.start()
     with _lock:
         if _thread is not None:
             return

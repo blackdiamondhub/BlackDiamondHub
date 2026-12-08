@@ -84,6 +84,56 @@ def rev_value(rev):
     return {"epoch": rev[0], "n": rev[1]} if rev else None
 
 
+# Status invalidation (M8 plan §2.10). Something the app's status depends on
+# changed outside the app (an appliance verdict or incident, a share, a grant,
+# the app asked): its cached lines are dropped and its last good line for each
+# mode is marked ``invalidated``, so the homepage shows the hub's generic
+# "Checking..." line instead of the old text until the app answers again. A
+# sleeping app is not woken for it here (broker/wake.py decides that). Kept
+# apart from the tile-button revision above so a press never shows
+# "Checking...". In memory like _REV, and for the same reason (one process
+# serves the homepage, the broker and the appliances feed); a restart empties
+# the cache, so an invalidated line is never restored as good.
+_INV = {}
+_INV_LOCK = threading.Lock()
+CHECKING_TEXT = "Checking\u2026"
+# How long the homepage keeps serving an invalidated line from a sleeping app
+# before it asks again.
+CHECKING_TTL = 10
+_MODES = (None, *sorted(ALL_MODES))
+
+
+def _inv(plugin_id, mode):
+    with _INV_LOCK:
+        return _INV.get((plugin_id, mode), 0)
+
+
+def invalidate(app_ids, reason="", modes=None):
+    """Drop the cached status of each app in ``app_ids`` for ``modes`` (default
+    every mode) and mark its last good line invalidated (rendered "Checking...").
+
+    A pull already running when this is called is never cached as fresh: it may
+    have read the state from before the change. Returns the ids touched."""
+    modes = _MODES if modes is None else tuple(modes)
+    done = []
+    for plugin_id in dict.fromkeys(app_ids):
+        if not plugin_id:
+            continue
+        stamp = _stamp(plugin_id)
+        for mode in modes:
+            with _INV_LOCK:
+                _INV[(plugin_id, mode)] = _INV.get((plugin_id, mode), 0) + 1
+            cache.delete(_fresh_key("status", plugin_id, mode, stamp))
+            last_key = _last_key("status", plugin_id, mode, stamp)
+            last = cache.get(last_key)
+            if last is not None and not last.get("invalidated"):
+                cache.set(last_key, {**last, "invalidated": True}, last.get("keep") or LAST_GOOD_TTL)
+        done.append(plugin_id)
+    if done:
+        logger.info("status invalidated for %s (%s)", ", ".join(done), reason or "unspecified")
+    return done
+
+
 class ShortcutNotFound(Exception):
     pass
 
@@ -447,6 +497,7 @@ def _run_hook(kind, plugin_id, path, convert, ttl, mode=None):
     fresh_key, last_key = _fresh_key(kind, plugin_id, mode, stamp), _last_key(kind, plugin_id, mode, stamp)
     failed_key = _failed_key(kind, plugin_id, mode, stamp)
     start_rev = current_rev(plugin_id)
+    start_inv = _inv(plugin_id, mode)
     try:
         hook = _resolve(path)
         try:
@@ -460,7 +511,9 @@ def _run_hook(kind, plugin_id, path, convert, ttl, mode=None):
             if last is not None and time.time() - last["updated"] < asleep.wake_every \
                     and _deliverable(plugin_id, stamp):
                 # Keep showing what it said last time; don't start it just for a tile.
-                cache.set(fresh_key, last, ttl(last["value"]) if callable(ttl) else ttl)
+                # Invalidated: "Checking..." until it answers (the hub wakes it, not a tile).
+                keep = CHECKING_TTL if last.get("invalidated") else (ttl(last["value"]) if callable(ttl) else ttl)
+                cache.set(fresh_key, last, keep)
                 return last
             with waking():
                 value = convert(_call(hook, mode))
@@ -473,15 +526,22 @@ def _run_hook(kind, plugin_id, path, convert, ttl, mode=None):
         cache.set(failed_key, True, LAST_GOOD_TTL)
         raise
     else:
-        entry = {"value": value, "updated": time.time(), "stamp": stamp, "rev": start_rev}
+        keep = _keep_for(hook)
+        entry = {"value": value, "updated": time.time(), "stamp": stamp, "rev": start_rev, "keep": keep}
+        if kind == "status" and _inv(plugin_id, mode) != start_inv:
+            # Invalidated while it ran: it may have read the state from before
+            # the change, so it's kept only as an invalidated last good line.
+            entry["invalidated"] = True
+            cache.set(last_key, entry, keep)
+            return entry
         if current_rev(plugin_id) != start_rev:
             # A tile button ran during the call: this may predate its effect,
             # so it's never cached as fresh; it serves as last good, stale.
-            cache.set(last_key, entry, _keep_for(hook))
+            cache.set(last_key, entry, keep)
             cache.set(failed_key, True, LAST_GOOD_TTL)
             return {**entry, "stale": True}
         cache.set(fresh_key, entry, ttl(value) if callable(ttl) else ttl)
-        cache.set(last_key, entry, _keep_for(hook))
+        cache.set(last_key, entry, keep)
         cache.delete(failed_key)
         return entry
     finally:
@@ -631,7 +691,13 @@ def home_data(mode, timeout=TIMEOUT):
         if entry.get("missing"):
             continue
         if kind == "status":
-            if entry["value"] is not None:
+            if entry.get("invalidated"):
+                # Never the old text: the hub's generic line, grey, no rows or actions.
+                status[plugin_id] = {
+                    "text": CHECKING_TEXT, "level": INFO, "checking": True,
+                    "updated": entry["updated"], "stale": False, "rev": rev_value(entry.get("rev")),
+                }
+            elif entry["value"] is not None:
                 status[plugin_id] = {
                     **entry["value"],
                     "updated": entry["updated"],
@@ -655,6 +721,25 @@ def home_data(mode, timeout=TIMEOUT):
     return {"status": status, "shortcuts": shortcuts, "grouped": bar["grouped"], "refreshing": refreshing,
             # Lets the screen tick countdowns (ends_at) on the hub's clock.
             "now": time.time()}
+
+
+def pull(plugin_id, timeout=TIMEOUT):
+    """Ask ``plugin_id``'s status again now, for every mode it is asked in
+    (after the hub woke it: its invalidated lines are replaced at once).
+    Returns how many pulls finished."""
+    futures = []
+    for spec in plugins():
+        if spec.id != plugin_id or not spec.status:
+            continue
+        stamp = _stamp(plugin_id)
+        modes = sorted(ALL_MODES) if _takes_mode(spec.status) else [None]
+        for mode in modes:
+            futures.append(_submit("status", plugin_id, spec.status, _status_value, _status_ttl, mode,
+                                   stamp=stamp))
+    if not futures:
+        return 0
+    done, _ = wait(futures, timeout=timeout)
+    return sum(1 for f in done if f.exception() is None)
 
 
 def wake_hidden(timeout=TIMEOUT):

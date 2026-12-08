@@ -870,6 +870,13 @@ def hook(path):
             return Converted(fix(app_id, call_hook(app_id, "provide", capability=capability,
                                                    wake=_may_wake())))
         run.keep_for = lambda: _keep_for(app_id)
+    elif name == "status":
+        # Polled all day, so it doesn't wake a sleeping app. Per role, with a status ticket for that role
+        # when the app asks for one (M8 plan §2.10).
+        def run(mode=None):
+            return Converted(fix(app_id, call_hook(app_id, name, mode=mode, ticket=status_ticket(app_id, mode),
+                                                   wake=_may_wake())))
+        run.keep_for = lambda: _keep_for(app_id)
     else:
         # Tile hooks: polled all day, so they don't wake a sleeping app.
         def run(mode=None):
@@ -877,6 +884,29 @@ def hook(path):
         run.keep_for = lambda: _keep_for(app_id)
     run.__qualname__ = f"remote[{app_id}].{name}"
     return run
+
+
+def status_ticket(app_id, mode):
+    """A ``status`` ticket for ``mode`` (``broker.tickets``, kind status, 60 s), or None.
+
+    Only for an app whose manifest says ``status_ticket: true`` (SDK 0.67+ sets it when the app's status
+    hook takes a ``ticket``): an older runtime's hook would refuse the argument. The ticket lets the
+    app's admin line read ``appliances.view`` uncapped (no detail); a guest one is capped. It travels only
+    in this hook call; the answer is cached for ``mode`` only (hub.status)."""
+    from hub.plugins import ALL_MODES
+
+    from . import tickets
+
+    if mode not in ALL_MODES:
+        return None
+    try:
+        install = _install(app_id)
+    except Exception:  # noqa: BLE001 - no install: no ticket (the call itself reports it)
+        return None
+    if (install.manifest or {}).get("status_ticket") is not True or not install.generation:
+        return None
+    return tickets.mint_status(app_id=app_id, install_pk=install.pk, generation=install.generation,
+                               principal_class=mode)
 
 
 def _may_wake():

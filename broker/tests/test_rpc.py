@@ -761,6 +761,7 @@ HUB_ONLY_OPS = {
     "appliances.authorize": "M8a-1: the hub serves it first; the SDK's FakeBroker gains it with the app's SDK bump",
     "appliances.own_open_commands": "M8a-1: the hub serves it first; the SDK's FakeBroker gains it with the app's "
                                     "SDK bump",
+    "status.refresh": "M8a-1 (plan §2.10): the hub serves it first; the SDK's FakeBroker gains it in 0.67.0b1",
 }
 
 

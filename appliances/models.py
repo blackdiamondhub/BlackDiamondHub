@@ -466,6 +466,9 @@ class PendingChange(models.Model):
                                    related_name="+")
     keys = models.JSONField(default=list)
     all_keys = models.BooleanField(default=False)
+    # Appliance keys ("" the hub's own) whose change a tile's status line depends on (f2, plan §2.10): the
+    # flusher invalidates the install's status for the roles that can see them. Merged like ``keys``.
+    status_keys = models.JSONField(default=list, db_default=[])
     rev = models.BigIntegerField(default=0)
     updated_at = models.DateTimeField(auto_now=True)
 

@@ -838,8 +838,22 @@ def delete_app(app_id, purge_data=False):
     return request("DELETE", f"/apps/{app_id}", params={"purge_data": "true" if purge_data else "false"})
 
 
-def start(app_id, wait=True):
-    return request("POST", f"/apps/{app_id}/start", params={"wait": "true" if wait else "false"},
+#: The /healthz flag of a supervisor that compares ``if_desired`` under the app's lock (bdh-supervisor
+#: feat/conditional-start). An older one would ignore the field and start the app regardless.
+CONDITIONAL_START = 1
+
+
+def start(app_id, wait=True, if_desired=None):
+    """Start ``app_id``. With ``if_desired`` (``idle``, ``stopped`` or ``running``), only while its desired
+    state is that one, compared under the app's lock: a 409 :class:`Conflict` of kind ``desired_changed``
+    says nothing was done. Sent only to a supervisor that advertises ``conditional_start``
+    (:class:`Unsupported` otherwise, nothing sent)."""
+    body = None
+    if if_desired is not None:
+        if (health_info().get("conditional_start") or 0) < CONDITIONAL_START:
+            raise Unsupported(f"{app_id}: the supervisor can't start on a condition")
+        body = {"if_desired": if_desired}
+    return request("POST", f"/apps/{app_id}/start", json=body, params={"wait": "true" if wait else "false"},
                    timeout=START_TIMEOUT if wait else TIMEOUT)
 
 

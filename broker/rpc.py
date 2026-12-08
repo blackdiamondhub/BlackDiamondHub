@@ -410,6 +410,9 @@ def events_publish(install, grants, payload):
     topic = _str(payload, "topic")
     if topic.startswith("_"):
         raise forbidden(f"topics starting with _ are the hub's own: {topic!r}")
+    if "wake" in payload:
+        # Wakes are the hub's own (M8 plan §2.10, broker/wake.py); an app can't ask one for others.
+        raise invalid("wake is set by the hub only")
     if not g.can_publish(grants, install.app_id, topic):
         raise forbidden(f"may not publish {topic!r}")
     events_bridge.publish(install.app_id, topic, payload.get("data"))
@@ -1193,6 +1196,16 @@ def lifecycle_hold(install, grants, payload):
                       _lifecycle_reason(payload))
 
 
+def status_refresh(install, grants, payload):
+    """Ask the hub to re-read this app's tile status (M8 plan §2.10): its cached lines are dropped and
+    show "Checking..." until the next pull answers. No grant: it touches only the app's own tile.
+    Rate-limited to one per 10 s (``ratelimit.SLOW``)."""
+    from hub import status
+
+    status.invalidate([install.app_id], "app")
+    return None
+
+
 def lifecycle_release(install, grants, payload):
     from . import supervisor
 
@@ -1285,6 +1298,7 @@ OPS = {
     "lifecycle.release": lifecycle_release,
     "lifecycle.wake_at": lifecycle_wake_at,
     "lifecycle.cancel_wake": lifecycle_cancel_wake,
+    "status.refresh": status_refresh,
 }
 
 # Every op that reaches Home Assistant, and how (tests check this covers OPS).

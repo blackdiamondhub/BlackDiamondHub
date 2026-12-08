@@ -77,7 +77,10 @@ def status_log(request):
     return JsonResponse({"calls": path.read_text().split() if path.exists() else []})
 
 
-def status(mode=None):
+def status(mode=None, ticket=None):
+    """``ticket``: the hub's status ticket for ``mode`` (M8 plan §2.10), passed only by a runtime whose SDK
+    takes it (0.67+) to an app whose manifest says ``status_ticket``; the line then names the role, so
+    stack-e2e can tell each role's line apart through the real container and broker."""
     from bdh_sdk.plugins import Status
 
     from .plugin import VARIANT
@@ -85,7 +88,10 @@ def status(mode=None):
     path = _data() / "status.log"
     with open(path, "a") as fh:
         fh.write(f"{time.time():.3f}\n")
-    return Status(text=f"probe status #{len(path.read_text().split())}", refresh=(VARIANT or {}).get("refresh"))
+    text = f"probe status #{len(path.read_text().split())}"
+    if ticket:
+        text += f" ({mode}, ticket)"
+    return Status(text=text, refresh=(VARIANT or {}).get("refresh"))
 
 
 def tools(mode=None):

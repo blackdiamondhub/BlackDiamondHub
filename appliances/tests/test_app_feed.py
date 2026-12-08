@@ -463,6 +463,121 @@ class DeliveryTests(FeedBase):
         self.assertNotIn(self.app.pk, self.hints())
 
 
+class StatusTests(FeedBase):
+    """f2 (plan §2.10): what a tile's status line depends on (a verdict, an incident) invalidates it, for the
+    roles that can see the appliance, once per row; a reading alone doesn't. An app the supervisor reports
+    asleep gets no push: its row is cleared and, when its status may have changed, the hub asks for a wake."""
+
+    def setUp(self):
+        super().setUp()
+        feed._status_done.clear()
+        self.addCleanup(feed._status_done.clear)
+        self.invalidated = []
+        patcher = mock.patch("hub.status.invalidate", side_effect=self.record)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.hints()
+        self.invalidated.clear()
+
+    def record(self, app_ids, reason="", modes=None):
+        self.invalidated.append((tuple(app_ids), modes))
+        return list(app_ids)
+
+    def roles(self):
+        """The roles the next flush invalidates for the Appliances app: [modes, ...]."""
+        self.invalidated.clear()
+        self.hints()
+        return [modes for ids, modes in self.invalidated if self.app.app_id in ids]
+
+    def status_keys(self):
+        feed.settle()
+        return PendingChange.objects.filter(install_id=self.app.pk).values_list("status_keys", flat=True).first()
+
+    def incident(self, appliance=True, **kw):
+        return Incident.objects.create(appliance=self.heater if appliance else None, family="fault",
+                                       severity="problem", state=OPEN, headline="F", opened_at=timezone.now(), **kw)
+
+    def test_a_reading_alone_changes_no_status(self):
+        self.value(40)
+        self.assertEqual(self.status_keys(), [])
+        self.assertEqual(self.roles(), [])
+
+    def test_a_verdict_change_invalidates_the_roles_that_see_it(self):
+        Appliance.objects.filter(key="heater").update(verdict="problem")
+        self.assertEqual(self.status_keys(), ["heater"])
+        self.assertEqual(self.roles(), [(None, "admin")])  # not shared with guests: admins only
+        set_shares(("home_appliances", "rheem_hpwh"), [self.install])
+        self.hints()
+        Appliance.objects.filter(key="heater").update(verdict="ok")
+        self.assertEqual(self.roles(), [(None, "admin", "guest")])
+
+    def test_incident_changes_a_status_line_shows(self):
+        """Opening, acknowledging, changing severity and closing each count; a headline edit doesn't."""
+        inc = self.incident()
+        self.assertEqual(self.status_keys(), ["heater"])
+        self.hints()
+        for name, change, counts in (
+                ("headline", dict(headline="G"), False),
+                ("acknowledged", dict(acknowledged_at=timezone.now()), True),
+                ("severity", dict(severity="check"), True),
+                ("hidden", dict(hidden=True), True),
+                ("closed", dict(state="closed"), True)):
+            with self.subTest(name):
+                Incident.objects.filter(pk=inc.pk).update(**change)
+                self.assertEqual(self.status_keys(), ["heater"] if counts else [])
+                self.hints()
+        inc.delete()
+        self.assertEqual(self.status_keys(), ["heater"])
+
+    def test_the_hubs_own_incident_is_admins_only(self):
+        self.incident(appliance=False)
+        self.assertEqual(self.status_keys(), [feed.HUB])
+        self.assertEqual(self.roles(), [(None, "admin")])
+
+    def test_everything_invalidates_every_role(self):
+        set_shares(("home_appliances",), ())
+        self.assertTrue(pending(self.app)["all_keys"])
+        self.assertEqual(self.roles(), [None])
+
+    def test_once_per_row_however_many_retries(self):
+        Appliance.objects.filter(key="heater").update(verdict="problem")
+        events_bridge.push_now.side_effect = lambda *a: False
+        self.assertEqual(len(self.roles()), 1)
+        self.assertEqual(self.roles(), [])  # the same row again: sent again, not invalidated again
+        Appliance.objects.filter(key="heater").update(verdict="ok")  # a new rev
+        self.assertEqual(len(self.roles()), 1)
+
+    def test_a_sleeping_app_is_cleared_unsent_and_a_wake_asked_for(self):
+        from broker import wake
+
+        with mock.patch.object(feed, "_asleep", side_effect=lambda fresh: fresh.pk == self.app.pk), \
+                mock.patch.object(wake, "request") as request:
+            self.value(41)  # a reading: nothing for its tile
+            self.assertNotIn(self.app.pk, self.hints())
+            self.assertFalse(PendingChange.objects.filter(install_id=self.app.pk).exists())
+            request.assert_not_called()
+            Appliance.objects.filter(key="heater").update(verdict="problem")
+            self.assertNotIn(self.app.pk, self.hints())
+            self.assertFalse(PendingChange.objects.filter(install_id=self.app.pk).exists())
+            self.assertEqual([c.args[0].pk for c in request.call_args_list], [self.app.pk])
+            self.assertEqual(request.call_args.args[1], "appliances_changed")
+
+    def test_asleep_only_when_the_supervisor_says_so(self):
+        from broker import lifecycle, remote, supervisor
+
+        with mock.patch.object(remote, "can_sleep", return_value=True), \
+                mock.patch.object(lifecycle, "known_running", return_value=False):
+            for view, asleep in (({"running": False}, True), ({"running": True}, False), (None, False),
+                                 (supervisor.SupervisorError("down"), False), ({}, False)):
+                with self.subTest(view=view), mock.patch.object(supervisor, "running_view",
+                                                                 side_effect=[view]):
+                    self.assertEqual(feed._asleep(self.app), asleep)
+            with mock.patch.object(lifecycle, "known_running", return_value=True), \
+                    mock.patch.object(supervisor, "running_view") as asked:
+                self.assertFalse(feed._asleep(self.app))
+                asked.assert_not_called()
+
+
 @override_settings(BDH_DEVICE_WRITE_HOSTS=FAKE)
 class LockBase(TransactionTestCase):
     """Two real connections."""
