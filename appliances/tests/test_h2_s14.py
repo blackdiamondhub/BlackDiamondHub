@@ -138,6 +138,24 @@ class RedeemTests(S14Base):
         self.send_all()
         self.assertEqual(self.vendor.writes, [1])
 
+    def test_a_cancel_landing_mid_redeem_is_refused(self):
+        """Mutation m09: the person cancels (or a pause cancels the sheet) after redeem's early state check
+        but before the confirmation is used. The one conditional UPDATE (``state=PENDING``) must lose:
+        no command, no write."""
+        prep = self.prepared()
+        real = confirm.principals.hold
+
+        def cancelled_meanwhile(*a, **kw):
+            Confirmation.objects.filter(pk=prep["id"]).update(state=Confirmation.CANCELLED)
+            return real(*a, **kw)
+
+        with mock.patch.object(confirm.principals, "hold", side_effect=cancelled_meanwhile):
+            resp = self.redeem(prep)
+        self.assert_refused(resp, "bad_ticket")
+        self.assertEqual(Command.objects.count(), 0)
+        self.send_all()
+        self.assertEqual(self.vendor.writes, [])
+
     def test_the_value_or_control_changed_is_refused(self):
         for field, new in (("value", 2), ("control", "petkit_light")):
             with self.subTest(field):

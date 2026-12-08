@@ -314,6 +314,31 @@ class ClassATests(SettleBase):
         self.seam.send(c)
         self.assertEqual(self.cmd(c).state, common.OBSERVED)  # uncertain, then its stored evidence
 
+    def test_a_report_the_fence_refuses_stores_no_evidence(self):
+        """Must-see (iii): evidence is written only inside apply's fenced report transaction. A bound report
+        signed with a token retired in flight is refused at the fence: no values, no evidence, and the ack
+        leaves the command ``dispatched``."""
+        vendor = self.vendor
+
+        class Retired:
+            def execute(self, cmd):
+                vendor.read()
+                refused = ap.preflight(cmd)
+                if refused:
+                    return refused
+                vendor.write(cmd.value)
+                with mock.patch.object(bindings, "auth_ok", return_value=False):
+                    ap.report(cmd.key, {"petkit_light": True}, command=cmd)
+                return ap.Accepted()
+
+        self.seam.loop.connector = Retired()
+        c = self.accept("petkit_light", True)
+        self.seam.send(c)
+        self.assertFalse(AttemptEvidence.objects.filter(command_id=c.pk).exists())
+        self.assertEqual(self.cmd(c).state, common.DISPATCHED)
+        self.assertFalse(CurrentValue.objects.filter(appliance_id=self.feeder.pk, sensor="petkit_light",
+                                                     value=True).exists())
+
     def test_a_pre_permit_sample_is_not_evidence(self):
         """§13.3: a 0.67 report whose sample predates the permit (a cached value) never counts."""
         self.connector()

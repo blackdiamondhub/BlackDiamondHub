@@ -244,6 +244,37 @@ class PermitBoundaryTests(SeamBase):
         self.assertEqual(execute_path.effective_contract(self.feeder).id, EXT_ID)  # the same id
         self.assertIn(reason, ("authority_changed", "control_not_approved"))
 
+    def test_the_digest_alone_refuses_a_same_id_authority_change(self):
+        """Mutation m07: the same widening with the write policy blind to it (it would also say
+        ``control_not_approved``). Only the authority-digest check at preflight stands between the attempt
+        and a permit, and it must refuse."""
+        wider = Extension(EXT_ID, "PetKit feeder", extends=FEEDER, owner="petkit", minor=2,
+                          sensors=dict(GUEST_LIGHT.sensors),
+                          controls={"petkit_light": LIGHT,
+                                    "petkit_reset": ControlDef(type="bool", kind="action", label="Reset")})
+
+        def widen():
+            m = feeder_manifest(extensions=[ext(wider)])
+            AppInstall.objects.filter(pk=self.install.pk).update(manifest=m)
+            registry.approve("petkit", DIGEST_A, m, self.admin)
+            registry.record("petkit", DIGEST_A, m)
+
+        cmd = self.feed()
+        with mock.patch.object(policy, "failures", return_value=[]):
+            state, reason, outcome = self.parked(cmd, widen)
+        self.assert_no_write(cmd)
+        self.assertEqual((state, reason, outcome), (common.REFUSED, "authority_changed", common.NOT_SENT))
+
+    def test_an_attempt_claimed_for_another_build_gets_no_permit(self):
+        """Mutation m11: the attempt's recorded build differs from the build the binding holds now, and
+        nothing else changed. Only the image check at preflight refuses it."""
+        from .test_m5_registry import DIGEST_B
+
+        cmd = self.feed()
+        self.parked(cmd, lambda: CommandAttempt.objects.filter(command_id=cmd.pk).update(image=DIGEST_B))
+        self.assert_no_write(cmd)
+        self.assertEqual(self.seam.connector.preflight_answers, ["authority_changed"])
+
     def test_a_rebind(self):
         def rebind():
             bindings.end(Appliance.objects.get(pk=self.feeder.pk), "test")
