@@ -1,7 +1,13 @@
 /* On-screen keyboard for the hub's own wall display.
  *
- * Only runs on the hub screen: a wide touch-only device (coarse pointer, no
- * hover). Override with localStorage 'hub-kb' = 'on' | 'off'.
+ * Runs in the BDH Display kiosk (the app puts window.BDHDisplay in every
+ * frame, app iframes included) at any width, and on other wide touch-only
+ * devices (coarse pointer, no hover). Override with localStorage 'hub-kb' =
+ * 'on' | 'off'. Wherever it runs, Android's own keyboard is kept away by
+ * inputmode="none" on each field it covers, set before the field takes focus.
+ *
+ * The hub (hub/static/hub/keyboard.js) and bdh-sdk
+ * (bdh_sdk/runtime/static/bdh/keyboard.js) ship the same file: change both.
  */
 (function () {
     'use strict';
@@ -11,6 +17,7 @@
         try { pref = localStorage.getItem('hub-kb'); } catch (e) { /* private mode */ }
         if (pref === 'on') return true;
         if (pref === 'off') return false;
+        if ('BDHDisplay' in window) return true;
         const mq = (q) => window.matchMedia && window.matchMedia(q).matches;
         return window.innerWidth >= 1280 && mq('(any-pointer: coarse)') && !mq('(any-hover: hover)');
     }
@@ -19,6 +26,7 @@
     const TYPES = ['text', 'password', 'email', 'search', 'url', 'number', 'tel'];
     const LETTERS = ['1234567890', 'qwertyuiop', 'asdfghjkl', 'zxcvbnm'];
     const SYMBOLS = ['1234567890', '!@#$%^&*()', '-_=+/\\|:;~', '[]{}<>\'"?'];
+    const TOP = 62; // the hub's fixed top bar
 
     let kb, chip, showBtn, keys;
     let field = null, page = 'abc', shift = false, caps = false, lastShift = 0;
@@ -31,9 +39,22 @@
         return TYPES.includes((el.dataset.kbType || el.getAttribute('type') || 'text').toLowerCase());
     }
 
+    // A digits-only pattern: [0-9]{4,8}, \d{6}, \d+ ...
+    const DIGITS = /^(\[0-9\]|\\d)(\{\d+(,\d*)?\}|[+*])?$/;
+
     function kind(el) {
-        const t = (el.dataset.kbType || el.getAttribute('type') || 'text').toLowerCase();
+        if (el.dataset.kbType) {
+            const k = el.dataset.kbType.toLowerCase();
+            return k === 'number' || k === 'tel' ? 'num' : k;
+        }
+        const t = (el.getAttribute('type') || 'text').toLowerCase();
         if (t === 'number' || t === 'tel') return 'num';
+        // inputmode="numeric" gets the number pad only on a field that takes digits
+        // alone (one-time codes, PINs); MM-DD or h:mm fields need the full keyboard.
+        const im = (el.hasAttribute('data-kb-im') ? el.getAttribute('data-kb-im') : el.getAttribute('inputmode')) || '';
+        if (t === 'text' && im.toLowerCase() === 'numeric' &&
+            ((el.getAttribute('autocomplete') || '').toLowerCase() === 'one-time-code' ||
+             DIGITS.test(el.getAttribute('pattern') || ''))) return 'num';
         return t;
     }
 
@@ -66,11 +87,15 @@
     // line breaks, so its Enter key moves on like a one-line field's, but never submits.
     function paragraph(el) { return el.tagName === 'TEXTAREA' && el.hasAttribute('data-bdh-text'); }
 
+    function submitButton(form) {
+        return form ? form.querySelector('button[type=submit], input[type=submit], button:not([type])') : null;
+    }
+
     function enterLabel(el) {
         if (paragraph(el)) return nextField(el) ? 'Next' : 'Done';
         if (el.tagName === 'TEXTAREA') return '↵';
         if (nextField(el)) return 'Next';
-        const btn = el.form && el.form.querySelector('button[type=submit], input[type=submit], button:not([type])');
+        const btn = submitButton(el.form);
         const txt = btn && (btn.textContent || btn.value || '').trim();
         if (txt && txt.length <= 12) return txt;
         return el.form ? 'Submit' : 'Done';
@@ -330,12 +355,26 @@
 
         requestAnimationFrame(() => {
             const h = kb.offsetHeight;
-            document.body.style.paddingBottom = h + 'px';
+            // Room to scroll the last field and its submit button clear of the keyboard.
+            document.body.style.paddingBottom = (h + 16) + 'px';
             // Fixed-position dialogs ignore the body padding; they can size to
             // the space above the keyboard with calc(100vh - var(--hub-kb-h, 0px)).
             document.documentElement.style.setProperty('--hub-kb-h', h + 'px');
+            // Keep the field in view, and its form's submit button too (the
+            // sign-in page's Sign in) when both fit above the keyboard.
+            const limit = window.innerHeight - h - 16;
             const r = el.getBoundingClientRect();
-            if (r.bottom > window.innerHeight - h - 16 || r.top < 0) {
+            const btn = el.tagName === 'INPUT' ? submitButton(el.form) : null;
+            const b = btn && btn.getClientRects().length ? btn.getBoundingClientRect() : null;
+            if (b && b.top >= r.top && b.bottom - r.top <= limit - TOP && b.bottom > limit) {
+                // Whatever scrolls the page (the hub's body, an app's window), bring
+                // the button's bottom up to just above the keyboard. At once, not
+                // smoothly: the button must not be moving when it's tapped.
+                const was = btn.style.scrollMarginBottom;
+                btn.style.scrollMarginBottom = (h + 16) + 'px';
+                btn.scrollIntoView({ block: 'end' });
+                btn.style.scrollMarginBottom = was;
+            } else if (r.bottom > limit || r.top < 0) {
                 el.scrollIntoView({ block: 'center', behavior: 'smooth' });
             }
         });
@@ -360,7 +399,12 @@
         });
     }
 
+    // Set by the first tap in this frame. A field focused by script before then
+    // (autofocus on load) gets no keyboard; after it, it opens like a tapped one.
+    let tapped = false;
+
     document.addEventListener('pointerdown', (e) => {
+        tapped = true;
         if (kb && kb.contains(e.target)) return;
         const el = e.target.closest && e.target.closest('input, textarea');
         if (el && eligible(el)) {
@@ -388,10 +432,16 @@
         t = setTimeout(done, 800);
     }
 
-    // Moving focus between fields (e.g. a page's own Tab handling) while open.
+    // Every way into a field (script focus(), autofocus, a label, Tab) passes
+    // here. Blink fires focusin before it decides whether to raise Android's
+    // keyboard, so inputmode="none" set now keeps it down even on a field the
+    // page has only just added, before the MutationObserver has seen it.
     document.addEventListener('focusin', (e) => {
-        if (field && e.target !== field && eligible(e.target)) open(e.target);
-    });
+        const el = e.target;
+        if (!eligible(el)) return;
+        suppressNative(el);
+        if (el !== field && (field || tapped)) open(el);
+    }, true);
 
     document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape' && field) close();
