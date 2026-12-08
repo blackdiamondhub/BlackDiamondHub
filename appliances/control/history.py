@@ -92,6 +92,8 @@ def feeds(fed, portions, since, until, before=None):
     A row reported with a feed (the same ``t``) is that feed's alone; a feed with one never takes a later row.
     A feed takes at most one row (its first); a feed whose window only holds rows that belong to a later feed
     stays unknown (plan §2.2), never an earlier or a later feed's. One linear merge of the two streams.
+    ``fed`` may run past ``until`` (the caller reads to ``until`` + PORTIONS_WITHIN): every feed pairs, then
+    only those reported by ``until`` whose ``last_fed_at`` is in ``since..until`` are answered.
     Days are the app's to bucket, in the site time zone the view gives (by ``last_fed_at``)."""
     seen = set()
     if before is not None and _num(before) is not None:
@@ -105,8 +107,7 @@ def feeds(fed, portions, since, until, before=None):
         if sec in seen:
             continue
         seen.add(sec)
-        if since <= at <= until:
-            first.append((t, sec))
+        first.append((t, sec))  # every new feed is a pairing candidate, in range or not (r4 M1)
     first.sort()
     known = [(t, v) for t, v in portions if _num(v) is not None]
     known.sort(key=lambda p: p[0])
@@ -122,7 +123,9 @@ def feeds(fed, portions, since, until, before=None):
             value[k], own[k] = v, True
         elif t <= ft + PORTIONS_WITHIN and not own[k] and not took[k]:
             value[k], took[k] = v, True
-    out = [[sec, value[i]] for i, (_t, sec) in enumerate(first)]
+    # Only after pairing: the feeds reported by ``until`` that happened in ``since..until``. A feed just past
+    # either edge still owned its rows above, so none of them went to a feed in range (r4 M1).
+    out = [[sec, value[i]] for i, (t, sec) in enumerate(first) if t <= until and since <= sec <= until]
     out.sort(key=lambda f: f[0])
     return out
 

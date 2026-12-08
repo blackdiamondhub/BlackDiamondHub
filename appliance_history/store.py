@@ -238,6 +238,26 @@ def _release(appliance_key, sensor, trigger_at, appliance_pk):
     held[:] = keep
 
 
+def _hold(appliance_key, sensor, row):
+    """Keep a companion row skipped as unchanged, in case its trigger's change arrives later. Over
+    :data:`PAIR_PENDING`, the row furthest from every open window of the same appliance goes (the oldest when
+    there are none): it is the least likely to be a late feed's. A dropped row is never replaced by another
+    one; the feed it would have matched is answered unknown, never with another report's value."""
+    held = _state.held.setdefault((appliance_key, sensor), [])
+    held.append(row)
+    if len(held) <= PAIR_PENDING:
+        return
+    windows = _state.paired.get((appliance_key, sensor), ())
+
+    def distance(item):
+        i, r = item
+        gaps = [max(start - r[1], r[1] - until, 0.0) for start, until, pk in windows if pk == r[6]]
+        return (min(gaps) if gaps else float("inf"), -r[1], -i)
+
+    i, _row = max(enumerate(held), key=distance)
+    del held[i]
+
+
 def _pair(appliance_key, sensor, observed_at, appliance_pk):
     """Whether a companion value observed at ``observed_at`` belongs to a trigger change: its own time is in a
     change's window (the same report or within PAIR_WITHIN after it), for the same appliance. Then it is
@@ -294,9 +314,7 @@ def ingest(appliance_key, values, observed_at, source, units=None, mapping_versi
             if last is not None and observed_at >= last[1]:
                 if last[0] == value and observed_at - last[1] < HEARTBEAT:
                     if sensor in _COMPANIONS and value is not None:  # its trigger's change may arrive after it
-                        held = _state.held.setdefault((appliance_key, sensor), [])
-                        held.append(row)
-                        del held[:-PAIR_PENDING]
+                        _hold(appliance_key, sensor, row)
                     continue
             if last is None or observed_at >= last[1]:
                 _state.last[(appliance_key, sensor)] = (value, observed_at, kind, appliance_pk)
@@ -720,6 +738,14 @@ def forget(appliance_key, still=None, appliance_pk=None):
             _state.events = deque(row for row in _state.events if not mine(row[0], row[6]))
             for key in [k for k, v in _state.last.items() if mine(k[0], v[3])]:
                 del _state.last[key]
+            for key in [k for k in _state.paired if k[0] == appliance_key]:  # r4 L2: nothing waits on it
+                _state.paired[key] = [w for w in _state.paired[key] if not mine(key[0], w[2])]
+                if not _state.paired[key]:
+                    del _state.paired[key]
+            for key in [k for k in _state.held if k[0] == appliance_key]:
+                _state.held[key] = [r for r in _state.held[key] if not mine(key[0], r[6])]
+                if not _state.held[key]:
+                    del _state.held[key]
             if appliance_pk is None or _state.key_pk.get(appliance_key) in (None, appliance_pk):
                 _drop_key_cache(appliance_key)
                 _state.key_pk.pop(appliance_key, None)

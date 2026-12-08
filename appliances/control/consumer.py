@@ -173,18 +173,22 @@ def history(install, payload):
     budget = shapes.ROW_CAP  # one row budget for the whole call (r2 M4), LIMIT pushed into SQL
     retained = since  # the oldest time every stream read is complete from; the requested grid stays ``since``
     before, portions = None, []
+    paired = shape == "changes" and fed
+    window = timedelta(seconds=shapes.PORTIONS_WITHIN)
     try:
-        rows, cut = _bounded(store.iter_series(a.key, sensor, start, end, newest_first=True, limit=budget + 1),
-                             budget)
+        # The feeder's feeds are read to the end of the last pairing window too (r4 M1): a feed just past
+        # ``until`` is a candidate for its own portions, so an earlier feed never takes them.
+        rows, cut = _bounded(store.iter_series(a.key, sensor, start, end + window if paired else end,
+                                               newest_first=True, limit=budget + 1,
+                                               max_range=store.MAX_OBS_RANGE + window), budget)
         if cut:
             retained = max(retained, rows[0][0])
         if shape == "changes" and not cut:
             got = store.value_before(a.key, sensor, start, timedelta(seconds=limit))
             before = (got[0].timestamp(), got[1]) if got is not None else None
-        if shape == "changes" and fed:
+        if paired:
             # A feed's portions come with it or within PORTIONS_WITHIN after it: the range plus that window,
             # whatever is left of the budget. A cut there drops the feeds whose window it reaches.
-            window = timedelta(seconds=shapes.PORTIONS_WITHIN)
             left = budget - len(rows)
             got, pcut = _bounded(store.iter_series(
                 a.key, FEED_PORTIONS, start, end + window, newest_first=True, limit=left + 1,

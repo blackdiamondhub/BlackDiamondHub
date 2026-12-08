@@ -94,6 +94,26 @@ class FeedTests(SimpleTestCase):
                 self.assertEqual(got, want)
                 self.assertLessEqual(sum(v for _t, v in got if v is not None), sum(v for _t, v in portions))
 
+    def test_a_feed_past_either_edge_keeps_its_portions_from_the_feeds_in_range(self):
+        """r4 M1: every feed read is a pairing candidate; only then is the answer cut to since..until."""
+        cases = {
+            # A at 100 in range, no portions; B at 130 just past until=120 reports its own at 140.
+            "newer feed past until": ([(100.0, 100.0), (130.0, 130.0)], [(140.0, 3)], 0.0, 120.0,
+                                      [[100, None]]),
+            "newer feed past until, its own row": ([(100.0, 100.0), (130.0, 130.0)], [(130.0, 3)], 0.0, 120.0,
+                                                   [[100, None]]),
+            # A at 105 in range, no portions; P (fed at 95, before since=100) reported late at 110, its row at 115.
+            "older feed before since, reported late": ([(105.0, 105.0), (110.0, 95.0)], [(115.0, 3)], 100.0,
+                                                       1000.0, [[105, None]]),
+            # P reported before since (not read); its row at 101 goes nowhere, A at 105 stays unknown.
+            "older feed before since, not read": ([(105.0, 105.0)], [(101.0, 3)], 100.0, 1000.0, [[105, None]]),
+            "in range, own row": ([(105.0, 105.0), (130.0, 130.0)], [(105.0, 2), (140.0, 3)], 100.0, 120.0,
+                                  [[105, 2]]),
+        }
+        for name, (fed, portions, since, until, want) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(history.feeds(fed, portions, since, until), want)
+
     def test_the_merge_is_linear_and_matches_the_rule_on_random_streams(self):
         """The rule, row by row and by brute force: each portions row belongs to the latest feed first reported
         at or before it, within PORTIONS_WITHIN; a feed keeps its own row (same t) else its first one. Every
@@ -431,6 +451,13 @@ class FeederRangeTests(HistoryOpBase):
         self.put("last_fed_at", [(u - 1000, u - 1000), (u - 500, u - 500)])
         self.put("last_fed_portions", [(u - 1000, 2)])
         self.assertEqual(self.feeds()["feeds"], [[int(u - 1000), 2], [int(u - 500), None]])
+
+    def test_a_feed_just_past_until_keeps_its_portions_from_an_earlier_unknown_feed(self):
+        """r4 M1 through the op: the feeds are read to the end of the pairing window too."""
+        u = self.until
+        self.put("last_fed_at", [(u - 20, u - 20), (u + 10, u + 10)])
+        self.put("last_fed_portions", [(u + 15, 3)])
+        self.assertEqual(self.feeds()["feeds"], [[int(u - 20), None]])
 
     def test_one_budget_for_both_streams_pushed_into_sql(self):
         from appliance_history import store
