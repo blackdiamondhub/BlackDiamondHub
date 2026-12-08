@@ -127,7 +127,9 @@ def history(install, payload):
     """PR2's ``history`` plus M8 (plan §2.2): an optional ``read`` ticket (with ``vid``) picks the principal,
     as for ``view``; ``shape`` ``"last"`` (PR2's points) or ``"changes"`` (segments of a bool or text sensor;
     the feeder's ``last_fed_at`` answers ``feeds``). At most :data:`history.ROW_CAP` raw rows are read, newest
-    first, through a cursor: more answers ``truncated``."""
+    first, through a cursor, and at most :data:`MAX_POINTS` points, segments or feeds are answered, newest
+    kept: either cut answers ``truncated``. ``from`` is always the coverage boundary: the answer is complete
+    from there to ``until`` (``since`` when nothing was cut), whichever cut set it."""
     from . import history as shapes
     from . import view as projection
 
@@ -208,8 +210,21 @@ def history(install, payload):
     else:
         segs = shapes.segments(rows, retained, until, limit, before=before)
         out["segments"], over = segs[-MAX_POINTS:], len(segs) > MAX_POINTS
+    if over:  # the MAX_POINTS cut kept the newest: ``from`` is where what's kept starts covering
+        out["from"] = max(retained, _covers_from(out, since, step))
     out["truncated"] = bool(cut or over)
     return out
+
+
+def _covers_from(out, since, step):
+    """Where the kept part of a MAX_POINTS-cut answer starts: the first kept bucket's start (its end, on the
+    ``since`` grid, less one step), raw point, segment or feed."""
+    if "points" in out:
+        t = out["points"][0][0]
+        return t if step is None else since + (math.ceil((t - since) / step) - 1) * step
+    if "segments" in out:
+        return out["segments"][0][0]
+    return out["feeds"][0][0]
 
 
 def _still_authorised(install, payload, who, a):

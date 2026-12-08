@@ -58,6 +58,31 @@ class IngestTests(SimpleTestCase):
     def rows(self):
         return [(r[0][1], r[1], r[2]) for r in store._state.obs]
 
+    def test_every_paired_companion_is_recorded_with_each_change_of_its_trigger(self):
+        """A trigger's change carries its companions' values: in the same report, or the next one within
+        PAIR_WITHIN, recorded even when unchanged since the last row (a second feed of the same size)."""
+        self.assertTrue(store.PAIRED)
+        for trigger, companions in store.PAIRED.items():
+            for c in companions:
+                with self.subTest(trigger=trigger, companion=c):
+                    started()
+                    store.ingest("k", {trigger: 1.0, c: 2}, T0, "x")
+                    store.ingest("k", {trigger: 2.0, c: 2}, T0 + 100, "x")  # same report, same size
+                    store.ingest("k", {trigger: 3.0}, T0 + 200, "x")
+                    store.ingest("k", {c: 2}, T0 + 200 + store.PAIR_WITHIN, "x")  # the next report, in time
+                    store.ingest("k", {trigger: 4.0}, T0 + 400, "x")
+                    store.ingest("k", {c: 2}, T0 + 400 + store.PAIR_WITHIN + 1, "x")  # too late: not its
+                    store.ingest("k", {c: 2}, T0 + 500, "x")  # no change of the trigger: waits for the heartbeat
+                    got = [(t - T0, v) for s_, t, v in self.rows() if s_ == c]
+                    self.assertEqual(got, [(0, 2), (100, 2), (200 + store.PAIR_WITHIN, 2)])
+
+    def test_a_trigger_heartbeat_isnt_a_change(self):
+        for trigger, companions in store.PAIRED.items():
+            started()
+            store.ingest("k", {trigger: 1.0, companions[0]: 2}, T0, "x")
+            store.ingest("k", {trigger: 1.0, companions[0]: 2}, T0 + store.HEARTBEAT - 1, "x")
+            self.assertEqual(len(self.rows()), 2)
+
     def test_unchanged_values_wait_for_the_heartbeat(self):
         store.ingest("heater", {"temp": 50.0}, T0, "esphome")
         store.ingest("heater", {"temp": 50.0}, T0 + 30, "esphome")

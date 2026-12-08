@@ -73,6 +73,11 @@ RETENTION_EVERY = 3600
 DELETE_BATCH = 5000
 MAX_OBS_RANGE = timedelta(days=31)
 STEPS = {"1m": 60, "15m": 900}
+#: Sensors whose change must carry their companions' values: when a trigger changes, each companion's next
+#: value (in the same report or within PAIR_WITHIN after it) is recorded even if it is unchanged, so a reading
+#: that belongs to that change (a feed's portions) is never a skipped duplicate of the one before (M8).
+PAIRED = {"last_fed_at": ("last_fed_portions",)}
+PAIR_WITHIN = 60.0
 
 
 def _now():
@@ -122,6 +127,7 @@ class _State:
         self.events = deque()  # (key, kind, epoch, data, source, provenance, appliance pk, ticket, queued)
         self.first_at = None
         self.last = {}  # (appliance_key, sensor) -> (value, epoch, kind, appliance pk)
+        self.paired = {}  # (appliance_key, companion sensor) -> (until epoch, appliance pk): record it then
         self.key_pk = {}  # appliance_key -> the appliance pk its cached series ids were made for
         self.series_ids = {}  # identity -> Series.id
         self.dirty = {}  # Series.id -> earliest epoch written since the last rollup
@@ -229,10 +235,24 @@ def ingest(appliance_key, values, observed_at, source, units=None, mapping_versi
         return
     units = units or {}
     with _state.lock:
+        for trigger, companions in PAIRED.items():
+            if trigger not in values or values[trigger] is None:
+                continue
+            last = _state.last.get((appliance_key, trigger))
+            if last is None or last[3] != appliance_pk or last[0] != values[trigger]:
+                for c in companions:
+                    _state.paired[(appliance_key, c)] = (observed_at + PAIR_WITHIN, appliance_pk)
         for sensor, value in values.items():
             last = _state.last.get((appliance_key, sensor))
             if last is not None and last[3] != appliance_pk:
                 last = None  # another appliance had this key: nothing of its carries over
+            due = _state.paired.get((appliance_key, sensor))
+            if due is not None and (due[1] != appliance_pk or observed_at > due[0]):
+                _state.paired.pop((appliance_key, sensor), None)
+                due = None
+            if due is not None and value is not None:
+                _state.paired.pop((appliance_key, sensor), None)
+                last = None  # it belongs to its trigger's change: recorded, never skipped as unchanged
             if value is None:
                 if last is None or last[0] is None:
                     continue

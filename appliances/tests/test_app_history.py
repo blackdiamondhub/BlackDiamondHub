@@ -283,6 +283,34 @@ class GridTests(HistoryOpBase):
         self.assertTrue(any(end - 300 < oldest_kept < end for end, _v in cut["points"]),
                         "the test must cut through a bucket")
 
+    def test_from_is_the_coverage_boundary_after_the_max_points_cut_too(self):
+        """Every shape: with MAX_POINTS cutting, ``from`` is where the kept answer starts, and nothing kept is
+        older than it."""
+        from bdh_sdk import appliance_contracts as contracts
+
+        from appliances.control import consumer
+
+        u = self.until
+        self.put("setpoint", [(u - 3000 + 400 * i + 7, float(i)) for i in range(6)])
+        self.put("mode_setting", [(u - 3000 + 400 * i, ["eco", "high_demand"][i % 2]) for i in range(6)])
+        with mock.patch.object(consumer, "MAX_POINTS", 2):
+            raw = self.ok("history", self.ask("setpoint"))
+            self.assertEqual((raw["truncated"], raw["from"]), (True, raw["points"][0][0]))
+            stepped = self.ok("history", self.ask("setpoint", step=300))
+            first_end = stepped["points"][0][0]
+            self.assertEqual((stepped["truncated"], stepped["from"]), (True, first_end - 300))
+            self.assertEqual((stepped["from"] - (u - 3600)) % 300, 0)  # on the requested grid
+            seg = self.ok("history", self.ask(shape="changes"))
+            self.assertEqual((seg["truncated"], seg["from"]), (True, seg["segments"][0][0]))
+            self.put("last_fed_at", [(u - 3000 + 400 * i, u - 3000 + 400 * i) for i in range(4)])
+            with mock.patch.object(consumer, "contract_of", lambda a: contracts.BASE["pet_feeder/1"]):
+                fed = self.ok("history", self.ask("last_fed_at", shape="changes"))
+            self.assertEqual((fed["truncated"], fed["from"]), (True, fed["feeds"][0][0]))
+        full = self.ok("history", self.ask("setpoint"))
+        self.assertEqual(full["from"], u - 3600)
+        kept = [p for p in full["points"] if p[0] >= raw["from"]]
+        self.assertEqual(kept, raw["points"])
+
     def test_changes_after_a_cut_start_at_the_oldest_kept_row(self):
         u = self.until
         self.put("mode_setting", [(u - 300, "eco"), (u - 200, "high_demand"), (u - 100, "eco")])
@@ -356,6 +384,18 @@ class FeederRangeTests(HistoryOpBase):
         out = self.feeds(since=31 * 86400)
         self.assertEqual(out["feeds"], [[int(u - 31 * 86400 + 5), 1], [int(u - 35), 3]])
         self.assertFalse(out["truncated"])
+
+    def test_two_feeds_of_the_same_size_in_a_row_both_keep_their_portions(self):
+        """The store records a feed's portions even when they equal the last feed's (store.PAIRED)."""
+        u = self.until
+        self.store.ingest("heater", {"last_fed_at": u - 1000, "last_fed_portions": 2}, u - 1000, "esphome")
+        self.store.ingest("heater", {"last_fed_at": u - 900, "last_fed_portions": 2}, u - 900, "esphome")
+        self.store.ingest("heater", {"last_fed_at": u - 800}, u - 800, "esphome")
+        self.store.ingest("heater", {"last_fed_portions": 2}, u - 780, "esphome")
+        self.store.flush(force=True)
+        out = self.feeds()["feeds"]
+        self.assertEqual(out, [[int(u - 1000), 2], [int(u - 900), 2], [int(u - 800), 2]])
+        self.assertNotIn(None, [p for _at, p in out])
 
     def test_an_unknown_feed_through_the_op_is_unknown(self):
         u = self.until
