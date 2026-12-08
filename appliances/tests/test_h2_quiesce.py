@@ -167,8 +167,9 @@ class NoticeTests(SeamBase):
                 self.assertIn("fa-circle-pause", html)
                 self.assertNotIn("appliances_quiesce", html)
                 self.assertNotIn("--off", html)
-                # The time stays on one line with its dot (no "·" left at a line end).
-                self.assertRegex(html, r'hub tools\. <span class="bdh-paused-at">· Paused [^<]+</span>')
+                # The time is its own muted line, "Paused at <time>", never joined with a dot.
+                self.assertRegex(html, r'hub tools\.</span><span class="bdh-paused-at">Paused at [^<·]+</span>')
+                self.assertNotIn("· Paused", html)
 
     def test_the_time_is_left_out_when_unknown(self):
         quiesce.pause("test")
@@ -176,7 +177,7 @@ class NoticeTests(SeamBase):
         with mock.patch.object(quiesce, "notice", return_value={"at": ""}):
             html = self.page("appliances_connectors")
         self.assertIn("Appliance control is paused", html)
-        self.assertNotIn("· Paused", html)
+        self.assertNotIn("Paused at", html)
 
     def test_a_guest_never_sees_it(self):
         quiesce.pause("test")

@@ -147,8 +147,100 @@ class H2Shots(SeleniumTestCase):
 
     # -- the S14 sheet --------------------------------------------------------------------------------
 
+    def sheet_box(self):
+        return self.browser.execute_script("""
+            var s = document.getElementById('bdh-confirm'), r = function (q) {
+                var e = s.querySelector(q); return e ? e.getBoundingClientRect() : null; };
+            return {hold: r('.bdh-cf-hold').height, card: r('.bdh-cf-card').width, cancel: r('.bdh-cf-cancel').height,
+                    eyebrow: s.querySelector('.bdh-cf-eyebrow').hidden ? '' : s.querySelector('.bdh-cf-eyebrow').textContent,
+                    line: s.querySelector('.bdh-cf-line').hidden, text: s.innerText};""")
+
     def test_s14_sheet(self):
+        """UX rule 11: eyebrow PetKit (· From voice), heading the feeder, the amount on the hold button (96 px
+        on the wall, 76 px on a phone), a ~560 px panel on the wall, Cancel a 48 px text button; day and night."""
         from . import h2_rig
 
         _install, _feeder, path = h2_rig.s14_stage(self, self.admin)
-        self.shoot("s14-sheet", path, "Kitchen feeder", before=lambda: h2_rig.open_sheet(self))
+        b = self.browser
+        for night in (False, True):
+            for (w, h), via in (((1920, 1080), ""), ((390, 844), ""), ((1920, 1080), "voice")):
+                b.set_window_size(w, h)
+                b.get(self.live_server_url + path)
+                wait_for_paint(b)
+                b.execute_script("document.body.classList.toggle('theme-night', arguments[0])", night)
+                h2_rig.open_sheet(self, value=2 if via else 1, via=via)
+                box = self.sheet_box()
+                self.assertEqual(box["eyebrow"], "PetKit · From voice" if via else "PetKit")
+                self.assertIn("Kitchen feeder", box["text"])
+                self.assertIn("Feed 2 portions" if via else "Feed 1 portion", box["text"])
+                self.assertNotIn("Feed:", box["text"])
+                self.assertTrue(box["line"], "no second line without a known equivalent")
+                self.assertGreaterEqual(box["hold"], 96 if w > 600 else 76, box)
+                self.assertGreaterEqual(box["cancel"], 48, box)
+                if w > 600:
+                    self.assertLessEqual(box["card"], 560, box)
+                    self.assertGreaterEqual(box["card"], 480, box)
+                over = b.execute_script("return document.documentElement.scrollWidth > window.innerWidth")
+                self.assertFalse(over, (w, night))
+                tag_ = f"{'-voice' if via else ''}-{'night' if night else 'day'}"
+                b.save_screenshot(os.path.join(OUT, f"s14-sheet{tag_}-{w}.png"))
+
+    # -- paused: the cards and the app page ---------------------------------------------------------
+
+    def test_paused_admin_cards(self):
+        """The admin's Appliances page while paused: the notice, the card's controls dimmed with their labels
+        kept, the amber line "Control is paused for maintenance."."""
+        from appliances.control import ui
+
+        from . import h2_rig
+
+        h2_rig.s14_stage(self, self.admin)
+        quiesce.pause("test")
+        self.addCleanup(quiesce.resume)
+        self.shoot("paused-cards-admin", reverse("appliances"), ui.PAUSED_ADMIN, scroll_to=".apc-ro-paused")
+        self.assertIn("Appliance control is paused", self.browser.find_element(By.TAG_NAME, "body").text)
+
+    def paused_app_page(self, name, user):
+        """The PetKit stand-in page while paused: pressing Feed opens no sheet and the page shows the refusal
+        inline (red circle-xmark, "Not sent", the guest-safe line), never a toast, never the hub's words."""
+        from appliances.control import results
+
+        from . import h2_rig
+
+        _install, _feeder, path = h2_rig.s14_stage(self, self.admin)
+        quiesce.pause("test")
+        self.addCleanup(quiesce.resume)
+        if user is None:
+            self.browser.delete_all_cookies()
+            p = mock.patch("hub.guest_access.allowed", return_value=True)  # PetKit shared with guests
+            p.start()
+            self.addCleanup(p.stop)
+        b = self.browser
+        for w, h in ((1920, 1080), (390, 844)):
+            b.set_window_size(w, h)
+            b.get(self.live_server_url + path)
+            wait_for_paint(b)
+            h2_rig.ask(self, rid=f"paused-{w}")
+            WebDriverWait(b, 10).until(lambda d: any(r.get("request_id") == f"paused-{w}"
+                                                     for r in h2_rig.frame_replies(self) or []))
+            self.assertTrue(b.execute_script("var s = document.getElementById('bdh-confirm'); return !s || s.hidden"),
+                            "the sheet opened while paused")
+            reply = [r for r in h2_rig.frame_replies(self) if r.get("request_id") == f"paused-{w}"][0]
+            self.assertEqual((reply["ok"], reply["error"], reply["message"]), (False, "paused", results.PAUSED_GUEST))
+            b.switch_to.frame(b.find_element(By.ID, "bdh-app-frame"))
+            try:
+                text = b.find_element(By.ID, "res").text
+            finally:
+                b.switch_to.default_content()
+            self.assertEqual(text.splitlines(), ["Not sent", "Control is paused for now. Try again later."])
+            whole = b.find_element(By.TAG_NAME, "body").text
+            for word in ("maintenance", "hub tools", "Appliance control is paused"):
+                self.assertNotIn(word, whole)
+            self.assertFalse(b.execute_script("return !!document.querySelector('.toast.show, .bdh-toast')"))
+            b.save_screenshot(os.path.join(OUT, f"{name}-{w}.png"))
+
+    def test_paused_app_page_admin(self):
+        self.paused_app_page("paused-feed-refused-admin", self.admin)
+
+    def test_paused_app_page_guest(self):
+        self.paused_app_page("paused-feed-refused-guest", None)

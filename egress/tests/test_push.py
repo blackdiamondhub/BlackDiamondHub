@@ -71,7 +71,7 @@ class DailyTests(PushTestCase):
         title, body, click = self.sent[0]
         self.assertEqual(title, "Apps: worth a look")
         self.assertEqual(body.splitlines(), ["Weather: 1 new name.", "Frame: 1 new name, 1 doesn't match.",
-                                             "Open Settings → Apps."])
+                                             "Open Settings → Apps."])
         self.assertEqual(click, "/settings/apps/")
         self.assertClean(self.sent[0])
         # Later the same day: kept for tomorrow morning, after quiet hours.
@@ -91,14 +91,14 @@ class DailyTests(PushTestCase):
         push.tick(at(3, 12, 16))
         title, body, click = self.sent[0]
         self.assertEqual(title, "Weather: worth a look")
-        self.assertEqual(body, "Weather: 2 new names.\nOpen Settings → Apps → Weather → Talks to.")
+        self.assertEqual(body, "Weather: 2 new names.\nOpen Settings → Apps → Weather → Talks to.")
         self.assertEqual(click, "/settings/apps/weather/manage/?show=talks-to")
 
     def test_mismatch_only_wording(self):
         self.mismatch("weather", at(3, 12))
         push.tick(at(3, 12, 16))
         self.assertEqual(self.sent[0][1], "Weather: 1 connection doesn't match.\n"
-                                          "Often harmless, but worth a look: Settings → Apps → Weather → Talks to.")
+                                          "Often harmless, but worth a look: Settings → Apps → Weather → Talks to.")
 
     def test_at_most_three_apps(self):
         for i, app in enumerate(("weather", "frame", "flights", "webcams")):

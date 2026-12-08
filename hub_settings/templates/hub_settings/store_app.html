@@ -1,5 +1,5 @@
 {% extends 'hub_settings/_layout.html' %}
-{% load static broker_tags %}
+{% load static broker_tags navpath %}
 
 {% block section %}
 {% include 'hub_settings/_apps_style.html' %}
@@ -73,8 +73,8 @@
 <section class="hst-card" id="ap-readers">
     <h3>Apps that read from it</h3>
     {% for r in readers %}
-    {% for name in r.granted %}<div class="hst-row ap-perm"><i class="fa-solid fa-database" aria-hidden="true"></i><div class="lbl"><b>{{ name }} will be able to read: {{ r.title }}</b><small>You can turn this off on {{ name }}'s page in Settings › Apps.</small></div></div>{% endfor %}
-    {% for name in r.declined %}<div class="hst-row ap-perm"><i class="fa-solid fa-database" aria-hidden="true" style="opacity:.5"></i><div class="lbl"><b>{{ name }} asked to read this; it's off</b><small>{{ r.title|capfirst }}. Turn it on in Settings › Apps › {{ name }}.</small></div></div>{% endfor %}
+    {% for name in r.granted %}<div class="hst-row ap-perm"><i class="fa-solid fa-database" aria-hidden="true"></i><div class="lbl"><b>{{ name }} will be able to read: {{ r.title }}</b><small>You can turn this off on {{ name }}'s page in {% navpath "Settings" "Apps" %}.</small></div></div>{% endfor %}
+    {% for name in r.declined %}<div class="hst-row ap-perm"><i class="fa-solid fa-database" aria-hidden="true" style="opacity:.5"></i><div class="lbl"><b>{{ name }} asked to read this; it's off</b><small>{{ r.title|capfirst }}. Turn it on in {% navpath "Settings" "Apps" name %}.</small></div></div>{% endfor %}
     {% endfor %}
 </section>
 {% endif %}

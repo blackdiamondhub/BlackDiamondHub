@@ -90,11 +90,40 @@ def _contract(appliance):
     return contract_of(appliance)
 
 
-def sheet(appliance, ctl, control, value):
-    """The sheet's words, from the hub: ``{title, line, hold, pending}``."""
+#: Known plain equivalents of a value, for the sheet's second line (UX rule 11: only when one is known).
+#: Empty: a PetKit portion's size depends on the feeder's settings, which the hub doesn't read.
+EQUIVALENTS = {}
+
+
+def hold_words(appliance, ctl, control, value):
+    """The hold button's words: the action and its amount ("Feed 1 portion", "Feed 2 portions"); the
+    action alone when its value isn't a number (a schedule edit, a toggle reads its own words)."""
     label = (ctl.label or control) if ctl is not None else control
-    return {"title": appliance.name, "line": f"{label}: {results.value_words(appliance, control, value)}",
-            "hold": label, "pending": "Sending…"}  # the press is the instruction: the action's name only
+    if ctl is not None and ctl.type == "bool":
+        return results.value_words(appliance, control, value)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f"{label} {results.value_words(appliance, control, value)}"
+    return label
+
+
+def sheet(appliance, ctl, control, value, app_name="", by_voice=False):
+    """The sheet's words, from the hub (UX rule 11, ui-surfaces confirm sheet): ``{eyebrow, title, line,
+    hold, pending}``. The eyebrow is the app ("PetKit", "PetKit · From voice"), the heading the appliance,
+    the amount is on the hold button; ``line`` only for a known equivalent ("¼ cup"), else empty."""
+    eyebrow = (app_name or "") + (" · From voice" if by_voice and app_name else "From voice" if by_voice else "")
+    return {"eyebrow": eyebrow, "title": appliance.name, "line": EQUIVALENTS.get((control, value), ""),
+            "hold": hold_words(appliance, ctl, control, value), "pending": "Sending…"}
+
+
+def _via(request):
+    """How the ask started, for the eyebrow only ("voice" or ""): words, never a permission."""
+    import json
+
+    try:
+        via = json.loads(request.body or b"{}").get("via")
+    except (ValueError, AttributeError):
+        return ""
+    return via if via == "voice" else ""
 
 
 @csrf_exempt  # checked in _guard, so a failure answers in the seam's words
@@ -136,7 +165,11 @@ def prepare(request):
         now = timezone.now()
         conf = _create(sk, who, install, key, control, value, request_id, gen, ep, authority, now)
     log.info("appliances: confirmation %s prepared for %s.%s", str(conf.id)[:8], key, control)
-    return _yes(id=str(conf.id), expires_in=int(TTL.total_seconds()), sheet=sheet(appliance, ctl, control, value),
+    from broker.names import install_name
+
+    by_voice = _via(request) == "voice"
+    return _yes(id=str(conf.id), expires_in=int(TTL.total_seconds()),
+                sheet=sheet(appliance, ctl, control, value, app_name=install_name(install), by_voice=by_voice),
                 redeem=reverse("confirm_redeem", args=[conf.id]), cancel=reverse("confirm_cancel", args=[conf.id]))
 
 

@@ -21,6 +21,7 @@ from django.views.decorators.http import require_POST
 
 from broker import catalog, contracts, grants, ha_policy, jobs, leases, names, services, shares, supervisor
 from broker.models import AppInstall, AuditEntry, ShareBlob, ShareGrant
+from hub import navpath
 from hub.modes import plugins
 
 from . import ha as ha_config, resources
@@ -113,11 +114,11 @@ APPLIANCE_ROWS = {
     "read": ("fa-plug", "See appliances", ""),
     "history": ("fa-chart-line", "See appliance history", ""),
     "control": ("fa-sliders", "Control appliances",
-                "Each appliance also needs Allow control in Settings → Connectors."),
+                f"Each appliance also needs Allow control in {navpath.settings('Connectors')}."),
 }
 OWN_APPLIANCES = {"icon": "fa-plug", "title": "Its own appliances",
                   "detail": "Reads and changes the appliances it connects. "
-                            "Changes need Allow control in Settings → Connectors."}
+                            f"Changes need Allow control in {navpath.settings('Connectors')}."}
 UNKNOWN_APPLIANCE = "This hub doesn't know this kind of appliance, so it can't be turned on."
 #: On a third-party app's Control appliances row (never its publisher's name: the app declares that).
 THIRD_PARTY = "Third-party app, not one of the hub's own."
@@ -602,8 +603,8 @@ def _fits(entry):
 
 
 NO_ROOM = ("This app's memory allowance exceeds the remaining app budget, not the free disk space. "
-           "Adjust the app memory budget in Settings > Apps, or uninstall another app.")
-NO_HA = "This app works through Home Assistant. Set it up under Settings › Home Assistant first."
+           f"Adjust the app memory budget in {navpath.settings('Apps')}, or uninstall another app.")
+NO_HA = f"This app works through Home Assistant. Set it up under {navpath.settings('Home Assistant')} first."
 
 
 def _missing_ha(permissions):
@@ -1357,7 +1358,7 @@ def _appliances_note(app, chosen, outcome, names):
     if removed:
         text += f" {_names_and(removed)} {'was' if len(removed) == 1 else 'were'} removed."
     text += (f" {_names_and(pending)} {'is' if len(pending) == 1 else 'are'} still being removed: the history "
-             "database didn't answer. The hub keeps trying; you can see it in Settings → Connectors.")
+             f"database didn't answer. The hub keeps trying; you can see it in {navpath.settings('Connectors')}.")
     return text, True
 
 

@@ -290,3 +290,35 @@ class BrowserBoundaryTests(S14Base):
         self.assertNotIn(prep["id"], text)
         for cmd in Command.objects.all():
             self.assertNotIn(str(cmd.pk), text)
+
+
+class SheetWordsTests(S14Base):
+    """UX rule 11 / ui-surfaces confirm sheet: eyebrow = the app, heading = the appliance, the amount on the
+    hold button, a second line only for a known equivalent. The class: no sheet word carries "Feed: N"."""
+
+    def test_the_sheet_says_who_what_and_how_much_on_the_button(self):
+        for value, hold in ((1, "Feed 1 portion"), (2, "Feed 2 portions")):
+            with self.subTest(value):
+                s = self.prepared(value=value)["sheet"]
+                self.assertEqual((s["eyebrow"], s["title"], s["line"], s["hold"]),
+                                 ("PetKit", "Kitchen feeder", "", hold))
+
+    def test_from_voice_is_in_the_eyebrow_only(self):
+        s = self.prepared(via="voice")["sheet"]
+        self.assertEqual(s["eyebrow"], "PetKit · From voice")
+        self.assertEqual(self.prepared(via="tool")["sheet"]["eyebrow"], "PetKit")
+
+    def test_a_known_equivalent_is_the_second_line(self):
+        with mock.patch.dict(confirm.EQUIVALENTS, {("feed", 1): "¼ cup"}):
+            self.assertEqual(self.prepared()["sheet"]["line"], "¼ cup")
+
+    def test_negative_control_no_colon_amount_anywhere(self):
+        for value in (1, 2, 10):
+            s = self.prepared(value=value)["sheet"]
+            for k, v in s.items():
+                self.assertNotRegex(str(v), r"\w:\s*\d", (k, v))
+        # The template carries no amount of its own either.
+        from django.template.loader import get_template
+        src = get_template("broker/_confirm_sheet.html").template.source
+        self.assertNotIn("Feed:", src)
+        self.assertNotIn('data-hold-variant="compact"', src)

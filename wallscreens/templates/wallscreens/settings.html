@@ -1,5 +1,5 @@
 {% extends 'hub_settings/_layout.html' %}
-{% load static %}
+{% load static navpath %}
 
 {% block section %}
 <link rel="stylesheet" href="{% static 'wallscreens/settings.css' %}">
@@ -45,7 +45,7 @@
         {% include 'wallscreens/_row.html' %}
     {% endfor %}
     </div>
-    <div class="hst-foot wsc-empty" id="wsc-empty"{% if rows %} hidden{% endif %}>No wall screen is set up yet. Sign in at a wall screen, open Settings → Wall screens there, and choose Set up remote sign-in.</div>
+    <div class="hst-foot wsc-empty" id="wsc-empty"{% if rows %} hidden{% endif %}>No wall screen is set up yet. Sign in at a wall screen, open {% navpath "Settings" "Wall screens" %} there, and choose Set up remote sign-in.</div>
     <div class="hst-foot wsc-tz">{{ tz_note }}</div>
 </section>
 
@@ -62,7 +62,7 @@
                 {% elif stays_installed %}
                 <small>When an admin stay starts in Stays, every wall screen signs in. When it ends, or a guest stay starts, every wall screen signs out, including ones signed in by hand.</small>
                 {% else %}
-                <small>Needs the Stays app. Add it in Settings → Apps.</small>
+                <small>Needs the Stays app. Add it in {% navpath "Settings" "Apps" %}.</small>
                 {% endif %}
             </div>
             <div class="ctl">

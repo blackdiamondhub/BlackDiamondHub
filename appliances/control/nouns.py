@@ -9,7 +9,9 @@
 from bdh_sdk import appliance_contracts as ac
 
 MAX_NAMES = 3
-SETTINGS_PATH = "Settings → Connectors"
+from hub import navpath
+
+SETTINGS_PATH = navpath.settings("Connectors")
 
 #: base type -> (singular with article, plural noun); None: uncountable, the same word for any number.
 _NOUNS = {

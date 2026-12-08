@@ -8,10 +8,10 @@ pages), full width, above every other note, no dismiss button, never names the c
     .bdh-paused > i { color: #ffc94d; font-size: 20px; flex: none; margin-top: 1px; }
     .bdh-paused b { display: block; color: #ffc94d; font-size: 16px; margin-bottom: 2px; }
     .bdh-paused span { display: block; }
-    .bdh-paused span .bdh-paused-at { display: inline; white-space: nowrap; }
+    .bdh-paused .bdh-paused-at { margin-top: 4px; color: var(--mut, #9fb2cc); font-size: 14px; }
 </style>
 <div class="bdh-paused" id="appliances-paused" role="status">
     <i class="fa-solid fa-circle-pause" aria-hidden="true"></i>
-    <div><b>Appliance control is paused</b><span>Apps, voice and guests can't change appliances right now. Readings still update. An admin turns it back on with the hub tools.{% if paused.at %} <span class="bdh-paused-at">· Paused {{ paused.at }}</span>{% endif %}</span></div>
+    <div><b>Appliance control is paused</b><span>Apps, voice and guests can't change appliances right now. Readings still update. An admin turns it back on with the hub tools.</span>{% if paused.at %}<span class="bdh-paused-at">Paused at {{ paused.at }}</span>{% endif %}</div>
 </div>
 {% endif %}

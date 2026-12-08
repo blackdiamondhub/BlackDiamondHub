@@ -6,17 +6,21 @@
   .bdh-cf { position: fixed; inset: 0; z-index: 1060; display: flex; align-items: center; justify-content: center;
             background: rgba(4, 10, 20, .62); padding: 16px; }
   .bdh-cf[hidden] { display: none; }
-  .bdh-cf-card { width: 100%; max-width: 440px; background: #14233a; color: #e8eef7; border-radius: 16px;
+  .bdh-cf-card { width: 100%; max-width: 560px; background: #14233a; color: #e8eef7; border-radius: 16px;
                  border: 1px solid rgba(255, 255, 255, .12); padding: 22px 22px 18px; box-shadow: 0 18px 48px rgba(0, 0, 0, .45); }
-  .bdh-cf-title { font-size: 1.2rem; font-weight: 600; margin: 0 0 6px; overflow-wrap: anywhere; }
-  .bdh-cf-line { font-size: 1.05rem; margin: 0 0 18px; color: #c9d6e8; overflow-wrap: anywhere; }
+  .bdh-cf-eyebrow { font-size: .8rem; letter-spacing: .1em; text-transform: uppercase; font-weight: 700; color: #9fb2cc;
+                    margin: 0 0 6px; overflow-wrap: anywhere; }
+  .bdh-cf-eyebrow[hidden], .bdh-cf-line[hidden] { display: none; }
+  .bdh-cf-title { font-size: 1.5rem; font-weight: 600; margin: 0 0 18px; overflow-wrap: anywhere; }
+  .bdh-cf-line { font-size: 1.05rem; margin: -12px 0 18px; color: #c9d6e8; overflow-wrap: anywhere; }
   .bdh-cf-err { display: flex; gap: 8px; align-items: baseline; margin: -6px 0 14px; color: #ff9a9a; }
   .bdh-cf-err[hidden] { display: none; }
   .bdh-cf-acts { display: flex; flex-direction: column; gap: 10px; }
-  .bdh-cf-acts .bdh-hold { width: 100%; }
-  .bdh-cf-cancel { min-height: 48px; border-radius: 12px; border: 1px solid rgba(255, 255, 255, .22); background: transparent;
-                   color: #e8eef7; font-size: 1rem; }
-  .bdh-cf-cancel:hover, .bdh-cf-cancel:focus-visible { background: rgba(255, 255, 255, .08); }
+  .bdh-cf-acts .bdh-hold { width: 100%; }  /* the SDK's bar: 96 px on the wall, 76 px on phones (rule 11) */
+  /* Cancel: a text button (UX rule 11), its target 48 px. */
+  .bdh-cf-cancel { align-self: center; min-height: 48px; min-width: 120px; padding: 0 20px; border: 0; border-radius: 12px;
+                   background: transparent; color: #c9d6e8; font-size: 1.05rem; }
+  .bdh-cf-cancel:hover, .bdh-cf-cancel:focus-visible { background: rgba(255, 255, 255, .08); color: #e8eef7; }
   @media (max-width: 600px) {
     .bdh-cf { align-items: flex-end; padding: 0; }
     .bdh-cf-card { max-width: none; border-radius: 16px 16px 0 0; padding-bottom: calc(18px + env(safe-area-inset-bottom, 0px)); }
@@ -24,11 +28,12 @@
 </style>
 <div id="bdh-confirm" class="bdh-cf" hidden role="dialog" aria-modal="true" aria-labelledby="bdh-cf-title">
   <div class="bdh-cf-card">
+    <p class="bdh-cf-eyebrow" hidden></p>
     <h2 id="bdh-cf-title" class="bdh-cf-title"></h2>
-    <p class="bdh-cf-line"></p>
+    <p class="bdh-cf-line" hidden></p>
     <p class="bdh-cf-err" hidden><i class="fa-solid fa-circle-xmark" aria-hidden="true"></i><span></span></p>
     <div class="bdh-cf-acts">
-      <button type="button" class="bdh-hold bdh-cf-hold" data-bdh-hold data-hold-variant="compact" data-hold-pending="Sending…"><span class="lbl"></span></button>
+      <button type="button" class="bdh-hold bdh-cf-hold" data-bdh-hold data-hold-pending="Sending…"><span class="lbl"></span></button>
       <button type="button" class="bdh-cf-cancel">Cancel</button>
     </div>
   </div>

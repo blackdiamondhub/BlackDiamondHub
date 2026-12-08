@@ -200,18 +200,21 @@ def grid_for(ctl, info):
 # -- the section --------------------------------------------------------------------------------------
 
 def _note(state, appliance, install):
+    from hub import navpath
+
     settings_url = reverse("appliances_connectors") + f"#appliance-{appliance.key}"
     if state == GATE_CLOSED:
         return {"text": "Control is off for this hub."}
     if state == NOT_ALLOWED:
-        return {"text": "Control is off.", "link": "Allow it in Settings → Connectors ›", "url": settings_url}
+        return {"text": "Control is off.", "link": f"Allow it in {navpath.settings('Connectors')}",
+                "url": settings_url}
     if state == RENEW:
-        return {"text": "Control is off until you", "link": "allow it again in Settings → Connectors ›",
+        return {"text": "Control is off until you", "link": f"allow it again in {navpath.settings('Connectors')}",
                 "url": settings_url}
     if state == STOPPED:
         from broker.names import install_name
 
-        return {"text": f"The {install_name(install)} connector isn't running.", "link": "Settings → Apps ›",
+        return {"text": f"The {install_name(install)} connector isn't running.", "link": navpath.settings("Apps"),
                 "url": reverse("hub_settings_apps")}
     if state == NO_READING:
         return {"text": "Waiting for its first reading."}
@@ -225,7 +228,7 @@ def _note(state, appliance, install):
         from broker.names import install_name
 
         name = install_name(install)
-        return {"text": f"Change it from {name}.", "link": f"Open {name} →", "url": f"/apps/{install.app_id}/"}
+        return {"text": f"Change it from {name}.", "link": navpath.after(f"Open {name}"), "url": f"/apps/{install.app_id}/"}
     return None
 
 

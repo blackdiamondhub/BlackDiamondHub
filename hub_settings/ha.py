@@ -63,7 +63,9 @@ def connection(instance=None):
 
     rows = _rows()
     if not rows:
-        raise HAError("Home Assistant isn't set up (Settings → Home Assistant)")
+        from hub import navpath
+
+        raise HAError(f"Home Assistant isn't set up ({navpath.settings('Home Assistant')})")
     if instance is None:
         instance = default_id()
     row = next((r for r in rows if r.id == instance), None)

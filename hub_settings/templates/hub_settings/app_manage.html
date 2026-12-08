@@ -1,5 +1,5 @@
 {% extends 'hub_settings/_layout.html' %}
-{% load static broker_tags %}
+{% load static broker_tags navpath %}
 
 {% block section %}
 {% if app.busy %}<meta http-equiv="refresh" content="3">{% endif %}
@@ -186,7 +186,7 @@
             <legend class="ap-sub">Its appliances: <span data-appl-names>{{ uninstall.appliances|join:", " }}</span></legend>
             <label class="ap-choice"><input type="radio" name="appliances" value="keep" checked>
                 <span><b>Keep them, with no connector</b>
-                <small>Their readings, history and mapping stay. They show "No connector" and send no alerts until you connect them again. <span data-reconnect-yes{% if not uninstall.reconnects %} hidden{% endif %}>Reinstalling {{ app.label }} reconnects them.</span><span data-reconnect-no{% if uninstall.reconnects %} hidden{% endif %}>After a reinstall, connect them in Settings → Connectors.</span></small></span></label>
+                <small>Their readings, history and mapping stay. They show "No connector" and send no alerts until you connect them again. <span data-reconnect-yes{% if not uninstall.reconnects %} hidden{% endif %}>Reinstalling {{ app.label }} reconnects them.</span><span data-reconnect-no{% if uninstall.reconnects %} hidden{% endif %}>After a reinstall, connect them in {% navpath "Settings" "Connectors" %}.</span></small></span></label>
             <label class="ap-choice"><input type="radio" name="appliances" value="remove">
                 <span><b>Remove them and their history</b>
                 <small>Deletes their readings, incidents and history. This can't be undone.</small></span></label>

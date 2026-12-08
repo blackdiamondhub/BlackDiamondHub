@@ -144,7 +144,7 @@ def send(app_id, app_title, note, click_path=None):
         with _lock:
             first, _no_topic_logged = not _no_topic_logged, True
         if first:
-            log.info("phone notifications are off: no ntfy topic in Settings → Phone notifications")
+            log.info("phone notifications are off: no ntfy topic in Settings, Phone notifications")
         return False, "no_topic"
     now = time.monotonic()
     key = note.get("key")

@@ -1,5 +1,5 @@
 {% extends 'base.html' %}
-{% load static %}
+{% load static navpath %}
 
 {% block navbar_title %}Appliances{% endblock %}
 
@@ -240,7 +240,7 @@
         </details>
     </section>
     {% empty %}
-    <p class="ap-empty">No appliances yet. Add one under <a href="{% url 'appliances_connectors' %}">Settings &rsaquo; Connectors</a>.</p>
+    <p class="ap-empty">No appliances yet. Add one under <a href="{% url 'appliances_connectors' %}">{% navpath "Settings" "Connectors" %}</a>.</p>
     {% endfor %}
 </div>
 

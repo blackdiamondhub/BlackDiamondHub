@@ -180,7 +180,7 @@
                 method: 'POST', credentials: 'same-origin', cache: 'no-store',
                 headers: {'Content-Type': 'application/json', 'X-CSRFToken': frame.dataset.csrf || ''},
                 body: JSON.stringify({app_id: frame.dataset.appId, key: d.key, control: d.control,
-                                      value: d.value, request_id: rid}),
+                                      value: d.value, request_id: rid, via: d.via === 'voice' ? 'voice' : ''}),
             }).then(hubReply).then(function (res) {
                 var j = res.d;
                 if (res.signedOut) j = {ok: false, error: 'signed_out', message: hubReply.SIGN_IN};
@@ -218,8 +218,12 @@
         var cancelBtn = sheet.querySelector('.bdh-cf-cancel');
         var err = sheet.querySelector('.bdh-cf-err');
         var answered = false, timer = null;
+        var eyebrow = sheet.querySelector('.bdh-cf-eyebrow'), line = sheet.querySelector('.bdh-cf-line');
+        eyebrow.textContent = j.sheet.eyebrow || '';
+        eyebrow.hidden = !j.sheet.eyebrow;
         sheet.querySelector('.bdh-cf-title').textContent = j.sheet.title || '';
-        sheet.querySelector('.bdh-cf-line').textContent = j.sheet.line || '';
+        line.textContent = j.sheet.line || '';
+        line.hidden = !j.sheet.line;  // only a known equivalent ("¼ cup"); the amount is on the button
         err.hidden = true;
         hold.setAttribute('data-hold-pending', j.sheet.pending || 'Sending…');
         window.bdh.hold.label(hold, j.sheet.hold || 'Confirm');

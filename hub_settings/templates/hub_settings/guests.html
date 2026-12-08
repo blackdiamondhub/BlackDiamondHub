@@ -1,5 +1,5 @@
 {% extends 'hub_settings/_layout.html' %}
-{% load broker_tags %}
+{% load broker_tags navpath %}
 
 {% block section %}
 {% include 'hub_settings/_guests_style.html' %}
@@ -48,7 +48,7 @@
         {% else %}
         <p class="gv-tip">No installed app has anything for guests.</p>
         {% endif %}
-        <p class="gv-foot">A shared app can still show information from a hidden app if you let it read that app's data (Apps → Manage → Permissions).</p>
+        <p class="gv-foot">A shared app can still show information from a hidden app if you let it read that app's data ({% navpath "Settings" "Apps" "Manage" "Permissions" %}).</p>
         <p class="gv-foot">Open screens drop a hidden app's tiles and pages within about 20 seconds. A live camera view that's already playing may keep running until that screen is reloaded.</p>
     </section>
     {% if locked %}

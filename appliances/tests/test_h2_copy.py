@@ -89,7 +89,7 @@ class CarryCopyTests(SimpleTestCase):
     """UX's approval-card line and approved note, at N = 1, 2, 3, 4, 5, 4 with one unnamed and all unnamed.
     (N = 0 shows neither: the view only renders them for a carry set; see CarryViewTests.)"""
 
-    TAIL = " under the new rules. You can turn it off in Settings → Connectors."
+    TAIL = " under the new rules. You can turn it off in Settings → Connectors."
 
     def test_card_line(self):
         cases = [

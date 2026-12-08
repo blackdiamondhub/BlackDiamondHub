@@ -31,7 +31,7 @@ from django.db.models import F
 from django.utils import timezone
 
 from bdh_sdk import appliances as ap
-from hub import quiet_hours
+from hub import navpath, quiet_hours
 
 from .models import (
     AMBIGUOUS, DNS_LEAK, FAILED, GATHERING, LOCAL_NAME, MISMATCH, NEW_DOMAIN, SENDING, SENT, EgressNotice,
@@ -51,7 +51,7 @@ RETRYABLE = ("dns", "refused", "connect_timeout")
 SEND_TIMEOUT = (3.05, 5)  # connect, read: the send holds the reporting lock
 
 DNS_LINE = ("Apps that should have no internet access may be able to send small amounts of data out. "
-            "This usually follows a system update on the hub. See Settings → Apps.")
+            f"This usually follows a system update on the hub. See {navpath.settings('Apps')}.")
 
 
 def _tz():
@@ -147,15 +147,15 @@ def compose(notices):
         name = _app_name(app_id)
         new, mism, local = apps[app_id]
         lines.append(app_line(name, new, mism, local))
-        lines.append(f"Often harmless, but worth a look: Settings → Apps → {name} → Talks to." if mism
-                     else f"Open Settings → Apps → {name} → Talks to.")
+        where = navpath.settings("Apps", name, "Talks to")
+        lines.append(f"Often harmless, but worth a look: {where}." if mism else f"Open {where}.")
         return f"{name}: worth a look", "\n".join(lines), f"/settings/apps/{app_id}/manage/?show=talks-to"
     for app_id in order[:MAX_APPS]:
         lines.append(app_line(_app_name(app_id), *apps[app_id]))
     if len(order) > MAX_APPS:
         more = len(order) - MAX_APPS
         lines.append(f"…and {more} more {_plural(more, 'app', 'apps')}.")
-    lines.append("Open Settings → Apps.")
+    lines.append(f"Open {navpath.settings('Apps')}.")
     return "Apps: worth a look", "\n".join(lines), "/settings/apps/"
 
 

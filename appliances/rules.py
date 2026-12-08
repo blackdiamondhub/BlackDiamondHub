@@ -245,8 +245,11 @@ def conditions(appliance, now):
         values = list(CurrentValue.objects.filter(appliance=appliance))
         if not values:
             unknown = True
-            unknown_headline = ("Not set up yet: map it in Settings → Connectors." if mapping is None
-                                else "Not set up yet: approve its mapping in Settings → Connectors.")
+            from hub import navpath
+
+            where = navpath.settings("Connectors")
+            unknown_headline = (f"Not set up yet: map it in {where}." if mapping is None
+                                else f"Not set up yet: approve its mapping in {where}.")
         else:
             newest = max(v.observed_at for v in values)
             if bound_since is not None and bound_since > newest:

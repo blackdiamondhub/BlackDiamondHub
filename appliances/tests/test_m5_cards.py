@@ -37,8 +37,16 @@ class CardTests(OpsBase):
         self.assertIn("Reported by PetKit", card)
         self.assertNotIn("via ", card)
         self.assertIn("petkit_desiccant_days", card)  # an extension sensor is shown like a base one
-        # pet_feeder/1 has a feed control, but this card never sends: the app's page does (H2 confirm sheet)
-        self.assertNotIn("data-apc", card)
+        # pet_feeder/1 has a feed control, but this card never sends: the app's page does (H2 confirm sheet).
+        # The card shows the control's state read-only (review F5): every control locked, no send.
+        import json
+        import re
+
+        sec = json.loads(re.search(r'<div class="apc" data-apc><script type="application/json">(.*?)</script>',
+                                   card, re.S).group(1))
+        self.assertTrue(sec["readonly"])
+        self.assertFalse(sec["enabled"])
+        self.assertTrue(all(c["locked"] for c in sec["controls"]), sec)
         self.assertNotIn("Not connected", card)
 
     def test_open_app_only_for_a_connector_with_pages(self):

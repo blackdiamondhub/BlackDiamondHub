@@ -263,7 +263,7 @@ class PermRowsFlowTests(ConsumerRig, SeleniumTestCase):
                 control = rows["Control appliances"]
                 self.assertIn("fa-sliders", control["icon"])
                 self.assertEqual(control["box"], {"checked": False, "disabled": False})
-                self.assertIn("Each appliance also needs Allow control in Settings → Connectors.", control["text"])
+                self.assertIn("Each appliance also needs Allow control in Settings → Connectors.", control["text"])
                 self.assertIn("Water heater: mode", control["text"])
                 for r in rows.values():
                     self.assertTrue(r["fits"], r)
@@ -275,7 +275,7 @@ class PermRowsFlowTests(ConsumerRig, SeleniumTestCase):
         self.assertIsNotNone(m, width)
         self.assertEqual((m["title"], m["text"], m["count"], m["last"]),
                          ("Control appliances", "Third-party app, not one of the hub's own.", 1, True))
-        self.assertIn("Allow control in Settings → Connectors.", m["after"])
+        self.assertIn("Allow control in Settings → Connectors.", m["after"])
         self.assertIn("fa-circle-info", m["icon"])
         self.assertEqual(m["hidden"], "true")
         self.assertEqual((m["color"], m["iconColor"]), ("rgb(124, 196, 255)", "rgb(124, 196, 255)"))  # --acc2
@@ -430,7 +430,7 @@ class ConsumerShotsTests(ConsumerRig, SeleniumTestCase):
         self.store_entry(publisher=settings.FIRST_PARTY_PUBLISHERS[0])  # the marker has its own shots (P7–P9)
         self.shoot("P1-install", reverse("hub_settings_store_app", args=["dash"]), ".ap-perm",
                    ["See appliances", "See appliance history", "Control appliances",
-                    "Each appliance also needs Allow control in Settings → Connectors."])
+                    "Each appliance also needs Allow control in Settings → Connectors."])
 
     def test_manage_control_off_and_on(self):
         self.quiet_settings()

@@ -88,17 +88,39 @@ def sending(install, appliance, *, value=1, control="feed", send_in=timedelta(se
 
 # -- S14 in a browser: the PetKit page asks the hub's sheet for "feed" ---------------------------------
 
-#: The stand-in PetKit page: asks the shell for a screen confirmation and keeps each answer.
-S14_PAGE = """<!doctype html><title>PetKit</title><p>PetKit</p>
+#: The stand-in PetKit page: asks the shell for a screen confirmation, keeps each answer and shows a refusal
+#: inline under its Feed button as the app beta will (a red circle-xmark, "Not sent", the hub's words; never
+#: a toast). The real page's rendering is the app beta's (and its page tests'); this stands in for shots.
+S14_PAGE = """<!doctype html><html><head><title>PetKit</title><meta name="viewport" content="width=device-width">
+<style>
+body { margin: 0; padding: 24px; background: #0e1726; color: #e8eef7; font: 18px/1.4 system-ui, sans-serif; }
+.card { max-width: 560px; border-radius: 16px; background: #14233a; padding: 20px 22px; }
+.card h2 { margin: 0 0 4px; font-size: 22px; } .card p { margin: 0 0 16px; color: #9fb2cc; }
+#feed { min-height: 56px; min-width: 160px; border: 0; border-radius: 12px; background: #1d6fc0; color: #fff; font-size: 20px; }
+#res { display: flex; gap: 10px; align-items: flex-start; margin-top: 14px; }
+#res[hidden] { display: none; } #res svg { width: 22px; height: 22px; flex: none; margin-top: 2px; }
+#res b { display: block; color: #ff8a8a; } #res span { display: block; color: #c9d6e8; }
+</style></head><body>
+<div class="card"><h2>Kitchen feeder</h2><p>Last fed 7:02 AM</p>
+<button type="button" id="feed" onclick="ask('feed-' + Date.now())">Feed</button>
+<div id="res" role="status" hidden><svg viewBox="0 0 512 512" aria-hidden="true"><path fill="#ff6b6b" d="M256 512A256 256 0 1 0 256 0a256 256 0 1 0 0 512zM175 175c9.4-9.4 24.6-9.4 33.9 0l47 47 47-47c9.4-9.4 24.6-9.4 33.9 0s9.4 24.6 0 33.9l-47 47 47 47c9.4 9.4 9.4 24.6 0 33.9s-24.6 9.4-33.9 0l-47-47-47 47c-9.4 9.4-24.6 9.4-33.9 0s-9.4-24.6 0-33.9l47-47-47-47c-9.4-9.4-9.4-24.6 0-33.9z"/></svg><div><b>Not sent</b><span></span></div></div>
+</div>
 <script>
 window.replies = [];
 window.addEventListener('message', function (e) {
-  if (e.data && e.data.type === 'bdh.confirm.result') window.replies.push(e.data);
+  if (!e.data || e.data.type !== 'bdh.confirm.result') return;
+  window.replies.push(e.data);
+  var res = document.getElementById('res');
+  if (!e.data.ok && e.data.error !== 'cancelled' && e.data.message) {
+    res.querySelector('span').textContent = e.data.message;
+    res.hidden = false;
+  }
 });
-window.ask = function (rid, value) {
-  parent.postMessage({bdh: 1, type: 'bdh.confirm', key: KEY, control: 'feed', value: value || 1, request_id: rid}, '*');
+window.ask = function (rid, value, via) {
+  parent.postMessage({bdh: 1, type: 'bdh.confirm', key: KEY, control: 'feed', value: value || 1, request_id: rid,
+                      via: via || ''}, '*');
 };
-</script>"""
+</script></body></html>"""
 
 
 def serve_page(test, body):
@@ -151,7 +173,23 @@ def s14_stage(test, user, app_id="petkit"):
     return install, Appliance.objects.get(pk=feeder.pk), f"/apps/{app_id}/"
 
 
-def open_sheet(test, path=None, rid="r1", value=1):
+def ask(test, rid="r1", value=1, via=""):
+    """In the browser: ask from inside the app frame (no wait for the sheet)."""
+    from selenium.webdriver.common.by import By
+    from selenium.webdriver.support import expected_conditions as EC
+    from selenium.webdriver.support.ui import WebDriverWait
+
+    b = test.browser
+    frame = WebDriverWait(b, 15).until(EC.presence_of_element_located((By.ID, "bdh-app-frame")))
+    b.switch_to.frame(frame)
+    try:
+        WebDriverWait(b, 15).until(lambda d: d.execute_script("return !!window.ask"))
+        b.execute_script("window.ask(arguments[0], arguments[1], arguments[2])", rid, value, via)
+    finally:
+        b.switch_to.default_content()
+
+
+def open_sheet(test, path=None, rid="r1", value=1, via=""):
     """In the browser: (optionally load ``path``,) ask from inside the app frame, back to the hub page
     and wait for the sheet."""
     from selenium.webdriver.common.by import By
@@ -164,7 +202,7 @@ def open_sheet(test, path=None, rid="r1", value=1):
     frame = WebDriverWait(b, 15).until(EC.presence_of_element_located((By.ID, "bdh-app-frame")))
     b.switch_to.frame(frame)
     WebDriverWait(b, 15).until(lambda d: d.execute_script("return !!window.ask"))
-    b.execute_script("window.ask(arguments[0], arguments[1])", rid, value)
+    b.execute_script("window.ask(arguments[0], arguments[1], arguments[2])", rid, value, via)
     b.switch_to.default_content()
     WebDriverWait(b, 15).until(lambda d: d.execute_script(
         "var s = document.getElementById('bdh-confirm'); return !!s && !s.hidden"))
