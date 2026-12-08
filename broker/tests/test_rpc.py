@@ -750,9 +750,15 @@ class AuditTests(TestCase):
 # Ops bdh_sdk.testing.PERMISSION_RULES knows that this hub doesn't serve yet: the SDK ships first (none now:
 # the M5 connector ops are served).
 SDK_AHEAD_OPS = {}
-# Ops this hub serves that the SDK fake leaves out on purpose (none: ha.ws_commands, which reached all
-# of Home Assistant, is no longer an app op).
-HUB_ONLY_OPS = {}
+# Ops this hub serves that the SDK fake leaves out (ha.ws_commands, which reached all of Home Assistant,
+# is no longer an app op).
+HUB_ONLY_OPS = {
+    "appliances.view": "M8a-1: the hub serves it first; the SDK's FakeBroker gains it with the app's SDK bump",
+    "appliances.authorize": "M8a-1: the hub serves it first; the SDK's FakeBroker gains it with the app's SDK bump",
+    "appliances.own_open_commands": "M8a-1: the hub serves it first; the SDK's FakeBroker gains it with the app's "
+                                    "SDK bump",
+    "status.refresh": "M8a-1 (plan §2.10): the hub serves it first; the SDK's FakeBroker gains it in 0.67.0b1",
+}
 
 
 class GrantTests(TestCase):

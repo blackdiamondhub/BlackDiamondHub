@@ -61,6 +61,22 @@ def consumer_install(app_id="dash", perms=(CONTROL,), granted=None, first_party=
                         grants=list(perms) if granted is None else list(granted), **kw)
 
 
+def data_shared(*installs, apps=()):
+    """A guest list (``access.Shares``) with ``apps`` (their pages) and the appliance data of ``installs``
+    (M8 plan §2.5: the install pk and the publisher the hub verified)."""
+    from appliances.bindings import trusted_publisher
+
+    rows = [AppInstall.objects.get(pk=getattr(i, "pk", i)) for i in installs]
+    return access.Shares(apps, {(r.pk, trusted_publisher(r)) for r in rows if trusted_publisher(r)})
+
+
+def set_shares(apps=(), connectors=()):
+    """Save the guest list: ``apps`` (the apps guests can use) and ``connectors`` (installs whose appliance
+    data guests may see), as two separate opt-ins."""
+    entries = sorted([pk, pub] for pk, pub in data_shared(*connectors).connectors)
+    GuestShares.objects.update_or_create(pk=1, defaults={"apps": sorted(apps), "appliance_connectors": entries})
+
+
 class ConsumerBase(ControlBase):
     def setUp(self):
         super().setUp()
@@ -312,11 +328,15 @@ class MatrixTests(ConsumerBase):
                          {k: v for k, v in missing_cmd.items() if k != "at"})
         self.assertEqual(hidden_cmd["reason"], "not_granted")
 
-    def test_a_ticket_on_a_read_op_is_invalid_and_never_verified(self):
+    def test_a_page_ticket_on_a_read_op_is_refused_and_never_verified(self):
+        """PR2's read ops take no ticket (``invalid``). M8's ``history`` takes a ``read`` ticket (plan §2.2), so
+        a page ticket there is a ticket that doesn't stand (``bad_ticket``). Neither verifies it as a page's."""
+        takes_read = {"history"}
         with mock.patch.object(tickets, "verify") as verify:
             for op, payload in self.payloads("heater").items():
                 with self.subTest(op):
-                    self.assertEqual(self.error(op, {**payload, "ticket": self.mint()})[1]["code"], "invalid")
+                    self.assertEqual(self.error(op, {**payload, "ticket": self.mint()})[1]["code"],
+                                     "bad_ticket" if op in takes_read else "invalid")
             self.assertEqual(self.error("command_status", {"id": str(uuid.uuid4()), "ticket": "x"})[1]["code"],
                              "invalid")
         verify.assert_not_called()
@@ -340,7 +360,7 @@ class MatrixTests(ConsumerBase):
     def test_history_limits(self):
         hist = consumer_install("hist", perms=(HISTORY,))
         now = timezone.now().timestamp()
-        with mock.patch("appliance_history.store.series_values", return_value=[]):
+        with mock.patch("appliance_history.store.iter_series", side_effect=lambda *a, **k: iter(())):
             self.assertEqual(self.ok("history", self.payloads("heater")["history"], hist)["points"], [])
             for bad in ({"since": now, "until": now - 1}, {"since": now - 32 * 86400, "until": now},
                         {"since": now - 60, "until": now, "step": 10}):
@@ -598,8 +618,16 @@ def guest_mode(test):
         mode = dataclasses.replace(c.controls["mode"], guest=True, rate={"guest": "30/h", "admin": "6/h"})
         return dataclasses.replace(c, controls={**c.controls, "mode": mode})
 
-    for module in (pipeline, consumer, access):
+    from appliances.control import view
+
+    for module in (pipeline, consumer, access, view):
         patcher = mock.patch.object(module, "contract_of", contract_of)
+        patcher.start()
+        test.addCleanup(patcher.stop)
+    if not getattr(test, "heater_rule", False):
+        # The water heater stands in for a guest-commandable type here; M8's hard rule that a guest never
+        # commands one (access.GUEST_CONTROL_FORBIDDEN) is tested on its own, unpatched (HeaterRuleTests).
+        patcher = mock.patch.object(access, "GUEST_CONTROL_FORBIDDEN", frozenset())
         patcher.start()
         test.addCleanup(patcher.stop)
 
@@ -625,7 +653,9 @@ class GuestTests(ConsumerBase):
         self.gsk = session_for(None)
 
     def share(self, *apps):
-        GuestShares.objects.update_or_create(pk=1, defaults={"apps": sorted(apps)})
+        """``apps`` on the guest list. Naming the connector (``rheem_hpwh``) is an admin giving both opt-ins:
+        its pages and its appliance data (each one alone is tested in ``test_app_view.GuestOptInTests``)."""
+        set_shares(apps, [self.install] if "rheem_hpwh" in apps else ())
 
     def guest_command(self, request_id="g1", value="eco", **kw):
         ticket = self.mint(value=value, request_id=request_id, sk=self.gsk, user=None)

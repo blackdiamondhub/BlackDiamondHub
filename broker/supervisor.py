@@ -838,9 +838,44 @@ def delete_app(app_id, purge_data=False):
     return request("DELETE", f"/apps/{app_id}", params={"purge_data": "true" if purge_data else "false"})
 
 
-def start(app_id, wait=True):
-    return request("POST", f"/apps/{app_id}/start", params={"wait": "true" if wait else "false"},
-                   timeout=START_TIMEOUT if wait else TIMEOUT)
+#: Seconds a conditional start (``/wake``) stays valid at the supervisor: it starts the app only if it
+#: decides by ``not_after`` (wall clock; the hub and the supervisor share the host's clock). Shorter than
+#: the request's read timeout, so a hub that gave up waiting can wait the rest out (f2 r3 H1).
+WAKE_DEADLINE = 3.0
+
+
+def start(app_id, wait=True, if_desired=None, not_after=None):
+    """Start ``app_id``. With ``if_desired`` (``idle``, ``stopped`` or ``running``), only while its desired
+    state is that one, compared under the app's lock: a 409 :class:`Conflict` of kind ``desired_changed``
+    says nothing was done.
+
+    A conditional start goes to its own route, ``POST /apps/{id}/wake`` with a required body, never to
+    ``/start``: a supervisor without it (older, or rolled back after a capability probe said otherwise)
+    answers 404 and starts nothing, raised here as :class:`Unsupported`. No capability cache is trusted for
+    it: the request itself is the proof. The supervisor's own "no such app" 404 stays :class:`NotFound`.
+
+    A conditional start also carries ``not_after`` (Unix time; default now + :data:`WAKE_DEADLINE`): the
+    supervisor refuses it (409 ``deadline_passed``) when it gets to it later, e.g. queued on the app's lock
+    after the hub stopped waiting. A supervisor without that field answers 422 (:class:`Unsupported`)."""
+    params = {"wait": "true" if wait else "false"}
+    timeout = START_TIMEOUT if wait else TIMEOUT
+    if if_desired is None:
+        return request("POST", f"/apps/{app_id}/start", params=params, timeout=timeout)
+    try:
+        if not_after is None:
+            not_after = time.time() + WAKE_DEADLINE
+        return request("POST", f"/apps/{app_id}/wake", json={"if_desired": if_desired, "not_after": not_after},
+                       params=params, timeout=timeout)
+    except NotFound as exc:
+        if exc.app_gone(app_id):
+            raise
+        raise Unsupported(f"{app_id}: the supervisor can't start on a condition") from exc
+    except Invalid as exc:
+        raise Unsupported(f"{app_id}: the supervisor can't start on a condition") from exc
+    except SupervisorError as exc:
+        if exc.status == 405:  # a route by that path with other methods: not this one either
+            raise Unsupported(f"{app_id}: the supervisor can't start on a condition") from exc
+        raise
 
 
 def stop(app_id):

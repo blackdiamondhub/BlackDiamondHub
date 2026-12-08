@@ -83,7 +83,15 @@ class _Sensitive(ConsumerBase):
         self.wild = consumer_install("wild", perms=WILD)
         self.named = consumer_install("named", perms=NAMED)
         self.gapp = consumer_install("gapp", perms=("appliances.read:*",))
-        GuestShares.objects.update_or_create(pk=1, defaults={"apps": ["gapp", "rheem_hpwh"]})
+        # the connector's appliance data shared with guests (M8 §2.5: its own opt-in, pk + verified publisher;
+        # its app id on the guest list alone shares none of it)
+        from appliances.bindings import trusted_publisher
+
+        self.install.refresh_from_db()
+        GuestShares.objects.update_or_create(pk=1, defaults={
+            "apps": ["gapp", "rheem_hpwh"],
+            "appliance_connectors": [[self.install.pk, trusted_publisher(self.install)]]})
+        self.assertTrue(trusted_publisher(self.install))
         self.sup_view = dict(STATES["enabled"][0])
         p = mock.patch.object(remote, "live_image", side_effect=self._live)
         p.start()
@@ -134,7 +142,11 @@ class _Sensitive(ConsumerBase):
         return (200, r)
 
     def reads(self):
-        now = timezone.now().timestamp()
+        # one window for every read in the test: history answers ``from`` = the window's start, so two reads
+        # with their own ``now`` would differ by the clock alone
+        if not hasattr(self, "_now"):
+            self._now = timezone.now().timestamp()
+        now = self._now
         hist = {"key": "heater", "sensor": "setpoint", "since": now - 3600, "until": now}
         out = {}
         for name in ("wild", "named", "gapp"):

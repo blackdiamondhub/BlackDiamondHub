@@ -193,7 +193,9 @@ class RemoteSpecTests(TestCase):
 
 
 class SleepingAppTests(TestCase):
-    """On-demand apps stay asleep for tile polls and show their last results."""
+    """On-demand apps stay asleep for tile polls and show their last results. A status line older than the
+    app's ``wake_every``, or none at all, asks ``broker.wake`` for a (conditional) wake instead of starting it
+    from the poll (M8 r1 H3: hub/tests/test_role_status.py SleepingStatusTests runs that wake end to end)."""
 
     def setUp(self):
         open_to_guests(self)
@@ -211,6 +213,8 @@ class SleepingAppTests(TestCase):
             mock.patch("broker.supervisor.enabled", return_value=True),
             mock.patch("broker.supervisor.start", side_effect=self.start),
         ]
+        self.asked = []
+        patches.append(mock.patch("hub.status._ask_wake", side_effect=self.asked.append))
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
@@ -220,10 +224,16 @@ class SleepingAppTests(TestCase):
             raise requests.ConnectionError("refused")
         return self.app(*args, **kwargs)
 
-    def start(self, app_id, wait=False):
+    def start(self, app_id, wait=False, if_desired=None, not_after=None):
         self.starts += 1
+        self.conditions = getattr(self, "conditions", []) + [if_desired]
         self.awake = True
         return {"healthy": True}
+
+    def hub_wakes_it(self):
+        """What ``broker.wake`` does once it has started the app: read its status again."""
+        self.start("cams", if_desired="idle")
+        status.pull("cams")
 
     def poll(self):
         cache.delete(status._fresh_key("status", "cams", "guest"))
@@ -237,19 +247,28 @@ class SleepingAppTests(TestCase):
         self.assertFalse(got["stale"])
         self.assertEqual(self.starts, 0)
 
-    def test_wakes_once_last_result_is_older_than_wake_every(self):
+    def test_asks_for_a_wake_once_last_result_is_older_than_wake_every(self):
         self.poll()
         self.awake = False
         key = status._last_key("status", "cams", "guest")
         cache.set(key, {**cache.get(key), "updated": time.time() - 3601})
         got = self.poll()
-        self.assertEqual(self.starts, 1)
-        self.assertFalse(got["stale"])
+        self.assertEqual(self.starts, 0)  # not from the poll
+        self.assertEqual(self.asked, ["cams"])
+        self.assertTrue(got["stale"])
+        self.assertEqual(got["text"], "2 cameras")
+        self.hub_wakes_it()
+        self.assertFalse(self.poll()["stale"])
 
-    def test_wakes_when_nothing_cached(self):
+    def test_asks_for_a_wake_when_nothing_cached(self):
         self.awake = False
+        self.assertIsNone(self.poll())
+        self.assertEqual(self.asked, ["cams"])
+        # The homepage's shortcuts read may have started it, on condition only; the status read never does.
+        self.assertEqual(set(getattr(self, "conditions", [])) - {"idle"}, set())
+        self.awake = False
+        self.hub_wakes_it()
         self.assertEqual(self.poll()["text"], "2 cameras")
-        self.assertGreaterEqual(self.starts, 1)
 
     def test_last_result_outlives_wake_every(self):
         hook = status._resolve("remote:cams:status")
@@ -262,9 +281,11 @@ class SleepingAppTests(TestCase):
         self.assertEqual(status._keep_for(hook), status.LAST_GOOD_TTL)
 
     def test_shortcut_wakes_it(self):
+        """Listing its shortcuts may wake it, on condition only (an admin's stop stands)."""
         self.awake = False
         self.assertEqual(status.run_shortcut("cams", "lights", "guest"), "Done")
         self.assertEqual(self.starts, 1)
+        self.assertEqual(self.conditions, ["idle"])
 
     def test_stopped_app_is_never_connected_to(self):
         # A stopped container's address hangs until the connect timeout (seconds
@@ -286,8 +307,11 @@ class SleepingAppTests(TestCase):
         running = mock.patch("broker.supervisor.get_app", side_effect=lambda _id: {"running": self.awake})
         with running as get_app, mock.patch("broker.remote.requests.request", side_effect=request):
             self.awake = False
-            self.assertEqual(tile()["text"], "2 cameras")  # nothing cached: wake it
-            self.assertEqual(self.starts, 1)
+            with self.assertRaises(status.NoStatus):  # nothing cached: the hub's wake is asked for
+                tile()
+            self.assertEqual((self.starts, self.asked), (0, ["cams"]))
+            self.start("cams", if_desired="idle")  # the hub's wake
+            self.assertEqual(tile()["text"], "2 cameras")
             asks = get_app.call_count
             tile()  # just seen running: no need to ask
             self.assertEqual(get_app.call_count, asks)
@@ -317,10 +341,10 @@ class SleepingAppTests(TestCase):
         self.awake = False
         # The homepage never polls an app without a tile...
         self.assertIsNone(self.poll())
-        self.assertEqual(self.starts, 0)
-        # ...so the waker does.
+        self.assertEqual((self.starts, self.asked), (0, []))
+        # ...so the waker does: it asks the hub's (conditional) wake.
         self.assertEqual(waker.tick(), ["cams"])
-        self.assertEqual(self.starts, 1)
+        self.assertEqual((self.starts, self.asked), (0, ["cams"]))
 
     def test_waker_lets_tileless_app_sleep_until_wake_every(self):
         from hub import waker
@@ -335,7 +359,7 @@ class SleepingAppTests(TestCase):
         cache.set(key, {**cache.get(key), "updated": time.time() - 3601})
         cache.delete(status._fresh_key("status", "cams"))
         waker.tick()
-        self.assertEqual(self.starts, 1)
+        self.assertEqual((self.starts, self.asked), (0, ["cams"]))
 
     def test_waker_skips_apps_with_tiles(self):
         from hub import waker
@@ -397,7 +421,7 @@ class UpgradeTests(TestCase):
         resp.json.return_value = {"result": copy.deepcopy(self.replies.get(body.get("hook")))}
         return resp
 
-    def start(self, app_id, wait=False):
+    def start(self, app_id, wait=False, if_desired=None, not_after=None):
         self.starts += 1
         self.awake = True
         return {"healthy": True}

@@ -175,6 +175,46 @@ def link(appliance, role):
     return OK, info
 
 
+def links(pairs, timeout=1.0):
+    """``{appliance pk: (status, info)}`` for ``[(appliance, climate role)]``, as :func:`link` would say,
+    but every runner is asked at once and the lot shares one deadline (M8 r1 M5: a list never waits a
+    second per appliance). Anything that hasn't answered by then is :data:`NO_LINK`. Never call it
+    inside a database snapshot."""
+    import asyncio
+    import concurrent.futures as cf
+    import time
+
+    from .. import worker
+
+    out, pending = {}, {}
+    for appliance, role in pairs:
+        out[appliance.pk] = (NO_LINK, None)
+        runner = worker.runner_for(appliance.pk)
+        loop = getattr(runner, "loop", None) if runner is not None else None
+        if loop is None or loop.is_closed():
+            continue
+
+        async def ask(r=runner, role=role):
+            return r.command_info(role)
+
+        try:
+            pending[asyncio.run_coroutine_threadsafe(ask(), loop)] = appliance.pk
+        except Exception:  # noqa: BLE001 - its loop went away: no link
+            continue
+    deadline = time.monotonic() + timeout
+    done, late = cf.wait(list(pending), timeout=max(0.0, deadline - time.monotonic()))
+    for f in late:
+        f.cancel()
+    for f in done:
+        try:
+            session, active, info = f.result()
+        except Exception:  # noqa: BLE001 - busy, or gone
+            continue
+        if session is not None and active == "esphome":
+            out[pending[f]] = (OK, info)
+    return out
+
+
 def grid_for(ctl, info):
     """The board's temperature grid clamped to the contract's range, as ``{lo, hi, step}`` in °C, or
     None for no usable grid. Never lists the points: the page steps through them arithmetically."""
@@ -239,8 +279,9 @@ def _override(appliance, name):
             "set_back": f"Set back to {was}", "keep": f"Keep {now_is}"}
 
 
-def section(appliance, now=None, link_fn=None):
-    """The Controls section for ``appliance``'s card, or None (no controls, or no connector)."""
+def section(appliance, now=None, link_fn=None, stay=None):
+    """The Controls section for ``appliance``'s card, or None (no controls, or no connector). ``link_fn``
+    and ``stay`` (the stay words) let a caller ask those once, outside its snapshot."""
     from .. import bindings
 
     now = now or timezone.now()
@@ -312,7 +353,7 @@ def section(appliance, now=None, link_fn=None):
     return {
         "key": appliance.key, "state": state, "enabled": state == OK, "note": _note(state, appliance, install),
         "clock": state == NO_LINK, "controls": controls, "overrides": overrides if state == OK else [],
-        "stay": stay_text(now) if state == OK else "", "warn_on": [list(x) for x in sorted(NO_HOT_WATER, key=str)],
+        "stay": (stay_text(now) if stay is None else stay) if state == OK else "", "warn_on": [list(x) for x in sorted(NO_HOT_WATER, key=str)],
         "force_text": force_text(appliance, contract), "poll_ms": POLL_OPEN_MS if open_cmd else POLL_IDLE_MS,
         "urls": {"json": reverse("appliances_controls", args=[appliance.key]),
                  "send": reverse("appliances_controls_send", args=[appliance.key]),

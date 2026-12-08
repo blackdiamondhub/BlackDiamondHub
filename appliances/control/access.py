@@ -10,7 +10,9 @@ Visibility of an appliance to install ``X`` for an op:
 **The guest cap.** When X itself is usable by guests (in-process, or on the guest list: read from the
 database, never a cache, and on the list counts even before it is verified: a cap only narrows), what
 it sees and commands is cut, after grants and the own binding are combined, to appliances whose bound
-connector is on the guest list and whose sensitivity is ``normal``. A guest-usable connector doesn't see
+connector install has the separate appliance-data opt-in (``GuestShares.appliance_connectors``: its pk and
+verified publisher; :func:`connector_shared`) and whose sensitivity is ``normal``. A connector's own pages
+on the guest list share none of its appliance data. A guest-usable connector doesn't see
 its own sensitive appliance.
 
 Every function reads fresh rows: the callers are the broker ops (no lock) and the command's accept
@@ -104,12 +106,73 @@ def commandable(install_pk, permissions):
     return own_bound(install_pk) | cover(permissions)
 
 
+class Shares(frozenset):
+    """The guest list as saved: the app ids guests can use (the set itself, for the app-level cap) and,
+    apart from it, ``connectors``: the ``(install pk, publisher)`` pairs whose appliance data guests may
+    see (M8 plan §2.5). Sharing a connector's own pages with guests (its app id in the set) is never
+    consent to share its appliances. A plain frozenset shares no connector (fail closed)."""
+
+    connectors = frozenset()
+
+    def __new__(cls, apps=(), connectors=()):
+        obj = super().__new__(cls, apps)
+        obj.connectors = frozenset(connectors)
+        return obj
+
+
+def parse_connectors(raw):
+    """``GuestShares.appliance_connectors`` as ``{(install pk, publisher)}``: malformed entries, or ones with
+    no publisher, are dropped (a connector the hub can't vouch for is never shared)."""
+    if isinstance(raw, str):
+        import json
+
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return frozenset()
+    out = set()
+    for e in raw if isinstance(raw, (list, tuple)) else ():
+        if (isinstance(e, (list, tuple)) and len(e) == 2 and isinstance(e[0], int) and not isinstance(e[0], bool)
+                and isinstance(e[1], str) and e[1]):
+            out.add((e[0], e[1]))
+    return frozenset(out)
+
+
+def shares_of(apps, connectors):
+    if isinstance(apps, str):
+        import json
+
+        apps = json.loads(apps)
+    return Shares((a for a in apps or () if isinstance(a, str)), parse_connectors(connectors))
+
+
 def shared_list():
-    """The guest list as saved (no cache)."""
+    """The guest list as saved (no cache): a :class:`Shares`."""
     from hub_settings.models import GuestShares
 
-    row = GuestShares.objects.filter(pk=1).values("apps").first()
-    return frozenset(a for a in (row["apps"] if row else None) or () if isinstance(a, str))
+    row = GuestShares.objects.filter(pk=1).values("apps", "appliance_connectors").first()
+    return shares_of(row["apps"], row["appliance_connectors"]) if row else Shares()
+
+
+#: The ``AppInstall`` fields :func:`connector_shared` reads (``lock_installs`` reads them too).
+SHARE_FIELDS = ("pk", "runtime", "publisher", "manifest_image", "admitted_image")
+
+
+def connector_shared(install, shares):
+    """Whether guests may see the appliance data of connector ``install`` (an ``AppInstall``, or a locked
+    row dict with :data:`SHARE_FIELDS`): its own opt-in names this very install and the publisher the hub
+    verified for the build it runs. Not inherited: a reinstall (new pk), a publisher change or a rebind
+    to another connector isn't shared until an admin shares it again."""
+    from broker.models import AppInstall
+
+    from ..bindings import trusted_publisher
+
+    if install is None:
+        return False
+    if isinstance(install, dict):
+        install = AppInstall(**{f: install.get(f) for f in SHARE_FIELDS})
+    publisher = trusted_publisher(install)
+    return bool(publisher) and (install.pk, publisher) in getattr(shares, "connectors", ())
 
 
 def capped(app_id, shares=None):
@@ -129,16 +192,45 @@ def connector_of(appliance_pk):
 
 
 def guest_target(appliance, shares):
-    """S11: an appliance a guest may reach: bound to a connector on the guest list, normal sensitivity."""
+    """S11: an appliance a guest may reach: normal sensitivity, and its active binding's connector install
+    has the appliance-data opt-in (:func:`connector_shared`), never just its pages on the guest list."""
+    from broker.models import AppInstall
+
     contract = _contract(appliance)
     if contract is None or (getattr(contract, "sensitivity", NORMAL) or NORMAL) != NORMAL:
         return False
-    _pk, app_id = connector_of(appliance.pk)
-    return bool(app_id) and app_id in shares
+    pk, _app_id = connector_of(appliance.pk)
+    if pk is None or not getattr(shares, "connectors", None):
+        return False
+    return connector_shared(AppInstall.objects.filter(pk=pk).first(), shares)
 
 
-def visible(install, op, appliance, *, shares=None, control=None):
-    """Whether ``install`` may ``op`` (read, history, control) ``appliance``, the guest cap applied."""
+#: Base types a guest may never command, shared or not (M8 ruling (a)), nor any extension of them.
+GUEST_CONTROL_FORBIDDEN = frozenset({"water_heater"})
+GUEST_P, ADMIN_P = "guest", "admin"
+
+
+def _base_name(type_id):
+    return (type_id or "").partition("/")[0]
+
+
+def guest_control_forbidden(appliance_or_contract):
+    """Whether a guest may never command this appliance or contract (M8 plan §2.6): a water heater, or
+    anything that extends one. Hard, whatever the guest list or the grants say."""
+    contract = appliance_or_contract if hasattr(appliance_or_contract, "controls") else _contract(appliance_or_contract)
+    if contract is None:
+        return True  # unknown: nothing a guest can command
+    names = {_base_name(contract.id), _base_name(getattr(contract, "extends", None))}
+    return bool(names & GUEST_CONTROL_FORBIDDEN)
+
+
+def visible(install, op, appliance, *, shares=None, control=None, principal=None):
+    """Whether ``install`` may ``op`` (read, history, control) ``appliance``, the guest cap applied.
+
+    ``principal`` (M8 plan §2.1) is who a ticket says is asking: None keeps the app's own view (capped when
+    the app is guest-usable); ``"guest"`` always applies the guest cap, and for control the hard
+    no-water-heater rule; ``"admin"`` lifts only the app-level cap. Grants are checked the same way for all
+    three: a ticket never adds a grant."""
     ok = granted(perms(install), op, appliance, control)
     if not ok and op in (READ, CONTROL):
         # Its own connector, implicitly: only once an admin connected it (a row an older hub image added
@@ -147,7 +239,15 @@ def visible(install, op, appliance, *, shares=None, control=None):
               and Appliance.objects.filter(pk=appliance.pk, approved_at__isnull=False).exists())
     if not ok:
         return False
+    if principal == ADMIN_P:
+        return True
     shares = shared_list() if shares is None else shares
+    if principal == GUEST_P:
+        if op == CONTROL and guest_control_forbidden(appliance):
+            return False
+        return guest_target(appliance, shares)
+    if principal is not None:
+        return False
     if capped(install.app_id, shares):
         return guest_target(appliance, shares)
     return True
@@ -175,5 +275,5 @@ def lock_installs(pks):
         cur.fetchall()
     rows = AppInstall.objects.filter(pk__in=pks).values(
         "pk", "generation", "previous_generation", "settings_pending", "granted_permissions",
-        "requested_permissions", *INFO_FIELDS)
+        "requested_permissions", *INFO_FIELDS, *(f for f in SHARE_FIELDS if f not in INFO_FIELDS and f != "pk"))
     return {r["pk"]: r for r in rows}

@@ -152,6 +152,7 @@ HOME_TILES = [("main", "In the home", [
     _tile("garage", "Garage", "l"),          # stale rows
     _tile("gate", "Gate", "m"),              # stale rows, the first one title-only
     _tile("snow", "Snow", "l"),              # stale readings
+    _tile("appl", "Appliances", "m"),        # the hub's "Checking…" line (an invalidated status)
     {"kind": "lodge", "id": "lodge", "size": "l"},  # the lodge card, stale, with an alert
 ]), ("more", "More", [_tile("music", "Music", "m", "Idle")])]
 LODGE_CARD = {"title": "Black Diamond Lodge", "detail": "Hot tub 39°", "level": "warn", "url": "/", "stale": True,
@@ -185,6 +186,7 @@ HOME_DATA = {
             {"id": "g1", "title": "Driveway gate", "actions": []}]},
         "snow": {"level": "off", "text": "Fresh", "stale": True, "readings": [
             {"value": "12", "unit": "cm", "label": "Overnight"}, {"value": "180", "unit": "cm", "label": "Base"}]},
+        "appl": {"level": "info", "text": "Checking\u2026", "checking": True, "stale": False},
     },
 }
 
@@ -487,7 +489,7 @@ class KioskNoBlurTest(SeleniumTestCase):
                 self.park_pointer()
                 missing = self.browser.execute_script(
                     "return ['.hub-row', '.hub-rows-count', '.hub-rows-badge', '.hub-wx-mini div',"
-                    " '.hub-tile-sub.lvl-on', '.hub-tile-sub.lvl-warn', '.hub-tile-sub.is-stale',"
+                    " '.hub-tile-sub.lvl-on', '.hub-tile-sub.lvl-warn', '.hub-tile-sub.is-stale', '.hub-tile-sub.is-checking',"
                     " '.hub-rows.is-stale .hub-row', '.hub-wx-in.is-stale .hub-wx-mini div']"
                     ".filter(s => !document.querySelector('a.hub-tile ' + s))"
                     ".concat(['a.hub-card.is-stale .hub-card-alerts'].filter(s => !document.querySelector(s)))")

@@ -73,6 +73,13 @@ RETENTION_EVERY = 3600
 DELETE_BATCH = 5000
 MAX_OBS_RANGE = timedelta(days=31)
 STEPS = {"1m": 60, "15m": 900}
+#: Sensors whose change must carry their companions' values: when a trigger changes, each companion's next
+#: value (in the same report or within PAIR_WITHIN after it) is recorded even if it is unchanged, so a reading
+#: that belongs to that change (a feed's portions) is never a skipped duplicate of the one before (M8).
+PAIRED = {"last_fed_at": ("last_fed_portions",)}
+PAIR_WITHIN = 60.0
+#: At most this many trigger changes per (key, companion) wait for their companion at once (oldest dropped).
+PAIR_PENDING = 16
 
 
 def _now():
@@ -122,6 +129,8 @@ class _State:
         self.events = deque()  # (key, kind, epoch, data, source, provenance, appliance pk, ticket, queued)
         self.first_at = None
         self.last = {}  # (appliance_key, sensor) -> (value, epoch, kind, appliance pk)
+        self.paired = {}  # (appliance_key, companion sensor) -> [(from, until epoch, appliance pk)]: record it then
+        self.held = {}  # (appliance_key, companion sensor) -> [obs row skipped as unchanged]: its trigger may be late
         self.key_pk = {}  # appliance_key -> the appliance pk its cached series ids were made for
         self.series_ids = {}  # identity -> Series.id
         self.dirty = {}  # Series.id -> earliest epoch written since the last rollup
@@ -211,6 +220,54 @@ def _log_drops(now):
         _state.last_drop_log = now
 
 
+_COMPANIONS = frozenset(c for cs in PAIRED.values() for c in cs)
+
+
+def _release(appliance_key, sensor, trigger_at, appliance_pk):
+    """A trigger change observed at ``trigger_at`` arrived after a companion report in its window that was
+    skipped as unchanged (out-of-order delivery): record those rows now, each once."""
+    held = _state.held.get((appliance_key, sensor))
+    if not held:
+        return
+    keep = []
+    for row in held:
+        if row[6] == appliance_pk and trigger_at <= row[1] <= trigger_at + PAIR_WITHIN:
+            _append(_state.obs, row)
+        else:
+            keep.append(row)
+    held[:] = keep
+
+
+def _hold(appliance_key, sensor, row):
+    """Keep a companion row skipped as unchanged, in case its trigger's change arrives later. Over
+    :data:`PAIR_PENDING`, the row furthest from every open window of the same appliance goes (the oldest when
+    there are none): it is the least likely to be a late feed's. A dropped row is never replaced by another
+    one; the feed it would have matched is answered unknown, never with another report's value."""
+    held = _state.held.setdefault((appliance_key, sensor), [])
+    held.append(row)
+    if len(held) <= PAIR_PENDING:
+        return
+    windows = _state.paired.get((appliance_key, sensor), ())
+
+    def distance(item):
+        i, r = item
+        gaps = [max(start - r[1], r[1] - until, 0.0) for start, until, pk in windows if pk == r[6]]
+        return (min(gaps) if gaps else float("inf"), -r[1], -i)
+
+    i, _row = max(enumerate(held), key=distance)
+    del held[i]
+
+
+def _pair(appliance_key, sensor, observed_at, appliance_pk):
+    """Whether a companion value observed at ``observed_at`` belongs to a trigger change: its own time is in a
+    change's window (the same report or within PAIR_WITHIN after it), for the same appliance. Then it is
+    recorded even if unchanged. Nothing is taken or cleared: a report outside every window (late, or an
+    older one delivered out of order) changes no window, and two rows in one window are both kept (which
+    feed a row belongs to is :func:`appliances.control.history.feeds`'s rule, on what is stored)."""
+    return any(pk == appliance_pk and start <= observed_at <= until
+               for start, until, pk in _state.paired.get((appliance_key, sensor), ()))
+
+
 def ingest(appliance_key, values, observed_at, source, units=None, mapping_version=0, provenance="live",
            appliance_pk=None, ticket=None):
     """Buffer ``values`` (``{sensor: value}``) observed at epoch ``observed_at``.
@@ -229,25 +286,39 @@ def ingest(appliance_key, values, observed_at, source, units=None, mapping_versi
         return
     units = units or {}
     with _state.lock:
+        for trigger, companions in PAIRED.items():
+            if trigger not in values or values[trigger] is None:
+                continue
+            last = _state.last.get((appliance_key, trigger))
+            if last is None or last[3] != appliance_pk or last[0] != values[trigger]:
+                for c in companions:
+                    waiting = _state.paired.setdefault((appliance_key, c), [])
+                    waiting.append((observed_at, observed_at + PAIR_WITHIN, appliance_pk))
+                    del waiting[:-PAIR_PENDING]
+                    _release(appliance_key, c, observed_at, appliance_pk)
         for sensor, value in values.items():
             last = _state.last.get((appliance_key, sensor))
             if last is not None and last[3] != appliance_pk:
                 last = None  # another appliance had this key: nothing of its carries over
+            if value is not None and _pair(appliance_key, sensor, observed_at, appliance_pk):
+                last = None  # it belongs to its trigger's change: recorded, never skipped as unchanged
             if value is None:
                 if last is None or last[0] is None:
                     continue
                 kind = last[2]
             else:
                 kind = kind_of(value)
+            identity = (appliance_key, sensor, kind, units.get(sensor, "") or "", int(mapping_version or 0))
+            stored = list(value) if isinstance(value, tuple) else value
+            row = (identity, observed_at, stored, number(value), source, provenance, appliance_pk, ticket)
             if last is not None and observed_at >= last[1]:
                 if last[0] == value and observed_at - last[1] < HEARTBEAT:
+                    if sensor in _COMPANIONS and value is not None:  # its trigger's change may arrive after it
+                        _hold(appliance_key, sensor, row)
                     continue
             if last is None or observed_at >= last[1]:
                 _state.last[(appliance_key, sensor)] = (value, observed_at, kind, appliance_pk)
-            identity = (appliance_key, sensor, kind, units.get(sensor, "") or "", int(mapping_version or 0))
-            stored = list(value) if isinstance(value, tuple) else value
-            _append(_state.obs, (identity, observed_at, stored, number(value), source, provenance, appliance_pk,
-                                 ticket))
+            _append(_state.obs, row)
 
 
 def ingest_event(appliance_key, kind, observed_at, data, source, provenance="live", appliance_pk=None, ticket=None):
@@ -667,6 +738,14 @@ def forget(appliance_key, still=None, appliance_pk=None):
             _state.events = deque(row for row in _state.events if not mine(row[0], row[6]))
             for key in [k for k, v in _state.last.items() if mine(k[0], v[3])]:
                 del _state.last[key]
+            for key in [k for k in _state.paired if k[0] == appliance_key]:  # r4 L2: nothing waits on it
+                _state.paired[key] = [w for w in _state.paired[key] if not mine(key[0], w[2])]
+                if not _state.paired[key]:
+                    del _state.paired[key]
+            for key in [k for k in _state.held if k[0] == appliance_key]:
+                _state.held[key] = [r for r in _state.held[key] if not mine(key[0], r[6])]
+                if not _state.held[key]:
+                    del _state.held[key]
             if appliance_pk is None or _state.key_pk.get(appliance_key) in (None, appliance_pk):
                 _drop_key_cache(appliance_key)
                 _state.key_pk.pop(appliance_key, None)
@@ -885,6 +964,36 @@ def series_values(appliance_key, sensor, since, until, step=None):
     return list(model.objects.filter(series__appliance_key=appliance_key, series__sensor=sensor,
                                      bucket__gte=since, bucket__lt=until).order_by("bucket")
                 .values("bucket", "mean", "min", "max", "last", "coverage", "gap", "low_res"))
+
+
+def iter_series(appliance_key, sensor, since, until, newest_first=False, chunk_size=2000, limit=None,
+                max_range=MAX_OBS_RANGE):
+    """Raw observations ``(observed_at, value)`` with ``since <= observed_at <= until`` (both inclusive), streamed
+    through a server-side cursor so a long range is never one list (M8 plan §2.2). ``newest_first`` reads
+    backwards from ``until``; ``limit`` caps the rows in SQL (``LIMIT``), so a capped read never scans past it.
+    At most ``max_range`` (:data:`MAX_OBS_RANGE`; a caller may add a small pairing window to it)."""
+    from .models import Obs
+
+    if until < since or limit == 0:
+        return iter(())
+    if until - since > max_range:
+        raise ValueError(f"raw history is limited to {MAX_OBS_RANGE.days} days per query")
+    order = ("-observed_at", "-pk") if newest_first else ("observed_at", "pk")
+    qs = (Obs.objects.filter(series__appliance_key=appliance_key, series__sensor=sensor,
+                             observed_at__gte=since, observed_at__lte=until)
+          .order_by(*order).values_list("observed_at", "value"))
+    if limit is not None:
+        qs = qs[:limit]
+    return qs.iterator(chunk_size=chunk_size)
+
+
+def value_before(appliance_key, sensor, at, within):
+    """The newest observation strictly before ``at`` and no older than ``within`` (a timedelta), or None."""
+    from .models import Obs
+
+    return (Obs.objects.filter(series__appliance_key=appliance_key, series__sensor=sensor,
+                               observed_at__lt=at, observed_at__gte=at - within)
+            .order_by("-observed_at").values_list("observed_at", "value").first())
 
 
 def events(appliance_key, since, until, kinds=None):

@@ -1,7 +1,7 @@
 """The consumer broker ops (seam S6; M3 PR2, plan §5–§7): what an app reads and asks of appliances.
 
-``appliances.state``, ``history``, ``next_allowed``, ``open_commands``, ``command_status`` and
-``command``. Every op reads what the caller may see fresh (:mod:`.access`); a key it may not see answers
+``appliances.state``, ``view``, ``history``, ``authorize``, ``own_open_commands``, ``next_allowed``,
+``open_commands``, ``command_status`` and ``command``. Every op reads what the caller may see fresh (:mod:`.access`); a key it may not see answers
 exactly as a key that doesn't exist. Only ``command`` takes a page ticket (:mod:`broker.tickets`): a
 ``ticket`` on any other op is ``invalid``, with nothing verified.
 
@@ -111,7 +111,28 @@ def state(install, payload):
     return {"appliances": [_view(a) for a in seen]}
 
 
+def view(install, payload):
+    """``appliances.view`` (M8 plan §2.2): :mod:`.view`. ``{key?, detail?, ticket?, vid?}``."""
+    from . import view as projection
+
+    key = _key(payload) if payload.get("key") is not None else None
+    want = payload.get("detail", False)
+    if not isinstance(want, bool):
+        raise _invalid("detail must be true or false")
+    # The principal is decided in the projection's snapshot (M8 r1 M3).
+    return projection.project(install, payload, _gen(install), key=key, with_detail=want)
+
+
 def history(install, payload):
+    """PR2's ``history`` plus M8 (plan §2.2): an optional ``read`` ticket (with ``vid``) picks the principal,
+    as for ``view``; ``shape`` ``"last"`` (PR2's points) or ``"changes"`` (segments of a bool or text sensor;
+    the feeder's ``last_fed_at`` answers ``feeds``). At most :data:`history.ROW_CAP` raw rows are read, newest
+    first, through a cursor, and at most :data:`MAX_POINTS` points, segments or feeds are answered, newest
+    kept: either cut answers ``truncated``. ``from`` is always the coverage boundary: the answer is complete
+    from there to ``until`` (``since`` when nothing was cut), whichever cut set it."""
+    from . import history as shapes
+    from . import view as projection
+
     key = _key(payload)
     sensor = _shape(ap._name, "sensor id", payload.get("sensor"))
     since = _shape(ap._time, "since", payload.get("since"))
@@ -119,8 +140,18 @@ def history(install, payload):
     step = payload.get("step")
     if step is not None and (isinstance(step, bool) or not isinstance(step, (int, float)) or not math.isfinite(step)):
         raise _invalid("step must be seconds")
-    _no_ticket(payload)
-    a = _visible(install, key, access.HISTORY)
+    shape = payload.get("shape", "last")
+    if shape not in ("last", "changes"):
+        raise _invalid('shape must be "last" or "changes"')
+    if shape == "changes" and step is not None:
+        raise _invalid("changes take no step")
+    # As for ``view`` (M8 r1 M3): the install re-read, then the principal; a tile-pull ticket never reads history.
+    # The guest cap is ``visible``'s: a capped app (no ticket) and a guest reach only guest-shared appliances.
+    fresh = projection._fresh(install)
+    who = projection.principal(fresh, payload, _gen(fresh), tile=False)
+    a = _live(Appliance.objects.filter(key=key)).first()
+    if a is None or not access.visible(fresh, access.HISTORY, a, principal=who.cls):
+        raise _missing()
     contract = contract_of(a)
     if contract is None or sensor not in contract.sensors:
         raise _err("not_found", "no such sensor")
@@ -128,25 +159,157 @@ def history(install, payload):
         raise _invalid("since..until must be 0-31 days")
     if step is not None and step < MIN_STEP:
         raise _invalid(f"step must be at least {MIN_STEP} seconds")
+    fed = sensor == FEED_SENSOR and FEED_PORTIONS in contract.sensors
+    if shape == "changes" and not fed and contract.sensors[sensor].kind not in (contracts.BOOL, contracts.STR):
+        raise _invalid("changes are for on/off and text sensors")
     from appliance_history import store
+
+    from .. import rules
 
     start = datetime.fromtimestamp(since, tz=dt_tz.utc)
     end = datetime.fromtimestamp(until, tz=dt_tz.utc)
+    # Charts hold a value as long as the live state calls it current (r2 M3), never the store's own hold.
+    limit = shapes.hold(rules.freshness(a))
+    budget = shapes.ROW_CAP  # one row budget for the whole call (r2 M4), LIMIT pushed into SQL
+    retained = since  # the oldest time every stream read is complete from; the requested grid stays ``since``
+    before, portions = None, []
+    paired = shape == "changes" and fed
+    window = timedelta(seconds=shapes.PORTIONS_WITHIN)
     try:
-        rows = store.series_values(a.key, sensor, start, end)
-        # ``until`` is inclusive: the store's range isn't, and takes at most MAX_OBS_RANGE, so the last
-        # instant is asked on its own (r1 M9: an exact 31-day range is answered, not refused).
-        rows = list(rows) + list(store.series_values(a.key, sensor, end, end + timedelta(microseconds=1)))
+        # The feeder's feeds are read to the end of the last pairing window too (r4 M1): a feed just past
+        # ``until`` is a candidate for its own portions, so an earlier feed never takes them.
+        rows, cut = _bounded(store.iter_series(a.key, sensor, start, end + window if paired else end,
+                                               newest_first=True, limit=budget + 1,
+                                               max_range=store.MAX_OBS_RANGE + window), budget)
+        if cut:
+            retained = max(retained, rows[0][0])
+        if shape == "changes" and not cut:
+            got = store.value_before(a.key, sensor, start, timedelta(seconds=limit))
+            before = (got[0].timestamp(), got[1]) if got is not None else None
+        if paired:
+            # A feed's portions come with it or within PORTIONS_WITHIN after it: the range plus that window,
+            # whatever is left of the budget. A cut there drops the feeds whose window it reaches.
+            left = budget - len(rows)
+            got, pcut = _bounded(store.iter_series(
+                a.key, FEED_PORTIONS, start, end + window, newest_first=True, limit=left + 1,
+                max_range=store.MAX_OBS_RANGE + window), left)
+            portions = got
+            if pcut:
+                retained = max(retained, got[0][0] if got else until + shapes.PORTIONS_WITHIN)
+            cut = cut or pcut
     except Exception:  # noqa: BLE001 - the history database didn't answer
         raise _err("unavailable", "history isn't available now") from None
-    points = [[at.timestamp(), v] for at, v in rows]
-    if step is not None:
-        buckets = {}
-        for t, v in points:
-            end = since + (math.floor((t - since) / step) + 1) * step
-            buckets[min(end, until)] = v  # the bucket's last value, at its end
-        points = [[t, buckets[t]] for t in sorted(buckets)]
-    return {"key": a.key, "sensor": sensor, "points": points[-MAX_POINTS:]}
+    # r2 M5: the rows were read by key. Answer only if the key still names the appliance that was authorised
+    # (same row, same type, so the same contract) and it is still visible to this principal: a key reused by a
+    # replacement mid-read, a retype, or a revocation meanwhile answers ``not_found``, never someone else's rows.
+    if not _still_authorised(install, payload, who, a):
+        raise _missing()
+    out = {"key": a.key, "sensor": sensor, "shape": shape, "from": retained}
+    if shape == "last":
+        out["points"], over = shapes.points([r for r in rows if r[0] >= retained], since, until, step, MAX_POINTS)
+    elif fed:
+        feeds = shapes.feeds(rows, portions, retained, until, before=before[1] if before else None)
+        over = len(feeds) > MAX_POINTS
+        out["feeds"] = feeds[-MAX_POINTS:]
+    else:
+        segs = shapes.segments(rows, retained, until, limit, before=before)
+        out["segments"], over = segs[-MAX_POINTS:], len(segs) > MAX_POINTS
+    if over:  # the MAX_POINTS cut kept the newest: ``from`` is where what's kept starts covering
+        out["from"] = max(retained, _covers_from(out, since, step))
+    out["truncated"] = bool(cut or over)
+    return out
+
+
+def _covers_from(out, since, step):
+    """Where the kept part of a MAX_POINTS-cut answer starts: the first kept bucket's start (its end, on the
+    ``since`` grid, less one step), raw point, segment or feed."""
+    if "points" in out:
+        t = out["points"][0][0]
+        return t if step is None else since + (math.ceil((t - since) / step) - 1) * step
+    if "segments" in out:
+        return out["segments"][0][0]
+    return out["feeds"][0][0]
+
+
+def _still_authorised(install, payload, who, a):
+    """After the read: the install re-read, the key's live appliance is the same row and type as ``a``, and
+    ``access.visible`` still lets ``who`` read its history."""
+    from . import view as projection
+
+    fresh = projection._fresh(install)  # gone, disabled or a retired token raises not_found
+    now = _live(Appliance.objects.filter(key=a.key)).values_list("pk", "type").first()
+    if now != (a.pk, a.type):
+        return False
+    return access.visible(fresh, access.HISTORY, Appliance.objects.get(pk=a.pk), principal=who.cls)
+
+
+#: ``authorize``'s ops: the data a cached answer came from (M8 plan §2.2 H1, §3.4).
+AUTHORIZE_OPS = ("view", "view_detail", "history", "changes")
+
+
+def authorize(install, payload):
+    """``appliances.authorize`` (M8 plan §2.2, H1): ``{ticket, vid, op, key?, sensor?}`` -> ``{ok, cls, rev}``.
+
+    The app asks it before serving anything it cached for a browser. It runs the checks the named op runs,
+    fresh and in one snapshot, with nothing memoised: the install re-read, the read ticket (``vid``
+    included) and its principal, the op's own grant under the guest cap, and the key (and sensor) it names.
+    A refusal is the op's own error. ``rev`` is the view revision in the same snapshot: newer than the
+    cache entry's means re-fetch."""
+    from . import view as projection
+
+    op = payload.get("op")
+    if op not in AUTHORIZE_OPS:
+        raise _invalid("op must be one of " + ", ".join(AUTHORIZE_OPS))
+    if payload.get("ticket") is None:
+        raise _invalid("authorize needs a read ticket")
+    key = _key(payload) if payload.get("key") is not None else None
+    sensor = _shape(ap._name, "sensor id", payload.get("sensor")) if op == "history" else None
+    if op in ("history", "changes") and key is None:
+        raise _invalid(f"{op} needs a key")
+    if op != "history" and payload.get("sensor") is not None:
+        raise _invalid("only history takes a sensor")
+    with projection.snapshot():
+        current = projection.rev()
+        fresh = projection._fresh(install)
+        who = projection.principal(fresh, payload, _gen(fresh), tile=False)
+        if op in ("view_detail", "changes") and not who.detail:
+            raise _err("not_admitted", f"{op.replace('_', ' ')} needs an admin's read ticket")
+        if key is not None:
+            if op == "history":
+                a = _live(Appliance.objects.filter(key=key)).first()
+                if a is None or not access.visible(fresh, access.HISTORY, a, principal=who.cls):
+                    raise _missing()
+                contract = contract_of(a)
+                if contract is None or sensor not in contract.sensors:
+                    raise _err("not_found", "no such sensor")
+            elif not projection.viewable(fresh, who, key):
+                raise _missing()
+    return {"ok": True, "cls": who.cls, "rev": current}
+
+
+def own_open_commands(install, payload):
+    """``appliances.own_open_commands`` (M8 plan §3.2, M10): ``{}`` -> ``{commands: [{command_id, observe_by}]}``,
+    this install's own non-final commands of its current token generation, whatever the guest cap. Only
+    enough to keep the app awake for them: no key, control, value or principal."""
+    if payload:
+        raise _invalid("own_open_commands takes no parameters")
+    rows = _mine(install).filter(state__in=OPEN).order_by("issued_at")
+    return {"commands": [{"command_id": str(c.command_id), "observe_by": _epoch(c.observe_by)} for c in rows]}
+
+
+#: The feeder's feed sensor and its portions (``pet_feeder/1``): ``changes`` of it answer ``feeds``.
+FEED_SENSOR, FEED_PORTIONS = "last_fed_at", "last_fed_portions"
+
+
+def _bounded(newest_first, cap):
+    """At most ``cap`` rows from a newest-first stream, oldest first, as epoch seconds; ``(rows, truncated)``.
+    The stream is LIMITed to ``cap + 1`` in SQL, so one more row only says there was more."""
+    rows = []
+    for at, v in newest_first:
+        if len(rows) >= cap:
+            return rows[::-1], True
+        rows.append((at.timestamp(), v))
+    return rows[::-1], False
 
 
 def next_allowed(install, payload):
@@ -282,8 +445,8 @@ class _Gate:
         caller = _shim(self.rows[self.install.pk])
         if not access.visible(caller, access.CONTROL, appliance, shares=self.shares, control=self.control):
             return "not_granted"
-        if self.guest and not access.normal(appliance):
-            return "not_granted"
+        if self.guest and (not access.normal(appliance) or access.guest_control_forbidden(appliance)):
+            return "not_granted"  # M8 ruling (a): never a guest's water heater command
         if TicketUse.objects.filter(pk=self.claim.tid_hash).exists():
             return "bad_ticket"  # spent already (its request id expired): the same answer as any bad ticket
         TicketUse.objects.create(tid_hash=self.claim.tid_hash, app_id=self.install.app_id,
@@ -460,4 +623,6 @@ class FinalPrincipal:
         appliance = Appliance.objects.filter(pk=cmd.appliance_id).first()
         if appliance is None or not self._caller(cmd, appliance):
             return "authority_changed", until
+        if self.guest and access.guest_control_forbidden(appliance):
+            return "not_shared", until
         return None, until

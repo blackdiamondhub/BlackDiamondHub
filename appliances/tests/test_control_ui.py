@@ -268,10 +268,10 @@ class OverrideViewTests(UIBase):
         made = self.override()
         with LINK_OK:
             (o,) = self.section()["overrides"]
-        self.assertRegex(o["text"], r"^Changed at the heater to Energy Saver at \d{1,2}:\d\d [AP]M\. "
+        self.assertRegex(o["text"], r"^Changed at the heater to Eco at \d{1,2}:\d\d [AP]M\. "
                                     r"It was set to High demand from the hub\.$")
         self.assertEqual((o["set_back"], o["keep"], o["value"]),
-                         ("Set back to High demand", "Keep Energy Saver", "high_demand"))
+                         ("Set back to High demand", "Keep Eco", "high_demand"))
         self.assertEqual((o["id"], o["reported"]), (made.pk, "eco"))
 
     def test_set_back_clears_the_override_as_set_back(self):
@@ -354,7 +354,7 @@ class ChangesTests(UIBase):
             rows, more = ui.changes(self.heater)
         self.assertFalse(more)
         self.assertEqual([(r["what"], r["who"]) for r in rows], [
-            ("Mode → Energy Saver", "At the heater"), ("Vacation → On", "Schedule"),
+            ("Mode → Eco", "At the heater"), ("Vacation → On", "Schedule"),
             ("Temperature → 52°C", "Guest"), ("Mode → Electric", "Stefan")])
         self.assertNotIn("Alice", json.dumps(rows))
         self.assertEqual(rows[0]["words"], "Changed at the heater")
@@ -524,7 +524,7 @@ class ResultWordsTests(UIBase):
 
     def test_a_limit_says_which_limit_and_what_it_is_now(self):
         self.assertEqual(self.words(REFUSED, "rate_limited"),
-                         ("Not changed: the hourly limit was reached", "The water heater is on Energy Saver"))
+                         ("Not changed: the hourly limit was reached", "The water heater is on Eco"))
         self.assertEqual(self.words(REFUSED, "cap_reached", control="setpoint"),
                          ("Not changed: the hourly limit was reached", "The water heater is set to 50°C"))
 
@@ -534,7 +534,7 @@ class ResultWordsTests(UIBase):
         for reason in ("local_override", "connector_changed", "authority_changed"):
             words, detail = self.words(REFUSED, reason)
             if words.startswith("Not changed"):
-                self.assertEqual(detail, "The water heater is on Energy Saver", reason)
+                self.assertEqual(detail, "The water heater is on Eco", reason)
 
     def test_a_lost_link_names_the_water_heater(self):
         self.assertEqual(self.words(REFUSED, "source_unavailable"),
@@ -543,7 +543,7 @@ class ResultWordsTests(UIBase):
     def test_not_set_says_what_it_still_is(self):
         self.assertEqual(self.words("failed", "not_applied", control="vacation"), ("Not set", "Vacation is still Off"))
         self.assertEqual(self.words("failed", "not_applied", observed="eco"),
-                         ("Not set", "The water heater is on Energy Saver"))
+                         ("Not set", "The water heater is on Eco"))
         CurrentValue.objects.filter(appliance=self.heater).update(value=None)  # nothing to say: the generic line
         self.assertEqual(self.words("failed", "not_applied", control="vacation"),
                          ("Not set", "The water heater shows another value."))

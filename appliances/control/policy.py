@@ -216,14 +216,14 @@ def failures(cmd, ctl, *, transport=INHUB, role=None, captured=True, now=None):
 def guest_ok(caller_row, target_row, appliance, shares, views):
     """A guest-ticket command (plan §6, H4), decided only from rows the caller locked: the calling app is
     usable by guests now (``caller_row``, the locked guest list ``shares``, the supervisor's ``views``
-    fetched before the transaction), and the target's bound connector (``target_row``) is on the guest
-    list and the target's sensitivity is ``normal``. Fails closed."""
+    fetched before the transaction), and the target's bound connector (``target_row``) has the appliance-data
+    opt-in (``access.connector_shared``) and the target's sensitivity is ``normal``. Fails closed."""
     from hub import guest_access
 
     from . import access
 
-    if target_row is None or not target_row.get("enabled") or target_row.get("app_id") not in shares:
+    if target_row is None or not target_row.get("enabled") or not access.connector_shared(target_row, shares):
         return False
-    if not access.normal(appliance):
-        return False
+    if not access.normal(appliance) or access.guest_control_forbidden(appliance):
+        return False  # M8 ruling (a): a guest never commands a water heater, shared or not
     return guest_access.row_guest_can_use(caller_row, shares, views)

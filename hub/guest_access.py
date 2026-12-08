@@ -67,6 +67,11 @@ class NotEligible(Exception):
     """The app can't be shown to guests (missing, not a catalog app, or nothing for guests)."""
 
 
+class Stale(Exception):
+    """An enable drawn for a connector's previous publisher (f2/g r1 H2): the form no longer shows what
+    would be shared, so nothing changes."""
+
+
 class Conflict(Exception):
     """The list changed since the form was loaded."""
 
@@ -471,22 +476,20 @@ def lock_list(by="hub"):
 
 
 def share_row_for_share():
-    """``(apps, row dict)`` of the guest list, its row taken ``FOR SHARE`` to the end of the transaction
-    (a guest-ticket command at accept and in its final check: plan §6). Never cached. ``apps`` is
-    empty when there is no list (fail closed)."""
+    """The guest list (``access.Shares``: the apps, and apart the connectors whose appliance data is
+    shared), its row taken ``FOR SHARE`` to the end of the transaction
+    (a guest-ticket command at accept and in its final check: plan §6). Never cached. Empty when
+    there is no list (fail closed)."""
     from django.db import connection
 
     from hub_settings.models import GuestShares
 
     with connection.cursor() as cur:
-        cur.execute(f"SELECT apps FROM {GuestShares._meta.db_table} WHERE id = 1 FOR SHARE")
+        cur.execute(f"SELECT apps, appliance_connectors FROM {GuestShares._meta.db_table} WHERE id = 1 FOR SHARE")
         got = cur.fetchone()
-    apps = got[0] if got else None
-    if isinstance(apps, str):
-        import json
+    from appliances.control.access import Shares, shares_of
 
-        apps = json.loads(apps)
-    return frozenset(a for a in apps or () if isinstance(a, str))
+    return shares_of(got[0], got[1]) if got else Shares()
 
 
 def _bump_sharing(app_ids):
@@ -540,6 +543,48 @@ def share(app_id, on, *, by, why="", bump=True):
         if bump:
             _bump_sharing([app_id])
         _audit(app_id, on, by, why)
+        transaction.on_commit(_changed)
+    return True
+
+
+def share_connector(install_pk, on, *, by, why="", expect_publisher=None):
+    """Show (``on``) or hide one connector's appliance data for guests (M8 plan §2.5); True when it changed.
+    Apart from :func:`share` (its pages): the entry names the install pk and the publisher the hub verified
+    for the build it runs now, so a reinstall, a publisher change or a rebind to another connector isn't
+    shared until an admin shares it again. Raises :class:`NotEligible` when the hub can't vouch for the
+    connector's publisher. Lock order: the guest list, the install, its appliances, their epochs.
+
+    ``expect_publisher`` (an enable from a page): the publisher that page showed. It is compared with the
+    install's verified publisher under the install's row lock; any difference (a replacement build kept the
+    pk) raises :class:`Stale` and nothing changes. A disable never needs it: hiding is always safe."""
+    from appliances.bindings import trusted_publisher
+    from appliances.control import access, epoch
+    from appliances.models import Appliance
+    from broker.models import AppInstall
+
+    with transaction.atomic():
+        row = _locked_row(by)
+        install = AppInstall.objects.select_for_update(of=("self",)).filter(pk=install_pk).first()
+        before = access.parse_connectors(row.appliance_connectors)
+        after = {e for e in before if e[0] != install_pk}
+        if on:
+            publisher = trusted_publisher(install)
+            if not publisher:
+                raise NotEligible(getattr(install, "app_id", "") or str(install_pk))
+            if expect_publisher is not None and expect_publisher != publisher:
+                raise Stale(getattr(install, "app_id", "") or str(install_pk))
+            after.add((install_pk, publisher))
+        if frozenset(after) == before:
+            return False
+        row.appliance_connectors = sorted([pk, pub] for pk, pub in after)
+        row.revision += 1
+        row.updated_by = str(by or "")[:150]
+        row.save()
+        locked = list(Appliance.objects.select_for_update(of=("self",)).filter(pk__in=access.own_bound(install_pk))
+                      .order_by("pk").values_list("pk", flat=True))
+        epoch.bump(*locked)
+        _audit(getattr(install, "app_id", "") or str(install_pk), on, by,
+               "appliance data" + (f": {why}" if why else ""))
         transaction.on_commit(_changed)
     return True
 

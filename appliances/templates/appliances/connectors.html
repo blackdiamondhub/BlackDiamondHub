@@ -17,12 +17,23 @@
     .ap-new .hst-btn { height: 48px; }
     .ap-del .bdh-hold { width: auto; max-width: 100%; }
     /* Control (plan §7.7): its own block under the appliance's row. */
-    .ap-ctl { padding: 0 22px 16px; display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+    /* The row's own padding (.hst-row: 16px 22px), so its text and buttons start where the rows' do. */
+    .ap-ctl { padding: 16px 22px; display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
     .ap-ctl .can { font-size: 16px; color: var(--fg, #eef3fa); }
     .ap-ctl .hst-note { margin: 0; align-self: stretch; }
     .ap-ctl form { margin: 0; }
     .ap-ctl .hst-btn { min-height: 48px; }
     .ap-allow .bdh-hold { width: auto; max-width: 100%; }
+    /* Guests can see its appliances (plan §2.5): one switch per connector card, saved on tap. */
+    .ap-guests { margin: 0; border-top: 1px solid var(--line, rgba(255,255,255,.08)); }
+    .ap-guests .hst-row { cursor: pointer; }
+    .ap-guests .hst-row.locked { cursor: default; }
+    .ap-guests .hst-row.locked:last-child { border-bottom: 1px solid rgba(255,255,255,.05); } /* like the switch row */
+    .ap-guests .lock { color: var(--mut); width: 58px; text-align: center; }
+    /* A guests tap comes back to its note (#guests-note): it lands the fixed navbar's height + 8 px down,
+       so its first line is never under the bar (62 px; 118 px where a phone shows the fixed extras bar). */
+    #guests-note { scroll-margin-top: 70px; }
+    @media (max-width: 600px) { body:has(.navbar:not(.is-home) .navbar-extras) #guests-note { scroll-margin-top: 126px; } }
     /* Found by apps / Ignored (M5 mock B): 52 px taps, the name editable at Connect. */
     .ap-found .hst-row { align-items: flex-start; margin: 0; }
     .ap-found .nm { display: flex; flex-direction: column; gap: 4px; margin: 12px 0 8px; }
@@ -47,7 +58,9 @@
         .ap-con .acts > form.ap-del { flex: 1 0 100%; }
         .ap-con .acts > form.ap-del .bdh-hold { width: 100%; }
         .ap-loose .acts > a.hst-btn { flex: 1 0 100%; }
-        .ap-ctl { align-items: stretch; padding-left: 16px; padding-right: 16px; }
+        .ap-ctl { align-items: stretch; }
+        /* The switch sits under its label here; the lock takes its place at the text's left edge. */
+        .ap-guests .lock { width: auto; text-align: left; }
         .ap-ctl form.ap-allow { align-self: stretch; }
         .ap-ctl .bdh-hold, .ap-ctl .hst-btn { width: 100%; }
         .ap-found .acts, .ap-ign .acts { display: flex; gap: 10px; }
@@ -67,7 +80,7 @@
     </div>
     {% if created %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Added.</div>{% endif %}
     {% if connected %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> {{ connected }} is connected to {{ connected_to }}.</div>{% endif %}
-    {% if gone %}<div class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ gone }} isn't installed any more. Nothing has changed.</div>{% endif %}
+    {% if gone %}<div id="guests-note" class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ gone }} isn't installed any more. Nothing has changed.</div>{% endif %}
     {% if removed %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> {{ removed }} removed.</div>
     {% elif deleted %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Removed.</div>{% endif %}
     {% if remove_partial %}<div class="hst-note warn" role="status"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> {{ remove_partial }}'s history is deleted, but the rest isn't removed yet. The hub finishes it by itself.</div>{% endif %}
@@ -76,6 +89,10 @@
     {% if control_on %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Control of {{ control_on }} is on.</div>{% endif %}
     {% if control_off %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Control of {{ control_off }} is off.</div>{% endif %}
     {% if control_err %}<div class="hst-note" role="alert"><i class="fas fa-circle-info" aria-hidden="true"></i> Control of {{ control_err }} isn't on: {{ control_why }}.</div>{% endif %}
+    {% if guests_on %}<div id="guests-note" class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Guests can see {{ guests_on }}'s appliances.</div>{% endif %}
+    {% if guests_off %}<div id="guests-note" class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Guests no longer see {{ guests_off }}'s appliances.</div>{% endif %}
+    {% if guests_err %}<div id="guests-note" class="hst-note" role="alert"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ guests_err }}'s appliances can't be shown to guests: the hub can't confirm who made this connector. Nothing has changed.</div>{% endif %}
+    {% if guests_stale %}<div id="guests-note" class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ guests_stale }} changed while this page was open, so guests still can't see its appliances. Check its appliances below, then switch it on again.</div>{% endif %}
     {% if connect_err %}<div class="hst-note" role="alert"><i class="fas fa-circle-info" aria-hidden="true"></i> Not connected: {{ connect_err }}</div>{% endif %}
 
     {% if found %}
@@ -212,6 +229,30 @@
         {% empty %}
         <div class="hst-row"><span class="hst-none">No appliances yet.</span></div>
         {% endfor %}
+        {% with g=row.guests %}
+        {% if g.state == 'locked' %}
+        <div class="ap-guests" id="guests-{{ row.install.app_id }}">
+            <div class="hst-row locked">
+                <span class="lbl"><b>Guests can see its appliances</b>
+                    <small>The hub can't confirm who made this connector, so its appliances can't be shown to guests.</small></span>
+                <span class="lock"><i class="fas fa-lock" role="img" aria-label="Can't be shared"></i></span>
+            </div>
+        </div>
+        {% else %}
+        <form method="post" action="{% url 'appliances_connector_guests' row.install.app_id %}" class="ap-guests" id="guests-{{ row.install.app_id }}">
+            {% csrf_token %}
+            <input type="hidden" name="pk" value="{{ row.install.pk }}">
+            <input type="hidden" name="on" value="{% if g.state == 'on' %}0{% else %}1{% endif %}">
+            <input type="hidden" name="publisher" value="{{ g.publisher }}">
+            <label class="hst-row" for="guests-box-{{ row.install.app_id }}">
+                <span class="lbl"><b>Guests can see its appliances</b>
+                    <small data-on="On. Guests see these appliances and their history." data-off="Off. Guests don't see these appliances.">{% if g.state == 'on' %}On. Guests see these appliances and their history.{% elif g.state == 'lapsed' %}Off since the connector changed. Switch it on to share again.{% else %}Off. Guests don't see these appliances.{% endif %}</small></span>
+                <span class="ctl"><span class="hst-tog"><input type="checkbox" role="switch" id="guests-box-{{ row.install.app_id }}" aria-label="Guests can see {{ row.name }}'s appliances"{% if g.state == 'on' %} checked{% endif %}><span></span></span></span>
+            </label>
+            <noscript><div class="hst-row" style="justify-content:flex-end"><button type="submit" class="hst-btn">{% if g.state == 'on' %}Turn off{% else %}Turn on{% endif %}</button></div></noscript>
+        </form>
+        {% endif %}
+        {% endwith %}
         {% if row.finds %}
         <div class="hst-row"><span class="hst-none">{{ row.name }} finds its appliances by itself. New ones show under “Found by apps”.</span></div>
         {% else %}
@@ -276,6 +317,16 @@
     {% endif %}
 </div>
 <script>
+    // Guests can see its appliances: a plain tap saves at once (no confirm); the form carries the wanted state.
+    document.querySelectorAll('form.ap-guests').forEach(function (form) {
+        var box = form.querySelector('input[role=switch]'), sub = form.querySelector('small[data-on]');
+        box.addEventListener('change', function () {
+            sub.textContent = box.checked ? sub.dataset.on : sub.dataset.off;
+            form.elements.on.value = box.checked ? '1' : '0';
+            box.disabled = true;
+            form.submit();
+        });
+    });
     // Remove is a 1.5 s hold (bdh/hold.js); a full hold posts the row's form
     // and the button reads "Removing…" until the page comes back with "<Name> removed.".
     // Retry now is a plain tap (the removal was already confirmed); it reads "Retrying…" while it runs.

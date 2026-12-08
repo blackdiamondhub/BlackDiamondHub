@@ -25,6 +25,7 @@ from hub_settings.models import GuestShares
 
 from .base import TYPE
 from .test_consumer import CONTROL, consumer_install, guest_mode, rotate
+from .test_control import IMAGE
 from .test_control_races import WAIT, RaceBase, in_thread, joined
 
 
@@ -363,13 +364,19 @@ class GuestRaceTests(ConsumerRaceBase):
         s = import_module(settings.SESSION_ENGINE).SessionStore()
         s.create()
         self.gsk = s.session_key
-        GuestShares.objects.update_or_create(pk=1, defaults={"apps": ["dash", "rheem_hpwh"], "revision": 1})
+        GuestShares.objects.update_or_create(pk=1, defaults={"apps": ["dash", "rheem_hpwh"], "revision": 1,
+                                                             "appliance_connectors": [[self.install.pk,
+                                                                                       "blackdiamondhub"]]})
 
     def guest(self, request_id="g1"):
         return self.command(ticket=self.mint(request_id=request_id, sk=self.gsk, uid=None, cls="guest"),
                             request_id=request_id)
 
     def unshare(self, app_id):
+        """Through the real sharing writers. For the connector, the appliance-data opt-in (M8 plan §2.5) is
+        what a guest command depends on; its pages stay shared."""
+        if app_id == "rheem_hpwh":
+            return guest_access.share_connector(self.install.pk, False, by="t")
         row = GuestShares.objects.get(pk=1)
         return guest_access.save_all([a for a in row.apps if a != app_id], expected_revision=row.revision, by="t")
 
@@ -464,8 +471,12 @@ class GuestRaceTests(ConsumerRaceBase):
                                                              appliance_types=[TYPE],
                                                              permissions=["appliances.report"]),
                              requested=["appliances.report"])
-        AppInstall.objects.filter(pk=other.pk).update(enabled=False)
-        GuestShares.objects.filter(pk=1).update(apps=["dash", "rheem_hpwh", "other_conn"])
+        AppInstall.objects.filter(pk=other.pk).update(enabled=False, runtime=AppInstall.CONTAINER,
+                                                      manifest_image=IMAGE, admitted_image=IMAGE,
+                                                      publisher="blackdiamondhub")
+        GuestShares.objects.filter(pk=1).update(
+            apps=["dash", "rheem_hpwh", "other_conn"],
+            appliance_connectors=[[self.install.pk, "blackdiamondhub"], [other.pk, "blackdiamondhub"]])
         res = self._rebind_in_the_gap(other)
         self.assertEqual((res["state"], res["reason"]), (REFUSED, "not_shared"), res)  # decided for other_conn
         self.assertFalse(Command.objects.filter(state=ACCEPTED).exists())
@@ -502,6 +513,77 @@ class GuestRaceTests(ConsumerRaceBase):
         self.assertIsNone(res["command_id"])
         self.assertFalse(Command.objects.filter(state=ACCEPTED).exists())
         self.assertEqual(self.transport.writes, [])
+
+
+class ViewSnapshotRaceTests(ConsumerRaceBase):
+    """M8 r1 M3: a change committed by another connection after the broker read the caller and before the
+    view's snapshot is what the view answers with (the install, its grants, its token, the session are all
+    re-read in the snapshot); one committed after the snapshot began is in the next ``rev``."""
+
+    def setUp(self):
+        super().setUp()
+        from django.contrib.auth import get_user_model as users
+
+        from .test_consumer import READ
+
+        self.app = consumer_install("home_appliances", perms=(READ, CONTROL))
+        self.users = users()
+
+    def view(self, payload=None):
+        self.app.refresh_from_db()
+        resp = Client().post("/_broker/rpc/appliances.view", json.dumps(payload or {}),
+                             content_type="application/json", SERVER_PORT="8099", HTTP_AUTHORIZATION=auth(self.app))
+        return resp.json()
+
+    def committed_before_the_snapshot(self, change, payload=None):
+        from appliances.control import view
+
+        def elsewhere():
+            joined(*in_thread(change))
+
+        with mock.patch.object(view, "_before_snapshot", elsewhere):
+            return self.view(payload)
+
+    def test_each_kind_of_revocation(self):
+        from broker import visitor
+
+        def admin_payload():
+            self.app.refresh_from_db()
+            return {"ticket": tickets.mint_read(app_id=self.app.app_id, install_pk=self.app.pk,
+                                                generation=self.app.generation, session_key=self.sk,
+                                                user_id=self.admin.pk, principal_class="admin",
+                                                vid=visitor.vid(self.sk)),
+                    "vid": visitor.vid(self.sk)}
+
+        self.assertEqual([a["key"] for a in self.view()["result"]["appliances"]], ["heater"])
+        cases = [
+            ("grants", lambda: AppInstall.objects.filter(pk=self.app.pk).update(granted_permissions=[]),
+             None, lambda r: r["result"]["appliances"] == []),
+            ("session", lambda: __import__("django.contrib.sessions.models", fromlist=["Session"]).Session
+             .objects.filter(session_key=self.sk).delete(), admin_payload,
+             lambda r: r["error"]["code"] == "bad_ticket"),
+            ("demoted", lambda: self.users.objects.filter(pk=self.admin.pk).update(is_staff=False), admin_payload,
+             lambda r: r["error"]["code"] == "bad_ticket"),
+            ("token", lambda: rotate(AppInstall.objects.get(pk=self.app.pk), pending=False), None,
+             lambda r: r["error"]["code"] == "not_found"),
+            ("disabled", lambda: AppInstall.objects.filter(pk=self.app.pk).update(enabled=False), None,
+             lambda r: r["error"]["code"] == "not_found"),
+        ]
+        from .test_consumer import READ
+
+        for name, change, payload, expect in cases:
+            with self.subTest(name):
+                # A fresh start for each: grants, enabled, an admin, a live session, the rate limit.
+                reset_broker()
+                AppInstall.objects.filter(pk=self.app.pk).update(granted_permissions=[READ, CONTROL], enabled=True)
+                self.users.objects.filter(pk=self.admin.pk).update(is_staff=True)
+                c = Client()
+                c.force_login(self.users.objects.get(pk=self.admin.pk))
+                self.sk = c.session.session_key
+                body = payload() if payload else None
+                self.assertIn("result", self.view(body), "it stands before the change")
+                got = self.committed_before_the_snapshot(change, body)
+                self.assertTrue(expect(got), got)
 
 
 class LockOrderRaceTests(ConsumerRaceBase):

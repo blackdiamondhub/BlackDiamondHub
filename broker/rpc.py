@@ -38,7 +38,7 @@ SECRET_OPS = frozenset({"secrets.get", "secrets.set", "secrets.delete"})
 
 class OpError(Exception):
     STATUS = {"forbidden": 403, "invalid": 400, "unknown_op": 404, "not_found": 404,
-              "rate_limited": 429, "too_large": 413, "bad_session": 400, "ha_error": 500,
+              "rate_limited": 429, "too_large": 413, "bad_ticket": 403, "not_admitted": 403, "bad_session": 400, "ha_error": 500,
               "announce_error": 500, "unavailable": 503, "error": 500}
 
     def __init__(self, code, message, reason=None, entity_name=None):
@@ -413,6 +413,9 @@ def events_publish(install, grants, payload):
     topic = _str(payload, "topic")
     if topic.startswith("_"):
         raise forbidden(f"topics starting with _ are the hub's own: {topic!r}")
+    if "wake" in payload:
+        # Wakes are the hub's own (M8 plan §2.10, broker/wake.py); an app can't ask one for others.
+        raise invalid("wake is set by the hub only")
     if not g.can_publish(grants, install.app_id, topic):
         raise forbidden(f"may not publish {topic!r}")
     events_bridge.publish(install.app_id, topic, payload.get("data"))
@@ -1196,6 +1199,16 @@ def lifecycle_hold(install, grants, payload):
                       _lifecycle_reason(payload))
 
 
+def status_refresh(install, grants, payload):
+    """Ask the hub to re-read this app's tile status (M8 plan §2.10): its cached lines are dropped and
+    show "Checking..." until the next pull answers. No grant: it touches only the app's own tile.
+    Rate-limited to one per 10 s (``ratelimit.SLOW``)."""
+    from hub import status
+
+    status.invalidate([install.app_id], "app")
+    return None
+
+
 def lifecycle_release(install, grants, payload):
     from . import supervisor
 
@@ -1278,7 +1291,10 @@ OPS = {
     "appliances.event": appliances_event,
     "appliances.signal": appliances_signal,
     "appliances.state": _consumer("state"),
+    "appliances.view": _consumer("view"),
     "appliances.history": _consumer("history"),
+    "appliances.authorize": _consumer("authorize"),
+    "appliances.own_open_commands": _consumer("own_open_commands"),
     "appliances.next_allowed": _consumer("next_allowed"),
     "appliances.open_commands": _consumer("open_commands"),
     "appliances.command_status": _consumer("command_status"),
@@ -1300,6 +1316,7 @@ OPS = {
     "lifecycle.release": lifecycle_release,
     "lifecycle.wake_at": lifecycle_wake_at,
     "lifecycle.cancel_wake": lifecycle_cancel_wake,
+    "status.refresh": status_refresh,
 }
 
 # Every op that reaches Home Assistant, and how (tests check this covers OPS).

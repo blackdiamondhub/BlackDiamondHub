@@ -140,6 +140,21 @@ def stale_roles(mapping, now_ts, since=None):
     return out
 
 
+def freshness(appliance):
+    """How long the live state counts ``appliance``'s values as current, in seconds (what :func:`conditions`
+    judges staleness by): with an approved mapping, the shortest freshness of its required, bound roles (any
+    one of them going stale makes the appliance stale), else the spec's default; without one, the connector's
+    pushed values' :data:`PUSH_FRESHNESS`. Charts hold a value for the same time (M8 plan §2.2)."""
+    mapping = Mapping.objects.filter(appliance=appliance).first()
+    if mapping is not None and mapping.approved:
+        spec = _spec(mapping)
+        if spec is not None:
+            bound = [spec.freshness_for(role) for role, r in spec.roles.items()
+                     if r.required and role in (mapping.roles or {})]
+            return float(min(bound) if bound else spec.default_freshness)
+    return float(PUSH_FRESHNESS)
+
+
 def _since(at_ts, fallback):
     if at_ts:
         return datetime.fromtimestamp(at_ts, tz=dt_timezone.utc)

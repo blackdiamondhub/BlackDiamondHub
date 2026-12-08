@@ -18,13 +18,23 @@ SLOW = {
     "tools.open": (1.0, 10.0),
     # The consumer appliance ops (M3 PR2, plan §6).
     "appliances.state": (2.0, 10.0),
+    # M8 (plan §2.2): the Appliances app's one projection.
+    "appliances.view": (2.0, 10.0),
     "appliances.history": (1.0, 5.0),
+    # Asked before every cached serve (M8 plan §2.2 H1), and on start and wake (§3.2 M10).
+    "appliances.authorize": (5.0, 20.0),
+    "appliances.own_open_commands": (1.0, 5.0),
     "appliances.command": (0.5, 5.0),
     "appliances.next_allowed": (2.0, 10.0),
     "appliances.open_commands": (2.0, 10.0),
     "appliances.command_status": (2.0, 10.0),
     # Page tickets, keyed by session (broker.ticket_views).
     "tickets.page": (2.0, 10.0),
+    # M8 (plan §2.1): read and action tickets, per session.
+    "tickets.read": (1.0, 5.0),
+    "tickets.action": (1.0, 5.0),
+    # M8 (plan §2.10): one tile re-read per 10 s per app.
+    "status.refresh": (0.1, 1.0),
 }
 
 
