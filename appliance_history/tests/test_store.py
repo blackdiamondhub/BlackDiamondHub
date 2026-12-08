@@ -76,6 +76,41 @@ class IngestTests(SimpleTestCase):
                     got = [(t - T0, v) for s_, t, v in self.rows() if s_ == c]
                     self.assertEqual(got, [(0, 2), (100, 2), (200 + store.PAIR_WITHIN, 2)])
 
+    def test_out_of_order_companions_never_take_or_clear_another_changes_pairing(self):
+        """r3 M1, over random delivery orders: feeds of the same size, each with its portions somewhere in its
+        own window, plus stray older and late portions reports. Whatever the order they arrive in (a portions
+        report may even arrive before its feed's), every feed's in-window portions row is recorded, once."""
+        import random
+
+        rnd = random.Random(5)
+        for trigger, companions in store.PAIRED.items():
+            c = companions[0]
+            for _ in range(150):
+                started()
+                reports, wanted = [], []
+                t = T0
+                for n in range(rnd.randint(1, 6)):
+                    t += rnd.choice([30, 61, 200, 400])
+                    lag = rnd.choice([0, 0, 10, 59, 60])
+                    if lag == 0:
+                        reports.append((t, {trigger: float(n + 1), c: 2}))
+                    else:
+                        reports.append((t, {trigger: float(n + 1)}))
+                        reports.append((t + lag, {c: 2}))
+                    wanted.append(t + lag)
+                for _s in range(rnd.randint(0, 3)):  # strays: older than everything, or after every window
+                    reports.append((rnd.choice([T0 - 500, t + store.PAIR_WITHIN + 1000]), {c: 2}))
+                order = reports[:]
+                rnd.shuffle(order)
+                for at, values in order:
+                    store.ingest("k", values, at, "x")
+                rows = [at for s_, at, _v in self.rows() if s_ == c]
+                got = set(rows)
+                with self.subTest(trigger=trigger, order=[(at - T0, sorted(v)) for at, v in order]):
+                    self.assertLessEqual(set(wanted), got)
+                    for at in set(wanted):  # each feed's row once: never twice, never shared
+                        self.assertEqual(rows.count(at), wanted.count(at))
+
     def test_a_trigger_heartbeat_isnt_a_change(self):
         for trigger, companions in store.PAIRED.items():
             started()

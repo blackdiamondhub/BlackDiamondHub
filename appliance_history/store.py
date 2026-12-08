@@ -78,6 +78,8 @@ STEPS = {"1m": 60, "15m": 900}
 #: that belongs to that change (a feed's portions) is never a skipped duplicate of the one before (M8).
 PAIRED = {"last_fed_at": ("last_fed_portions",)}
 PAIR_WITHIN = 60.0
+#: At most this many trigger changes per (key, companion) wait for their companion at once (oldest dropped).
+PAIR_PENDING = 16
 
 
 def _now():
@@ -127,7 +129,8 @@ class _State:
         self.events = deque()  # (key, kind, epoch, data, source, provenance, appliance pk, ticket, queued)
         self.first_at = None
         self.last = {}  # (appliance_key, sensor) -> (value, epoch, kind, appliance pk)
-        self.paired = {}  # (appliance_key, companion sensor) -> (until epoch, appliance pk): record it then
+        self.paired = {}  # (appliance_key, companion sensor) -> [(from, until epoch, appliance pk)]: record it then
+        self.held = {}  # (appliance_key, companion sensor) -> [obs row skipped as unchanged]: its trigger may be late
         self.key_pk = {}  # appliance_key -> the appliance pk its cached series ids were made for
         self.series_ids = {}  # identity -> Series.id
         self.dirty = {}  # Series.id -> earliest epoch written since the last rollup
@@ -217,6 +220,34 @@ def _log_drops(now):
         _state.last_drop_log = now
 
 
+_COMPANIONS = frozenset(c for cs in PAIRED.values() for c in cs)
+
+
+def _release(appliance_key, sensor, trigger_at, appliance_pk):
+    """A trigger change observed at ``trigger_at`` arrived after a companion report in its window that was
+    skipped as unchanged (out-of-order delivery): record those rows now, each once."""
+    held = _state.held.get((appliance_key, sensor))
+    if not held:
+        return
+    keep = []
+    for row in held:
+        if row[6] == appliance_pk and trigger_at <= row[1] <= trigger_at + PAIR_WITHIN:
+            _append(_state.obs, row)
+        else:
+            keep.append(row)
+    held[:] = keep
+
+
+def _pair(appliance_key, sensor, observed_at, appliance_pk):
+    """Whether a companion value observed at ``observed_at`` belongs to a trigger change: its own time is in a
+    change's window (the same report or within PAIR_WITHIN after it), for the same appliance. Then it is
+    recorded even if unchanged. Nothing is taken or cleared: a report outside every window (late, or an
+    older one delivered out of order) changes no window, and two rows in one window are both kept (which
+    feed a row belongs to is :func:`appliances.control.history.feeds`'s rule, on what is stored)."""
+    return any(pk == appliance_pk and start <= observed_at <= until
+               for start, until, pk in _state.paired.get((appliance_key, sensor), ()))
+
+
 def ingest(appliance_key, values, observed_at, source, units=None, mapping_version=0, provenance="live",
            appliance_pk=None, ticket=None):
     """Buffer ``values`` (``{sensor: value}``) observed at epoch ``observed_at``.
@@ -241,17 +272,15 @@ def ingest(appliance_key, values, observed_at, source, units=None, mapping_versi
             last = _state.last.get((appliance_key, trigger))
             if last is None or last[3] != appliance_pk or last[0] != values[trigger]:
                 for c in companions:
-                    _state.paired[(appliance_key, c)] = (observed_at + PAIR_WITHIN, appliance_pk)
+                    waiting = _state.paired.setdefault((appliance_key, c), [])
+                    waiting.append((observed_at, observed_at + PAIR_WITHIN, appliance_pk))
+                    del waiting[:-PAIR_PENDING]
+                    _release(appliance_key, c, observed_at, appliance_pk)
         for sensor, value in values.items():
             last = _state.last.get((appliance_key, sensor))
             if last is not None and last[3] != appliance_pk:
                 last = None  # another appliance had this key: nothing of its carries over
-            due = _state.paired.get((appliance_key, sensor))
-            if due is not None and (due[1] != appliance_pk or observed_at > due[0]):
-                _state.paired.pop((appliance_key, sensor), None)
-                due = None
-            if due is not None and value is not None:
-                _state.paired.pop((appliance_key, sensor), None)
+            if value is not None and _pair(appliance_key, sensor, observed_at, appliance_pk):
                 last = None  # it belongs to its trigger's change: recorded, never skipped as unchanged
             if value is None:
                 if last is None or last[0] is None:
@@ -259,15 +288,19 @@ def ingest(appliance_key, values, observed_at, source, units=None, mapping_versi
                 kind = last[2]
             else:
                 kind = kind_of(value)
+            identity = (appliance_key, sensor, kind, units.get(sensor, "") or "", int(mapping_version or 0))
+            stored = list(value) if isinstance(value, tuple) else value
+            row = (identity, observed_at, stored, number(value), source, provenance, appliance_pk, ticket)
             if last is not None and observed_at >= last[1]:
                 if last[0] == value and observed_at - last[1] < HEARTBEAT:
+                    if sensor in _COMPANIONS and value is not None:  # its trigger's change may arrive after it
+                        held = _state.held.setdefault((appliance_key, sensor), [])
+                        held.append(row)
+                        del held[:-PAIR_PENDING]
                     continue
             if last is None or observed_at >= last[1]:
                 _state.last[(appliance_key, sensor)] = (value, observed_at, kind, appliance_pk)
-            identity = (appliance_key, sensor, kind, units.get(sensor, "") or "", int(mapping_version or 0))
-            stored = list(value) if isinstance(value, tuple) else value
-            _append(_state.obs, (identity, observed_at, stored, number(value), source, provenance, appliance_pk,
-                                 ticket))
+            _append(_state.obs, row)
 
 
 def ingest_event(appliance_key, kind, observed_at, data, source, provenance="live", appliance_pk=None, ticket=None):

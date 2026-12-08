@@ -76,25 +76,54 @@ class FeedTests(SimpleTestCase):
         fed = [(1000.0, 1000.0), (3000.0, 3000.0)]
         self.assertEqual(history.feeds(fed, [(1000.0, 2)], 0.0, 4000.0), [[1000, 2], [3000, None]])
 
+    def test_a_feed_reported_without_portions_never_takes_the_next_feeds(self):
+        """r3 M2, as a table: feed A at 100 has no portions, feed B at 130 reports its own (or one in its
+        window). A stays null, B is exact, and no portions row is counted twice."""
+        cases = {
+            "B's own, with B": ([(130.0, 3)], [[100, None], [130, 3]]),
+            "B's, 10 s after B": ([(140.0, 3)], [[100, None], [130, 3]]),
+            "A's, before B; then B's own": ([(110.0, 2), (130.0, 3)], [[100, 2], [130, 3]]),
+            "A's own and B's own": ([(100.0, 2), (130.0, 3)], [[100, 2], [130, 3]]),
+            "only A's own": ([(100.0, 2)], [[100, 2], [130, None]]),
+            "one row after both": ([(150.0, 4)], [[100, None], [130, 4]]),
+        }
+        fed = [(100.0, 100.0), (130.0, 130.0)]
+        for name, (portions, want) in cases.items():
+            with self.subTest(name):
+                got = history.feeds(fed, portions, 0.0, 1000.0)
+                self.assertEqual(got, want)
+                self.assertLessEqual(sum(v for _t, v in got if v is not None), sum(v for _t, v in portions))
+
     def test_the_merge_is_linear_and_matches_the_rule_on_random_streams(self):
+        """The rule, row by row and by brute force: each portions row belongs to the latest feed first reported
+        at or before it, within PORTIONS_WITHIN; a feed keeps its own row (same t) else its first one. Every
+        value is a distinct row's (unique values), so none is counted twice."""
         import random
 
         rnd = random.Random(11)
 
-        def rule(t, portions):
-            same = [v for pt, v in portions if pt == t]
-            if same:
-                return same[-1]
-            later = [v for pt, v in portions if t < pt <= t + history.PORTIONS_WITHIN]
-            return later[0] if later else None
+        def rule(ts, portions):
+            got = {}
+            for pt, v in portions:  # oldest first
+                owners = [t for t in ts if t <= pt]
+                if not owners or pt - owners[-1] > history.PORTIONS_WITHIN:
+                    continue
+                t = owners[-1]
+                if pt == t:
+                    got[t] = ("own", v)
+                elif t not in got:
+                    got[t] = ("took", v)
+            return [[int(t), got[t][1] if t in got else None] for t in ts]
 
-        for _ in range(200):
+        for _ in range(300):
             ts = sorted({round(rnd.uniform(0, 5000)) for _ in range(rnd.randint(0, 15))})
             fed = [(float(t), float(t)) for t in ts]
-            portions = sorted(((float(rnd.choice(ts) + rnd.choice([0, 5, 59, 60, 61, -3])) if ts else 1.0,
-                                rnd.randint(1, 4)) for _ in range(rnd.randint(0, 15))), key=lambda p: p[0])
+            portions = sorted(((float(rnd.choice(ts) + rnd.choice([0, 5, 30, 59, 60, 61, -3])) if ts else 1.0,
+                                1000 + n) for n in range(rnd.randint(0, 15))), key=lambda p: p[0])
             got = history.feeds(fed, portions, 0.0, 6000.0)
-            self.assertEqual(got, [[int(t), rule(t, portions)] for t, _v in fed])
+            self.assertEqual(got, rule(ts, portions))
+            used = [v for _t, v in got if v is not None]
+            self.assertEqual(len(used), len(set(used)))  # no row counted twice
 
     def test_one_feed_per_second_and_the_known_one_isnt_new(self):
         fed = [(100.0, 50.2), (400.0, 50.7), (700.0, 50.2), (1000.0, 900.0)]  # heartbeats re-record the same feed

@@ -87,9 +87,11 @@ def feeds(fed, portions, since, until, before=None):
 
     ``fed``: observations ``(t, last_fed_at)``, oldest first; each new ``last_fed_at`` (to the second) is one
     feed, first reported at ``t``. ``before``: the ``last_fed_at`` known before the range (not a new feed).
-    ``portions``: observations ``(t, last_fed_portions)``, oldest first. A feed's portions are the ones
-    reported with it (the same ``t``), else the first reported within :data:`PORTIONS_WITHIN` after it;
-    otherwise unknown (plan §2.2), never an earlier feed's. One linear merge of the two streams.
+    ``portions``: observations ``(t, last_fed_portions)``, oldest first. Each portions row belongs to at most
+    one feed: the latest feed first reported at or before it, if it is within :data:`PORTIONS_WITHIN` of it.
+    A row reported with a feed (the same ``t``) is that feed's alone; a feed with one never takes a later row.
+    A feed takes at most one row (its first); a feed whose window only holds rows that belong to a later feed
+    stays unknown (plan §2.2), never an earlier or a later feed's. One linear merge of the two streams.
     Days are the app's to bucket, in the site time zone the view gives (by ``last_fed_at``)."""
     seen = set()
     if before is not None and _num(before) is not None:
@@ -108,20 +110,19 @@ def feeds(fed, portions, since, until, before=None):
     first.sort()
     known = [(t, v) for t, v in portions if _num(v) is not None]
     known.sort(key=lambda p: p[0])
-    out, i, n = [], 0, len(known)
-    for t, sec in first:
-        while i < n and known[i][0] < t:
-            i += 1
-        j, same = i, None
-        while j < n and known[j][0] == t:
-            same, j = known[j][1], j + 1
-        if same is not None:
-            value = same
-        elif j < n and known[j][0] <= t + PORTIONS_WITHIN:
-            value = known[j][1]
-        else:
-            value = None
-        out.append([sec, value])
+    value, own, took = [None] * len(first), [False] * len(first), [False] * len(first)
+    k = -1  # the latest feed first reported at or before the row
+    for t, v in known:
+        while k + 1 < len(first) and first[k + 1][0] <= t:
+            k += 1
+        if k < 0:
+            continue
+        ft = first[k][0]
+        if t == ft:  # reported with it: its own (the last such row, as reported)
+            value[k], own[k] = v, True
+        elif t <= ft + PORTIONS_WITHIN and not own[k] and not took[k]:
+            value[k], took[k] = v, True
+    out = [[sec, value[i]] for i, (_t, sec) in enumerate(first)]
     out.sort(key=lambda f: f[0])
     return out
 
