@@ -8,11 +8,28 @@ from django.db import migrations, models
 # merged PendingChange row per install that may read appliances, then deletes them. So:
 #   - every writer is covered, ``.update()``, raw SQL and the previous image included, with no call to forget;
 #   - a rolled-back transaction or savepoint leaves nothing (its notes roll back with it);
-#   - the one hot row (ViewRev) is locked last, at commit, by every writer alike: no lock-order deadlock.
+#   - the one hot row (ViewRev) is locked last, at commit, by every writer alike, and PendingChange only
+#     after it (or alone, by the flusher's clear; an uninstall leaves the gone install's row to its fold):
+#     one lock order, no deadlock;
+#   - a transaction notes each key once, however many rows of it change (a multi-sensor report).
 # The notes are written in READ COMMITTED only: a write inside a REPEATABLE READ snapshot (view.snapshot is
 # read-only) would make the commit-time bump a serialization failure, so it fails at once instead.
 
 FUNCTIONS = r"""
+-- What this transaction has noted already ("|k|" for a key, "|#pk|" for an appliance looked up), so a
+-- report that writes a dozen sensors of one appliance notes it once (r1 L6). A transaction-local setting:
+-- a rolled-back savepoint takes its marks back with its notes, and the fold clears them with the notes.
+CREATE OR REPLACE FUNCTION appliances_feed_seen(mark text) RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE
+    seen text := coalesce(nullif(current_setting('appliances.feed_seen', true), ''), '|');
+BEGIN
+    IF position('|' || mark || '|' in seen) > 0 THEN
+        RETURN true;
+    END IF;
+    PERFORM set_config('appliances.feed_seen', seen || mark || '|', true);
+    RETURN false;
+END $$;
+
 CREATE OR REPLACE FUNCTION appliances_feed_note(k text) RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
     IF k IS NULL THEN
@@ -22,6 +39,9 @@ BEGIN
         RAISE EXCEPTION 'appliances feed: a write to a table appliances.view reads, in a % transaction',
             current_setting('transaction_isolation');
     END IF;
+    IF appliances_feed_seen(k) THEN
+        RETURN;
+    END IF;
     INSERT INTO appliances_feedtouch (tx, key) VALUES (txid_current(), k) ON CONFLICT DO NOTHING;
 END $$;
 
@@ -29,10 +49,35 @@ CREATE OR REPLACE FUNCTION appliances_feed_appliance(pk bigint) RETURNS void LAN
 BEGIN
     IF pk IS NULL THEN
         PERFORM appliances_feed_note('');
-    ELSE
+    ELSIF NOT appliances_feed_seen('#' || pk) THEN
         -- Gone already (a cascade): the appliance's own delete noted "*".
         PERFORM appliances_feed_note((SELECT key FROM appliances_appliance WHERE id = pk));
     END IF;
+END $$;
+
+-- A command's attempt (the caps the view shows): its command's appliance.
+CREATE OR REPLACE FUNCTION appliances_feed_command_of(c uuid) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE
+    a bigint;
+BEGIN
+    IF c IS NULL THEN
+        RETURN;
+    END IF;
+    SELECT appliance_id INTO a FROM appliances_command WHERE command_id = c;
+    IF FOUND THEN
+        PERFORM appliances_feed_appliance(a);
+    END IF;
+END $$;
+
+CREATE OR REPLACE FUNCTION appliances_feed_attempt() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP <> 'INSERT' THEN
+        PERFORM appliances_feed_command_of(OLD.command_id);
+    END IF;
+    IF TG_OP <> 'DELETE' THEN
+        PERFORM appliances_feed_command_of(NEW.command_id);
+    END IF;
+    RETURN NULL;
 END $$;
 
 CREATE OR REPLACE FUNCTION appliances_feed_keyed() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -96,12 +141,18 @@ BEGIN
     RETURN NULL;
 END $$;
 
--- An install: its grants, token, publisher, image or enabled state. Only the save stamp: nothing.
+-- An install: its grants, token, publisher, image or enabled state. Only the save stamp: nothing. An
+-- install that could read appliances before the change is told too ("@<pk>"), even when it can't now: a
+-- manifest that drops its last appliance permission still gets its "*" (r1 M5).
 CREATE OR REPLACE FUNCTION appliances_feed_install() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP <> 'UPDATE' OR (to_jsonb(OLD) - '{updated,manifest_fetched_at}'::text[])
             IS DISTINCT FROM (to_jsonb(NEW) - '{updated,manifest_fetched_at}'::text[]) THEN
         PERFORM appliances_feed_note('*');
+        IF TG_OP = 'UPDATE' AND OLD.enabled
+                AND appliances_feed_wants(OLD.requested_permissions, OLD.granted_permissions) THEN
+            PERFORM appliances_feed_note('@' || OLD.id);
+        END IF;
     END IF;
     RETURN NULL;
 END $$;
@@ -137,22 +188,31 @@ DECLARE
     n integer;
     every boolean;
     ks jsonb;
+    was bigint[];
     r bigint;
 BEGIN
     WITH gone AS (DELETE FROM appliances_feedtouch WHERE tx = txid_current() RETURNING key)
     SELECT count(*), coalesce(bool_or(key = '*'), false),
-           coalesce(jsonb_agg(DISTINCT key) FILTER (WHERE key <> '*'), '[]'::jsonb)
-      INTO n, every, ks FROM gone;
+           coalesce(jsonb_agg(DISTINCT key) FILTER (WHERE key <> '*' AND key NOT LIKE '@%'), '[]'::jsonb),
+           coalesce(array_agg(substr(key, 2)::bigint) FILTER (WHERE key LIKE '@%'), '{}'::bigint[])
+      INTO n, every, ks, was FROM gone;
+    PERFORM set_config('appliances.feed_seen', '', true);
     IF n = 0 THEN
         RETURN NULL;
     END IF;
+    -- ViewRev first, then PendingChange: the one order every writer of PendingChange keeps (r1 M2).
     INSERT INTO appliances_viewrev AS v (id, rev) VALUES (1, 1)
         ON CONFLICT (id) DO UPDATE SET rev = v.rev + 1 RETURNING v.rev INTO r;
-    -- Installs that may read appliances, or asked to (a revoked one learns "*" too).
+    -- Gone installs' rows (an uninstall doesn't cascade to them: it would lock them before ViewRev).
+    DELETE FROM appliances_pendingchange p
+     WHERE NOT EXISTS (SELECT 1 FROM broker_appinstall i WHERE i.id = p.install_id);
+    -- Installs that may read appliances, or asked to (a revoked one learns "*" too), and any that could
+    -- before this transaction.
     INSERT INTO appliances_pendingchange AS p (install_id, keys, all_keys, rev, updated_at)
         SELECT i.id, CASE WHEN every THEN '[]'::jsonb ELSE ks END, every, r, now()
           FROM broker_appinstall i
-         WHERE i.enabled AND appliances_feed_wants(i.requested_permissions, i.granted_permissions)
+         WHERE (i.enabled AND appliances_feed_wants(i.requested_permissions, i.granted_permissions))
+            OR i.id = ANY (was)
          ORDER BY i.id
         ON CONFLICT (install_id) DO UPDATE SET
             all_keys = p.all_keys OR EXCLUDED.all_keys,
@@ -174,6 +234,7 @@ TRIGGERS = [
     ("appliances_delivery", "appliances_feed_delivery"),
     ("appliances_controlapproval", "appliances_feed_keyed"),
     ("appliances_command", "appliances_feed_keyed"),
+    ("appliances_commandattempt", "appliances_feed_attempt"),
     ("appliances_intent", "appliances_feed_keyed"),
     ("appliances_controloverride", "appliances_feed_keyed"),
     ("appliances_mapping", "appliances_feed_mapping"),
@@ -210,8 +271,10 @@ def _remove(apps, schema_editor):
         for fn in ("appliances_feed_commit()", "appliances_feed_wants(jsonb, jsonb)", "appliances_feed_setting()",
                    "appliances_feed_all()", "appliances_feed_install()", "appliances_feed_mapping()",
                    "appliances_feed_appliance_row()", "appliances_feed_delivery()",
-                   "appliances_feed_delivery_of(bigint)", "appliances_feed_keyed()",
-                   "appliances_feed_appliance(bigint)", "appliances_feed_note(text)"):
+                   "appliances_feed_delivery_of(bigint)", "appliances_feed_attempt()",
+                   "appliances_feed_command_of(uuid)", "appliances_feed_keyed()",
+                   "appliances_feed_appliance(bigint)", "appliances_feed_note(text)",
+                   "appliances_feed_seen(text)"):
             cur.execute(f"DROP FUNCTION IF EXISTS {fn}")
 
 

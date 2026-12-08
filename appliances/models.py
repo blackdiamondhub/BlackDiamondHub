@@ -448,7 +448,7 @@ class ControlOverride(LockFirstDelete):
 
 class ViewRev(models.Model):
     """One row (pk 1): the revision of everything an app's ``appliances.view`` shows. Every writer bumps it
-    in its own transaction (``appliances.feed.touch``), so a view read in one snapshot includes every
+    in its own transaction (the ``appliances_feed`` triggers, at commit: ``appliances.feed``), so a view read in one snapshot includes every
     change up to its ``rev``."""
 
     rev = models.BigIntegerField(default=0, db_default=0)
@@ -456,9 +456,13 @@ class ViewRev(models.Model):
 
 class PendingChange(models.Model):
     """The keys install ``install`` hasn't been told about yet (``_appliances/changed``, plan §2.4): written
-    with the change, sent and cleared by the broker worker after commit. ``all_keys``: send ``"*"``."""
+    with the change, sent and cleared by the broker worker after commit. ``all_keys``: send ``"*"``.
 
-    install = models.OneToOneField("broker.AppInstall", on_delete=models.CASCADE, db_constraint=False,
+    Locked only after ``ViewRev`` (the commit-time fold), or alone (the flusher's clear): an uninstall never
+    deletes it (no cascade); the fold that the uninstall's own commit runs drops the rows of gone installs.
+    One lock order, so a report and an uninstall can't deadlock (r1 M2)."""
+
+    install = models.OneToOneField("broker.AppInstall", on_delete=models.DO_NOTHING, db_constraint=False,
                                    related_name="+")
     keys = models.JSONField(default=list)
     all_keys = models.BooleanField(default=False)

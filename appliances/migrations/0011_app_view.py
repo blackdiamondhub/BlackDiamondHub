@@ -36,7 +36,7 @@ class Migration(migrations.Migration):
                 ("all_keys", models.BooleanField(default=False)),
                 ("rev", models.BigIntegerField(default=0)),
                 ("updated_at", models.DateTimeField(auto_now=True)),
-                ("install", models.OneToOneField(db_constraint=False, on_delete=models.deletion.CASCADE,
+                ("install", models.OneToOneField(db_constraint=False, on_delete=models.deletion.DO_NOTHING,
                                                  related_name="+", to="broker.appinstall")),
             ],
         ),

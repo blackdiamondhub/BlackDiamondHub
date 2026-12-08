@@ -7,25 +7,38 @@
 - every grant, share and unshare change and every accepted command (any path) bumps the rev, and the next
   authorize sees it even when the push was dropped;
 - the flusher: coalescing, the generation pin, a row merged into while sending survives, rows written while
-  it was down go out on start.
+  it was down go out on start;
+- delivery (r1): decided and sent under the guest list and install locks, so a revocation waits for a send in
+  flight and a named hint never outlives the share; cleared only after the app took it (a refusal, a timeout,
+  a crash before the send and a token change in flight keep it); an install that could read appliances before
+  a change is told even when the change took its last appliance permission;
+- one lock order for PendingChange (ViewRev first): a report and a real uninstall can't deadlock;
+- a transaction notes each appliance once, however many of its rows it writes.
 """
 import re
+import threading
+import time
 from unittest import mock
 
+import requests
 from django.db import connection, transaction
-from django.test import TransactionTestCase
+from django.db.models.signals import post_delete
+from django.test import TransactionTestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 from appliances import feed
 from appliances.control import pipeline
-from appliances.models import (OPEN, Appliance, Command, CurrentValue, FeedTouch, Incident, PendingChange,
-                               ViewRev)
+from appliances.models import (OPEN, Appliance, AuthEpoch, Command, CommandAttempt, CurrentValue, FeedTouch,
+                               Incident, PendingChange, ViewRev)
 from broker import events_bridge, visitor
 from broker.models import AppInstall
+from broker.tests.base import reset_broker
 
+from .base import appliance, approved_mapping, supervisor_runs_admitted
 from .test_app_view import ViewBase
 from .test_consumer import HISTORY, READ, consumer_install, session_for, set_shares
+from .test_control import CLIMATE, CTRL_ROLES, CTRL_SPEC, FAKE, StubTransport, control_connector
 
 PG = connection.vendor == "postgresql"
 
@@ -47,6 +60,13 @@ class FeedBase(ViewBase):
         super().setUp()
         feed.settle()
         PendingChange.objects.all().delete()
+        patcher = mock.patch.object(events_bridge, "push_now", side_effect=self.push)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def push(self, row, generation, topic, data):
+        self.pushed.append((row.pk, generation, topic, data))
+        return True
 
     def value(self, v, key="heater"):
         a = Appliance.objects.get(key=key)
@@ -70,6 +90,17 @@ class TriggerCoverageTests(FeedBase):
               "appliances_authepoch"}
 
     def test_every_table_the_view_reads_is_watched(self):
+        """With every branch the view has taken: controls ready (gate open, approved, a reading, the link up),
+        so the caps it reads from the attempts are read too (r1 M3)."""
+        from appliances.control import ui
+
+        CurrentValue.objects.update_or_create(appliance=self.heater, sensor="mode_setting",
+                                              defaults={"value": "eco", "observed_at": timezone.now(),
+                                                        "source": "esphome"})
+        links = mock.patch.object(ui, "links", side_effect=lambda pairs, timeout=1.0: {
+            a.pk: (ui.OK, CLIMATE) for a, _role in pairs})
+        links.start()
+        self.addCleanup(links.stop)
         Incident.objects.create(appliance=self.heater, family="fault", severity="problem", state=OPEN,
                                 headline="Fault", opened_at=timezone.now())
         Incident.objects.create(appliance=None, family="hub", severity="check", state=OPEN, headline="Hub",
@@ -87,6 +118,7 @@ class TriggerCoverageTests(FeedBase):
         for sql in (x["sql"] for x in q.captured_queries):
             read |= set(re.findall(r'(?:FROM|JOIN)\s+"([a-z0-9_]+)"', sql))
         self.assertIn("appliances_currentvalue", read)  # the capture works
+        self.assertIn("appliances_commandattempt", read)  # the controls-ready branch was taken
         self.assertEqual(read - feed.WATCHED - self.EXEMPT, set())
 
     def test_every_watched_table_has_the_trigger(self):
@@ -137,6 +169,55 @@ class RevTests(FeedBase):
         self.assertIsNotNone(pending(self.app))
         self.assertIsNone(pending(other))
 
+    def test_an_attempt_is_its_commands_appliance(self):
+        """The caps the view shows count attempts: a change to one is its command's appliance (r1 M3)."""
+        cmd = pipeline.accept(self.heater, "mode", "eco", user=self.admin)
+        pipeline.dispatch(cmd.pk, StubTransport())
+        self.assertTrue(CommandAttempt.objects.filter(command_id=cmd.pk).exists())
+        for change in (lambda: CommandAttempt.objects.filter(command_id=cmd.pk).update(outcome="uncertain"),
+                       lambda: CommandAttempt.objects.filter(command_id=cmd.pk).delete()):
+            feed.settle()
+            PendingChange.objects.all().delete()
+            change()
+            self.assertEqual(pending(self.app)["keys"], ["heater"])
+
+    def test_a_multi_sensor_report_notes_its_appliance_once(self):
+        """The de-dupe (r1 L6): the second and later rows of one appliance in a transaction don't look it up or
+        note it again."""
+        for i in range(12):
+            CurrentValue.objects.update_or_create(appliance=self.heater, sensor=f"s{i}", defaults={
+                "value": i, "observed_at": timezone.now(), "source": "esphome"})
+        feed.settle()
+        PendingChange.objects.all().delete()
+
+        def lookups():
+            with connection.cursor() as cur:
+                cur.execute("SELECT coalesce(seq_scan, 0) + coalesce(idx_scan, 0) FROM pg_stat_xact_user_tables "
+                            "WHERE relname = 'appliances_appliance'")
+                return cur.fetchone()[0]
+
+        before = lookups()
+        for row in CurrentValue.objects.filter(appliance=self.heater, sensor__startswith="s"):
+            CurrentValue.objects.filter(pk=row.pk).update(value=row.value + 100)
+        self.assertLessEqual(lookups() - before, 1)
+        self.assertEqual(list(FeedTouch.objects.values_list("key", flat=True)), ["heater"])
+        self.assertEqual(pending(self.app)["keys"], ["heater"])
+        before = lookups()  # the fold cleared the marks: the next change is noted again
+        CurrentValue.objects.filter(appliance=self.heater, sensor="s0").update(value=7)
+        self.assertEqual(lookups() - before, 1)
+        self.assertEqual(pending(self.app)["keys"], ["heater"])
+
+    def test_a_savepoint_rolled_back_takes_its_marks_with_it(self):
+        with transaction.atomic():
+            try:
+                with transaction.atomic():
+                    self.value(2)
+                    raise RuntimeError
+            except RuntimeError:
+                pass
+            self.value(3)  # noted again: the mark went with the savepoint
+            self.assertEqual(list(FeedTouch.objects.values_list("key", flat=True)), ["heater"])
+
     def test_the_save_stamp_alone_is_nothing(self):
         before = rev()
         AppInstall.objects.filter(pk=self.app.pk).update(updated=timezone.now())
@@ -151,7 +232,7 @@ class AuthorityChangeTests(FeedBase):
         return self.ok("authorize", {"op": "view", **self.as_admin()})["rev"]
 
     def check_bumps(self, change):
-        events_bridge.send_to_install.side_effect = lambda *a: False  # every push dropped
+        events_bridge.push_now.side_effect = lambda *a: False  # every push refused
         seen = self.authorized_rev()
         change()
         feed.settle()
@@ -276,13 +357,13 @@ class HintTests(FeedBase):
             feed.settle()
             return True
 
-        events_bridge.send_to_install.side_effect = send
+        events_bridge.push_now.side_effect = send
         feed.flush()
         self.assertTrue(PendingChange.objects.filter(install_id=self.app.pk).exists())
 
-    def test_a_full_queue_keeps_the_row(self):
+    def test_a_refused_send_keeps_the_row(self):
         self.value(14)
-        events_bridge.send_to_install.side_effect = lambda *a: False
+        events_bridge.push_now.side_effect = lambda *a: False
         feed.settle()
         feed.flush()
         self.assertTrue(PendingChange.objects.filter(install_id=self.app.pk).exists())
@@ -292,6 +373,202 @@ class HintTests(FeedBase):
         AppInstall.objects.filter(pk=self.app.pk).update(enabled=False)
         self.assertNotIn(self.app.pk, self.hints())
         self.assertFalse(PendingChange.objects.filter(install_id=self.app.pk).exists())
+
+
+class DeliveryTests(FeedBase):
+    """r1: what a hint names is decided under the locks revocations take, and a row is cleared only once the
+    app took it."""
+
+    def guest_capped_and_shared(self):
+        set_shares(("home_appliances", "rheem_hpwh"), [self.install])
+        self.hints()
+
+    def test_a_named_hint_after_an_unshare_is_everything_or_nothing(self):
+        """A named key queued before a same-generation unshare never goes out by name (H1)."""
+        self.guest_capped_and_shared()
+        gen = AppInstall.objects.get(pk=self.app.pk).generation
+        self.value(20)
+        feed.settle()
+        from hub import guest_access
+
+        guest_access.share_connector(self.install.pk, False, by="test")
+        self.assertEqual(AppInstall.objects.get(pk=self.app.pk).generation, gen)
+        self.assertEqual(self.hints()[self.app.pk]["keys"], feed.ALL)  # the unshare's own "*"
+        # The same named row with the unshare's "*" not merged in (as an old image would leave it):
+        PendingChange.objects.create(install_id=self.app.pk, keys=["heater"], rev=rev())
+        self.assertNotIn(self.app.pk, self.hints())
+        self.assertFalse(PendingChange.objects.filter(install_id=self.app.pk).exists())
+
+    def test_a_check_it_cannot_finish_says_everything(self):
+        self.value(21)
+        with mock.patch("appliances.control.view.viewable", side_effect=RuntimeError("no")):
+            self.assertEqual(self.hints()[self.app.pk]["keys"], feed.ALL)
+
+    def test_kept_until_the_app_took_it(self):
+        """A refusal, a timeout and a crash (a restart) before the send each keep the row; the next flush sends
+        it and only then clears it (M4)."""
+        for name, fail in (("refused", lambda *a: False), ("timeout", requests.Timeout("deadline")),
+                           ("restart before the send", RuntimeError("stopped"))):
+            with self.subTest(name):
+                self.value(22)
+                events_bridge.push_now.side_effect = fail
+                self.assertEqual(self.hints(), {})
+                self.assertTrue(PendingChange.objects.filter(install_id=self.app.pk).exists())
+                events_bridge.push_now.side_effect = self.push
+                self.assertEqual(self.hints()[self.app.pk]["keys"], ["heater"])
+                self.assertFalse(PendingChange.objects.filter(install_id=self.app.pk).exists())
+
+    def test_a_token_change_in_flight_holds_it_and_the_new_token_sends_it(self):
+        self.value(23)
+        AppInstall.objects.filter(pk=self.app.pk).update(settings_pending=True)
+        self.assertNotIn(self.app.pk, self.hints())
+        self.assertTrue(PendingChange.objects.filter(install_id=self.app.pk).exists())
+        gen = AppInstall.objects.get(pk=self.app.pk).generation
+        AppInstall.objects.filter(pk=self.app.pk).update(settings_pending=False, generation=gen + 1)
+        self.hints()
+        sent = [p for p in self.pushed if p[0] == self.app.pk]
+        self.assertEqual([p[1] for p in sent], [gen + 1])
+        self.assertFalse(PendingChange.objects.filter(install_id=self.app.pk).exists())
+
+    def test_dropping_the_last_appliance_permission_still_says_everything(self):
+        """A manifest update that takes the install's last appliance permission (requested and granted) tells
+        it "*" (M5): the recipients are those before the change as well as after."""
+        self.hints()
+        row = AppInstall.objects.get(pk=self.app.pk)
+        row.requested_permissions = row.granted_permissions = ["alerts"]
+        row.save(update_fields=["requested_permissions", "granted_permissions", "updated"])
+        self.assertTrue(pending(self.app)["all_keys"])
+        self.assertEqual(self.hints()[self.app.pk]["keys"], feed.ALL)
+        self.value(24)  # and from then on, nothing
+        self.assertNotIn(self.app.pk, self.hints())
+
+
+@override_settings(BDH_DEVICE_WRITE_HOSTS=FAKE)
+class LockTests(TransactionTestCase):
+    """Two real connections (r1 H1, M2)."""
+
+    def setUp(self):
+        if not PG:
+            self.skipTest("Postgres only")
+        reset_broker()
+        self.addCleanup(reset_broker)
+        supervisor_runs_admitted(self, spec=CTRL_SPEC)
+        self.install = control_connector()
+        self.heater = appliance(self.install)
+        AuthEpoch.objects.get_or_create(appliance=self.heater)
+        approved_mapping(self.heater, host="127.0.0.1", spec=CTRL_SPEC, roles=CTRL_ROLES)
+        self.app = consumer_install("home_appliances", perms=(READ,))
+        self.errors = []
+
+    def value(self, v):
+        CurrentValue.objects.update_or_create(appliance=self.heater, sensor="upper_tank_temp",
+                                              defaults={"value": v, "observed_at": timezone.now(),
+                                                        "source": "esphome"})
+
+    def thread(self, fn):
+        def run():
+            try:
+                fn()
+            except Exception as exc:  # noqa: BLE001 - reported by the test
+                self.errors.append(exc)
+            finally:
+                connection.close()
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        return t
+
+    def waiting_on_a_lock(self, pids, seconds=5.0):
+        """True once one of backends ``pids`` waits on a lock; False if none does within ``seconds``."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            with connection.cursor() as cur:
+                cur.execute("SELECT count(*) FROM pg_stat_activity WHERE pid = ANY(%s) AND wait_event_type = 'Lock'",
+                            [list(pids)])
+                if cur.fetchone()[0]:
+                    return True
+            time.sleep(0.05)
+        return False
+
+    def test_a_report_and_an_uninstall_do_not_deadlock(self):
+        """The real uninstall holds its transaction open after deleting the install; a report's commit folds
+        meanwhile (ViewRev, then the install's PendingChange); then the uninstall commits (its own fold). With
+        the uninstall locking PendingChange before ViewRev this was a deadlock (M2)."""
+        from broker import services, supervisor
+
+        self.value(1)  # the app has a pending row
+        self.assertTrue(PendingChange.objects.filter(install_id=self.app.pk).exists())
+        deleted, go, pids = threading.Event(), threading.Event(), set()
+        me = {}
+
+        def paused(sender, instance, **kw):
+            if threading.get_ident() == me.get("u") and instance.pk == self.app.pk:
+                deleted.set()
+                go.wait(15)
+
+        post_delete.connect(paused, sender=AppInstall, weak=False)
+        self.addCleanup(post_delete.disconnect, paused, sender=AppInstall)
+
+        def uninstall():
+            me["u"] = threading.get_ident()
+            with mock.patch.object(supervisor, "delete_app", return_value={"deleted": True}), \
+                    mock.patch.object(supervisor, "enabled", return_value=True):
+                services.uninstall("home_appliances", appliances=services.KEEP)
+
+        def report():
+            with connection.cursor() as cur:
+                cur.execute("SELECT pg_backend_pid()")
+                pids.add(cur.fetchone()[0])
+            with transaction.atomic():
+                self.value(2)
+
+        u = self.thread(uninstall)
+        self.assertTrue(deleted.wait(15), self.errors)
+        r = self.thread(report)
+        r.join(5)  # with the old order it waits on the uninstall's PendingChange row
+        blocked = r.is_alive()
+        go.set()
+        u.join(30)
+        r.join(30)
+        self.assertEqual(self.errors, [])
+        self.assertFalse(blocked, "the report's commit waited on the uninstall")
+        self.assertFalse(AppInstall.objects.filter(pk=self.app.pk).exists())
+        self.assertFalse(PendingChange.objects.filter(install_id=self.app.pk).exists())  # the orphan dropped
+
+    def test_a_revocation_waits_for_a_hint_in_flight(self):
+        """The unshare orders against a send in flight (H1): it waits, then its own "*" follows."""
+        from hub import guest_access
+
+        set_shares(("home_appliances", "rheem_hpwh"), [self.install])
+        PendingChange.objects.all().delete()
+        self.value(3)
+        in_send, release, sent, pids = threading.Event(), threading.Event(), [], set()
+
+        def push(row, generation, topic, data):
+            sent.append(data)
+            in_send.set()
+            release.wait(15)
+            return True
+
+        def unshare():
+            with connection.cursor() as cur:
+                cur.execute("SELECT pg_backend_pid()")
+                pids.add(cur.fetchone()[0])
+            guest_access.share_connector(self.install.pk, False, by="test")
+
+        with mock.patch.object(events_bridge, "push_now", side_effect=push):
+            d = self.thread(lambda: feed.deliver(self.app.pk))
+            self.assertTrue(in_send.wait(15), self.errors)
+            u = self.thread(unshare)
+            waited = self.waiting_on_a_lock(pids)
+            release.set()
+            d.join(30)
+            u.join(30)
+            self.assertEqual(self.errors, [])
+            self.assertTrue(waited, "the unshare didn't wait for the send in flight")
+            self.assertEqual(sent, [{"rev": sent[0]["rev"], "keys": ["heater"]}])  # decided before the unshare
+            sent.clear()
+            feed.deliver(self.app.pk)
+        self.assertEqual([d["keys"] for d in sent], [feed.ALL])
 
 
 class CommitTests(TransactionTestCase):
@@ -335,9 +612,10 @@ class CommitTests(TransactionTestCase):
         CurrentValue.objects.create(appliance=self.a, sensor="t", value=1, observed_at=timezone.now(),
                                     source="esphome")
         sent = []
-        with mock.patch.object(events_bridge, "send_to_install", side_effect=lambda *a: sent.append(a) or True):
+        with mock.patch.object(events_bridge, "push_now", side_effect=lambda row, *a: sent.append((row.pk, *a)) or True):
             feed.flush()
         self.assertEqual([(s[0], s[2], s[3]["keys"]) for s in sent], [(self.app.pk, feed.TOPIC, ["tank"])])
+        self.assertFalse(PendingChange.objects.exists())
 
     def test_a_write_in_the_view_snapshot_fails_at_once(self):
         """Not a serialization failure at some later commit: the view's snapshot is read-only for its tables."""
