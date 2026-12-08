@@ -4,7 +4,8 @@ Grants use the manifest permission grammar (``bdh_sdk.plugins.valid_permission``
 ``ha.read:<entity glob>``, ``ha.call:<domain>.<service|*>``,
 ``events.publish:<topic pattern>``, ``events.subscribe:<topic pattern>``,
 ``alerts``, ``speakers``, ``media``, ``displays.read``, ``stays.read``, ``tools``,
-``assistant.control``, ``notify.phone``, ``prefs.read``, ``appliances.report``.
+``assistant.control``, ``notify.phone``, ``prefs.read``, ``appliances.report``,
+``appliances.register``.
 
 ``ha.call`` grants may name their targets (``ha.call:switch.turn_on@switch.x``,
 ``@pick:switch.*``, ``@approve:scene``, ``@none``); the grammar and the check
@@ -25,6 +26,8 @@ ASSISTANT_CONTROL = "assistant.control"
 NOTIFY_PHONE = "notify.phone"
 # A connector reports its appliances' values, events and signals (appliances/).
 APPLIANCES_REPORT = "appliances.report"
+#: A connector proposes devices it found (M5, ``appliances.register``); an admin connects them.
+APPLIANCES_REGISTER = "appliances.register"
 # Household preferences, pushed into run_tool (hub_settings.prefs); never pulled.
 PREFS_READ = "prefs.read"
 

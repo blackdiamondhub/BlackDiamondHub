@@ -45,3 +45,33 @@ class Command(BaseCommand):
         if grants.needs_ha(record.requested_permissions) and not ha.instances():
             self.stderr.write(f"Warning: {app_id} works through Home Assistant, which isn't set up "
                               "on this hub (Settings › Home Assistant).")
+        if approve:
+            self._approve_types(record, no_wait)
+
+    def _approve_types(self, record, no_wait):
+        """--approve is the admin's consent: it also approves the appliance types holding the build this
+        install put in place (what Settings -> Apps -> <app> -> Manage would), and says what it approved.
+        Bound to that build: when another one runs by now, nothing is approved."""
+        from appliances import approval, bindings
+
+        image = record.manifest_image
+        if no_wait or not record.manifest_current or not image:
+            self.stdout.write("  appliance types: not checked yet (the build isn't verified); approve any "
+                              "on Settings › Apps › Manage, or run this again")
+            return
+        snap, outcome = approval.approve(record, None, via="manage.py app_install --approve", expect_image=image)
+        if outcome == approval.NOTHING:
+            return
+        if outcome == approval.REFUSED:
+            raise CommandError(f"{record.app_id}: build …{image[-12:]} can't be approved: {snap.refused}")
+        if outcome in (approval.CHANGED, bindings.MISMATCH):
+            raise CommandError(f"{record.app_id}: another build than the one installed runs now; nothing "
+                               "approved for it. Run this again")
+        if outcome == approval.BUSY:
+            raise CommandError(f"{record.app_id}: another operation holds the app; nothing approved. Run this "
+                               "again")
+        for cid, changes in snap.review:
+            self.stdout.write(f"  approved {cid} for build …{image[-12:]}: {', '.join(changes)}")
+        state = {"admitted": "admitted", "unchanged": "admitted", bindings.RETOKENED: "admitted"}.get(
+            outcome, "approved; admitted once the hub has checked the build")
+        self.stdout.write(f"  appliance types: {state}")

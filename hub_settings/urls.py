@@ -39,6 +39,8 @@ urlpatterns = [
     path("apps/<str:app_id>/restart/", apps_views.manage_restart, name="hub_settings_app_restart"),
     path("apps/<str:app_id>/update/", apps_views.manage_update, name="hub_settings_app_update"),
     path("apps/<str:app_id>/auto-update/", apps_views.manage_auto_update, name="hub_settings_app_auto_update"),
+    path("apps/<str:app_id>/approve-types/", apps_views.manage_approve_types,
+         name="hub_settings_app_approve_types"),
     path("apps/<str:app_id>/permissions/", apps_views.manage_permissions, name="hub_settings_app_permissions"),
     path("apps/<str:app_id>/ha-access/", ha_access_views.save_access, name="hub_settings_app_ha_access"),
     path("apps/<str:app_id>/choose/<str:kind>/", ha_access_views.choose, name="hub_settings_app_choose"),

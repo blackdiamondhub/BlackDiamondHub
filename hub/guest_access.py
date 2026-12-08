@@ -141,9 +141,10 @@ def eligible(spec):
 
 def eligible_manifest(app_id, manifest):
     """:func:`eligible` for a stored manifest (also for disabled apps)."""
-    if not isinstance(manifest, dict) or manifest.get("id") != app_id or manifest.get("kind") == "connector":
+    from broker.remote import _tiles, headless_connector
+
+    if not isinstance(manifest, dict) or manifest.get("id") != app_id or headless_connector(manifest):
         return False
-    from broker.remote import _tiles
 
     hooks = manifest.get("hooks") or ()
     hooks = {h for h in hooks if isinstance(h, str)} if isinstance(hooks, list) else set()

@@ -359,10 +359,13 @@ def appliances_report(install, grants, payload):
     """A connector's current values for one of its appliances."""
     from bdh_sdk import appliances as ap
 
+    from appliances import registry
+
     appliance, ticket = _appliance(install, grants, payload)
     values = payload.get("values")
     try:
-        ap.check_values(values, appliance.type)
+        # Against the contract it is bound with (base plus its extension's sensors, as admitted).
+        registry.check_values(values, appliance)
     except ValueError as exc:
         raise invalid(str(exc)) from None
     observed_at = _observed_at(payload)
@@ -1238,6 +1241,17 @@ def _consumer(name):
     return op
 
 
+def _connector_op(name):
+    """A connector op of seam S4 (M5): ``appliances.connector_ops.<name>(install, grants, payload)``."""
+    def op(install, grants, payload):
+        from appliances import connector_ops
+
+        return getattr(connector_ops, name)(install, grants, payload)
+
+    op.__name__ = op.__qualname__ = f"appliances_{name}"
+    return op
+
+
 OPS = {
     "settings.get": settings_get,
     "state.get": state_get,
@@ -1285,6 +1299,10 @@ OPS = {
     "appliances.open_commands": _consumer("open_commands"),
     "appliances.command_status": _consumer("command_status"),
     "appliances.command": _consumer("command"),
+    "appliances.register": _connector_op("register"),
+    "appliances.mine": _connector_op("mine"),
+    "appliances.describe": _connector_op("describe"),
+    "appliances.preflight": _connector_op("preflight"),
     "shares.missing": shares_missing,
     "shares.put_blob": shares_put_blob,
     "shares.publish": shares_publish,

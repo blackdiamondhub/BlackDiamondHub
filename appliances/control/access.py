@@ -233,7 +233,10 @@ def visible(install, op, appliance, *, shares=None, control=None, principal=None
     three: a ticket never adds a grant."""
     ok = granted(perms(install), op, appliance, control)
     if not ok and op in (READ, CONTROL):
-        ok = connector_of(appliance.pk)[0] == install.pk
+        # Its own connector, implicitly: only once an admin connected it (a row an older hub image added
+        # during a rollback has approved_at NULL and gets no implicit grant until Connect).
+        ok = (connector_of(appliance.pk)[0] == install.pk
+              and Appliance.objects.filter(pk=appliance.pk, approved_at__isnull=False).exists())
     if not ok:
         return False
     if principal == ADMIN_P:

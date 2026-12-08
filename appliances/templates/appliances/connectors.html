@@ -34,6 +34,19 @@
        so its first line is never under the bar (62 px; 118 px where a phone shows the fixed extras bar). */
     #guests-note { scroll-margin-top: 70px; }
     @media (max-width: 600px) { body:has(.navbar:not(.is-home) .navbar-extras) #guests-note { scroll-margin-top: 126px; } }
+    /* Found by apps / Ignored (M5 mock B): 52 px taps, the name editable at Connect. */
+    .ap-found .hst-row { align-items: flex-start; margin: 0; }
+    .ap-found .nm { display: flex; flex-direction: column; gap: 4px; margin: 12px 0 8px; }
+    .ap-found .nm label { color: var(--mut); font-size: 13px; }
+    .ap-con .ap-src { color: var(--fg, #eef3fa); }
+    .ap-found .acts .hst-btn, .ap-ign .acts .hst-btn, .ap-approve .hst-btn { min-height: 52px; height: 52px; padding: 0 26px; font-size: 16px; }
+    .ap-ign summary { list-style: none; display: flex; align-items: center; min-height: 52px; padding: 0 22px; color: var(--acc2); cursor: pointer; font-size: 15px; }
+    .ap-ign summary::-webkit-details-marker { display: none; }
+    .ap-ign details .when-open, .ap-ign details[open] .when-closed { display: none; }
+    .ap-ign details[open] .when-open { display: inline; }
+    .ap-found .ap-just-ign { align-items: center; }
+    .ap-found .ap-just-ign form { margin: 0; }
+    .ap-found .ap-just-ign .hst-btn { min-height: 52px; height: 52px; padding: 0 26px; font-size: 16px; }
     /* A compact hold keeps its right edge when its result is longer (hub hold rule): the row's right end. */
     .ap-ctl form.ap-allow { align-self: flex-end; }
     @media (max-width: 760px) {
@@ -50,13 +63,18 @@
         .ap-guests .lock { width: auto; text-align: left; }
         .ap-ctl form.ap-allow { align-self: stretch; }
         .ap-ctl .bdh-hold, .ap-ctl .hst-btn { width: 100%; }
+        .ap-found .acts, .ap-ign .acts { display: flex; gap: 10px; }
+        .ap-found .acts .hst-btn, .ap-ign .acts form, .ap-ign .acts .hst-btn { flex: 1 1 0; width: 100%; }
+        .ap-found .nm input { width: 100%; box-sizing: border-box; }
+        .ap-con .acts > form.ap-approve { flex: 1 0 100%; }
+        .ap-con .acts > form.ap-approve button { width: 100%; }
     }
 </style>
 <div class="ap-con">
     <div class="hst-head">
         <div>
             <h2>Connectors</h2>
-            <p>Connector apps read an appliance, like the water heater, so the hub can tell you how it's doing. Add the appliance here, then map it to its Home Assistant device and ESPHome board.</p>
+            <p>Connector apps read appliances, like the water heater, so the hub can tell you how they're doing. Some apps find their appliances by themselves; connect those under “Found by apps”. For the others, add the appliance here, then map it to its Home Assistant device and ESPHome board.</p>
             <p>Removing an appliance also deletes its readings, incidents and history.</p>
         </div>
     </div>
@@ -75,6 +93,45 @@
     {% if guests_off %}<div id="guests-note" class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Guests no longer see {{ guests_off }}'s appliances.</div>{% endif %}
     {% if guests_err %}<div id="guests-note" class="hst-note" role="alert"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ guests_err }}'s appliances can't be shown to guests: the hub can't confirm who made this connector. Nothing has changed.</div>{% endif %}
     {% if guests_stale %}<div id="guests-note" class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ guests_stale }} changed while this page was open, so guests still can't see its appliances. Check its appliances below, then switch it on again.</div>{% endif %}
+    {% if connect_err %}<div class="hst-note" role="alert"><i class="fas fa-circle-info" aria-hidden="true"></i> Not connected: {{ connect_err }}</div>{% endif %}
+
+    {% if found %}
+    <section class="hst-card ap-found" id="found">
+        <h3>Found by apps</h3>
+        {% for f in found %}
+        {% if f.ignored %}
+        <div class="hst-row ap-just-ign" id="found-{{ f.p.pk }}" role="status">
+            <div class="lbl">
+                <b>{{ f.p.name }}</b>
+                <small>Ignored. It's under “Ignored” below.</small>
+            </div>
+            <div class="acts">
+                <form method="post" action="{% url 'appliances_found_connect' f.p.pk %}">
+                    {% csrf_token %}
+                    <input type="hidden" name="stamp" value="{{ f.stamp }}">
+                    <button type="submit" class="hst-btn ghost">Connect</button>
+                </form>
+            </div>
+        </div>
+        {% else %}
+        <form method="post" action="{% url 'appliances_found_connect' f.p.pk %}" class="hst-row" id="found-{{ f.p.pk }}">
+            {% csrf_token %}
+            <input type="hidden" name="stamp" value="{{ f.stamp }}">
+            <div class="lbl">
+                <b>{{ f.app }} found a {{ f.noun }}: {{ f.p.name }}</b>
+                <small>Connect it to see how it's doing and get its alerts on the hub.</small>
+                <div class="nm"><label for="nm-{{ f.p.pk }}">Name on the hub</label>
+                    <input id="nm-{{ f.p.pk }}" class="hst-in txt" name="appliance_name" value="{{ f.p.name }}" maxlength="80" required></div>
+            </div>
+            <div class="acts">
+                <button type="submit" class="hst-btn">Connect</button>
+                <button type="submit" class="hst-btn ghost" formaction="{% url 'appliances_found_ignore' f.p.pk %}" formnovalidate>Ignore</button>
+            </div>
+        </form>
+        {% endif %}
+        {% endfor %}
+    </section>
+    {% endif %}
 
     {% if loose %}
     <section class="hst-card ap-loose" id="no-connector">
@@ -84,7 +141,7 @@
         <div class="hst-row" id="appliance-{{ row.appliance.key }}">
             <div class="lbl">
                 <b>{{ row.appliance.name }}</b>
-                <small>{{ row.type_title }} &middot; id {{ row.appliance.key }}</small>
+                <small>{{ row.type_title }}{% if not row.appliance.local_id %} &middot; id {{ row.appliance.key }}{% endif %}</small>
                 {% if row.removing %}
                 <small class="why">{{ row.removing_text }}</small>
                 {% else %}
@@ -121,11 +178,20 @@
         <div class="hst-row" id="appliance-{{ item.appliance.key }}">
             <div class="lbl">
                 <b>{{ item.appliance.name }}</b>
-                <small>{{ item.type_title }} &middot; id {{ item.appliance.key }}</small>
+                <small>{{ item.type_title }}{% if not item.own %} &middot; id {{ item.appliance.key }}{% endif %}</small>
+                {% if item.source %}<small class="ap-src">{{ item.source }}</small>{% endif %}
+                {% if item.unapproved %}<small class="why">Added by an older version of the hub. Connect it to keep it up to date.</small>{% endif %}
             </div>
-            <span class="st{% if item.approved %} ok{% endif %}">{{ item.status }}</span>
+            {% if item.status %}<span class="st{% if item.approved %} ok{% endif %}">{{ item.status }}</span>{% endif %}
             <div class="acts">
-                <a class="hst-btn ghost" href="{% url 'appliances_mapping' item.appliance.key %}">Mapping</a>
+                {% if item.unapproved %}
+                <form method="post" action="{% url 'appliances_approve' item.appliance.key %}" class="ap-approve">
+                    {% csrf_token %}
+                    <input type="hidden" name="pk" value="{{ item.appliance.pk }}">
+                    <button type="submit" class="hst-btn">Connect</button>
+                </form>
+                {% endif %}
+                {% if not item.own %}<a class="hst-btn ghost" href="{% url 'appliances_mapping' item.appliance.key %}">Mapping</a>{% endif %}
                 {% if item.change %}<a class="hst-btn ghost" href="{% url 'appliances_connect' item.appliance.key %}">Change connector ›</a>{% endif %}
                 <form method="post" action="{% url 'appliances_delete' item.appliance.key %}" class="ap-del">
                     {% csrf_token %}
@@ -187,6 +253,9 @@
         </form>
         {% endif %}
         {% endwith %}
+        {% if row.finds %}
+        <div class="hst-row"><span class="hst-none">{{ row.name }} finds its appliances by itself. New ones show under “Found by apps”.</span></div>
+        {% else %}
         <form method="post" action="{% url 'appliances_new' row.install.app_id %}" class="ap-new">
             {% csrf_token %}
             {% if form.app_id == row.install.app_id and errors_for.form %}<div class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ errors_for.form }}</div>{% endif %}
@@ -212,12 +281,40 @@
             <span class="hst-none">This connector doesn't say which appliance types it reads.</span>
             {% endif %}
         </form>
+        {% endif %}
     </section>
     {% empty %}
     <section class="hst-card">
         <div class="hst-row"><span class="hst-none">No connector apps are installed. Install one from <a class="ap-msg-link" href="{% url 'hub_settings_apps' %}">Apps</a>.</span></div>
     </section>
     {% endfor %}
+
+    {% if ignored %}
+    <section class="hst-card ap-ign" id="ignored">
+        <details{% if ignored_name %} open{% endif %}><summary><span class="when-open">Ignored ({{ ignored|length }}) ⌄</span><span class="when-closed">Ignored ({{ ignored|length }}) ›</span></summary>
+        {% for i in ignored %}
+        <div class="hst-row" id="ignored-{{ i.row.pk }}">
+            <div class="lbl"><b>{{ i.row.name|default:"Unnamed device" }}</b>
+                <small>Found by {{ i.app }}{% if i.type_title %} &middot; {{ i.type_title }}{% endif %}</small></div>
+            <div class="acts">
+                {% if i.p %}
+                <form method="post" action="{% url 'appliances_found_connect' i.p.pk %}">
+                    {% csrf_token %}
+                    <input type="hidden" name="stamp" value="{{ i.stamp }}">
+                    <button type="submit" class="hst-btn ghost">Connect</button>
+                </form>
+                {% else %}
+                <form method="post" action="{% url 'appliances_ignored_forget' i.row.pk %}">
+                    {% csrf_token %}
+                    <button type="submit" class="hst-btn ghost">Stop ignoring</button>
+                </form>
+                {% endif %}
+            </div>
+        </div>
+        {% endfor %}
+        </details>
+    </section>
+    {% endif %}
 </div>
 <script>
     // Guests can see its appliances: a plain tap saves at once (no confirm); the form carries the wanted state.

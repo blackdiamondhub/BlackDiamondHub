@@ -55,6 +55,30 @@ class ConnectorGuestsTests(GuestBase):
         return list(AuditEntry.objects.filter(op__in=("guest.share", "guest.hide"))
                     .order_by("id").values_list("app_id", "op", "detail"))
 
+    def test_the_switch_follows_what_the_page_lists_as_a_connector(self):
+        """Merge with M5: a connector is what ``broker.remote.is_connector`` says (``capabilities``, with or
+        without pages), never ``manifest["kind"]``. A connector with pages of its own gets a working switch;
+        an app whose capabilities name no connector is refused like a gone one, whatever its old ``kind``."""
+        def manifest_with(**kw):
+            m = dict(self.install.manifest)
+            m.pop("kind", None)
+            m.update(kw)
+            AppInstall.objects.filter(pk=self.install.pk).update(manifest=m)
+
+        manifest_with(capabilities=["ui", "connector"])
+        self.assertIn('name="on" value="1"', self.block(self.page()))
+        self.post("1")
+        self.assertTrue(self.shared())
+        self.post("0")
+        self.assertFalse(self.shared())
+
+        manifest_with(capabilities=["ui"], kind="connector")
+        r = self.post("1")
+        self.assertRedirects(r, reverse("appliances_connectors") + "#guests-note", fetch_redirect_response=False)
+        self.assertIn("isn't installed any more. Nothing has changed.", self.page())
+        self.assertFalse(self.shared())
+        self.assertEqual(self.audits()[2:], [])
+
     def test_off_on_off_with_notes_audit_and_rev(self):
         block = self.block(self.page())
         self.assertIn('name="on" value="1"', block)

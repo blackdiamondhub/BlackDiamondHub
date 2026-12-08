@@ -6,6 +6,7 @@ screen's switch and each app's settings card only edit it through there.
 from django.http import HttpResponseBadRequest
 from django.urls import reverse
 
+from broker.remote import headless_connector
 from hub import guest_access
 from hub.modes import tiles_for_mode
 from hub.plugins import GUEST
@@ -50,7 +51,7 @@ def describe(install):
         "id": app_id, "label": label, "img": icon, "enabled": install.enabled,
         "eligible": install.is_container and guest_access.eligible_manifest(app_id, manifest),
         "parts": parts, "stay": "stay" in hooks, "popups": "Pop-ups" in parts,
-        "connector": manifest.get("kind") == "connector",
+        "connector": headless_connector(manifest),
     }
 
 

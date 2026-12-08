@@ -14,21 +14,20 @@ BEFORE = [("appliances", "0003_install_protect"), ("broker", "0009_settings_pend
 AFTER = [("appliances", "0006_remove_confirmed"), ("broker", "0017_ha_image_log_since_waiver_path")]
 
 
+def _latest():
+    """The schema a deploy runs (every app at its leaf): the tests that use the live models need it, and the
+    previous image's raw SQL below must still work on it (M5 0012 adds Appliance columns with defaults)."""
+    executor = MigrationExecutor(connection)
+    executor.loader.build_graph()
+    executor.migrate(executor.loader.graph.leaf_nodes())
+
+
 def _migrate(targets):
     executor = MigrationExecutor(connection)
     executor.loader.build_graph()
     executor.migrate(targets)
     executor.loader.build_graph()
     return executor.loader.project_state(targets).apps
-
-
-def _migrate_latest():
-    """Every app at its leaf. The hub's own code (bindings, reconcile) reads the live models, which query
-    every column of every later migration, so it only runs here: as on a deploy, after the old image's
-    writes on the ``AFTER`` schema, the new image migrates to the latest before its code runs."""
-    executor = MigrationExecutor(connection)
-    executor.loader.build_graph()
-    executor.migrate(executor.loader.graph.leaf_nodes())
 
 
 class MigrationTests(TransactionTestCase):
@@ -138,6 +137,7 @@ class MigrationTests(TransactionTestCase):
         an appliance with bindings and an install whose bindings all ended."""
         econet, arctic = self._seed()
         _migrate(AFTER)
+        _latest()
         with connection.cursor() as c:
             # M1 installs an app: its INSERT names only the columns it knows.
             c.execute("INSERT INTO broker_appinstall (app_id, runtime, version, generation, port, upstream, network, "
@@ -163,7 +163,6 @@ class MigrationTests(TransactionTestCase):
             c.execute("SELECT publisher, admitted_image FROM broker_appinstall WHERE id = %s", [new_install])
             self.assertEqual(c.fetchone(), ("", ""))
 
-        _migrate_latest()
         from appliances import bindings
         from appliances.models import Appliance, Binding
 
@@ -174,11 +173,16 @@ class MigrationTests(TransactionTestCase):
         self.assertEqual(Binding.objects.get(appliance__key="boiler").approval, Binding.BACKFILL)
         self.assertEqual(sorted(Appliance.objects.values_list("key", flat=True)), ["boiler", "heater"])
         self.assertFalse(Binding.objects.filter(app_id="arctic", until__isnull=True).exists())
+        # M5: a row the previous image inserted isn't connected (fenced until an admin connects it); one
+        # from before 0012 was connected when it was made.
+        self.assertIsNone(Appliance.objects.get(key="boiler").approved_at)
+        self.assertEqual(Appliance.objects.get(key="boiler").source_app, "")
+        self.assertIsNotNone(Appliance.objects.get(key="heater").approved_at)
 
     def test_an_appliance_with_no_connector_is_not_brought_back_by_the_old_column(self):
         econet, _ = self._seed()
         _migrate(AFTER)
-        _migrate_latest()
+        _latest()
         from appliances import bindings
         from appliances.models import Appliance, Binding
 

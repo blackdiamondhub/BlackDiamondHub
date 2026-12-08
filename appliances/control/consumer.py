@@ -145,10 +145,10 @@ def history(install, payload):
         raise _invalid('shape must be "last" or "changes"')
     if shape == "changes" and step is not None:
         raise _invalid("changes take no step")
-    # As for ``view`` (M8 r1 M3): the install re-read, then the principal; a status ticket never reads history.
+    # As for ``view`` (M8 r1 M3): the install re-read, then the principal; a tile-pull ticket never reads history.
     # The guest cap is ``visible``'s: a capped app (no ticket) and a guest reach only guest-shared appliances.
     fresh = projection._fresh(install)
-    who = projection.principal(fresh, payload, _gen(fresh), status=False)
+    who = projection.principal(fresh, payload, _gen(fresh), tile=False)
     a = _live(Appliance.objects.filter(key=key)).first()
     if a is None or not access.visible(fresh, access.HISTORY, a, principal=who.cls):
         raise _missing()
@@ -271,7 +271,7 @@ def authorize(install, payload):
     with projection.snapshot():
         current = projection.rev()
         fresh = projection._fresh(install)
-        who = projection.principal(fresh, payload, _gen(fresh), status=False)
+        who = projection.principal(fresh, payload, _gen(fresh), tile=False)
         if op in ("view_detail", "changes") and not who.detail:
             raise _err("not_admitted", f"{op.replace('_', ' ')} needs an admin's read ticket")
         if key is not None:
