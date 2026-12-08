@@ -62,7 +62,7 @@
     </div>
     {% if created %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Added.</div>{% endif %}
     {% if connected %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> {{ connected }} is connected to {{ connected_to }}.</div>{% endif %}
-    {% if gone %}<div class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ gone }} isn't installed any more. Nothing has changed.</div>{% endif %}
+    {% if gone %}<div id="guests-note" class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ gone }} isn't installed any more. Nothing has changed.</div>{% endif %}
     {% if removed %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> {{ removed }} removed.</div>
     {% elif deleted %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Removed.</div>{% endif %}
     {% if remove_partial %}<div class="hst-note warn" role="status"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> {{ remove_partial }}'s history is deleted, but the rest isn't removed yet. The hub finishes it by itself.</div>{% endif %}

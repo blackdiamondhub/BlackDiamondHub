@@ -368,7 +368,7 @@ class ControlsFlowTests(ControlsRig, SeleniumTestCase):
 
     def test_the_guest_note_lands_below_the_navbar_on_a_phone(self):
         """UX (g r2): a guests tap comes back to its note (#guests-note), and on a phone the note's first line
-        is fully below the fixed navbar, for the saved note (G2) and the stale refusal (G5) alike."""
+        is fully below the fixed navbar: the saved note (G2), the stale refusal (G5) and a replaced install (gone)."""
         css = f"#guests-{self.install.app_id} label.hst-row"
         where = ("const n = document.getElementById('guests-note'), b = document.querySelector('nav.navbar');"
                  "return n && {note: n.getBoundingClientRect().top, bar: b.getBoundingClientRect().bottom,"
@@ -399,6 +399,13 @@ class ControlsFlowTests(ControlsRig, SeleniumTestCase):
             check("G5")
             self.assertIn("changed while this page was open", self.browser.page_source)
             type(self.install).objects.filter(pk=self.install.pk).update(publisher=publisher)
+            # A page drawn for an install that has since been replaced (a reinstall: a new pk): "gone".
+            self.open("appliances_connectors", css)
+            self.js("document.querySelector(arguments[0]).closest('form').querySelector('input[name=pk]').value"
+                    " = arguments[1]", css, str(self.install.pk + 999))
+            self.click(css)
+            check("gone")
+            self.assertIn("isn't installed any more. Nothing has changed.", self.browser.page_source)
         finally:
             self.phone(False)
 

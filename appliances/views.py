@@ -1212,7 +1212,7 @@ def connector_guests(request, app_id):
         from broker import names
 
         _flash(request, gone=names._clean(names._catalog_app(app_id, None).get("name")) or "That connector")
-        return redirect(back)
+        return redirect(back + "#guests-note")
     on = request.POST.get("on") == "1"
     name = _install_name(install)
     try:

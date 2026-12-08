@@ -111,8 +111,11 @@ class ConnectorGuestsTests(GuestBase):
         for name, url, pk in cases:
             with self.subTest(name):
                 r = self.post("1", pk=pk, url=url)
-                self.assertRedirects(r, reverse("appliances_connectors"), fetch_redirect_response=False)
-                self.assertIn("isn't installed any more. Nothing has changed.", self.page())
+                self.assertRedirects(r, reverse("appliances_connectors") + "#guests-note",
+                                     fetch_redirect_response=False)
+                html = self.page()
+                self.assertIn("isn't installed any more. Nothing has changed.", html)
+                self.assertIn('<div id="guests-note" class="hst-note info"', html)  # the anchor lands on it
                 self.assertEqual(GuestShares.objects.filter(pk=1).exclude(appliance_connectors=[])
                                  .exclude(appliance_connectors=None).count(), 0)
                 self.assertEqual(self.audits(), [])
