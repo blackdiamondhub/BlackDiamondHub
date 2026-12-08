@@ -356,7 +356,9 @@ def _notes(request):
            "connected_to": flash.get("to", ""), "remove_failed": q.get("remove_failed") == "1",
            "remove_partial": "", "retry_failed": "", "retry_reason": "",
            "control_on": flash.get("control_on", ""), "control_off": flash.get("control_off", ""),
-           "control_err": flash.get("control_err", ""), "control_why": flash.get("control_why", "")}
+           "control_err": flash.get("control_err", ""), "control_why": flash.get("control_why", ""),
+           "guests_on": flash.get("guests_on", ""), "guests_off": flash.get("guests_off", ""),
+           "guests_err": flash.get("guests_err", "")}
     key, ident = q.get("key", ""), q.get("id", "")
     removing = (Appliance.objects.filter(key=key, pk=int(ident), remove_requested_at__isnull=False)
                 .values_list("name", flat=True).first() if key and ident.isdigit() else None)
@@ -384,11 +386,31 @@ def _control_row(appliance):
     return {"state": {"ok": "on", "renew": "renew"}.get(state, "allow"), "can": can}
 
 
+def _guest_row(install, shares):
+    """Settings → Connectors: "Guests can see its appliances" for ``install`` (M8 plan §2.5).
+
+    ``state``: ``on`` (shared: its own entry names this install and its verified publisher), ``off``,
+    ``lapsed`` (an entry for this install names another publisher: an update changed it, so it is off
+    until shared again) or ``locked`` (the hub can't vouch for its publisher, so it can't be shared)."""
+    from .bindings import trusted_publisher
+    from .control import access
+
+    if access.connector_shared(install, shares):
+        return {"state": "on"}
+    if not trusted_publisher(install):
+        return {"state": "locked"}
+    if any(pk == install.pk for pk, _pub in getattr(shares, "connectors", ())):
+        return {"state": "lapsed"}
+    return {"state": "off"}
+
+
 @staff_page
 def connectors(request, errors=None, form=None, status=200):
     from . import bindings
+    from .control import access
 
     now = timezone.now()
+    shares = access.shared_list()
     rows = []
     for install in _connector_installs():
         types = _types(install)
@@ -398,7 +420,7 @@ def connectors(request, errors=None, form=None, status=200):
                           "approved": bool(getattr(a, "mapping", None) and a.mapping.approved),
                           "change": bool(bindings.candidates(a)), "control": _control_row(a)})
         rows.append({"install": install, "name": _install_name(install), "types": [(t, _type_title(t)) for t in types],
-                     "appliances": items})
+                     "appliances": items, "guests": _guest_row(install, shares)})
     form = form or {}
     q = request.GET
     return _render(request, "appliances/connectors.html", "connectors", rows=rows, loose=_loose_rows(now),
@@ -1164,6 +1186,38 @@ def control_allow(request, key):
     if wants_json(request):
         return JsonResponse({"ok": ok, "next": back})
     return redirect(back)
+
+
+@staff_page
+@require_POST
+def connector_guests(request, app_id):
+    """Settings → Connectors: the switch "Guests can see its appliances" (M8 plan §2.5).
+
+    The form names the install it was drawn for (``pk``) and the wanted state (``on`` = "1" or "0"),
+    never a toggle, so a stale page or a double post can't flip it the wrong way, and a page drawn for an
+    install that has since been replaced (reinstall: a new pk) changes nothing."""
+    from hub import guest_access
+
+    back = reverse("appliances_connectors")
+    try:
+        pk = int(request.POST.get("pk", ""))
+    except ValueError:
+        pk = None
+    install = AppInstall.objects.filter(pk=pk, app_id=app_id).first() if pk is not None else None
+    if install is None or (install.manifest or {}).get("kind") != "connector":
+        from broker import names
+
+        _flash(request, gone=names._clean(names._catalog_app(app_id, None).get("name")) or "That connector")
+        return redirect(back)
+    on = request.POST.get("on") == "1"
+    name = _install_name(install)
+    try:
+        guest_access.share_connector(install.pk, on, by=request.user)
+    except guest_access.NotEligible:
+        _flash(request, guests_err=name)
+    else:
+        _flash(request, **({"guests_on": name} if on else {"guests_off": name}))
+    return redirect(back + f"#connector-{install.app_id}")
 
 
 @staff_page

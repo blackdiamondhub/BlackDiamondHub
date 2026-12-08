@@ -149,6 +149,7 @@ ROUTES = {
     "appliances_controls": "no controls section", "appliances_controls_send": "refused, nothing sent",
     "appliances_controls_keep": "no-op", "appliances_changes": "read-only list",
     "appliances_control_allow": "not approvable", "appliances_control_off": "harmless revoke",
+    "appliances_connector_guests": "post, install",
 }
 
 
