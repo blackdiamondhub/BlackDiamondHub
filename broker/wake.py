@@ -81,6 +81,13 @@ _thread = None
 _kick = threading.Event()
 
 
+#: Seconds added to a conditional start's deadline before the hub lets go of the authority locks after
+#: a lost reply (rounding; the hub and the supervisor read the same host clock).
+CLOCK_MARGIN = 0.25
+#: Test switch (negative control): False lets go of the locks at once after a lost reply.
+WAIT_OUT = True
+
+
 class Busy(Exception):
     """A lock the hand-off needs is held by a writer: try again later (the claim stays)."""
 
@@ -310,6 +317,9 @@ def _wake(install_pk, generation, event, coalesced, scope=None):
     except supervisor.Unsupported:
         reason = "supervisor_unsupported"
     except supervisor.Conflict as exc:
+        if exc.kind == "deadline_passed":  # queued at the supervisor past its deadline: nothing started
+            log.info("%s: hub wake waits (the supervisor got to it too late)", app_id)
+            return app_id, "busy"
         reason = "desired_changed" if exc.kind == "desired_changed" else "conflict"
     except supervisor.SupervisorError as exc:
         log.info("%s: hub wake failed: %s", app_id, exc)
@@ -356,12 +366,32 @@ def _handoff(install_pk, generation, scope):
                 return reason
             if _after_scope is not None:
                 _after_scope()
-            supervisor.start(install.app_id, wait=False, if_desired=IDLE)
+            # f2 r3 H1: the supervisor acts on this only if it decides by ``not_after``. If no answer comes
+            # (it may still be queued there), the locks stay held until it can't any more, so a revoke or
+            # an unshare commits only after the last moment the supervisor could have started the app.
+            not_after = time.time() + supervisor.WAKE_DEADLINE
+            try:
+                supervisor.start(install.app_id, wait=False, if_desired=IDLE, not_after=not_after)
+            except supervisor.NotSent:
+                raise  # never reached it
+            except supervisor.SupervisorUnavailable:
+                if WAIT_OUT:
+                    _wait_until(not_after + CLOCK_MARGIN)
+                raise
     except OperationalError as exc:
         if "lock" in str(exc).lower():
             raise Busy(str(exc)) from exc
         raise
     return None
+
+
+def _wait_until(at):
+    """Sleep until wall-clock time ``at`` (the locks stay held)."""
+    while True:
+        left = at - time.time()
+        if left <= 0:
+            return
+        time.sleep(min(left, 0.5))
 
 
 def _healthy(app_id):

@@ -14,6 +14,8 @@
 - only the hub wakes: ``events.publish`` can't carry ``wake``; ``status.refresh`` only re-reads the app's tile.
 """
 import json
+import threading
+import time
 from datetime import timedelta
 from unittest import mock
 
@@ -63,7 +65,7 @@ class _WakeSetup:
             self.addCleanup(p.stop)
         self.t0 = timezone.now()
 
-    def start(self, app_id, wait=True, if_desired=None):
+    def start(self, app_id, wait=True, if_desired=None, not_after=None):
         self.started.append((app_id, if_desired))
         self.view = {"running": True, "desired": "running"}
         return {"healthy": True}
@@ -217,7 +219,12 @@ class ConditionalStartTests(WakeBase):
         self.real_supervisor(self.NEW)
         REAL_START("appl", if_desired="idle")
         self.assertEqual([(m, path) for m, path, _b in self.sent], [("POST", "/apps/appl/wake")])
-        self.assertEqual(json.loads(self.sent[0][2]), {"if_desired": "idle"})
+        body = json.loads(self.sent[0][2])
+        self.assertEqual(set(body), {"if_desired", "not_after"})
+        self.assertEqual(body["if_desired"], "idle")
+        # f2 r3 H1: a near deadline, inside the request's own timeout.
+        self.assertLess(abs(body["not_after"] - (time.time() + supervisor.WAKE_DEADLINE)), 1.0)
+        self.assertLess(supervisor.WAKE_DEADLINE, supervisor.TIMEOUT.read)
         REAL_START("appl")  # unconditional: as before, no body
         self.assertEqual(self.sent[-1][:2], ("POST", "/apps/appl/start"))
         self.assertEqual(self.sent[-1][2], b"")
@@ -245,6 +252,24 @@ class ConditionalStartTests(WakeBase):
         self.assertEqual(wake.run_due(now=self.at(400)), [("appl", "supervisor_unsupported")])
         self.assertEqual([path for _m, path, _b in self.sent], ["/apps/appl/wake"])
         self.assertFalse(self.audits()[-1][0])
+
+    def test_a_supervisor_without_the_deadline_field_starts_nothing(self):
+        """f2 r3 H1: a supervisor that takes the condition but not the deadline (``extra=forbid``: 422) is
+        refused as unsupported: an undeadlined start is never sent instead."""
+        self.real_supervisor({"/start": (200, {}), "/wake": (422, {"detail": [
+            {"type": "extra_forbidden", "loc": ["body", "not_after"], "msg": "Extra inputs are not permitted"}]})})
+        with self.assertRaises(supervisor.Unsupported):
+            REAL_START("appl", if_desired="idle")
+        self.assertEqual([path for _m, path, _b in self.sent], ["/apps/appl/wake"])
+
+    def test_a_deadline_refusal_keeps_the_claim(self):
+        """409 ``deadline_passed``: the supervisor got to it too late and started nothing; try again later."""
+        with mock.patch("broker.supervisor.start",
+                        side_effect=supervisor.Conflict("late", 409, {"kind": "deadline_passed"})):
+            wake.request(self.install, "x", now=self.t0)
+            self.assertEqual(wake.run_due(now=self.t0), [("appl", "busy")])
+        self.assertIsNotNone(WakeState.objects.get().claim)
+        self.assertEqual(self.started, [])
 
     def test_the_supervisors_own_no_such_app_stays_not_found(self):
         self.real_supervisor({"/wake": (404, {"error": "app_not_found", "app": "appl"})})
@@ -405,7 +430,8 @@ class LeaseTests(WakeBase):
 class HandoffTests(WakeBase):
     def test_the_start_is_handed_off_then_health_waited_for_outside_the_locks(self):
         calls = []
-        self.start = lambda app_id, wait=True, if_desired=None: calls.append(("start", wait, if_desired)) or {}
+        self.start = lambda app_id, wait=True, if_desired=None, not_after=None: (
+            calls.append(("start", wait, if_desired)) or {})
         supervisor.start.side_effect = self.start
         supervisor.health.side_effect = lambda app_id: calls.append(("health",)) or {"healthy": True}
         wake.request(self.install, "x", now=self.t0)
@@ -469,6 +495,100 @@ class HandoffLockTests(_WakeSetup, TransactionTestCase):
             t.join(30)
         self.assertEqual(errors, [])
         self.assertEqual(wake.run_due(now=self.at(wake.LEASE + 1)), [("appl", "woken")])
+
+
+class TimedOutHandoffTests(_WakeSetup, TransactionTestCase):
+    """f2 r3 H1: the hub gives up waiting for /wake (5 s timeout) while the supervisor still has the request
+    queued on the app's lock. A revoke or an unshare that commits after the hub let go must not be followed
+    by a start. The supervisor decides only by the request's ``not_after``, and after a lost reply the hub
+    keeps its authority locks until then, so every writer commits after the last moment the app could start.
+
+    The fake supervisor here takes the request, answers nothing (the hub's read timeout), and decides only
+    once the writer has committed (or a few seconds pass), by the real rule: start if it's not past
+    ``not_after``."""
+
+    DEADLINE = 0.6
+
+    def setUp(self):
+        super().setUp()
+        from django.db import connection
+
+        if connection.vendor != "postgresql":
+            self.skipTest("Postgres only")
+        p = mock.patch.object(supervisor, "WAKE_DEADLINE", self.DEADLINE)
+        p.start()
+        self.addCleanup(p.stop)
+        self.decided = []  # (started?, at)
+        self.committed = []
+        from hub_settings.models import GuestShares
+
+        GuestShares.objects.get_or_create(pk=1, defaults={"apps": [], "revision": 0})  # an unshare edits a list
+
+    def start(self, app_id, wait=True, if_desired=None, not_after=None):
+        assert not_after is not None, "a conditional start without a deadline"
+        written = self.writer_committed
+
+        def supervisor_side():
+            written.wait(5)  # queued behind something on the app's lock until the writer is done
+            late = time.time() > not_after
+            self.decided.append((not late, time.time()))
+            if not late:
+                self.started.append((app_id, if_desired))
+
+        threading.Thread(target=supervisor_side, daemon=True).start()
+        self.go.set()  # the writer starts trying now
+        raise supervisor.SupervisorNoReply("no reply from the supervisor: timed out")
+
+    def _writer(self, kind):
+        """A revoke (the install's row) or an unshare (the guest list), each as its real path locks."""
+        from django.db import connection
+
+        from hub import guest_access
+
+        try:
+            self.go.wait(10)
+            with transaction.atomic():
+                if kind == "revoke":
+                    list(AppInstall.objects.select_for_update().filter(pk=self.install.pk))
+                else:
+                    guest_access._locked_row("test")
+            self.committed.append(time.time())
+        finally:
+            self.writer_committed.set()
+            connection.close()
+
+    def _run(self, kind):
+        self.go, self.writer_committed = threading.Event(), threading.Event()
+        w = threading.Thread(target=self._writer, args=(kind,), daemon=True)
+        w.start()
+        wake.request(self.install, "x", now=self.t0)
+        out = wake.run_due(now=self.t0)
+        w.join(15)
+        for _ in range(100):
+            if self.decided:
+                break
+            time.sleep(0.05)
+        return out
+
+    def test_a_revoke_or_unshare_after_the_hub_timed_out_never_starts_the_app(self):
+        for kind in ("revoke", "unshare"):
+            with self.subTest(kind):
+                self.decided.clear(), self.committed.clear(), self.started.clear()
+                WakeState.objects.all().delete()
+                out = self._run(kind)
+                self.assertEqual(out, [("appl", "start_failed")])
+                self.assertEqual(len(self.committed), 1)
+                self.assertEqual([s for s, _at in self.decided], [False])  # refused: past its deadline
+                self.assertEqual(self.started, [])
+
+    def test_negative_control_without_the_wait_the_app_starts_after_the_revoke(self):
+        """The same timing with the hub letting go at once: the writer commits, then the queued start goes
+        ahead under authority the app no longer has. This is the leak the deadline closes."""
+        with mock.patch.object(wake, "WAIT_OUT", False):
+            self._run("revoke")
+        self.assertEqual(len(self.committed), 1)
+        self.assertEqual(self.started, [("appl", "idle")])
+        self.assertGreater(self.decided[0][1], self.committed[0])
 
 
 class OnlyTheHubWakesTests(WakeBase):

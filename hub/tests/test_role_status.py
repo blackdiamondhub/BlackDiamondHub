@@ -224,7 +224,7 @@ class _Remote:
             raise requests.ConnectionError("refused")
         return self.app(*args, **kwargs)
 
-    def start(self, app_id, wait=False, if_desired=None):
+    def start(self, app_id, wait=False, if_desired=None, not_after=None):
         self.starts += 1
         self.awake = True
         return {"healthy": True}
@@ -309,7 +309,7 @@ class SleepingStatusTests(_Remote, TransactionTestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def start(self, app_id, wait=False, if_desired=None):
+    def start(self, app_id, wait=False, if_desired=None, not_after=None):
         """The supervisor: a conditional start compares the desired state."""
         from broker import supervisor
 

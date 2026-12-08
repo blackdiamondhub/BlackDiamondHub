@@ -224,7 +224,7 @@ class SleepingAppTests(TestCase):
             raise requests.ConnectionError("refused")
         return self.app(*args, **kwargs)
 
-    def start(self, app_id, wait=False, if_desired=None):
+    def start(self, app_id, wait=False, if_desired=None, not_after=None):
         self.starts += 1
         self.conditions = getattr(self, "conditions", []) + [if_desired]
         self.awake = True
@@ -421,7 +421,7 @@ class UpgradeTests(TestCase):
         resp.json.return_value = {"result": copy.deepcopy(self.replies.get(body.get("hook")))}
         return resp
 
-    def start(self, app_id, wait=False, if_desired=None):
+    def start(self, app_id, wait=False, if_desired=None, not_after=None):
         self.starts += 1
         self.awake = True
         return {"healthy": True}
