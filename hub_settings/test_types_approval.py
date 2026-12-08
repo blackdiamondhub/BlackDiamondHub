@@ -95,7 +95,7 @@ CASES = (
     ("guests_allowed", lambda: m(feeder_ext(petkit_light=ctl_light(guest=True))), "petkit_light: guests allowed",
      ("Light", "Guests can use it (was admins only)")),
     ("confirm_removed", lambda: m(feeder_ext(petkit_light=ctl_light(confirm=None))),
-     "petkit_light: screen confirmation removed", ("Light", "No confirm step (was confirm on screen)")),
+     "petkit_light: screen confirmation removed", ("Light", "No confirm step (was confirm first)")),
     ("rate_loosened", lambda: m(feeder_ext(petkit_light=ctl_light(
         rate={"guest": "10/min", "cap": "2/min", "min_interval_s": 60}))), "petkit_light: rate guest loosened",
      ("Light", "Guests: up to 10 a minute (was 1)")),
@@ -108,14 +108,17 @@ CASES = (
         type="object", kind="action", label="Plan", fields={**FIELDS, "petkit_y": {"type": "bool"}}))),
      "petkit_plan: fields changed", ("Plan", "Takes 2 settings (was 1)")),
     ("sensitivity_lowered", lambda: m(feeder_ext(sensitivity="normal")), "sensitivity lowered",
-     ("Privacy", "Normal (was sensitive)")),
+     ("Privacy", "Not marked private (was private)")),
     ("cap_loosened", lambda: m(feeder_ext(cap="10/d")), "appliance cap loosened",
      ("Limit per appliance", "Up to 10 a day (was 1)")),
     ("dropped", lambda: m(None), f"dropped: follows {FEEDER}",
      ("PetKit feeder", "Removed · its appliances go back to Pet feeder")),
     ("no_contract", lambda: m(lights_ext()), "no contract",
-     ("PetKit feeder", "Its appliances would have no rules (was PetKit feeder)")),
+     ("PetKit feeder", "No limits on what it can do (was PetKit feeder rules)")),
 )
+
+INTRO = ("This build of PetKit changes how it can control appliances. Until you approve, PetKit keeps only "
+         "what you approved before.")
 
 # Never on screen: ids (the contract's, every control's), digests and hashes.
 _IDS = [EXT_ID, "petkit.", "pet_feeder", "lights/1", "petkit_", "sha256", "@"]
@@ -229,7 +232,8 @@ def _page_test(manifest, expect, shown):
         text = card_text(html)
         title, line = shown
         self.assertIn(f"{title} {line}", text)
-        self.assertNotIn(" Changed ", f" {line} ")  # never the unknown-change fallback
+        self.assertNotIn("Details can't be shown here.", text)  # never the unknown-change fallback
+        self.assertIn(INTRO, text)
         self.assertIn('id="ap-types-approve"', html)
         self.assertIn("Approve changes", text)
         self.assertIn("v0.3.0b1", text)
@@ -539,6 +543,75 @@ class NoIdsOnScreenTests(SimpleTestCase):
         self.assertTrue(leaks("petkit.feeder/1 · adds to Pet feeder"))
         self.assertEqual(leaks("Light Guests: up to 10 a minute (was 1) v0.3.0b1"), [])
 
+
+
+class OneRowPerControlTests(HoldFixture):
+    """Every change to one control is one row: a line each, the most widening first; amber when any line
+    widens guest access. The count line counts rows."""
+
+    def test_a_control_with_several_changes_is_one_row_most_widening_first(self):
+        self.run_b(m(feeder_ext(petkit_light=ctl_light(
+            guest=True, confirm=None, rate={"guest": "3/min", "cap": "2/min", "min_interval_s": 60}))))
+        html = self.page().content.decode()
+        self.assertEqual(html.count('class="hst-row ap-perm ap-change"'), 1)
+        self.assertIn("Light Guests can use it (was admins only) Guests: up to 3 a minute (was 1) "
+                      "No confirm step (was confirm first)", card_text(html))
+        self.assertIn("fa-circle-arrow-up ap-g", card_html(html))
+        self.assertIn("1 changed control · 1 guest can use", card_text(html))
+        self.assert_no_leaks(html)
+
+    def test_an_admin_only_control_change_is_muted(self):
+        self.run_b(m(feeder_ext(petkit_level=ctl(type="int", kind="state", label="Level", min=0, max=20, step=1))))
+        html = card_html(self.page().content.decode())
+        self.assertIn("fa-circle-arrow-up ap-a", html)
+        self.assertNotIn("ap-g", html)
+
+    def test_no_contract_is_amber(self):
+        self.run_b(m(lights_ext()))
+        self.assertIn("fa-circle-arrow-up ap-g", card_html(self.page().content.decode()))
+
+    def test_a_dropped_type_is_amber(self):
+        self.run_b(m(None))
+        self.assertIn("fa-circle-arrow-up ap-g", card_html(self.page().content.decode()))
+
+
+def _row(kind, guest=False, title="X"):
+    return approval.Row(title, ["line"], guest, kind, guest, ["t"], (kind, title))
+
+
+class WordingTests(SimpleTestCase):
+    def count(self, *rows):
+        return approval.Snapshot("petkit", DIGEST_B, "", "", [approval.Item("c", "T", "B", False, rows=list(rows))],
+                                 [], []).summary
+
+    def test_the_count_line_counts_rows_and_leaves_out_zero_parts(self):
+        N, C, O = approval.NEW, approval.CHANGED_CONTROL, approval.OTHER
+        self.assertEqual(self.count(_row(N)), "1 new control")
+        self.assertEqual(self.count(_row(C, title="a"), _row(C, title="b")), "2 changed controls")
+        self.assertEqual(self.count(_row(N, True), _row(C, title="a"), _row(C, title="b")),
+                         "1 new control · 2 changed controls · 1 guest can use")
+        self.assertEqual(self.count(*[_row(N, i < 3, str(i)) for i in range(8)]), "8 new controls · 3 guests can use")
+        self.assertEqual(self.count(_row(N), _row(O)), "1 new control · 1 other change")
+        self.assertEqual(self.count(_row(O, title="a"), _row(O, title="b")), "2 other changes")
+
+    def test_the_new_strings(self):
+        ctxs = [(None, None)]
+        cases = {
+            "sensitivity lowered": ("Privacy", "Not marked private (was private)", False),
+            "no contract": ("PetKit feeder", "No limits on what it can do (was PetKit feeder rules)", True),
+            "dropped: follows pet_feeder/1": ("PetKit feeder", "Removed · its appliances go back to Pet feeder",
+                                              True),
+        }
+        for text, (title, line, amber) in cases.items():
+            with self.subTest(text):
+                r = approval.describe("petkit", text, ctxs, "PetKit feeder")
+                self.assertEqual((r.title, r.lines, r.amber), (title, [line], amber))
+
+    def test_an_unknown_change_says_so_and_never_shows_its_text(self):
+        for text in ("telepathy granted", "petkit_light: telepathy granted"):
+            with self.subTest(text), self.assertLogs("appliances.approval", "WARNING"):
+                r = approval.describe("petkit", text, [(OLD, feeder_ext())], "PetKit feeder")
+                self.assertEqual((r.title, r.lines), ("Other change", ["Details can't be shown here."]))
 
 # -- guards: the cases above stay in step with the code ------------------------------------------------
 

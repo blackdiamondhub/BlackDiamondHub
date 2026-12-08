@@ -67,12 +67,12 @@
 {% if types %}
 <section class="hst-card{% if types.pending %} appr{% endif %}" id="types">
     <h3>{% if types.pending %}<i class="fas fa-shield-alt" aria-hidden="true"></i> {% endif %}Appliance types it adds</h3>
-    {% if types.pending %}<div class="hst-row"><div class="lbl"><small style="white-space:normal;line-height:1.5">This build of {{ app.label }} adds new ways to control appliances. Until you approve, {{ app.label }} keeps only what you approved before.</small></div></div>
+    {% if types.pending %}<div class="hst-row"><div class="lbl"><small style="white-space:normal;line-height:1.5">This build of {{ app.label }} changes how it can control appliances. Until you approve, {{ app.label }} keeps only what you approved before.</small></div></div>
     {% if types.summary %}<div class="hst-row ap-types-count"><div class="lbl"><small>{{ types.summary }}</small></div></div>{% endif %}{% endif %}
     {% for t in types.items %}
     <div class="hst-row ap-perm ap-type"><i class="fa-solid fa-plug" aria-hidden="true"></i><div class="lbl"><b>{{ t.title }}{% if t.rows %}<span class="ap-pill trust">{% if t.dropped %}Removed{% elif t.new %}New{% else %}Changed{% endif %}</span>{% endif %}</b><small>{% if t.dropped %}Its appliances go back to plain {{ t.base|default:"appliances" }}{% elif t.base %}Adds to {{ t.base }}{% endif %}</small></div></div>
     {% for r in t.rows %}
-    <div class="hst-row ap-perm ap-change"><i class="fa-solid {% if r.new_control %}fa-circle-plus{% else %}fa-circle-arrow-up{% endif %} {% if r.guest %}ap-g{% else %}ap-a{% endif %}" aria-hidden="true"></i><div class="lbl"><b>{{ r.title }}</b><small>{{ r.line }}</small></div></div>
+    <div class="hst-row ap-perm ap-change"><i class="fa-solid {% if r.kind == "new" %}fa-circle-plus{% else %}fa-circle-arrow-up{% endif %} {% if r.amber %}ap-g{% else %}ap-a{% endif %}" aria-hidden="true"></i><div class="lbl"><b>{{ r.title }}</b>{% for line in r.lines %}<small class="ap-line">{{ line }}</small>{% endfor %}</div></div>
     {% endfor %}
     {% endfor %}
     {% if types.refused %}<div class="hst-note bad" id="ap-types-refused"><i class="fas fa-circle-exclamation" aria-hidden="true"></i> This build can't be approved. It changes {{ types.refused_title|default:"its appliance types" }} in a way the hub can't accept as an update. A new build of {{ app.label }} is needed.{% if types.keeps_working %} {{ app.label }} keeps working as before.{% endif %}</div>{% endif %}
