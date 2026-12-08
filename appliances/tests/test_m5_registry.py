@@ -128,7 +128,7 @@ class AdmissionTests(TestCase):
                                     "petkit_fan": ControlDef(type="bool", kind="state", label="Fan")})
         self.assertFalse(registry.admission("petkit", DIGEST_C, feeder_manifest(extensions=[wider])).ok)
 
-    def test_a_widening_update_waits_and_a_narrowing_one_does_not(self):
+    def test_a_sensor_addition_is_automatic_and_a_guest_widening_waits(self):
         m1 = feeder_manifest(extensions=[WITH_CONTROL])
         registry.approve("petkit", DIGEST_A, m1, None)
         registry.record("petkit", DIGEST_A, m1)
@@ -536,31 +536,64 @@ class ProposalViewTests(OpsBase):
         self.assertEqual(resp.status_code, 200)
         return resp.content.decode()
 
+    def stamp(self, html=None, where="found"):
+        """The stamp the page's Connect form for ``self.p`` carries (Found, or the Ignored list)."""
+        import re
+
+        html = html if html is not None else self.page()
+        anchor = (f'id="found-{self.p.pk}"' if where == "found"
+                  else f'action="{reverse("appliances_found_connect", args=[self.p.pk])}"')
+        start = html.index(anchor) if where == "found" else html.rindex(anchor)
+        return re.search(r'name="stamp" value="([0-9a-f]*)"', html[start:]).group(1)
+
     def test_the_found_row_and_connect_with_an_edited_name(self):
         html = self.page()
         self.assertIn("PetKit found a pet feeder: Kitchen feeder", html)
         self.assertIn('name="appliance_name" value="Kitchen feeder"', html)
-        resp = self.client.post(reverse("appliances_found_connect", args=[self.p.pk]), {"appliance_name": "Feeder Mini"})
+        self.assertIn("Connect it to see how it's doing and get its alerts on the hub.", html)
+        resp = self.client.post(reverse("appliances_found_connect", args=[self.p.pk]),
+                                {"appliance_name": "Feeder Mini", "stamp": self.stamp(html)})
         self.assertEqual(resp.status_code, 302)
         a = Appliance.objects.get()
         self.assertEqual(a.name, "Feeder Mini")
         html = self.page()
         self.assertIn("Feeder Mini is connected to PetKit.", html)
         self.assertNotIn("found a pet feeder", html)
-        self.assertIn("Reading from: PetKit", html)
+        # Under PetKit's own header: no "Reading from: PetKit" (UX: only when it differs).
+        self.assertNotIn("Reading from:", html)
 
     def test_ignore_then_connect_from_the_ignored_list(self):
-        self.client.post(reverse("appliances_found_ignore", args=[self.p.pk]))
+        resp = self.client.post(reverse("appliances_found_ignore", args=[self.p.pk]))
+        self.assertTrue(resp["Location"].endswith(f"#found-{self.p.pk}"))
         html = self.page()
-        self.assertIn("Ignored Kitchen feeder.", html)
-        self.assertIn("Ignored (1)", html)
+        # The card stays in place as the note, with Connect there (no toast at the top).
+        start = html.index(f'id="found-{self.p.pk}"')
+        card = html[start:html.index("</section>", start)]
+        self.assertIn("Ignored. It's under “Ignored” below.", card)
+        self.assertIn(">Connect</button>", card)
+        self.assertNotIn("Ignore</button>", card)
+        self.assertNotIn("Ignored Kitchen feeder.", html)
         self.assertNotIn("found a pet feeder", html)
-        self.client.post(reverse("appliances_found_connect", args=[self.p.pk]))
+        # The Ignored list is open after an Ignore: its toggle reads ⌄ open, › closed (CSS picks one).
+        self.assertIn("<details open><summary><span class=\"when-open\">Ignored (1) ⌄</span>"
+                      "<span class=\"when-closed\">Ignored (1) ›</span></summary>", html)
+        later = self.page()  # the note is once: a later visit has the list closed and no note
+        self.assertNotIn("It's under “Ignored” below.", later)
+        self.assertIn("<details><summary>", later)
+        self.client.post(reverse("appliances_found_connect", args=[self.p.pk]),
+                         {"stamp": self.stamp(later, where="ignored")})
         self.assertEqual(Appliance.objects.get().name, "Kitchen feeder")
         self.assertNotIn("Ignored (1)", self.page())
 
+    def test_connect_from_the_note_after_ignore(self):
+        self.client.post(reverse("appliances_found_ignore", args=[self.p.pk]))
+        html = self.page()
+        self.client.post(reverse("appliances_found_connect", args=[self.p.pk]), {"stamp": self.stamp(html)})
+        self.assertEqual(Appliance.objects.get().name, "Kitchen feeder")
+
     def test_a_bad_name_connects_nothing(self):
-        self.client.post(reverse("appliances_found_connect", args=[self.p.pk]), {"appliance_name": "  "})
+        self.client.post(reverse("appliances_found_connect", args=[self.p.pk]),
+                         {"appliance_name": "  ", "stamp": self.stamp()})
         self.assertFalse(Appliance.objects.exists())
         self.assertIn("Not connected: Give it a name", self.page())
 
@@ -577,7 +610,9 @@ class ProposalViewTests(OpsBase):
     def test_connect_again_for_a_fenced_row(self):
         a = connector_ops.connect(self.p.pk, self.admin)
         Appliance.objects.filter(pk=a.pk).update(approved_at=None)
-        self.assertIn("Connect it to read it again.", self.page())
+        html = self.page()
+        self.assertIn("Added by an older version of the hub. Connect it to keep it up to date.", html)
+        self.assertNotIn("Connect it to read it again.", html)
         self.client.post(reverse("appliances_approve", args=[a.key]), {"pk": a.pk})
         self.assertIsNotNone(Appliance.objects.get(pk=a.pk).approved_at)
 

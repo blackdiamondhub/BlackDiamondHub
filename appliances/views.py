@@ -383,7 +383,8 @@ def _notes(request):
            "remove_partial": "", "retry_failed": "", "retry_reason": "",
            "control_on": flash.get("control_on", ""), "control_off": flash.get("control_off", ""),
            "control_err": flash.get("control_err", ""), "control_why": flash.get("control_why", ""),
-           "ignored_name": flash.get("ignored", ""), "connect_err": flash.get("connect_err", "")}
+           "ignored_name": flash.get("ignored", ""), "ignored_pk": flash.get("ignored_pk", ""),
+           "connect_err": flash.get("connect_err", "")}
     key, ident = q.get("key", ""), q.get("id", "")
     removing = (Appliance.objects.filter(key=key, pk=int(ident), remove_requested_at__isnull=False)
                 .values_list("name", flat=True).first() if key and ident.isdigit() else None)
@@ -418,13 +419,14 @@ def connectors(request, errors=None, form=None, status=200):
     from . import bindings, connector_ops
 
     now = timezone.now()
+    notes = _notes(request)
     rows = []
     for install in _connector_installs():
         types = _types(install)
         items = []
         for a in bindings.bound_to(install).select_related("mapping"):
             own = bool(a.local_id)  # its connector found it (M5): no mapping; connected or fenced
-            items.append({"appliance": a, "type_title": _type_title(a.type),
+            items.append({"appliance": a, "type_title": _type_title(a.type), "own": own,
                           "status": ("Connected" if a.approved_at else "") if own else _status(a),
                           "approved": (a.approved_at is not None) if own
                           else bool(getattr(a, "mapping", None) and a.mapping.approved),
@@ -432,17 +434,19 @@ def connectors(request, errors=None, form=None, status=200):
                           # M5: Connect is the grant; the app sends through the confirm sheet (H2).
                           "control": None if own else _control_row(a),
                           "unapproved": a.approved_at is None,
-                          "source": _source_line(install) if own else ""})
+                          # Under its reading app's own header: no "Reading from" line (the same app).
+                          "source": _source_line(install, install.app_id) if own else ""})
         # An app that finds its appliances itself (appliances.register) adds none by hand here.
         finds = grants.APPLIANCES_REGISTER in (install.requested_permissions or ())
         rows.append({"install": install, "name": _install_name(install), "types": [(t, _type_title(t)) for t in types],
                      "appliances": items, "finds": finds})
     form = form or {}
     q = request.GET
+    found = _found_rows(connector_ops.found(), just_ignored=notes.pop("ignored_pk", ""))
     return _render(request, "appliances/connectors.html", "connectors", rows=rows, loose=_loose_rows(now),
-                   found=_found_rows(connector_ops.found()), ignored=_ignored_rows(connector_ops.ignored()),
+                   found=found, ignored=_ignored_rows(connector_ops.ignored()),
                    errors_for=(errors or {}).get(form.get("app_id"), {}), form=form, created=q.get("created", ""),
-                   deleted=q.get("deleted") == "1", status=status, **_notes(request))
+                   deleted=q.get("deleted") == "1", status=status, **notes)
 
 
 # -- proposals (M5: a connector's appliances.register; an admin connects or ignores each) ----------------
@@ -454,11 +458,16 @@ CONNECT_ERRORS = {
     "key_taken": "The hub couldn't give it an id. Try again.",
     "type_changed": "Its app now says it's another kind of appliance. Nothing has changed.",
     "other_connector": "Another app reads it now. Nothing has changed.",
+    "changed": "It changed since you opened this page. Nothing has changed. Check it and try again.",
     "busy": "Its app is updating. Nothing has changed. Try again in a minute.",
 }
 
 
-def _source_line(install):
+def _source_line(install, section_app_id):
+    """"Reading from: <app>" for an appliance read by ``install``, shown under a section or header of
+    ``section_app_id``; "" when that is the same app (the header already says it)."""
+    if install is None or install.app_id == section_app_id:
+        return ""
     return f"Reading from: {_install_name(install)}"
 
 
@@ -468,14 +477,42 @@ def _app_names():
     return {i.app_id: _install_name(i) for i in AppInstall.objects.all()}
 
 
-def _found_rows(proposals):
-    names = _app_names()
-    return [{"p": p, "app": names.get(p.app_id, p.app_id), "noun": _type_title(p.type).lower()} for p in proposals]
+def _installs():
+    from broker.models import AppInstall
+
+    return {i.app_id: i for i in AppInstall.objects.all()}
+
+
+def _stamp(p, installs):
+    from . import connector_ops
+
+    i = installs.get(p.app_id)
+    return connector_ops.connect_stamp(p, i if i is not None and i.pk == p.install_id else None)
+
+
+def _found_rows(proposals, just_ignored=""):
+    """Found by apps. ``just_ignored``: the pk of the proposal the admin ignored on the last page; its
+    card stays in place as an "Ignored" note with a Connect button (UX: no toast)."""
+    from .models import ApplianceProposal, IgnoredProposal
+
+    installs = _installs()
+    names = {a: _install_name(i) for a, i in installs.items()}
+    rows = [{"p": p, "app": names.get(p.app_id, p.app_id), "noun": _type_title(p.type).lower(),
+             "stamp": _stamp(p, installs), "ignored": False} for p in proposals]
+    if just_ignored.isdigit():
+        p = ApplianceProposal.objects.filter(pk=int(just_ignored)).first()
+        if p is not None and IgnoredProposal.objects.filter(app_id=p.app_id, local_id=p.local_id).exists():
+            rows.append({"p": p, "app": names.get(p.app_id, p.app_id), "noun": _type_title(p.type).lower(),
+                         "stamp": _stamp(p, installs), "ignored": True})
+            rows.sort(key=lambda r: (r["p"].app_id, r["p"].name, r["p"].local_id))  # the Meta order
+    return rows
 
 
 def _ignored_rows(pairs):
-    names = _app_names()
+    installs = _installs()
+    names = {a: _install_name(i) for a, i in installs.items()}
     return [{"row": r, "p": p, "app": names.get(r.app_id, r.app_id),
+             "stamp": _stamp(p, installs) if p is not None else "",
              "type_title": _type_title(p.type) if p is not None else ""} for r, p in pairs]
 
 
@@ -498,7 +535,8 @@ def proposal_connect(request, pk):
         return redirect(reverse("appliances_connectors"))
     name = request.POST.get("appliance_name")
     try:
-        appliance = connector_ops.connect(p.pk, request.user, name=name if name is not None else None)
+        appliance = connector_ops.connect(p.pk, request.user, name=name if name is not None else None,
+                                          stamp=request.POST.get("stamp", ""))
     except connector_ops.ConnectError as exc:
         _flash(request, connect_err=CONNECT_ERRORS.get(exc.code, CONNECT_ERRORS["gone"]))
         return redirect(reverse("appliances_connectors") + "#found")
@@ -516,8 +554,8 @@ def proposal_ignore(request, pk):
 
     p = connector_ops.ignore(pk)
     if p is not None:
-        _flash(request, ignored=p.name)
-    return redirect(reverse("appliances_connectors"))
+        _flash(request, ignored=p.name, ignored_pk=p.pk)
+    return redirect(reverse("appliances_connectors") + (f"#found-{p.pk}" if p is not None else ""))
 
 
 @staff_page
@@ -780,7 +818,8 @@ def connect_page(request, key):
     if appliance is None:
         return redirect(reverse("appliances_connectors"))
     back = reverse("appliances_connectors")
-    if appliance.remove_requested_at is not None:
+    if appliance.remove_requested_at is not None or appliance.local_id:
+        # A connector found it: it isn't moved to another connector (bindings.bind refuses "registered").
         return redirect(back)
     cands = bindings.candidates(appliance)
     wanted = (request.POST.get("to") if request.method == "POST" else request.GET.get("to")) or ""
@@ -834,7 +873,7 @@ def connect_page(request, key):
             if code in ("gone_install", "not_a_connector"):
                 ctx["error"] = (f"{ctx['target_name']} isn't installed any more. Nothing has changed."
                                 + _nothing_suffix(appliance, current))
-            elif code == "removing":
+            elif code in ("removing", "registered"):
                 return redirect(back)
             else:
                 appliance = Appliance.objects.select_related("mapping").get(pk=appliance.pk)

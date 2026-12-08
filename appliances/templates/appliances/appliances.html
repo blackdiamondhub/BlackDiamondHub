@@ -149,7 +149,7 @@
                 {% else %}
                 <div class="head">{{ c.appliance.headline|default:"Waiting for its first reading." }}</div>
                 <div class="meta">{% if c.checked %}checked {{ c.checked }}{% endif %}{% if c.reported_by %}{% if c.checked %} &middot; {% endif %}Reported by {{ c.reported_by }}{% elif c.source %} &middot; via {% if c.source == 'esphome' %}ESPHome{% elif c.source == 'ha' %}Home Assistant{% else %}{{ c.source }}{% endif %}{% endif %}{% if c.open_url %} &middot; <a class="ap-msg-link" href="{{ c.open_url }}">Open {{ c.open_name }} ›</a>{% endif %}</div>
-                {% if c.not_approved %}<div class="since">Not connected: an older version of the hub added it. <a class="ap-msg-link" href="{% url 'appliances_connectors' %}#appliance-{{ c.appliance.key }}">Connect it ›</a></div>{% endif %}
+                {% if c.not_approved %}<div class="since">Added by an older version of the hub. Connect it to keep it up to date. <a class="ap-msg-link" href="{% url 'appliances_connectors' %}#appliance-{{ c.appliance.key }}">Connect it ›</a></div>{% endif %}
                 {% endif %}
             </div>
             {% if c.pct is not None %}<div class="ap-pct"><b>{{ c.pct }}%</b><small>{% if c.level == 'loose' %}<svg aria-hidden="true"><use href="#ap-i-clock"/></svg>last reading{% else %}hot water{% endif %}</small></div>{% endif %}

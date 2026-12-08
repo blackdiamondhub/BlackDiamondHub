@@ -51,7 +51,7 @@ class CardTests(OpsBase):
     def test_a_row_an_older_hub_added_says_so_and_links_to_connect(self):
         Appliance.objects.filter(pk=self.feeder.pk).update(approved_at=None)
         card = self.card()
-        self.assertIn("Not connected: an older version of the hub added it.", card)
+        self.assertIn("Added by an older version of the hub. Connect it to keep it up to date.", card)
         self.assertIn(reverse("appliances_connectors") + f"#appliance-{self.feeder.key}", card)
         self.assertIn("petkit_desiccant_days", card)  # readings keep showing (fail closed for commands only)
 
@@ -96,7 +96,8 @@ class ConnectorsRowTests(OpsBase):
     def test_a_row_an_older_hub_added_offers_connect_not_connected(self):
         Appliance.objects.filter(pk=self.feeder.pk).update(approved_at=None)
         sec = self.section()
-        self.assertIn("Not connected: an older version of the hub added it.", sec)
+        self.assertIn("Added by an older version of the hub. Connect it to keep it up to date.", sec)
+        self.assertNotIn("Not connected", sec)
         self.assertNotIn('<span class="st ok">Connected</span>', sec)
 
     def test_negative_control_a_connector_without_register_keeps_the_add_form(self):

@@ -323,6 +323,10 @@ def evaluate(appliance, now=None):
         appliance = Appliance.objects.select_for_update().get(pk=appliance.pk)
         if not Appliance.objects.filter(pk=appliance.pk).bound().exists():
             return _no_connector(appliance, now)
+        if appliance.approved_at is None:
+            # Added by an older hub image (a rollback) and not connected by an admin yet: its saved
+            # readings still show, but nothing is evaluated and no incident opens until Connect.
+            return appliance.verdict
         conds, unknown, unknown_headline = conditions(appliance, now)
         hidden = hidden_families(conds)
         live = {i.family: i for i in Incident.objects.filter(appliance=appliance, state__in=LIVE_STATES)}

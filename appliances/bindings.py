@@ -322,9 +322,12 @@ def serves(install, type_id):
 
 def candidates(appliance):
     """Installed, enabled connectors with a verified manifest that read ``appliance``'s type, except the
-    one reading it now."""
+    one reading it now. None for an appliance a connector found by itself (``local_id``): it can't be
+    moved to another connector (:func:`bind` refuses ``registered``)."""
     from broker.models import AppInstall
 
+    if appliance.local_id:
+        return []
     current = Binding.objects.filter(appliance=appliance, until__isnull=True).values_list("install_id", flat=True).first()
     out = [i for i in AppInstall.objects.filter(enabled=True).order_by("app_id")
            if i.pk != current and serves(i, appliance.type)]
@@ -535,7 +538,6 @@ def create_appliance(key, install, type_id, name, by=None, *, local_id="", ident
     from broker.models import AppInstall
 
     from . import rules
-    from .control import epoch
 
     with leases.held(install.app_id, "add"):
         # Checked again under the lease (an update or an uninstall of it can't run meanwhile): the form
@@ -553,12 +555,23 @@ def create_appliance(key, install, type_id, name, by=None, *, local_id="", ident
                     fresh.manifest_image, fresh.install_attempt, fresh.enabled):
                 raise BindError("not_a_connector")
             check_key(key)
-            appliance = Appliance.objects.create(key=key, type=type_id, name=name, legacy_install=install,
-                                                 source_app=install.app_id if local_id else "",
-                                                 local_id=local_id or "", identity=dict(identity or {}),
-                                                 approved_at=timezone.now())
-            _new_binding(appliance, install, Binding.ADDED, by, timezone.now())
-            epoch.ensure(appliance.pk)  # its S15 epoch row, in the same transaction
+            appliance = create_locked(key, install, type_id, name, by=by, local_id=local_id, identity=identity)
+    return appliance
+
+
+def create_locked(key, install, type_id, name, by=None, *, local_id="", identity=None):
+    """The insert itself, for a caller that already holds the app's lease, ``rules._lock`` and the
+    install's row lock inside a transaction and has checked ``serves`` there (``create_appliance``, the
+    admin's Connect). Raises :class:`KeyTaken`."""
+    from .control import epoch
+
+    check_key(key)
+    appliance = Appliance.objects.create(key=key, type=type_id, name=name, legacy_install=install,
+                                         source_app=install.app_id if local_id else "",
+                                         local_id=local_id or "", identity=dict(identity or {}),
+                                         approved_at=timezone.now())
+    _new_binding(appliance, install, Binding.ADDED, by, timezone.now())
+    epoch.ensure(appliance.pk)  # its S15 epoch row, in the same transaction
     return appliance
 
 
@@ -728,6 +741,8 @@ def bind(appliance_key, app_id, *, by, token, approval=Binding.ADMIN, fetch=None
         target = AppInstall.objects.filter(app_id=app_id).first()
         if target is None:
             raise BindError("gone_install")
+        if Appliance.objects.filter(key=appliance_key).exclude(local_id="").exists():
+            raise BindError("registered")  # early, before asking the connector; again under the locks
         served = []
         spec, image = pinned_spec(target, fetch, served=served)
         # Strict: a connect starts reading under another connector and mapping, so no writer may race it;
@@ -746,6 +761,10 @@ def bind(appliance_key, app_id, *, by, token, approval=Binding.ADMIN, fetch=None
                 raise BindError("gone_install")
             if appliance.remove_requested_at is not None:
                 raise BindError("removing")
+            if appliance.local_id:
+                # Found by its connector: it stays with that app (its local id is that app's). Another
+                # connector takes it over only by its own proposal and Connect, never by a move.
+                raise BindError("registered")
             if not serves(install, appliance.type):
                 raise BindError("not_a_connector")
             if (install.manifest_image or "") != image or not live(install, image):

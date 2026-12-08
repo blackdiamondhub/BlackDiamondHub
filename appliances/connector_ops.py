@@ -11,6 +11,8 @@
 
 Each op takes ``(install, grants, payload)`` like every broker op and raises ``broker.rpc.OpError``.
 """
+import hashlib
+import json
 import logging
 import re
 import uuid
@@ -83,12 +85,18 @@ def register(install, grants, payload):
     from . import bindings, registry
 
     contract = bindings.contract_for(install, type_id)
-    if extends is not None and (extends != contract or not registry.allowed(extends, type_id)):
+    if extends is not None and (extends != contract or not registry.allowed(extends, type_id, install)):
         return _refused("unknown_type")
     app_id, now = install.app_id, timezone.now()
     if IgnoredProposal.objects.filter(app_id=app_id, local_id=local_id).exists():
         return _refused("ignored")
+    from broker.models import AppInstall
+
     with transaction.atomic():
+        # The install row first (lock order: install → appliance), so the count below and the insert are
+        # one step: concurrent registers of one install queue here and can't pass the cap together.
+        if AppInstall.objects.select_for_update().filter(pk=install.pk).first() is None:
+            raise rpc.forbidden(f"{app_id} isn't installed")
         appliance = (Appliance.objects.select_for_update().filter(source_app=app_id, local_id=local_id).first())
         if appliance is not None and appliance.remove_requested_at is None and appliance.approved_at is not None:
             active = (Binding.objects.filter(appliance=appliance, until__isnull=True)
@@ -143,7 +151,7 @@ def mine(install, grants, payload):
     for b in rows:
         a = b.appliance
         ref = {"key": a.key, "type": a.type, "name": a.name}
-        if contracts.is_extension_id(b.contract) and registry.allowed(b.contract, a.type):
+        if contracts.is_extension_id(b.contract) and registry.allowed(b.contract, a.type, install):
             ref["extends"] = b.contract
         if a.local_id:
             ref["local_id"] = a.local_id
@@ -154,21 +162,31 @@ def mine(install, grants, payload):
 # -- describe ----------------------------------------------------------------------------------------
 
 def describe(install, grants, payload):
-    from . import registry
+    """Store the appliance's descriptor. Fenced like a report: under the appliance's row lock, the ticket
+    captured for the request must still be current and the token the request was signed with must still
+    be one the admitted build may run (``apply._lock``), so a descriptor from a build that was swapped or
+    a binding that moved is never stored. Commands are checked against it (``control.pipeline``)."""
+    from . import apply, registry
     from .models import Appliance
 
     rpc = _rpc()
     _connector(install, check_image=False)  # rpc._appliance captures the ticket (the image asked once)
-    appliance, _ticket = rpc._appliance(install, grants, payload)
-    contract = registry.get(appliance)
-    if contract is None:
-        raise rpc.invalid(f"{appliance.key}: its contract isn't known")
-    try:
-        descriptor = contracts.check_descriptor(contract, payload.get("descriptor"))
-    except ValueError as exc:
-        raise rpc.invalid(str(exc)) from None
-    if descriptor != appliance.descriptor:
-        Appliance.objects.filter(pk=appliance.pk).update(descriptor=descriptor)
+    appliance, held = rpc._appliance(install, grants, payload)
+    raw = payload.get("descriptor")
+    with transaction.atomic():
+        try:
+            locked, _now = apply._lock(appliance.pk, held, auth=install.auth)
+        except apply.Stale:
+            raise rpc.OpError("not_found", f"no appliance {appliance.key!r} for this app") from None
+        contract = registry.get(locked)
+        if contract is None:
+            raise rpc.invalid(f"{locked.key}: its contract isn't known")
+        try:
+            descriptor = contracts.check_descriptor(contract, raw)
+        except ValueError as exc:
+            raise rpc.invalid(str(exc)) from None
+        if descriptor != locked.descriptor:
+            Appliance.objects.filter(pk=locked.pk).update(descriptor=descriptor)
     return {"accepted": True}
 
 
@@ -180,9 +198,11 @@ def _gen(value):
 
 def preflight(install, grants, payload):
     """S15.4 then the S4 permit. ``{"ok": true}`` or ``{"ok": false, "reason"}``; the order is fixed:
-    an unknown attempt, a caller that isn't the bound connector, a changed authority, an attempt that
-    isn't the command's newest one sending, a passed send-by, then the permit taken already."""
-    from . import apply, bindings
+    an unknown attempt, a caller that isn't the bound connector, a changed authority (including an
+    attempt claimed for another build than the caller's admitted one), an attempt that isn't the
+    command's newest one sending, a passed send-by, a value the appliance's descriptor no longer allows,
+    then the permit taken already."""
+    from . import apply, bindings, registry
     from .control import epoch
     from .control.common import ACCEPTED, EXECUTE, SENDING
     from .models import Appliance, CommandAttempt
@@ -222,6 +242,11 @@ def preflight(install, grants, payload):
             return no("authority_changed")
         if (gen, ep) != (cmd.binding_gen, cmd.auth_epoch) or (gen, ep) != (now_gen, now_epoch):
             return no("authority_changed")
+        # The attempt was claimed for one build of the connector; only that build may take its permit
+        # (a rebuild admitted meanwhile runs other code under the same binding). Both come from
+        # bindings.capture, so they compare as they are.
+        if (attempt.image or "") != (held.image or ""):
+            return no("authority_changed")
         newest = CommandAttempt.objects.filter(command_id=cmd.pk).order_by("-n").values_list("pk", flat=True).first()
         if (newest != attempt.pk or attempt.outcome != SENDING or attempt.transport != EXECUTE
                 or cmd.state != ACCEPTED or attempt.binding_id != now_gen):
@@ -229,6 +254,12 @@ def preflight(install, grants, payload):
         now = timezone.now()
         if now >= min(attempt.send_by, cmd.send_by):
             return no("deadline")
+        # The value against the appliance's latest descriptor, read under its lock (it may have narrowed
+        # since the command was accepted).
+        from .control import pipeline
+
+        if pipeline.value_reason(registry.get(locked), cmd.control, cmd.value, locked.descriptor):
+            return no("invalid_value")
         from .models import Command
 
         if not Command.objects.filter(pk=cmd.pk, permit_attempt__isnull=True).update(
@@ -270,52 +301,99 @@ class ConnectError(Exception):
         self.code = code
 
 
-def connect(proposal_pk, by, name=None):
+def connect_stamp(p, install):
+    """What the Connect form was rendered against: the proposal as the admin saw it (everything the
+    connector can change, and its ``updated`` revision) and the install's identity (attempt, verified and
+    admitted image, enabled). :func:`connect` recomputes it under its locks and refuses ``changed`` when
+    either moved. "" with no install."""
+    if p is None or install is None:
+        return ""
+    parts = [p.pk, p.app_id, p.local_id, p.install_id, p.type, p.contract, p.identity, p.appliance_id,
+             p.updated.isoformat() if p.updated else "", install.pk, str(install.install_attempt),
+             install.manifest_image or "", install.admitted_image or "", bool(install.enabled)]
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:40]
+
+
+def _connected(app_id, local_id, install_pk):
+    """The appliance (app, local id) became when it is connected and read by ``install_pk``, else None."""
+    from .models import Appliance, Binding
+
+    a = Appliance.objects.filter(source_app=app_id, local_id=local_id, approved_at__isnull=False,
+                                 remove_requested_at__isnull=True).first()
+    if a is None or not Binding.objects.filter(appliance=a, until__isnull=True, install_id=install_pk).exists():
+        return None
+    return a
+
+
+def connect(proposal_pk, by, name=None, stamp=None):
     """An admin's Connect: the proposal becomes an appliance bound to its install (or the appliance it
     names is bound again and marked connected), named ``name`` (the admin's; the connector's name when
-    None). Connecting an ignored one stops ignoring it. Returns the appliance. Raises :class:`ConnectError`."""
+    None). Connecting an ignored one stops ignoring it. Returns the appliance. Raises :class:`ConnectError`
+    or ``leases.Busy``.
+
+    ``stamp`` (:func:`connect_stamp` as the page rendered it; the view always passes one, "" when the form
+    had none): Connect authorises exactly that proposal and that build, checked under the app's lease, the
+    install row lock and the proposal row lock, with ``serves`` checked again there. None: no page (code
+    and tests), no stamp check. Idempotent: once the proposal is consumed, Connect again returns the
+    appliance it became."""
+    from broker import leases
     from broker.models import AppInstall
 
-    from . import bindings
+    from . import bindings, rules
     from .control import epoch
     from .models import Appliance, ApplianceProposal, Binding, IgnoredProposal
 
-    p = ApplianceProposal.objects.filter(pk=proposal_pk).first()
-    if p is None:
+    first = (ApplianceProposal.objects.filter(pk=proposal_pk)
+             .values("app_id", "local_id", "install_id", "appliance_id").first())
+    if first is None:
         raise ConnectError("gone")
     if name is not None:
         name = name.strip()
         if not name or len(name) > ap.MAX_TITLE:
             raise ConnectError("bad_name")
-        p.name = name
-    install = AppInstall.objects.filter(pk=p.install_id, app_id=p.app_id).first()
-    if install is None or not bindings.serves(install, p.type):
-        raise ConnectError("not_a_connector")
-    IgnoredProposal.objects.filter(app_id=p.app_id, local_id=p.local_id).delete()
-    existing = Appliance.objects.filter(pk=p.appliance_id).first() if p.appliance_id else None
-    if existing is None:
-        for _ in range(3):
-            try:
-                appliance = bindings.create_appliance(new_key(p.app_id, p.local_id), install, p.type, p.name,
-                                                      by=by, local_id=p.local_id, identity=p.identity)
-                break
-            except bindings.KeyTaken:
-                continue
-        else:
-            raise ConnectError("key_taken")
-        ApplianceProposal.objects.filter(pk=p.pk).delete()
-        return appliance
-    # A known appliance (a rollback-era row, or one whose connector was reinstalled): bind it again and
-    # mark it connected, in one transaction under the app's lease.
-    from broker import leases
-
-    from . import rules
-
-    with leases.held(install.app_id, "add"), rules._lock, transaction.atomic():
-        install = AppInstall.objects.select_for_update().filter(pk=install.pk).first()
-        appliance = Appliance.objects.select_for_update().filter(pk=existing.pk).first()
-        if install is None or appliance is None or appliance.remove_requested_at is not None:
+    with leases.held(first["app_id"], "add"), rules._lock, transaction.atomic():
+        # The one lock order (install → appliance → proposal, as register takes them).
+        install = AppInstall.objects.select_for_update().filter(pk=first["install_id"], app_id=first["app_id"]).first()
+        existing = (Appliance.objects.select_for_update().filter(pk=first["appliance_id"]).first()
+                    if first["appliance_id"] else None)
+        p = ApplianceProposal.objects.select_for_update().filter(pk=proposal_pk).first()
+        if p is None:
+            # Consumed meanwhile (a second Connect, a double tap): the appliance it became, once.
+            done = _connected(first["app_id"], first["local_id"], first["install_id"])
+            if done is None:
+                raise ConnectError("gone")
+            return done
+        if p.appliance_id != first["appliance_id"] or p.install_id != first["install_id"]:
+            raise ConnectError("changed")
+        if install is None:
+            raise ConnectError("not_a_connector")
+        if stamp is not None and stamp != connect_stamp(p, install):
+            raise ConnectError("changed")
+        if not bindings.serves(install, p.type):
+            raise ConnectError("not_a_connector")
+        if name is not None:
+            p.name = name
+        IgnoredProposal.objects.filter(app_id=p.app_id, local_id=p.local_id).delete()
+        if existing is None:
+            for _ in range(3):
+                try:
+                    with transaction.atomic():
+                        appliance = bindings.create_locked(new_key(p.app_id, p.local_id), install, p.type, p.name,
+                                                           by=by, local_id=p.local_id, identity=p.identity)
+                    break
+                except bindings.KeyTaken:
+                    continue
+            else:
+                raise ConnectError("key_taken")
+            ApplianceProposal.objects.filter(pk=p.pk).delete()
+            return appliance
+        # A known appliance (a rollback-era row, or one whose connector was reinstalled): bound again and
+        # marked connected. Only the very appliance this app found: its (app, local id) never moves.
+        appliance = existing
+        if appliance.remove_requested_at is not None:
             raise ConnectError("gone")
+        if (appliance.source_app, appliance.local_id) != (p.app_id, p.local_id):
+            raise ConnectError("other_connector")
         if appliance.type != p.type:
             raise ConnectError("type_changed")
         now = timezone.now()
@@ -325,11 +403,12 @@ def connect(proposal_pk, by, name=None):
         if current is None:
             bindings._quiet(appliance, now)
             bindings._new_binding(appliance, install, Binding.ADMIN, by, now)
-        Appliance.objects.filter(pk=appliance.pk).update(approved_at=now, source_app=p.app_id, local_id=p.local_id)
+        Appliance.objects.filter(pk=appliance.pk).update(approved_at=now)
         epoch.ensure(appliance.pk)
         epoch.bump(appliance.pk)
         ApplianceProposal.objects.filter(pk=p.pk).delete()
     appliance.refresh_from_db()
+    rules.evaluate(appliance)
     return appliance
 
 
@@ -404,6 +483,9 @@ def approve_existing(appliance_pk, by):
         epoch.ensure(a.pk)
         AuditEntry.record("hub", "appliance_bind", True,
                           f"{a.key}: connected by {getattr(by, 'get_username', lambda: 'an admin')()}"[:300])
+    from . import rules
+
+    rules.evaluate(a)  # its rules run again from now on (skipped while it wasn't connected)
     return True
 
 

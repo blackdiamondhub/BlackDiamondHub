@@ -8,10 +8,18 @@ canonical digest) is the SDK's: this module only stores, looks up and gates.
 
 Approval is bound to the pair (verified image digest, canonical schema digest) at admission
 (:func:`admission`): an image whose extensions aren't approved is HELD (no ticket, no dispatch). A first
-declaration or any authority change (a new control, a widened range or enum, a looser rate or guest
-flag, a removed confirmation) needs an admin (:func:`approve`); sensors-only additions and narrowing are
-approved automatically. An approval is never deleted, so a rollback to a build approved before is
-admitted at once.
+declaration or any authority change needs an admin (:func:`approve`): a new control, a widened range or
+enum, a rate that can't be proven no looser over every rolling window (:func:`looser_rate`), a guest
+flag, a removed confirmation, and also a narrowed numeric range (not refused as non-additive, not
+approved automatically either). Sensors-only additions are approved automatically. An approval is never
+deleted, so a rollback to a build approved before is admitted at once.
+
+**Live lookups** (:func:`get`, :func:`allowed`) resolve an extension only through the install that
+declares it: the schema in the manifest verified against its *admitted* image, and only while the pair
+(that image, that schema digest) is approved. The stored :class:`~appliances.models.ApplianceContract`
+row (the schema last admitted, mutable) is read by admission alone, to compare a new build with the one
+in use; :class:`~appliances.models.ContractApproval` rows keep every approved schema, for rollbacks.
+Neither is ever a live fallback: with nothing admitted and approved an appliance follows its base type.
 """
 import logging
 from dataclasses import dataclass, field
@@ -43,7 +51,8 @@ def _row(contract_id):
 
 
 def stored(contract_id):
-    """The extension ``contract_id`` as last admitted (an SDK ``Extension``), or None."""
+    """The extension ``contract_id`` as last admitted (an SDK ``Extension``), or None. For admission's
+    comparisons only, never a live lookup (module docstring)."""
     row = _row(contract_id)
     if row is None:
         return None
@@ -54,47 +63,123 @@ def stored(contract_id):
         return None
 
 
-def get(what):
-    """The effective contract for a base or extension id, or for an appliance (its connector's contract),
-    or None when unknown. Extensions come back merged with their base (``effective``)."""
-    contract_id = contract_id_of(what) if not isinstance(what, str) else what
-    if not isinstance(contract_id, str):
+def _admitted_manifest(install):
+    """``(image key, manifest)`` of what ``install`` runs as admitted: a container's manifest only when it
+    was verified against the very image admission named; an in-process app's as it is (key ""). None
+    when nothing is admitted."""
+    from . import bindings
+
+    if install is None or not install.enabled or install.manifest is None:
         return None
-    if contract_id in contracts.BASE:
-        return contracts.BASE[contract_id]
-    if not contracts.is_extension_id(contract_id):
+    if install.is_container:
+        if not bindings.admitted_build(install):
+            return None
+        return _image_key(install.admitted_image), install.manifest
+    return "", install.manifest
+
+
+def admitted_extension(install, contract_id):
+    """Extension ``contract_id`` exactly as ``install``'s admitted image declares it, when that pair
+    (image, schema digest) is approved; else None."""
+    from .models import ContractApproval
+
+    got = _admitted_manifest(install)
+    if got is None or not contracts.is_extension_id(contract_id):
         return None
-    ext = stored(contract_id)
-    if ext is None:
-        return None
+    key, manifest = got
+    for item in manifest.get("extensions") or ():
+        if not isinstance(item, dict) or not isinstance(item.get("contract"), dict):
+            continue
+        if item["contract"].get("id") != contract_id:
+            continue
+        try:
+            c = contracts.Contract.from_dict(item["contract"])
+            digest = contracts.schema_digest(c)
+            contracts.validate_extension(c, install.app_id)
+        except (TypeError, ValueError, KeyError):
+            return None
+        if c.id != contract_id or item.get("schema_digest") != digest:
+            return None
+        if not ContractApproval.objects.filter(image_digest=key, schema_digest=digest,
+                                               contract_id=contract_id).exists():
+            return None
+        return c
+    return None
+
+
+def _owner_install(contract_id):
+    """The install of the app whose namespace ``contract_id`` is in (``petkit`` for ``petkit.feeder/1``)."""
+    from broker.models import AppInstall
+
+    owner = contract_id.split(".", 1)[0]
+    return AppInstall.objects.filter(app_id=owner).first()
+
+
+def _effective(ext):
+    """The SDK's ``effective`` merge, with every appliance cap kept: the SDK keeps the one with the lower
+    per-second rate, but two caps over different windows (1/min and 59/h) each limit something the other
+    doesn't, so the hub enforces both (``control.rate.caps`` reads ``appliance_caps``)."""
     try:
-        return contracts.effective(ext)
+        merged = contracts.effective(ext)
     except ValueError:
         return None
+    base = contracts.BASE.get(ext.extends)
+    caps = [r["appliance_cap"] for r in (getattr(base, "rate", None) or {}, ext.rate or {})
+            if r.get("appliance_cap")]
+    if len(caps) > 1:
+        object.__setattr__(merged, "rate", {**(merged.rate or {}), "appliance_caps": caps})
+    return merged
 
 
-def contract_id_of(appliance):
-    """The contract an appliance follows: the one its newest binding was made with (an extension id for a
-    connector that declared one), else its base type."""
+def get(what):
+    """The effective contract for a base or extension id, or for an appliance (what its active connector's
+    admitted, approved image declares), or None when unknown. Extensions come back merged with their base
+    (``effective``). An appliance whose extension isn't admitted and approved now follows its base type."""
+    if isinstance(what, str):
+        if what in contracts.BASE:
+            return contracts.BASE[what]
+        if not contracts.is_extension_id(what):
+            return None
+        ext = admitted_extension(_owner_install(what), what)
+        return _effective(ext) if ext is not None else None
+    base = getattr(what, "type", None)
+    ext = _active_extension(what)
+    if ext is not None:
+        got = _effective(ext)
+        if got is not None:
+            return got
+    return contracts.BASE.get(base)
+
+
+def _active_extension(appliance):
+    """The extension ``appliance``'s active binding follows, resolved through that binding's install (see
+    :func:`admitted_extension`), or None (no binding, a base type, or nothing admitted and approved)."""
     from .models import Binding
 
     pk = getattr(appliance, "pk", None)
     base = getattr(appliance, "type", None)
     if pk is None:
-        return base
-    got = (Binding.objects.filter(appliance_id=pk).order_by("-since", "-pk")
-           .values_list("contract", flat=True).first())
-    if got and contracts.is_extension_id(got) and allowed(got, base):
-        return got
-    return base
+        return None
+    b = Binding.objects.filter(appliance_id=pk, until__isnull=True).select_related("install").first()
+    if b is None or not contracts.is_extension_id(b.contract):
+        return None
+    ext = admitted_extension(b.install, b.contract)
+    return ext if ext is not None and ext.extends == base else None
 
 
-def allowed(contract_id, base_type):
-    """Whether an appliance of ``base_type`` may follow ``contract_id`` (itself, or a stored extension of
-    it)."""
+def contract_id_of(appliance):
+    """The contract an appliance follows now: its active binding's extension when that is admitted and
+    approved (:func:`get`), else its base type."""
+    ext = _active_extension(appliance)
+    return ext.id if ext is not None else getattr(appliance, "type", None)
+
+
+def allowed(contract_id, base_type, install):
+    """Whether an appliance of ``base_type`` read by ``install`` may follow ``contract_id``: the base type
+    itself, or an extension of it that ``install``'s admitted image declares and that is approved."""
     if contract_id == base_type:
         return base_type in contracts.BASE
-    ext = stored(contract_id)
+    ext = admitted_extension(install, contract_id)
     return ext is not None and ext.extends == base_type
 
 
@@ -174,6 +259,89 @@ def _image_key(image):
     return image.rpartition("@")[2] if "@" in image else image
 
 
+# -- what needs an admin -------------------------------------------------------------------------------
+
+def looser_rate(old, new):
+    """Whether rate ``new`` may allow more than ``old`` over some rolling window (None = no limit).
+
+    A limit ``n/w`` lets at most ``n·⌈T/w⌉`` through in any span of length ``T``. So ``new`` is no looser
+    than ``old`` exactly when ``n_new·⌈w_old/w_new⌉ <= n_old`` (``w_new < w_old``), or ``n_new <= n_old``
+    (``w_new >= w_old``). Comparing per-second rates isn't enough: 60/h has the per-second rate of 1/min
+    but lets all 60 through in one minute. Anything unparseable counts as looser."""
+    if old is None:
+        return False
+    if new is None:
+        return True
+    try:
+        n_old, w_old = contracts.parse_rate(old)
+        n_new, w_new = contracts.parse_rate(new)
+    except ValueError:
+        return True
+    if w_new >= w_old:
+        return n_new > n_old
+    return n_new * -(-w_old // w_new) > n_old
+
+
+def _numeric(c):
+    return c.type in ("int", "num")
+
+
+def narrowed(old, new):
+    """Controls of ``old`` whose numeric range ``new`` narrows (same type and step)."""
+    out = []
+    for name, c in old.controls.items():
+        n = new.controls.get(name)
+        if n is not None and _numeric(c) and n.type == c.type and n.step == c.step \
+                and (n.min > c.min or n.max < c.max):
+            out.append(name)
+    return out
+
+
+def additive(old, new):
+    """The SDK's ``is_additive``, except that a narrowed numeric control range isn't refused (it goes to an
+    admin like a widening: :func:`authority_changes`). Everything else non-additive still needs a new id."""
+    if contracts.is_additive(old, new):
+        return True
+    names = narrowed(old, new)
+    if not names:
+        return False
+    raw = new.to_dict()
+    for name in names:
+        c, d = old.controls[name], raw["controls"][name]
+        d["min"], d["max"] = min(d["min"], c.min), max(d["max"], c.max)
+    try:
+        widened = contracts.Contract.from_dict(raw)
+    except (TypeError, ValueError):
+        return False
+    return contracts.is_additive(old, widened)
+
+
+def authority_changes(old, new):
+    """What in ``new`` needs an admin, relative to ``old`` (None: a first declaration). The SDK's list, with
+    every rate compared by :func:`looser_rate` (class quotas, control caps and the appliance cap) and a
+    narrowed numeric range added."""
+    out = list(contracts.authority_changes(old, new))
+    if old is None:
+        return out
+
+    def add(text):
+        if text not in out:
+            out.append(text)
+
+    if looser_rate(old.rate.get("appliance_cap"), new.rate.get("appliance_cap")):
+        add("appliance cap loosened")
+    for name, n in new.controls.items():
+        c = old.controls.get(name)
+        if c is None:
+            continue
+        for k in (*contracts.PRINCIPAL_CLASSES, "cap"):
+            if looser_rate(c.rate.get(k), n.rate.get(k)):
+                add(f"{name}: rate {k} loosened")
+    for name in narrowed(old, new):
+        add(f"{name}: range narrowed")
+    return out
+
+
 # -- admission -----------------------------------------------------------------------------------------
 
 @dataclass
@@ -199,13 +367,12 @@ def admission(app_id, image, manifest, publisher=""):
         if ContractApproval.objects.filter(image_digest=key, schema_digest=d.digest).exists():
             continue
         old = stored(d.contract.id)
-        if old is not None and not contracts.is_additive(old, d.contract):
+        if old is not None and not additive(old, d.contract):
             if not _approved_any(d.contract.id, d.digest):
                 return Verdict(False, f"{d.contract.id}: not an additive change of the one in use "
                                       "(a new major id is needed)")
         prior = old if old is not None else _last_approved(d.contract.id)
-        changes = contracts.authority_changes(prior, d.contract) if prior is not None \
-            else contracts.authority_changes(None, d.contract)
+        changes = authority_changes(prior, d.contract)
         if changes:
             review.append((d.contract.id, changes))
     if review:
@@ -253,7 +420,7 @@ def approve(app_id, image, manifest, by, publisher=""):
     with transaction.atomic():
         for d in items:
             old = stored(d.contract.id)
-            if old is not None and not contracts.is_additive(old, d.contract) \
+            if old is not None and not additive(old, d.contract) \
                     and not _approved_any(d.contract.id, d.digest):
                 raise RegistryError(f"{d.contract.id}: not an additive change of the one in use")
             _approve_pair(app_id, image, d, by)
