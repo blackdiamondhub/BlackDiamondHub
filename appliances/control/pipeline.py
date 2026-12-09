@@ -127,6 +127,16 @@ def unrecorded(reason, now=None):
     return _Reused(reason, now or timezone.now())
 
 
+def caller_digest(uid, cls, vid):
+    """M8 §2.3.1: whose a request id's receipt is, SHA-256 of ``(uid, cls, vid)``. Only the same caller is
+    replayed its recorded result."""
+    import hashlib
+    import json
+
+    raw = json.dumps([uid, cls, vid or ""], separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
 class Restart(Exception):
     """Raised by a gate inside the accept transaction: roll it back and run it once more."""
 
@@ -138,8 +148,10 @@ def accept(appliance, control, value, *, user=None, principal_class=ADMIN, via="
     (scope, request_id) with the same payload returns the first command, never a second.
 
     ``gate`` (the broker's ``appliances.command``, plan §5): an object whose ``before(appliance)`` takes
-    the locks that come before the appliance's, ``check(appliance, value, now)`` verifies and spends the
-    ticket after the replay lookup (a reason it returns is refused and not recorded), ``fields()`` adds
+    the locks that come before the appliance's, ``credential(appliance, now)`` checks the ticket and its session before
+    the request id is looked up, ``caller_id()`` names who a receipt belongs to (only that caller is replayed
+    it, M8 §2.3.1), ``check(appliance, value, now)`` verifies and spends the ticket after the replay lookup
+    (a reason either returns is refused and not recorded), ``fields()`` adds
     to the command and ``recorded(appliance)`` lists refusals that are recorded. It may raise
     :class:`Restart` once."""
     contract = contract_of(appliance)
@@ -227,11 +239,23 @@ def _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadli
             # Nothing to observe: it ends once the sweep has resolved its attempt (§13.2).
             within = PREFLIGHT_TIMEOUT + SWEEP_MARGIN
     now = now or timezone.now()
+    caller = ""
+    if gate is not None:
+        # M8 §2.3.1 step 1: the credential (the ticket, its binding and its session's vid) before ANY lookup
+        # of the request id, so a call that can't prove its session never learns another's receipt.
+        bad = gate.credential(appliance, now)
+        if bad:
+            return unrecorded(bad, now)
+        caller = gate.caller_id()
     if scope and request_id:
         req = CommandRequest.objects.filter(scope=scope, request_id=request_id).select_related("command").first()
         if req is not None and req.expires > now:
             if req.payload_digest != digest:
                 return _Reused()
+            if gate is not None and (not req.caller or req.caller != caller):
+                # §2.3.1: another caller (another session of the same install, same user and role included),
+                # or a row from before callers were stored: request_id_reused, never the prior result.
+                return _Reused(now=now)
             # The recorded outcome, accepted or refused, marked as the replay of this request id: the SDK
             # client settles a retry after a maybe-sent attempt only on this marker (0.66 client.command).
             cmd = req.command
@@ -298,7 +322,7 @@ def _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadli
     if scope and request_id:
         # Refused commands are recorded too, so a retry gets the original refusal back, not a fresh check.
         CommandRequest.objects.create(scope=scope, request_id=request_id, payload_digest=digest, command=cmd,
-                                      expires=now + REQUEST_FOR)
+                                      caller=caller, expires=now + REQUEST_FOR)
     if cmd.state == ACCEPTED:
         if cmd.kind == "state":
             Intent.objects.filter(appliance_id=appliance.pk, control=control, ended_at__isnull=True).update(

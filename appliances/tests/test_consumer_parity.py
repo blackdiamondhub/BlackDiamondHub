@@ -236,3 +236,59 @@ class VidOrderTests(ConsumerBase):
                         fake.ticket(key, "mode", "eco", request_id=rid + "v"))})
                     self.assertEqual((res["state"], res["reason"]), (REFUSED, "not_granted"))
                     self.assertEqual((theirs["state"], theirs["reason"]), (REFUSED, "not_granted"))
+
+
+class ReplayCallerParityTests(ConsumerBase):
+    """Review r1 H (M8 §2.3.1), in both: with a receipt for r1, the first session's ticket sent with no vid
+    or another session's is bad_ticket, another session's own valid ticket is request_id_reused, and only
+    the first session's retry is replayed. Never another session's command id."""
+
+    @staticmethod
+    def script(op, ticket, vid_of, mine, theirs):
+        base = {"key": "heater", "control": "mode", "value": "eco", "request_id": "r1"}
+        first = ticket(mine)
+        out = [op("command", {**base, "ticket": first, "vid": vid_of(mine)}),
+               op("command", {**base, "ticket": first}),
+               op("command", {**base, "ticket": first, "vid": vid_of(theirs)}),
+               op("command", {**base, "ticket": ticket(theirs), "vid": vid_of(theirs)}),
+               op("command", {**base, "ticket": first, "vid": vid_of(mine)})]
+        return out
+
+    @staticmethod
+    def shape(steps):
+        return [(s["state"], s.get("reason"), s.get("replayed", False), bool(s.get("command_id"))) for s in steps]
+
+    def test_only_the_same_session_gets_the_replay_in_both(self):
+        from broker import visitor
+
+        from .test_consumer import session_for
+
+        fake = FakeAppliances("dash", grants=[CONTROL, READ], auto_dispatch=False)
+        fake.add("heater", "water_heater/1", values={"mode_setting": "eco"}, connector="rheem_hpwh")
+        theirs = self.script(fake.consumer, lambda s: str(fake.ticket("heater", "mode", "eco", request_id="r1",
+                                                                       session=s)),
+                             fake.vid, "s1", "s2")
+        other = session_for(self.admin)
+        ours = self.script(lambda op, p: self.raw(p), lambda sk: self.mint("mode", "eco", "r1", sk=sk),
+                           visitor.vid, self.sk, other)
+        expect = [(ACCEPTED, None, False, True), (REFUSED, "bad_ticket", False, False),
+                  (REFUSED, "bad_ticket", False, False), (REFUSED, "request_id_reused", False, False),
+                  (ACCEPTED, None, True, True)]
+        self.assertEqual(self.shape(ours), expect)
+        self.assertEqual(self.shape(theirs), expect)
+        for steps in (ours, theirs):
+            self.assertEqual(steps[4]["command_id"], steps[0]["command_id"])
+            for s in steps[1:4]:
+                self.assertNotIn(steps[0]["command_id"], json.dumps(s))
+
+    def raw(self, payload):
+        import json as _json
+
+        from broker.tests.base import auth
+
+        reset_broker()  # the broker's per-install rate limit, not under test here
+        resp = self.client.post("/_broker/rpc/appliances.command", _json.dumps(payload),
+                                content_type="application/json", SERVER_PORT="8099",
+                                HTTP_AUTHORIZATION=auth(self.app))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()["result"]

@@ -501,6 +501,12 @@ class _DropBeforeLock:
     def before(self, appliance):
         ContractApproval.objects.all().delete()
 
+    def credential(self, appliance, now):
+        return ""
+
+    def caller_id(self):
+        return "test"
+
     def check(self, appliance, value, now):
         return ""
 
