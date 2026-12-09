@@ -145,7 +145,7 @@ class EndToEndTests(SeamBase):
             def execute(self, cmd):
                 vendor.write(cmd.value)
                 ap.report(cmd.key, {"online": True, "last_fed_at": time.time(), "last_fed_portions": 1},
-                          command=cmd)
+                          command=cmd, sampled_at=time.time())
                 return ap.Accepted()
 
         self.seam.loop.connector = NoPreflight()
@@ -230,7 +230,8 @@ class PermitBoundaryTests(SeamBase):
         wider = Extension(EXT_ID, "PetKit feeder", extends=FEEDER, owner="petkit", minor=2,
                           sensors=dict(GUEST_LIGHT.sensors),
                           controls={"petkit_light": LIGHT,
-                                    "petkit_reset": ControlDef(type="bool", kind="action", label="Reset")})
+                                    "petkit_reset": ControlDef(type="bool", kind="action", label="Reset",
+                                                               observe=None)})
 
         def widen():
             m = feeder_manifest(extensions=[ext(wider)])
@@ -251,7 +252,8 @@ class PermitBoundaryTests(SeamBase):
         wider = Extension(EXT_ID, "PetKit feeder", extends=FEEDER, owner="petkit", minor=2,
                           sensors=dict(GUEST_LIGHT.sensors),
                           controls={"petkit_light": LIGHT,
-                                    "petkit_reset": ControlDef(type="bool", kind="action", label="Reset")})
+                                    "petkit_reset": ControlDef(type="bool", kind="action", label="Reset",
+                                                               observe=None)})
 
         def widen():
             m = feeder_manifest(extensions=[ext(wider)])
@@ -565,7 +567,8 @@ class EvidenceTests(SeamBase):
             return refused
         vendor.write(cmd.value)
         ap.report(cmd.key, {"online": True, "last_fed_at": time.time(), "last_fed_portions": cmd.value},
-                  observed_at=observed, command=cmd)
+                  observed_at=observed, command=cmd,
+                  sampled_at=time.time() if observed is None else observed)
         return None
 
     def test_a_lost_ack_with_evidence_is_fed(self):
@@ -595,7 +598,7 @@ class EvidenceTests(SeamBase):
         settled = Command.objects.get(pk=cmd.pk).settled_at
         with ap.execute_scope(self.late):
             ap.report(self.late.key, {"online": True, "last_fed_at": time.time(), "last_fed_portions": 1},
-                      command=self.late)
+                      command=self.late, sampled_at=time.time())
         c = Command.objects.get(pk=cmd.pk)
         self.assertEqual((c.state, c.settled_at), (common.TIMED_OUT, settled))
         self.assertEqual(AttemptEvidence.objects.filter(command_id=cmd.pk).count(), 1)  # kept as data only
@@ -625,7 +628,8 @@ class EvidenceTests(SeamBase):
                 return refused
             vendor.write(cmd.value)
             # The next poll sees a feed of the same amount in the window, but nothing binds it to us.
-            ap.report(cmd.key, {"online": True, "last_fed_at": time.time(), "last_fed_portions": cmd.value})
+            ap.report(cmd.key, {"online": True, "last_fed_at": time.time(), "last_fed_portions": cmd.value},
+                      sampled_at=time.time())
             return ap.Accepted()
 
         self.connector(unbound)
@@ -665,7 +669,7 @@ class EvidenceTests(SeamBase):
                     go.wait()
                     with ap.execute_scope(env):
                         ap.report(env.key, {"online": True, "last_fed_at": time.time(), "last_fed_portions": 1},
-                                  command=env)
+                                  command=env, sampled_at=time.time())
                 except Exception:  # noqa: BLE001 - refused: the binding ended first
                     pass
                 finally:

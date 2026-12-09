@@ -36,7 +36,7 @@ SENSORS_ONLY = Extension(EXT_ID, "PetKit feeder", extends=FEEDER, owner="petkit"
                          sensors={"petkit_desiccant_days": SensorDef(NUM)})
 WITH_CONTROL = Extension(EXT_ID, "PetKit feeder", extends=FEEDER, owner="petkit", minor=1,
                          sensors={"petkit_desiccant_days": SensorDef(NUM)},
-                         controls={"petkit_light": ControlDef(type="bool", kind="state", label="Light")})
+                         controls={"petkit_light": ControlDef(type="bool", kind="state", label="Light", observe=None)})
 
 
 def ext(c, digest=None):
@@ -125,7 +125,7 @@ class AdmissionTests(TestCase):
         wider = Extension(EXT_ID, "PetKit feeder", extends=FEEDER, owner="petkit", minor=2,
                           sensors=dict(WITH_CONTROL.sensors),
                           controls={**WITH_CONTROL.controls,
-                                    "petkit_fan": ControlDef(type="bool", kind="state", label="Fan")})
+                                    "petkit_fan": ControlDef(type="bool", kind="state", label="Fan", observe=None)})
         self.assertFalse(registry.admission("petkit", DIGEST_C, feeder_manifest(extensions=[wider])).ok)
 
     def test_a_sensor_addition_is_automatic_and_a_guest_widening_waits(self):
@@ -139,7 +139,8 @@ class AdmissionTests(TestCase):
         wider = Extension(EXT_ID, "PetKit feeder", extends=FEEDER, owner="petkit", minor=2,
                           sensors=dict(WITH_CONTROL.sensors),
                           controls={**WITH_CONTROL.controls,
-                                    "petkit_light": ControlDef(type="bool", kind="state", label="Light", guest=True)})
+                                    "petkit_light": ControlDef(type="bool", kind="state", label="Light", guest=True,
+                                                               observe=None)})
         v = registry.admission("petkit", DIGEST_C, feeder_manifest(extensions=[wider]))
         self.assertEqual(v.review, [(EXT_ID, ["petkit_light: guests allowed"])])
 

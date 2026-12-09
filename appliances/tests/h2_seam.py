@@ -66,6 +66,8 @@ class Broker:
         return self.rpc("appliances.describe", payload)
 
     def preflight(self, app_id, payload, timeout):
+        # The SDK (0.67) declares its own level; None strips it, as a 0.66 connector sends none.
+        payload = {k: v for k, v in payload.items() if k != "execute_results"}
         if self.execute_results is not None:
             payload = {**payload, "execute_results": self.execute_results}
         return self.rpc("appliances.preflight", payload)
@@ -129,7 +131,7 @@ class PetKit:
             raise ConnectionError("the connector died after the write")
         if self.evidence:
             ap.report(cmd.key, {"online": True, "last_fed_at": time.time(), "last_fed_portions": cmd.value},
-                      command=cmd)
+                      command=cmd, sampled_at=time.time())
         return ap.Accepted()
 
 

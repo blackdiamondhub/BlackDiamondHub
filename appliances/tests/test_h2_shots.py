@@ -283,7 +283,7 @@ class H2Shots(SeleniumTestCase):
                         controls={"petkit_light": checked})
         new = Extension(EXT_ID, "PetKit feeder", extends=FEEDER, owner="petkit", minor=1, sensors=sensors,
                         controls={"petkit_light": app_only,
-                                  "petkit_extra": ControlDef(type="bool", kind="action", label="Extra")})
+                                  "petkit_extra": ControlDef(type="bool", kind="action", label="Extra", observe=None)})
         m_a = m(old)
         supervisor_runs_admitted(self, answer_mapping=False)
         registry.record("petkit", DIGEST_A, m_a)

@@ -40,13 +40,13 @@ FIELDS = {"petkit_x": {"type": "int", "min": 0, "max": 5}}
 
 def ctl_light(**kw):
     d = {"type": "bool", "kind": "state", "label": "Light", "confirm": "screen", "alert_external": True,
-         "rate": {"guest": "1/min", "cap": "2/min", "min_interval_s": 60}}
+         "rate": {"guest": "1/min", "cap": "2/min", "min_interval_s": 60}, "observe": None}
     d.update(kw)
     return ControlDef.from_dict(d)
 
 
 def ctl(**kw):
-    return ControlDef.from_dict(kw)
+    return ControlDef.from_dict({"observe": None, **kw})
 
 
 def old_controls():

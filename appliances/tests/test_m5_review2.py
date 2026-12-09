@@ -33,7 +33,7 @@ from .test_m5_registry import DIGEST_A, DIGEST_B, DIGEST_C, EXT_ID, FEEDER, WITH
 
 DAILY = Extension(EXT_ID, "PetKit feeder", extends=FEEDER, owner="petkit", rate={"appliance_cap": "1/d"},
                   sensors={"petkit_desiccant_days": SensorDef(NUM)},
-                  controls={"petkit_light": ControlDef(type="bool", kind="state", label="Light")})
+                  controls={"petkit_light": ControlDef(type="bool", kind="state", label="Light", observe=None)})
 
 
 def variant(minor=2, rate_=None, controls=None, sensors=None):
@@ -75,7 +75,7 @@ class EffectiveChangesTests(SimpleTestCase):
         now = registry._effective(DAILY)
         self.assertEqual(registry.effective_changes(now, registry._effective(variant())), [])
         tighter = variant(rate_={"appliance_cap": "1/d"}, controls={
-            "petkit_light": ControlDef(type="bool", kind="state", label="Light", rate={"cap": "2/h"})})
+            "petkit_light": ControlDef(type="bool", kind="state", label="Light", rate={"cap": "2/h"}, observe=None)})
         self.assertEqual(registry.effective_changes(now, registry._effective(tighter)), [])
 
     def test_no_contract_after_is_a_change(self):
@@ -231,7 +231,7 @@ class BoundAuthorityTests(_Bound):
 
     def test_negative_control_a_tighter_rebuild_is_automatic(self):
         tighter = variant(rate_={"appliance_cap": "1/d"}, controls={
-            "petkit_light": ControlDef(type="bool", kind="state", label="Light", rate={"cap": "2/h"})},
+            "petkit_light": ControlDef(type="bool", kind="state", label="Light", rate={"cap": "2/h"}, observe=None)},
             sensors={"petkit_desiccant_days": SensorDef(NUM), "petkit_bowl_g": SensorDef(NUM)})
         m = feeder_manifest(extensions=[tighter])
         self.assertEqual(registry.bound_changes("petkit", registry.declared("petkit", m))[0].changes, [])
