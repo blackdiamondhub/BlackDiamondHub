@@ -139,7 +139,7 @@ class SettleBase(SeamBase):
                         return refused
                 vendor.write(cmd.value)
                 if report is not None:
-                    ap.report(cmd.key, dict(report), command=cmd)
+                    ap.report(cmd.key, dict(report), command=cmd, sampled_at=time.time())
                 return answer if answer is not None else ap.Accepted()
 
         self.seam.loop.connector = Conn()
@@ -308,7 +308,7 @@ class ClassATests(SettleBase):
             def execute(self, cmd):
                 ap.preflight(cmd)
                 vendor.write(cmd.value)
-                ap.report(cmd.key, {"petkit_light": True}, command=cmd)
+                ap.report(cmd.key, {"petkit_light": True}, command=cmd, sampled_at=time.time())
                 raise ConnectionError("died")
 
         self.seam.loop.connector = Crash()
@@ -330,7 +330,7 @@ class ClassATests(SettleBase):
                     return refused
                 vendor.write(cmd.value)
                 with mock.patch.object(bindings, "auth_ok", return_value=False):
-                    ap.report(cmd.key, {"petkit_light": True}, command=cmd)
+                    ap.report(cmd.key, {"petkit_light": True}, command=cmd, sampled_at=time.time())
                 return ap.Accepted()
 
         self.seam.loop.connector = Retired()

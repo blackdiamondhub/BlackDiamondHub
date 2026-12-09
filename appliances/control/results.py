@@ -129,6 +129,7 @@ REASON_WORDS = {
     "cap_reached": "Limit reached for now.",
     "control_not_approved": "An admin hasn't allowed this control yet.",
     "writes_disabled": "Control is off for this hub.",
+    "paused": "Control is paused for now. Try again later.",  # P1: PAUSED_GUEST, the guest-safe default
     "local_override": "Someone changed it at the {device}.",
     "request_id_reused": "A different change was already sent.",
     "authority_changed": "Who can change it was updated just now.",

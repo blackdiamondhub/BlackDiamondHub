@@ -50,7 +50,7 @@ def feeder_ext(minor=1, rate_=None, controls=None, sensors=None):
 
 
 def volume(lo, hi, **kw):
-    return {"petkit_volume": ControlDef(type="int", kind="state", label="Volume", min=lo, max=hi, **kw)}
+    return {"petkit_volume": ControlDef(type="int", kind="state", label="Volume", min=lo, max=hi, **kw, observe=None)}
 
 
 # -- HIGH 1: rolling-window rates ------------------------------------------------------------------------
@@ -94,7 +94,7 @@ class LooserRateTests(SimpleTestCase):
     def test_each_rate_kind_is_checked(self):
         base_ctl = {"petkit_volume": ControlDef(type="int", kind="state", label="Volume", min=0, max=10,
                                                 rate={"admin": "1/min", "guest": "1/min", "hub": "1/min",
-                                                      "cap": "1/min"})}
+                                                      "cap": "1/min"}, observe=None)}
         old = feeder_ext(controls=base_ctl, rate_={"appliance_cap": "1/min"})
         for where in ("admin", "guest", "hub", "cap"):
             change = f"rate {where}"
@@ -102,7 +102,7 @@ class LooserRateTests(SimpleTestCase):
                 ctl = dict(base_ctl["petkit_volume"].rate, **{where: "60/h"})
                 new = feeder_ext(minor=2, rate_={"appliance_cap": "1/min"},
                                  controls={"petkit_volume": ControlDef(type="int", kind="state", label="Volume",
-                                                                       min=0, max=10, rate=ctl)})
+                                                                       min=0, max=10, rate=ctl, observe=None)})
                 self.assertIn(f"petkit_volume: {change} loosened", registry.authority_changes(old, new))
         new = feeder_ext(minor=2, rate_={"appliance_cap": "60/h"}, controls=base_ctl)
         self.assertIn("appliance cap loosened", registry.authority_changes(old, new))
@@ -202,7 +202,8 @@ class NarrowingTests(TestCase):
         old = feeder_ext(controls=volume(0, 10))
         for new in (feeder_ext(minor=2, controls=volume(0, 10, step=2)),
                     feeder_ext(minor=2, controls={"petkit_volume": ControlDef(type="num", kind="state",
-                                                                              label="Volume", min=0, max=10)}),
+                                                                              label="Volume", min=0, max=10,
+                                                                              observe=None)}),
                     feeder_ext(minor=2, controls={})):
             with self.subTest(new=new.controls):
                 self.assertFalse(registry.additive(old, new))

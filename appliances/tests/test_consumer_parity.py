@@ -24,6 +24,16 @@ DEFERRED = ("descriptor", "preflight", "reconcile")
 AS_HEATER = {True: "eco", False: "electric"}
 
 
+def fake_op(fake):
+    """The fake's consumer as an SDK 0.67 app calls it: a command carries its ticket's session vid (M8 H1),
+    as the hub side's ``with_vid`` does, so the parity is of the same request."""
+    def op(name, payload):
+        if name == "command" and isinstance(payload.get("ticket"), str) and "vid" not in payload:
+            payload = {**payload, "vid": fake.ticket_vid(payload["ticket"])}
+        return fake.consumer(name, payload)
+    return op
+
+
 def fresh(test):
     Command.objects.all().delete()
     CommandRequest.objects.all().delete()
@@ -121,7 +131,7 @@ class ScenarioTests(ConsumerBase):
 
     def test_the_same_script_gives_the_same_answers(self):
         fake = self.fake()
-        theirs = self.script(fake.consumer, lambda v, r: fake.ticket("heater", "mode", v, request_id=r))
+        theirs = self.script(fake_op(fake), lambda v, r: fake.ticket("heater", "mode", v, request_id=r))
         ours = self.script(lambda op, p: self.ok(op, p),
                            lambda v, r: self.mint("mode", v, r))
         self.assertEqual(self.shape(ours), self.shape(theirs))
@@ -142,9 +152,9 @@ class KnownDifferenceTests(ConsumerBase):
         self.assertTrue(res["command_id"])
         fake = FakeAppliances("dash", grants=[READ], auto_dispatch=False)
         fake.add("heater", "water_heater/1")
-        theirs = fake.consumer("command", {"key": "heater", "control": "mode", "value": "eco", "request_id": "r1",
+        theirs = fake_op(fake)("command", {"key": "heater", "control": "mode", "value": "eco", "request_id": "r1",
                                            "ticket": fake.ticket("heater", "mode", "eco", request_id="r1")})
-        self.assertEqual((theirs["state"], theirs["command_id"]), (REFUSED, None))
+        self.assertEqual((theirs["state"], theirs["reason"], theirs["command_id"]), (REFUSED, "not_granted", None))
 
     def test_2_the_hub_scopes_request_ids_by_install_the_fake_by_app(self):
         first = self.command()
@@ -185,7 +195,44 @@ class KnownDifferenceTests(ConsumerBase):
                                                                                    install=reader))
         fake = FakeAppliances("reader", grants=[READ], auto_dispatch=False)
         fake.add("heater", "water_heater/1")
-        theirs = fake.consumer("command", {"key": "heater", "control": "mode", "value": "turbo", "request_id": "rv",
+        theirs = fake_op(fake)("command", {"key": "heater", "control": "mode", "value": "turbo", "request_id": "rv",
                                            "ticket": fake.ticket("heater", "mode", "turbo", request_id="rv")})
         self.assertEqual((res["state"], res["reason"]), (theirs["state"], theirs["reason"]))
         self.assertEqual(theirs["reason"], "not_granted")
+
+
+class VidOrderTests(ConsumerBase):
+    """M8 ruling: the vid is checked before any grant, at the hub and in the fake alike. A ticket without its
+    session's vid is bad_ticket on an install with no control grant, and for an appliance that isn't there,
+    so an unbound ticket never shows whether a grant (or the appliance) exists."""
+
+    def test_no_vid_is_bad_ticket_before_the_grant_in_both(self):
+        from broker import visitor
+
+        reader = consumer_install("reader", perms=(READ, HISTORY))
+        fake = FakeAppliances("reader", grants=[READ], auto_dispatch=False)
+        fake.add("heater", "water_heater/1")
+        sends = {"no vid": (None, None), "another session's vid": (visitor.vid("someone-else"), fake.vid("s2"))}
+        for key in ("heater", "ghost"):
+            for name, (hub_vid, fake_vid) in sends.items():
+                with self.subTest(key=key, vid=name):
+                    fresh(self)
+                    rid = f"o-{key}"
+                    res = self.command("mode", "eco", rid, key=key, install=reader, vid=hub_vid,
+                                       ticket=self.mint("mode", "eco", rid, key=key, install=reader))
+                    base = {"key": key, "control": "mode", "value": "eco"}
+                    payload = {**base, "request_id": rid,
+                               "ticket": str(fake.ticket(key, "mode", "eco", request_id=rid))}
+                    if fake_vid is not None:
+                        payload["vid"] = fake_vid
+                    theirs = fake.consumer("command", payload)
+                    self.assertEqual((res["state"], res["reason"]), (REFUSED, "bad_ticket"))
+                    self.assertEqual((theirs["state"], theirs["reason"]), (REFUSED, "bad_ticket"))
+                    self.assertFalse(TicketUse.objects.exists())
+                    # Positive control: with its vid the same request reaches the grant, in both.
+                    res = self.command("mode", "eco", rid + "v", key=key, install=reader,
+                                       ticket=self.mint("mode", "eco", rid + "v", key=key, install=reader))
+                    theirs = fake_op(fake)("command", {**base, "request_id": rid + "v", "ticket": str(
+                        fake.ticket(key, "mode", "eco", request_id=rid + "v"))})
+                    self.assertEqual((res["state"], res["reason"]), (REFUSED, "not_granted"))
+                    self.assertEqual((theirs["state"], theirs["reason"]), (REFUSED, "not_granted"))

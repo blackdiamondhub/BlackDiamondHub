@@ -195,7 +195,8 @@ class RedeemTests(S14Base):
         wider = Extension(EXT_ID, "PetKit feeder", extends=FEEDER, owner="petkit", minor=2,
                           sensors=dict(GUEST_LIGHT.sensors),
                           controls={"petkit_light": LIGHT,
-                                    "petkit_reset": ControlDef(type="bool", kind="action", label="Reset")})
+                                    "petkit_reset": ControlDef(type="bool", kind="action", label="Reset",
+                                                               observe=None)})
         real = confirm._contract
         landed = []
 
