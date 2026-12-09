@@ -42,6 +42,7 @@ class PhraseTests(SimpleTestCase):
             "pet_feeder/1": ("a pet feeder", "2 pet feeders", "5 pet feeders"),
             "water_heater/1": ("a water heater", "2 water heaters", "5 water heaters"),
             "heat_pump/1": ("a heat pump", "2 heat pumps", "5 heat pumps"),
+            "generator/1": ("a generator", "2 generators", "5 generators"),
         }
         self.assertEqual(set(ac.BASE) - set(want), set(), "a new base type needs its noun phrase")
         for t, (one, two, five) in want.items():

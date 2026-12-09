@@ -19,6 +19,7 @@ _NOUNS = {
     "pet_feeder/1": ("a pet feeder", "pet feeders"),
     "water_heater/1": ("a water heater", "water heaters"),
     "heat_pump/1": ("a heat pump", "heat pumps"),
+    "generator/1": ("a generator", "generators"),
 }
 _LIGHTS = "lights"
 _OTHER = ("an appliance", "appliances")
