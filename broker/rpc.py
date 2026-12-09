@@ -7,7 +7,9 @@ in-process SDK functions. Ops raise :class:`OpError` to refuse.
 import base64
 import binascii
 import re
+import time
 from datetime import datetime
+from datetime import timezone as dt_timezone
 
 from bdh_sdk import events as bus
 from bdh_sdk.plugins import stay_is_admin
@@ -332,13 +334,13 @@ def _appliance(install, grants, payload):
     return appliance, held
 
 
-def _apply(install, appliance, ticket, decoded, source):
+def _apply(install, appliance, ticket, decoded, source, evidence=None):
     from appliances import apply
 
     try:
         # The token this request was signed with, re-checked under the binding's lock at the commit: a
         # token retired (or rotated away) while the request was in flight writes nothing.
-        apply.apply(appliance, decoded, source=source, ticket=ticket, auth=install.auth)
+        apply.apply(appliance, decoded, source=source, ticket=ticket, auth=install.auth, evidence=evidence)
     except apply.Stale:
         raise OpError("not_found", f"no appliance {appliance.key!r} for this app") from None
 
@@ -353,6 +355,29 @@ def _observed_at(payload):
         return ap._time("observed_at", value)
     except ValueError as exc:
         raise invalid(str(exc)) from None
+
+
+def _sample_time(payload):
+    """§13.3: when this report's values were sampled. A 0.67 envelope declares ``report_sample_time`` and
+    carries ``sampled_at`` (the vendor read time); without it the report is no evidence (None). An older
+    connector's report has no sample time: it counts from the hub's receipt time, or from its own
+    ``observed_at`` when that is earlier. ``observed_at`` may be when a cached value was packaged, so it is
+    never a reason to count a report as later than it arrived, but a value it says is older than the permit
+    can't be the write's."""
+    from bdh_sdk import appliances as ap
+
+    if payload.get("report_sample_time"):
+        value = payload.get("sampled_at")
+        if value is None:
+            return None
+        try:
+            ts = ap._time("sampled_at", value)
+        except ValueError as exc:
+            raise invalid(str(exc)) from None
+        return datetime.fromtimestamp(ts, tz=dt_timezone.utc)
+    received = time.time()
+    claimed = _observed_at(payload)
+    return datetime.fromtimestamp(received if claimed is None else min(received, claimed), tz=dt_timezone.utc)
 
 
 def appliances_report(install, grants, payload):
@@ -377,7 +402,16 @@ def appliances_report(install, grants, payload):
             ap.check_source(source)  # a vendor connection the connector holds itself (design §5.2)
         except ValueError as exc:
             raise invalid(str(exc)) from None
-    _apply(install, appliance, ticket, ap.Decoded(values=values, observed_at=observed_at), source)
+    # S16.3 / §13.3: a report may be evidence for an open execute command (one it names, or a class-A
+    # command whose frozen sensor it carries). Stored and reconciled in the same transaction and under the
+    # same lock and token re-check as its values; anything not eligible is ordinary data only.
+    from appliances.control import execute_path
+
+    at = _sample_time(payload)
+
+    def evidence(locked, held):
+        execute_path.store_evidence(locked, held, install, payload, values, at)
+    _apply(install, appliance, ticket, ap.Decoded(values=values, observed_at=observed_at), source, evidence)
     return {"accepted": True}
 
 

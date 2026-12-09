@@ -43,7 +43,7 @@ class RowTests(TestCase):
         self.assertEqual(APPLIANCE_ROWS["read"][:2], ("fa-plug", "See appliances"))
         self.assertEqual(APPLIANCE_ROWS["history"][:2], ("fa-chart-line", "See appliance history"))
         self.assertEqual(APPLIANCE_ROWS["control"], (
-            "fa-sliders", "Control appliances", "Each appliance also needs Allow control in Settings → Connectors."))
+            "fa-sliders", "Control appliances", "Each appliance also needs Allow control in Settings → Connectors."))
 
     def test_control_lists_the_controls_by_label(self):
         labels = [(c.label or n.replace("_", " ")).lower() for n, c in self.heater.controls.items()]
@@ -70,7 +70,7 @@ class RowTests(TestCase):
         self.assertEqual((rows[0]["icon"], rows[0]["title"], rows[0]["detail"], rows[0]["info"]),
                          (OWN_APPLIANCES["icon"], "Its own appliances",
                           "Reads and changes the appliances it connects. "
-                          "Changes need Allow control in Settings → Connectors.", True))
+                          "Changes need Allow control in Settings → Connectors.", True))
 
     def test_the_one_line_summary(self):
         self.assertEqual(_short(["appliances.report", "appliances.register"]), "Its own appliances")
@@ -174,7 +174,7 @@ class ThirdPartyMarkerTests(TestCase):
 
         (row,) = _perm_rows([CONTROL], {}, third_party=True)
         html = render_to_string("hub_settings/_perm_read.html", {"p": row})
-        self.assertRegex(html, r'Allow control in Settings → Connectors\.</small><small class="ap-3p">'
+        self.assertRegex(html, r'Allow control in Settings → Connectors\.</small><small class="ap-3p">'
                                r'<i class="fa-solid fa-circle-info" aria-hidden="true"></i>'
                                r"<span>Third-party app, not one of the hub&#x27;s own\.</span></small>$")
         (first,) = _perm_rows([CONTROL], {})

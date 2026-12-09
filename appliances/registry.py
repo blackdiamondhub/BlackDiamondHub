@@ -154,7 +154,32 @@ def last_admitted(install, contract_id):
     return None
 
 
-def _owner_install(contract_id):
+def admitted_drop(install, contract_id):
+    """Whether ``install``'s admitted build stops declaring extension ``contract_id`` with that drop
+    approved for that build (``_approve_drop``, by an admin or at admission): its appliances then follow
+    their base type, with the base type's authority and caps. False for a build that still declares it, and
+    for a drop nobody approved (no authority at all: see ``execute_path.effective_contract``)."""
+    from .models import ContractApproval
+
+    if install is None or not contracts.is_extension_id(contract_id):
+        return False
+    if install.is_container:
+        key = _image_key(install.admitted_image) if install.admitted_image else ""
+        if not key:
+            return False
+    else:
+        got = _admitted_manifest(install)
+        if got is None:
+            return False
+        key, manifest = got
+        if any(isinstance(i, dict) and isinstance(i.get("contract"), dict)
+               and i["contract"].get("id") == contract_id for i in manifest.get("extensions") or ()):
+            return False
+    return ContractApproval.objects.filter(image_digest=key, contract_id=contract_id,
+                                           schema_digest=_drop_digest(contract_id)).exists()
+
+
+def owner_install(contract_id):
     """The install of the app whose namespace ``contract_id`` is in (``petkit`` for ``petkit.feeder/1``)."""
     from broker.models import AppInstall
 
@@ -187,7 +212,7 @@ def get(what):
             return contracts.BASE[what]
         if not contracts.is_extension_id(what):
             return None
-        ext = admitted_extension(_owner_install(what), what)
+        ext = admitted_extension(owner_install(what), what)
         return _effective(ext) if ext is not None else None
     base = getattr(what, "type", None)
     ext = _active_extension(what)
@@ -292,6 +317,14 @@ def declared(app_id, manifest, publisher=""):
             contracts.validate_extension(c, app_id)
         except ValueError as exc:
             raise RegistryError(str(exc)) from None
+        # §13.1: every control of the effective contract has exactly one settle class (state + changes,
+        # a malformed observe: rejected here, never defaulted to "no sensor").
+        from .control.common import SettleClassError, check_settle_classes
+
+        try:
+            check_settle_classes(contracts.effective(c))
+        except (SettleClassError, ValueError) as exc:
+            raise RegistryError(f"{c.id}: {exc}") from None
         out.append(Declared(c, digest))
     types = [t for t in (manifest or {}).get("appliance_types") or () if isinstance(t, str)]
     for t in types:
@@ -344,9 +377,33 @@ def narrowed(old, new):
     return out
 
 
+def _with_old_observe(old, new):
+    """``new`` with each control ``old`` has carrying ``old``'s observe rule (so the SDK's additivity check
+    judges everything but the rule), or None when that can't be built. Each rule must still have a settle
+    class (``declared`` checks the real one)."""
+    raw = new.to_dict()
+    changed = False
+    for name, c in (old.controls or {}).items():
+        d = raw["controls"].get(name)
+        if d is not None and d.get("observe") != c.observe:
+            d["observe"] = None if c.observe is None else dict(c.observe)
+            changed = True
+    if not changed:
+        return new
+    try:
+        return contracts.Contract.from_dict(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 def additive(old, new):
     """The SDK's ``is_additive``, except that a narrowed numeric control range isn't refused (it goes to an
-    admin like a widening: :func:`authority_changes`). Everything else non-additive still needs a new id."""
+    admin like a widening: :func:`authority_changes`) and a changed ``observe`` rule isn't either (§13.5: how
+    a result is checked isn't authority; the change is shown on the card or as a Connectors note, and every
+    command keeps the rule frozen on it at accept). Everything else non-additive still needs a new id."""
+    new = _with_old_observe(old, new)
+    if new is None:
+        return False
     if contracts.is_additive(old, new):
         return True
     names = narrowed(old, new)
@@ -553,6 +610,13 @@ def record(app_id, image, manifest, publisher="", by=None):
         for d in items:
             _approve_pair(app_id, image, d, by)
             _store(app_id, d)
+        # Review r1-4: a bound extension this build drops is recorded as dropped for it, whether the drop
+        # needed an admin (approve_exact wrote it already) or narrowed and was admitted automatically. The
+        # bound appliances then follow their base type's authority on this build (``admitted_drop``) and
+        # never "no authority" because nobody had to approve.
+        for b in bound_changes(app_id, items):
+            if b.dropped:
+                _approve_drop(app_id, image, b.contract_id, by)
     return [d.contract.id for d in items]
 
 

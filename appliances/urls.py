@@ -13,6 +13,7 @@ urlpatterns = [
     path("connectors/found/<int:pk>/connect/", views.proposal_connect, name="appliances_found_connect"),
     path("connectors/found/<int:pk>/ignore/", views.proposal_ignore, name="appliances_found_ignore"),
     path("connectors/ignored/<int:pk>/forget/", views.ignored_forget, name="appliances_ignored_forget"),
+    path("connectors/notes/<int:pk>/dismiss/", views.settle_note_dismiss, name="appliances_settle_note_dismiss"),
     path("<slug:key>/approve/", views.appliance_approve, name="appliances_approve"),
     path("<slug:key>/mapping/", views.mapping_page, name="appliances_mapping"),
     path("<slug:key>/details/", views.details_page, name="appliances_details"),

@@ -391,9 +391,11 @@ class SnapshotBindingTests(HoldFixture):
 
         with mock.patch.object(registry, "approve_exact", side_effect=swap_then_write):
             _, outcome = approval.approve(self.row(), self.admin, seen=seen)
-        self.assertTrue(self.approved(five))  # what the admin saw
+        # M5 H2 §2.3: approvals commit only with the admission they belong to. The replacement still
+        # needs its own approval, and what the admin saw rolls back with the admission that didn't happen.
+        self.assertFalse(self.approved(five))
         self.assertFalse(self.approved(fifty))  # never re-derived from the current manifest
-        self.assertEqual(outcome, bindings.HELD)  # the replacement still needs its own approval
+        self.assertEqual(outcome, bindings.HELD)
         self.assertEqual(self.row().admitted_image, DIGEST_A)
 
     def test_negative_control_with_a_token_blind_to_the_schema_the_replacement_would_be_approved(self):

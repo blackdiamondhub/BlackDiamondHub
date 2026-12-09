@@ -21,6 +21,7 @@ from django.views.decorators.http import require_POST
 
 from broker import catalog, contracts, grants, ha_policy, jobs, leases, names, services, shares, supervisor
 from broker.models import AppInstall, AuditEntry, ShareBlob, ShareGrant
+from hub import navpath
 from hub.modes import plugins
 
 from . import ha as ha_config, resources
@@ -113,11 +114,11 @@ APPLIANCE_ROWS = {
     "read": ("fa-plug", "See appliances", ""),
     "history": ("fa-chart-line", "See appliance history", ""),
     "control": ("fa-sliders", "Control appliances",
-                "Each appliance also needs Allow control in Settings → Connectors."),
+                f"Each appliance also needs Allow control in {navpath.settings('Connectors')}."),
 }
 OWN_APPLIANCES = {"icon": "fa-plug", "title": "Its own appliances",
                   "detail": "Reads and changes the appliances it connects. "
-                            "Changes need Allow control in Settings → Connectors."}
+                            f"Changes need Allow control in {navpath.settings('Connectors')}."}
 UNKNOWN_APPLIANCE = "This hub doesn't know this kind of appliance, so it can't be turned on."
 #: On a third-party app's Control appliances row (never its publisher's name: the app declares that).
 THIRD_PARTY = "Third-party app, not one of the hub's own."
@@ -602,8 +603,8 @@ def _fits(entry):
 
 
 NO_ROOM = ("This app's memory allowance exceeds the remaining app budget, not the free disk space. "
-           "Adjust the app memory budget in Settings > Apps, or uninstall another app.")
-NO_HA = "This app works through Home Assistant. Set it up under Settings › Home Assistant first."
+           f"Adjust the app memory budget in {navpath.settings('Apps')}, or uninstall another app.")
+NO_HA = f"This app works through Home Assistant. Set it up under {navpath.settings('Home Assistant')} first."
 
 
 def _missing_ha(permissions):
@@ -817,9 +818,16 @@ def _types(record, data):
         snap = approval.snapshot(record, data)
         if snap is None or not (snap.items or snap.refused):
             return None
+        carry = ""
+        if snap.pending and snap.carry:
+            from appliances.control import nouns
+
+            names, total = approval.carried_names(snap)
+            carry = nouns.carry_line(names, total)
         return {"items": snap.items, "pending": snap.pending, "refused": bool(snap.refused),
                 "refused_title": snap.refused_title, "keeps_working": snap.had_approved,
-                "token": snap.token if snap.pending else "", "version": snap.version, "summary": snap.summary}
+                "token": snap.token if snap.pending else "", "version": snap.version, "summary": snap.summary,
+                "carry": carry}
     except Exception:  # noqa: BLE001 - the rest of the page still works
         log.exception("Appliance types card for %s", record.app_id)
         return None
@@ -854,7 +862,8 @@ def manage_approve_types(request, app_id):
     if outcome == approval.NOTHING:
         messages.info(request, f"Nothing is waiting for approval for {name}.")
     elif outcome == bindings.MISMATCH:
-        messages.error(request, f"Approved what you saw, but {name} is running a newer build now. Check it again.")
+        # M5 H2 §2.3: nothing is committed unless the build is admitted in the same transaction.
+        messages.error(request, f"Not approved: {name} is running a newer build now. Nothing changed. Check it again.")
     elif outcome == approval.CHANGED:
         messages.error(request, f"What {name} asks for changed since this page loaded. Check it again.")
     elif outcome == approval.REFUSED:
@@ -862,10 +871,16 @@ def manage_approve_types(request, app_id):
     elif outcome == approval.BUSY:
         messages.error(request, f"{name} is busy with another change. Try again when it's finished.")
     elif outcome in ("admitted", "unchanged", bindings.RETOKENED):
-        messages.success(request, f"Approved. {name} can use its new controls.")
-    else:  # HELD for a reason that isn't its types (the catalog can't vouch for the build yet)
-        messages.success(request, f"Approved. {name} can use its new controls once the hub has checked "
-                                  "this build; that happens on its own within a few minutes.")
+        note = ""
+        if outcome == "admitted" and snap is not None and snap.carry:
+            from appliances.control import nouns
+
+            names, total = approval.carried_names(snap)
+            note = " " + nouns.carried_note(names, total)
+        messages.success(request, f"Approved. {name} can use its new controls.{note}")
+    else:  # HELD (the catalog can't vouch for the build yet): rolled back with the admission (§2.3)
+        messages.warning(request, f"Not approved yet: the hub hasn't checked this build of {name}. Nothing "
+                                  "changed. Try again in a few minutes.")
     return redirect(reverse("hub_settings_app_manage", args=[app_id]))  # the message shows above the card
 
 def _talks_to(request, record):
@@ -1343,7 +1358,7 @@ def _appliances_note(app, chosen, outcome, names):
     if removed:
         text += f" {_names_and(removed)} {'was' if len(removed) == 1 else 'were'} removed."
     text += (f" {_names_and(pending)} {'is' if len(pending) == 1 else 'are'} still being removed: the history "
-             "database didn't answer. The hub keeps trying; you can see it in Settings → Connectors.")
+             f"database didn't answer. The hub keeps trying; you can see it in {navpath.settings('Connectors')}.")
     return text, True
 
 

@@ -1,6 +1,7 @@
 /* The Controls section of an appliance card (plan §7). Values follow the approved mocks (mock.css):
    the /appliances/ page palette; amber accents at night (UX 12). New classes, not .ap-btn. */
-.apc { --acc2: #7cc4ff; --pri: #1d6fc0; --pri-fg: #fff; --pri-bd: #1d6fc0; --amber-t: #fb923c; --off: #8193ab; }
+/* --link: the hub link blue (the card's "Details ›"); links stay blue at night, unlike the accents. */
+.apc { --link: #5ba4e6; --acc2: #7cc4ff; --pri: #1d6fc0; --pri-fg: #fff; --pri-bd: #1d6fc0; --amber-t: #fb923c; --off: #8193ab; }
 body.theme-night .apc { --acc: #f2a65a; --acc2: #ffc489; --pri: #1b2230; --pri-fg: #ffcf9e; --pri-bd: #f2a65a; }
 .apc-sec { border-top: 1px solid rgba(255,255,255,.06); padding: 16px 22px 20px; }
 .apc-sec h3 { font-size: 13px; letter-spacing: .12em; text-transform: uppercase; color: var(--dim); margin: 0 0 12px; font-weight: 700; }
@@ -78,7 +79,12 @@ body.theme-night .apc { --acc: #f2a65a; --acc2: #ffc489; --pri: #1b2230; --pri-f
 .apc-res svg { width: 26px; height: 26px; flex: none; }
 .apc-res b { display: block; font-size: 18px; }
 .apc-res span { display: block; font-size: 15px; }
+.apc-res span.apc-at { display: inline; font-size: inherit; }
+@media (max-width: 600px) { .apc-res span.apc-at { display: none; } }
 .apc-res.t-good { background: #15803d; color: #fff; }
+/* Confirmed by the app (§13.6): an outlined green check, not the solid one the hub's own reading earns. */
+.apc-res.t-good.m-outline { background: transparent; color: var(--fg); box-shadow: inset 0 0 0 2px #22c55e; }
+.apc-res.t-good.m-outline svg { color: #4ade80; }
 .apc-res.t-warn { background: #b45309; color: #fff; }
 .apc-res.t-bad { background: #b91c1c; color: #fff; }
 .apc-res.t-pending { border: 2px solid rgba(255,255,255,.28); color: var(--fg); }
@@ -91,8 +97,14 @@ body.theme-night .apc { --acc: #f2a65a; --acc2: #ffc489; --pri: #1b2230; --pri-f
 .apc-note { display: flex; gap: 12px; align-items: flex-start; padding: 12px 16px; border-radius: 12px; font-size: 16px; margin-top: 12px; line-height: 1.35; }
 .apc-note svg { width: 22px; height: 22px; flex: none; margin-top: 1px; }
 .apc-note.info { background: rgba(148,163,184,.14); color: var(--fg); }
+/* A connector appliance (M5 H2): read-only here, its app's page sends. Paused: the labels stay, dimmed. */
+.apc-ro .apc-ctl { margin-bottom: 10px; }
+.apc-ro .apc-lbl { margin-bottom: 4px; }
+.apc-ro-paused .apc-lbl { opacity: .5; }
+.apc-paused-line { display: flex; gap: 10px; align-items: center; margin: 0 0 12px; color: var(--amber-t); font-size: 16px; line-height: 1.35; }
+.apc-paused-line > i { font-size: 18px; flex: none; }
 .apc-note.warn { background: rgba(251,146,60,.13); color: #fde3c8; }
-.apc-note a { display: inline-flex; align-items: center; min-height: 48px; margin: -14px 0; vertical-align: middle; color: var(--acc2); text-decoration: none; }
+.apc-note a { display: inline-flex; align-items: center; min-height: 48px; margin: -14px 0; vertical-align: middle; color: var(--link); text-decoration: none; }
 .apc-banner { margin: 0 22px 16px; padding: 14px 18px; border-radius: 14px; background: rgba(180,83,9,.22); border: 1px solid #b45309; }
 .apc-banner p { margin: 0 0 12px; font-size: 18px; display: flex; gap: 12px; line-height: 1.35; }
 .apc-banner p svg { width: 24px; height: 24px; flex: none; }

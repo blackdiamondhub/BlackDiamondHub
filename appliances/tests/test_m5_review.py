@@ -19,7 +19,6 @@ import inspect
 import re
 import threading
 import uuid
-from datetime import timedelta
 from unittest import mock
 
 from bdh_sdk import appliance_contracts as contracts
@@ -32,9 +31,8 @@ from django.urls import reverse
 from django.utils import timezone
 
 from appliances import bindings, connector_ops, registry, rules
-from appliances.control import access, common, epoch, pipeline, rate
-from appliances.models import (Appliance, ApplianceContract, ApplianceProposal, Command, CommandAttempt,
-                               CurrentValue, Incident)
+from appliances.control import access, common, pipeline, rate
+from appliances.models import Appliance, ApplianceContract, ApplianceProposal, Command, CurrentValue, Incident
 from broker import leases
 from broker.models import AppInstall
 from broker.tests.base import make_install
@@ -410,9 +408,13 @@ class ValueReasonTests(SimpleTestCase):
         self.assertEqual(pipeline.value_reason(None, "feed", 1, None), "unknown_control")
 
     def test_every_stage_that_may_lead_to_a_write_checks_it(self):
-        for fn in (pipeline._accept_locked, pipeline._checks, connector_ops.preflight):
+        from appliances.control import execute_path
+
+        for fn in (pipeline._accept_locked, pipeline._checks, execute_path.execute_check):
             with self.subTest(fn.__name__):
                 self.assertIn("value_reason(", inspect.getsource(fn))
+        # the permit boundary runs the full execute check (which checks the value), never a subset
+        self.assertIn("execute_path.execute_check(", inspect.getsource(connector_ops.preflight))
         self.assertIn("_descriptor(", inspect.getsource(pipeline.accept))
         self.assertIn("_checks(", inspect.getsource(pipeline.final_check))
 
@@ -489,24 +491,22 @@ class PreflightGuardTests(OpsBase):
     build than the caller's (MED 9), each with its negative control."""
 
     def setUp(self):
-        super().setUp()
+        from . import h2_rig
+
+        h2_rig.container_setup(self)  # not OpsMixin's in-process install: its RPCs must sign as a container
         self.register()
         self.feeder = self.connect()
+        h2_rig.execute_ready(self, self.install, self.feeder, self.admin)
 
     def sending(self, value=3, image=None):
-        now = timezone.now()
-        gen, ep = epoch.current(self.feeder.pk)
-        held = bindings.capture(self.install, self.feeder.key)
-        cmd = Command.objects.create(
-            command_id=uuid.uuid4(), correlation_id=uuid.uuid4(), appliance_id=self.feeder.pk, binding_id=gen,
-            contract=EXT_ID, control="feed", value=value, kind="action", principal_class="admin", via="screen",
-            origin="ui", binding_gen=gen, auth_epoch=ep, transport=common.EXECUTE, state=common.ACCEPTED,
-            issued_at=now, send_by=now + timedelta(seconds=30))
-        attempt = CommandAttempt.objects.create(
-            attempt_id=uuid.uuid4(), command=cmd, n=1, binding_id=gen, mapping_version=0,
-            image=held.image if image is None else image,
-            transport=common.EXECUTE, outcome="sending", claimed_at=now, send_by=now + timedelta(seconds=30))
-        return attempt
+        from . import h2_rig
+
+        return h2_rig.sending(self.install, Appliance.objects.get(pk=self.feeder.pk), value=value, image=image)[1]
+
+    def permitted(self):
+        from . import h2_rig
+
+        return {"ok": True, "authority": h2_rig.authority(Appliance.objects.get(pk=self.feeder.pk))}
 
     def preflight(self, attempt):
         return self.ok("appliances.preflight", {"attempt_id": str(attempt.pk), "binding_gen": attempt.command.binding_gen,
@@ -521,7 +521,7 @@ class PreflightGuardTests(OpsBase):
     def test_negative_control_within_the_descriptor_is_permitted(self):
         attempt = self.sending(value=3)
         Appliance.objects.filter(pk=self.feeder.pk).update(descriptor={"feed": {"max": 4}})
-        self.assertEqual(self.preflight(attempt), {"ok": True})
+        self.assertEqual(self.preflight(attempt), self.permitted())
 
     def test_an_attempt_claimed_for_another_build_is_authority_changed(self):
         attempt = self.sending(image="ghcr.io/blackdiamondhub/petkit@sha256:" + "e" * 64)
@@ -529,7 +529,7 @@ class PreflightGuardTests(OpsBase):
         self.assertIsNone(Command.objects.get(pk=attempt.command_id).permit_attempt)
 
     def test_negative_control_the_same_build_is_permitted(self):
-        self.assertEqual(self.preflight(self.sending()), {"ok": True})
+        self.assertEqual(self.preflight(self.sending()), self.permitted())
 
 
 # -- MED 5: atomic under concurrency (PostgreSQL) ------------------------------------------------------

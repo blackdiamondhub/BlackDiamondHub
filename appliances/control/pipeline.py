@@ -18,6 +18,7 @@ import uuid
 from datetime import timedelta
 
 from django.db import DatabaseError, IntegrityError, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from bdh_sdk import appliance_contracts as contracts
@@ -26,8 +27,9 @@ from bdh_sdk import appliances as ap
 from ..models import (Appliance, Binding, Command, CommandAttempt, CommandRequest, ControlApproval,
                       ControlOverride, Intent, Mapping)
 from . import epoch, policy, push, rate
-from .common import (ACCEPTED, ADMIN, CLAIMED, DISPATCHED, FAILED, INHUB, INTENT_FOR, NOT_SENT, OPEN, OUTSTANDING,
-                     REFUSED, REQUEST_FOR, SEND_WITHIN, SENDING, SENT, UNCERTAIN, contract_of, payload_digest)
+from .common import (ACCEPTED, ADMIN, CLAIMED, DISPATCHED, EXECUTE, FAILED, INHUB, INTENT_FOR, NOT_SENT, OPEN,
+                     OUTSTANDING, REFUSED, REQUEST_FOR, SEND_WITHIN, SENDING, SENT, UNCERTAIN, authority_digest,
+                     contract_of, payload_digest, transport_for)
 from .transport import NotSent
 
 log = logging.getLogger(__name__)
@@ -58,8 +60,8 @@ def settle(cmd_id, state, reason="", now=None, value_observed=None, observed_at=
         # The principal behind it is no longer needed: a final command is never re-checked.
         Command.objects.filter(pk=cmd_id).exclude(principal_ref="").update(principal_ref="")
         push.changed(cmd_id)
-    if changed and state != "observed":
-        # The intent it made stands only for a change the device took.
+    if changed and state not in ("observed", "confirmed"):
+        # The intent it made stands only for a change the device took (or its app confirmed, §13.2).
         Intent.objects.filter(command_id=cmd_id, ended_at__isnull=True).update(ended_at=now, ended_how="not_set")
     return changed
 
@@ -195,11 +197,35 @@ def _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadli
     # auth epoch captured below. Admission (bindings.lock_identity) and every rebind lock the appliance and
     # bump its epoch, so the contract read here is the one that generation and epoch were current with;
     # the one read before the lock may be another build's.
-    contract = contract_of(locked)
+    # M5 H2: the transport, from the appliance's binding under its lock (one server-side rule, §1). An
+    # execute appliance's contract is the admitted effective one with no base fallback (fails closed),
+    # and its authority digest is captured with the command.
+    transport = transport_for(locked)
+    authority = ""
+    if transport == EXECUTE:
+        from . import execute_path
+
+        contract = execute_path.effective_contract(locked)
+        authority = authority_digest(contract) if contract is not None else ""
+    else:
+        contract = contract_of(locked)
     ctl = contract.controls.get(control) if contract is not None else None
     if not pre:
         # Again under the lock: the contract and the descriptor may have changed since accept read them.
         pre = value_reason(contract, control, value, locked.descriptor) or None
+    # §13.5: how an execute command settles, frozen from this same contract snapshot under the lock.
+    klass, rule, within = "", None, _observe_within(ctl)
+    if transport == EXECUTE and ctl is not None:
+        from .common import NO_SENSOR, SettleClassError, freeze_rule, settle_class
+        from .execute_path import PREFLIGHT_TIMEOUT, SWEEP_MARGIN
+
+        try:
+            klass, rule = settle_class(ctl), freeze_rule(ctl)
+        except SettleClassError:
+            klass, pre = "", pre or "unknown_control"  # validation should have refused it: fail closed
+        if klass == NO_SENSOR:
+            # Nothing to observe: it ends once the sweep has resolved its attempt (§13.2).
+            within = PREFLIGHT_TIMEOUT + SWEEP_MARGIN
     now = now or timezone.now()
     if scope and request_id:
         req = CommandRequest.objects.filter(scope=scope, request_id=request_id).select_related("command").first()
@@ -232,8 +258,9 @@ def _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadli
         kind=ctl.kind if ctl is not None else "state", principal_class=principal_class, via=via,
         user_id=getattr(user, "pk", None), label=(label or "")[:80], origin=origin,
         confirmation_id=confirmation_id, binding_gen=gen or 0, auth_epoch=ep if ep is not None else -1,
-        ticket_hash=ticket_hash or "", forced=bool(force), transport=INHUB, state=ACCEPTED, issued_at=now,
-        send_by=send_by, observe_by=send_by + _observe_within(ctl))
+        ticket_hash=ticket_hash or "", forced=bool(force), transport=transport or INHUB, authority=authority,
+        settle_class=klass, observe_rule=rule,
+        state=ACCEPTED, issued_at=now, send_by=send_by, observe_by=send_by + within)
     if gate is not None:
         for field, v in gate.fields().items():
             setattr(cmd, field, v)
@@ -244,6 +271,10 @@ def _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadli
         if gen is None:
             reasons.append("no_connector")
         elif ep is None:
+            reasons.append("authority_changed")
+        elif transport is None:
+            reasons.append("source_unavailable")  # bound, but neither an in-hub source nor an execute connector
+        elif transport == EXECUTE and contract is None:
             reasons.append("authority_changed")
         else:
             reasons += policy.failures(cmd, ctl, captured=False, now=now)
@@ -257,6 +288,11 @@ def _accept_locked(appliance, contract, ctl, control, value, pre, digest, deadli
             reasons.append("cap_reached")
     if reasons:
         cmd.state, cmd.reason, cmd.settled_at = REFUSED, policy.first(reasons), now
+        if cmd.reason == "writes_disabled" and transport == EXECUTE:
+            from . import quiesce
+
+            if quiesce.is_paused():
+                cmd.cause = quiesce.PAUSED  # §11 / P1: the result says "paused" to clients that know it
         cmd.principal_ref = ""  # r1 M6: settled at once, so nothing needs the session again
     cmd.save(force_insert=True)
     if scope and request_id:
@@ -300,6 +336,8 @@ def _checks(cmd, ctl, contract, t, served, role, transport, now, exclude=None):
     contract = contract_of(row) if row is not None else None
     ctl = contract.controls.get(cmd.control) if contract is not None else None
     reasons = policy.failures(cmd, ctl, transport=transport.name, role=role, now=now)
+    if row is None or transport_for(row) != transport.name or cmd.transport != transport.name:
+        reasons.append("authority_changed")  # one server-side transport rule at every stage (§1)
     if contract is None or contract.id != cmd.contract:
         reasons.append("authority_changed")
     if not bindings.still(t) or not bindings.served_ok(t.binding, served):
@@ -322,10 +360,16 @@ def dispatch(command_id, transport=None):
 
     from .. import bindings, connector
 
-    transport = transport or default_transport()
     cmd = _fresh(command_id)
-    if cmd is None or cmd.state != ACCEPTED or cmd.transport != transport.name or cmd.attempts.exists():
+    if cmd is None or cmd.state != ACCEPTED or cmd.attempts.exists():
         return None
+    transport = transport or transport_named(cmd.transport)
+    if transport is None or cmd.transport != transport.name:
+        return None
+    if transport.name == EXECUTE:
+        from . import execute_path
+
+        return execute_path.dispatch(cmd, transport)
     appliance = Appliance.objects.filter(pk=cmd.appliance_id).first()
     if appliance is None:
         return None
@@ -496,7 +540,7 @@ def supersede(cmd, now):
     """Newest wins: every earlier open command on the control ends ``failed(superseded)`` (§5.6). One
     still being dispatched sees that in its final check and sends nothing."""
     earlier = (Command.objects.filter(appliance_id=cmd.appliance_id, control=cmd.control, state__in=OPEN,
-                                      issued_at__lte=cmd.issued_at)
+                                      settled_at__isnull=True, issued_at__lte=cmd.issued_at)
                .exclude(pk=cmd.pk).values_list("pk", flat=True))
     for pk in list(earlier):
         settle(pk, FAILED, "superseded", now)
@@ -508,8 +552,13 @@ def startup_sweep():
     """At process start, before the dispatcher runs: a ``claimed``/``sending`` attempt may have been
     sent by the process that died. It becomes ``uncertain``, keeps its reservation and is never sent
     again; its command stays open until observed or timed out (S16.5)."""
+    from . import execute_path
+
     with transaction.atomic():
-        return CommandAttempt.objects.filter(outcome__in=OUTSTANDING).update(outcome=UNCERTAIN)
+        n = CommandAttempt.objects.filter(outcome__in=OUTSTANDING).exclude(transport=EXECUTE).update(
+            outcome=UNCERTAIN)
+    # Execute attempts (M5 H2 §3.4): only an earlier boot's, by whether a permit was issued, then S16.5.
+    return n + execute_path.startup_recover()
 
 
 def _try_lock_appliance(pk):
@@ -533,6 +582,9 @@ def sweep(now=None):
             _lock_appliance(appliance_pk)
             if not CommandAttempt.objects.filter(command_id=pk).exists():
                 _refuse(pk, "deadline", now)
+    from . import execute_path
+
+    execute_path.sweep(now)  # live execute attempts only once their preflight can no longer get a permit
     observe.expire(now)
     CommandRequest.objects.filter(expires__lt=now).delete()  # keyed by request, no appliance rows
     from broker.models import TicketUse
@@ -547,7 +599,7 @@ def prune(now=None):
     lock in pk order, skipping a locked one. Returns the appliance pks it skipped."""
     now = now or timezone.now()
     ended = Intent.objects.filter(ended_at__isnull=True, until__lt=now)
-    old = Command.objects.filter(issued_at__lt=now - KEEP_COMMANDS).exclude(state__in=OPEN)
+    old = Command.objects.filter(Q(settled_at__isnull=False) | ~Q(state__in=OPEN), issued_at__lt=now - KEEP_COMMANDS)
     pks = set(ended.values_list("appliance_id", flat=True)) | set(old.values_list("appliance_id", flat=True))
     skipped = []
     for appliance_pk in sorted(pks):
@@ -565,50 +617,125 @@ def prune(now=None):
 def sweep_orphans():
     """Rows of appliances the previous image deleted without knowing these tables (rollback rule)."""
     live = Appliance.objects.values("pk")
+    from ..models import AttemptEvidence
+
     for model in (Command, ControlApproval, Intent, ControlOverride):
         orphans = model.objects.exclude(appliance_id__in=live)
         if orphans.exists():
             orphans.delete()
+    # Evidence has no FK: it goes with its command (pruned or orphaned).
+    gone = AttemptEvidence.objects.exclude(command_id__in=Command.objects.values("pk"))
+    if gone.exists():
+        gone.delete()
 
 
 # -- the dispatcher thread -------------------------------------------------------------------------------
 
-_transport = None
+_transports = {}
 _dispatcher = None
 _wake = threading.Event()
 
 
-def default_transport():
-    global _transport
-    if _transport is None:
-        from .. import worker
-        from .transport import InHubEsphome
+def set_transport(name, transport):
+    """Tests: use ``transport`` for commands of ``name`` (None: the default again)."""
+    if transport is None:
+        _transports.pop(name, None)
+    else:
+        _transports[name] = transport
 
-        _transport = InHubEsphome(worker.runner_for)
-    return _transport
+
+def transport_named(name):
+    """The transport commands of ``name`` (``Command.transport``) are sent through, or None."""
+    t = _transports.get(name)
+    if t is None:
+        if name == INHUB:
+            from .. import worker
+            from .transport import InHubEsphome
+
+            t = InHubEsphome(worker.runner_for)
+        elif name == EXECUTE:
+            from .execute import ExecuteTransport
+
+            t = ExecuteTransport()
+        else:
+            return None
+        _transports[name] = t
+    return t
+
+
+def default_transport():
+    """The in-hub transport (kept for callers that predate M5 H2)."""
+    return transport_named(INHUB)
 
 
 def wake():
     _wake.set()
 
 
+#: Appliances dispatched at once (review r1-3). A connector may take up to its execute timeout (25 s) to
+#: answer; one slow appliance must not hold another's command past its send window (15 s). Per appliance
+#: there is never more than one dispatch in flight, in ``issued_at`` order.
+MAX_PARALLEL = 4
+_busy = set()
+_busy_lock = threading.Lock()
+_pool = None
+
+
 def _pending():
-    return list(Command.objects.filter(state=ACCEPTED, transport=INHUB, attempts__isnull=True,
-                                       send_by__gt=timezone.now()).order_by("issued_at").values_list("pk", flat=True))
+    """``(command pk, appliance pk)`` of every command waiting to be sent, oldest first."""
+    return list(Command.objects.filter(state=ACCEPTED, transport__in=(INHUB, EXECUTE), attempts__isnull=True,
+                                       send_by__gt=timezone.now()).order_by("issued_at")
+                .values_list("pk", "appliance_id"))
+
+
+def _dispatch_one(pk, appliance_pk):
+    from django.db import close_old_connections
+
+    try:
+        dispatch(pk)
+    except Exception:  # noqa: BLE001 - one command never stops the others
+        log.exception("appliance command %s: dispatch failed", pk)
+    finally:
+        with _busy_lock:
+            _busy.discard(appliance_pk)
+        close_old_connections()
+        _wake.set()  # that appliance's next command, if any
+
+
+def _submit_ready(submit):
+    """Hand each idle appliance's OLDEST waiting command to ``submit(fn, *args)``: at most one in flight per
+    appliance (so its commands go in order), at most ``MAX_PARALLEL`` in all. Returns the pks handed over."""
+    seen, handed = set(), []
+    for pk, appliance_pk in _pending():
+        if appliance_pk in seen:
+            continue  # only an appliance's oldest command may go; the rest wait their turn
+        seen.add(appliance_pk)
+        with _busy_lock:
+            if appliance_pk in _busy or len(_busy) >= MAX_PARALLEL:
+                continue
+            _busy.add(appliance_pk)
+        try:
+            submit(_dispatch_one, pk, appliance_pk)
+        except Exception:  # noqa: BLE001 - e.g. the pool is shutting down
+            with _busy_lock:
+                _busy.discard(appliance_pk)
+            raise
+        handed.append(pk)
+    return handed
 
 
 def _run():
+    from concurrent.futures import ThreadPoolExecutor
+
     from django.db import close_old_connections
 
+    global _pool
+    _pool = ThreadPoolExecutor(MAX_PARALLEL, thread_name_prefix="appliance-send")
     while True:
         _wake.wait(2.0)
         _wake.clear()
         try:
-            for pk in _pending():
-                try:
-                    dispatch(pk)
-                except Exception:  # noqa: BLE001 - one command never stops the others
-                    log.exception("appliance command %s: dispatch failed", pk)
+            _submit_ready(_pool.submit)
         except Exception:  # noqa: BLE001
             log.exception("appliance commands: dispatcher loop failed")
         finally:

@@ -286,6 +286,12 @@ class ControlApproval(LockFirstDelete):
     approved_at = models.DateTimeField()
     revoked_at = models.DateTimeField(null=True, blank=True)
     revoked_by_id = models.IntegerField(null=True, blank=True)
+    # M5 H2: which transport it allows (control.common.transport_for). An execute approval has no mapping
+    # (mapping_version 0); ``spec_digest`` is the effective contract's authority digest
+    # (registry.authority_digest) and ``controls`` the control names it allows. The previous image never
+    # reads these: an execute approval with no Mapping reads "renew" there (fails closed).
+    transport = models.CharField(max_length=16, default="inhub_esphome", db_default="inhub_esphome")
+    controls = models.JSONField(default=list, blank=True, db_default=[])
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["appliance"], condition=Q(revoked_at__isnull=True),
@@ -355,6 +361,15 @@ class Command(LockFirstDelete):
     app_name = models.CharField(max_length=80, blank=True, default="", db_default="")
     principal_until = models.DateTimeField(null=True, blank=True)
     principal_ref = models.TextField(blank=True, default="", db_default="")
+    # M5 H2: the effective contract's authority digest at accept (execute: re-checked at the permit), and
+    # why the hub refused it when the reason alone doesn't say (``paused``: quiesced; results render it).
+    authority = models.CharField(max_length=64, blank=True, default="", db_default="")
+    cause = models.CharField(max_length=16, blank=True, default="", db_default="")
+    # M5 H2 §13.5: how it settles, frozen at accept from the same effective contract the authority check
+    # used (A value match, B attempt-bound only, C no sensor), and the observe rule (sensor, equals|changes,
+    # within, tolerance). Settlement, recovery and results read these, never the live contract.
+    settle_class = models.CharField(max_length=1, blank=True, default="", db_default="")
+    observe_rule = models.JSONField(null=True, blank=True)
 
     class Meta:
         indexes = [models.Index(fields=["appliance", "control", "issued_at"], name="command_control_issued"),
@@ -392,12 +407,23 @@ class CommandAttempt(LockFirstDelete):
     seq_at_send = models.BigIntegerField(null=True, blank=True)
     sent_at = models.DateTimeField(null=True, blank=True)
     host = models.CharField(max_length=80, blank=True)
+    # M5 H2: the process boot that handed it off (pipeline.BOOT): start-up recovery takes only an
+    # earlier boot's ``sending`` attempts, never one a live dispatcher is waiting on.
+    boot = models.CharField(max_length=32, blank=True, default="", db_default="")
+    # M5 H2 §13.4: the execute-result level the connector's generation declared at this attempt's preflight
+    # (``execute_results: 2``: it may answer ``confirmed``). 1 for every 0.66 connector.
+    results_level = models.PositiveSmallIntegerField(default=1, db_default=1)
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["command", "n"], name="attempt_n_once"),
                        # The in-hub transport claims a command once, ever (pipeline.dispatch).
                        models.UniqueConstraint(fields=["command"], condition=Q(transport="inhub_esphome"),
-                                               name="attempt_inhub_once")]
+                                               name="attempt_inhub_once"),
+                       # M5 H2: so does execute, and no attempt of either transport follows an execute one.
+                       models.UniqueConstraint(fields=["command"], condition=Q(transport="execute"),
+                                               name="attempt_execute_once"),
+                       models.CheckConstraint(condition=~Q(transport="execute") | Q(n=1),
+                                              name="attempt_execute_first")]
         indexes = [models.Index(fields=["outcome", "sent_at"], name="attempt_outcome_sent")]
 
 
@@ -589,3 +615,96 @@ class IgnoredProposal(models.Model):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["app_id", "local_id"], name="ignored_proposal_once")]
+
+
+# -- M5 H2: the execute path (appliances.control.execute_path, .quiesce, .confirm) -------------------------
+# New tables only, no database FK (rollback rule): the previous image ignores them.
+
+class AttemptEvidence(models.Model):
+    """A connector's report bound to one execute attempt (S16.3): stored in the transaction that applies
+    the report, under the appliance's lock, after the binding and token re-check. Kept whatever the
+    command's state; only reconciliation of an open command reads it."""
+
+    attempt_id = models.UUIDField()
+    command_id = models.UUIDField()
+    install_id = models.IntegerField()
+    binding_gen = models.BigIntegerField()
+    observed_at = models.DateTimeField()
+    values = models.JSONField(default=dict)
+    received_at = models.DateTimeField()
+    # §13.3: the reporting build (image digest) and where it came from: ``attempt`` (a report naming the
+    # attempt, classes A and B) or ``reading`` (an ordinary report of the frozen sensor, class A only).
+    build = models.CharField(max_length=300, blank=True, default="")
+    source = models.CharField(max_length=8, default="attempt")
+
+    ATTEMPT, READING = "attempt", "reading"
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["attempt_id", "observed_at", "source"],
+                                               name="evidence_once")]
+        indexes = [models.Index(fields=["command_id"], name="evidence_command")]
+
+
+class SettleNote(models.Model):
+    """§13.5(b): what an auto-admitted connector build changed in how its controls' results are settled,
+    shown once under that connector in Settings → Connectors. One per install; the next build replaces it.
+    ``changes``: ``[{"control", "label", "kind": "to_app"|"to_hub"|"rule"}]``."""
+
+    install_id = models.IntegerField(unique=True)
+    image = models.CharField(max_length=300, blank=True, default="")
+    version = models.CharField(max_length=40, blank=True, default="")
+    changes = models.JSONField(default=list)
+    created = models.DateTimeField()
+    dismissed_at = models.DateTimeField(null=True, blank=True)
+
+
+class ControlPause(models.Model):
+    """``manage.py appliances_quiesce``: one row (pk 1) while connector control is paused. Survives a hub
+    start and an image change; only ``appliances_quiesce --off`` deletes it."""
+
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1)
+    paused_at = models.DateTimeField()
+    by = models.CharField(max_length=80, blank=True)
+
+
+class ConsumerReasons(models.Model):
+    """The reason set an install's token generation said it understands (``reasons: 2`` on a consumer
+    op): what an asynchronous result push for that generation may carry (results.wire_reason)."""
+
+    install_id = models.IntegerField()
+    generation = models.PositiveIntegerField()
+    level = models.PositiveSmallIntegerField(default=1)
+    updated = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["install_id", "generation"], name="consumer_reasons_once")]
+
+
+class Confirmation(models.Model):
+    """S14: a person confirmed one command on the hub's own sheet. Prepared from an app frame, redeemed
+    once within :data:`~appliances.control.confirm.TTL` by the same session for the same value."""
+
+    PENDING, USED, CANCELLED = "pending", "used", "cancelled"
+
+    id = models.UUIDField(primary_key=True)
+    session_hash = models.CharField(max_length=64)
+    user_id = models.IntegerField(null=True, blank=True)
+    principal_class = models.CharField(max_length=8)
+    principal_ref = models.TextField(blank=True, default="")
+    install_id = models.IntegerField()
+    install_gen = models.PositiveIntegerField(null=True, blank=True)
+    binding_gen = models.BigIntegerField()
+    auth_epoch = models.BigIntegerField()
+    appliance_key = models.CharField(max_length=64)
+    control = models.CharField(max_length=40)
+    value = models.JSONField(null=True)
+    value_digest = models.CharField(max_length=64)
+    request_id = models.CharField(max_length=64)
+    state = models.CharField(max_length=10, default=PENDING)
+    expires = models.DateTimeField()
+    created = models.DateTimeField()
+    used_at = models.DateTimeField(null=True, blank=True)
+    command_id = models.UUIDField(null=True, blank=True)
+    #: The authority digest of the contract the sheet, the value and the epoch were read from (one snapshot,
+    #: under the appliance's lock). The redeem requires the effective contract to still have it.
+    authority = models.CharField(max_length=64, blank=True, default="")

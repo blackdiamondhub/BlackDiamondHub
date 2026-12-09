@@ -285,7 +285,7 @@ class NoStateInAuthorityTests(_Sensitive):
     def functions(self):
         out = [registry.get, registry._active_extension, registry.admitted_extension, registry.last_admitted,
                registry._approved_for_image, registry._admitted_manifest, registry._effective,
-               registry.contract_id_of, registry.sensors, registry._owner_install, common.contract_of,
+               registry.contract_id_of, registry.sensors, registry.owner_install, common.contract_of,
                consumer._view, consumer._visible, consumer.state, consumer.history, consumer.next_allowed]
         # every function in access but the two about the *caller* app (its guest eligibility, a fence
         # on the caller, not on the appliance's contract): lock_installs and capped

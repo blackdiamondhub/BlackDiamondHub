@@ -76,7 +76,7 @@ class SectionStateTests(UIBase):
         ControlApproval.objects.filter(pk=self.approval.pk).update(revoked_at=timezone.now())  # by nobody: renew
         sec = self.section()
         self.assertEqual(sec["state"], ui.RENEW)
-        self.assertEqual(sec["note"]["link"], "allow it again in Settings → Connectors ›")
+        self.assertEqual(sec["note"]["link"], "allow it again in Settings → Connectors")
 
         ControlApproval.objects.filter(pk=self.approval.pk).update(revoked_by_id=self.admin.pk)
         sec = self.section()

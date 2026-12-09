@@ -1,5 +1,5 @@
 {% extends 'hub_settings/_layout.html' %}
-{% load static broker_tags %}
+{% load static broker_tags navpath %}
 
 {% block section %}
 {% if app.busy %}<meta http-equiv="refresh" content="3">{% endif %}
@@ -77,6 +77,7 @@
     {% endfor %}
     {% if types.refused %}<div class="hst-note bad" id="ap-types-refused"><i class="fas fa-circle-exclamation" aria-hidden="true"></i> This build can't be approved. It changes {{ types.refused_title|default:"its appliance types" }} in a way the hub can't accept as an update. A new build of {{ app.label }} is needed.{% if types.keeps_working %} {{ app.label }} keeps working as before.{% endif %}</div>{% endif %}
     {% if types.pending %}
+    {% if types.carry %}<div class="hst-row ap-carry" id="ap-types-carry"><i class="fa-solid fa-circle-info" aria-hidden="true"></i><div class="lbl"><small>{{ types.carry }}</small></div></div>{% endif %}
     <form method="post" action="{% url 'hub_settings_app_approve_types' app.id %}" class="hst-row" id="ap-types-approve">{% csrf_token %}<input type="hidden" name="seen" value="{{ types.token }}">
         <div class="lbl"><small>v{{ types.version }}</small></div>
         <button class="hst-btn amber" type="submit">Approve changes</button>
@@ -185,7 +186,7 @@
             <legend class="ap-sub">Its appliances: <span data-appl-names>{{ uninstall.appliances|join:", " }}</span></legend>
             <label class="ap-choice"><input type="radio" name="appliances" value="keep" checked>
                 <span><b>Keep them, with no connector</b>
-                <small>Their readings, history and mapping stay. They show "No connector" and send no alerts until you connect them again. <span data-reconnect-yes{% if not uninstall.reconnects %} hidden{% endif %}>Reinstalling {{ app.label }} reconnects them.</span><span data-reconnect-no{% if uninstall.reconnects %} hidden{% endif %}>After a reinstall, connect them in Settings → Connectors.</span></small></span></label>
+                <small>Their readings, history and mapping stay. They show "No connector" and send no alerts until you connect them again. <span data-reconnect-yes{% if not uninstall.reconnects %} hidden{% endif %}>Reinstalling {{ app.label }} reconnects them.</span><span data-reconnect-no{% if uninstall.reconnects %} hidden{% endif %}>After a reinstall, connect them in {% navpath "Settings" "Connectors" %}.</span></small></span></label>
             <label class="ap-choice"><input type="radio" name="appliances" value="remove">
                 <span><b>Remove them and their history</b>
                 <small>Deletes their readings, incidents and history. This can't be undone.</small></span></label>

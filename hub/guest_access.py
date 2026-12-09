@@ -512,7 +512,7 @@ def _bump_sharing(app_ids):
     for row in rows:
         own = access.own_bound(row["pk"])
         reach = own | access.cover([p for p in row["granted_permissions"] or () if isinstance(p, str)])
-        callers = set(Command.objects.filter(install_id=row["pk"], state__in=OPEN)
+        callers = set(Command.objects.filter(install_id=row["pk"], state__in=OPEN, settled_at__isnull=True)
                       .values_list("appliance_id", flat=True))
         pks |= own | (callers & reach)
     locked = list(Appliance.objects.select_for_update(of=("self",)).filter(pk__in=pks).order_by("pk")

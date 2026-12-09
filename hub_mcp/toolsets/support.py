@@ -476,7 +476,9 @@ def _raw_log(app, process):
             raise ToolError("hub log files aren't available in this process")
         return logfiles.read(process)
     if app not in config.log_apps():
-        raise ToolError(f"logs for {app} aren't exposed; add it in Settings → MCP access if its logs never "
+        from hub import navpath
+
+        raise ToolError(f"logs for {app} aren't exposed; add it in {navpath.settings('MCP access')} if its logs never "
                         "contain guest content")
     record = _install(app)
     if not record.is_container:

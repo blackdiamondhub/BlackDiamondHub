@@ -3,7 +3,7 @@ result_text``, so a state or reason without words can't reach a screen as a code
 from bdh_sdk import appliances as ap
 from bdh_sdk import units
 
-from .common import contract_of
+from .common import CONFIRMED, FINAL, contract_of
 
 #: The heater's mode words (§7.2; ``eco`` is the board's "Energy Saver" preset; the hub says "Eco").
 MODE_WORDS = {"off": "Off", "eco": "Eco", "heat_pump": "Heat pump", "high_demand": "High demand",
@@ -16,17 +16,32 @@ def value_words(appliance, control, value):
     contract = contract_of(appliance)
     ctl = contract.controls.get(control) if contract is not None else None
     label = ctl.label if ctl is not None and ctl.label else "Setting"  # every contract control has a label
-    if value is None:
-        return label
+    if value is None or isinstance(value, (dict, list)):
+        return label  # a structured value (a schedule edit) reads as its control, never as a dict
     if ctl is not None and ctl.type == "enum":
-        return MODE_WORDS.get(value, str(value))  # water_heater/1's values all have words (test_control)
+        try:
+            return MODE_WORDS.get(value, str(value))  # water_heater/1's values all have words (test_control)
+        except TypeError:
+            return str(value)
     if ctl is not None and ctl.type == "bool":
         return f"{label} {ON_OFF.get(bool(value))}"
     if ctl is not None and ctl.unit == "°C" and isinstance(value, (int, float)):
         return units.units().temp_text(float(value))
     if isinstance(value, float) and value.is_integer():
         value = int(value)
-    return f"{value}{(' ' + ctl.unit) if ctl is not None and ctl.unit else ''}"
+    unit = unit_words(ctl.unit, value) if ctl is not None else ""
+    return f"{value}{(' ' + unit) if unit else ''}"
+
+
+def unit_words(unit, value):
+    """``unit`` as it reads after ``value``: a counted word unit is singular for exactly one ("1 portion",
+    "2 portions"); symbols ("%", "°C", "kWh") never change."""
+    if not unit:
+        return ""
+    if unit.isalpha() and unit.islower() and unit.endswith("s") and len(unit) > 2 \
+            and not isinstance(value, bool) and isinstance(value, (int, float)) and abs(value) == 1:
+        return unit[:-1]
+    return unit
 
 
 def clock(dt):
@@ -139,6 +154,72 @@ REASON_WORDS = {
 }
 
 
+#: §11 quiesce copy (UX). The guest line is also every guest's ``writes_disabled`` line, whatever the cause:
+#: no guest string names the hub, maintenance or rollback.
+PAUSED_GUEST = "Control is paused for now. Try again later."
+PAUSED_ADMIN = "Control is paused for maintenance."
+PAUSED_VOICE = "Appliance control is paused right now. Try again later."
+#: The wire reason set this hub can speak: 1 is the SDK 0.66 set, 2 adds ``paused`` (P1, SDK 0.67.0b1).
+REASONS_LEVEL = 2
+
+
+def wire_reason(cmd, reasons=1):
+    """The reason a consumer sees for ``cmd`` (P1): ``paused`` for a quiesce refusal when the caller said it
+    understands reason set 2, else the stored reason (``writes_disabled``). Every consumer op and push goes
+    through here (``test_m5_h2``: a static check over the module)."""
+    reason = getattr(cmd, "reason", "") or None
+    if reason == "writes_disabled" and getattr(cmd, "cause", "") == "paused" and (reasons or 1) >= 2:
+        return "paused"
+    return reason
+
+
+def paused_line(cmd):
+    """The second line for a command refused because control is paused, else None."""
+    if getattr(cmd, "reason", "") == "writes_disabled" and getattr(cmd, "cause", "") == "paused":
+        return PAUSED_GUEST
+    return None
+
+
+#: §13.6 voice line for a ``confirmed`` result (UX): "<App> confirmed it."
+CONFIRMED_VOICE = "{app} confirmed it."
+
+
+def _final_dispatched(cmd):
+    """A class-C ``dispatched`` the sweep closed (§13.2): "Sent", terminal."""
+    return getattr(cmd, "state", "") == "dispatched" and getattr(cmd, "settled_at", None) is not None
+
+
+def is_final(cmd):
+    """Whether ``cmd``'s result is final: a final state, or a terminal ``dispatched``."""
+    return getattr(cmd, "state", "") in FINAL or _final_dispatched(cmd)
+
+
+def wire_state(cmd, reasons=1):
+    """The state a consumer at level ``reasons`` sees: ``confirmed`` needs level 2 (SDK 0.67); a level-1
+    reader gets ``dispatched`` with ``final: true`` ("Sent"). Never ``observed`` for class C."""
+    state = getattr(cmd, "state", "")
+    if state == CONFIRMED and (reasons or 1) < 2:
+        return "dispatched"
+    return state
+
+
+def confirmer(cmd, appliance=None):
+    """The name of the app that confirmed ``cmd`` (its connector), from ``broker.names`` only."""
+    from broker.names import name_for
+
+    from ..models import Appliance
+
+    if appliance is None:
+        appliance = Appliance.objects.filter(pk=getattr(cmd, "appliance_id", None)).first()
+    app_id = getattr(appliance, "source_app", "") or ""
+    return name_for(app_id) if app_id else "its app"
+
+
+def confirmed_voice(cmd, appliance=None):
+    """What the voice assistant says for a ``confirmed`` result."""
+    return CONFIRMED_VOICE.format(app=confirmer(cmd, appliance))
+
+
 def reason_line(reason, device):
     """The hub's second line for ``reason`` (:data:`REASON_WORDS`), naming the device. A reason the hub
     hasn't worded yet (a newer SDK) falls back to the SDK's words; ``test_control_ui`` fails on that in CI."""
@@ -197,8 +278,9 @@ def checking(cmd, now=None):
     return CommandAttempt.objects.filter(command_id=cmd.pk, outcome=UNCERTAIN).exists()
 
 
-def to_dict(cmd, appliance=None, device="water heater", now=None):
-    """A command (or the ``_Reused`` stand-in) for the JSON the admin page and apps read."""
+def to_dict(cmd, appliance=None, device="water heater", now=None, guest=False):
+    """A command (or the ``_Reused`` stand-in) for the JSON the admin page and apps read. ``guest``: the
+    reader is a guest, so a ``writes_disabled`` line never names the hub (§11)."""
     state, reason = cmd.state, (cmd.reason or None)
     observed = ""
     if state == "observed" and appliance is not None and cmd.value_observed is not None:
@@ -207,9 +289,19 @@ def to_dict(cmd, appliance=None, device="water heater", now=None):
         # What it is instead (A7, UX): the value read back, else what it reads now.
         seen = cmd.value_observed if cmd.value_observed is not None else reported(appliance, cmd.control)
         observed = state_line(appliance, cmd.control, seen, device, still=True)
-    waiting = f"Waiting for the {device}" if state == "dispatched" else ""
+    waiting = f"Waiting for the {device}" if state == "dispatched" and not _final_dispatched(cmd) else ""
+    detail_time = ""
+    mark = ""
     if checking(cmd, now):
         words = ap.ResultText("spinner", "Checking", "pending", f"Waiting to hear from the {device}")
+    elif state == CONFIRMED:
+        # §13.6: the hub's own words (the 0.66 SDK has no ``confirmed``): green check, "Confirmed by <App>",
+        # the time on the wall only (controls.js/CSS drop ``detail_time`` on phones).
+        # "Done" with an outlined check: the app says it did it; the hub didn't see it (an observed result
+        # keeps its own words and the solid check).
+        words = ap.ResultText("check", "Done", "good", f"Confirmed by {confirmer(cmd, appliance)}")
+        detail_time = clock(cmd.settled_at)
+        mark = "outline"
     else:
         words = ap.result_text(state, reason, waiting=waiting, observed=observed, device=device)
         if appliance is not None:
@@ -217,13 +309,21 @@ def to_dict(cmd, appliance=None, device="water heater", now=None):
         else:
             words = ap.ResultText(words.icon, _named(words.words, device), words.tone,
                                   _named(_hub_detail(words, reason, device), device))
+        if state == "refused" and reason == "writes_disabled" and (guest or paused_line(cmd)):
+            # §11 UX: red "Not sent" + the guest line. The SDK's head for writes_disabled ("Not allowed: Control
+            # is off for this hub") names the hub, so the head is replaced too, not only the second line.
+            words = ap.ResultText("x", "Not sent", "bad", PAUSED_GUEST)
     out = {
         "command_id": str(cmd.command_id) if cmd.command_id else None,
         "state": state,
         "reason": reason,
-        "final": state in ap.FINAL_STATES,
+        "final": is_final(cmd),
         "icon": words.icon, "words": words.words, "tone": words.tone, "detail": words.detail,
     }
+    if detail_time:
+        out["detail_time"] = detail_time
+    if mark:
+        out["mark"] = mark  # "outline": the outlined check (confirmed by the app), not the solid one
     if getattr(cmd, "request_id", None):
         # S2: the caller's request id, and whether this is the recorded outcome of it (a replay) rather than
         # a fresh decision. The SDK settles a retry after a maybe-sent attempt only on replayed + same id.
@@ -238,14 +338,19 @@ def to_dict(cmd, appliance=None, device="water heater", now=None):
     return out
 
 
-def wire(cmd):
+def wire(cmd, reasons=1):
     """A command (or the ``_Reused`` stand-in) as the broker's S9 ``CommandResult``: exactly
     ``{command_id, state, reason, at, value_observed}``, plus ``replayed`` and the caller's ``request_id``
-    when a request id was given. Every state but ``refused`` has a command id (the stand-in is refused)."""
+    when a request id was given, and ``final: true`` for a terminal ``dispatched`` (§13.2). Every state but
+    ``refused`` has a command id (the stand-in is refused). ``reasons``: the level the caller negotiated
+    (:func:`wire_reason`; level 2 also knows ``confirmed``, level 1 reads it as a terminal ``dispatched``)."""
     at = cmd.settled_at or getattr(cmd, "dispatched_at", None) or cmd.issued_at
-    out = {"command_id": str(cmd.command_id) if cmd.command_id else None, "state": cmd.state,
-           "reason": cmd.reason or None, "at": at.timestamp() if at else None,
+    state = wire_state(cmd, reasons)
+    out = {"command_id": str(cmd.command_id) if cmd.command_id else None, "state": state,
+           "reason": wire_reason(cmd, reasons), "at": at.timestamp() if at else None,
            "value_observed": cmd.value_observed if cmd.state == "observed" else None}
+    if state == "dispatched" and is_final(cmd):
+        out["final"] = True
     if out["command_id"] is None and out["state"] != "refused":
         raise AssertionError("a command result without a command id")
     if getattr(cmd, "request_id", None):

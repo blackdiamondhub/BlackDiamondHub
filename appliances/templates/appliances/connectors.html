@@ -39,6 +39,15 @@
     .ap-found .nm { display: flex; flex-direction: column; gap: 4px; margin: 12px 0 8px; }
     .ap-found .nm label { color: var(--mut); font-size: 13px; }
     .ap-con .ap-src { color: var(--fg, #eef3fa); }
+    /* §13.6: a build's settle change, muted, under the connector's header; 48 px ✕. */
+    /* Padded like a .hst-row (16 px); the icon on the first line, the text indented under it; the 48 px ✕
+       overlaps the padding so the note is no taller than its text plus a row's padding. */
+    .ap-settle-note { display: flex; align-items: flex-start; gap: 10px; padding: 16px 22px; border-bottom: 1px solid rgba(255,255,255,.05);
+                      color: var(--mut); font-size: 14px; line-height: 20px; }
+    .ap-settle-note > i { flex: none; width: 16px; line-height: 20px; text-align: center; }
+    .ap-settle-note .txt { flex: 1 1 auto; min-width: 0; }
+    .ap-settle-note form { flex: none; margin: -14px -12px -14px 0; }
+    .ap-settle-note .ap-x { width: 48px; height: 48px; display: inline-flex; align-items: center; justify-content: center; background: none; border: 0; color: var(--mut); font-size: 16px; cursor: pointer; }
     .ap-found .acts .hst-btn, .ap-ign .acts .hst-btn, .ap-approve .hst-btn { min-height: 52px; height: 52px; padding: 0 26px; font-size: 16px; }
     .ap-ign summary { list-style: none; display: flex; align-items: center; min-height: 52px; padding: 0 22px; color: var(--acc2); cursor: pointer; font-size: 15px; }
     .ap-ign summary::-webkit-details-marker { display: none; }
@@ -78,6 +87,7 @@
             <p>Removing an appliance also deletes its readings, incidents and history.</p>
         </div>
     </div>
+    {% include "appliances/_paused.html" %}
     {% if created %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Added.</div>{% endif %}
     {% if connected %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> {{ connected }} is connected to {{ connected_to }}.</div>{% endif %}
     {% if gone %}<div id="guests-note" class="hst-note info" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ gone }} isn't installed any more. Nothing has changed.</div>{% endif %}
@@ -118,7 +128,7 @@
             {% csrf_token %}
             <input type="hidden" name="stamp" value="{{ f.stamp }}">
             <div class="lbl">
-                <b>{{ f.app }} found a {{ f.noun }}: {{ f.p.name }}</b>
+                <b>{{ f.line }}</b>
                 <small>Connect it to see how it's doing and get its alerts on the hub.</small>
                 <div class="nm"><label for="nm-{{ f.p.pk }}">Name on the hub</label>
                     <input id="nm-{{ f.p.pk }}" class="hst-in txt" name="appliance_name" value="{{ f.p.name }}" maxlength="80" required></div>
@@ -174,6 +184,16 @@
     {% for row in rows %}
     <section class="hst-card" id="connector-{{ row.install.app_id }}">
         <h3>{{ row.name }}</h3>
+        {% if row.settle_note %}
+        <div class="ap-settle-note" id="settle-note-{{ row.settle_note.pk }}" role="status">
+            <i class="fas fa-circle-info" aria-hidden="true"></i>
+            <span class="txt">{{ row.settle_note.text }}</span>
+            <form method="post" action="{% url 'appliances_settle_note_dismiss' row.settle_note.pk %}">
+                {% csrf_token %}
+                <button type="submit" class="ap-x" aria-label="Dismiss"><i class="fas fa-xmark" aria-hidden="true"></i></button>
+            </form>
+        </div>
+        {% endif %}
         {% for item in row.appliances %}
         <div class="hst-row" id="appliance-{{ item.appliance.key }}">
             <div class="lbl">
@@ -215,8 +235,7 @@
             {% else %}
             {% if item.control.state == 'renew' %}<div class="hst-note info"><i class="fas fa-circle-info" aria-hidden="true"></i> The connector was updated, so control is off until you allow it again.</div>{% endif %}
             <div class="can">Can change: {{ item.control.can }}</div>
-            <div class="hst-note warn"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> It heats water. Changes affect hot water for anyone staying.</div>
-            <div class="hst-note warn"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> Not yet tested on this heater.</div>
+            {% for w in item.control.warns %}<div class="hst-note warn"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> {{ w }}</div>{% endfor %}
             <form method="post" action="{% url 'appliances_control_allow' item.appliance.key %}" class="ap-allow">
                 {% csrf_token %}
                 <input type="hidden" name="pk" value="{{ item.appliance.pk }}">

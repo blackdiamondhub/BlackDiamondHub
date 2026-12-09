@@ -1,5 +1,5 @@
 {% extends 'base.html' %}
-{% load static %}
+{% load static navpath %}
 
 {% block navbar_title %}Appliances{% endblock %}
 
@@ -119,6 +119,7 @@
     </svg>
     <h1>Appliances</h1>
     <form hidden aria-hidden="true" id="apc-csrf">{% csrf_token %}</form>
+    {% include "appliances/_paused.html" %}
     {% if no_connector_note %}<div class="ap-info" role="status"><span><i class="fas fa-circle-info" aria-hidden="true"></i>{{ no_connector_note }}</span><a href="{% url 'appliances_connectors' %}">Connect or remove them ›</a></div>{% endif %}
     {% if acked %}<div class="ap-note" role="status"><i class="fas fa-check" aria-hidden="true"></i> Acknowledged. No more reminders unless it gets worse.</div>{% endif %}
     {% for i in hub_alerts %}
@@ -239,7 +240,7 @@
         </details>
     </section>
     {% empty %}
-    <p class="ap-empty">No appliances yet. Add one under <a href="{% url 'appliances_connectors' %}">Settings &rsaquo; Connectors</a>.</p>
+    <p class="ap-empty">No appliances yet. Add one under <a href="{% url 'appliances_connectors' %}">{% navpath "Settings" "Connectors" %}</a>.</p>
     {% endfor %}
 </div>
 

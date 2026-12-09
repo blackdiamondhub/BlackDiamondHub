@@ -21,6 +21,7 @@ from django.contrib.auth import views as auth_views
 from django.views.static import serve as serve_media
 
 from . import views
+from appliances.control import confirm as appliance_confirm
 from broker import ticket_views
 from hub import views as hub_views
 
@@ -41,6 +42,10 @@ urlpatterns = [
     path('_bdh/tickets/page', ticket_views.page, name='ticket_page'),
     path('_bdh/tickets/read', ticket_views.read, name='ticket_read'),
     path('_bdh/tickets/action', ticket_views.action, name='ticket_action'),
+    # Screen confirmation (seam S14): the hub's own hold sheet for a confirm: "screen" control.
+    path('_bdh/confirm/prepare', appliance_confirm.prepare, name='confirm_prepare'),
+    path('_bdh/confirm/<uuid:conf_id>/redeem', appliance_confirm.redeem, name='confirm_redeem'),
+    path('_bdh/confirm/<uuid:conf_id>/cancel', appliance_confirm.cancel, name='confirm_cancel'),
 ]
 
 # Hub apps are mounted from their PluginSpec (see settings.HUB_PLUGINS).

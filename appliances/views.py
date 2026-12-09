@@ -20,7 +20,7 @@ from broker.models import AppInstall
 from hub_settings.views import _render, staff_page
 
 from . import connector, howto, identity, outbox, rules, worker
-from .control import results
+from .control import quiesce, results
 from .models import FAILED, LIVE_STATES, OPEN, PENDING, Appliance, Delivery, Incident, Mapping
 
 VERDICT_LABELS = {ap.GOOD: "Good", ap.CHECK: "Worth a look", ap.PROBLEM: "Problem", ap.CRITICAL: "Urgent",
@@ -166,12 +166,16 @@ def _control_card(appliance, now):
     from .control import common, ui
 
     contract = common.contract_of(appliance)
+    if common.transport_for(appliance) == common.EXECUTE:
+        from .control import execute_path
+
+        contract = execute_path.effective_contract(appliance)  # what it may be sent, not what it declares
     if contract is None or not contract.controls:
         return {"controls": None, "changes": [], "changes_more": False}
     rows, more = ui.changes(appliance, now=now)
     # An appliance its connector registered (M5) is read-only here: its app's page sends, through the
-    # hub confirm sheet (H2). Its Changes list stays.
-    controls = None if appliance.source_app else ui.section(appliance, now=now)
+    # hub confirm sheet (H2). Its section says so (or that control is paused); its Changes list stays.
+    controls = ui.section(appliance, now=now)
     return {"controls": controls, "changes": rows, "changes_more": more}
 
 
@@ -207,6 +211,7 @@ def appliances_page(request):
         "hub_alerts": list(Incident.objects.filter(appliance__isnull=True, family=rules.HISTORY,
                                                    state__in=LIVE_STATES).order_by("-opened_at")),
         "acked": request.GET.get("acked") == "1",
+        "paused": quiesce.notice(),
     })
 
 
@@ -309,6 +314,12 @@ def _type_title(type_id):
         return type_id
 
 
+def _name_for(app_id):
+    from broker.names import name_for
+
+    return name_for(app_id)
+
+
 def _install_name(install):
     from broker.names import install_name
 
@@ -404,14 +415,38 @@ def _control_row(appliance):
     has no controls."""
     from .control import common, gate, policy
 
-    contract = common.contract_of(appliance)
+    transport = common.transport_for(appliance)
+    if transport == common.EXECUTE:
+        # M5 H2 §2: a connector appliance's authority is its admitted contract plus this approval; no
+        # ESPHome mapping, write gate or mapping roles. Connect comes first (fail closed, Q5).
+        contract, _ = policy.effective_authority(appliance)
+        if appliance.approved_at is None:
+            return None
+    elif transport == common.INHUB:
+        contract = common.contract_of(appliance)
+    else:
+        return None
     if contract is None or not contract.controls:
         return None
     can = ", ".join((c.label or n).lower() for n, c in contract.controls.items())
-    if not gate.is_open():
+    if transport == common.INHUB and not gate.is_open():
         return {"state": "gate_closed", "can": can}
-    state = policy.approval_state(appliance.pk)
-    return {"state": {"ok": "on", "renew": "renew"}.get(state, "allow"), "can": can}
+    state = policy.approval_state(appliance.pk, transport=transport)
+    return {"state": {"ok": "on", "renew": "renew"}.get(state, "allow"), "can": can,
+            "warns": _CONTROL_WARNS.get(_base_type(appliance.type), ())}
+
+
+#: The facts under "Allow control", per base type (a feeder or lights never get the water heater's).
+_CONTROL_WARNS = {
+    "water_heater/1": ("It heats water. Changes affect hot water for anyone staying.",
+                       "Not yet tested on this heater."),
+}
+
+
+def _base_type(type_id):
+    from .control import nouns
+
+    return nouns.base_of(type_id)
 
 
 def _guest_row(install, shares):
@@ -454,22 +489,44 @@ def connectors(request, errors=None, form=None, status=200):
                           "approved": (a.approved_at is not None) if own
                           else bool(getattr(a, "mapping", None) and a.mapping.approved),
                           "change": bool(bindings.candidates(a)),
-                          # M5: Connect is the grant; the app sends through the confirm sheet (H2).
-                          "control": None if own else _control_row(a),
+                          # M5 H2: Connect is the grant; Allow control is the admin's control approval.
+                          "control": _control_row(a),
                           "unapproved": a.approved_at is None,
                           # Under its reading app's own header: no "Reading from" line (the same app).
                           "source": _source_line(install, install.app_id) if own else ""})
         # An app that finds its appliances itself (appliances.register) adds none by hand here.
         finds = grants.APPLIANCES_REGISTER in (install.requested_permissions or ())
         rows.append({"install": install, "name": _install_name(install), "types": [(t, _type_title(t)) for t in types],
-                     "appliances": items, "guests": _guest_row(install, shares), "finds": finds})
+                     "appliances": items, "guests": _guest_row(install, shares), "finds": finds,
+                     "settle_note": _settle_note(install)})
     form = form or {}
     q = request.GET
     found = _found_rows(connector_ops.found(), just_ignored=notes.pop("ignored_pk", ""))
-    return _render(request, "appliances/connectors.html", "connectors", rows=rows, loose=_loose_rows(now),
+    return _render(request, "appliances/connectors.html", "connectors", paused=quiesce.notice(), rows=rows,
+                   loose=_loose_rows(now),
                    found=found, ignored=_ignored_rows(connector_ops.ignored()),
                    errors_for=(errors or {}).get(form.get("app_id"), {}), form=form, created=q.get("created", ""),
                    deleted=q.get("deleted") == "1", status=status, **notes)
+
+
+def _settle_note(install):
+    """§13.6: the muted note under a connector whose last build changed how results settle, or None."""
+    from .control import settle_notes
+
+    note = settle_notes.live(install.pk)
+    if note is None:
+        return None
+    return {"pk": note.pk, "text": settle_notes.note_text(note.version, note.changes)}
+
+
+@staff_page
+@require_POST
+def settle_note_dismiss(request, pk):
+    """Settings → Connectors: the ✕ on a connector's settle note. Idempotent; the next build clears it."""
+    from .models import SettleNote
+
+    SettleNote.objects.filter(pk=pk, dismissed_at__isnull=True).update(dismissed_at=timezone.now())
+    return redirect(reverse("appliances_connectors"))
 
 
 # -- proposals (M5: a connector's appliances.register; an admin connects or ignores each) ----------------
@@ -520,12 +577,22 @@ def _found_rows(proposals, just_ignored=""):
 
     installs = _installs()
     names = {a: _install_name(i) for a, i in installs.items()}
-    rows = [{"p": p, "app": names.get(p.app_id, p.app_id), "noun": _type_title(p.type).lower(),
+    from .control import nouns
+
+    from broker.names import name_for
+
+    def app(p):  # never the bare id: the one place that names apps (broker.names)
+        return names.get(p.app_id) or name_for(p.app_id)
+
+    def line(p):
+        return nouns.found_line(app(p), p.type, [p.name])
+
+    rows = [{"p": p, "app": app(p), "line": line(p),
              "stamp": _stamp(p, installs), "ignored": False} for p in proposals]
     if just_ignored.isdigit():
         p = ApplianceProposal.objects.filter(pk=int(just_ignored)).first()
         if p is not None and IgnoredProposal.objects.filter(app_id=p.app_id, local_id=p.local_id).exists():
-            rows.append({"p": p, "app": names.get(p.app_id, p.app_id), "noun": _type_title(p.type).lower(),
+            rows.append({"p": p, "app": app(p), "line": line(p),
                          "stamp": _stamp(p, installs), "ignored": True})
             rows.sort(key=lambda r: (r["p"].app_id, r["p"].name, r["p"].local_id))  # the Meta order
     return rows
@@ -534,7 +601,7 @@ def _found_rows(proposals, just_ignored=""):
 def _ignored_rows(pairs):
     installs = _installs()
     names = {a: _install_name(i) for a, i in installs.items()}
-    return [{"row": r, "p": p, "app": names.get(r.app_id, r.app_id),
+    return [{"row": r, "p": p, "app": names.get(r.app_id) or _name_for(r.app_id),
              "stamp": _stamp(p, installs) if p is not None else "",
              "type_title": _type_title(p.type) if p is not None else ""} for r, p in pairs]
 
@@ -1353,13 +1420,14 @@ def control_allow(request, key):
     is the page that shows the outcome (the flash below). A plain form post gets the redirect."""
     from hub_settings.views import wants_json
 
-    from .control import gate, policy
+    from .control import common, gate, policy
 
     appliance = _posted_appliance(request, key)
     back = reverse("appliances_connectors")
     ok = False
     if appliance is not None:
-        if not gate.is_open():
+        # The write gate is the in-hub transport's; a connector appliance doesn't need it (H2 §2).
+        if common.transport_for(appliance) == common.INHUB and not gate.is_open():
             _flash(request, control_err=appliance.name, control_why="control is off for this hub")
         else:
             try:

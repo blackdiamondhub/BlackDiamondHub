@@ -16,6 +16,7 @@ HOLD_PAGES = {
     "appliances/templates/appliances/connectors.html": ("connectors", "connectors_no_connector",
                                                         "connectors_allow_control"),
     "hub_settings/templates/hub_settings/ha.html": ("home_assistant",),
+    "broker/templates/broker/_confirm_sheet.html": ("confirm_sheet",),
     "hub_settings/templates/hub_settings/_ha_mode.html": ("ha_limits_off",),
     "hub/static/hub/home_edit.js": ("home_edit",),
     "wallscreens/templates/wallscreens/_row.html": ("wall_screen_sign_in", "wall_screens"),

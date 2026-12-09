@@ -16,7 +16,10 @@ Exactly one send per attempt, and every failure is classified once:
 - :class:`Outcome` ``uncertain`` for everything else: a lost or unreadable reply, a 502 (the app didn't
   answer: it may have been mid-write), any 5xx, a malformed 200. Never retried: a retry is a second
   write.
-- :class:`Outcome` ``accepted`` for the connector's ``accepted``.
+- :class:`Outcome` ``accepted`` for the connector's ``accepted``; ``confirmed`` for its ``confirmed`` (SDK
+  0.67, §13.4: the vendor positively confirmed the write). Only a generation that declared
+  ``execute_results: 2`` at the attempt's preflight may settle a class-C command with it
+  (``execute_path.record``); for anyone else it counts as ``accepted``.
 """
 import json
 import logging
@@ -34,12 +37,12 @@ PATH = "/_bdh/appliances/execute"
 ANSWER_GRACE = 10.0
 MIN_TIMEOUT, MAX_TIMEOUT = 2.0, 30.0
 
-ACCEPTED, REFUSED, UNCERTAIN = "accepted", "refused", "uncertain"
+ACCEPTED, REFUSED, UNCERTAIN, CONFIRMED = "accepted", "refused", "uncertain", "confirmed"
 
 
 @dataclass(frozen=True)
 class Outcome:
-    result: str  # accepted | refused | uncertain
+    result: str  # accepted | confirmed | refused | uncertain
     reason: str = ""
     message: str = ""
     served: tuple = ()  # (image, token fingerprint) of the container that answered, per the supervisor
@@ -52,7 +55,7 @@ def fence(install, image, binding_pk):
     return {"image": digest, "version": install.version or "", "binding": int(binding_pk)}
 
 
-def body(install, image, appliance, binding, command):
+def body(install, image, appliance, binding, command, authority=None):
     """The request body: ``{"seam": 1, "appliance", "command", "fence"}``. ``command`` is the S2/S4
     envelope (``bdh_sdk.appliances.Command``); ``binding`` the active binding (its contract names an
     extension, when the connector declared one)."""
@@ -63,8 +66,12 @@ def body(install, image, appliance, binding, command):
                           local_id=appliance.local_id).to_dict()
     if not isinstance(command, ap.Command):
         raise TypeError("command must be a bdh_sdk.appliances.Command")
-    return {"seam": 1, "appliance": ref, "command": command.to_dict(),
-            "fence": fence(install, image, binding.pk)}
+    cmd = command.to_dict()
+    if authority:
+        # §12: the admitted authority the command was accepted under. SDKs before the fence ignore it
+        # (``Command.from_dict`` reads only its own fields); the fenced SDK checks preflight's echo of it.
+        cmd["authority"] = authority
+    return {"seam": 1, "appliance": ref, "command": cmd, "fence": fence(install, image, binding.pk)}
 
 
 def classify(status, data):
@@ -84,6 +91,8 @@ def classify(status, data):
     result = answer.get("result")
     if result == ACCEPTED:
         return Outcome(ACCEPTED)
+    if result == CONFIRMED:
+        return Outcome(CONFIRMED)
     if result == REFUSED:
         reason = answer.get("reason")
         if reason in ap.CONNECTOR_REASONS:
@@ -113,7 +122,7 @@ class ExecuteTransport(Transport):
     def send(self, appliance_pk, ticket, translated, send_by_ts, wait=None):
         raise NotSent("invalid_translation", "the execute transport is called through execute()")
 
-    def execute(self, install, image, appliance, binding, command, now_ts):
+    def execute(self, install, image, appliance, binding, command, now_ts, authority=None):
         """Send ``command`` (one attempt) to ``install`` pinned to ``image``. Returns an :class:`Outcome`;
         raises :class:`NotSent` only when nothing can have reached the handler. Called with no
         transaction open (the connector's preflight takes the appliance's lock)."""
@@ -127,7 +136,8 @@ class ExecuteTransport(Transport):
             raise RuntimeError("execute() must not run inside a transaction: the preflight needs the lock")
         if not image:
             raise NotSent("not_admitted", "no admitted build to pin the call to")
-        payload = json.dumps(body(install, image, appliance, binding, command), separators=(",", ":")).encode()
+        payload = json.dumps(body(install, image, appliance, binding, command, authority),
+                             separators=(",", ":")).encode()
         timeout = max(MIN_TIMEOUT, min(MAX_TIMEOUT, float(command.send_by) - now_ts + ANSWER_GRACE))
         tokens = (self._tokens or signing_tokens)(install)
         if not tokens:

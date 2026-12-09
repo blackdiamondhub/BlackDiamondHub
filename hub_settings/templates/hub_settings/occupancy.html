@@ -1,5 +1,5 @@
 {% extends 'hub_settings/_layout.html' %}
-{% load broker_tags %}
+{% load broker_tags navpath %}
 
 {% block section %}
 <style>
@@ -16,7 +16,7 @@
     <div>
         <h2>Away &amp; home</h2>
         <p>Apps that know what "away", "preparing" and "home" mean for their own devices. The lodge's modes
-           tell them through an MCP token with the <code>occupancy:control</code> scope (Settings → MCP access).</p>
+           tell them through an MCP token with the <code>occupancy:control</code> scope ({% navpath "Settings" "MCP access" %}).</p>
     </div>
 </div>
 <section class="hst-card" id="oc" data-url="{% url 'hub_settings_occupancy' %}">

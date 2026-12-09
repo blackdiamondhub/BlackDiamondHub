@@ -102,7 +102,7 @@ def on_readings(ticket, decoded, fence, now_ts=None, baseline=None):
         if contract is None:
             return
         busy, ours = set(), set()
-        for cmd in Command.objects.filter(appliance_id=appliance.pk, state__in=OPEN).order_by("issued_at"):
+        for cmd in Command.objects.filter(appliance_id=appliance.pk, state__in=OPEN, settled_at__isnull=True).order_by("issued_at"):
             ctl = contract.controls.get(cmd.control)
             busy.add(cmd.control)
             sensor = (ctl.observe or {}).get("sensor") if ctl is not None else None
@@ -201,7 +201,7 @@ def expire(now=None):
     from . import pipeline
 
     now = now or timezone.now()
-    due = (Command.objects.filter(state__in=OPEN, observe_by__lt=now - OBSERVE_GRACE)
+    due = (Command.objects.filter(state__in=OPEN, settled_at__isnull=True, observe_by__lt=now - OBSERVE_GRACE)
            .values_list("pk", "appliance_id"))
     for pk, appliance_pk in list(due):
         with transaction.atomic():
@@ -210,6 +210,14 @@ def expire(now=None):
             if cmd is None:
                 continue
             attempt = _current_attempt(pk)
+            if cmd.transport == "execute" and CommandAttempt.objects.filter(
+                    command_id=pk, transport="execute", outcome__in=OUTSTANDING).exists():
+                continue  # a live execute attempt is execute_path.sweep's (r4): never ended under it here
+            if (cmd.transport == "execute" and cmd.settle_class == "C" and cmd.state == DISPATCHED
+                    and attempt is not None and attempt.outcome == SENT and cmd.permit_attempt == attempt.pk):
+                # §13.2: nothing to observe and no confirmation: "Sent", final. Never timed_out or confirmed.
+                pipeline.settle(pk, DISPATCHED, "", now)
+                continue
             if attempt is None:
                 outstanding = CommandAttempt.objects.filter(command_id=pk, outcome__in=OUTSTANDING)
                 if outstanding.exists():

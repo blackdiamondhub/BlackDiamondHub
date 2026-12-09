@@ -548,7 +548,10 @@ class HubSpeakers:
             volume = min(volume, max_volume())
         ids = _ids(speakers)
         if not night and night_now():
-            raise sdk.AnnounceError("it's night on the hub (Settings → Display); pass night=True to play anyway")
+            from hub import navpath
+
+            raise sdk.AnnounceError(f"it's night on the hub ({navpath.settings('Display')}); pass night=True to play "
+                                    "anyway")
         jobs, statuses = plan(inventory.resolve(ids, wait=_remaining(deadline) - SEND_MARGIN), None)
         if jobs:
             data = bytes(data)

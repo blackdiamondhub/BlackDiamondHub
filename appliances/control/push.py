@@ -25,12 +25,14 @@ def _queue(cmd_id):
     from broker import events_bridge
 
     from ..models import Command
+    from .consumer import reasons_for
     from .results import wire
 
     try:
         cmd = Command.objects.filter(pk=cmd_id).first()
         if cmd is None or cmd.install_id is None or not cmd.install_gen:
             return
-        events_bridge.send_to_install(cmd.install_id, cmd.install_gen, f"{TOPIC}{cmd.command_id}", wire(cmd))
+        events_bridge.send_to_install(cmd.install_id, cmd.install_gen, f"{TOPIC}{cmd.command_id}",
+                                     wire(cmd, reasons_for(cmd.install_id, cmd.install_gen)))
     except Exception:  # noqa: BLE001 - never fail the write that settled it
         log.exception("appliances: result push for %s not queued", cmd_id)

@@ -1,0 +1,493 @@
+{
+ "gemstone": {
+  "controls": {
+   "gemstone_autopilot": {
+    "alert_external": false,
+    "fields": {
+     "add_categories": {
+      "items": {
+       "max_length": 80,
+       "type": "str"
+      },
+      "max_items": 64,
+      "type": "list"
+     },
+     "allow_animated": {
+      "type": "bool"
+     },
+     "allow_static": {
+      "type": "bool"
+     },
+     "brightness": {
+      "max": 100,
+      "min": 1,
+      "type": "int"
+     },
+     "device_ids": {
+      "items": {
+       "max_length": 80,
+       "type": "str"
+      },
+      "max_items": 20,
+      "type": "list"
+     },
+     "enabled": {
+      "type": "bool"
+     },
+     "remove_categories": {
+      "items": {
+       "max_length": 80,
+       "type": "str"
+      },
+      "max_items": 64,
+      "type": "list"
+     },
+     "schedule": {
+      "fields": {
+       "off_time": {
+        "max_length": 5,
+        "type": "str"
+       },
+       "on_offset": {
+        "max": 120,
+        "min": -120,
+        "step": 5,
+        "type": "int"
+       }
+      },
+      "type": "object"
+     }
+    },
+    "guest": false,
+    "kind": "action",
+    "label": "Change Autopilot",
+    "observe": null,
+    "rate": {
+     "admin": "60/h",
+     "cap": "120/h"
+    },
+    "type": "object"
+   },
+   "gemstone_dark_tonight": {
+    "alert_external": false,
+    "guest": true,
+    "kind": "action",
+    "label": "Lights off tonight",
+    "observe": null,
+    "rate": {
+     "cap": "60/min",
+     "guest": "30/min"
+    },
+    "type": "bool"
+   },
+   "gemstone_keep_on": {
+    "alert_external": false,
+    "fields": {
+     "until": {
+      "max_length": 5,
+      "required": true,
+      "type": "str"
+     }
+    },
+    "guest": true,
+    "kind": "action",
+    "label": "Keep on until",
+    "observe": null,
+    "rate": {
+     "cap": "60/min",
+     "guest": "30/min"
+    },
+    "type": "object"
+   },
+   "gemstone_play": {
+    "alert_external": false,
+    "fields": {
+     "brightness": {
+      "max": 100,
+      "min": 1,
+      "type": "int"
+     },
+     "color": {
+      "max_length": 7,
+      "type": "str"
+     },
+     "name": {
+      "max_length": 40,
+      "type": "str"
+     },
+     "pattern": {
+      "max_length": 80,
+      "type": "str"
+     }
+    },
+    "guest": true,
+    "kind": "action",
+    "label": "Play a pattern",
+    "observe": null,
+    "rate": {
+     "cap": "60/min",
+     "guest": "30/min"
+    },
+    "type": "object"
+   },
+   "gemstone_preview": {
+    "alert_external": false,
+    "fields": {
+     "spec": {
+      "fields": {
+       "animation": {
+        "required": true,
+        "type": "enum",
+        "values": [
+         "accent",
+         "around",
+         "chase",
+         "eyeball",
+         "fade",
+         "fireworks",
+         "flicker",
+         "flow",
+         "ghost",
+         "glitch",
+         "glitter",
+         "gradient",
+         "gradient_wave",
+         "isofade",
+         "marquee",
+         "motionless",
+         "multipulse",
+         "pacman",
+         "pulse",
+         "pyramid_chase",
+         "smooth",
+         "spectrum",
+         "spotlight",
+         "stack",
+         "starry",
+         "stretch",
+         "sway",
+         "tremor",
+         "wave"
+        ]
+       },
+       "background": {
+        "max_length": 7,
+        "type": "str"
+       },
+       "brightness": {
+        "max": 100,
+        "min": 1,
+        "type": "int"
+       },
+       "colors": {
+        "items": {
+         "max_length": 7,
+         "type": "str"
+        },
+        "max_items": 20,
+        "required": true,
+        "type": "list"
+       },
+       "direction": {
+        "max": 4,
+        "min": 0,
+        "type": "int"
+       },
+       "name": {
+        "max_length": 60,
+        "type": "str"
+       },
+       "params": {
+        "fields": {
+         "length": {
+          "max": 200,
+          "min": 0,
+          "type": "int"
+         },
+         "off": {
+          "max": 200,
+          "min": 0,
+          "type": "int"
+         },
+         "on": {
+          "max": 200,
+          "min": 0,
+          "type": "int"
+         },
+         "spacing": {
+          "max": 200,
+          "min": 0,
+          "type": "int"
+         }
+        },
+        "type": "object"
+       },
+       "speed": {
+        "max": 255,
+        "min": 0,
+        "type": "int"
+       }
+      },
+      "required": true,
+      "type": "object"
+     },
+     "start": {
+      "type": "bool"
+     }
+    },
+    "guest": true,
+    "kind": "action",
+    "label": "Show a design",
+    "observe": null,
+    "rate": {
+     "cap": "60/min",
+     "guest": "30/min"
+    },
+    "type": "object"
+   },
+   "gemstone_timer_edit": {
+    "alert_external": false,
+    "fields": {
+     "id": {
+      "max_length": 80,
+      "type": "str"
+     },
+     "op": {
+      "required": true,
+      "type": "enum",
+      "values": [
+       "save",
+       "enable",
+       "disable",
+       "delete"
+      ]
+     },
+     "schedule": {
+      "fields": {
+       "days": {
+        "items": {
+         "max": 6,
+         "min": 0,
+         "type": "int"
+        },
+        "max_items": 7,
+        "type": "list"
+       },
+       "design": {
+        "max_length": 80,
+        "type": "str"
+       },
+       "enabled": {
+        "type": "bool"
+       },
+       "end": {
+        "max_length": 5,
+        "type": "str"
+       },
+       "id": {
+        "max_length": 80,
+        "type": "str"
+       },
+       "lights": {
+        "items": {
+         "max_length": 80,
+         "type": "str"
+        },
+        "max_items": 20,
+        "required": true,
+        "type": "list"
+       },
+       "name": {
+        "max_length": 60,
+        "type": "str"
+       },
+       "off": {
+        "max_length": 7,
+        "required": true,
+        "type": "str"
+       },
+       "on": {
+        "max_length": 7,
+        "required": true,
+        "type": "str"
+       },
+       "on_offset": {
+        "max": 120,
+        "min": -120,
+        "type": "int"
+       },
+       "repeat": {
+        "required": true,
+        "type": "enum",
+        "values": [
+         "daily",
+         "weekly",
+         "yearly"
+        ]
+       },
+       "start": {
+        "max_length": 5,
+        "type": "str"
+       }
+      },
+      "type": "object"
+     }
+    },
+    "guest": false,
+    "kind": "action",
+    "label": "Change a schedule",
+    "observe": null,
+    "rate": {
+     "admin": "60/h",
+     "cap": "120/h"
+    },
+    "type": "object"
+   },
+   "gemstone_tonight": {
+    "alert_external": false,
+    "fields": {
+     "off_time": {
+      "max_length": 5,
+      "type": "str"
+     },
+     "on_offset": {
+      "max": 120,
+      "min": -120,
+      "step": 5,
+      "type": "int"
+     }
+    },
+    "guest": true,
+    "kind": "action",
+    "label": "Tonight's on and off times",
+    "observe": null,
+    "rate": {
+     "cap": "60/min",
+     "guest": "30/min"
+    },
+    "type": "object"
+   },
+   "gemstone_undo": {
+    "alert_external": false,
+    "fields": {
+     "of": {
+      "max_length": 64,
+      "required": true,
+      "type": "str"
+     }
+    },
+    "guest": true,
+    "kind": "action",
+    "label": "Undo",
+    "observe": null,
+    "rate": {
+     "cap": "60/min",
+     "guest": "30/min"
+    },
+    "type": "object"
+   }
+  },
+  "extends": "lights/1",
+  "id": "gemstone.lights/1",
+  "minor": 0,
+  "owner": "gemstone",
+  "rate": {},
+  "sensitivity": "normal",
+  "sensors": {
+   "gemstone_pattern_id": {
+    "kind": "str",
+    "required": false,
+    "unit": ""
+   },
+   "gemstone_pattern_name": {
+    "kind": "str",
+    "required": false,
+    "unit": ""
+   }
+  },
+  "title": "Gemstone lights"
+ },
+ "petkit": {
+  "controls": {
+   "petkit_schedule_edit": {
+    "alert_external": false,
+    "confirm": "screen",
+    "fields": {
+     "change": {
+      "fields": {
+       "day": {
+        "max": 7,
+        "min": 1,
+        "required": true,
+        "type": "int"
+       },
+       "name": {
+        "max_length": 32,
+        "type": "str"
+       },
+       "operation": {
+        "required": true,
+        "type": "enum",
+        "values": [
+         "add",
+         "edit",
+         "remove",
+         "pause"
+        ]
+       },
+       "original_seconds": {
+        "max": 86399,
+        "min": 0,
+        "type": "int"
+       },
+       "paused": {
+        "type": "bool"
+       },
+       "portions": {
+        "max": 5,
+        "min": 1,
+        "type": "int"
+       },
+       "time": {
+        "max_length": 5,
+        "type": "str"
+       }
+      },
+      "required": true,
+      "type": "object"
+     },
+     "revision": {
+      "max_length": 64,
+      "required": true,
+      "type": "str"
+     }
+    },
+    "guest": false,
+    "kind": "action",
+    "label": "Change the feeding schedule",
+    "observe": null,
+    "rate": {
+     "admin": "20/h",
+     "cap": "30/h"
+    },
+    "type": "object"
+   }
+  },
+  "extends": "pet_feeder/1",
+  "id": "petkit.feeder/1",
+  "minor": 0,
+  "owner": "petkit",
+  "rate": {
+   "appliance_cap": "20/h"
+  },
+  "sensitivity": "normal",
+  "sensors": {
+   "petkit_desiccant_days": {
+    "kind": "num",
+    "required": false,
+    "unit": "d"
+   }
+  },
+  "title": "PetKit feeder"
+ }
+}
