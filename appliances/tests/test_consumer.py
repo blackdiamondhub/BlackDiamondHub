@@ -23,7 +23,7 @@ from broker.tests.base import auth, make_install, manifest, reset_broker
 from hub import guest_access
 from hub_settings.models import GuestShares
 
-from .base import TYPE, appliance, limiter_on_clock
+from .base import TYPE, appliance, limiter_on_clock, mint_page, with_vid
 from .test_control import ControlBase, approve
 
 CONTROL = "appliances.control:water_heater/1"
@@ -94,6 +94,7 @@ class ConsumerBase(ControlBase):
     def call(self, op, payload, install=None):
         install = install or self.app
         install.refresh_from_db()
+        payload = with_vid(payload) if op == "command" else payload
         return self.client.post(f"/_broker/rpc/appliances.{op}", json.dumps(payload),
                                 content_type="application/json", SERVER_PORT="8099",
                                 HTTP_AUTHORIZATION=auth(install))
@@ -114,7 +115,7 @@ class ConsumerBase(ControlBase):
         install.refresh_from_db()
         user = self.admin if user == "admin" else user
         cls = cls or ("admin" if user is not None else "guest")
-        return tickets.mint_page(app_id=install.app_id, install_pk=install.pk, generation=install.generation,
+        return mint_page(app_id=install.app_id, install_pk=install.pk, generation=install.generation,
                                  session_key=sk or self.sk, user_id=getattr(user, "pk", None), principal_class=cls,
                                  key=key, control=control, value=value, request_id=request_id)
 
@@ -191,11 +192,54 @@ class CommandTests(ConsumerBase):
         self.assertFalse(TicketUse.objects.exists())
 
     def test_an_expired_ticket_is_bad(self):
-        old = tickets.mint_page(app_id="dash", install_pk=self.app.pk, generation=self.app.generation,
+        old = mint_page(app_id="dash", install_pk=self.app.pk, generation=self.app.generation,
                                 session_key=self.sk, user_id=self.admin.pk, principal_class="admin", key="heater",
                                 control="mode", value="eco", request_id="r1",
                                 now=timezone.now().timestamp() - tickets.TTL - 2)
         self.assertEqual(self.command(ticket=old)["reason"], "bad_ticket")
+
+    def test_the_vid_gate_a_missing_or_other_vid_is_bad_ticket(self):
+        """M8 (plan §2.1 H1, m8-vid-gate): a page ticket stands only with the vid of the session it was minted
+        for, as the app's signed identity carries it. Missing, another session's, a ticket minted without one,
+        a non-string or an empty vid: all the same bad_ticket, nothing recorded, the ticket not spent."""
+        from broker import visitor
+
+        other = session_for(self.admin)
+        mine = visitor.vid(self.sk)
+        cases = {
+            "no vid": (self.mint(), None),
+            "another session's vid": (self.mint(), visitor.vid(other)),
+            "an empty vid": (self.mint(), ""),
+            "a vid that isn't a string": (self.mint(), 12345),
+            "a vid one character longer": (self.mint(), mine + "x"),
+            "a ticket minted without a vid": (tickets.mint_page(
+                app_id="dash", install_pk=self.app.pk, generation=self.app.generation, session_key=self.sk,
+                user_id=self.admin.pk, principal_class="admin", key="heater", control="mode", value="eco",
+                request_id="r1"), mine),
+        }
+        for name, (ticket, vid) in cases.items():
+            with self.subTest(name):
+                reset_broker()
+                extra = {} if vid is None else {"vid": vid}
+                payload = {"key": "heater", "control": "mode", "value": "eco", "request_id": "r1",
+                           "ticket": ticket, **extra}
+                if vid is None:
+                    resp = self.client.post("/_broker/rpc/appliances.command", json.dumps(payload),
+                                            content_type="application/json", SERVER_PORT="8099",
+                                            HTTP_AUTHORIZATION=auth(self.app))
+                    self.assertEqual(resp.status_code, 200, resp.content)
+                    res = resp.json()["result"]
+                else:
+                    res = self.ok("command", payload)
+                self.assertEqual((res["state"], res["reason"], res["command_id"]), (REFUSED, "bad_ticket", None))
+        self.assertFalse(Command.objects.exists())
+        self.assertFalse(TicketUse.objects.exists())
+        self.assertEqual(self.transport.writes, [])
+        # The negative control: the same ticket with its own session's vid is accepted.
+        res = self.ok("command", {"key": "heater", "control": "mode", "value": "eco", "request_id": "r1",
+                                  "ticket": self.mint(), "vid": mine})
+        self.assertEqual(res["state"], ACCEPTED, res)
+
 
     def test_a_ticket_of_an_older_generation_is_bad(self):
         ticket = self.mint()
@@ -224,7 +268,7 @@ class CommandTests(ConsumerBase):
             with self.subTest(change):
                 user = get_user_model().objects.create_user(f"u_{change}", is_staff=True, password="pw-1")
                 self.sk = session_for(user)
-                ticket = tickets.mint_page(app_id="dash", install_pk=self.app.pk, generation=self.app.generation,
+                ticket = mint_page(app_id="dash", install_pk=self.app.pk, generation=self.app.generation,
                                            session_key=self.sk, user_id=user.pk, principal_class="admin",
                                            key="heater", control="mode", value="eco", request_id=f"r-{change}")
                 if change == "password":
@@ -397,7 +441,7 @@ class OwnBindingTests(ConsumerBase):
         self.assertEqual(self.error("history", {"key": "heater", "sensor": "setpoint", "since": now - 60,
                                                 "until": now}, conn)[1]["code"], "not_found")
         sk = session_for(self.admin)
-        ticket = tickets.mint_page(app_id=conn.app_id, install_pk=conn.pk, generation=conn.generation,
+        ticket = mint_page(app_id=conn.app_id, install_pk=conn.pk, generation=conn.generation,
                                    session_key=sk, user_id=self.admin.pk, principal_class="admin", key="heater",
                                    control="mode", value="eco", request_id="own")
         res = self.command(install=conn, ticket=ticket, request_id="own")
@@ -406,7 +450,7 @@ class OwnBindingTests(ConsumerBase):
     def test_own_binding_commands_still_need_allow_control(self):
         self.approval.delete()
         conn = self.install
-        ticket = tickets.mint_page(app_id=conn.app_id, install_pk=conn.pk, generation=conn.generation,
+        ticket = mint_page(app_id=conn.app_id, install_pk=conn.pk, generation=conn.generation,
                                    session_key=self.sk, user_id=self.admin.pk, principal_class="admin",
                                    key="heater", control="mode", value="eco", request_id="own")
         self.assertEqual(self.command(install=conn, ticket=ticket, request_id="own")["reason"],
@@ -484,7 +528,7 @@ class FinalCheckTests(ConsumerBase):
 
     def test_a_rotation_of_the_connector_refuses_its_own_command(self):
         conn = self.install
-        ticket = tickets.mint_page(app_id=conn.app_id, install_pk=conn.pk, generation=conn.generation,
+        ticket = mint_page(app_id=conn.app_id, install_pk=conn.pk, generation=conn.generation,
                                    session_key=self.sk, user_id=self.admin.pk, principal_class="admin",
                                    key="heater", control="mode", value="eco", request_id="own")
         res = self.command(install=conn, ticket=ticket, request_id="own")
@@ -667,6 +711,29 @@ class GuestTests(ConsumerBase):
         self.assertEqual((res["state"], res["reason"], res["command_id"]), (REFUSED, "not_granted", None))
         self.assertFalse(TicketUse.objects.exists())
 
+    def test_the_vid_gate_holds_for_a_guest_ticket(self):
+        """Shared both sides, a guest ticket with no vid or an admin session's vid is bad_ticket; its own is in."""
+        from broker import visitor
+
+        self.share("dash", "rheem_hpwh")
+        for vid in (None, visitor.vid(self.sk)):
+            with self.subTest(vid=vid):
+                reset_broker()
+                payload = {"key": "heater", "control": "mode", "value": "eco", "request_id": "g1",
+                           "ticket": self.mint(request_id="g1", sk=self.gsk, user=None)}
+                if vid is not None:
+                    payload["vid"] = vid
+                    res = self.ok("command", payload)
+                else:
+                    resp = self.client.post("/_broker/rpc/appliances.command", json.dumps(payload),
+                                            content_type="application/json", SERVER_PORT="8099",
+                                            HTTP_AUTHORIZATION=auth(self.app))
+                    res = resp.json()["result"]
+                self.assertEqual((res["state"], res["reason"]), (REFUSED, "bad_ticket"))
+        self.assertFalse(Command.objects.exists())
+        self.assertFalse(TicketUse.objects.exists())
+        self.assertEqual(self.guest_command()["state"], ACCEPTED)
+
     def test_a_guest_ticket_needs_the_caller_eligible(self):
         self.share("rheem_hpwh")
         res = self.guest_command()
@@ -740,7 +807,7 @@ class GuestTests(ConsumerBase):
         self.share("rheem_hpwh")
         with mock.patch.object(access, "guest_target", return_value=False):
             self.assertEqual(self.error("state", {"key": "heater"}, conn)[1]["code"], "not_found")
-            ticket = tickets.mint_page(app_id=conn.app_id, install_pk=conn.pk, generation=conn.generation,
+            ticket = mint_page(app_id=conn.app_id, install_pk=conn.pk, generation=conn.generation,
                                        session_key=self.sk, user_id=self.admin.pk, principal_class="admin",
                                        key="heater", control="mode", value="eco", request_id="own")
             self.assertEqual(self.command(install=conn, ticket=ticket, request_id="own")["reason"], "not_granted")
@@ -895,8 +962,8 @@ class CallerTests(ConsumerBase):
         rotate(self.app, pending=True)
         self.assertEqual(self.app.previous_generation, old)
         resp = self.client.post("/_broker/rpc/appliances.command",
-                                json.dumps({"key": "heater", "control": "mode", "value": "eco", "request_id": "r1",
-                                            "ticket": ticket}),
+                                json.dumps(with_vid({"key": "heater", "control": "mode", "value": "eco",
+                                                     "request_id": "r1", "ticket": ticket})),
                                 content_type="application/json", SERVER_PORT="8099",
                                 HTTP_AUTHORIZATION=f"Bearer {app_token(settings.SECRET_KEY, 'dash', old)}")
         self.assertEqual(resp.status_code, 200, resp.content)  # the old token still reads during the rotation
