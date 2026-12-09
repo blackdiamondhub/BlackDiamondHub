@@ -209,6 +209,9 @@ class Incident(LockFirstDelete):
     hidden_by = models.CharField(max_length=40, blank=True)
     opened_at = models.DateTimeField()
     acknowledged_at = models.DateTimeField(null=True, blank=True)
+    # Who acknowledged it (M8): a user id, as ``ControlOverride.cleared_by_id``; null for the hub page's
+    # rows from before it, and for the previous image's acks (it doesn't know the column).
+    acknowledged_by_id = models.IntegerField(null=True, blank=True)
     clear_since = models.DateTimeField(null=True, blank=True)
     resolved_at = models.DateTimeField(null=True, blank=True)
     parent = models.ForeignKey("self", null=True, blank=True, on_delete=models.SET_NULL, related_name="children")
@@ -430,6 +433,9 @@ class CommandRequest(models.Model):
     scope = models.CharField(max_length=24)  # app:<install pk> | ui:<user pk>
     request_id = models.CharField(max_length=64)
     payload_digest = models.CharField(max_length=64)
+    # M8 (plan §2.3.1): SHA-256 of the caller (uid, class, vid); "" for a row from before it, which is never
+    # replayed (its caller can't be proven). A DB default, so the previous image's INSERT still succeeds.
+    caller = models.CharField(max_length=64, blank=True, default="", db_default="")
     command = models.ForeignKey(Command, on_delete=models.CASCADE, related_name="+")
     expires = models.DateTimeField()
 
@@ -476,6 +482,66 @@ class ControlOverride(LockFirstDelete):
     class Meta:
         constraints = [models.UniqueConstraint(fields=["appliance", "control"], condition=Q(cleared_at__isnull=True),
                                                name="one_live_override")]
+
+# -- M8: the Appliances app's view (plan §2.2–§2.4) -----------------------------------------------------
+
+class ViewRev(models.Model):
+    """One row (pk 1): the revision of everything an app's ``appliances.view`` shows. Every writer bumps it
+    in its own transaction (the ``appliances_feed`` triggers, at commit: ``appliances.feed``), so a view read in one snapshot includes every
+    change up to its ``rev``."""
+
+    rev = models.BigIntegerField(default=0, db_default=0)
+
+
+class PendingChange(models.Model):
+    """The keys install ``install`` hasn't been told about yet (``_appliances/changed``, plan §2.4): written
+    with the change, sent and cleared by the broker worker after commit. ``all_keys``: send ``"*"``.
+
+    Locked only after ``ViewRev`` (the commit-time fold), or alone (the flusher's clear): an uninstall never
+    deletes it (no cascade); the fold that the uninstall's own commit runs drops the rows of gone installs.
+    One lock order, so a report and an uninstall can't deadlock (r1 M2)."""
+
+    install = models.OneToOneField("broker.AppInstall", on_delete=models.DO_NOTHING, db_constraint=False,
+                                   related_name="+")
+    keys = models.JSONField(default=list)
+    all_keys = models.BooleanField(default=False)
+    # Appliance keys ("" the hub's own) whose change a tile's status line depends on (f2, plan §2.10): the
+    # flusher invalidates the install's status for the roles that can see them. Merged like ``keys``.
+    status_keys = models.JSONField(default=list, db_default=[])
+    rev = models.BigIntegerField(default=0)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
+class FeedTouch(models.Model):
+    """What one open transaction changed in what ``appliances.view`` shows (plan §2.4): written by the
+    tables' own triggers (``appliances.feed``), folded into ``ViewRev`` and ``PendingChange`` and deleted
+    at that transaction's commit. Empty between transactions. ``key``: an appliance, ``""`` the hub's own
+    incidents, ``"*"`` anything that can change which appliances someone sees."""
+
+    tx = models.BigIntegerField()
+    key = models.CharField(max_length=64)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["tx", "key"], name="feed_touch_once")]
+
+
+class ActionReceipt(models.Model):
+    """An admin action's request id (plan §2.3.1): the same (scope, request_id) from the same caller with
+    the same op and args gets the same answer for 24 h; anyone else gets ``request_id_reused``."""
+
+    scope = models.CharField(max_length=24)  # inst:<install pk>
+    request_id = models.CharField(max_length=64)
+    op = models.CharField(max_length=40)
+    payload_digest = models.CharField(max_length=64)
+    caller = models.CharField(max_length=64)
+    key = models.CharField(max_length=64, blank=True)  # the appliance, for the authority recheck
+    state = models.CharField(max_length=24)
+    result = models.JSONField(default=dict)
+    created = models.DateTimeField()
+    expires = models.DateTimeField(db_index=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["scope", "request_id"], name="action_request_once")]
 
 # -- M5: the contract registry and proposals (appliances.registry, appliances.connector_ops) ---------------
 # New tables only, with no database FK to a table the previous image knows (rollback rule, plan §5).

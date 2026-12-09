@@ -167,6 +167,8 @@
     .hub-tile-sub.is-status { color: var(--fg); }
     .hub-tile-sub.lvl-on { color: var(--acc); }
     .hub-tile-sub.lvl-warn { color: #f0b429; }
+    /* "Checking…": the hub's own line while an app's status is re-read (never its old text). */
+    .hub-tile-sub.is-status.is-checking { color: var(--mut); }
     /* Stale status: full-contrast text marked by a clock-with-arrow glyph
        (staleMark) in the muted colour, never faded. A warning status gets a
        triangle. Every tile size shows the glyph somewhere: the title carries
@@ -1402,6 +1404,7 @@ function textOf(node) {
                     statusText(sub, s);
                     sub.classList.add('is-status', 'lvl-' + s.level);
                     if (s.stale) sub.classList.add('is-stale');
+                    if (s.checking) sub.classList.add('is-checking');
                 } else {
                     setCount(sub, sub.getAttribute('data-subtitle'));
                 }

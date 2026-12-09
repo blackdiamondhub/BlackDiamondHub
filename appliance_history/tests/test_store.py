@@ -58,6 +58,130 @@ class IngestTests(SimpleTestCase):
     def rows(self):
         return [(r[0][1], r[1], r[2]) for r in store._state.obs]
 
+    def test_every_paired_companion_is_recorded_with_each_change_of_its_trigger(self):
+        """A trigger's change carries its companions' values: in the same report, or the next one within
+        PAIR_WITHIN, recorded even when unchanged since the last row (a second feed of the same size)."""
+        self.assertTrue(store.PAIRED)
+        for trigger, companions in store.PAIRED.items():
+            for c in companions:
+                with self.subTest(trigger=trigger, companion=c):
+                    started()
+                    store.ingest("k", {trigger: 1.0, c: 2}, T0, "x")
+                    store.ingest("k", {trigger: 2.0, c: 2}, T0 + 100, "x")  # same report, same size
+                    store.ingest("k", {trigger: 3.0}, T0 + 200, "x")
+                    store.ingest("k", {c: 2}, T0 + 200 + store.PAIR_WITHIN, "x")  # the next report, in time
+                    store.ingest("k", {trigger: 4.0}, T0 + 400, "x")
+                    store.ingest("k", {c: 2}, T0 + 400 + store.PAIR_WITHIN + 1, "x")  # too late: not its
+                    store.ingest("k", {c: 2}, T0 + 500, "x")  # no change of the trigger: waits for the heartbeat
+                    got = [(t - T0, v) for s_, t, v in self.rows() if s_ == c]
+                    self.assertEqual(got, [(0, 2), (100, 2), (200 + store.PAIR_WITHIN, 2)])
+
+    def test_out_of_order_companions_never_take_or_clear_another_changes_pairing(self):
+        """r3 M1, over random delivery orders: feeds of the same size, each with its portions somewhere in its
+        own window, plus stray older and late portions reports. Whatever the order they arrive in (a portions
+        report may even arrive before its feed's), every feed's in-window portions row is recorded, once."""
+        import random
+
+        rnd = random.Random(5)
+        for trigger, companions in store.PAIRED.items():
+            c = companions[0]
+            for _ in range(150):
+                started()
+                reports, wanted = [], []
+                t = T0
+                for n in range(rnd.randint(1, 6)):
+                    t += rnd.choice([30, 61, 200, 400])
+                    lag = rnd.choice([0, 0, 10, 59, 60])
+                    if lag == 0:
+                        reports.append((t, {trigger: float(n + 1), c: 2}))
+                    else:
+                        reports.append((t, {trigger: float(n + 1)}))
+                        reports.append((t + lag, {c: 2}))
+                    wanted.append(t + lag)
+                for _s in range(rnd.randint(0, 3)):  # strays: older than everything, or after every window
+                    reports.append((rnd.choice([T0 - 500, t + store.PAIR_WITHIN + 1000]), {c: 2}))
+                order = reports[:]
+                rnd.shuffle(order)
+                for at, values in order:
+                    store.ingest("k", values, at, "x")
+                rows = [at for s_, at, _v in self.rows() if s_ == c]
+                got = set(rows)
+                with self.subTest(trigger=trigger, order=[(at - T0, sorted(v)) for at, v in order]):
+                    self.assertLessEqual(set(wanted), got)
+                    for at in set(wanted):  # each feed's row once: never twice, never shared
+                        self.assertEqual(rows.count(at), wanted.count(at))
+
+    def test_past_both_caps_a_feed_gets_its_own_size_or_unknown_never_another_reports(self):
+        """r4 L2: 20 feeds (more than PAIR_PENDING windows) in runs of the same size, a portions poll every
+        10 s carrying the latest feed's size (far more skipped polls than PAIR_PENDING held), and every feed
+        report delivered late, in shuffled order. Each feed is answered with its own size or unknown, never
+        another's; the newest feed, whose polls are still held, is exact."""
+        import random
+
+        from appliances.control import history
+
+        for trigger, companions in store.PAIRED.items():
+            c = companions[0]
+            for seed in range(20):
+                rnd = random.Random(seed)
+                started()
+                sizes = {T0 + 100 * i: (2 if (i // 3) % 2 == 0 else 5) for i in range(20)}
+                current = None
+                for t in range(T0, T0 + 2000, 10):
+                    current = sizes.get(t, current)
+                    store.ingest("k", {c: current}, t, "x")
+                feeds = list(sizes)
+                rnd.shuffle(feeds)
+                for t in feeds:
+                    store.ingest("k", {trigger: float(t)}, t, "x")
+                fed = sorted((r[1], r[2]) for r in store._state.obs if r[0][1] == trigger)
+                portions = sorted((r[1], r[2]) for r in store._state.obs if r[0][1] == c)
+                got = history.feeds(fed, portions, T0, T0 + 3000)
+                with self.subTest(seed=seed):
+                    self.assertEqual([at for at, _v in got], sorted(sizes))
+                    for at, v in got:
+                        self.assertIn(v, (sizes[at], None), at)
+                    self.assertEqual(got[-1][1], sizes[max(sizes)])
+                    self.assertLessEqual(max(len(v) for v in store._state.held.values()), store.PAIR_PENDING)
+                    self.assertLessEqual(max(len(v) for v in store._state.paired.values()), store.PAIR_PENDING)
+
+    def test_held_rows_go_furthest_from_an_open_window_first(self):
+        for trigger, companions in store.PAIRED.items():
+            c = companions[0]
+            started()
+            store.ingest("k", {trigger: 1.0, c: 2}, T0, "x")  # a window T0..T0+60 is open
+            for n in range(store.PAIR_PENDING + 1):  # skipped as unchanged, after the window, oldest first
+                store.ingest("k", {c: 2}, T0 + 61 + n, "x")
+            held = [r[1] for r in store._state.held[("k", c)]]
+            self.assertEqual(len(held), store.PAIR_PENDING)
+            self.assertNotIn(T0 + 61 + store.PAIR_PENDING, held)  # the furthest went, not the oldest
+            self.assertIn(T0 + 61, held)
+
+    def test_forget_clears_what_waits_for_a_pairing(self):
+        """r4 L2: after forget, nothing of the forgotten appliance waits: no window, no held row."""
+        for trigger, companions in store.PAIRED.items():
+            c = companions[0]
+            started()
+            store.ingest("k", {trigger: 1.0, c: 2}, T0, "x", appliance_pk=1)
+            store.ingest("k", {c: 2}, T0 + 100, "x", appliance_pk=1)  # held: unchanged, outside the window
+            store.ingest("other", {trigger: 1.0, c: 2}, T0, "x", appliance_pk=2)
+            store.ingest("other", {c: 2}, T0 + 100, "x", appliance_pk=2)
+            with mock.patch.object(store, "configured", lambda: False):  # the buffers only, no database
+                self.assertTrue(store.forget("k", appliance_pk=1))
+            self.assertEqual([k for k in store._state.paired if k[0] == "k"], [])
+            self.assertEqual([k for k in store._state.held if k[0] == "k"], [])
+            self.assertIn(("other", c), store._state.paired)
+            self.assertIn(("other", c), store._state.held)
+            store.ingest("k", {trigger: 2.0}, T0 + 90, "x", appliance_pk=3)  # a late change, a new appliance
+            self.assertNotIn(T0 + 100, [r[1] for r in store._state.obs if r[0][0] == "k"])
+
+    def test_a_trigger_heartbeat_isnt_a_change(self):
+        for trigger, companions in store.PAIRED.items():
+            started()
+            store.ingest("k", {trigger: 1.0, companions[0]: 2}, T0, "x")
+            store.ingest("k", {trigger: 1.0, companions[0]: 2}, T0 + store.HEARTBEAT - 1, "x")
+            self.assertEqual(len(self.rows()), 2)
+
     def test_unchanged_values_wait_for_the_heartbeat(self):
         store.ingest("heater", {"temp": 50.0}, T0, "esphome")
         store.ingest("heater", {"temp": 50.0}, T0 + 30, "esphome")

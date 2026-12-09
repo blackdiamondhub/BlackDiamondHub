@@ -29,10 +29,12 @@ from appliances.control.common import ACCEPTED, GUEST, HUB, OBSERVED
 from appliances.models import (Appliance, AuthEpoch, Command, CommandAttempt, CommandRequest, ControlApproval,
                                ControlOverride, CurrentValue, Intent)
 from bdh_sdk import appliances as ap
+from hub_settings.models import GuestShares
 from hub.tests import test_home_edit_ui as home_ui
 from tests.selenium_helpers import SeleniumTestCase, login_via_browser
 
 from .base import appliance, approved_mapping, supervisor_runs_admitted
+from .test_app_view_r1 import other_connector
 from .test_control import CLIMATE, CTRL_ROLES, CTRL_SPEC, FAKE, approve, control_connector
 
 SHOTS = os.environ.get("BDH_SHOTS", "")
@@ -306,6 +308,107 @@ class ControlsFlowTests(ControlsRig, SeleniumTestCase):
         self.wait(EC.visibility_of_element_located((By.CSS_SELECTOR, ".ap-off")))
         self.assertIn("Control of Water heater is on.", self.browser.page_source)
 
+    def test_the_guest_switch_saves_on_tap_at_both_widths(self):
+        """M8a-1 (g): "Guests can see its appliances" saves on a plain tap (no confirm), the page comes back
+        with the note and the new state, the whole row is the 48 px target, and nothing overflows the card."""
+        from appliances.control import access
+
+        def shared():
+            return access.connector_shared(self.install, access.shared_list())
+
+        css = f"#guests-{self.install.app_id}"
+        for phone in (False, True):
+            with self.subTest(phone=phone):
+                self.phone(phone)
+                want = not shared()
+                self.open("appliances_connectors", css)
+                row = self.browser.find_element(By.CSS_SELECTOR, f"{css} label.hst-row")
+                self.assertGreaterEqual(row.size["height"], 48)
+                fits = self.js("const f = document.querySelector(arguments[0]), c = f.closest('.hst-card');"
+                               "return f.getBoundingClientRect().right <= c.getBoundingClientRect().right + 0.5"
+                               " && f.scrollWidth <= f.clientWidth + 1", css)
+                self.assertTrue(fits, "the switch row overflows its card")
+                row.click()
+                self.wait(lambda d: shared() is want)
+                self.wait(EC.presence_of_element_located((By.CSS_SELECTOR, f"{css} input[role=switch]")))
+                box = self.browser.find_element(By.CSS_SELECTOR, f"{css} input[role=switch]")
+                self.assertEqual(box.is_selected(), want)
+                note = "Guests can see" if want else "Guests no longer see"
+                self.assertTrue(any(note in n.text for n in self.browser.find_elements(By.CSS_SELECTOR, ".hst-note")))
+
+
+    def test_the_control_block_and_guest_rows_line_up_at_every_width(self):
+        """UX (g r1): "Control is on: …", "Turn off control", the appliance's name and "Guests can see its
+        appliances" start at one left edge at every width, the control text clears the divider above it by
+        the rows' own padding, and on a phone a locked row's lock sits at that edge too."""
+        edges = ("const L = s => { const e = document.querySelector(s); return e ? e.getBoundingClientRect() : null; };"
+                 "const ctl = L('.ap-ctl'), can = L('.ap-ctl .can'), off = L('.ap-off .hst-btn'),"
+                 " name = L('.hst-card .hst-row[id^=appliance-] .lbl b'), g = L('.ap-guests .lbl b'),"
+                 " lock = L('.ap-guests .lock i');"
+                 "return {can: can && can.left, off: off && off.left, name: name && name.left, g: g && g.left,"
+                 " lock: lock && lock.left, gap: can && ctl && can.top - ctl.top};")
+        for width in (1920, 1440, 1280, 390):
+            for locked in (False, True):
+                with self.subTest(width=width, locked=locked):
+                    type(self.install).objects.filter(pk=self.install.pk).update(
+                        publisher="" if locked else "blackdiamondhub")
+                    if width == 390:
+                        self.phone(True)
+                    else:
+                        self.phone(False)
+                        self.browser.set_window_size(width, 1080)
+                    self.open("appliances_connectors", ".ap-ctl")
+                    got = self.js(edges)
+                    for k in ("can", "off", "g"):
+                        self.assertAlmostEqual(got[k], got["name"], delta=0.5, msg=(k, got))
+                    self.assertGreaterEqual(got["gap"], 14, got)  # the rows' 16 px, not flush to the divider
+                    if locked and width == 390:
+                        self.assertAlmostEqual(got["lock"], got["name"], delta=0.5, msg=got)
+        self.phone(False)
+
+    def test_the_guest_note_lands_below_the_navbar_on_a_phone(self):
+        """UX (g r2): a guests tap comes back to its note (#guests-note), and on a phone the note's first line
+        is fully below the fixed navbar: the saved note (G2), the stale refusal (G5) and a replaced install (gone)."""
+        css = f"#guests-{self.install.app_id} label.hst-row"
+        where = ("const n = document.getElementById('guests-note'), b = document.querySelector('nav.navbar');"
+                 "return n && {note: n.getBoundingClientRect().top, bar: b.getBoundingClientRect().bottom,"
+                 " hash: location.hash, scrolled: scrollY};")
+
+        def check(label):
+            self.wait(EC.presence_of_element_located((By.ID, "guests-note")))
+            self.wait(lambda d: self.js("return document.readyState") == "complete")
+            got = self.js(where)
+            self.assertEqual(got["hash"], "#guests-note", (label, got))
+            self.assertGreaterEqual(got["note"], got["bar"], (label, got))
+            self.assertLessEqual(got["note"] - got["bar"], 16, (label, got))  # landed on it, not left at the top
+            return got
+
+        self.phone(True)
+        try:
+            for i in range(4):  # a long page, so the anchor has to scroll: more connector cards below
+                other_connector(f"other{i}")
+            GuestShares.objects.filter(pk=1).update(appliance_connectors=[])
+            self.open("appliances_connectors", css)
+            self.click(css)
+            check("G2")
+            GuestShares.objects.filter(pk=1).update(appliance_connectors=[])
+            publisher = self.install.publisher
+            self.open("appliances_connectors", css)
+            type(self.install).objects.filter(pk=self.install.pk).update(publisher="someone-else")
+            self.click(css)
+            check("G5")
+            self.assertIn("changed while this page was open", self.browser.page_source)
+            type(self.install).objects.filter(pk=self.install.pk).update(publisher=publisher)
+            # A page drawn for an install that has since been replaced (a reinstall: a new pk): "gone".
+            self.open("appliances_connectors", css)
+            self.js("document.querySelector(arguments[0]).closest('form').querySelector('input[name=pk]').value"
+                    " = arguments[1]", css, str(self.install.pk + 999))
+            self.click(css)
+            check("gone")
+            self.assertIn("isn't installed any more. Nothing has changed.", self.browser.page_source)
+        finally:
+            self.phone(False)
+
 
 # -- the screenshot sweep (§8.6, §7.10 item 9) -------------------------------------------------------------
 
@@ -316,12 +419,16 @@ EXPECT = {"A3": "Sending", "A3b": "Checking", "A4": "Sent", "A5": "Set", "A6": "
           "A10b": "Allow it in Settings", "A10c": "no direct link", "A10f-noreading": "Waiting for its first reading",
           "A11-vacation": "On (not set yet)", "C1": "The next normal change is at", "C3": "Limit",
           "C4": "Not changed: the hourly limit was reached", "D1": "Changed at the heater",
-          "E1": "Changed at the heater", "R1-reload-sending": "Sending", "F3": "Turn off control"}
+          "E1": "Changed at the heater", "R1-reload-sending": "Sending", "F3": "Turn off control",
+          "G1": "Off. Guests don't see these appliances.", "G2": "Guests can see",
+          "G3": "Off since the connector changed", "G4": "can't be shown to guests",
+          "G5": "changed while this page was open"}
 
 # The tap boxes UX asked for (rule: 48 px or more), by what they say; measured on every shot.
 TAP_BOXES = {"Changes and readings": ".ap-card details > summary", "Cancel": ".apc-txt", "Show more": ".apc-more",
              "Note link (Allow it in Settings ›)": ".apc-note a", "Details ›": ".ap-top .idl a",
-             "Mapping": "a.ap-map, .ap-ctl a[href*='mapping'], a.hst-btn[href*='mapping']"}
+             "Mapping": "a.ap-map, .ap-ctl a[href*='mapping'], a.hst-btn[href*='mapping']",
+             "Guests can see its appliances": "form.ap-guests label.hst-row"}
 PROBE = """
 const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
 const wrapped = [];
@@ -355,6 +462,7 @@ class ControlsShotsTests(ControlsRig, SeleniumTestCase):
         login_via_browser(self.browser, self.live_server_url)
         self.out = Path(SHOTS)
         self.out.mkdir(parents=True, exist_ok=True)
+        self._publisher = self.install.publisher
         self.tapboxes = {}
         self.addCleanup(lambda: (self.out / "tapboxes.json").write_text(json.dumps(self.tapboxes, indent=1)))
 
@@ -364,7 +472,8 @@ class ControlsShotsTests(ControlsRig, SeleniumTestCase):
         Command.objects.all().delete()
         ControlApproval.objects.all().delete()
         self.approval = approve(self.heater, self.admin)
-        type(self.install).objects.filter(pk=self.install.pk).update(enabled=True)
+        type(self.install).objects.filter(pk=self.install.pk).update(enabled=True, publisher=self._publisher)
+        GuestShares.objects.filter(pk=1).update(appliance_connectors=[])
         self.values(mode="eco", setpoint=55.0, vacation=False)
         self.link_state, self.imperial, self.stay, self.budget, self.cap, self.external = (
             ui.OK, False, None, False, False, [])
@@ -518,6 +627,35 @@ class ControlsShotsTests(ControlsRig, SeleniumTestCase):
         plan += [(n, s, a, "appliances_connectors", ".ap-ctl", "") for n, s, a in F]
         plan.append(("R1-reload-sending", None, "reload", "appliances", ".apc-sec", ""))
 
+        # M8a-1 (g): "Guests can see its appliances" on the connector card: off, on (after a tap: with its
+        # note), lapsed after a publisher change, locked when the hub can't vouch for the connector.
+        def guests_on(w):
+            self.click(f"#guests-{self.install.app_id} label.hst-row")
+            self.wait(EC.presence_of_element_located((By.CSS_SELECTOR, ".hst-note.ok")))
+            self.js("document.body.classList.toggle('theme-night', arguments[0])", self._night)  # a new page
+
+        def lapsed():
+            GuestShares.objects.update_or_create(pk=1, defaults={
+                "appliance_connectors": [[self.install.pk, "someone-else"]]})
+
+        guests = f"#guests-{self.install.app_id}"
+        plan.append(("G1", None, None, "appliances_connectors", guests, ""))
+        plan.append(("G2", None, "guests_on", "appliances_connectors", guests, ""))
+        plan.append(("G3", lapsed, None, "appliances_connectors", guests, ""))
+        plan.append(("G4", lambda: type(self.install).objects.filter(pk=self.install.pk).update(publisher=""),
+                     None, "appliances_connectors", guests, ""))
+
+        # G5 (r1 H2): the page was open, the connector's publisher changed, then the tap: refused, drawn again.
+        def stale(w):
+            GuestShares.objects.filter(pk=1).update(appliance_connectors=[])
+            type(self.install).objects.filter(pk=self.install.pk).update(publisher=self._publisher)  # each width
+            self.open("appliances_connectors", guests)
+            type(self.install).objects.filter(pk=self.install.pk).update(publisher="someone-else")
+            self.click(f"#guests-{self.install.app_id} label.hst-row")
+            self.wait(EC.presence_of_element_located((By.CSS_SELECTOR, ".hst-note.info[role=status]")))
+            self.js("document.body.classList.toggle('theme-night', arguments[0])", self._night)
+        plan.append(("G5", None, stale, "appliances_connectors", guests, ""))
+
         only = os.environ.get("BDH_SHOTS_ONLY", "")
         for name, setup, act, page, ready, unit in plan:
             if only and not any(name.startswith(o) for o in only.split(",")):
@@ -530,6 +668,9 @@ class ControlsShotsTests(ControlsRig, SeleniumTestCase):
                         setup()
                 if act == "reload":
                     act = self.reload_sending
+                elif act == "guests_on":
+                    act = lambda w: (GuestShares.objects.filter(pk=1).update(appliance_connectors=[]),  # noqa: E731
+                                     self.open("appliances_connectors", guests), guests_on(w))
                 with override_settings(BDH_DEVICE_WRITE_HOSTS=self._gate):
                     self.shoot(name, page, ready, act, unit)
 

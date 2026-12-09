@@ -29,7 +29,8 @@ MAX_EVIDENCE = 50
 # Without an approved mapping (values pushed by the connector only), how fresh its values must be.
 PUSH_FRESHNESS = 600
 
-NOUNS = {"water_heater": "heater", "heat_pump": "heat pump", "lights": "light", "pet_feeder": "feeder"}
+NOUNS = {"water_heater": "heater", "heat_pump": "heat pump", "lights": "light", "pet_feeder": "feeder",
+         "generator": "generator"}
 
 #: Families a connector names whose loudness the hub fixes (M5): the connector says what holds, the hub how
 #: much it matters. A feeder's desiccant is routine maintenance, so it never pushes, whatever the signal says;
@@ -139,6 +140,21 @@ def stale_roles(mapping, now_ts, since=None):
     return out
 
 
+def freshness(appliance):
+    """How long the live state counts ``appliance``'s values as current, in seconds (what :func:`conditions`
+    judges staleness by): with an approved mapping, the shortest freshness of its required, bound roles (any
+    one of them going stale makes the appliance stale), else the spec's default; without one, the connector's
+    pushed values' :data:`PUSH_FRESHNESS`. Charts hold a value for the same time (M8 plan §2.2)."""
+    mapping = Mapping.objects.filter(appliance=appliance).first()
+    if mapping is not None and mapping.approved:
+        spec = _spec(mapping)
+        if spec is not None:
+            bound = [spec.freshness_for(role) for role, r in spec.roles.items()
+                     if r.required and role in (mapping.roles or {})]
+            return float(min(bound) if bound else spec.default_freshness)
+    return float(PUSH_FRESHNESS)
+
+
 def _since(at_ts, fallback):
     if at_ts:
         return datetime.fromtimestamp(at_ts, tz=dt_timezone.utc)
@@ -184,6 +200,9 @@ READINGS = {
     # What the light or feeder itself reports: on/off and level; feeding now, the food sensor, the last feed.
     "lights/1": frozenset({"on", "brightness_pct"}),
     "pet_feeder/1": frozenset({"feeding", "food_low", "last_fed_at", "last_fed_portions"}),
+    # What the generator itself reported at its last check-in: battery, engine hours, whether the engine
+    # runs, and when the vendor last heard from it. A null value (unknown) is never a reading.
+    "generator/1": frozenset({"battery_v", "run_hours", "running", "last_seen_at"}),
 }
 #: Sensors a decoder emits even with no reading in hand: settings (what someone chose), link flags (the
 #: decoder computes them, e.g. online=False with only settings), defaults (operation "unknown", defrost False)
@@ -198,6 +217,12 @@ NOT_READINGS = {
                               "fault_codes"}),
     "lights/1": frozenset({"online"}),
     "pet_feeder/1": frozenset({"online"}),
+    # online and state are the connector's link flag and status word (offline or unknown with nothing
+    # read); utility_lost is vendor evidence or null; the exercise fields, maintenance_due and fault_codes
+    # are the connector's verdicts, its schedule and code lists (an empty list with no fault input).
+    "generator/1": frozenset({"online", "state", "utility_lost", "exercise_due_at", "exercise_started_at",
+                              "next_exercise_at", "exercise_result", "exercise_minutes", "maintenance_due",
+                              "fault_codes"}),
 }
 #: The headline while the hub has no reading to judge by (never heard from it, or every reading is gone).
 NO_READINGS = "No readings yet."

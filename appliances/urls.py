@@ -9,6 +9,7 @@ urlpatterns = [
     path("incidents/<int:pk>/howto/<int:page>/", views.howto_page, name="appliances_howto_page"),
     path("connectors/", views.connectors, name="appliances_connectors"),
     path("connectors/<slug:app_id>/new/", views.appliance_new, name="appliances_new"),
+    path("connectors/<slug:app_id>/guests/", views.connector_guests, name="appliances_connector_guests"),
     path("connectors/found/<int:pk>/connect/", views.proposal_connect, name="appliances_found_connect"),
     path("connectors/found/<int:pk>/ignore/", views.proposal_ignore, name="appliances_found_ignore"),
     path("connectors/ignored/<int:pk>/forget/", views.ignored_forget, name="appliances_ignored_forget"),

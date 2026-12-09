@@ -298,11 +298,9 @@ def send_to_install(install_pk, generation, topic, data):
 
 def push_pinned(install_pk, generation, payload):
     """The push itself, in the caller's thread: True if the app took it. A transaction of its own."""
-    from bdh_sdk.identity import app_token
-    from django.conf import settings
     from django.db import transaction
 
-    from . import fence, remote
+    from . import fence
     from .models import AppInstall
 
     with transaction.atomic():
@@ -311,13 +309,32 @@ def push_pinned(install_pk, generation, payload):
         if row is None or not row.enabled or not generation or row.generation != generation or row.settings_pending:
             log.info("result %s not pushed: its install changed since it was sent", payload["topic"])
             return False
-        token = app_token(settings.SECRET_KEY, row.app_id, generation)
-        resp = remote.send_pinned_token(row, token, "POST", "/_bdh/events", payload)
+        return _push(row, generation, payload)
+
+
+def push_now(row, generation, topic, data):
+    """One push to install ``row`` in the caller's thread and transaction, signed with ``generation``'s token
+    only (the caller holds the install's fence and has checked the row): True if the app answered 2xx.
+    Raises when it can't be sent or past ``remote.PUSH_DEADLINE`` (the appliance live hints)."""
+    payload = json.loads(json.dumps({"topic": topic, "data": data, "time": time.time()}))
+    return _push(row, generation, payload)
+
+
+def _push(row, generation, payload):
+    from bdh_sdk.identity import app_token
+    from django.conf import settings
+
+    from . import remote
+
+    token = app_token(settings.SECRET_KEY, row.app_id, generation)
+    resp = remote.send_pinned_token(row, token, "POST", "/_bdh/events", payload)
+    try:
         ok = 200 <= resp.status_code < 300
         if not ok:
-            log.info("%s refused result %s: HTTP %s", row.app_id, payload["topic"], resp.status_code)
-        resp.close()
+            log.info("%s refused %s: HTTP %s", row.app_id, payload["topic"], resp.status_code)
         return ok
+    finally:
+        resp.close()
 
 
 def _send_pinned(install_pk, generation, payload):

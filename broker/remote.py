@@ -161,14 +161,16 @@ _wake_state = threading.local()
 
 
 @contextmanager
-def waking():
-    """Let tile hooks called in this block start a sleeping app."""
-    before = getattr(_wake_state, "on", False)
-    _wake_state.on = True
+def waking(if_desired=None):
+    """Let tile hooks called in this block start a sleeping app. With ``if_desired`` (the hub's reads pass
+    ``"idle"``) the start is conditional (``supervisor.start``): an app an admin stopped, or one in a crash
+    backoff, stays as it is, and a supervisor that can't compare starts nothing."""
+    before = getattr(_wake_state, "on", False), getattr(_wake_state, "if_desired", None)
+    _wake_state.on, _wake_state.if_desired = True, if_desired
     try:
         yield
     finally:
-        _wake_state.on = before
+        _wake_state.on, _wake_state.if_desired = before
 
 
 def can_sleep(install):
@@ -513,8 +515,12 @@ def _wake(install):
 
     if not getattr(install, "is_container", False) or not supervisor.enabled():
         return False
+    condition = getattr(_wake_state, "if_desired", None)
     try:
-        view = supervisor.start(install.app_id, wait=True)
+        if condition is None:
+            view = supervisor.start(install.app_id, wait=True)
+        else:
+            view = supervisor.start(install.app_id, wait=True, if_desired=condition)
     except supervisor.SupervisorError as exc:
         log.info("%s: couldn't start it: %s", install.app_id, exc)
         return False
@@ -870,6 +876,13 @@ def hook(path):
             return Converted(fix(app_id, call_hook(app_id, "provide", capability=capability,
                                                    wake=_may_wake())))
         run.keep_for = lambda: _keep_for(app_id)
+    elif name == "status":
+        # Polled all day, so it doesn't wake a sleeping app. Per role, with a status ticket for that role
+        # when the app asks for one (M8 plan §2.10).
+        def run(mode=None):
+            return Converted(fix(app_id, call_hook(app_id, name, mode=mode, ticket=status_ticket(app_id, mode),
+                                                   wake=_may_wake())))
+        run.keep_for = lambda: _keep_for(app_id)
     else:
         # Tile hooks: polled all day, so they don't wake a sleeping app.
         def run(mode=None):
@@ -877,6 +890,29 @@ def hook(path):
         run.keep_for = lambda: _keep_for(app_id)
     run.__qualname__ = f"remote[{app_id}].{name}"
     return run
+
+
+def status_ticket(app_id, mode):
+    """A ``status`` ticket for ``mode`` (``broker.tickets``, kind status, 60 s), or None.
+
+    Only for an app whose manifest says ``status_ticket: true`` (SDK 0.67+ sets it when the app's status
+    hook takes a ``ticket``): an older runtime's hook would refuse the argument. The ticket lets the
+    app's admin line read ``appliances.view`` uncapped (no detail); a guest one is capped. It travels only
+    in this hook call; the answer is cached for ``mode`` only (hub.status)."""
+    from hub.plugins import ALL_MODES
+
+    from . import tickets
+
+    if mode not in ALL_MODES:
+        return None
+    try:
+        install = _install(app_id)
+    except Exception:  # noqa: BLE001 - no install: no ticket (the call itself reports it)
+        return None
+    if (install.manifest or {}).get("status_ticket") is not True or not install.generation:
+        return None
+    return tickets.mint_status(app_id=app_id, install_pk=install.pk, generation=install.generation,
+                               principal_class=mode)
 
 
 def _may_wake():

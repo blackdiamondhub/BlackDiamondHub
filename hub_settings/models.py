@@ -212,6 +212,10 @@ class GuestShares(models.Model):
     """
 
     apps = models.JSONField(default=list)
+    # M8 (plan §2.5): the connectors whose appliances guests can see, ``[[install pk, publisher], ...]``.
+    # Distinct from ``apps`` (the apps guests can use), in the same row so one lock covers both. Null (the
+    # previous image's INSERT, or never saved) means none.
+    appliance_connectors = models.JSONField(null=True, blank=True)
     revision = models.PositiveIntegerField(default=0)
     seeded_at = models.DateTimeField(null=True, blank=True)
     seed = models.JSONField(null=True, blank=True)

@@ -5,14 +5,14 @@ from bdh_sdk import units
 
 from .common import CONFIRMED, FINAL, contract_of
 
-#: The heater's mode words (§7.2; ``eco`` is the board's "Energy Saver").
-MODE_WORDS = {"off": "Off", "eco": "Energy Saver", "heat_pump": "Heat pump", "high_demand": "High demand",
+#: The heater's mode words (§7.2; ``eco`` is the board's "Energy Saver" preset; the hub says "Eco").
+MODE_WORDS = {"off": "Off", "eco": "Eco", "heat_pump": "Heat pump", "high_demand": "High demand",
               "electric": "Electric"}
 ON_OFF = {True: "On", False: "Off"}
 
 
 def value_words(appliance, control, value):
-    """``value`` of ``control`` in plain words: "Energy Saver", "Vacation On", "55°C" (hub units)."""
+    """``value`` of ``control`` in plain words: "Eco", "Vacation On", "55°C" (hub units)."""
     contract = contract_of(appliance)
     ctl = contract.controls.get(control) if contract is not None else None
     label = ctl.label if ctl is not None and ctl.label else "Setting"  # every contract control has a label
@@ -73,7 +73,7 @@ def reported(appliance, control):
 
 
 def state_line(appliance, control, value, device, still=False):
-    """What ``control`` is at, as a result's second line (UX): "The water heater is on Energy Saver",
+    """What ``control`` is at, as a result's second line (UX): "The water heater is on Eco",
     "Vacation is still Off", "The water heater is still set to 52°C". "" for no value."""
     if value is None:
         return ""

@@ -23,6 +23,26 @@ SPEC = {
 GOOD_VALUES = {"online": True, "mode": "heat_pump", "hot_water_pct": 80, "upper_tank_temp": 51.0}
 
 
+def limiter_on_clock(testcase, clock):
+    """Run the broker's real rate limiter, at its production budgets, on ``clock()`` (seconds) for this test.
+
+    Test-only seam. ``broker.ratelimit`` reads time only through its module's ``time.monotonic``; this swaps
+    that module reference (not the global ``time.monotonic``) for a namespace whose only attribute is
+    ``monotonic=clock``. A test that replays hours of reports on a fake clock must use it: otherwise the
+    replay spends the limiter's real-clock budget in milliseconds, and passes or fails with CPU speed.
+    """
+    from types import SimpleNamespace
+    from unittest import mock
+
+    from broker import ratelimit
+
+    patcher = mock.patch.object(ratelimit, "time", SimpleNamespace(monotonic=clock))
+    patcher.start()
+    testcase.addCleanup(patcher.stop)
+    ratelimit.limiter.reset()  # buckets made on the real clock mean nothing on this one
+    testcase.addCleanup(ratelimit.limiter.reset)
+
+
 def connector_install(app_id="econet", grants=None):
     m = manifest(id=app_id, name="EcoNet", kind="connector", appliance_types=[TYPE], tiles=[], hooks=[],
                  settings=[], settings_pages=[], permissions=["appliances.report"])

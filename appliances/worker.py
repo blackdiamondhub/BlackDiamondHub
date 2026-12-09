@@ -1016,6 +1016,9 @@ def start():
     from appliance_history import store as history_store
 
     history_store.start()
+    from . import feed
+
+    feed.start()  # M8 live hints (plan §2.4): pending rows from before a restart go out then
     timer = threading.Timer(START_DELAY, _manager.run)
     timer.daemon = True
     timer.name = "appliances"

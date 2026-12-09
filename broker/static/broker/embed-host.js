@@ -22,6 +22,14 @@
     // Names an app may only open for itself (args must be exactly [its id]).
     var OWN_ONLY = {hub_settings_app: 1};
     var ALERT_CMDS = {hold: 1, release: 1, hangup: 1};
+    // The body each ticket kind sends to /_bdh/tickets/<kind> (broker.ticket_views).
+    var TICKET_KINDS = {
+        page: function (app, d, rid) {
+            return {app_id: app, key: d.key, control: d.control, value: d.value, request_id: rid};
+        },
+        read: function (app) { return {app_id: app}; },
+        action: function (app, d, rid) { return {app_id: app, op: d.op, args: d.args, request_id: rid}; },
+    };
     var NAV_PATH = /^\/(apps\/(?!_)[\w-]+(\/(?!_(bare|raw)(\/|$))[^]*)?)?$/;
 
     var wrapper = frame.closest('.content-wrapper');
@@ -123,10 +131,13 @@
                 || !Object.prototype.hasOwnProperty.call(ALERT_CMDS, d.cmd)) return;
             window.parent.postMessage({bdhAlert: d.cmd}, window.location.origin);
         },
-        // A page ticket for one exact command (seam S5): the hub mints it for this frame's app and
-        // the signed-in session (broker.ticket_views); the answer goes to this frame only.
+        // A ticket (seam S5; M8 plan §2.1): the hub mints it for this frame's app and the signed-in
+        // session (broker.ticket_views); the answer goes to this frame only. kind "page" (one exact
+        // command, the default), "read" (who is looking) or "action" (one admin action).
         'bdh.ticket': function (d) {
             if (typeof d.request_id !== 'string' || !d.request_id || d.request_id.length > 64) return;
+            var kind = d.kind === undefined ? 'page' : d.kind;
+            if (!Object.prototype.hasOwnProperty.call(TICKET_KINDS, kind)) return;
             var rid = d.request_id;
             var win = frame.contentWindow;
             function reply(body) {
@@ -135,13 +146,13 @@
                 if (win) win.postMessage(body, appOrigin);
             }
             var url = frame.dataset.ticketUrl;
-            if (!url || !window.fetch) { reply({ok: false, error: 'unavailable'}); return; }
+            if (!url || !window.fetch || !/\/page$/.test(url)) { reply({ok: false, error: 'unavailable'}); return; }
+            url = url.replace(/page$/, kind);
             // Not a hold's result (hubReply guard): the app's ticket request; the app reads the JSON error.
             fetch(url, {
                 method: 'POST', credentials: 'same-origin', cache: 'no-store',
                 headers: {'Content-Type': 'application/json', 'X-CSRFToken': frame.dataset.csrf || ''},
-                body: JSON.stringify({app_id: frame.dataset.appId, key: d.key, control: d.control,
-                                      value: d.value, request_id: rid}),
+                body: JSON.stringify(TICKET_KINDS[kind](frame.dataset.appId, d, rid)),
             }).then(function (r) {
                 return r.json();
             }).then(function (j) {

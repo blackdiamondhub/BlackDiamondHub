@@ -40,6 +40,8 @@ urlpatterns = [
     path('wall-screens/', include('wallscreens.urls')),
     # Page tickets for app pages (seam S5), asked for by the shell (broker/static/broker/embed-host.js).
     path('_bdh/tickets/page', ticket_views.page, name='ticket_page'),
+    path('_bdh/tickets/read', ticket_views.read, name='ticket_read'),
+    path('_bdh/tickets/action', ticket_views.action, name='ticket_action'),
     # Screen confirmation (seam S14): the hub's own hold sheet for a confirm: "screen" control.
     path('_bdh/confirm/prepare', appliance_confirm.prepare, name='confirm_prepare'),
     path('_bdh/confirm/<uuid:conf_id>/redeem', appliance_confirm.redeem, name='confirm_redeem'),

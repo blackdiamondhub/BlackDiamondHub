@@ -394,6 +394,8 @@ def _notes(request):
            "remove_partial": "", "retry_failed": "", "retry_reason": "",
            "control_on": flash.get("control_on", ""), "control_off": flash.get("control_off", ""),
            "control_err": flash.get("control_err", ""), "control_why": flash.get("control_why", ""),
+           "guests_on": flash.get("guests_on", ""), "guests_off": flash.get("guests_off", ""),
+           "guests_err": flash.get("guests_err", ""), "guests_stale": flash.get("guests_stale", ""),
            "ignored_name": flash.get("ignored", ""), "ignored_pk": flash.get("ignored_pk", ""),
            "connect_err": flash.get("connect_err", "")}
     key, ident = q.get("key", ""), q.get("id", "")
@@ -447,14 +449,35 @@ def _base_type(type_id):
     return nouns.base_of(type_id)
 
 
+def _guest_row(install, shares):
+    """Settings → Connectors: "Guests can see its appliances" for ``install`` (M8 plan §2.5).
+
+    ``state``: ``on`` (shared: its own entry names this install and its verified publisher), ``off``,
+    ``lapsed`` (an entry for this install names another publisher: an update changed it, so it is off
+    until shared again) or ``locked`` (the hub can't vouch for its publisher, so it can't be shared)."""
+    from .bindings import trusted_publisher
+    from .control import access
+
+    publisher = trusted_publisher(install)  # what an enable from this page shares (r1 H2: posted back)
+    if access.connector_shared(install, shares):
+        return {"state": "on", "publisher": publisher}
+    if not publisher:
+        return {"state": "locked"}
+    if any(pk == install.pk for pk, _pub in getattr(shares, "connectors", ())):
+        return {"state": "lapsed", "publisher": publisher}
+    return {"state": "off", "publisher": publisher}
+
+
 @staff_page
 def connectors(request, errors=None, form=None, status=200):
     from broker import grants
 
     from . import bindings, connector_ops
+    from .control import access
 
     now = timezone.now()
     notes = _notes(request)
+    shares = access.shared_list()
     rows = []
     for install in _connector_installs():
         types = _types(install)
@@ -474,7 +497,8 @@ def connectors(request, errors=None, form=None, status=200):
         # An app that finds its appliances itself (appliances.register) adds none by hand here.
         finds = grants.APPLIANCES_REGISTER in (install.requested_permissions or ())
         rows.append({"install": install, "name": _install_name(install), "types": [(t, _type_title(t)) for t in types],
-                     "appliances": items, "finds": finds, "settle_note": _settle_note(install)})
+                     "appliances": items, "guests": _guest_row(install, shares), "finds": finds,
+                     "settle_note": _settle_note(install)})
     form = form or {}
     q = request.GET
     found = _found_rows(connector_ops.found(), just_ignored=notes.pop("ignored_pk", ""))
@@ -1416,6 +1440,46 @@ def control_allow(request, key):
     if wants_json(request):
         return JsonResponse({"ok": ok, "next": back})
     return redirect(back)
+
+
+@staff_page
+@require_POST
+def connector_guests(request, app_id):
+    """Settings → Connectors: the switch "Guests can see its appliances" (M8 plan §2.5).
+
+    The form names the install it was drawn for (``pk``) and the wanted state (``on`` = "1" or "0"),
+    never a toggle, so a stale page or a double post can't flip it the wrong way, and a page drawn for an
+    install that has since been replaced (reinstall: a new pk) changes nothing. An enable also names the
+    publisher the page showed (``publisher``): one drawn before a publisher change on the same pk is refused
+    (``guests_stale``) and the card is drawn again as it is now. A disable is taken however stale. Every
+    outcome comes back to its note (``#guests-note``), which sits clear of the fixed navbar."""
+    from broker.remote import is_connector
+    from hub import guest_access
+
+    back = reverse("appliances_connectors")
+    try:
+        pk = int(request.POST.get("pk", ""))
+    except ValueError:
+        pk = None
+    install = AppInstall.objects.filter(pk=pk, app_id=app_id).first() if pk is not None else None
+    # M5: what the Connectors page lists (``_connector_installs``), with or without pages of its own.
+    if install is None or not is_connector(install.manifest):
+        from broker import names
+
+        _flash(request, gone=names._clean(names._catalog_app(app_id, None).get("name")) or "That connector")
+        return redirect(back + "#guests-note")
+    on = request.POST.get("on") == "1"
+    name = _install_name(install)
+    try:
+        guest_access.share_connector(install.pk, on, by=request.user.get_username(),
+                                     expect_publisher=request.POST.get("publisher", "") if on else None)
+    except guest_access.NotEligible:
+        _flash(request, guests_err=name)
+    except guest_access.Stale:
+        _flash(request, guests_stale=name)
+    else:
+        _flash(request, **({"guests_on": name} if on else {"guests_off": name}))
+    return redirect(back + "#guests-note")
 
 
 @staff_page

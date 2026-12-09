@@ -1,6 +1,6 @@
 """The hub's appliance contract registry (M5 plan §3, §12.6; seam S1/S12).
 
-Base types (``lights/1``, ``pet_feeder/1``, ``water_heater/1``, ``heat_pump/1``) come from the hub's own
+Base types (``lights/1``, ``pet_feeder/1``, ``water_heater/1``, ``heat_pump/1``, ``generator/1``) come from the hub's own
 bdh-sdk (``bdh_sdk.appliance_contracts.BASE``). Extensions (``petkit.feeder/1``) come from connector
 manifests and are stored as :class:`~appliances.models.ApplianceContract` rows, one per id, holding the
 schema the admitted image declared. Every rule (namespace, prefix, additive minor, authority changes,
