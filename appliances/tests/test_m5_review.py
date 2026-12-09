@@ -430,6 +430,12 @@ class _Gate:
     def before(self, appliance):
         Appliance.objects.filter(pk=self.appliance.pk).update(descriptor=self.descriptor)
 
+    def credential(self, appliance, now):
+        return ""
+
+    def caller_id(self):
+        return "test"
+
     def check(self, appliance, value, now):
         return ""
 

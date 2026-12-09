@@ -461,6 +461,14 @@ class _Gate:
             raise ConsumerGone()
         self.caller = _caller_ok(row, self.install.auth[0])
 
+    def credential(self, appliance, now):
+        """M8 §2.3.1 step 1, before the request id is looked up: the ticket was verified with the vid of
+        its session (``command``), or this is its reason."""
+        return self.why
+
+    def caller_id(self):
+        return pipeline.caller_digest(self.claim.uid, self.claim.cls, self.claim.vid)
+
     def check(self, appliance, value, now):
         """After the replay lookup and the epoch share: the ticket and its principal, the caller, the grant,
         the spend. A reason returned is refused and not recorded."""

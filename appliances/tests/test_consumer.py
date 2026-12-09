@@ -338,6 +338,96 @@ class ReplayTests(ConsumerBase):
             results.wire(stand_in)
 
 
+class ReplayCallerTests(ConsumerBase):
+    """Review r1 H (M8 §2.3.1): the credential and its session's vid are checked before the request id is
+    looked up, and a receipt is replayed only to the caller (install, user, class and vid) that made it."""
+
+    PAYLOAD = {"key": "heater", "control": "mode", "value": "eco", "request_id": "r1"}
+
+    def setUp(self):
+        super().setUp()
+        self.ticket = self.mint()
+        self.first = self.command(ticket=self.ticket)
+        self.assertEqual(self.first["state"], ACCEPTED)
+
+    def raw(self, payload):
+        """A command exactly as given: no vid added from the ticket."""
+        reset_broker()  # the broker's per-install rate limit, not under test here
+        resp = self.client.post("/_broker/rpc/appliances.command", json.dumps(payload),
+                                content_type="application/json", SERVER_PORT="8099",
+                                HTTP_AUTHORIZATION=auth(self.app))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()["result"]
+
+    def assert_no_leak(self, res, reason):
+        self.assertEqual((res["state"], res["reason"], res["command_id"], res.get("replayed")),
+                         (REFUSED, reason, None, False), res)
+        self.assertNotIn(self.first["command_id"], json.dumps(res))
+        self.assertEqual(Command.objects.count(), 1)
+        self.assertEqual(TicketUse.objects.count(), 1)
+
+    def test_a_missing_malformed_or_foreign_vid_never_gets_the_receipt(self):
+        from broker import visitor
+
+        mine = visitor.vid(self.sk)
+        cases = {
+            "no vid": None,
+            "an empty vid": "",
+            "a vid that isn't a string": 12345,
+            "a malformed vid": mine + "x",
+            "another session's vid": visitor.vid(session_for(self.admin)),
+        }
+        for name, vid in cases.items():
+            with self.subTest(name):
+                payload = {**self.PAYLOAD, "ticket": self.ticket}
+                if vid is not None:
+                    payload["vid"] = vid
+                self.assert_no_leak(self.raw(payload), "bad_ticket")
+
+    def test_no_ticket_or_a_bad_one_never_gets_the_receipt(self):
+        self.assert_no_leak(self.raw(dict(self.PAYLOAD)), "needs_ticket")
+        self.assert_no_leak(self.command(ticket=self.ticket[:-4] + "AAAA"), "bad_ticket")
+
+    def test_another_valid_caller_gets_request_id_reused_not_the_receipt(self):
+        other_user = get_user_model().objects.create_user("other_admin", is_staff=True)
+        callers = {
+            "the same admin, another session": (session_for(self.admin), self.admin),
+            "another admin": (session_for(other_user), other_user),
+        }
+        for name, (sk, user) in callers.items():
+            with self.subTest(name):
+                theirs = self.mint(sk=sk, user=user)
+                self.assert_no_leak(self.command(ticket=theirs), "request_id_reused")
+
+    def test_a_recorded_refusal_is_not_replayed_to_another_caller(self):
+        self.approval.delete()  # control_not_approved: recorded
+        first = self.command(request_id="r2", ticket=self.mint(request_id="r2"))
+        self.assertEqual((first["reason"], bool(first["command_id"])), ("control_not_approved", True))
+        res = self.command(request_id="r2", ticket=self.mint(request_id="r2", sk=session_for(self.admin)))
+        self.assertEqual((res["reason"], res["command_id"], res["replayed"]), ("request_id_reused", None, False))
+
+    def test_a_row_without_a_caller_is_never_replayed(self):
+        """A receipt from before callers were stored can't be proven to be this caller's."""
+        CommandRequest.objects.update(caller="")
+        self.assert_no_leak(self.command(ticket=self.ticket), "request_id_reused")
+
+    def test_the_caller_is_stored_with_the_receipt(self):
+        from broker import visitor
+
+        self.assertEqual(CommandRequest.objects.get().caller,
+                         pipeline.caller_digest(self.admin.pk, "admin", visitor.vid(self.sk)))
+
+    def test_the_same_session_retrying_gets_its_receipt(self):
+        """The negative control: the same ticket, and a fresh ticket of the same session, are replayed."""
+        for name, ticket in (("the same ticket", self.ticket), ("a fresh ticket", self.mint())):
+            with self.subTest(name):
+                again = self.command(ticket=ticket)
+                self.assertEqual((again["command_id"], again["replayed"], again["state"]),
+                                 (self.first["command_id"], True, ACCEPTED))
+        self.assertEqual(Command.objects.count(), 1)
+        self.assertEqual(TicketUse.objects.count(), 1)
+
+
 class MatrixTests(ConsumerBase):
     """R3: every op, with and without a ticket, for visible, hidden and missing keys."""
 

@@ -248,6 +248,19 @@ class ScreenGate:
         self.target_pk = access.connector_of(appliance.pk)[0]
         self.rows = access.lock_installs({self.conf.install_id, self.target_pk})
 
+    def credential(self, appliance, now):
+        """The session was checked against the confirmation before accept (``redeem``): nothing more here."""
+        return None
+
+    def caller_id(self):
+        """The same caller as the page ticket this session would mint (M8 §2.3.1): a sheet redeemed by
+        another session never gets this session's receipt for the request id."""
+        from broker import visitor
+
+        from . import pipeline
+
+        return pipeline.caller_digest(self.conf.user_id, self.conf.principal_class, visitor.vid(self.sk))
+
     def check(self, appliance, value, now):
         """Under the locks, after the epoch share: the caller, the grant, sharing, the session, then the
         confirmation used with one conditional UPDATE. A reason returned is refused and not recorded."""

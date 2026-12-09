@@ -247,6 +247,25 @@ class RedeemTests(S14Base):
         self.assertEqual(self.vendor.writes, [])
         self.assertEqual(self.redeem(prep).status_code, 200)  # still the owner's to use
 
+    def test_a_request_id_is_replayed_only_to_the_session_that_made_it(self):
+        """Review r1 H (M8 §2.3.1): a redemption shares the install's request ids with its page commands.
+        Another session's own valid sheet for the same id and value gets request_id_reused, never the
+        first session's command id or state; the session that made it gets its receipt back."""
+        rid = uuid.uuid4().hex
+        first = self.redeem(self.prepared(request_id=rid))
+        self.assertEqual(first.status_code, 200, first.content)
+        cid = first.json()["command_id"]
+        for name, c in (("the same admin, another browser", page_client(self.admin)),):
+            with self.subTest(name):
+                resp = self.redeem(self.prepared(c=c, request_id=rid), c)
+                self.assertEqual((resp.status_code, resp.json().get("reason")), (409, "request_id_reused"))
+                self.assertNotIn(cid, resp.content.decode())
+        again = self.redeem(self.prepared(request_id=rid))
+        self.assertEqual((again.status_code, again.json().get("command_id")), (200, cid), again.content)
+        self.assertEqual(Command.objects.count(), 1)
+        self.send_all()
+        self.assertEqual(self.vendor.writes, [1])
+
     def test_a_guest_cant_prepare_an_admin_control(self):
         resp = self.prepare(page_client(None))
         self.assertIn(resp.status_code, (403, 404))
