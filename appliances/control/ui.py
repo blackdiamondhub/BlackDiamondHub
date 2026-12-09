@@ -223,7 +223,8 @@ def _note(state, appliance, install):
     if state == NOT_READY:
         return {"text": f"Waiting for the {noun(appliance)} to report its settings."}
     if state == PAUSED:
-        return {"text": PAUSED_ADMIN, "kind": "warn"}
+        # A plain amber line above the dimmed controls, not a box (the PetKit disabled-Feed pattern).
+        return {"text": PAUSED_ADMIN, "kind": "paused"}
     if state == IN_APP:
         from broker.names import install_name
 

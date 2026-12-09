@@ -199,6 +199,121 @@ class H2Shots(SeleniumTestCase):
         self.addCleanup(quiesce.resume)
         self.shoot("paused-cards-admin", reverse("appliances"), ui.PAUSED_ADMIN, scroll_to=".apc-ro-paused")
         self.assertIn("Appliance control is paused", self.browser.find_element(By.TAG_NAME, "body").text)
+        # A plain amber line with the pause icon ABOVE the dimmed controls: no box, no warning triangle.
+        got = self.browser.execute_script("""
+            var s = document.querySelector('.apc-ro-paused'), line = s.querySelector('.apc-paused-line'),
+                ctl = s.querySelector('.apc-ctl'), cs = getComputedStyle(line);
+            return {icon: !!line.querySelector('i.fa-circle-pause'), text: line.textContent.trim(),
+                    above: !!(line.compareDocumentPosition(ctl) & Node.DOCUMENT_POSITION_FOLLOWING),
+                    bg: cs.backgroundColor, color: cs.color, boxes: s.querySelectorAll('.apc-note').length,
+                    triangle: !!s.querySelector('use[href="#apc-i-amber"]')};""")
+        self.assertEqual((got["icon"], got["text"], got["above"]), (True, ui.PAUSED_ADMIN, True), got)
+        self.assertIn(got["bg"], ("rgba(0, 0, 0, 0)", "transparent"), got)
+        self.assertEqual(got["color"], "rgb(251, 146, 60)", got)  # --amber-t
+        self.assertEqual((got["boxes"], got["triangle"]), (0, False), got)
+
+    # -- §13.6 Confirmed: the card, the approval row, the Connectors note -----------------------------
+
+    def test_confirmed_card_next_to_observed(self):
+        """(a) A confirmed schedule edit ("Done", "Confirmed by PetKit · <time>", outlined check) next to an
+        observed feed (the solid check), on the real PetKit contract."""
+        import uuid
+        from datetime import timedelta
+
+        from appliances.control import common, epoch, results
+
+        from . import h2_rig
+        from .test_h2_structured import PETKIT, SCHEDULE, SCHEDULE_EDITS
+
+        _install, feeder, _path = h2_rig.s14_stage(self, self.admin, extension=PETKIT)
+        now = timezone.now()
+        gen, ep = epoch.current(feeder.pk)
+        base = dict(appliance_id=feeder.pk, binding_id=gen, principal_class=common.ADMIN, via="screen", origin="ui",
+                    binding_gen=gen, auth_epoch=ep, transport=common.EXECUTE, authority=h2_rig.authority(feeder),
+                    user_id=self.admin.pk, label="Stefan", send_by=now)
+        from appliances.models import Command
+
+        Command.objects.create(command_id=uuid.uuid4(), correlation_id=uuid.uuid4(), contract="pet_feeder/1",
+                               control="feed", value=1, value_observed=1, kind="action", state=common.OBSERVED,
+                               issued_at=now - timedelta(minutes=3), observed_at=now - timedelta(minutes=2),
+                               settled_at=now - timedelta(minutes=2), settle_class="B", **base)
+        conf = Command.objects.create(command_id=uuid.uuid4(), correlation_id=uuid.uuid4(), contract=PETKIT.id,
+                                      control=SCHEDULE, value=SCHEDULE_EDITS["remove"], kind="action",
+                                      state=common.CONFIRMED, issued_at=now - timedelta(minutes=1),
+                                      settled_at=now - timedelta(seconds=30), settle_class="C", **base)
+        when = results.clock(conf.settled_at)
+        self.shoot("confirmed-card", reverse("appliances"), "Confirmed by PetKit", scroll_to=".apc-res.m-outline")
+        got = self.browser.execute_script("""
+            return Array.from(document.querySelectorAll('.apc-res')).map(function (r) {
+                return {text: r.innerText, outline: r.classList.contains('m-outline'),
+                        bg: getComputedStyle(r).backgroundColor}; });""")
+        conf_row = [r for r in got if r["outline"]]
+        solid = [r for r in got if not r["outline"]]
+        self.assertEqual(len(conf_row), 1, got)
+        self.assertTrue(conf_row[0]["text"].startswith("Done"), got)
+        self.assertIn("Confirmed by PetKit", conf_row[0]["text"])  # the phone (last size) drops the time
+        self.assertIn(conf_row[0]["bg"], ("rgba(0, 0, 0, 0)", "transparent"), got)
+        self.assertEqual([r["bg"] for r in solid], ["rgb(21, 128, 61)"], got)  # the observed feed: solid
+        self.browser.set_window_size(1920, 1080)
+        self.assertIn(f"Confirmed by PetKit · {when}", self.browser.find_element(By.CSS_SELECTOR, ".m-outline").text)
+
+    def test_approval_card_settle_row(self):
+        """(b) A held build that also stops the hub checking a control: "Result confirmed by the app (was
+        checked by the hub)" on its row."""
+        from bdh_sdk.appliance_contracts import ControlDef, Extension, SensorDef
+
+        from hub_settings.test_types_approval import m
+
+        from .base import supervisor_runs_admitted
+        from .test_m5_registry import EXT_ID, FEEDER
+
+        sensors = {"petkit_desiccant_days": SensorDef("num"), "petkit_light": SensorDef("bool")}
+        checked = ControlDef(type="bool", kind="state", label="Light", confirm="screen",
+                             observe={"sensor": "petkit_light", "equals": "value", "within": 30})
+        app_only = ControlDef(type="bool", kind="state", label="Light", confirm="screen", observe=None)
+        old = Extension(EXT_ID, "PetKit feeder", extends=FEEDER, owner="petkit", minor=0, sensors=sensors,
+                        controls={"petkit_light": checked})
+        new = Extension(EXT_ID, "PetKit feeder", extends=FEEDER, owner="petkit", minor=1, sensors=sensors,
+                        controls={"petkit_light": app_only,
+                                  "petkit_extra": ControlDef(type="bool", kind="action", label="Extra")})
+        m_a = m(old)
+        supervisor_runs_admitted(self, answer_mapping=False)
+        registry.record("petkit", DIGEST_A, m_a)
+        install = make_install("petkit", manifest=m_a, runtime=AppInstall.CONTAINER,
+                               manifest_fetched_at=timezone.now(), manifest_image=DIGEST_A,
+                               publisher="blackdiamondhub", admitted_image=DIGEST_A, version="0.3.0b1")
+        registry.approve("petkit", DIGEST_A, m_a, self.admin)
+        bindings.create_appliance("kitchen", install, FEEDER, "Kitchen feeder", local_id="kitchen")
+        entry = catalog.Admitted({"version": "0.3.0", "image": DIGEST_B})
+        entry.publisher = "blackdiamondhub"
+        p = mock.patch.object(catalog, "by_image", return_value=entry)
+        p.start()
+        self.addCleanup(p.stop)
+        AppInstall.objects.filter(pk=install.pk).update(manifest_image=DIGEST_B, manifest=m(new))
+        self.assertEqual(bindings.admit_running(AppInstall.objects.get(pk=install.pk)), bindings.HELD)
+        line = "Result confirmed by the app (was checked by the hub)"
+        self.shoot("approval-settle-row", reverse("hub_settings_app_manage", args=["petkit"]), line,
+                   scroll_to="#ap-types-approve")
+
+    def test_connectors_settle_note(self):
+        """(c) An auto-admitted Gemstone build that moved Power and Brightness to the app's word: the muted
+        note under Gemstone Lights, its ✕ a 48 px target."""
+        from appliances.control import settle_notes
+        from appliances.models import SettleNote
+
+        self.connectors_fixture()
+        gem = AppInstall.objects.get(app_id="gemstone")
+        SettleNote.objects.create(install_id=gem.pk, image="", version="0.67.0b1", created=timezone.now(),
+                                  changes=[{"control": "power", "label": "Power", "kind": settle_notes.TO_APP},
+                                           {"control": "brightness_pct", "label": "Brightness",
+                                            "kind": settle_notes.TO_APP}])
+        text = ("Updated to v0.67.0b1. Power and Brightness: results are now confirmed by the app instead of "
+                "checked by the hub.")
+        self.shoot("connectors-settle-note", reverse("appliances_connectors"), text, scroll_to=".ap-settle-note")
+        x = self.browser.execute_script("""
+            var b = document.querySelector('.ap-settle-note .ap-x').getBoundingClientRect();
+            return [b.width, b.height];""")
+        self.assertGreaterEqual(min(x), 48, x)
 
     def paused_app_page(self, name, user):
         """The PetKit stand-in page while paused: pressing Feed opens no sheet and the page shows the refusal

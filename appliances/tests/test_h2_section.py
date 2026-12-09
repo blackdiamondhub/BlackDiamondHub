@@ -49,7 +49,7 @@ class ExecuteSectionTests(SeamBase):
         quiesce.pause("test")
         s = self.section()
         self.assertEqual(s["state"], ui.PAUSED)
-        self.assertEqual(s["note"], {"text": ui.PAUSED_ADMIN, "kind": "warn"})
+        self.assertEqual(s["note"], {"text": ui.PAUSED_ADMIN, "kind": "paused"})
         self.assertFalse(s["enabled"])
         self.assertEqual([c["label"] for c in s["controls"]], ["Feed"])
         policy.revoke(self.feeder.pk, self.admin)  # paused outranks everything else

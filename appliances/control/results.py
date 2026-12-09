@@ -16,10 +16,13 @@ def value_words(appliance, control, value):
     contract = contract_of(appliance)
     ctl = contract.controls.get(control) if contract is not None else None
     label = ctl.label if ctl is not None and ctl.label else "Setting"  # every contract control has a label
-    if value is None:
-        return label
+    if value is None or isinstance(value, (dict, list)):
+        return label  # a structured value (a schedule edit) reads as its control, never as a dict
     if ctl is not None and ctl.type == "enum":
-        return MODE_WORDS.get(value, str(value))  # water_heater/1's values all have words (test_control)
+        try:
+            return MODE_WORDS.get(value, str(value))  # water_heater/1's values all have words (test_control)
+        except TypeError:
+            return str(value)
     if ctl is not None and ctl.type == "bool":
         return f"{label} {ON_OFF.get(bool(value))}"
     if ctl is not None and ctl.unit == "°C" and isinstance(value, (int, float)):
@@ -288,13 +291,17 @@ def to_dict(cmd, appliance=None, device="water heater", now=None, guest=False):
         observed = state_line(appliance, cmd.control, seen, device, still=True)
     waiting = f"Waiting for the {device}" if state == "dispatched" and not _final_dispatched(cmd) else ""
     detail_time = ""
+    mark = ""
     if checking(cmd, now):
         words = ap.ResultText("spinner", "Checking", "pending", f"Waiting to hear from the {device}")
     elif state == CONFIRMED:
         # §13.6: the hub's own words (the 0.66 SDK has no ``confirmed``): green check, "Confirmed by <App>",
         # the time on the wall only (controls.js/CSS drop ``detail_time`` on phones).
-        words = ap.ResultText("check", "Set", "good", f"Confirmed by {confirmer(cmd, appliance)}")
+        # "Done" with an outlined check: the app says it did it; the hub didn't see it (an observed result
+        # keeps its own words and the solid check).
+        words = ap.ResultText("check", "Done", "good", f"Confirmed by {confirmer(cmd, appliance)}")
         detail_time = clock(cmd.settled_at)
+        mark = "outline"
     else:
         words = ap.result_text(state, reason, waiting=waiting, observed=observed, device=device)
         if appliance is not None:
@@ -315,6 +322,8 @@ def to_dict(cmd, appliance=None, device="water heater", now=None, guest=False):
     }
     if detail_time:
         out["detail_time"] = detail_time
+    if mark:
+        out["mark"] = mark  # "outline": the outlined check (confirmed by the app), not the solid one
     if getattr(cmd, "request_id", None):
         # S2: the caller's request id, and whether this is the recorded outcome of it (a replay) rather than
         # a fresh decision. The SDK settles a retry after a maybe-sent attempt only on replayed + same id.

@@ -231,6 +231,8 @@ class ClassCTests(SettleBase):
         c = self.accept("petkit_reset", {"n": 1})
         self.seam.send(c)
         d = results.to_dict(self.cmd(c))
+        self.assertEqual(d["words"], "Done")
+        self.assertEqual(d["mark"], "outline")  # the outlined check; an observed result keeps the solid one
         self.assertTrue(d["detail"].startswith("Confirmed by "), d)
         self.assertTrue(d.get("detail_time"))
         self.assertTrue(results.confirmed_voice(self.cmd(c)).endswith(" confirmed it."))

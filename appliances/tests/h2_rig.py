@@ -133,7 +133,7 @@ def serve_page(test, body):
     return server.server_address[1]
 
 
-def s14_stage(test, user, app_id="petkit"):
+def s14_stage(test, user, app_id="petkit", extension=None):
     """A container PetKit connector with a page, its feeder registered and connected, execute-ready with
     the admin's Allow control. Returns ``(install, feeder, path)``: ``path`` is its hub shell page."""
     from appliances import connector_ops, registry
@@ -147,8 +147,9 @@ def s14_stage(test, user, app_id="petkit"):
 
     holder = {}
     port = serve_page(test, lambda: S14_PAGE.replace("KEY", repr(holder.get("key", ""))))
-    m = manifest(id=app_id, name="PetKit", kind="connector", appliance_types=[FEEDER, SENSORS_ONLY.id],
-                 hooks=[], settings=[], settings_pages=[], extensions=[ext(SENSORS_ONLY)],
+    extension = extension or SENSORS_ONLY
+    m = manifest(id=app_id, name="PetKit", kind="connector", appliance_types=[FEEDER, extension.id],
+                 hooks=[], settings=[], settings_pages=[], extensions=[ext(extension)],
                  permissions=["appliances.report", "appliances.register"],
                  tiles=[{"title": "PetKit", "url": f"/{app_id}/", "url_name": f"{app_id}:index", "icon": "",
                          "section": "lodge", "subtitle": "", "order": 5, "modes": ["admin"]}])

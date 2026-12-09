@@ -185,9 +185,11 @@
         var kids = [];
         (d.overrides || []).forEach(function (o) { kids.push(self.banner(o)); });
         var sec = el('div', { class: 'apc-sec' }, [el('h3', { text: 'Controls' })]);
+        var paused = d.note && d.note.kind === 'paused';
+        if (paused) sec.appendChild(pausedLine(d.note));  // above the dimmed controls, no box
         d.controls.forEach(function (c) { sec.appendChild(self.ctl(c)); });
         if (d.readonly) sec.classList.add('apc-ro', 'apc-ro-' + d.state);
-        if (d.note) sec.appendChild(note(d.note.kind || 'info', d.note));
+        if (d.note && !paused) sec.appendChild(note(d.note.kind || 'info', d.note));
         kids.push(sec);
         this.root.replaceChildren.apply(this.root, kids);
         this.clock(d.clock);
@@ -229,6 +231,14 @@
             [icon(kind === 'warn' ? 'apc-i-amber' : 'apc-i-neutral'), body]);
     }
 
+    // Paused: one plain amber line with a pause icon, like PetKit's disabled Feed. No box, no triangle.
+    function pausedLine(n) {
+        var i = document.createElement('i');
+        i.className = 'fa-solid fa-circle-pause';
+        i.setAttribute('aria-hidden', 'true');
+        return el('p', { class: 'apc-paused-line', role: 'status' }, [i, el('span', { text: n.text })]);
+    }
+
     Section.prototype.banner = function (o) {
         var self = this, c = this.control(o.control);
         return el('div', { class: 'apc-banner', role: 'status' }, [
@@ -257,7 +267,7 @@
     Section.prototype.result = function (c, box) {
         var cmd = c.command;
         if (cmd && !(this.stage[c.name] && cmd.final)) {
-            box.appendChild(el('div', { class: 'apc-resrow' }, [el('div', { class: 'apc-res t-' + cmd.tone, role: 'status' }, [
+            box.appendChild(el('div', { class: 'apc-resrow' }, [el('div', { class: 'apc-res t-' + cmd.tone + (cmd.mark === 'outline' ? ' m-outline' : ''), role: 'status' }, [
                 icon('apc-i-' + cmd.tone),
                 el('div', null, [el('b', { text: cmd.words }), cmd.detail ? el('span', null, [cmd.detail,
                     // §13.6: "Confirmed by <App> · 2:05 PM" on the wall; the time is dropped on phones (CSS).

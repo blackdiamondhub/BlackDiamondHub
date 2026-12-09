@@ -95,6 +95,17 @@ def _contract(appliance):
 EQUIVALENTS = {}
 
 
+def equivalent(control, value):
+    """The known equivalent of ``value``, or "". A structured value (a schedule edit's dict or list) has none,
+    and is never used as a key: it isn't hashable."""
+    if isinstance(value, (dict, list)):
+        return ""
+    try:
+        return EQUIVALENTS.get((control, value), "")
+    except TypeError:
+        return ""
+
+
 def hold_words(appliance, ctl, control, value):
     """The hold button's words: the action and its amount ("Feed 1 portion", "Feed 2 portions"); the
     action alone when its value isn't a number (a schedule edit, a toggle reads its own words)."""
@@ -111,7 +122,7 @@ def sheet(appliance, ctl, control, value, app_name="", by_voice=False):
     hold, pending}``. The eyebrow is the app ("PetKit", "PetKit · From voice"), the heading the appliance,
     the amount is on the hold button; ``line`` only for a known equivalent ("¼ cup"), else empty."""
     eyebrow = (app_name or "") + (" · From voice" if by_voice and app_name else "From voice" if by_voice else "")
-    return {"eyebrow": eyebrow, "title": appliance.name, "line": EQUIVALENTS.get((control, value), ""),
+    return {"eyebrow": eyebrow, "title": appliance.name, "line": equivalent(control, value),
             "hold": hold_words(appliance, ctl, control, value), "pending": "Sending…"}
 
 
