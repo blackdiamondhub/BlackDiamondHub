@@ -94,7 +94,7 @@ class NavPathTests(SimpleTestCase):
         s = navpath.settings("Phone notifications")
         self.assertEqual(s, "Settings\u00a0→\u00a0Phone\u00a0notifications")
         self.assertNotIn(" ", s)
-        self.assertEqual(navpath.after("Open PetKit"), "Open PetKit\u00a0→")
+        self.assertEqual(navpath.after("Open PetKit"), "Open PetKit\u00a0›")  # "›" for links, "→" for paths
         html = Template('{% load navpath %}{% navpath "Settings" "Connectors" %}').render(Context())
         self.assertEqual(html, "Settings\u00a0→\u00a0Connectors")
 

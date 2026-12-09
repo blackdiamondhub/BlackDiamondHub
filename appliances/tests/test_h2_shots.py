@@ -256,6 +256,14 @@ class H2Shots(SeleniumTestCase):
         self.assertEqual([r["bg"] for r in solid], ["rgb(21, 128, 61)"], got)  # the observed feed: solid
         self.browser.set_window_size(1920, 1080)
         self.assertIn(f"Confirmed by PetKit · {when}", self.browser.find_element(By.CSS_SELECTOR, ".m-outline").text)
+        # "Change it from PetKit." links with "›" (a link, not a Settings path) in the hub link blue, day and
+        # night alike (never the amber night accent).
+        for night in (False, True):
+            link = self.browser.execute_script("""
+                document.body.classList.toggle('theme-night', arguments[0]);
+                var a = document.querySelector('.apc-note a[href="/apps/petkit/"]');
+                return [a.textContent, getComputedStyle(a).color];""", night)
+            self.assertEqual(link, ["Open PetKit\u00a0›", "rgb(91, 164, 230)"], (night, link))
 
     def test_approval_card_settle_row(self):
         """(b) A held build that also stops the hub checking a control: "Result confirmed by the app (was
@@ -314,6 +322,31 @@ class H2Shots(SeleniumTestCase):
             var b = document.querySelector('.ap-settle-note .ap-x').getBoundingClientRect();
             return [b.width, b.height];""")
         self.assertGreaterEqual(min(x), 48, x)
+        for w, h in ((390, 844), (1920, 1080)):
+            self.browser.set_window_size(w, h)
+            g = self.browser.execute_script("""
+                var n = document.querySelector('.ap-settle-note'), t = n.querySelector('.txt'),
+                    i = n.querySelector(':scope > i').getBoundingClientRect(),
+                    h3 = n.closest('section').querySelector('h3').getBoundingClientRect(),
+                    nx = n.nextElementSibling.getBoundingClientRect(), r = document.createRange();
+                r.selectNodeContents(t);
+                var lines = Array.from(r.getClientRects()), tb = t.getBoundingClientRect(),
+                    nb = n.getBoundingClientRect(), row = document.querySelector('.hst-row').getBoundingClientRect();
+                return {top: lines[0].top - h3.bottom, bottom: nb.bottom - tb.bottom,
+                        icon: Math.abs((i.top + i.bottom) / 2 - (lines[0].top + lines[0].bottom) / 2),
+                        lefts: lines.map(function (l) { return Math.round(l.left); }), iconRight: i.right,
+                        next: nx.top - nb.bottom, nlines: lines.length};""")
+            # 16 px to the section divider and below the text, like a row; nothing extra before the next row.
+            self.assertGreaterEqual(g["top"], 15, (w, g))
+            self.assertLessEqual(g["top"], 20, (w, g))
+            self.assertLessEqual(g["bottom"], 18, (w, g))
+            self.assertLessEqual(abs(g["next"]), 1, (w, g))
+            # The icon on the first line; every line indented past it.
+            self.assertLessEqual(g["icon"], 2, (w, g))
+            self.assertEqual(len(set(g["lefts"])), 1, (w, g))
+            self.assertGreater(g["lefts"][0], g["iconRight"], (w, g))
+            if w == 390:
+                self.assertGreater(g["nlines"], 1, g)  # the wrapped case is the one being checked
 
     def paused_app_page(self, name, user):
         """The PetKit stand-in page while paused: pressing Feed opens no sheet and the page shows the refusal

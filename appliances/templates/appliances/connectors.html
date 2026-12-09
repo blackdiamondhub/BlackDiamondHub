@@ -29,9 +29,13 @@
     .ap-found .nm label { color: var(--mut); font-size: 13px; }
     .ap-con .ap-src { color: var(--fg, #eef3fa); }
     /* §13.6: a build's settle change, muted, under the connector's header; 48 px ✕. */
-    .ap-settle-note { display: flex; align-items: center; gap: 10px; padding: 0 10px 8px 22px; color: var(--mut); font-size: 14px; }
+    /* Padded like a .hst-row (16 px); the icon on the first line, the text indented under it; the 48 px ✕
+       overlaps the padding so the note is no taller than its text plus a row's padding. */
+    .ap-settle-note { display: flex; align-items: flex-start; gap: 10px; padding: 16px 22px; border-bottom: 1px solid rgba(255,255,255,.05);
+                      color: var(--mut); font-size: 14px; line-height: 20px; }
+    .ap-settle-note > i { flex: none; width: 16px; line-height: 20px; text-align: center; }
     .ap-settle-note .txt { flex: 1 1 auto; min-width: 0; }
-    .ap-settle-note form { margin: 0; }
+    .ap-settle-note form { flex: none; margin: -14px -12px -14px 0; }
     .ap-settle-note .ap-x { width: 48px; height: 48px; display: inline-flex; align-items: center; justify-content: center; background: none; border: 0; color: var(--mut); font-size: 16px; cursor: pointer; }
     .ap-found .acts .hst-btn, .ap-ign .acts .hst-btn, .ap-approve .hst-btn { min-height: 52px; height: 52px; padding: 0 26px; font-size: 16px; }
     .ap-ign summary { list-style: none; display: flex; align-items: center; min-height: 52px; padding: 0 22px; color: var(--acc2); cursor: pointer; font-size: 15px; }
