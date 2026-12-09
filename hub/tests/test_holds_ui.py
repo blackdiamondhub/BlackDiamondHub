@@ -903,8 +903,13 @@ class HoldCancelTests(SeleniumTestCase):
                 yield state
 
         def check(name, path, selector, acted):
-            if name == "home_edit":
-                return  # the bar variant (the SDK's wraps already)
+            if name in ("home_edit", "confirm_sheet"):
+                # The bar variant (the SDK's wraps already). The S14 sheet's hold is the full-width bar,
+                # 96 px on the wall and 76 px on phones (UI rule 11; sized in test_h2_shots).
+                if name == "confirm_sheet":
+                    btn, *_rest = self.open(path, selector)
+                    self.assertIsNone(btn.get_attribute("data-hold-variant"))
+                return
             for width, height in ((390, 844), (1920, 1080)):
                 with self.subTest(width=width):
                     self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
