@@ -17,6 +17,7 @@ from django.contrib.auth import get_user_model
 from django.test import tag
 from django.urls import reverse
 from selenium.webdriver.common.action_chains import ActionChains
+from selenium.common.exceptions import TimeoutException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
@@ -49,6 +50,32 @@ var el = arguments[0];
 el.scrollIntoView({block: 'center'});
 var r = el.getBoundingClientRect();
 return [r.left + r.width / 2, r.top + r.height / 2];
+"""
+
+# Is anything on the page still animating towards where it will rest (a CSS transition such as
+# the wall keyboard sliding up, a panel opening)? Endless animations (spinners) don't count.
+MOVING = """
+return (document.getAnimations ? document.getAnimations() : []).some(function (a) {
+    return a.playState === 'running' && a.effect && a.effect.getComputedTiming().endTime !== Infinity;
+});
+"""
+
+# A hold's centre, taken once the page has stopped moving: centred, the same on two frames in a
+# row, nothing animating, and the hold itself under it (not a keyboard, sheet or toast over it).
+STILL_POINT = """
+var el = arguments[0], done = arguments[arguments.length - 1];
+function moving() {""" + MOVING + """}
+function centre() { var r = el.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }
+el.scrollIntoView({block: 'center'});
+requestAnimationFrame(function () {
+    var a = centre();
+    requestAnimationFrame(function () {
+        var b = centre(), hit = document.elementFromPoint(b[0], b[1]);
+        done({x: b[0], y: b[1], still: a[0] === b[0] && a[1] === b[1] && !moving(),
+              on: !!hit && hit.closest('[data-bdh-hold]') === el,
+              hit: hit ? hit.tagName + '.' + hit.className : null});
+    });
+});
 """
 
 # What a danger hold's label is drawn on, as rendered: the label colour, the
@@ -223,6 +250,8 @@ class HoldCancelTests(SeleniumTestCase):
         # previous test would bring up the hub's on-screen keyboard at login.
         self.set_touch(False)
         self.addCleanup(self.set_touch, False)
+        # Runs first: a check that failed mid-press leaves nothing down for the next test.
+        self.addCleanup(self.lift_inputs)
         login_via_browser(self.browser, self.live_server_url)
 
     def set_touch(self, on):
@@ -414,7 +443,10 @@ class HoldCancelTests(SeleniumTestCase):
             with self.subTest(page=name):
                 path, selector, acted, *prepare = getattr(self, f"case_{name}")()
                 self.prepare = prepare[0] if prepare else None
-                check(name, path, selector, acted)
+                try:
+                    check(name, path, selector, acted)
+                finally:
+                    self.lift_inputs()  # a failed page leaves no finger down for the next one
 
     def open(self, path, selector, touch=True):
         b = self.browser
@@ -428,7 +460,7 @@ class HoldCancelTests(SeleniumTestCase):
         btn = WebDriverWait(b, 15).until(lambda d: d.find_element(By.CSS_SELECTOR, selector))
         WebDriverWait(b, 5).until(lambda d: btn.get_attribute("data-hold") == "idle")
         b.execute_script(INSTRUMENT)
-        x, y = b.execute_script(CENTER, btn)
+        x, y = self.press_point(btn)
         ms = int(btn.get_attribute("data-hold-ms") or (1500 if btn.get_attribute("data-hold-variant") == "compact" else 3000))
         return btn, x, y, ms
 
@@ -438,6 +470,29 @@ class HoldCancelTests(SeleniumTestCase):
     wait_armed = home_ui.HomeEditUiTest.wait_armed
     press_down = home_ui.HomeEditUiTest.press_down
     touch = home_ui.HomeEditUiTest.touch
+
+    def press_point(self, btn, timeout=5):
+        """Where to press ``btn``: its centre once the page has settled (STILL_POINT). Opening a
+        page or panel can still be moving things: on a touch screen, a field that takes focus
+        brings up the wall keyboard, which slides over the foot of the page and then makes room
+        for it, so a centre taken straight away can end up under the keyboard."""
+        last = {}
+
+        def settled(d):
+            last.update(d.execute_async_script(STILL_POINT, btn))
+            return (last["x"], last["y"]) if last["still"] and last["on"] else None
+
+        try:
+            return WebDriverWait(self.browser, timeout, poll_frequency=0.05).until(settled)
+        except TimeoutException:
+            raise AssertionError(f"the hold never settled under its own centre: {last}") from None
+
+    def lift_inputs(self):
+        """Let go of anything still pressed. The browser is shared by the class, and a finger a
+        failed check left down turns every later touchStart into a move, so no hold starts."""
+        if getattr(self, "finger_down", False):
+            self.touch("touchCancel")
+        ActionChains(self.browser).reset_actions()
 
     def assert_holding(self, btn):
         WebDriverWait(self.browser, 1, poll_frequency=0.05).until(
@@ -477,6 +532,73 @@ class HoldCancelTests(SeleniumTestCase):
             self.touch("touchCancel")
             self.assert_cancelled(btn, ms, acted, {"cancel"})
         self.each_page(check)
+
+    # -- the press lands where the test means it to ---------------------------------------------------
+
+    def test_the_press_point_waits_for_a_moving_hold(self):
+        # The hold moves 120 px down a moment after the test looks for it (a panel opening above it,
+        # late): the point is where it comes to rest, and a press there starts it.
+        path, selector, _acted = self.case_wall_screen_sign_in()
+        self.prepare = None
+        btn, *_ = self.open(path, selector)
+        self.js("var b = arguments[0]; b.style.transition = 'transform .8s steps(1, end)'; b.getBoundingClientRect();"
+                "b.style.transform = 'translateY(120px)';", btn)
+        x, y = self.press_point(btn)
+        WebDriverWait(self.browser, 5).until(lambda d: not d.execute_script(MOVING))
+        self.touch("touchStart", x, y)
+        self.assert_holding(btn)
+        self.touch("touchCancel")
+
+    def test_the_press_point_waits_for_the_wall_keyboard(self):
+        # The CI flake: on a touch screen Edit focuses the name field and the wall keyboard slides
+        # up over the foot of the page; on its next frame the page makes room for it. A centre
+        # taken before that frame ends up under the keyboard. Here frames come late (a busy
+        # runner) and the keyboard is slow, so the window is wide, not a matter of timing.
+        path, selector, _acted, open_panel = self.case_wall_screens()
+        b = self.browser
+        self.set_touch(True)
+        b.get(self.live_server_url + path)
+        wait_for_paint(b)
+        self.js("var s = document.createElement('style');"
+                "s.textContent = '.hub-kb { transition-duration: 2s !important; }'; document.head.append(s);"
+                "var raf = window.requestAnimationFrame.bind(window);"
+                "window.requestAnimationFrame = function (f) { return setTimeout(function () { raf(f); }, 400); };")
+        open_panel()
+        btn = WebDriverWait(b, 15).until(lambda d: d.find_element(By.CSS_SELECTOR, selector))
+        x, y = self.press_point(btn)
+        WebDriverWait(b, 5).until(lambda d: not d.execute_script(MOVING))
+        self.assertTrue(self.js("return window.hubKeyboard.isOpen()"), "the keyboard didn't come up: no test")
+        hit = self.js("var e = document.elementFromPoint(arguments[1], arguments[2]);"
+                      "return !!e && e.closest('[data-bdh-hold]') === arguments[0];", btn, x, y)
+        self.assertTrue(hit, "the point given is under the keyboard once it is up")
+        self.touch("touchStart", x, y)
+        self.assert_holding(btn)
+        self.touch("touchCancel")
+
+    def test_the_press_point_refuses_a_covered_hold(self):
+        # Something resting over the hold: say so, rather than press whatever is on top.
+        path, selector, _acted = self.case_wall_screen_sign_in()
+        self.prepare = None
+        btn, *_ = self.open(path, selector)
+        self.js("var r = arguments[0].getBoundingClientRect(), c = document.createElement('div');"
+                "Object.assign(c.style, {position: 'fixed', zIndex: 99999, left: (r.left - 10) + 'px', top: (r.top - 10) + 'px',"
+                " width: (r.width + 20) + 'px', height: (r.height + 20) + 'px', background: '#000'});"
+                "document.body.append(c);", btn)
+        with self.assertRaisesRegex(AssertionError, "never settled"):
+            self.press_point(btn, timeout=1)
+
+    def test_a_finger_left_down_is_lifted_before_the_next_page(self):
+        # A check that fails mid-press never lets go; Chrome then takes the next touchStart as a
+        # move of that finger and no hold starts (the second CI failure followed from the first).
+        path, selector, _acted = self.case_wall_screen_sign_in()
+        self.prepare = None
+        _btn, _x, y, _ms = self.open(path, selector)
+        self.touch("touchStart", 5, y)  # off any hold, and never let go
+        self.lift_inputs()
+        btn, x, y, _ms = self.open(path, selector)
+        self.touch("touchStart", x, y)
+        self.assert_holding(btn)
+        self.touch("touchCancel")
 
     def test_mouse_sliding_off_cancels_every_hold(self):
         def check(name, path, selector, acted):
