@@ -632,6 +632,7 @@ class HomeEditUiTest(SeleniumTestCase):
             x, y = point  # the point the guard probed, exactly
         points = [] if kind in ("touchEnd", "touchCancel") else [{"x": x, "y": y, "id": 1}]
         self.browser.execute_cdp_cmd("Input.dispatchTouchEvent", {"type": kind, "touchPoints": points})
+        self.finger_down = bool(points)  # for a cleanup that lets go (test_holds_ui lift_inputs)
 
     def test_touches_raise_no_errors_and_a_touch_hold_works(self):
         # Every touch on the page ends in the editor's touchend listener, most of them with no
