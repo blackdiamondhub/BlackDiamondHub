@@ -580,8 +580,9 @@ class BumpTests(ConsumerBase):
         self.assertEqual({k for k in after if after[k] != before[k]}, {"heater"})
 
     def test_sharing_a_caller_bumps_its_open_admin_targets_too(self):
-        # r1 H4: once usable by guests the caller is capped for admin tickets as well, so its open admin
-        # commands' targets are bumped on either change of its entry.
+        # Its open admin commands' targets are bumped on either change of its entry too: conservative since
+        # an admin's command lifts the app-level cap (an in-flight one is refused and resent, never judged
+        # against a guest list that changed under it).
         self.command()
         GuestShares.objects.update_or_create(pk=1, defaults={"apps": []})
         for apps in (["dash"], []):
@@ -715,12 +716,24 @@ class GuestTests(ConsumerBase):
         self.assertEqual((self.cmd(res).state, self.cmd(res).reason), (REFUSED, "authority_changed"))
         self.assertEqual(self.transport.writes, [])
 
-    def test_an_admin_command_from_a_guest_usable_caller_is_rechecked_even_without_a_bump(self):
+    def test_an_admin_command_from_a_guest_usable_caller_is_not_capped_at_the_final_check(self):
+        # Reversed from r1 H4 (Stefan): an admin's command lifts the app-level cap, at accept and at the final
+        # check alike, so the caller becoming guest-usable (a direct row write: no bump) doesn't stop it.
         self.share()
         res = self.command()
-        self.share("dash")  # a direct row write: no bump, so only the final check's recheck catches it
+        self.share("dash")
+        with self.captureOnCommitCallbacks(execute=True):
+            self.dispatch(res)
+        self.assertNotEqual(self.cmd(res).state, REFUSED)
+        self.assertEqual(len(self.transport.writes), 1)
+
+    def test_a_guest_command_from_a_caller_that_becomes_capped_is_still_rechecked_without_a_bump(self):
+        self.share("dash", "rheem_hpwh")
+        res = self.guest_command()
+        self.assertEqual(res["state"], ACCEPTED, res)
+        self.share("dash")
         self.dispatch(res)
-        self.assertEqual((self.cmd(res).state, self.cmd(res).reason), (REFUSED, "authority_changed"))
+        self.assertEqual((self.cmd(res).state, self.cmd(res).reason), (REFUSED, "not_shared"))
         self.assertEqual(self.transport.writes, [])
 
     def test_a_guest_ticket_for_a_non_guest_control_is_refused(self):
@@ -735,7 +748,8 @@ class GuestTests(ConsumerBase):
             res = self.guest_command()
         self.assertEqual((res["state"], res["reason"]), (REFUSED, "not_granted"))
 
-    def test_a_guest_usable_connector_does_not_see_or_command_its_own_sensitive_appliance(self):
+    def test_a_guest_usable_connector_does_not_see_its_own_sensitive_appliance_but_its_admin_commands_it(self):
+        # Its own view (no ticket) is capped; an admin's ticket lifts the app-level cap (reversed from r1 H4).
         conn = self.install
         self.share("rheem_hpwh")
         with mock.patch.object(access, "guest_target", return_value=False):
@@ -743,7 +757,11 @@ class GuestTests(ConsumerBase):
             ticket = tickets.mint_page(app_id=conn.app_id, install_pk=conn.pk, generation=conn.generation,
                                        session_key=self.sk, user_id=self.admin.pk, principal_class="admin",
                                        key="heater", control="mode", value="eco", request_id="own")
-            self.assertEqual(self.command(install=conn, ticket=ticket, request_id="own")["reason"], "not_granted")
+            self.assertEqual(self.command(install=conn, ticket=ticket, request_id="own")["state"], ACCEPTED)
+            gticket = tickets.mint_page(app_id=conn.app_id, install_pk=conn.pk, generation=conn.generation,
+                                        session_key=self.gsk, user_id=None, principal_class="guest",
+                                        key="heater", control="mode", value="eco", request_id="own-g")
+            self.assertEqual(self.command(install=conn, ticket=gticket, request_id="own-g")["reason"], "not_granted")
         self.assertEqual(self.ok("state", {"key": "heater"}, conn)["appliances"][0]["key"], "heater")
 
 

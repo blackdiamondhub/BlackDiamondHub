@@ -116,7 +116,8 @@ def _live(qs):
 def _visible(install, key, op):
     """The appliance ``key`` names if ``install`` may ``op`` it, else ``not_found`` (also for no such key)."""
     a = _live(Appliance.objects.filter(key=key)).first()
-    if a is None or not access.visible(install, op, a):
+    # No verified viewer on a keyed read yet: the app's own (capped) view. Ticketed reads: a follow-up.
+    if a is None or not access.visible(install, op, a, principal=None):
         raise _missing()
     return a
 
@@ -146,7 +147,7 @@ def state(install, payload):
         return {"appliances": [_view(_visible(install, key, access.READ))]}
     shares = access.shared_list()
     seen = [a for a in _live(Appliance.objects.all()).order_by("key")
-            if access.visible(install, access.READ, a, shares=shares)]
+            if access.visible(install, access.READ, a, shares=shares, principal=None)]  # the app's own view
     return {"appliances": [_view(a) for a in seen]}
 
 
@@ -484,7 +485,8 @@ class _Gate:
         if not self.caller:
             return "not_granted"  # r1 H3: not its current generation, minted for the build admitted now
         caller = _shim(self.rows[self.install.pk])
-        if not access.visible(caller, access.CONTROL, appliance, shares=self.shares, control=self.control):
+        if not access.visible(caller, access.CONTROL, appliance, shares=self.shares, control=self.control,
+                              principal=access.control_principal(self.claim.cls)):
             return "not_granted"
         if self.guest and (not access.normal(appliance) or access.guest_control_forbidden(appliance)):
             return "not_granted"  # M8 ruling (a): never a guest's water heater command
@@ -608,8 +610,10 @@ class FinalPrincipal:
 
     r1 H3/H4: for every app command, not only a guest's, the calling app is re-checked too: its install
     still enabled, at the generation the command was accepted under, minted for the build admitted now,
-    and still able to command the target, the guest cap applied from the locked guest list
-    (an admin ticket's command from an app that became usable by guests is capped as well)."""
+    and still able to command the target, from the locked guest list. The principal is the command's
+    (``access.control_principal``): an admin's command lifts the app-level guest cap, as at accept, so
+    an app that became usable by guests still sends its admin's command; a guest's, or an app's own, is
+    capped. (Reversed from r1 H3/H4, which capped an admin ticket's command too.)"""
 
     def __init__(self, cmd, views):
         self.cmd, self.views = cmd, views
@@ -645,7 +649,8 @@ class FinalPrincipal:
             return False
         if not _caller_ok(row, cmd.install_gen):
             return False
-        return access.visible(_shim(row), access.CONTROL, appliance, shares=self.shares, control=cmd.control)
+        return access.visible(_shim(row), access.CONTROL, appliance, shares=self.shares, control=cmd.control,
+                              principal=access.control_principal(cmd.principal_class))
 
     def check(self, cmd, now):
         """``(reason or None, principal_until)``. The principal stands no later than the end captured at

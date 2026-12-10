@@ -103,7 +103,9 @@ def page(request):
         return _no("unknown_app", 404)
     appliance = Appliance.objects.filter(key=key, remove_requested_at__isnull=True).first()
     shares = access.shared_list()
-    if (appliance is None or not access.visible(install, access.CONTROL, appliance, shares=shares, control=control)
+    if (appliance is None
+            or not access.visible(install, access.CONTROL, appliance, shares=shares, control=control,
+                                  principal=access.control_principal(access.ADMIN_P if who.admin else access.GUEST_P))
             or (not who.admin and not access.guest_target(appliance, shares))
             or (not who.admin and access.guest_control_forbidden(appliance))):
         return _no("not_granted", 403)

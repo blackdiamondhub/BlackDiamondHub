@@ -495,9 +495,10 @@ def share_row_for_share():
 def _bump_sharing(app_ids):
     """In the sharing writer's transaction, after ``GuestShares``: bump the epochs a sharing change of
     each of ``app_ids`` affects (plan §9): the appliances actively bound to it (the target side) and the
-    targets of its open commands, of any principal (r1 H4: an app that becomes usable by guests is capped
-    for an admin's ticket too), that it can still command (the caller side; any other one was bumped by
-    the change that took it out of the app's reach). Lock order: the installs, then the appliances, in pk
+    targets of its open commands, of any principal (an admin's command lifts the app-level cap, but an
+    in-flight one is still refused and resent rather than judged against a list that changed), that it
+    can still command (the caller side; any other one was bumped by the change that took it out of the
+    app's reach). Lock order: the installs, then the appliances, in pk
     order, then their epochs."""
     if not app_ids or "appliances" not in settings.INSTALLED_APPS:
         return
