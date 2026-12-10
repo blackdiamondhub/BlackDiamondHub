@@ -253,6 +253,16 @@ def visible(install, op, appliance, *, shares=None, control=None, principal=None
     return True
 
 
+def control_principal(cls):
+    """The ``principal`` a control seam passes to :func:`visible` for a verified principal class ``cls``.
+
+    An admin (a signed-in admin's session, or a ticket or confirmation minted for one) lifts the app-level
+    guest cap: the admin at the screen gets the admin view, as ``view`` and ``history`` already do. A guest,
+    or no verified person, keeps the app's own view (None), so each seam's own guest checks after it answer
+    exactly as before; ``GUEST_P`` here would refuse a guest's water heater earlier, in other words."""
+    return ADMIN_P if cls == ADMIN_P else None
+
+
 def normal(appliance):
     contract = _contract(appliance)
     return contract is not None and (getattr(contract, "sensitivity", NORMAL) or NORMAL) == NORMAL

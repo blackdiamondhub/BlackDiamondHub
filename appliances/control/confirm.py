@@ -161,7 +161,9 @@ def prepare(request):
         return _no("unknown_app", 404)
     appliance = Appliance.objects.filter(key=key, remove_requested_at__isnull=True).first()
     shares = access.shared_list()
-    if (appliance is None or not access.visible(install, access.CONTROL, appliance, shares=shares, control=control)
+    if (appliance is None
+            or not access.visible(install, access.CONTROL, appliance, shares=shares, control=control,
+                                  principal=access.control_principal(access.ADMIN_P if who.admin else access.GUEST_P))
             or (not who.admin and not access.guest_target(appliance, shares))):
         return _no("not_granted", 403)
     with transaction.atomic():
@@ -267,7 +269,8 @@ class ScreenGate:
                 raise Restart()
             self.moved = True
             return "not_granted"
-        if not access.visible(_shim(row), access.CONTROL, appliance, shares=self.shares, control=conf.control):
+        if not access.visible(_shim(row), access.CONTROL, appliance, shares=self.shares, control=conf.control,
+                              principal=access.control_principal(conf.principal_class)):
             return "not_granted"
         if self.guest and not access.normal(appliance):
             return "not_granted"
