@@ -1420,6 +1420,101 @@ class DisplaySettingsSeleniumTest(SeleniumTestCase):
         self.assertTrue(b.find_element(By.ID, "dsp-add").is_displayed())
 
 
+# Real user agents (#569). The wall display's WebView says "Android"; a made-up
+# desktop-Linux kiosk UA is what let the phone check misfire unnoticed.
+WALL_UA = ("Mozilla/5.0 (Linux; Android 9; unifi_display for arm64 Build/PKQ1.181021.001; wv) "
+           "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/134.0.6972.0 Safari/537.36 "
+           "BDHDisplay/1.21")
+IPHONE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 "
+             "(KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1")
+ANDROID_PHONE_UA = ("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/134.0.0.0 Mobile Safari/537.36")
+
+# Before any page script: record script errors and console.error calls, and every
+# input .click() (id, type) so a test can tell the picker was asked for.
+WATCH = """
+window.__errs = []; window.__clicked = [];
+addEventListener('error', e => window.__errs.push('error: ' + e.message));
+addEventListener('unhandledrejection', e => window.__errs.push('rejection: ' + (e.reason && e.reason.message || e.reason)));
+const _err = console.error.bind(console);
+console.error = (...a) => { window.__errs.push('console.error: ' + a.join(' ')); _err(...a); };
+const _click = HTMLInputElement.prototype.click;
+HTMLInputElement.prototype.click = function () {
+    window.__clicked.push([this.id, this.type]);
+    if (this.type !== 'file') return _click.call(this);  // no native dialog in a test
+};
+"""
+
+
+@tag("selenium")
+@override_settings(HUB_PLUGINS=BASE)
+class UploadTileSeleniumTest(SeleniumTestCase):
+    """The "Upload photos" tile on each kind of device (#569): the wall display and
+    laptops get the QR pop-up, phones their own photo picker, and never a dead tap."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(store.clear)
+        get_user_model().objects.create_superuser("testuser", "t@example.com", "testpassword")
+        b = self.browser
+        b.get("about:blank")
+        self.desktop_ua = b.execute_script("return navigator.userAgent")
+        self.addCleanup(b.execute_cdp_cmd, "Emulation.setUserAgentOverride", {"userAgent": self.desktop_ua})
+        script = b.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": WATCH})["identifier"]
+        self.addCleanup(b.execute_cdp_cmd, "Page.removeScriptToEvaluateOnNewDocument", {"identifier": script})
+        login_via_browser(b, self.live_server_url)
+
+    def open_as(self, ua, size):
+        b = self.browser
+        b.execute_cdp_cmd("Emulation.setUserAgentOverride", {"userAgent": ua})
+        b.set_window_size(*size)
+        b.get(self.live_server_url + reverse("display_settings"))
+        tile = WebDriverWait(b, 20).until(EC.element_to_be_clickable((By.ID, "dsp-add")))
+        b.execute_script("arguments[0].scrollIntoView({block: 'center'})", tile)
+        return tile
+
+    def errors(self):
+        return self.browser.execute_script("return window.__errs")
+
+    def tile_text(self, tile):
+        return " / ".join(t.text for t in tile.find_elements(By.CSS_SELECTOR, "b, small"))
+
+    def assert_qr_popup(self, tile, local_choice):
+        b = self.browser
+        self.assertEqual(self.tile_text(tile), "Upload photos / Scan with your phone")
+        self.assertNotIn("this phone", tile.text.lower())
+        tile.click()
+        dlg = b.find_element(By.ID, "dsp-qr")
+        WebDriverWait(b, 10).until(lambda d: dlg.is_displayed(), "tapping the tile showed no QR pop-up")
+        WebDriverWait(b, 10).until(lambda d: "Code expires" in d.find_element(By.ID, "dsp-qr-time").text)
+        self.assertTrue(b.find_elements(By.CSS_SELECTOR, "#dsp-qr-code svg, #dsp-qr-code img"), "no QR code")
+        self.assertEqual(b.find_element(By.CSS_SELECTOR, "#dsp-qr .dsp-local").is_displayed(), local_choice)
+        self.assertEqual(b.execute_script("return window.__clicked"), [])
+        b.find_element(By.CSS_SELECTOR, "#dsp-qr .dsp-qr-foot [data-close]").click()
+        WebDriverWait(b, 5).until(lambda d: not dlg.is_displayed())
+        self.assertEqual(self.errors(), [])
+
+    def test_wall_display_gets_the_qr_popup(self):
+        # Its WebView has no file picker, so no "choose files on this device" either.
+        self.assert_qr_popup(self.open_as(WALL_UA, (1920, 1080)), local_choice=False)
+
+    def test_laptop_gets_the_qr_popup(self):
+        self.assert_qr_popup(self.open_as(self.desktop_ua, (1440, 900)), local_choice=True)
+
+    def test_phone_opens_its_photo_picker(self):
+        b = self.browser
+        for name, ua in (("iphone", IPHONE_UA), ("android", ANDROID_PHONE_UA)):
+            with self.subTest(name):
+                tile = self.open_as(ua, (390, 844))
+                self.assertEqual(self.tile_text(tile), "Upload photos / From this phone")
+                tile.click()
+                WebDriverWait(b, 5).until(lambda d: len(d.execute_script("return window.__clicked")),
+                                          "tapping the tile did nothing")
+                self.assertEqual(b.execute_script("return window.__clicked"), [["dsp-photo-pick", "file"]])
+                self.assertFalse(b.find_element(By.ID, "dsp-qr").is_displayed())
+                self.assertEqual(self.errors(), [])
+
+
 @tag("selenium")
 @override_settings(HUB_PLUGINS=BASE + (HILL,))
 class AppSaverSeleniumTest(SeleniumTestCase):
