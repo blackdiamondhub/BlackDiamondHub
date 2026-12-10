@@ -1,21 +1,20 @@
 """The control path is principal-aware: an admin at the screen gets the admin view, never the app's capped one.
 
-M8's ``access.visible(..., principal=)`` lifts the app-level guest cap for ``"admin"`` and narrows it for
-``"guest"``; ``view`` and ``history`` already pass the verified principal. The H2 control path didn't, so an
-app on the guest list whose own appliances aren't shared with guests (PetKit at Mercer Island, Dec 10)
-refused its admin's every feed: prepare ``not_granted``, and ``next_allowed`` ``not_found`` on page load.
+M8's ``access.visible(..., principal=)`` lifts the app-level guest cap for ``"admin"``. ``view`` and ``history``
+already pass the verified principal. The H2 control path didn't, so an app on the guest list whose own
+appliances aren't shared with guests (PetKit at Mercer Island, Dec 10) refused its admin's every feed.
 
-The rule under test (plan-admin-principal.md):
+The rule under test (plan-principal-control.md):
 
-- every seam that knows a verified principal passes it to ``visible``: confirm prepare and redeem (the
-  session's), the page-ticket mint (the session's), the broker command's gate (the ticket's claim), the
-  final check before send (the command's), and the keyed reads ``state``, ``next_allowed`` and
-  ``open_commands`` when they carry a read ticket (``vid`` included), as ``view`` and ``history`` do;
+- every control seam passes ``access.control_principal(cls)`` to ``visible``: confirm prepare and redeem (the
+  session's, the confirmation's), the page-ticket mint (the session's), the broker command's gate (the
+  ticket's claim) and the final check before send (the command's);
 - an admin lifts the app-level cap only: grants, approval, the binding and the live row still decide;
-- a guest's answers are exactly today's (the app's capped view plus the guest checks each seam has);
-- a call with no verified viewer (no ticket) keeps the app's own, capped view.
+- a guest keeps the app's capped view and each seam's own guest checks: byte for byte today's answers;
+- a call with no verified viewer keeps the app's own capped view (the keyed reads, here, until a follow-up).
 """
 import ast
+import json
 import uuid
 from pathlib import Path
 from unittest import mock
@@ -23,12 +22,14 @@ from unittest import mock
 from django.conf import settings
 from django.test import SimpleTestCase
 
+from appliances.control import access
 from appliances.models import Appliance, Command, Confirmation
-from broker import tickets, visitor
+from broker import tickets
 from hub import guest_access
 
 from .test_consumer import ConsumerBase, session_for, set_shares
 from .test_h2_s14 import S14Base, page_client, post
+from .test_seam_e2e import GUEST_LIGHT
 
 
 def capped(apps, connectors=()):
@@ -37,11 +38,31 @@ def capped(apps, connectors=()):
     guest_access.invalidate()
 
 
+VOLATILE = {"at", "request_id", "command_id", "ticket", "id", "redeem", "cancel", "expires_in"}
+
+
 def strip_at(res):
-    return {k: v for k, v in res.items() if k != "at"}
+    """A result without what differs call to call (times, ids, sealed tickets)."""
+    return {k: v for k, v in res.items() if k not in VOLATILE}
 
 
-# -- the broker ops, for the water heater's own connector on the guest list -------------------------------
+def shape(resp):
+    return resp.status_code, strip_at(json.loads(resp.content))
+
+
+def as_before():
+    """Today's code, for comparing: every control seam's principal dropped (the app's own view)."""
+    return mock.patch.object(access, "control_principal", lambda cls: None, create=True)
+
+
+def guest_usable(case, *app_ids):
+    for name in ("guest_can_use", "catalog_guest_can_use"):
+        p = mock.patch.object(guest_access, name, side_effect=lambda app_id: app_id in app_ids)
+        p.start()
+        case.addCleanup(p.stop)
+
+
+# -- the broker command, for the water heater's own connector on the guest list ----------------------------
 
 class _CappedOwn(ConsumerBase):
     """The water heater's own connector (``self.conn``, rheem_hpwh) on the guest list, its data not shared:
@@ -53,133 +74,40 @@ class _CappedOwn(ConsumerBase):
         self.guest_sk = session_for(None)
         capped([self.conn.app_id])
 
-    def read_ticket(self, admin=True, key_sk=None):
-        self.conn.refresh_from_db()
-        sk = key_sk or (self.sk if admin else self.guest_sk)
-        return {"ticket": tickets.mint_read(app_id=self.conn.app_id, install_pk=self.conn.pk,
-                                            generation=self.conn.generation, session_key=sk,
-                                            user_id=self.admin.pk if admin else None,
-                                            principal_class="admin" if admin else "guest", vid=visitor.vid(sk)),
-                "vid": visitor.vid(sk)}
-
-    @staticmethod
-    def keyed_reads(key="heater"):
-        """The keyed reads a page makes for its viewer, as SDK 0.67 sends them."""
-        return [("state", {"key": key}),
-                ("next_allowed", {"key": key, "control": "mode"}),
-                ("open_commands", {"key": key, "reasons": 2})]
-
     def page_ticket(self, admin=True, request_id="own", key="heater"):
         self.conn.refresh_from_db()
         sk = self.sk if admin else self.guest_sk
         return tickets.mint_page(app_id=self.conn.app_id, install_pk=self.conn.pk, generation=self.conn.generation,
                                  session_key=sk, user_id=self.admin.pk if admin else None,
                                  principal_class="admin" if admin else "guest", key=key, control="mode",
-                                 value="eco", request_id=request_id, vid=visitor.vid(sk))
+                                 value="eco", request_id=request_id)
 
     def own_command(self, admin=True, request_id="own", key="heater"):
         ticket = self.page_ticket(admin, request_id, key)
-        return self.command(install=self.conn, key=key, ticket=ticket, request_id=request_id, reasons=2,
-                            vid=visitor.vid(self.sk if admin else self.guest_sk))
-
-
-class AdminReadsTests(_CappedOwn):
-    def test_negative_control_view_already_lifts_the_cap_for_an_admin(self):
-        """``view`` passes the principal today: what the other reads must match."""
-        res = self.ok("view", {"key": "heater", **self.read_ticket()}, self.conn)
-        self.assertEqual([a["key"] for a in res["appliances"]], ["heater"])
-
-    def test_an_admin_read_ticket_reads_its_own_capped_heater(self):
-        for op, payload in self.keyed_reads():
-            with self.subTest(op):
-                self.ok(op, {**payload, **self.read_ticket()}, self.conn)
-
-    def test_next_allowed_gives_a_real_answer_to_an_admin(self):
-        res = self.ok("next_allowed", {"key": "heater", "control": "mode", **self.read_ticket()}, self.conn)
-        self.assertEqual(res, {"next_allowed_at": None})
-
-    def test_a_state_list_with_an_admin_read_ticket_names_it(self):
-        res = self.ok("state", self.read_ticket(), self.conn)
-        self.assertEqual([a["key"] for a in res["appliances"]], ["heater"])
-
-    def test_a_guest_read_ticket_is_capped_as_an_unknown_key(self):
-        for (op, payload), (_op, missing) in zip(self.keyed_reads(), self.keyed_reads("nope")):
-            with self.subTest(op):
-                got = self.error(op, {**payload, **self.read_ticket(admin=False)}, self.conn)
-                self.assertEqual(got, self.error(op, {**missing, **self.read_ticket(admin=False)}, self.conn))
-                self.assertEqual(got[1]["code"], "not_found")
-        self.assertEqual(self.ok("state", self.read_ticket(admin=False), self.conn)["appliances"], [])
-
-    def test_no_ticket_keeps_the_apps_capped_view(self):
-        """SDK 0.66 / PetKit 0.3.0b2 send no ticket: exactly today's answers."""
-        for (op, payload), (_op, missing) in zip(self.keyed_reads(), self.keyed_reads("nope")):
-            with self.subTest(op):
-                got = self.error(op, payload, self.conn)
-                self.assertEqual(got, self.error(op, missing, self.conn))
-                self.assertEqual(got[1]["code"], "not_found")
-        self.assertEqual(self.ok("state", {}, self.conn)["appliances"], [])
-
-    def test_a_ticket_that_doesnt_stand_is_bad_ticket(self):
-        for op, payload in self.keyed_reads():
-            with self.subTest(op):
-                bad = {**payload, **self.read_ticket(), "vid": "someone_else"}
-                self.assertEqual(self.error(op, bad, self.conn)[1]["code"], "bad_ticket")
-
-    def test_a_page_ticket_on_a_read_is_bad_ticket_and_never_verified_as_a_page_ticket(self):
-        with mock.patch.object(tickets, "verify") as verify:
-            for op, payload in self.keyed_reads():
-                with self.subTest(op):
-                    got = self.error(op, {**payload, "ticket": self.page_ticket()}, self.conn)
-                    self.assertEqual(got[1]["code"], "bad_ticket")
-        verify.assert_not_called()
-
-    def test_an_admin_never_gains_a_grant(self):
-        """The admin lifts the app-level cap only: an app with no grant still can't see it."""
-        other = self.app  # "dash": control only, no read grant
-        other.refresh_from_db()
-        sk = self.sk
-        ticket = tickets.mint_read(app_id=other.app_id, install_pk=other.pk, generation=other.generation,
-                                   session_key=sk, user_id=self.admin.pk, principal_class="admin",
-                                   vid=visitor.vid(sk))
-        capped([other.app_id])
-        for op, payload in self.keyed_reads():
-            with self.subTest(op):
-                self.assertEqual(self.error(op, {**payload, "ticket": ticket, "vid": visitor.vid(sk)}, other)[1]
-                                 ["code"], "not_found")
-
-    def test_an_unapproved_own_appliance_stays_hidden_from_an_admin(self):
-        Appliance.objects.filter(pk=self.heater.pk).update(approved_at=None)
-        for op, payload in self.keyed_reads():
-            with self.subTest(op):
-                self.assertEqual(self.error(op, {**payload, **self.read_ticket()}, self.conn)[1]["code"],
-                                 "not_found")
+        return self.command(install=self.conn, key=key, ticket=ticket, request_id=request_id, reasons=2)
 
 
 class AdminCommandTests(_CappedOwn):
+    def test_negative_control_uncapped_the_admins_command_is_accepted(self):
+        capped([])
+        self.assertEqual(self.own_command()["state"], "accepted")
+
     def test_the_admins_command_is_accepted_and_sent(self):
         with self.captureOnCommitCallbacks(execute=True):
             res = self.own_command()
         self.assertEqual(res["state"], "accepted", res)
-        cmd = self.cmd(res)
-        self.assertEqual(cmd.principal_class, "admin")
+        self.assertEqual(self.cmd(res).principal_class, "admin")
         with self.captureOnCommitCallbacks(execute=True):
             attempt = self.dispatch(res)
         self.assertEqual(attempt.outcome, "sent")
         self.assertEqual(len(self.transport.writes), 1)
 
-    def test_a_guests_command_is_refused_exactly_as_an_unknown_key(self):
-        got = self.own_command(admin=False, request_id="g1")
-        missing = self.own_command(admin=False, request_id="g2", key="nope")
-        self.assertEqual(strip_at(got) | {"request_id": None}, strip_at(missing) | {"request_id": None})
-        self.assertEqual((got["state"], got["reason"]), ("refused", "not_granted"))
-        self.assertEqual(Command.objects.count(), 0)
-
     def test_no_ticket_is_needs_ticket_as_today(self):
         res = self.command(install=self.conn, ticket=None, request_id="n1", reasons=2)
         self.assertEqual((res["state"], res["reason"]), ("refused", "needs_ticket"))
 
-    def test_the_final_check_lifts_the_cap_for_an_admin_command_only(self):
-        """Accepted shared, then capped before dispatch: an admin's still goes."""
+    def test_the_final_check_lifts_the_cap_for_an_admin_command(self):
+        """Accepted uncapped, then capped before dispatch: an admin's still goes."""
         capped([])
         res = self.own_command()
         self.assertEqual(res["state"], "accepted", res)
@@ -187,6 +115,68 @@ class AdminCommandTests(_CappedOwn):
         with self.captureOnCommitCallbacks(execute=True):
             self.dispatch(res)
         self.assertEqual(len(self.transport.writes), 1)
+
+    def test_an_unapproved_own_appliance_stays_refused_for_an_admin(self):
+        Appliance.objects.filter(pk=self.heater.pk).update(approved_at=None)
+        res = self.own_command()
+        self.assertEqual((res["state"], res["reason"]), ("refused", "not_granted"))
+
+    def test_without_a_ticket_the_keyed_reads_keep_the_apps_capped_view(self):
+        """No verified viewer (SDK 0.66, PetKit 0.3.0b2): exactly today's answers (ticketed reads: follow-up)."""
+        for op, payload, missing in (
+                ("state", {"key": "heater"}, {"key": "nope"}),
+                ("next_allowed", {"key": "heater", "control": "mode"}, {"key": "nope", "control": "mode"}),
+                ("open_commands", {"key": "heater", "reasons": 2}, {"key": "nope", "reasons": 2})):
+            with self.subTest(op):
+                got = self.error(op, payload, self.conn)
+                self.assertEqual(got, self.error(op, missing, self.conn))
+                self.assertEqual(got[1]["code"], "not_found")
+
+
+class GuestByteIdenticalCommandTests(_CappedOwn):
+    """Ruling (b): a guest's broker command answers exactly as before the fix, capped or shared."""
+
+    def compare(self):
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                capped([self.conn.app_id], connectors=[self.conn] if shared else [])
+                now = self.own_command(admin=False, request_id=f"g-{shared}")
+                with as_before():
+                    then = self.own_command(admin=False, request_id=f"b-{shared}")
+                self.assertEqual(strip_at(now), strip_at(then))
+                self.assertNotEqual(now["state"], "accepted")
+
+    def test_a_guests_command_is_byte_identical(self):
+        self.compare()
+
+
+class GuestByteIdenticalPrepareTests(_CappedOwn):
+    """Ruling (b) at prepare: a guest asking for the heater (shared, so the cap isn't what stops it) gets
+    today's answer; giving a guest ``GUEST_P`` there would answer ``not_granted`` before ``not_needed``."""
+
+    def setUp(self):
+        super().setUp()
+        from appliances.bindings import trusted_publisher
+
+        type(self.conn).objects.filter(pk=self.conn.pk).update(publisher="blackdiamondhub")
+        self.conn.refresh_from_db()
+        self.assertEqual(trusted_publisher(self.conn), "blackdiamondhub")
+        guest_usable(self, self.conn.app_id)
+
+    def ask(self, c, url):
+        return post(c, url, {"app_id": self.conn.app_id, "key": "heater", "control": "mode", "value": "eco",
+                             "request_id": uuid.uuid4().hex})
+
+    def test_a_guests_prepare_and_page_ticket_are_byte_identical(self):
+        for shared in (False, True):
+            capped([self.conn.app_id], connectors=[self.conn] if shared else [])
+            for url in ("/_bdh/confirm/prepare", "/_bdh/tickets/page"):
+                with self.subTest(shared=shared, url=url):
+                    now = self.ask(page_client(None), url)
+                    with as_before():
+                        then = self.ask(page_client(None), url)
+                    self.assertEqual(shape(now), shape(then))
+        self.assertFalse(Confirmation.objects.exists())
 
 
 # -- the browser seams, the Mercer Island repro ---------------------------------------------------------
@@ -202,21 +192,7 @@ class MercerIslandReproTests(S14Base):
         self.install.refresh_from_db()
         self.assertEqual(trusted_publisher(self.install), "blackdiamondhub")
         capped(["petkit"])
-        for name in ("guest_can_use", "catalog_guest_can_use"):
-            p = mock.patch.object(guest_access, name, side_effect=lambda app_id: app_id == "petkit")
-            p.start()
-            self.addCleanup(p.stop)
-
-    def assert_guest_refusal(self, resp):
-        """Exactly today's answer to a guest."""
-        self.assertEqual(resp.status_code, 403, resp.content)
-        self.assertEqual(resp.content, b'{"ok": false, "error": "not_granted"}')
-
-    def read_ticket(self, c):
-        resp = post(c, "/_bdh/tickets/read", {"app_id": "petkit"})
-        self.assertEqual(resp.status_code, 200, resp.content)
-        sk = c.session.session_key
-        return {"ticket": resp.json()["ticket"], "vid": visitor.vid(sk)}
+        guest_usable(self, "petkit")
 
     def page_ticket(self, c, control="feed"):
         return post(c, "/_bdh/tickets/page", {"app_id": "petkit", "key": self.feeder.key, "control": control,
@@ -229,15 +205,12 @@ class MercerIslandReproTests(S14Base):
         self.assertEqual(self.vendor.writes, [1])
 
     def test_the_admin_gets_the_sheet(self):
-        prep = self.prepared()
-        self.assertEqual(prep["sheet"]["title"], "Kitchen feeder")
+        self.assertEqual(self.prepared()["sheet"]["title"], "Kitchen feeder")
 
     def test_the_admin_feeds_prepare_redeem_send(self):
-        prep = self.prepared()
-        resp = self.redeem(prep)
+        resp = self.redeem(self.prepared())
         self.assertEqual(resp.status_code, 200, resp.content)
-        cmd = Command.objects.get()
-        self.assertEqual(cmd.principal_class, "admin")
+        self.assertEqual(Command.objects.get().principal_class, "admin")
         self.send_all()
         self.assertEqual(self.vendor.writes, [1])
 
@@ -250,28 +223,30 @@ class MercerIslandReproTests(S14Base):
         self.send_all()
         self.assertEqual(self.vendor.writes, [1])
 
+    def test_a_cap_landing_after_redeem_doesnt_stop_the_admins_send(self):
+        """``FinalPrincipal`` re-checks before the send with the command's principal."""
+        capped(["petkit"], connectors=[self.install])
+        self.assertEqual(self.redeem(self.prepared()).status_code, 200)
+        capped(["petkit"])
+        self.send_all()
+        self.assertEqual(self.vendor.writes, [1])
+
     def test_the_admins_page_ticket_seam_gets_past_the_cap(self):
         """Feed is a screen control: past visibility the mint says ``needs_screen`` (today: not_granted)."""
         resp = self.page_ticket(self.client_)
         self.assertEqual((resp.status_code, resp.json()["error"]), (409, "needs_screen"), resp.content)
 
-    def test_next_allowed_with_the_admins_read_ticket(self):
-        payload = {"key": self.feeder.key, "control": "feed", **self.read_ticket(self.client_)}
-        self.assertEqual(self.ok("appliances.next_allowed", payload), {"next_allowed_at": None})
-
     def test_without_a_ticket_next_allowed_is_capped_as_today(self):
-        """PetKit 0.3.0b2's page-load call: the app's own view, unchanged."""
+        """PetKit 0.3.0b2's page-load call: the app's own view, unchanged (its Feed doesn't depend on it)."""
         resp = self.call("appliances.next_allowed", {"key": self.feeder.key, "control": "feed"})
         self.assertEqual((resp.status_code, resp.json()["error"]["code"]), (404, "not_found"))
 
     def test_a_guest_is_refused_exactly_as_today(self):
         guest = page_client(None)
-        self.assert_guest_refusal(self.prepare(guest))
-        self.assert_guest_refusal(self.page_ticket(guest))
+        for resp in (self.prepare(guest), self.page_ticket(guest)):
+            self.assertEqual(resp.status_code, 403, resp.content)
+            self.assertEqual(json.loads(resp.content), {"ok": False, "error": "not_granted"})
         self.assertFalse(Confirmation.objects.exists())
-        payload = {"key": self.feeder.key, "control": "feed", **self.read_ticket(guest)}
-        resp = self.call("appliances.next_allowed", payload)
-        self.assertEqual((resp.status_code, resp.json()["error"]["code"]), (404, "not_found"))
         self.send_all()
         self.assertEqual(self.vendor.writes, [])
 
@@ -284,7 +259,43 @@ class MercerIslandReproTests(S14Base):
         self.assertEqual((resp.status_code, resp.json()["error"]), (409, "paused"))
 
 
+class GuestByteIdenticalSeamTests(S14Base):
+    """Ruling (b) on PetKit's seams, with its guest control: capped and shared, a guest's answers are today's."""
+
+    extension = GUEST_LIGHT
+
+    def setUp(self):
+        super().setUp()
+        type(self.install).objects.filter(pk=self.install.pk).update(publisher="blackdiamondhub")
+        self.install.refresh_from_db()
+        guest_usable(self, "petkit")
+
+    def ask(self, url, control, value):
+        return post(page_client(None), url, {"app_id": "petkit", "key": self.feeder.key, "control": control,
+                                             "value": value, "request_id": uuid.uuid4().hex})
+
+    def test_a_guests_seam_answers_are_byte_identical(self):
+        for shared in (False, True):
+            capped(["petkit"], connectors=[self.install] if shared else [])
+            for url, control, value in (("/_bdh/confirm/prepare", "feed", 1),
+                                        ("/_bdh/tickets/page", "petkit_light", True),
+                                        ("/_bdh/tickets/page", "feed", 1)):
+                with self.subTest(shared=shared, url=url, control=control):
+                    now = self.ask(url, control, value)
+                    with as_before():
+                        then = self.ask(url, control, value)
+                    self.assertEqual(shape(now), shape(then))
+
+
 # -- the whole class: no seam with a principal drops it ----------------------------------------------------
+
+class ControlPrincipalTests(SimpleTestCase):
+    def test_an_admin_lifts_the_cap_a_guest_and_the_app_keep_it(self):
+        self.assertEqual(access.control_principal("admin"), access.ADMIN_P)
+        for cls in ("guest", None, "hub", ""):
+            with self.subTest(cls=cls):
+                self.assertIsNone(access.control_principal(cls))
+
 
 class PrincipalGuardTests(SimpleTestCase):
     """Every ``access.visible`` call outside ``access`` names its principal (``principal=``), so a new seam
@@ -313,3 +324,13 @@ class PrincipalGuardTests(SimpleTestCase):
     def test_every_call_names_its_principal(self):
         missing = [where for where, node in self.calls() if "principal" not in {k.arg for k in node.keywords}]
         self.assertEqual(missing, [])
+
+    def test_every_control_seam_uses_control_principal(self):
+        """The five control seams: a CONTROL ``visible`` call takes ``access.control_principal(...)``."""
+        bad = []
+        for where, node in self.calls():
+            if len(node.args) > 1 and ast.unparse(node.args[1]) == "access.CONTROL":
+                kw = {k.arg: ast.unparse(k.value) for k in node.keywords}
+                if not kw.get("principal", "").startswith("access.control_principal(") and "view.py" not in where:
+                    bad.append(where)
+        self.assertEqual(bad, [])
