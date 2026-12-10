@@ -234,11 +234,15 @@
     }
 
     // A phone uploads straight from its own picker; the QR is for the hub screen and laptops.
-    // Not `pointer: coarse` — the hub itself is a touchscreen.
-    const phone = navigator.userAgentData?.mobile
+    // Not `pointer: coarse` — the hub itself is a touchscreen. The wall display's WebView
+    // says "Android" too, so the kiosk marker (html.bdh-kiosk, from the BDHDisplay user
+    // agent or bridge) wins: it is a screen, and its WebView has no file picker (#569).
+    const kiosk = document.documentElement.classList.contains('bdh-kiosk');
+    const phone = !kiosk && (navigator.userAgentData?.mobile
         || /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)
-        || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-    const pick = document.getElementById('dsp-pick');
+        || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
+    const pick = document.getElementById('dsp-photo-pick');
+    if (kiosk) local.closest('.dsp-local').hidden = true;
     const addSub = addTile.querySelector('small');
 
     function tileStatus(text) { addSub.textContent = text; }
