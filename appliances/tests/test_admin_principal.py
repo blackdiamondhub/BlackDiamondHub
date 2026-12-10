@@ -259,6 +259,54 @@ class MercerIslandReproTests(S14Base):
         self.assertEqual((resp.status_code, resp.json()["error"]), (409, "paused"))
 
 
+class NonScreenPageTicketTests(S14Base):
+    """Review LOW 1: a non-screen control, end to end. The admin's browser mints a real page ticket at
+    ``/_bdh/tickets/page`` and PetKit consumes it in ``appliances.command``: the mint, the broker gate and the
+    final check each pass the admin's principal, so a capped PetKit still sends its admin's command."""
+
+    extension = GUEST_LIGHT
+
+    def setUp(self):
+        super().setUp()
+        type(self.install).objects.filter(pk=self.install.pk).update(publisher="blackdiamondhub")
+        self.install.refresh_from_db()
+        guest_usable(self, "petkit")
+        capped(["petkit"])
+
+    def mint_and_send(self, c):
+        rid = uuid.uuid4().hex
+        resp = post(c, "/_bdh/tickets/page", {"app_id": "petkit", "key": self.feeder.key, "control": "petkit_light",
+                                              "value": True, "request_id": rid})
+        if resp.status_code != 200:
+            return resp, None
+        res = self.ok("appliances.command", {"key": self.feeder.key, "control": "petkit_light", "value": True,
+                                             "request_id": rid, "ticket": resp.json()["ticket"], "reasons": 2})
+        return resp, res
+
+    def test_negative_control_shared_the_admins_ticket_sends(self):
+        capped(["petkit"], connectors=[self.install])
+        _, res = self.mint_and_send(self.client_)
+        self.assertEqual(res["state"], "accepted", res)
+        self.seam.send(Command.objects.get(pk=res["command_id"]))
+        self.assertEqual(self.vendor.writes, [True])
+
+    def test_the_admins_real_page_ticket_is_consumed_and_sent_past_the_cap(self):
+        resp, res = self.mint_and_send(self.client_)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        self.assertEqual(res["state"], "accepted", res)
+        cmd = Command.objects.get(pk=res["command_id"])
+        self.assertEqual(cmd.principal_class, "admin")
+        self.seam.send(cmd)
+        self.assertEqual(self.vendor.writes, [True])
+
+    def test_a_guests_mint_is_refused_and_nothing_is_sent(self):
+        resp, res = self.mint_and_send(page_client(None))
+        self.assertEqual((resp.status_code, json.loads(resp.content)), (403, {"ok": False, "error": "not_granted"}))
+        self.assertIsNone(res)
+        self.assertFalse(Command.objects.exists())
+        self.assertEqual(self.vendor.writes, [])
+
+
 class GuestByteIdenticalSeamTests(S14Base):
     """Ruling (b) on PetKit's seams, with its guest control: capped and shared, a guest's answers are today's."""
 
