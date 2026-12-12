@@ -144,11 +144,20 @@ def unmark_purge(app_id):
     """The uninstall didn't happen: nothing new is owed (an earlier confirmed purge still is)."""
     with transaction.atomic():
         EgressPurge.objects.filter(app_id=app_id, purged_at__isnull=True).delete()
-        EgressPurge.objects.filter(app_id=app_id).update(requested=None)
+        # install_pk cleared too: purge_asked must not read a withdrawn request as this install's.
+        EgressPurge.objects.filter(app_id=app_id).update(requested=None, install_pk=None)
 
 
-def confirm_purge(app_id, now=None, cutoff=None):
+def purge_asked(app_id, install_pk):
+    """True when an uninstall of the install ``install_pk`` asked for "delete data" and it wasn't
+    withdrawn (still owed or already confirmed). A waiting uninstall finished later reads its choice here."""
+    return install_pk is not None and EgressPurge.objects.filter(app_id=app_id, install_pk=install_pk).exists()
+
+
+def confirm_purge(app_id, now=None, cutoff=None, checked=None):
     """The app is gone: the cutoff is now (or ``cutoff``). Returns True if a purge was owed.
+    ``checked``: the request row the caller checked; only that exact request is confirmed (a newer
+    attempt's request that replaced it meanwhile isn't).
 
     Under the reporting lock that ingest holds for a whole chunk: a chunk
     being stored finishes first (its old rows are then deleted by the purge),
@@ -156,8 +165,10 @@ def confirm_purge(app_id, now=None, cutoff=None):
     cutoff = cutoff or now or timezone.now()
     with transaction.atomic():
         EgressState.locked()
-        return EgressPurge.objects.filter(app_id=app_id, requested__isnull=False).update(
-            requested=None, purged_at=cutoff, done=False) == 1
+        qs = EgressPurge.objects.filter(app_id=app_id, requested__isnull=False)
+        if checked is not None:
+            qs = qs.filter(pk=checked.pk, requested=checked.requested, install_pk=checked.install_pk)
+        return qs.update(requested=None, purged_at=cutoff, done=False) == 1
 
 
 GONE, REINSTALLED = "gone", "reinstalled"
@@ -223,6 +234,22 @@ def _gone(row):
 SETTLE_BATCH = 20  # purge requests checked a tick
 
 
+def _finish_local(row):
+    """The app is gone but the install the request was about may still have its row (its uninstall's
+    outcome was unknown, with Keep or no appliances waiting to be resolved): finish the hub's half of
+    that uninstall, with its purge. True when nothing is left to do."""
+    from broker import services
+    from broker.models import AppInstall
+
+    if row.install_pk is None or not AppInstall.objects.filter(pk=row.install_pk).exists():
+        return True
+    try:
+        return services.finish_deferred_uninstall(row.app_id, row.install_pk)
+    except Exception:  # noqa: BLE001 - retried next tick
+        log.exception("finishing %s's uninstall failed", row.app_id)
+        return False
+
+
 def _next_requests(n):
     """Up to ``n`` open requests in id order after the last one checked, then
     from the start again (a keyset cursor kept on EgressState), so a request
@@ -248,11 +275,13 @@ def settle_requests(now=None):
     for row in _next_requests(SETTLE_BATCH):
         gone = _gone(row)
         if gone == GONE:
-            settled += confirm_purge(row.app_id, now)
+            if not _finish_local(row):
+                continue  # the hub's half first (it reads this request); confirmed on a later tick
+            settled += confirm_purge(row.app_id, now, checked=row)
         elif gone == REINSTALLED:
             # Removed, then installed again before anyone confirmed: the cutoff
             # is the request, so the new install's rows (all after it) stay.
-            settled += confirm_purge(row.app_id, cutoff=row.requested)
+            settled += confirm_purge(row.app_id, cutoff=row.requested, checked=row)
     return settled
 
 

@@ -279,13 +279,12 @@ print(json.dumps([AppInstall.objects.filter(app_id={STORE!r}).exists(),
         pass
 
 
-@gap("uninstall (even with purge) leaves the app's hub-side state and settings behind")
 def test_uninstall_purges_hub_side_data():
     left = django(f"""
 import json
-from hub_settings.models import AppSetting, AppState
+from hub_settings.models import AppSecret, AppSetting, AppState
 print(json.dumps({{"state": AppState.objects.filter(app_id={STORE!r}).count(),
-                  "settings": AppSetting.objects.filter(app_id={STORE!r}).count()}}))
+                  "settings": AppSetting.objects.filter(app_id={STORE!r}).count(),
+                  "secrets": AppSecret.objects.filter(app_id={STORE!r}).count()}}))
 """)
-    if any(left.values()):
-        raise PlatformGap(f"left behind after uninstall: {left}")
+    assert not any(left.values()), f"left behind after a purged uninstall: {left}"

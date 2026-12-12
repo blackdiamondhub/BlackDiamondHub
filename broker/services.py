@@ -1764,7 +1764,8 @@ EXPECT_ANY = object()  # the CLI: computed under the lease, so whatever is there
 
 
 def uninstall(app_id, purge=False, *, appliances=KEEP, expect=EXPECT_ANY, eligible=None):
-    """Remove ``app_id``: its container (and with ``purge`` its data) and its record.
+    """Remove ``app_id``: its container (and with ``purge`` its data: the container's volume and the hub's
+    ``PURGED_APP_DATA`` rows for it) and its record.
 
     The appliances it reads lose their connector (``appliances="keep"``: readings, history and mapping
     stay; a reinstall of the same app from the same publisher connects them again), or with
@@ -1796,9 +1797,8 @@ def uninstall(app_id, purge=False, *, appliances=KEEP, expect=EXPECT_ANY, eligib
     from appliances import bindings
 
     with leases.held(app_id, "uninstall"):
-        if purge:
-            _owe_report_purge(app_id)
         progress = {"removed": False, "maybe": False}
+        marked = False  # this attempt's purge choice committed (a refused or rolled-back one isn't)
         try:
             settled = None
             first = AppInstall.objects.filter(app_id=app_id).first()
@@ -1810,10 +1810,17 @@ def uninstall(app_id, purge=False, *, appliances=KEEP, expect=EXPECT_ANY, eligib
                 if eligible is not None:
                     eligible(record)
                 if record is not None:
+                    _check_snapshot(app_id, record, expect)  # refused here: nothing changed yet
+                if purge:
+                    _owe_report_purge(app_id)
+                else:
+                    _drop_purge_choice(app_id)  # an earlier attempt's purge never carries over to this one
+                if record is not None:
                     # Committed before anything is deleted: a failure later leaves exactly these appliances
                     # with no connector (and those to remove prepared: fenced, but nothing is deleted until
                     # the supervisor confirmed the app is gone).
                     settled = _prepare_uninstall(app_id, record, appliances, expect)
+            marked = True  # the fence's transaction committed the mark (a failure above rolled it back)
             prepared = list((settled or {}).get("marked", []))
             for attempt in (0, 1):
                 try:
@@ -1840,7 +1847,7 @@ def uninstall(app_id, purge=False, *, appliances=KEEP, expect=EXPECT_ANY, eligib
                 removed, pending = remove.finish_pending(pks=marked, force=True)
                 result["appliances"]["removed"], result["appliances"]["still_removing"] = removed, pending
         except BaseException:
-            if purge and not progress["removed"] and not progress["maybe"]:
+            if purge and marked and not progress["removed"] and not progress["maybe"]:
                 _withdraw_report_purge(app_id)
             raise
         if purge:
@@ -1858,6 +1865,18 @@ def _owe_report_purge(app_id):
         egress_jobs.mark_purge(app_id)
     except Exception as exc:  # noqa: BLE001 - the database being unreachable
         raise ServiceError(f"couldn't clear its connection report ({type(exc).__name__}); "
+                           "nothing was uninstalled") from exc
+
+
+def _drop_purge_choice(app_id):
+    """An uninstall without purge is starting: an earlier attempt's unconfirmed purge request goes, so a
+    waiting uninstall finished later (``egress.jobs.purge_asked``) reads this attempt's choice."""
+    from egress import jobs as egress_jobs
+
+    try:
+        egress_jobs.unmark_purge(app_id)
+    except Exception as exc:  # noqa: BLE001 - the database being unreachable
+        raise ServiceError(f"couldn't record the uninstall's choice ({type(exc).__name__}); "
                            "nothing was uninstalled") from exc
 
 
@@ -1925,6 +1944,20 @@ def _settle_prepared(app_id, pks, exc):
     return KEPT
 
 
+def _check_token(app_id, expect, token):
+    if expect is not EXPECT_ANY and (not expect or expect != token):
+        raise UninstallStale(f"{app_id}: its appliances changed since the page was shown")
+
+
+def _check_snapshot(app_id, record, expect):
+    """The form's token against the appliances ``record`` reads now, before the attempt changes anything
+    (checked again, locked, by :func:`_settle_appliances`)."""
+    from appliances import bindings
+
+    if expect is not EXPECT_ANY:
+        _check_token(app_id, expect, bindings.uninstall_snapshot(record)[1])
+
+
 def _settle_appliances(app_id, record, appliances, expect):
     """Before anything is deleted: check the form's token against the appliances ``record`` reads now,
     and persist what happens to exactly those (Remove: marked for removal, connector ended; Keep:
@@ -1946,8 +1979,7 @@ def _settle_appliances(app_id, record, appliances, expect):
         list(bindings.Binding.objects.select_for_update().filter(appliance_id__in=ids, until__isnull=True)
              .order_by("pk").values_list("pk", flat=True))
         rows, token = bindings.uninstall_snapshot(record)
-        if expect is not EXPECT_ANY and (not expect or expect != token):
-            raise UninstallStale(f"{app_id}: its appliances changed since the page was shown")
+        _check_token(app_id, expect, token)
         if appliances == REMOVE:
             for pk, key, _name in sorted(rows):
                 a = Appliance.objects.get(pk=pk)
@@ -2005,16 +2037,31 @@ def _uninstall(app_id, record, purge, appliances=KEEP, expect=EXPECT_ANY, settle
                 progress["maybe"] = True  # it may have acted: the purge request stays
             raise
     if record is not None:
-        finish_local_uninstall(record)
+        finish_local_uninstall(record, purge=purge)
     result = dict(result or {})
     result["appliances"] = summary
     return result
 
-def finish_local_uninstall(record):
+# What the hub keeps for an app by its id that a purged uninstall ("Also delete its data and settings") deletes:
+# its saved settings, its remembered state and its vault secrets. Without purge they stay, for a
+# reinstall. Every other table keyed by app id is either dropped by every uninstall or kept on purpose
+# (audit, history, admin decisions); broker/tests/test_uninstall_purge.py makes a new one pick a side.
+PURGED_APP_DATA = ("hub_settings.AppSetting", "hub_settings.AppState", "hub_settings.AppSecret")
+
+
+def _purge_app_data(app_id):
+    from django.apps import apps
+
+    for label in PURGED_APP_DATA:
+        apps.get_model(label).objects.filter(app_id=app_id).delete()
+
+
+def finish_local_uninstall(record, purge=False):
     """The hub's half of an uninstall, once the app manager confirmed the app is gone (or it never had a
     container): the install's connections end (a Keep for whatever is left), its guest access and
-    credential reservations go, and its row. One transaction. The caller holds the app's lease, the
-    history fence of its bound appliances and ``leases.fence()``."""
+    credential reservations go, and its row; with ``purge`` also its settings, state and secrets
+    (``PURGED_APP_DATA``). One transaction. The caller holds the app's lease, the history fence of its
+    bound appliances and ``leases.fence()``."""
     from appliances import bindings, rules
     from hub import guest_access
 
@@ -2032,6 +2079,39 @@ def finish_local_uninstall(record):
 
         connector_ops.forget_install(record)  # its proposals; its Ignored list stays for a reinstall
         record.delete()  # its credential generations stay issued: a reinstall draws a new one
+        if purge:
+            _purge_app_data(record.app_id)
+
+
+def finish_deferred_uninstall(app_id, install_pk):
+    """A purged uninstall whose outcome was unknown (any appliance choice), once the app manager is said
+    to have no such app (``egress.jobs.settle_requests``): the hub's half with the purge choice it was
+    started with. Under the app's lease, asking the app manager again there. True when there is
+    nothing left to do here; False to try again later."""
+    from appliances import bindings
+    from egress import jobs as egress_jobs
+
+    try:
+        with leases.held(app_id, "resolve"):
+            row = AppInstall.objects.filter(pk=install_pk).first()
+            if row is None or not row.is_container:
+                return True  # gone already, or never a container: no deferred half
+            try:
+                supervisor.get_app(app_id)
+                return False  # it has the app
+            except supervisor.NotFound as exc:
+                if not exc.app_gone(app_id):
+                    return False
+            except supervisor.SupervisorError:
+                return False
+            keys = list(bindings.bound_to(row).values_list("key", flat=True))
+            with bindings.history_fence(keys), leases.fence():
+                row = AppInstall.objects.filter(pk=install_pk).first()
+                if row is not None:
+                    finish_local_uninstall(row, purge=egress_jobs.purge_asked(app_id, row.pk))
+    except leases.Busy:
+        return False
+    return True
 
 
 TOKEN_RESENDS = 3

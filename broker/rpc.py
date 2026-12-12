@@ -8,6 +8,7 @@ import base64
 import binascii
 import re
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from datetime import timezone as dt_timezone
 
@@ -155,6 +156,21 @@ def _state():
     return DatabaseStateBackend()
 
 
+@contextmanager
+def _while_installed(install):
+    """A write of the app's own data, in one transaction holding its install row (the row lock an
+    uninstall takes first: ``bindings.lock_identity``). Refused once the install is gone, so a write
+    authenticated before a purged uninstall can't put its data back after it."""
+    from django.db import transaction
+
+    from .models import AppInstall
+
+    with transaction.atomic():
+        if not list(AppInstall.objects.select_for_update().filter(pk=install.pk).values_list("pk", flat=True)):
+            raise OpError("not_found", f"{install.app_id} isn't installed")
+        yield
+
+
 def state_get(install, grants, payload):
     app = _own(install, payload)
     try:
@@ -165,7 +181,9 @@ def state_get(install, grants, payload):
 
 def state_set(install, grants, payload):
     app = _own(install, payload)
-    _state().set(app, _str(payload, "key"), payload.get("value"))
+    key = _str(payload, "key")
+    with _while_installed(install):
+        _state().set(app, key, payload.get("value"))
     return None
 
 
@@ -223,7 +241,8 @@ def secrets_set(install, grants, payload):
         check_value(value)
     except (TypeError, ValueError) as exc:
         raise invalid(str(exc)) from None
-    _vault(vault.set_secret, install.app_id, name, value)
+    with _while_installed(install):
+        _vault(vault.set_secret, install.app_id, name, value)
     return None
 
 

@@ -174,7 +174,10 @@ def resolve_prepared(pks=None):
                         with bindings.history_fence(keys), leases.fence():
                             row = AppInstall.objects.filter(pk=install_id).first()
                             if row is not None:
-                                services.finish_local_uninstall(row)
+                                # A purged uninstall that ended waiting still purges (its owed request).
+                                from egress import jobs as egress_jobs
+
+                                services.finish_local_uninstall(row, purge=egress_jobs.purge_asked(app_id, row.pk))
                     confirmed += confirm([a.pk])
                     continue
                 except supervisor.SupervisorDisabled:

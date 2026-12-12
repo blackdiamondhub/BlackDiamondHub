@@ -622,7 +622,7 @@ class UninstallOutcomeTests(TransactionTestCase):
 
     # -- only the app manager saying the app is gone lets history go ---------------------------------
 
-    def prepared_and_left(self):
+    def prepared_and_left(self, purge=False):
         """An uninstall whose outcome nobody learned: the removal prepared, the install row still there,
         its lease gone stale."""
         from broker.models import AppLease
@@ -630,7 +630,7 @@ class UninstallOutcomeTests(TransactionTestCase):
         self.delete_effects = [self.sup.SupervisorNoReply("timeout")]
         self.get_effects = [self.sup.SupervisorNoReply("no"), self.sup.SupervisorNoReply("no")]
         with self.assertRaises(services.UninstallFailed):
-            self.uninstall()
+            services.uninstall("econet", purge=purge, appliances=services.REMOVE)
         AppLease.objects.all().delete()
         a = Appliance.objects.get(pk=self.heater.pk)
         self.assertIsNotNone(a.remove_requested_at)
@@ -651,6 +651,163 @@ class UninstallOutcomeTests(TransactionTestCase):
         self.get_effects = [self.sup.SupervisorDisabled("not configured")]
         self.housekeeping()
         self.kept_with_no_connector()
+
+    # -- a waiting uninstall finished by housekeeping keeps the admin's purge choice -----------------
+
+    def hub_data(self):
+        from hub_settings.models import AppSecret, AppSetting, AppState
+
+        return [m.objects.filter(app_id="econet").count() for m in (AppSetting, AppState, AppSecret)]
+
+    def seed_hub_data(self):
+        from hub_settings.models import AppSecret, AppSetting, AppState
+
+        AppSetting.objects.create(app_id="econet", key="k", value=1)
+        AppState.objects.create(app_id="econet", key="k", value={"n": 1})
+        AppSecret.objects.create(app_id="econet", name="password", key_id="k1", nonce=b"n", ciphertext=b"c")
+
+    def purged_then_resolved(self, report_first):
+        from egress import jobs as egress_jobs
+
+        self.seed_hub_data()
+        self.prepared_and_left(purge=True)
+        self.assertEqual(self.hub_data(), [1, 1, 1], "nothing is purged while the outcome is unknown")
+        self.get_effects = [self.sup.NotFound("gone", 404, GONE_BODY)] * 3
+        if report_first:  # the connection report's waker confirms the purge before housekeeping runs
+            self.assertEqual(egress_jobs.settle_requests(), 1)
+        self.housekeeping()
+        self.gone()
+        self.assertEqual(self.hub_data(), [0, 0, 0])
+
+    def test_a_purged_uninstall_finished_later_still_purges(self):
+        self.purged_then_resolved(report_first=False)
+
+    def test_a_purged_uninstall_finished_later_still_purges_after_the_report_settles(self):
+        self.purged_then_resolved(report_first=True)
+
+    def test_an_unpurged_uninstall_finished_later_keeps_hub_data(self):
+        self.seed_hub_data()
+        self.prepared_and_left(purge=False)
+        self.get_effects = [self.sup.NotFound("gone", 404, GONE_BODY)]
+        self.housekeeping()
+        self.gone()
+        self.assertEqual(self.hub_data(), [1, 1, 1])
+
+    def test_a_withdrawn_purge_isnt_applied_to_a_later_unpurged_uninstall(self):
+        from egress import jobs as egress_jobs
+
+        self.seed_hub_data()
+        # A confirmed purge from before (its cutoff stays), then a purged attempt refused: withdrawn.
+        egress_jobs.purge_app("econet")
+        self.delete_effects = [self.sup.Conflict("busy", status=409, body={"kind": "installing"})]
+        with self.assertRaises(services.UninstallFailed):
+            services.uninstall("econet", purge=True, appliances=services.REMOVE)
+        self.reconnect()
+        self.prepared_and_left(purge=False)
+        self.get_effects = [self.sup.NotFound("gone", 404, GONE_BODY)]
+        self.housekeeping()
+        self.gone()
+        self.assertEqual(self.hub_data(), [1, 1, 1])
+
+    def test_a_purge_attempt_that_left_the_app_doesnt_carry_over_to_a_later_unpurged_one(self):
+        from broker.models import AppLease
+
+        self.seed_hub_data()
+        # Purged: no answer, then the app manager says it still has the app (kept, not waiting).
+        self.delete_effects = [self.sup.SupervisorNoReply("timeout")]
+        self.get_effects = [{"id": "econet", "status": "running"}]
+        with self.assertRaises(services.UninstallFailed) as caught:
+            services.uninstall("econet", purge=True, appliances=services.REMOVE)
+        self.assertFalse(caught.exception.waiting)
+        AppLease.objects.all().delete()
+        self.reconnect()
+        self.prepared_and_left(purge=False)  # not purged this time: no answer, waiting
+        self.get_effects = [self.sup.NotFound("gone", 404, GONE_BODY)] * 3
+        self.report_tick()
+        self.housekeeping()
+        self.gone()
+        self.assertEqual(self.hub_data(), [1, 1, 1])
+
+    def report_tick(self):
+        from egress import jobs as egress_jobs
+
+        egress_jobs.settle_requests()
+
+    def deferred_purge(self, appliances):
+        """A purged uninstall with no answer and nothing prepared to wait on: the connection report's
+        waker finishes it once the app manager says the app is gone."""
+        from broker.models import AppLease
+        from egress.models import EgressPurge
+
+        self.seed_hub_data()
+        self.delete_effects = [self.sup.SupervisorNoReply("timeout")]
+        with self.assertRaises((services.UninstallFailed, self.sup.SupervisorError)):
+            services.uninstall("econet", purge=True, appliances=appliances)
+        AppLease.objects.all().delete()
+        self.assertTrue(AppInstall.objects.exists())
+        self.assertEqual(self.hub_data(), [1, 1, 1])
+        self.get_effects = [{"id": "econet", "status": "running"}]
+        self.report_tick()  # it still has the app: nothing happens
+        self.assertTrue(AppInstall.objects.exists())
+        self.assertEqual(self.hub_data(), [1, 1, 1])
+        self.get_effects = [self.sup.NotFound("gone", 404, GONE_BODY)] * 2
+        self.report_tick()
+        self.assertFalse(AppInstall.objects.exists())
+        self.assertEqual(self.hub_data(), [0, 0, 0])
+        self.assertIsNotNone(EgressPurge.objects.get(app_id="econet").purged_at)
+
+    def test_a_refused_attempt_leaves_an_earlier_purge_owed(self):
+        from broker.models import AppLease
+
+        self.seed_hub_data()
+        self.delete_effects = [self.sup.SupervisorNoReply("timeout")]
+        with self.assertRaises((services.UninstallFailed, self.sup.SupervisorError)):
+            services.uninstall("econet", purge=True, appliances=services.KEEP)
+        AppLease.objects.all().delete()
+
+        def refuse(record):
+            raise services.ServiceError("not now")
+
+        for why in ({"expect": "stale"}, {"eligible": refuse}):
+            for purge in (False, True):
+                with self.subTest(why=sorted(why), purge=purge):
+                    with self.assertRaises(services.ServiceError):
+                        services.uninstall("econet", purge=purge, appliances=services.KEEP, **why)
+        self.get_effects = [self.sup.NotFound("gone", 404, GONE_BODY)] * 2
+        self.report_tick()  # the first attempt's purge, still owed, completes
+        self.assertFalse(AppInstall.objects.exists())
+        self.assertEqual(self.hub_data(), [0, 0, 0])
+
+    def test_an_attempt_failing_in_preparation_leaves_an_earlier_purge_owed(self):
+        from broker.models import AppLease
+
+        self.seed_hub_data()
+        self.delete_effects = [self.sup.SupervisorNoReply("timeout")]
+        with self.assertRaises((services.UninstallFailed, self.sup.SupervisorError)):
+            services.uninstall("econet", purge=True, appliances=services.KEEP)
+        AppLease.objects.all().delete()
+        for purge in (True, False):
+            with self.subTest(purge=purge):
+                with mock.patch.object(services, "_prepare_uninstall", side_effect=RuntimeError("boom")):
+                    with self.assertRaises(RuntimeError):
+                        services.uninstall("econet", purge=purge, appliances=services.KEEP)
+        self.get_effects = [self.sup.NotFound("gone", 404, GONE_BODY)] * 2
+        self.report_tick()  # the first attempt's purge, still owed, completes
+        self.assertFalse(AppInstall.objects.exists())
+        self.assertEqual(self.hub_data(), [0, 0, 0])
+
+    def test_a_deferred_purge_with_keep_finishes_when_the_app_is_gone(self):
+        self.deferred_purge(services.KEEP)
+        self.assertTrue(Appliance.objects.filter(pk=self.heater.pk).exists())
+        self.assertTrue(Series.objects.exists())
+
+    def test_a_deferred_purge_with_no_bound_appliances_finishes_when_the_app_is_gone(self):
+        from django.db import transaction
+
+        with transaction.atomic():
+            bindings.unbind_all(AppInstall.objects.get(), bindings.Binding.UNINSTALL)
+        self.deferred_purge(services.REMOVE)
+        self.assertTrue(Appliance.objects.filter(pk=self.heater.pk).exists(), "it wasn't bound: not removed")
 
     def test_a_missing_install_row_alone_is_not_a_confirmation(self):
         self.prepared_and_left()

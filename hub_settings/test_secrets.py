@@ -231,6 +231,47 @@ class SecretSettingsPageTests(VaultCase):
         self.staff = get_user_model().objects.create_user("staff", password="pw", is_staff=True)
         self.client.force_login(self.staff)
 
+    def test_a_save_paused_after_resolving_the_app_is_refused_once_uninstalled(self):
+        from unittest.mock import patch
+
+        from broker import services
+        from broker.models import AppInstall
+        from broker.tests.base import make_install
+
+        from . import views
+
+        make_install("vaulted")
+        resp = self.client.post(self.url, {"title": "Changed", "api_key": VALUE})
+        self.assertEqual(resp.status_code, 302)  # installed: saved
+        real = views._spec
+
+        def uninstalled_meanwhile(app_id):
+            spec = real(app_id)
+            services.finish_local_uninstall(AppInstall.objects.get(app_id=app_id), purge=True)
+            return spec
+
+        with patch.object(views, "_spec", side_effect=uninstalled_meanwhile):
+            resp = self.client.post(self.url, {"title": "Again", "api_key": "late-" + VALUE})
+        self.assertEqual(resp.status_code, 404)
+        self.assertFalse(AppSecret.objects.filter(app_id="vaulted").exists())
+        self.assertFalse(AppSetting.objects.filter(app_id="vaulted").exists())
+
+    def test_a_stale_remote_spec_with_no_install_writes_nothing(self):
+        from unittest.mock import patch
+
+        from broker.remote import RemoteSpec
+
+        from . import views
+
+        stale = RemoteSpec(id="vaulted", port=9201, settings=VAULTED.settings)  # its install row is gone
+        with patch.object(views, "_spec", return_value=stale):
+            for post in ({"title": "Changed", "api_key": VALUE}, {"clear_secret": "api_key"},
+                         {"_use_default": "title"}):
+                with self.subTest(post=sorted(post)):
+                    self.assertEqual(self.client.post(self.url, post).status_code, 404)
+        self.assertFalse(AppSecret.objects.filter(app_id="vaulted").exists())
+        self.assertFalse(AppSetting.objects.filter(app_id="vaulted").exists())
+
     def test_write_only(self):
         page = self.client.get(self.url).content.decode()
         self.assertIn("not set", page)
