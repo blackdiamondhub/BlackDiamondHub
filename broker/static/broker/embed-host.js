@@ -35,13 +35,24 @@
     var wrapper = frame.closest('.content-wrapper');
     if (wrapper) wrapper.classList.add('bdh-app-host');
 
+    // The fixed title bar's height depends on what it holds (65px with 48px tap targets), so
+    // start the frame at the bar's bottom, not base.html's fixed 62px margin.
+    var nav = wrapper && !bare ? document.querySelector('nav.navbar') : null;
+
     function fit() {
         if (bare) return;
+        if (nav && getComputedStyle(nav).position === 'fixed') {
+            // Screen rects: the burn-in shift (display_tags.BURN_RULES) moves the bar and the wrapper
+            // together, so it cancels out here (offsetTop would count the wrapper's half of it only).
+            var gap = nav.getBoundingClientRect().bottom - (wrapper.getBoundingClientRect().top + window.scrollY);
+            if (gap) wrapper.style.marginTop = (parseFloat(getComputedStyle(wrapper).marginTop) + gap) + 'px';
+        }
         var top = frame.getBoundingClientRect().top + window.scrollY;
         frame.style.height = Math.max(200, window.innerHeight - top) + 'px';
     }
     fit();
     window.addEventListener('resize', fit);
+    if (nav && window.ResizeObserver) new ResizeObserver(fit).observe(nav);
 
     // A same-origin hub URL for ``path``, or null. Resolved first so tricks the URL
     // parser strips (tabs, newlines, backslashes) can't point the hub elsewhere,

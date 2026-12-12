@@ -19,6 +19,7 @@ from django.apps import apps
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.contrib.staticfiles import finders
+from django.templatetags.static import static
 from django.test import Client, SimpleTestCase, TestCase
 
 ROOT = Path(settings.BASE_DIR)
@@ -98,9 +99,14 @@ class RenderedPagesTests(TestCase):
                    "/settings/mcp/", "/settings/wall-screens/", "/appliances/", "/display/settings/"]
     MUST_RENDER = {"/", "/accounts/login/", "/settings/location/", "/settings/home/"}
 
+    VENDORED = ("vendor/bootstrap-5.3.3/bootstrap.min.css",
+                "vendor/bootstrap-5.3.3/bootstrap.bundle.min.js",
+                "vendor/fontawesome-6.0.0-beta3/css/all.min.css")
+
     def assert_on_host(self, path, html):
         urls = asset_urls(html)
-        self.assertTrue(any("bootstrap" in u for u in urls), f"{path} doesn't load Bootstrap at all")
+        for name in self.VENDORED:
+            self.assertIn(static(name), urls, f"{path} doesn't load {name} from /static/")
         for url in urls:
             self.assertFalse(off_host(url), f"{path} loads {url} from another host; serve it from /static/")
 
@@ -126,10 +132,13 @@ class RenderedPagesTests(TestCase):
         self.check(self.ADMIN_PAGES)
 
     def test_the_check_catches_a_cdn(self):
-        html = ('<link rel="stylesheet" href="/static/vendor/bootstrap-5.3.3/bootstrap.min.css">'
-                '<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>')
-        with self.assertRaises(AssertionError):
+        ok = "".join(f'<link rel="stylesheet" href="{static(n)}">' for n in self.VENDORED)
+        self.assert_on_host("/x", ok)
+        html = ok + '<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>'
+        with self.assertRaisesRegex(AssertionError, "from another host"):
             self.assert_on_host("/x", html)
+        with self.assertRaisesRegex(AssertionError, "doesn't load"):
+            self.assert_on_host("/x", ok.replace("bootstrap.bundle.min.js", "x.js"))
         for url in ("//cdnjs.cloudflare.com/a.css", "http://example.com/a.js"):
             self.assertTrue(off_host(url), url)
         for url in ("/static/a.css", "a.css", "../webfonts/x.woff2", "data:font/woff2;base64,AA"):
