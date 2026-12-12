@@ -1798,7 +1798,7 @@ def uninstall(app_id, purge=False, *, appliances=KEEP, expect=EXPECT_ANY, eligib
 
     with leases.held(app_id, "uninstall"):
         progress = {"removed": False, "maybe": False}
-        marked = False  # this attempt's purge choice recorded (a refused attempt leaves an earlier one)
+        marked = False  # this attempt's purge choice committed (a refused or rolled-back one isn't)
         try:
             settled = None
             first = AppInstall.objects.filter(app_id=app_id).first()
@@ -1815,12 +1815,12 @@ def uninstall(app_id, purge=False, *, appliances=KEEP, expect=EXPECT_ANY, eligib
                     _owe_report_purge(app_id)
                 else:
                     _drop_purge_choice(app_id)  # an earlier attempt's purge never carries over to this one
-                marked = True
                 if record is not None:
                     # Committed before anything is deleted: a failure later leaves exactly these appliances
                     # with no connector (and those to remove prepared: fenced, but nothing is deleted until
                     # the supervisor confirmed the app is gone).
                     settled = _prepare_uninstall(app_id, record, appliances, expect)
+            marked = True  # the fence's transaction committed the mark (a failure above rolled it back)
             prepared = list((settled or {}).get("marked", []))
             for attempt in (0, 1):
                 try:

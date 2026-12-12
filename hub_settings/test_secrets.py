@@ -256,6 +256,22 @@ class SecretSettingsPageTests(VaultCase):
         self.assertFalse(AppSecret.objects.filter(app_id="vaulted").exists())
         self.assertFalse(AppSetting.objects.filter(app_id="vaulted").exists())
 
+    def test_a_stale_remote_spec_with_no_install_writes_nothing(self):
+        from unittest.mock import patch
+
+        from broker.remote import RemoteSpec
+
+        from . import views
+
+        stale = RemoteSpec(id="vaulted", port=9201, settings=VAULTED.settings)  # its install row is gone
+        with patch.object(views, "_spec", return_value=stale):
+            for post in ({"title": "Changed", "api_key": VALUE}, {"clear_secret": "api_key"},
+                         {"_use_default": "title"}):
+                with self.subTest(post=sorted(post)):
+                    self.assertEqual(self.client.post(self.url, post).status_code, 404)
+        self.assertFalse(AppSecret.objects.filter(app_id="vaulted").exists())
+        self.assertFalse(AppSetting.objects.filter(app_id="vaulted").exists())
+
     def test_write_only(self):
         page = self.client.get(self.url).content.decode()
         self.assertIn("not set", page)

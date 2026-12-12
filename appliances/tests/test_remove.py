@@ -778,6 +778,24 @@ class UninstallOutcomeTests(TransactionTestCase):
         self.assertFalse(AppInstall.objects.exists())
         self.assertEqual(self.hub_data(), [0, 0, 0])
 
+    def test_an_attempt_failing_in_preparation_leaves_an_earlier_purge_owed(self):
+        from broker.models import AppLease
+
+        self.seed_hub_data()
+        self.delete_effects = [self.sup.SupervisorNoReply("timeout")]
+        with self.assertRaises((services.UninstallFailed, self.sup.SupervisorError)):
+            services.uninstall("econet", purge=True, appliances=services.KEEP)
+        AppLease.objects.all().delete()
+        for purge in (True, False):
+            with self.subTest(purge=purge):
+                with mock.patch.object(services, "_prepare_uninstall", side_effect=RuntimeError("boom")):
+                    with self.assertRaises(RuntimeError):
+                        services.uninstall("econet", purge=purge, appliances=services.KEEP)
+        self.get_effects = [self.sup.NotFound("gone", 404, GONE_BODY)] * 2
+        self.report_tick()  # the first attempt's purge, still owed, completes
+        self.assertFalse(AppInstall.objects.exists())
+        self.assertEqual(self.hub_data(), [0, 0, 0])
+
     def test_a_deferred_purge_with_keep_finishes_when_the_app_is_gone(self):
         self.deferred_purge(services.KEEP)
         self.assertTrue(Appliance.objects.filter(pk=self.heater.pk).exists())
