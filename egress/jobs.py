@@ -230,6 +230,22 @@ def _gone(row):
 SETTLE_BATCH = 20  # purge requests checked a tick
 
 
+def _finish_local(row):
+    """The app is gone but the install the request was about may still have its row (its uninstall's
+    outcome was unknown, with Keep or no appliances waiting to be resolved): finish the hub's half of
+    that uninstall, with its purge. True when nothing is left to do."""
+    from broker import services
+    from broker.models import AppInstall
+
+    if row.install_pk is None or not AppInstall.objects.filter(pk=row.install_pk).exists():
+        return True
+    try:
+        return services.finish_deferred_uninstall(row.app_id, row.install_pk)
+    except Exception:  # noqa: BLE001 - retried next tick
+        log.exception("finishing %s's uninstall failed", row.app_id)
+        return False
+
+
 def _next_requests(n):
     """Up to ``n`` open requests in id order after the last one checked, then
     from the start again (a keyset cursor kept on EgressState), so a request
@@ -255,6 +271,8 @@ def settle_requests(now=None):
     for row in _next_requests(SETTLE_BATCH):
         gone = _gone(row)
         if gone == GONE:
+            if not _finish_local(row):
+                continue  # the hub's half first (it reads this request); confirmed on a later tick
             settled += confirm_purge(row.app_id, now)
         elif gone == REINSTALLED:
             # Removed, then installed again before anyone confirmed: the cutoff

@@ -672,7 +672,7 @@ class UninstallOutcomeTests(TransactionTestCase):
         self.seed_hub_data()
         self.prepared_and_left(purge=True)
         self.assertEqual(self.hub_data(), [1, 1, 1], "nothing is purged while the outcome is unknown")
-        self.get_effects = [self.sup.NotFound("gone", 404, GONE_BODY)] * 2
+        self.get_effects = [self.sup.NotFound("gone", 404, GONE_BODY)] * 3
         if report_first:  # the connection report's waker confirms the purge before housekeeping runs
             self.assertEqual(egress_jobs.settle_requests(), 1)
         self.housekeeping()
@@ -708,6 +708,66 @@ class UninstallOutcomeTests(TransactionTestCase):
         self.housekeeping()
         self.gone()
         self.assertEqual(self.hub_data(), [1, 1, 1])
+
+    def test_a_purge_attempt_that_left_the_app_doesnt_carry_over_to_a_later_unpurged_one(self):
+        from broker.models import AppLease
+
+        self.seed_hub_data()
+        # Purged: no answer, then the app manager says it still has the app (kept, not waiting).
+        self.delete_effects = [self.sup.SupervisorNoReply("timeout")]
+        self.get_effects = [{"id": "econet", "status": "running"}]
+        with self.assertRaises(services.UninstallFailed) as caught:
+            services.uninstall("econet", purge=True, appliances=services.REMOVE)
+        self.assertFalse(caught.exception.waiting)
+        AppLease.objects.all().delete()
+        self.reconnect()
+        self.prepared_and_left(purge=False)  # not purged this time: no answer, waiting
+        self.get_effects = [self.sup.NotFound("gone", 404, GONE_BODY)] * 3
+        self.report_tick()
+        self.housekeeping()
+        self.gone()
+        self.assertEqual(self.hub_data(), [1, 1, 1])
+
+    def report_tick(self):
+        from egress import jobs as egress_jobs
+
+        egress_jobs.settle_requests()
+
+    def deferred_purge(self, appliances):
+        """A purged uninstall with no answer and nothing prepared to wait on: the connection report's
+        waker finishes it once the app manager says the app is gone."""
+        from broker.models import AppLease
+        from egress.models import EgressPurge
+
+        self.seed_hub_data()
+        self.delete_effects = [self.sup.SupervisorNoReply("timeout")]
+        with self.assertRaises((services.UninstallFailed, self.sup.SupervisorError)):
+            services.uninstall("econet", purge=True, appliances=appliances)
+        AppLease.objects.all().delete()
+        self.assertTrue(AppInstall.objects.exists())
+        self.assertEqual(self.hub_data(), [1, 1, 1])
+        self.get_effects = [{"id": "econet", "status": "running"}]
+        self.report_tick()  # it still has the app: nothing happens
+        self.assertTrue(AppInstall.objects.exists())
+        self.assertEqual(self.hub_data(), [1, 1, 1])
+        self.get_effects = [self.sup.NotFound("gone", 404, GONE_BODY)] * 2
+        self.report_tick()
+        self.assertFalse(AppInstall.objects.exists())
+        self.assertEqual(self.hub_data(), [0, 0, 0])
+        self.assertIsNotNone(EgressPurge.objects.get(app_id="econet").purged_at)
+
+    def test_a_deferred_purge_with_keep_finishes_when_the_app_is_gone(self):
+        self.deferred_purge(services.KEEP)
+        self.assertTrue(Appliance.objects.filter(pk=self.heater.pk).exists())
+        self.assertTrue(Series.objects.exists())
+
+    def test_a_deferred_purge_with_no_bound_appliances_finishes_when_the_app_is_gone(self):
+        from django.db import transaction
+
+        with transaction.atomic():
+            bindings.unbind_all(AppInstall.objects.get(), bindings.Binding.UNINSTALL)
+        self.deferred_purge(services.REMOVE)
+        self.assertTrue(Appliance.objects.filter(pk=self.heater.pk).exists(), "it wasn't bound: not removed")
 
     def test_a_missing_install_row_alone_is_not_a_confirmation(self):
         self.prepared_and_left()

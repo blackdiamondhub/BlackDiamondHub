@@ -211,3 +211,39 @@ class PurgeTests(SupervisorMixin, CatalogTestCase, TestCase):
         for label in services.PURGED_APP_DATA:
             with self.subTest(label):
                 self.assertEqual(self.rows(label), 1)
+
+
+    # -- a write authenticated before a purged uninstall can't put the app's data back ---------------
+
+    def write(self, op, payload, during=None):
+        import json
+
+        from broker import views
+        from hub_settings import vault
+
+        from .base import auth
+
+        vault.set_provider(vault.StaticKeyProvider(("k1", b"\x07" * 32)))
+        self.addCleanup(vault.set_provider, None)
+        header = auth(self.record)
+        with patch.object(views.lifecycle, "seen", side_effect=during):  # right after authentication
+            return self.client.post(f"/_broker/rpc/{op}", json.dumps(payload), content_type="application/json",
+                                    SERVER_PORT="8099", HTTP_AUTHORIZATION=header)
+
+    def test_a_write_paused_after_authentication_is_refused_once_purged(self):
+        from hub_settings.models import AppSecret, AppState
+
+        def uninstall_now(install):
+            services.uninstall("hello", purge=True)
+
+        for op, payload, model in (("state.set", {"app": "hello", "key": "late", "value": 1}, AppState),
+                                   ("secrets.set", {"name": "late", "value": "x"}, AppSecret)):
+            with self.subTest(op):
+                if not AppInstall.objects.filter(app_id="hello").exists():
+                    self.record = services.install("hello")
+                self.assertEqual(self.write(op, payload).status_code, 200)  # installed: written
+                resp = self.write(op, payload, during=uninstall_now)
+                self.assertEqual(resp.status_code, 404, resp.content)
+                self.assertEqual(resp.json()["error"]["code"], "not_found")
+                self.assertFalse(model.objects.filter(app_id="hello").exists())
+                self.assertEqual(self.counts("other"), self.before_other)

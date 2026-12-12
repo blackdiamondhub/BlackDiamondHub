@@ -1799,6 +1799,8 @@ def uninstall(app_id, purge=False, *, appliances=KEEP, expect=EXPECT_ANY, eligib
     with leases.held(app_id, "uninstall"):
         if purge:
             _owe_report_purge(app_id)
+        else:
+            _drop_purge_choice(app_id)  # an earlier attempt's purge never carries over to this one
         progress = {"removed": False, "maybe": False}
         try:
             settled = None
@@ -1859,6 +1861,18 @@ def _owe_report_purge(app_id):
         egress_jobs.mark_purge(app_id)
     except Exception as exc:  # noqa: BLE001 - the database being unreachable
         raise ServiceError(f"couldn't clear its connection report ({type(exc).__name__}); "
+                           "nothing was uninstalled") from exc
+
+
+def _drop_purge_choice(app_id):
+    """An uninstall without purge is starting: an earlier attempt's unconfirmed purge request goes, so a
+    waiting uninstall finished later (``egress.jobs.purge_asked``) reads this attempt's choice."""
+    from egress import jobs as egress_jobs
+
+    try:
+        egress_jobs.unmark_purge(app_id)
+    except Exception as exc:  # noqa: BLE001 - the database being unreachable
+        raise ServiceError(f"couldn't record the uninstall's choice ({type(exc).__name__}); "
                            "nothing was uninstalled") from exc
 
 
@@ -2050,6 +2064,37 @@ def finish_local_uninstall(record, purge=False):
         record.delete()  # its credential generations stay issued: a reinstall draws a new one
         if purge:
             _purge_app_data(record.app_id)
+
+
+def finish_deferred_uninstall(app_id, install_pk):
+    """A purged uninstall whose outcome was unknown (any appliance choice), once the app manager is said
+    to have no such app (``egress.jobs.settle_requests``): the hub's half with the purge choice it was
+    started with. Under the app's lease, asking the app manager again there. True when there is
+    nothing left to do here; False to try again later."""
+    from appliances import bindings
+    from egress import jobs as egress_jobs
+
+    try:
+        with leases.held(app_id, "resolve"):
+            row = AppInstall.objects.filter(pk=install_pk).first()
+            if row is None or not row.is_container:
+                return True  # gone already, or never a container: no deferred half
+            try:
+                supervisor.get_app(app_id)
+                return False  # it has the app
+            except supervisor.NotFound as exc:
+                if not exc.app_gone(app_id):
+                    return False
+            except supervisor.SupervisorError:
+                return False
+            keys = list(bindings.bound_to(row).values_list("key", flat=True))
+            with bindings.history_fence(keys), leases.fence():
+                row = AppInstall.objects.filter(pk=install_pk).first()
+                if row is not None:
+                    finish_local_uninstall(row, purge=egress_jobs.purge_asked(app_id, row.pk))
+    except leases.Busy:
+        return False
+    return True
 
 
 TOKEN_RESENDS = 3
