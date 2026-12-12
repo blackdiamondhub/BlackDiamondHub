@@ -1,13 +1,13 @@
 """Every Font Awesome icon the hub names exists in the Font Awesome the hub loads.
 
-The hub loads Font Awesome 6.0.0-beta3 (templates/base.html). Names added to Font
+The hub loads Font Awesome 6.0.0-beta3 from static/vendor/ (templates/base.html). Names added to Font
 Awesome after that (fa-mobile-screen, fa-display, fa-house-signal, fa-shield-halved)
 draw nothing at all: the Settings menu's Phone notifications entry had a blank icon.
 
 hub/tests/data/fontawesome-<version>-classes.txt lists every .fa-* class that version's
 all.min.css defines. To move base.html to another version, regenerate it:
 
-    css = urllib.request.urlopen(URL).read().decode()
+    css = Path('static/vendor/fontawesome-<version>/css/all.min.css').read_text()
     sorted(set(re.findall(r'\\.fa-([a-z0-9-]+)(?=[:,{ .\\[)>~+])', css)))
 """
 import re
@@ -20,14 +20,14 @@ from hub_settings import apps_views, views
 
 ROOT = Path(settings.BASE_DIR)
 DATA = Path(__file__).with_name("data")
-CDN = re.compile(r"font-awesome/([\w.-]+)/css/all(?:\.min)?\.css")
+LOADED = re.compile(r"fontawesome-([\w.-]+)/css/all(?:\.min)?\.css")
 # A class token: fa-name, not part of a longer word and not a prefix built in code ('fa-' + x).
 TOKEN = re.compile(r"(?<![\w-])fa-([a-z0-9-]*[a-z0-9])(?![\w-])")
-SKIP_DIRS = {".git", "node_modules", "tests", "staticfiles", "venv", ".venv"}
+SKIP_DIRS = {".git", "node_modules", "tests", "staticfiles", "venv", ".venv", "vendor"}
 
 
 def loaded_version():
-    found = CDN.findall((ROOT / "templates" / "base.html").read_text(encoding="utf-8"))
+    found = LOADED.findall((ROOT / "templates" / "base.html").read_text(encoding="utf-8"))
     assert len(found) == 1, f"base.html should load Font Awesome once: {found}"
     return found[0]
 

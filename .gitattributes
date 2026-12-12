@@ -1,2 +1,4 @@
 *.sh text eol=lf
 hub_settings/guest_seed/*.py text eol=lf
+# Third-party files copied byte for byte from upstream releases.
+static/vendor/** -text
