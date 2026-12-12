@@ -1,4 +1,4 @@
-"""A purged uninstall ("Also delete its data") leaves nothing of the app's own data on the hub.
+"""A purged uninstall ("Also delete its data and settings") leaves nothing of the app's own data on the hub.
 
 Every hub table keyed by an app (an app-id field, or a link to its install) must be on one of three
 lists here: PURGED (``services.PURGED_APP_DATA``: deleted by a purged uninstall, kept without purge for a

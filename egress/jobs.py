@@ -144,7 +144,14 @@ def unmark_purge(app_id):
     """The uninstall didn't happen: nothing new is owed (an earlier confirmed purge still is)."""
     with transaction.atomic():
         EgressPurge.objects.filter(app_id=app_id, purged_at__isnull=True).delete()
-        EgressPurge.objects.filter(app_id=app_id).update(requested=None)
+        # install_pk cleared too: purge_asked must not read a withdrawn request as this install's.
+        EgressPurge.objects.filter(app_id=app_id).update(requested=None, install_pk=None)
+
+
+def purge_asked(app_id, install_pk):
+    """True when an uninstall of the install ``install_pk`` asked for "delete data" and it wasn't
+    withdrawn (still owed or already confirmed). A waiting uninstall finished later reads its choice here."""
+    return install_pk is not None and EgressPurge.objects.filter(app_id=app_id, install_pk=install_pk).exists()
 
 
 def confirm_purge(app_id, now=None, cutoff=None):

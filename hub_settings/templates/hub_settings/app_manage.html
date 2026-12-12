@@ -192,7 +192,7 @@
                 <small>Deletes their readings, incidents and history. This can't be undone.</small></span></label>
         </fieldset>
     </div>
-    <label class="ap-sub ap-purge"><input type="checkbox" name="purge"> Also delete its data</label>
+    <label class="ap-sub ap-purge"><input type="checkbox" name="purge"> Also delete its data and settings</label>
     <p class="hst-note bad" id="ap-uninstall-err" role="alert" hidden></p>
     <button type="button" id="ap-uninstall-btn" data-bdh-hold data-hold-variant="compact" data-hold-tone="danger" data-hold-pending="Uninstalling…"
             {% if app.busy %}disabled aria-label="{{ app.label }} is updating"{% else %}aria-label="Press and hold to uninstall {{ app.label }}"{% endif %}>{% if app.busy %}<span class="lbl">Updating</span><span class="sub">Try again in a minute.</span>{% else %}<span class="lbl">Uninstall {{ app.label }}</span>{% endif %}</button>

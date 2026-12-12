@@ -687,7 +687,7 @@ class HoldCancelTests(SeleniumTestCase):
         print("\nhold and popover contrast (surface, full fill or second line):", self.measured)
 
     def test_the_also_delete_its_data_row_is_one_target(self):
-        # Settings -> Apps -> Manage: "Also delete its data" is a <label> round its checkbox, so the
+        # Settings -> Apps -> Manage: "Also delete its data and settings" is a <label> round its checkbox, so the
         # whole row (at least 48 px tall) is the target, tapping the words ticks the box, and the
         # keyboard focus ring goes round the row.
         path, _selector, _acted = self.case_manage()
@@ -698,7 +698,7 @@ class HoldCancelTests(SeleniumTestCase):
         box = b.find_element(By.CSS_SELECTOR, '#ap-uninstall input[name="purge"]')
         row = b.execute_script("return arguments[0].closest('label')", box)
         self.assertIsNotNone(row, "the checkbox isn't inside a <label>")
-        self.assertEqual(row.text.strip(), "Also delete its data")
+        self.assertEqual(row.text.strip(), "Also delete its data and settings")
         b.execute_script("arguments[0].scrollIntoView({block: 'center'})", row)
         self.assertGreaterEqual(row.rect["height"], 48)
         # Every point across the row (the box, the words, the space after them) is the row.

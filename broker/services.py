@@ -2011,7 +2011,7 @@ def _uninstall(app_id, record, purge, appliances=KEEP, expect=EXPECT_ANY, settle
     result["appliances"] = summary
     return result
 
-# What the hub keeps for an app by its id that a purged uninstall ("Also delete its data") deletes:
+# What the hub keeps for an app by its id that a purged uninstall ("Also delete its data and settings") deletes:
 # its saved settings, its remembered state and its vault secrets. Without purge they stay, for a
 # reinstall. Every other table keyed by app id is either dropped by every uninstall or kept on purpose
 # (audit, history, admin decisions); broker/tests/test_uninstall_purge.py makes a new one pick a side.
