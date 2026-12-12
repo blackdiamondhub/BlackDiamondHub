@@ -27,6 +27,7 @@ from appliances.models import Appliance, Command, Confirmation
 from broker import tickets
 from hub import guest_access
 
+from .base import mint_page, with_vid
 from .test_consumer import ConsumerBase, session_for, set_shares
 from .test_h2_s14 import S14Base, page_client, post
 from .test_seam_e2e import GUEST_LIGHT
@@ -77,10 +78,11 @@ class _CappedOwn(ConsumerBase):
     def page_ticket(self, admin=True, request_id="own", key="heater"):
         self.conn.refresh_from_db()
         sk = self.sk if admin else self.guest_sk
-        return tickets.mint_page(app_id=self.conn.app_id, install_pk=self.conn.pk, generation=self.conn.generation,
-                                 session_key=sk, user_id=self.admin.pk if admin else None,
-                                 principal_class="admin" if admin else "guest", key=key, control="mode",
-                                 value="eco", request_id=request_id)
+        # With the session's vid, as the hub's ticket view mints it (M8 vid gate).
+        return mint_page(app_id=self.conn.app_id, install_pk=self.conn.pk, generation=self.conn.generation,
+                         session_key=sk, user_id=self.admin.pk if admin else None,
+                         principal_class="admin" if admin else "guest", key=key, control="mode",
+                         value="eco", request_id=request_id)
 
     def own_command(self, admin=True, request_id="own", key="heater"):
         ticket = self.page_ticket(admin, request_id, key)
@@ -279,8 +281,9 @@ class NonScreenPageTicketTests(S14Base):
                                               "value": True, "request_id": rid})
         if resp.status_code != 200:
             return resp, None
-        res = self.ok("appliances.command", {"key": self.feeder.key, "control": "petkit_light", "value": True,
-                                             "request_id": rid, "ticket": resp.json()["ticket"], "reasons": 2})
+        # The vid is the browser's, as SDK 0.67 sends it from the app's signed identity (M8 vid gate).
+        res = self.ok("appliances.command", with_vid({"key": self.feeder.key, "control": "petkit_light", "value": True,
+                                                      "request_id": rid, "ticket": resp.json()["ticket"], "reasons": 2}))
         return resp, res
 
     def test_negative_control_shared_the_admins_ticket_sends(self):

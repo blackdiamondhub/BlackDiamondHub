@@ -915,9 +915,9 @@ class GuestTests(ConsumerBase):
                                        session_key=self.sk, user_id=self.admin.pk, principal_class="admin",
                                        key="heater", control="mode", value="eco", request_id="own")
             self.assertEqual(self.command(install=conn, ticket=ticket, request_id="own")["state"], ACCEPTED)
-            gticket = tickets.mint_page(app_id=conn.app_id, install_pk=conn.pk, generation=conn.generation,
-                                        session_key=self.gsk, user_id=None, principal_class="guest",
-                                        key="heater", control="mode", value="eco", request_id="own-g")
+            gticket = mint_page(app_id=conn.app_id, install_pk=conn.pk, generation=conn.generation,
+                                session_key=self.gsk, user_id=None, principal_class="guest",
+                                key="heater", control="mode", value="eco", request_id="own-g")
             self.assertEqual(self.command(install=conn, ticket=gticket, request_id="own-g")["reason"], "not_granted")
         self.assertEqual(self.ok("state", {"key": "heater"}, conn)["appliances"][0]["key"], "heater")
 
