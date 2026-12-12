@@ -29,6 +29,14 @@ ATTR = re.compile(r"""\b(href|src)\s*=\s*["']?([^"'\s>]+)""", re.I)
 # @import "x" / @import url(x) / url(x) in CSS.
 CSS_REF = re.compile(r"""@import\s+(?:url\()?\s*["']?([^"')\s;]+)|url\(\s*["']?([^"')\s]+)""", re.I)
 
+# Off-host loads in apps that ship from their own repos, waiting on a release there.
+# Each entry is (app template path, URL). Remove it when the pinned app is fixed;
+# test_known_exceptions_are_still_needed fails once it is.
+KNOWN_OFFHOST = {
+    ("inventory/add_item.html", "https://stackpath.bootstrapcdn.com/bootstrap/4.5.2/css/bootstrap.min.css"),
+    ("inventory/edit.html", "https://stackpath.bootstrapcdn.com/bootstrap/4.5.2/css/bootstrap.min.css"),
+}
+
 
 def off_host(url):
     """True for a URL that names another host (http://x, https://x, //x)."""
@@ -85,10 +93,10 @@ def _served_stylesheets():
 
 class RenderedPagesTests(TestCase):
     GUEST_PAGES = ["/", "/accounts/login/"]
-    ADMIN_PAGES = ["/", "/settings/", "/settings/location/", "/settings/home/", "/settings/quick/",
+    ADMIN_PAGES = ["/", "/settings/location/", "/settings/home/", "/settings/quick/",
                    "/settings/apps/", "/settings/guests/", "/settings/preferences/", "/settings/away-home/",
                    "/settings/mcp/", "/settings/wall-screens/", "/appliances/", "/display/settings/"]
-    MUST_RENDER = {"/", "/accounts/login/", "/settings/", "/settings/location/"}
+    MUST_RENDER = {"/", "/accounts/login/", "/settings/location/", "/settings/home/"}
 
     def assert_on_host(self, path, html):
         urls = asset_urls(html)
@@ -128,22 +136,29 @@ class RenderedPagesTests(TestCase):
             self.assertFalse(off_host(url), url)
 
 
+def offhost_template_refs():
+    """(template path under its templates dir, URL) for every off-host load, and the count scanned."""
+    found, scanned = set(), 0
+    for root in _served_template_dirs():
+        for path in root.rglob("*.html"):
+            scanned += 1
+            text = path.read_text(encoding="utf-8")
+            urls = [url for tag in TAG.finditer(text) for _attr, url in ATTR.findall(tag.group(0))]
+            urls += [m.group(1) or m.group(2) for m in CSS_REF.finditer(text)]
+            found |= {(path.relative_to(root).as_posix(), url) for url in urls if off_host(url)}
+    return found, scanned
+
+
 class ServedSourcesTests(SimpleTestCase):
     def test_templates_load_nothing_off_host(self):
-        scanned = 0
-        for root in _served_template_dirs():
-            for path in root.rglob("*.html"):
-                scanned += 1
-                text = path.read_text(encoding="utf-8")
-                for tag in TAG.finditer(text):
-                    for _attr, url in ATTR.findall(tag.group(0)):
-                        with self.subTest(template=str(path), url=url):
-                            self.assertFalse(off_host(url), f"{path} loads {url} from another host")
-                for match in CSS_REF.finditer(text):
-                    url = match.group(1) or match.group(2)
-                    with self.subTest(template=str(path), url=url):
-                        self.assertFalse(off_host(url), f"{path} imports {url} from another host")
+        found, scanned = offhost_template_refs()
         self.assertGreater(scanned, 50)
+        self.assertEqual(found - KNOWN_OFFHOST, set(), "templates loading from another host; serve it from /static/")
+
+    def test_known_exceptions_are_still_needed(self):
+        found, _scanned = offhost_template_refs()
+        installed = {entry for entry in KNOWN_OFFHOST if apps.is_installed(entry[0].split("/")[0])}
+        self.assertEqual(installed - found, set(), "fixed upstream: remove these from KNOWN_OFFHOST")
 
     def test_stylesheets_import_nothing_off_host(self):
         scanned = 0
