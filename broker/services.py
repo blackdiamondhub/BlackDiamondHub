@@ -1764,7 +1764,8 @@ EXPECT_ANY = object()  # the CLI: computed under the lease, so whatever is there
 
 
 def uninstall(app_id, purge=False, *, appliances=KEEP, expect=EXPECT_ANY, eligible=None):
-    """Remove ``app_id``: its container (and with ``purge`` its data) and its record.
+    """Remove ``app_id``: its container (and with ``purge`` its data: the container's volume and the hub's
+    ``PURGED_APP_DATA`` rows for it) and its record.
 
     The appliances it reads lose their connector (``appliances="keep"``: readings, history and mapping
     stay; a reinstall of the same app from the same publisher connects them again), or with
@@ -2005,16 +2006,31 @@ def _uninstall(app_id, record, purge, appliances=KEEP, expect=EXPECT_ANY, settle
                 progress["maybe"] = True  # it may have acted: the purge request stays
             raise
     if record is not None:
-        finish_local_uninstall(record)
+        finish_local_uninstall(record, purge=purge)
     result = dict(result or {})
     result["appliances"] = summary
     return result
 
-def finish_local_uninstall(record):
+# What the hub keeps for an app by its id that a purged uninstall ("Also delete its data") deletes:
+# its saved settings, its remembered state and its vault secrets. Without purge they stay, for a
+# reinstall. Every other table keyed by app id is either dropped by every uninstall or kept on purpose
+# (audit, history, admin decisions); broker/tests/test_uninstall_purge.py makes a new one pick a side.
+PURGED_APP_DATA = ("hub_settings.AppSetting", "hub_settings.AppState", "hub_settings.AppSecret")
+
+
+def _purge_app_data(app_id):
+    from django.apps import apps
+
+    for label in PURGED_APP_DATA:
+        apps.get_model(label).objects.filter(app_id=app_id).delete()
+
+
+def finish_local_uninstall(record, purge=False):
     """The hub's half of an uninstall, once the app manager confirmed the app is gone (or it never had a
     container): the install's connections end (a Keep for whatever is left), its guest access and
-    credential reservations go, and its row. One transaction. The caller holds the app's lease, the
-    history fence of its bound appliances and ``leases.fence()``."""
+    credential reservations go, and its row; with ``purge`` also its settings, state and secrets
+    (``PURGED_APP_DATA``). One transaction. The caller holds the app's lease, the history fence of its
+    bound appliances and ``leases.fence()``."""
     from appliances import bindings, rules
     from hub import guest_access
 
@@ -2032,6 +2048,8 @@ def finish_local_uninstall(record):
 
         connector_ops.forget_install(record)  # its proposals; its Ignored list stays for a reinstall
         record.delete()  # its credential generations stay issued: a reinstall draws a new one
+        if purge:
+            _purge_app_data(record.app_id)
 
 
 TOKEN_RESENDS = 3
