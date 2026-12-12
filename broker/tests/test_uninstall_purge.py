@@ -247,3 +247,26 @@ class PurgeTests(SupervisorMixin, CatalogTestCase, TestCase):
                 self.assertEqual(resp.json()["error"]["code"], "not_found")
                 self.assertFalse(model.objects.filter(app_id="hello").exists())
                 self.assertEqual(self.counts("other"), self.before_other)
+
+class SettleExactRequestTests(TestCase):
+    def test_a_newer_request_isnt_confirmed_by_the_check_of_an_older_one(self):
+        from datetime import timedelta
+
+        from egress import jobs
+        from egress.models import EgressPurge
+
+        older = timezone.now() - timedelta(minutes=5)
+        newer = older + timedelta(minutes=1)
+        jobs.mark_purge("gone-app", now=older)
+
+        def checked_then_replaced(row):
+            jobs.mark_purge("gone-app", now=newer)  # a new attempt's request while the old one was checked
+            return jobs.GONE
+
+        with patch.object(jobs, "_gone", side_effect=checked_then_replaced):
+            self.assertEqual(jobs.settle_requests(), 0)
+        row = EgressPurge.objects.get(app_id="gone-app")
+        self.assertEqual((row.requested, row.purged_at), (newer, None))
+        with patch.object(jobs, "_gone", return_value=jobs.GONE):
+            self.assertEqual(jobs.settle_requests(), 1)  # checked as it is now: confirmed
+        self.assertIsNotNone(EgressPurge.objects.get(app_id="gone-app").purged_at)

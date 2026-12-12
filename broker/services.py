@@ -1797,11 +1797,8 @@ def uninstall(app_id, purge=False, *, appliances=KEEP, expect=EXPECT_ANY, eligib
     from appliances import bindings
 
     with leases.held(app_id, "uninstall"):
-        if purge:
-            _owe_report_purge(app_id)
-        else:
-            _drop_purge_choice(app_id)  # an earlier attempt's purge never carries over to this one
         progress = {"removed": False, "maybe": False}
+        marked = False  # this attempt's purge choice recorded (a refused attempt leaves an earlier one)
         try:
             settled = None
             first = AppInstall.objects.filter(app_id=app_id).first()
@@ -1812,6 +1809,13 @@ def uninstall(app_id, purge=False, *, appliances=KEEP, expect=EXPECT_ANY, eligib
                 record = AppInstall.objects.filter(app_id=app_id).first()  # read under the lease
                 if eligible is not None:
                     eligible(record)
+                if record is not None:
+                    _check_snapshot(app_id, record, expect)  # refused here: nothing changed yet
+                if purge:
+                    _owe_report_purge(app_id)
+                else:
+                    _drop_purge_choice(app_id)  # an earlier attempt's purge never carries over to this one
+                marked = True
                 if record is not None:
                     # Committed before anything is deleted: a failure later leaves exactly these appliances
                     # with no connector (and those to remove prepared: fenced, but nothing is deleted until
@@ -1843,7 +1847,7 @@ def uninstall(app_id, purge=False, *, appliances=KEEP, expect=EXPECT_ANY, eligib
                 removed, pending = remove.finish_pending(pks=marked, force=True)
                 result["appliances"]["removed"], result["appliances"]["still_removing"] = removed, pending
         except BaseException:
-            if purge and not progress["removed"] and not progress["maybe"]:
+            if purge and marked and not progress["removed"] and not progress["maybe"]:
                 _withdraw_report_purge(app_id)
             raise
         if purge:
@@ -1940,6 +1944,20 @@ def _settle_prepared(app_id, pks, exc):
     return KEPT
 
 
+def _check_token(app_id, expect, token):
+    if expect is not EXPECT_ANY and (not expect or expect != token):
+        raise UninstallStale(f"{app_id}: its appliances changed since the page was shown")
+
+
+def _check_snapshot(app_id, record, expect):
+    """The form's token against the appliances ``record`` reads now, before the attempt changes anything
+    (checked again, locked, by :func:`_settle_appliances`)."""
+    from appliances import bindings
+
+    if expect is not EXPECT_ANY:
+        _check_token(app_id, expect, bindings.uninstall_snapshot(record)[1])
+
+
 def _settle_appliances(app_id, record, appliances, expect):
     """Before anything is deleted: check the form's token against the appliances ``record`` reads now,
     and persist what happens to exactly those (Remove: marked for removal, connector ended; Keep:
@@ -1961,8 +1979,7 @@ def _settle_appliances(app_id, record, appliances, expect):
         list(bindings.Binding.objects.select_for_update().filter(appliance_id__in=ids, until__isnull=True)
              .order_by("pk").values_list("pk", flat=True))
         rows, token = bindings.uninstall_snapshot(record)
-        if expect is not EXPECT_ANY and (not expect or expect != token):
-            raise UninstallStale(f"{app_id}: its appliances changed since the page was shown")
+        _check_token(app_id, expect, token)
         if appliances == REMOVE:
             for pk, key, _name in sorted(rows):
                 a = Appliance.objects.get(pk=pk)

@@ -756,6 +756,28 @@ class UninstallOutcomeTests(TransactionTestCase):
         self.assertEqual(self.hub_data(), [0, 0, 0])
         self.assertIsNotNone(EgressPurge.objects.get(app_id="econet").purged_at)
 
+    def test_a_refused_attempt_leaves_an_earlier_purge_owed(self):
+        from broker.models import AppLease
+
+        self.seed_hub_data()
+        self.delete_effects = [self.sup.SupervisorNoReply("timeout")]
+        with self.assertRaises((services.UninstallFailed, self.sup.SupervisorError)):
+            services.uninstall("econet", purge=True, appliances=services.KEEP)
+        AppLease.objects.all().delete()
+
+        def refuse(record):
+            raise services.ServiceError("not now")
+
+        for why in ({"expect": "stale"}, {"eligible": refuse}):
+            for purge in (False, True):
+                with self.subTest(why=sorted(why), purge=purge):
+                    with self.assertRaises(services.ServiceError):
+                        services.uninstall("econet", purge=purge, appliances=services.KEEP, **why)
+        self.get_effects = [self.sup.NotFound("gone", 404, GONE_BODY)] * 2
+        self.report_tick()  # the first attempt's purge, still owed, completes
+        self.assertFalse(AppInstall.objects.exists())
+        self.assertEqual(self.hub_data(), [0, 0, 0])
+
     def test_a_deferred_purge_with_keep_finishes_when_the_app_is_gone(self):
         self.deferred_purge(services.KEEP)
         self.assertTrue(Appliance.objects.filter(pk=self.heater.pk).exists())

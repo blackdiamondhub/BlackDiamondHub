@@ -1,4 +1,5 @@
 import json
+from contextlib import contextmanager
 from functools import lru_cache
 from importlib.metadata import packages_distributions, version
 from zoneinfo import available_timezones
@@ -513,12 +514,35 @@ def _secret_keys(spec):
     return {s.key for s in spec.settings if _is_secret(spec, s)}
 
 
+def _install_pk(app_id):
+    from broker.models import AppInstall
+
+    return AppInstall.objects.filter(app_id=app_id).values_list("pk", flat=True).first()
+
+
+@contextmanager
+def _still_installed(app_id, install_pk):
+    """The page's writes, in one transaction holding the install row it was opened for (the row lock an
+    uninstall takes first): refused once that install is gone, so a save can't put an app's settings or
+    secrets back after a purged uninstall (or onto a reinstall it wasn't for)."""
+    from django.db import transaction
+
+    from broker.models import AppInstall
+
+    with transaction.atomic():
+        if install_pk is not None and not list(
+                AppInstall.objects.select_for_update().filter(pk=install_pk).values_list("pk", flat=True)):
+            raise Http404(f"{app_id} isn't installed")
+        yield
+
+
 @staff_page
 @sensitive_post_parameters()
 @sensitive_variables("values", "raw")
 def app_settings(request, app_id):
     if _custom_url(app_id):
         return redirect(_custom_url(app_id))
+    install_pk = _install_pk(app_id)  # the install this page is for (None: an app the hub runs itself)
     spec = _spec(app_id)
     saved = store.saved(spec.id)
     from .guests_views import card as guest_card, save_app_switch
@@ -528,13 +552,15 @@ def app_settings(request, app_id):
     if request.method == "POST":
         reset = request.POST.get("_use_default")
         if reset:
-            AppSetting.objects.filter(app_id=spec.id, key=reset).delete()
+            with _still_installed(spec.id, install_pk):
+                AppSetting.objects.filter(app_id=spec.id, key=reset).delete()
             return redirect(f"{request.path}?saved=1")
         clear = request.POST.get("clear_secret")
         if clear:
             if clear in _secret_keys(spec):
-                vault.delete_secret(spec.id, clear)
-                AppSetting.objects.filter(app_id=spec.id, key=clear).delete()
+                with _still_installed(spec.id, install_pk):
+                    vault.delete_secret(spec.id, clear)
+                    AppSetting.objects.filter(app_id=spec.id, key=clear).delete()
             return redirect(f"{request.path}?saved=1")
         values, errors, raw = {}, {}, {}
         store_ok = None
@@ -570,7 +596,8 @@ def app_settings(request, app_id):
             except ValueError as exc:
                 errors[setting.key] = str(exc)
         if not errors:
-            _save(request, spec, saved, values)
+            with _still_installed(spec.id, install_pk):
+                _save(request, spec, saved, values)
             if guests is not None and guests["eligible"]:
                 # The GUESTS card's switch saves with the rest of the page.
                 save_app_switch(request, spec.id)
