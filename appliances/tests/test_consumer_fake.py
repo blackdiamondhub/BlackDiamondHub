@@ -14,6 +14,7 @@ from appliances.models import Command
 from broker import events_bridge, services, tickets
 from broker.tests.base import auth, reset_broker
 
+from .base import mint_page, with_vid
 from .test_consumer import CONTROL, consumer_install
 from .test_control_fake import FakeBoardRig, until
 
@@ -34,6 +35,7 @@ class ConsumerFakeBoardTests(FakeBoardRig):
 
     def op(self, name, payload):
         self.app.refresh_from_db()
+        payload = with_vid(payload) if name == "command" else payload
         resp = Client().post(f"/_broker/rpc/appliances.{name}", json.dumps(payload),
                              content_type="application/json", SERVER_PORT="8099", HTTP_AUTHORIZATION=auth(self.app))
         self.assertEqual(resp.status_code, 200, resp.content)
@@ -41,7 +43,7 @@ class ConsumerFakeBoardTests(FakeBoardRig):
 
     def command(self, value="eco", request_id="r1"):
         self.app.refresh_from_db()
-        ticket = tickets.mint_page(app_id="dash", install_pk=self.app.pk, generation=self.app.generation,
+        ticket = mint_page(app_id="dash", install_pk=self.app.pk, generation=self.app.generation,
                                    session_key=self.sk, user_id=self.admin.pk, principal_class="admin",
                                    key=self.heater.key, control="mode", value=value, request_id=request_id)
         return self.op("command", {"key": self.heater.key, "control": "mode", "value": value,

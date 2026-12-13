@@ -23,7 +23,7 @@ from broker.tests.base import auth, make_install, manifest, reset_broker
 from hub import guest_access
 from hub_settings.models import GuestShares
 
-from .base import TYPE
+from .base import TYPE, mint_page, with_vid
 from .test_consumer import CONTROL, consumer_install, guest_mode, rotate
 from .test_control import IMAGE
 from .test_control_races import WAIT, RaceBase, in_thread, joined
@@ -83,7 +83,7 @@ class ConsumerRaceBase(RaceBase):
 
     def mint(self, value="eco", request_id="r1", sk=None, uid="admin", cls="admin"):
         self.app.refresh_from_db()
-        return tickets.mint_page(app_id="dash", install_pk=self.app.pk, generation=self.app.generation,
+        return mint_page(app_id="dash", install_pk=self.app.pk, generation=self.app.generation,
                                  session_key=sk or self.sk, user_id=self.admin.pk if uid == "admin" else uid,
                                  principal_class=cls, key="heater", control="mode", value=value,
                                  request_id=request_id)
@@ -91,8 +91,9 @@ class ConsumerRaceBase(RaceBase):
     def command(self, ticket=None, value="eco", request_id="r1"):
         self.app.refresh_from_db()
         resp = Client().post("/_broker/rpc/appliances.command",
-                             json.dumps({"key": "heater", "control": "mode", "value": value,
-                                         "request_id": request_id, "ticket": ticket or self.mint(value, request_id)}),
+                             json.dumps(with_vid({"key": "heater", "control": "mode", "value": value,
+                                                  "request_id": request_id,
+                                                  "ticket": ticket or self.mint(value, request_id)})),
                              content_type="application/json", SERVER_PORT="8099", HTTP_AUTHORIZATION=auth(self.app))
         assert resp.status_code == 200, resp.content
         return resp.json()["result"]
@@ -312,12 +313,12 @@ class GrantRaceTests(ConsumerRaceBase):
     def test_own_binding_lost_between_the_claim_and_txn_b(self):
         conn = self.install
         conn.refresh_from_db()
-        ticket = tickets.mint_page(app_id=conn.app_id, install_pk=conn.pk, generation=conn.generation,
+        ticket = mint_page(app_id=conn.app_id, install_pk=conn.pk, generation=conn.generation,
                                    session_key=self.sk, user_id=self.admin.pk, principal_class="admin",
                                    key="heater", control="mode", value="eco", request_id="own")
         resp = Client().post("/_broker/rpc/appliances.command",
-                             json.dumps({"key": "heater", "control": "mode", "value": "eco", "request_id": "own",
-                                         "ticket": ticket}),
+                             json.dumps(with_vid({"key": "heater", "control": "mode", "value": "eco",
+                                                  "request_id": "own", "ticket": ticket})),
                              content_type="application/json", SERVER_PORT="8099", HTTP_AUTHORIZATION=auth(conn))
         res = resp.json()["result"]
         self.assertEqual(res["state"], ACCEPTED, res)

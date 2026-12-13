@@ -462,6 +462,14 @@ class _Gate:
             raise ConsumerGone()
         self.caller = _caller_ok(row, self.install.auth[0])
 
+    def credential(self, appliance, now):
+        """M8 §2.3.1 step 1, before the request id is looked up: the ticket was verified with the vid of
+        its session (``command``), or this is its reason."""
+        return self.why
+
+    def caller_id(self):
+        return pipeline.caller_digest(self.claim.uid, self.claim.cls, self.claim.vid)
+
     def check(self, appliance, value, now):
         """After the replay lookup and the epoch share: the ticket and its principal, the caller, the grant,
         the spend. A reason returned is refused and not recorded."""
@@ -557,9 +565,12 @@ def command(install, payload):
         why = "needs_ticket"
     else:
         try:
+            # M8 (plan §2.1, H1): a page ticket stands only with the vid of the session it was minted for, from
+            # the request's signed identity (SDK 0.67 sends it). A missing or other vid is bad_ticket, never a pass.
+            vid = payload.get("vid")
             claim = tickets.verify(ticket, app_id=install.app_id, install_pk=install.pk, generation=gen, key=key,
                                    control=control, value=_normalised(appliance, control, value),
-                                   request_id=request_id)
+                                   request_id=request_id, vid=vid if isinstance(vid, str) else "")
         except tickets.BadTicket:
             why = "bad_ticket"
     now = timezone.now()

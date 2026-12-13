@@ -121,3 +121,28 @@ def supervisor_runs_admitted(test, spec=SPEC, answer_mapping=True):
     asked = patcher.start()
     test.addCleanup(patcher.stop)
     return asked
+
+def mint_page(**kw):
+    """`broker.tickets.mint_page` as the hub's ticket view mints it: with the session's `vid` (M8 H1)."""
+    from broker import tickets, visitor
+
+    kw.setdefault("vid", visitor.vid(kw["session_key"]))
+    return tickets.mint_page(**kw)
+
+
+def vid_of(ticket):
+    """The `vid` a page ticket was minted for, as the app's signed identity would carry it ("" if unreadable)."""
+    from broker import tickets
+
+    try:
+        body, _ = tickets._open(ticket, tickets.PAGE, None)
+    except tickets.BadTicket:
+        return ""
+    return body.get("vid") or ""
+
+
+def with_vid(payload):
+    """`payload` plus the `vid` of its ticket (SDK 0.67 sends it), unless it already says one."""
+    if isinstance(payload.get("ticket"), str) and "vid" not in payload:
+        return {**payload, "vid": vid_of(payload["ticket"])}
+    return payload

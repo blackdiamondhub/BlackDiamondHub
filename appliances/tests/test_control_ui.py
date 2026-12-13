@@ -497,6 +497,21 @@ class ResultWordsTests(UIBase):
         self.assertEqual(sorted(set(results.REASON_WORDS) - set(ap.REASONS)), [],
                          "hub words for reasons the SDK no longer has")
 
+    def test_a_paused_refusal_is_not_sent_with_the_guest_line(self):
+        """P1 / §11 UX: the wire reason ``paused`` (reason set 2) renders red "Not sent" + the guest-safe line,
+        with or without the appliance, for an admin as for a guest; never the hub, maintenance or rollback."""
+        from appliances.control import results
+
+        self.assertEqual(results.REASON_WORDS["paused"], results.PAUSED_GUEST)
+        self.assertEqual(results.reason_line("paused", "water heater"), results.PAUSED_GUEST)
+        for appliance in (self.heater, None):
+            for guest in (False, True):
+                with self.subTest(appliance=bool(appliance), guest=guest):
+                    got = results.to_dict(self.cmd("refused", "paused"), appliance, device="water heater",
+                                          guest=guest)
+                    self.assertEqual((got["icon"], got["words"], got["tone"], got["detail"]),
+                                     ("x", "Not sent", "bad", results.PAUSED_GUEST))
+
     def test_every_reason_line_shown_is_the_hubs(self):
         """No rendered detail is the SDK's generic line for its reason (where the hub's differs)."""
         from bdh_sdk import appliances as ap
