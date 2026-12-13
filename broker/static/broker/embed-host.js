@@ -3,6 +3,9 @@
  * Messages are only taken from the app's frame on the app's origin, and only
  * as {bdh: 1, type, ...}: title, resize, activity, navigate, toast, theme, open-overlay,
  * telemetry, alert, bdh.ticket.
+ *
+ * The hub tells the app, on the app's origin only:
+ *   screensaver  {on}  the hub's screensaver came up (true) or went away (false)
  */
 (function () {
     'use strict';
@@ -307,6 +310,12 @@
         timer = setTimeout(cancel, Math.max(5, (typeof j.expires_in === 'number' ? j.expires_in : 60) - 2) * 1000);
         hold.focus();
     }
+
+    // The screensaver (display/static/display/saver.js) came up or went away: tell the app.
+    document.addEventListener('bdh:screensaver', function (e) {
+        var win = frame.contentWindow;
+        if (win && appOrigin) win.postMessage({bdh: 1, type: 'screensaver', on: !!(e.detail && e.detail.on)}, appOrigin);
+    });
 
     window.addEventListener('message', function (e) {
         if (e.origin !== appOrigin || e.source !== frame.contentWindow) return;

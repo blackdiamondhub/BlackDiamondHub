@@ -568,14 +568,23 @@
         timers.push(setInterval(tick, 10 * 1000), setInterval(drift, 120 * 1000), setInterval(load, 5 * 60 * 1000),
             setInterval(sleepAtNight, 30 * 1000));
         requestAnimationFrame(() => { if (timers.length) root.classList.add('on'); });
+        announce(true);
+    }
+
+    // The saver came up or went away. broker/embed-host.js passes it on to the app in the page's
+    // frame as {bdh: 1, type: 'screensaver', on}.
+    function announce(on) {
+        document.dispatchEvent(new CustomEvent('bdh:screensaver', {detail: {on}}));
     }
 
     function hide(swallow = true) {
         preparing = 0;
         askedSleep = false;
         if (!root) return;
+        const wasUp = timers.length > 0;
         timers.forEach(clearInterval);
         timers = [];
+        if (wasUp) announce(false);
         root.classList.remove('on');
         root.style.pointerEvents = 'none';
         if (swallow) swallowNextClick();
