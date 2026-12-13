@@ -1,15 +1,17 @@
 // Runs broker/static/broker/embed-host.js against a stub DOM and replays
 // postMessage events at it (see test_security_boundary.py).
 //
-//   node embed_host_harness.js <embed-host.js> <bare 0|1>  < messages.json
+//   node embed_host_harness.js <embed-host.js> <bare 0|1> [noframe]  < messages.json
 //
-// messages.json is a list of {origin, source: "frame"|"other", data}; prints a
-// list with what each one did: {nav, title, style, appended, events, posted, error}.
+// messages.json is a list of {origin, source: "frame"|"other", data}, or {saver: true|false}
+// for the screensaver coming up or going away (saver.js's bdh:screensaver event); prints a
+// list with what each one did: {nav, title, style, appended, events, posted, toFrame, error}.
+// "noframe" runs it on a page without the app frame.
 'use strict';
 const fs = require('fs');
 const vm = require('vm');
 
-const [script, bare] = process.argv.slice(2);
+const [script, bare, noframe] = process.argv.slice(2);
 const HUB = 'http://hub.local:8000';
 let log;
 
@@ -23,14 +25,17 @@ function element(tag) {
 }
 
 const frame = Object.assign(element('iframe'), {
-    contentWindow: {name: 'app frame'},
+    contentWindow: {name: 'app frame', postMessage(data, origin) { log.toFrame.push({data, origin}); }},
     closest() { return null; },
     getBoundingClientRect() { return {top: 0}; },
 });
 frame.dataset = {appOrigin: 'http://hub.local:9100', bare, navUrl: '/apps/_nav/', appId: 'cams'};
 const title = element('span');
-const ids = {'bdh-app-frame': frame, 'bdh-app-title': title};
+const ids = {'bdh-app-title': title};
+if (noframe !== 'noframe') ids['bdh-app-frame'] = frame;
+const docListeners = {};
 const document = {
+    addEventListener(type, fn) { (docListeners[type] = docListeners[type] || []).push(fn); },
     head: element('head'), body: element('body'),
     getElementById(id) { return ids[id] || null; },
     createElement(tag) {
@@ -61,13 +66,17 @@ vm.runInNewContext(fs.readFileSync(script, 'utf8'), {
 
 const out = [];
 for (const msg of JSON.parse(fs.readFileSync(0, 'utf8'))) {
-    log = {nav: [], events: [], appended: [], posted: []};
+    log = {nav: [], events: [], appended: [], posted: [], toFrame: []};
     title.textContent = '';
     const before = ids['bdh-app-bg'] ? ids['bdh-app-bg'].textContent : '';
     let error = null;
     try {
-        for (const fn of listeners.message || []) {
-            fn({origin: msg.origin, source: msg.source === 'frame' ? frame.contentWindow : {}, data: msg.data});
+        if ('saver' in msg) {
+            for (const fn of docListeners['bdh:screensaver'] || []) fn({type: 'bdh:screensaver', detail: {on: msg.saver}});
+        } else {
+            for (const fn of listeners.message || []) {
+                fn({origin: msg.origin, source: msg.source === 'frame' ? frame.contentWindow : {}, data: msg.data});
+            }
         }
     } catch (err) {
         error = String(err);
@@ -75,7 +84,8 @@ for (const msg of JSON.parse(fs.readFileSync(0, 'utf8'))) {
     const style = ids['bdh-app-bg'] ? ids['bdh-app-bg'].textContent : '';
     out.push({
         nav: log.nav, title: title.textContent, style: style === before ? '' : style,
-        appended: log.appended.map((el) => el.tagName), events: log.events, posted: log.posted, error,
+        appended: log.appended.map((el) => el.tagName), events: log.events, posted: log.posted,
+        toFrame: log.toFrame, error,
     });
 }
 process.stdout.write(JSON.stringify(out));

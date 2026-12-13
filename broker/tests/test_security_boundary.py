@@ -83,8 +83,9 @@ class FrameTests(TestCase):
         self.assertTrue(response.cookies[settings.SESSION_COOKIE_NAME]["httponly"])
 
 
-def frame_messages(messages, bare="0"):
-    out = subprocess.run(["node", str(HARNESS), str(EMBED_HOST), bare], input=json.dumps(messages),
+def frame_messages(messages, bare="0", noframe=False):
+    args = ["node", str(HARNESS), str(EMBED_HOST), bare] + (["noframe"] if noframe else [])
+    out = subprocess.run(args, input=json.dumps(messages),
                          capture_output=True, text=True, timeout=30, check=True)
     return json.loads(out.stdout)
 
@@ -93,7 +94,8 @@ def msg(data, origin=APP_ORIGIN, source="frame"):
     return {"origin": origin, "source": source, "data": data}
 
 
-NOTHING = {"nav": [], "title": "", "style": "", "appended": [], "events": [], "posted": [], "error": None}
+NOTHING = {"nav": [], "title": "", "style": "", "appended": [], "events": [], "posted": [], "toFrame": [],
+           "error": None}
 
 
 class PostMessageTests(TestCase):
@@ -176,3 +178,13 @@ class PostMessageTests(TestCase):
         self.assertEqual(results[3:], [NOTHING] * 4)
         # A normal app page (not in the alert overlay) can't touch alerts.
         self.assertEqual(frame_messages(cmds[:1]), [NOTHING])
+
+    def test_screensaver_is_told_to_the_app_frame_on_its_origin_only(self):
+        results = frame_messages([{"saver": True}, {"saver": False}])
+        self.assertEqual([r["toFrame"] for r in results],
+                         [[{"data": {"bdh": 1, "type": "screensaver", "on": on}, "origin": APP_ORIGIN}]
+                          for on in (True, False)])
+        self.assertEqual([dict(r, toFrame=[]) for r in results], [NOTHING] * 2)  # nothing else happens
+
+    def test_screensaver_without_an_app_frame_posts_nothing(self):
+        self.assertEqual(frame_messages([{"saver": True}, {"saver": False}], noframe=True), [NOTHING] * 2)
