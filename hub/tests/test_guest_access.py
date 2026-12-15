@@ -285,7 +285,8 @@ class SleepingSupervisor:
     """A supervisor for :class:`WakeIdleTests`: each app's view (``image``, ``desired``, ``running``); a
     conditional start (``if_desired``) only starts an app whose desired state matches, as the real one."""
 
-    def __init__(self, test, **apps):
+    def __init__(self, test, transport=True, **apps):
+        # Per app also ``on_fetch(app)`` (runs as the app answers a manifest fetch) and ``manifest``.
         self.apps = {a: {"image": "img-b", "desired": "idle", "running": False, **v} for a, v in apps.items()}
         self.starts = []
         for name, fake in (("enabled", lambda: True), ("list_apps", self.list_apps), ("get_app", self.get_app),
@@ -293,7 +294,8 @@ class SleepingSupervisor:
             patcher = mock.patch.object(supervisor, name, side_effect=fake)
             patcher.start()
             test.addCleanup(patcher.stop)
-        for target, name, fake in ((remote, "send_signed", self.send), (remote, "verify_later", lambda app_id: None)):
+        fakes = [(remote, "verify_later", lambda app_id: None)] + ([(remote, "send_signed", self.send)] if transport else [])
+        for target, name, fake in fakes:
             patcher = mock.patch.object(target, name, side_effect=fake)
             patcher.start()
             test.addCleanup(patcher.stop)
@@ -317,9 +319,12 @@ class SleepingSupervisor:
     def send(self, install, send):
         import requests
 
-        if not self.apps[install.app_id]["running"]:
+        a = self.apps[install.app_id]
+        if not a["running"]:
             raise requests.ConnectionError("no answer")
-        return Response(manifest(id=install.app_id))
+        if a.get("on_fetch"):
+            a["on_fetch"](a)
+        return Response(a.get("manifest") or manifest(id=install.app_id))
 
 
 @override_settings(**SUPERVISOR)
@@ -366,9 +371,10 @@ class WakeIdleTests(GuestTestCase):
         self.assertTrue(remote.dispatchable(install), "its shortcuts, status and settings are back")
         self.assertEqual(guest_access.needs_verify(), [])
         self.admitted.assert_called_once()
-        entry = AuditEntry.objects.filter(op="app.wake").get()
-        self.assertEqual((entry.app_id, entry.allowed), ("announcements", True))
-        self.assertIn("actor=hub", entry.detail)
+        # The hub's start and the check, audited apart.
+        self.assertEqual([(e.op, e.app_id, e.allowed) for e in AuditEntry.objects.order_by("id")],
+                         [("app.wake", "announcements", True), ("app.verify", "announcements", True)])
+        self.assertTrue(all(e.detail.startswith("actor=hub") for e in AuditEntry.objects.all()))
 
     def test_never_starts_an_app_an_admin_stopped_an_always_app_or_one_not_waiting(self):
         self.asleep("stopped_by_admin")
@@ -392,12 +398,14 @@ class WakeIdleTests(GuestTestCase):
 
         supervisor.start.side_effect = stopped_meanwhile
         out = self.run_pass("--wake-idle")
-        self.assertIn("not verified yet", out)
+        self.assertIn("not started", out)
         self.assertFalse(sup.apps["announcements"]["running"])
+        self.assertEqual(len(sup.starts), 1)
         install.refresh_from_db()
         self.assertEqual(install.manifest_image, "img-a")
         self.admitted.assert_not_called()
         self.assertFalse(AuditEntry.objects.get(op="app.wake").allowed)
+        self.assertFalse(AuditEntry.objects.filter(op="app.verify").exists(), "nothing was checked")
 
     def test_one_app_per_pass_and_one_that_wont_start_doesnt_keep_the_others_waiting(self):
         from broker.management.commands import guest_verify
@@ -456,6 +464,139 @@ class WakeIdleTests(GuestTestCase):
             self.run_pass("--wake-idle")
         self.assertEqual(sup.starts, [("b_quick", "idle")])
         self.assertEqual(guest_access.needs_verify(), ["a_none"])
+    def snapshot(self, install):
+        install.refresh_from_db()
+        return (install.manifest, install.manifest_image, install.granted_permissions, install.manifest_fetched_at)
+
+    def test_a_start_the_supervisor_made_is_never_repeated_by_the_transport(self):
+        # Reviewer item 2: one conditional start; the check doesn't wake. The start "succeeds" but the
+        # app isn't up yet: before, the transport's connection-error retry sent a second start.
+        from broker.models import AuditEntry
+
+        install = self.asleep()
+        sup = SleepingSupervisor(self, announcements={})
+        before = self.snapshot(install)
+
+        def started_but_not_up(app_id, **kw):
+            sup.starts.append((app_id, kw.get("if_desired")))
+            return {"app_id": app_id, "running": True, "healthy": True}
+
+        supervisor.start.side_effect = started_but_not_up
+        self.run_pass("--wake-idle")
+        self.assertEqual(sup.starts, [("announcements", "idle")])
+        self.assertEqual(self.snapshot(install), before)
+        self.admitted.assert_not_called()
+        self.assertEqual([(e.op, e.allowed) for e in AuditEntry.objects.order_by("id")],
+                         [("app.wake", True), ("app.verify", False)])
+
+    def test_an_app_someone_opened_meanwhile_is_checked_without_a_hub_wake(self):
+        from broker.models import AuditEntry
+
+        install = self.asleep()
+        sup = SleepingSupervisor(self, announcements={})
+        real, asked = sup.get_app, []
+
+        def opened_meanwhile(app_id, **kw):
+            asked.append(app_id)
+            if len(asked) == 3:  # after the plain check found it stopped (its image, then _ready)
+                sup.apps[app_id]["running"] = True  # an admin opened it: the page started it
+            return real(app_id, **kw)
+
+        supervisor.get_app.side_effect = opened_meanwhile
+        self.run_pass("--wake-idle")
+        self.assertEqual(sup.starts, [], "already running: no start")
+        install.refresh_from_db()
+        self.assertEqual(install.manifest_image, "img-b")
+        self.admitted.assert_called_once()
+        self.assertFalse(AuditEntry.objects.filter(op="app.wake").exists(), "no hub wake to record")
+        self.assertTrue(AuditEntry.objects.get(op="app.verify").allowed)
+
+    def test_a_build_that_changes_during_the_check_is_not_verified(self):
+        # Reviewer item 3b: the start succeeds, the image changes while the manifest is fetched.
+        from broker.models import AuditEntry
+
+        install = self.asleep()
+        sup = SleepingSupervisor(self, announcements={
+            "on_fetch": lambda a: a.update(image="img-c"),
+            "manifest": manifest(id="announcements", name="Other build", permissions=["alerts", "speakers"])})
+        before = self.snapshot(install)
+        self.run_pass("--wake-idle")
+        self.assertEqual(len(sup.starts), 1)
+        self.assertEqual(self.snapshot(install), before)  # the old manifest and grants stand
+        self.assertFalse(remote.dispatchable(install), "still held")
+        self.assertEqual(guest_access.needs_verify(), ["announcements"])
+        self.admitted.assert_not_called()
+        self.assertEqual([(e.op, e.allowed) for e in AuditEntry.objects.order_by("id")],
+                         [("app.wake", True), ("app.verify", False)])
+
+    def failing_home_app_and_a_plain_one(self, failure):
+        from broker.management.commands import guest_verify
+
+        self.asleep("a_home")  # tiles, status and quick actions
+        guest_app("b_plain", manifest_image="img-a", lifecycle="on_demand",
+                  manifest=manifest(id="b_plain", tiles=[], hooks=["run_action"]))
+        apps = {"a_home": {}, "b_plain": {}}
+        if failure == "verify":
+            apps["a_home"]["on_fetch"] = lambda a: a.update(image=a["image"] + "x")  # never the same build twice
+        sup = SleepingSupervisor(self, **apps)
+        if failure == "start":
+            real = sup.start
+
+            def broken(app_id, **kw):
+                if app_id == "a_home":
+                    sup.starts.append((app_id, kw.get("if_desired")))
+                    return {"app_id": app_id, "running": False, "healthy": False}
+                return real(app_id, **kw)
+
+            supervisor.start.side_effect = broken
+        for n in range(2):
+            with mock.patch.object(guest_verify.time, "time", return_value=n * guest_verify.PASS_EVERY + 1):
+                self.run_pass("--wake-idle")
+        self.assertEqual([app_id for app_id, _ in sup.starts], ["a_home", "b_plain"])
+        self.assertEqual(guest_access.needs_verify(), ["a_home"])
+
+    def test_a_home_app_that_wont_start_doesnt_starve_the_rest(self):
+        self.failing_home_app_and_a_plain_one("start")
+
+    def test_a_home_app_that_fails_its_check_doesnt_starve_the_rest(self):
+        self.failing_home_app_and_a_plain_one("verify")
+
+    @override_settings(HUB_PLUGINS=())
+    def test_the_quick_action_is_off_home_while_held_and_back_after_the_pass(self):
+        # Reviewer item 3a, end to end through the transport: home_data before and after the command.
+        import requests
+        from django.core.cache import cache
+
+        from broker.tests.test_remote import SHORTCUTS, FakeApp
+        from hub import status
+        from hub.modes import plugins
+
+        cache.clear()
+        self.addCleanup(cache.clear)
+        install = self.asleep()
+        sup = SleepingSupervisor(self, transport=False, announcements={})
+        app = FakeApp(install, {"manifest": manifest(id="announcements"), "shortcuts": SHORTCUTS})
+
+        def transport(*args, **kwargs):
+            if not sup.apps["announcements"]["running"]:
+                raise requests.ConnectionError("no answer")
+            return app(*args, **kwargs)
+
+        patcher = mock.patch("broker.remote.requests.request", side_effect=transport)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        def quick_actions():
+            return [(s["plugin"], s["id"]) for s in status.home_data(ADMIN)["shortcuts"]]
+
+        with self.assertLogs("broker.remote", "INFO") as logs:
+            self.assertEqual(quick_actions(), [])
+            self.assertEqual(quick_actions(), [])
+            plugins()
+        held = [r for r in logs.output if "announcements: held until" in r]
+        self.assertEqual(len(held), 1, "logged once per hold")
+        self.run_pass("--wake-idle")
+        self.assertEqual(quick_actions(), [("announcements", "lights")])
     def test_the_hub_runs_every_periodic_pass_with_wake_idle(self):
         from pathlib import Path
 

@@ -1177,9 +1177,29 @@ def _gate(specs, installs):
     for spec in specs:
         install = installs.get(spec.id)
         if install is not None and not dispatchable(install):
+            _tell_held(spec, install)
             spec = replace(spec, **_HELD)
+        elif install is not None:
+            _held_told.pop(spec.id, None)
         out.append(spec)
     return tuple(out)
+
+
+# App id -> the verified image it was last held from, once that hold is logged.
+_held_told = {}
+
+
+def _tell_held(spec, install):
+    """Log once per hold (an app and the image its manifest was verified for) that it takes the app's
+    quick actions or tile status off the home screen; quiet after that until the app is served again."""
+    if not (spec.shortcuts or spec.status):
+        return
+    image = install.manifest_image or ""
+    if _held_told.get(spec.id) == image:
+        return
+    _held_told[spec.id] = image
+    log.info("%s: held until the build it runs is verified; its quick actions and tile status are off "
+             "the home screen until then", spec.id)
 
 
 _lock = threading.Lock()
@@ -1211,6 +1231,7 @@ def forget_retries():
     """Tests: start every app's retry afresh."""
     with _lock:
         _retries.clear()
+    _held_told.clear()
 
 
 def app_running(app_id):

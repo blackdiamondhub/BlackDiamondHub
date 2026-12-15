@@ -18,14 +18,24 @@ never wakes an app to verify it. ``--wake`` starts every app waiting.
 waiting, and only while the supervisor has it idle (``if_desired="idle"``: an
 admin's stop or a crash backoff stands). Without it an app the supervisor
 rebuilt while it slept stayed held, its home shortcuts gone, until someone
-opened it (bdh-app-announcements#13). Apps whose last accepted manifest puts
-something on the home screen (quick actions, tiles, a tile status) go first,
-then the rest. Within each group the pick rotates from pass to pass, so one
-that won't start doesn't keep the others waiting.
+opened it (bdh-app-announcements#13).
+
+- **The start, then the check.** The hub asks the supervisor for the start
+  itself (one conditional start, never a second one from the transport's
+  retry), then fetches the manifest without waking. An app someone started
+  meanwhile isn't started again. Each is audited on its own: ``app.wake`` for
+  a start the hub sent, ``app.verify`` for the check.
+- **Which app.** Apps whose last accepted manifest puts something on the home
+  screen (quick actions, tiles, a tile status) go first, then the rest; read
+  from the manifest alone, so no app is special. One whose start or check
+  failed in the last :data:`BACKOFF_PASSES` passes goes last, so it can't
+  keep the others waiting. Within a group the pick rotates from pass to pass.
 """
 import time
+from datetime import timedelta
 
 from django.core.management.base import BaseCommand
+from django.utils import timezone
 
 from broker import remote, supervisor
 from broker.models import AppInstall, AuditEntry
@@ -33,8 +43,13 @@ from hub import guest_access
 
 #: How often the hub runs a pass (``docker/entrypoint.sh``): the ``--wake-idle`` rotation steps once per pass.
 PASS_EVERY = 900
+#: An app whose start or check failed goes last for this many passes.
+BACKOFF_PASSES = 4
 
 VERIFIED, STOPPED, FAILED = "verified", "stopped", "failed"
+WAKE, VERIFY = "app.wake", "app.verify"
+#: Starts this command for every audit entry it writes (and the backoff reads).
+AUDIT = "actor=hub; reason=verify_build"
 
 #: Hooks whose results the hub shows on the home screen: quick actions and tile status lines.
 HOME_HOOKS = ("shortcuts", "status")
@@ -46,6 +61,25 @@ def on_home(install):
     m = install.manifest if isinstance(install.manifest, dict) else {}
     hooks = m.get("hooks") or ()
     return bool(m.get("tiles")) or any(h in hooks for h in HOME_HOOKS)
+
+
+def failed_lately(install):
+    """Whether this command's last start or check of ``install`` (within :data:`BACKOFF_PASSES` passes)
+    failed. Read from the audit log: each pass is its own process."""
+    since = timezone.now() - timedelta(seconds=BACKOFF_PASSES * PASS_EVERY)
+    last = (AuditEntry.objects.filter(app_id=install.app_id, op__in=(WAKE, VERIFY), detail__startswith=AUDIT,
+                                      created__gte=since)
+            .order_by("-id").values_list("allowed", flat=True).first())
+    return last is False
+
+
+def pick(idle, now=None):
+    """The one app of ``idle`` this pass starts (see the module docstring)."""
+    fresh = [i for i in idle if not failed_lately(i)]
+    pool = [i for i in fresh if on_home(i)] or fresh or idle
+    turn = int((time.time() if now is None else now) // PASS_EVERY)
+    return pool[turn % len(pool)]
+
 
 class Command(BaseCommand):
     help = "Verify apps' manifests against the images they run."
@@ -68,7 +102,7 @@ class Command(BaseCommand):
             install = AppInstall.objects.filter(app_id=app_id, enabled=True).first()
             if install is None:
                 continue
-            if self._verify(install, wake=wake or app_id in legacy) == STOPPED:
+            if self._verify(install, wake=wake or app_id in legacy)[0] == STOPPED:
                 asleep.append(install)
         if wake_idle and asleep:
             self._wake_one(asleep)
@@ -78,17 +112,17 @@ class Command(BaseCommand):
             self.stdout.write("nothing waiting")
 
     def _verify(self, install, wake):
-        """Fetch ``install``'s manifest: :data:`VERIFIED`, :data:`STOPPED` (found asleep) or :data:`FAILED`."""
+        """Fetch ``install``'s manifest: (:data:`VERIFIED`, :data:`STOPPED` or :data:`FAILED`, why)."""
         try:
             remote.fetch_manifest(install, wake=wake)
         except remote.RemoteError as exc:
             self.stderr.write(f"{install.app_id}: not verified yet: {exc}")
-            return STOPPED if isinstance(exc, remote.Stopped) else FAILED
+            return (STOPPED if isinstance(exc, remote.Stopped) else FAILED), str(exc)
         self.stdout.write(f"{install.app_id}: verified")
-        return VERIFIED
+        return VERIFIED, ""
 
     def _wake_one(self, asleep):
-        """Start one of the ``asleep`` on-demand apps the supervisor has idle, and verify it."""
+        """Start one of the ``asleep`` on-demand apps the supervisor has idle, then verify it."""
         views = guest_access.supervisor_views()
         if not isinstance(views, dict):
             return
@@ -96,13 +130,12 @@ class Command(BaseCommand):
                 and (views.get(i.app_id) or {}).get("desired") == "idle"]
         if not idle:
             return
-        # Apps on the home screen first: their quick actions and tile status are what's missing.
-        pool = [i for i in idle if on_home(i)] or idle
-        install = pool[int(time.time() // PASS_EVERY) % len(pool)]
-        with remote.waking(if_desired="idle"):
-            ok = self._verify(install, wake=True) == VERIFIED
-        AuditEntry.record(install.app_id, "app.wake", ok,
-                          "actor=hub; reason=verify_build; " + ("verified" if ok else "not verified"))
+        install = pick(idle)
+        if not self._start(install):
+            return
+        outcome, why = self._verify(install, wake=False)
+        ok = outcome == VERIFIED
+        AuditEntry.record(install.app_id, VERIFY, ok, f"{AUDIT}; " + ("verified" if ok else f"not verified: {why}"))
         if ok:
             from appliances import bindings
 
@@ -113,3 +146,29 @@ class Command(BaseCommand):
                 bindings.admit_running(install)
             except leases.Busy:
                 pass  # the operation holding the app admits it
+
+    def _start(self, install):
+        """Start ``install`` on the condition it is still idle; True once it runs. Audits a start the hub
+        sent; one already running (someone opened it meanwhile) isn't started or audited as a hub wake."""
+        app_id = install.app_id
+        try:
+            if supervisor.get_app(app_id).get("running") is True:
+                return True
+        except supervisor.SupervisorError as exc:
+            self.stderr.write(f"{app_id}: not started: {exc}")
+            return False
+        try:
+            view = supervisor.start(app_id, wait=True, if_desired="idle")
+        except supervisor.NotSent as exc:
+            self.stderr.write(f"{app_id}: not started: {exc}")
+            return False
+        except supervisor.SupervisorError as exc:
+            # Sent: refused (an admin's stop won, an old supervisor), or its answer was lost.
+            self.stderr.write(f"{app_id}: not started: {exc}")
+            AuditEntry.record(app_id, WAKE, False, f"{AUDIT}; not started: {exc}")
+            return False
+        if view.get("healthy") is False:
+            AuditEntry.record(app_id, WAKE, False, f"{AUDIT}; started, not healthy")
+            return False
+        AuditEntry.record(app_id, WAKE, True, f"{AUDIT}; started")
+        return True
