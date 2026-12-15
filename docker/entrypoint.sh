@@ -73,10 +73,12 @@ if [ -n "${BDH_SUPERVISOR_SOCKET:-}" ]; then
     ( sleep 75; while true; do BDH_PROCESS=autoupdate python manage.py app_autoupdate --nightly || true; sleep 1800; done ) &
     # Apps' manifests are checked against the image they run
     # (hub/guest_access.py): shortly after start (also starting, once, shared
-    # apps never verified), then every 15 minutes for running apps only (a
-    # stopped app is checked when it next starts).
-    ( sleep 90; BDH_PROCESS=guestverify python manage.py guest_verify --wake-legacy || true
-      while sleep 900; do BDH_PROCESS=guestverify python manage.py guest_verify || true; done ) &
+    # apps never verified), then every 15 minutes. Each pass also starts one
+    # stopped on-demand app that is waiting (only if idle, never one an admin
+    # stopped), so an app rebuilt while asleep doesn't stay held, its home
+    # shortcuts hidden, until someone opens it.
+    ( sleep 90; BDH_PROCESS=guestverify python manage.py guest_verify --wake-legacy --wake-idle || true
+      while sleep 900; do BDH_PROCESS=guestverify python manage.py guest_verify --wake-idle || true; done ) &
 fi
 # Announce the hub over mDNS so displays can find it (BDH_MDNS=off to stop).
 ( until python manage.py mdns_advertise; do sleep 30; done ) &

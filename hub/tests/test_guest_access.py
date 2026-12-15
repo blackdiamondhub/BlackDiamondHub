@@ -281,6 +281,155 @@ class VerifiedImageTests(GuestTestCase):
         self.assertEqual(guest_access.needs_verify(), ["opted", "other", "shared"])
 
 
+class SleepingSupervisor:
+    """A supervisor for :class:`WakeIdleTests`: each app's view (``image``, ``desired``, ``running``); a
+    conditional start (``if_desired``) only starts an app whose desired state matches, as the real one."""
+
+    def __init__(self, test, **apps):
+        self.apps = {a: {"image": "img-b", "desired": "idle", "running": False, **v} for a, v in apps.items()}
+        self.starts = []
+        for name, fake in (("enabled", lambda: True), ("list_apps", self.list_apps), ("get_app", self.get_app),
+                           ("start", self.start)):
+            patcher = mock.patch.object(supervisor, name, side_effect=fake)
+            patcher.start()
+            test.addCleanup(patcher.stop)
+        for target, name, fake in ((remote, "send_signed", self.send), (remote, "verify_later", lambda app_id: None)):
+            patcher = mock.patch.object(target, name, side_effect=fake)
+            patcher.start()
+            test.addCleanup(patcher.stop)
+        guest_access.invalidate()
+
+    def get_app(self, app_id, **kw):
+        a = self.apps[app_id]
+        return view(app_id, image=a["image"], desired=a["desired"], running=a["running"])
+
+    def list_apps(self):
+        return [{k: v for k, v in self.get_app(a).items() if k != "running"} for a in self.apps]  # as GET /apps
+
+    def start(self, app_id, wait=True, if_desired=None, **kw):
+        self.starts.append((app_id, if_desired))
+        a = self.apps[app_id]
+        if if_desired is not None and a["desired"] != if_desired:
+            raise supervisor.Conflict(f"{app_id}: desired_changed")
+        a.update(running=True, desired="running")
+        return {"app_id": app_id, "running": True, "healthy": True}
+
+    def send(self, install, send):
+        import requests
+
+        if not self.apps[install.app_id]["running"]:
+            raise requests.ConnectionError("no answer")
+        return Response(manifest(id=install.app_id))
+
+
+@override_settings(**SUPERVISOR)
+class WakeIdleTests(GuestTestCase):
+    """bdh-app-announcements#13: the supervisor rebuilt an on-demand app while it slept (its nightly
+    rebuild), so the hub held it (``remote.dispatchable``) and its home shortcuts vanished until someone
+    opened it. The periodic pass starts one such app, only while the supervisor has it idle, to verify it."""
+
+    def setUp(self):
+        super().setUp()
+        from appliances import bindings
+
+        admit = mock.patch.object(bindings, "admit_running")
+        self.admitted = admit.start()
+        self.addCleanup(admit.stop)
+
+    def asleep(self, app_id="announcements"):
+        return guest_app(app_id, manifest_image="img-a", lifecycle="on_demand")
+
+    def run_pass(self, *flags):
+        import io
+
+        from django.core.management import call_command
+
+        out, err = io.StringIO(), io.StringIO()
+        call_command("guest_verify", *flags, stdout=out, stderr=err)
+        guest_access.invalidate()
+        return out.getvalue() + err.getvalue()
+
+    def test_an_app_rebuilt_while_asleep_comes_back_on_the_next_pass(self):
+        from broker.models import AuditEntry
+
+        install = self.asleep()
+        sup = SleepingSupervisor(self, announcements={})
+        self.assertFalse(remote.dispatchable(install), "rebuilt while asleep: held, shortcuts hidden")
+        # Before the fix nothing woke it: a plain pass leaves it held.
+        self.run_pass()
+        self.assertEqual(sup.starts, [])
+        self.assertEqual(guest_access.needs_verify(), ["announcements"])
+        self.run_pass("--wake-idle")
+        self.assertEqual(sup.starts, [("announcements", "idle")], "a conditional start, never a forced one")
+        install.refresh_from_db()
+        self.assertEqual(install.manifest_image, "img-b")
+        self.assertTrue(remote.dispatchable(install), "its shortcuts, status and settings are back")
+        self.assertEqual(guest_access.needs_verify(), [])
+        self.admitted.assert_called_once()
+        entry = AuditEntry.objects.filter(op="app.wake").get()
+        self.assertEqual((entry.app_id, entry.allowed), ("announcements", True))
+        self.assertIn("actor=hub", entry.detail)
+
+    def test_never_starts_an_app_an_admin_stopped_an_always_app_or_one_not_waiting(self):
+        self.asleep("stopped_by_admin")
+        guest_app("always_on", manifest_image="img-a", lifecycle="always")
+        guest_app("verified", manifest_image="img-b", lifecycle="on_demand")
+        sup = SleepingSupervisor(self, stopped_by_admin={"desired": "stopped"}, always_on={}, verified={})
+        self.run_pass("--wake-idle")
+        self.assertEqual(sup.starts, [])
+        self.assertEqual(guest_access.needs_verify(), ["always_on", "stopped_by_admin"])
+
+    def test_an_admin_stop_racing_the_start_wins(self):
+        from broker.models import AuditEntry
+
+        install = self.asleep()
+        sup = SleepingSupervisor(self, announcements={})
+        real = sup.start
+
+        def stopped_meanwhile(app_id, **kw):
+            sup.apps[app_id]["desired"] = "stopped"  # the admin's stop lands between the list and the start
+            return real(app_id, **kw)
+
+        supervisor.start.side_effect = stopped_meanwhile
+        out = self.run_pass("--wake-idle")
+        self.assertIn("not verified yet", out)
+        self.assertFalse(sup.apps["announcements"]["running"])
+        install.refresh_from_db()
+        self.assertEqual(install.manifest_image, "img-a")
+        self.admitted.assert_not_called()
+        self.assertFalse(AuditEntry.objects.get(op="app.wake").allowed)
+
+    def test_one_app_per_pass_and_one_that_wont_start_doesnt_keep_the_others_waiting(self):
+        from broker.management.commands import guest_verify
+
+        for app_id in ("a_broken", "b_app", "c_app"):
+            self.asleep(app_id)
+        sup = SleepingSupervisor(self, a_broken={}, b_app={}, c_app={})
+        real = sup.start
+
+        def start(app_id, **kw):
+            if app_id == "a_broken":
+                sup.starts.append((app_id, kw.get("if_desired")))
+                return {"app_id": app_id, "running": False, "healthy": False}
+            return real(app_id, **kw)
+
+        supervisor.start.side_effect = start
+        for n in range(4):
+            with mock.patch.object(guest_verify.time, "time", return_value=n * guest_verify.PASS_EVERY + 1):
+                self.run_pass("--wake-idle")
+            self.assertEqual(len(sup.starts), n + 1, "at most one start per pass")
+        self.assertEqual(guest_access.needs_verify(), ["a_broken"])
+        self.assertEqual({app_id for app_id, _ in sup.starts}, {"a_broken", "b_app", "c_app"})
+
+    def test_the_hub_runs_every_periodic_pass_with_wake_idle(self):
+        from pathlib import Path
+
+        script = (Path(__file__).resolve().parents[2] / "docker" / "entrypoint.sh").read_text()
+        passes = [line for line in script.splitlines() if "manage.py guest_verify" in line]
+        self.assertEqual(len(passes), 2, passes)
+        for line in passes:
+            self.assertIn("--wake-idle", line)
+
 class Response:
     def __init__(self, body):
         self.status_code, self.body = 200, body
