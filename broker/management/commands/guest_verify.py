@@ -18,8 +18,10 @@ never wakes an app to verify it. ``--wake`` starts every app waiting.
 waiting, and only while the supervisor has it idle (``if_desired="idle"``: an
 admin's stop or a crash backoff stands). Without it an app the supervisor
 rebuilt while it slept stayed held, its home shortcuts gone, until someone
-opened it (bdh-app-announcements#13). Which app is started rotates from pass
-to pass, so one that won't start doesn't keep the others waiting.
+opened it (bdh-app-announcements#13). Apps whose last accepted manifest puts
+something on the home screen (quick actions, tiles, a tile status) go first,
+then the rest. Within each group the pick rotates from pass to pass, so one
+that won't start doesn't keep the others waiting.
 """
 import time
 
@@ -34,6 +36,16 @@ PASS_EVERY = 900
 
 VERIFIED, STOPPED, FAILED = "verified", "stopped", "failed"
 
+#: Hooks whose results the hub shows on the home screen: quick actions and tile status lines.
+HOME_HOOKS = ("shortcuts", "status")
+
+
+def on_home(install):
+    """Whether ``install``'s last accepted manifest puts something on the home screen (quick actions, tiles
+    or a tile status). Read from the manifest alone, so no app is special."""
+    m = install.manifest if isinstance(install.manifest, dict) else {}
+    hooks = m.get("hooks") or ()
+    return bool(m.get("tiles")) or any(h in hooks for h in HOME_HOOKS)
 
 class Command(BaseCommand):
     help = "Verify apps' manifests against the images they run."
@@ -84,7 +96,9 @@ class Command(BaseCommand):
                 and (views.get(i.app_id) or {}).get("desired") == "idle"]
         if not idle:
             return
-        install = idle[int(time.time() // PASS_EVERY) % len(idle)]
+        # Apps on the home screen first: their quick actions and tile status are what's missing.
+        pool = [i for i in idle if on_home(i)] or idle
+        install = pool[int(time.time() // PASS_EVERY) % len(pool)]
         with remote.waking(if_desired="idle"):
             ok = self._verify(install, wake=True) == VERIFIED
         AuditEntry.record(install.app_id, "app.wake", ok,

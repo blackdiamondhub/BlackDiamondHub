@@ -421,6 +421,41 @@ class WakeIdleTests(GuestTestCase):
         self.assertEqual(guest_access.needs_verify(), ["a_broken"])
         self.assertEqual({app_id for app_id, _ in sup.starts}, {"a_broken", "b_app", "c_app"})
 
+    def test_apps_on_the_home_screen_are_started_before_the_rest(self):
+        # Generic, from the last accepted manifest: quick actions (shortcuts), tiles or a tile status.
+        from broker.management.commands import guest_verify
+
+        plain = {"tiles": [], "hooks": ["run_action"]}
+        guest_app("a_plain", manifest_image="img-a", lifecycle="on_demand", manifest=manifest(id="a_plain", **plain))
+        guest_app("b_plain", manifest_image="img-a", lifecycle="on_demand", manifest=manifest(id="b_plain", **plain))
+        guest_app("y_tile", manifest_image="img-a", lifecycle="on_demand",
+                  manifest=manifest(id="y_tile", hooks=["run_action"]))
+        guest_app("z_quick", manifest_image="img-a", lifecycle="on_demand",
+                  manifest=manifest(id="z_quick", tiles=[], hooks=["shortcuts", "run_shortcut"]))
+        self.assertEqual([guest_verify.on_home(i) for i in AppInstall.objects.order_by("app_id")],
+                         [False, False, True, True])
+        sup = SleepingSupervisor(self, a_plain={}, b_plain={}, y_tile={}, z_quick={})
+        for n in range(4):
+            with mock.patch.object(guest_verify.time, "time", return_value=n * guest_verify.PASS_EVERY + 1):
+                self.run_pass("--wake-idle")
+        started = [app_id for app_id, _ in sup.starts]
+        self.assertEqual(len(started), 4, "one start per pass")
+        self.assertEqual(set(started[:2]), {"y_tile", "z_quick"}, "home-screen apps first")
+        self.assertEqual(set(started[2:]), {"a_plain", "b_plain"})
+
+    def test_a_held_app_with_quick_actions_is_picked_before_one_without(self):
+        from broker.management.commands import guest_verify
+
+        # "a_" sorts first, so a plain rotation would pick it on this pass.
+        guest_app("a_none", manifest_image="img-a", lifecycle="on_demand",
+                  manifest=manifest(id="a_none", tiles=[], hooks=[]))
+        guest_app("b_quick", manifest_image="img-a", lifecycle="on_demand",
+                  manifest=manifest(id="b_quick", tiles=[], hooks=["shortcuts", "run_shortcut"]))
+        sup = SleepingSupervisor(self, a_none={}, b_quick={})
+        with mock.patch.object(guest_verify.time, "time", return_value=1):
+            self.run_pass("--wake-idle")
+        self.assertEqual(sup.starts, [("b_quick", "idle")])
+        self.assertEqual(guest_access.needs_verify(), ["a_none"])
     def test_the_hub_runs_every_periodic_pass_with_wake_idle(self):
         from pathlib import Path
 
