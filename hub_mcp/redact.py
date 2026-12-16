@@ -47,16 +47,18 @@ VOICE_PATTERNS = (
 # before it (old container logs) are redacted on the way out.
 #
 # The rule, in short (bdh_sdk.logredact's docstring has it in full; the vectors in
-# tests/fixtures/logredact_vectors.json are a byte copy of the SDK's):
-# - a parameter list starts after a raw ``?`` or ``#`` (the fragment is its own list), or at a
-#   raw ``&``/``;`` directly followed by ``name=``; pairs split on raw ``&``/``;`` only (``%26``
-#   inside a value is part of it); a fragment's leading route (``#/callback?``: starts with ``/`` or ``!``, no ``=`` before the ``?``) is kept and the
-#   parameters after its first ``?`` scanned; a list ends at whitespace, a quote, ``<``, ``>``, ``\``;
+# tests/fixtures/logredact_vectors.json are a byte copy of the SDK's). It is anchored on
+# names, not on URL structure:
+# - a name is a run of ``A-Z a-z 0-9 . _ ~ + -`` and percent escapes other than
+#   ``%3D %3F %26 %23 %2F %3B``; it counts when it follows a boundary (start, whitespace,
+#   ``? & # ; / ! " ' ( , =``, or ``%3F %26 %23 %2F %3B`` in any case) and is followed by
+#   ``=`` or ``%3D``;
 # - a name is secret if, percent-decoded, it is in QUERY_EXACT or one of its words
 #   (split on ``_ - . ~ +`` and camelCase) is in QUERY_WORDS: ``api_key``, ``X-Amz-Signature``
 #   are, ``keyboard``, ``author`` are not;
-# - a non-secret value holding a raw ``?``/``#`` is scanned as its own text; encoded nesting
-#   (``%3F``, ``%23``, ``%26``, ``%3B``, ``%3D``) is a second scan over the whole line.
+# - after ``=`` a value runs to a raw ``&``, ``#``, whitespace, ``"``, ``'``, ``<``, ``>`` or
+#   the end (a ``%26``, ``;``, ``?`` or backslash in it is part of it); after ``%3D`` it also
+#   stops at ``%26`` and ``%23``; a non-secret value is scanned on, so nested targets count.
 QUERY_MARK = "«redacted»"
 QUERY_EXACT = frozenset({
     "screen", "sig", "code", "pin", "otp", "session", "ticket", "pwd", "jwt", "token", "key", "secret",
@@ -68,16 +70,15 @@ QUERY_WORDS = frozenset({
     "token", "key", "secret", "signature", "sig", "password", "passwd", "pwd", "passcode", "credential",
     "credentials", "auth", "hmac", "jwt", "otp", "apikey", "sessionid",
 })
-_Q_NAME = re.compile(r"[A-Za-z0-9._~%+-]+\Z")
 _Q_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _Q_SPLIT = re.compile(r"[_.~+-]+")
-_Q_RAW_AHEAD = re.compile(r"[A-Za-z0-9._~%+-]+=")
-_Q_ENC_AHEAD = re.compile(r"(?i)(?:(?!%3d|%3f|%26|%3b|%23)[A-Za-z0-9._~%+-])+%3d")
-_Q_STOPS = frozenset("\"'<>\\")
-_Q_RAW = (("?",), ("#",), ("&", ";"), "=")
-_Q_ENC = (("%3f",), ("%23",), ("%26", "%3b"), "%3d")
-ROUTE_STARTS = ("/", "!")
-ROUTE_STARTS_ENC = ("/", "!", "%2f", "%21")
+_Q_NAME_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+-")
+_Q_HEX = frozenset("0123456789ABCDEFabcdef")
+_Q_BOUNDARY = frozenset("?&#;/!\"'(,=")
+_Q_BOUNDARY_ENC = frozenset({"%3f", "%26", "%23", "%2f", "%3b"})
+_Q_NOT_NAME_ENC = _Q_BOUNDARY_ENC | {"%3d"}
+_Q_VALUE_STOPS = frozenset("&#\"'<>")
+_Q_VALUE_STOPS_ENC = frozenset({"%26", "%23"})
 
 
 def query_secret_name(name):
@@ -94,125 +95,71 @@ def query_secret_name(name):
     return any(w.lower() in QUERY_WORDS for w in _Q_SPLIT.split(_Q_CAMEL.sub("_", name)) if w)
 
 
-class _QueryScan:
-    def __init__(self, mark):
-        self.mark, self.n = mark, 0
+def _q_boundary(text, i):
+    if i == 0:
+        return True
+    c = text[i - 1]
+    return c.isspace() or c in _Q_BOUNDARY or (i >= 3 and text[i - 3:i].lower() in _Q_BOUNDARY_ENC)
 
-    @staticmethod
-    def stop(c):
-        return c.isspace() or c in _Q_STOPS
 
-    @staticmethod
-    def at(text, i, tokens, enc):
-        for t in tokens:
-            part = text[i:i + len(t)]
-            if (part.lower() if enc else part) == t:
-                return len(t)
-        return 0
-
-    @staticmethod
-    def ahead(text, j, enc):
-        return (_Q_ENC_AHEAD if enc else _Q_RAW_AHEAD).match(text, j) is not None
-
-    def pair(self, pair, enc, out):
-        eq = _Q_ENC[3] if enc else "="
-        idx = pair.lower().find(eq) if enc else pair.find(eq)
-        if idx <= 0:
-            out.append(pair)
-            return
-        name, sep, value = pair[:idx], pair[idx:idx + len(eq)], pair[idx + len(eq):]
-        if value and value != self.mark and _Q_NAME.match(name) and query_secret_name(name):
-            out.append(name + sep + self.mark)
-            self.n += 1
-        elif not enc and ("?" in value or "#" in value):
-            out.append(name + sep + self.scan(value, False))
+def _q_name_end(text, i):
+    j, n = i, len(text)
+    while j < n:
+        c = text[j]
+        if c in _Q_NAME_CHARS:
+            j += 1
+        elif (c == "%" and j + 2 < n and text[j + 1] in _Q_HEX and text[j + 2] in _Q_HEX
+              and text[j:j + 3].lower() not in _Q_NOT_NAME_ENC):
+            j += 3
         else:
-            out.append(pair)
+            break
+    return j
 
-    def list(self, text, i, enc, frag, out):
-        qstart, fstart, seps, eq = _Q_ENC if enc else _Q_RAW
-        n = len(text)
-        # A fragment is a route (#/callback?screen=...) only if it starts with / or ! and has no
-        # = before its first ?; otherwise (#token=ab?cd) it is one parameter list.
-        route = frag and self.at(text, i, ROUTE_STARTS_ENC if enc else ROUTE_STARTS, enc) > 0
-        while True:
-            j = i
-            while j < n:
-                c = text[j]
-                if self.stop(c) or (enc and c in "&;#"):
-                    break
-                if self.at(text, j, seps, enc) or (not frag and self.at(text, j, fstart, enc)):
-                    break
-                if route and self.at(text, j, (eq,), enc):
-                    route = False  # an assignment before the ?: a parameter list, not a route
-                if route and self.at(text, j, qstart, enc):
-                    break
-                j += 1
-            if route and j < n:
-                q = self.at(text, j, qstart, enc)
-                if q:
-                    # keep the route and its ?; what follows is the parameter list
-                    out.append(text[i:j + q])
-                    i = j + q
-                    route = False
-                    continue
-            route = False
-            self.pair(text[i:j], enc, out)
-            if j >= n or self.stop(text[j]):
-                return j
-            k = self.at(text, j, seps, enc)
-            if k:
-                out.append(text[j:j + k])
-                i = j + k
-                continue
-            k = 0 if frag else self.at(text, j, fstart, enc)
-            if k:
-                out.append(text[j:j + k])
-                return self.list(text, j + k, enc, True, out)
-            return j
 
-    def scan(self, text, enc):
-        qstart, fstart, seps, _ = _Q_ENC if enc else _Q_RAW
-        out, i, n = [], 0, len(text)
-        if enc and self.ahead(text, 0, enc):
-            i = self.list(text, 0, enc, False, out)
-        while i < n:
-            k = self.at(text, i, qstart, enc)
-            if k:
-                out.append(text[i:i + k])
-                i = self.list(text, i + k, enc, False, out)
-                continue
-            k = self.at(text, i, fstart, enc)
-            if k:
-                out.append(text[i:i + k])
-                i = self.list(text, i + k, enc, True, out)
-                continue
-            k = self.at(text, i, seps, enc)
-            if k and self.ahead(text, i + k, enc):
-                out.append(text[i:i + k])
-                i = self.list(text, i + k, enc, False, out)
-                continue
-            if enc and text[i] == "=" and self.ahead(text, i + 1, enc):
-                out.append("=")
-                i = self.list(text, i + 1, enc, False, out)
-                continue
-            out.append(text[i])
-            i += 1
-        return "".join(out)
+def _q_value_end(text, j, enc):
+    n = len(text)
+    while j < n:
+        c = text[j]
+        if c.isspace() or c in _Q_VALUE_STOPS or (enc and c == "%" and text[j:j + 3].lower() in _Q_VALUE_STOPS_ENC):
+            break
+        j += 1
+    return j
 
 
 def query_secrets(text, mark=QUERY_MARK):
     """``(text, n)``: ``text`` with ``n`` secret-looking query values replaced by ``mark``."""
-    has_enc = "%3d" in text.lower()
-    if "=" not in text and not has_enc:
+    if "=" not in text and "%3d" not in text.lower():
         return text, 0
-    scan = _QueryScan(mark)
-    if "=" in text:
-        text = scan.scan(text, False)
-    if has_enc:
-        text = scan.scan(text, True)
-    return text, scan.n
-
+    out, last, count, i, n = [], 0, 0, 0, len(text)
+    while i < n:
+        if not _q_boundary(text, i):
+            i += 1
+            continue
+        j = _q_name_end(text, i)
+        if j == i:
+            i += 1
+            continue
+        if text.startswith("=", j):
+            v, enc = j + 1, False
+        elif text[j:j + 3].lower() == "%3d":
+            v, enc = j + 3, True
+        else:
+            i = j
+            continue
+        if not query_secret_name(text[i:j]):
+            i = v  # scan on inside a non-secret value (a nested redirect target)
+            continue
+        e = _q_value_end(text, v, enc)
+        if e > v and text[v:e] != mark:
+            out.append(text[last:v])
+            out.append(mark)
+            last = e
+            count += 1
+        i = max(e, v)
+    if not count:
+        return text, 0
+    out.append(text[last:])
+    return "".join(out), count
 
 _lock = threading.Lock()
 _known = {"at": 0.0, "values": ()}

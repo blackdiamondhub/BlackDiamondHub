@@ -269,11 +269,11 @@ class ToolTests(ToolCase):
             self.assertNotIn(value, text)
         self.assertIn("display=192.168.1.99&v=1.21&screen=«redacted»\" [accepted]", text)
         self.assertIn("listen?screen=«redacted»&display=192.168.1.99&v=1.21", text)
-        self.assertIn("sig=«redacted»;X-Amz-Signature=«redacted»", text)
+        self.assertIn("stream?sig=«redacted»\" 403", text)  # a ; doesn't end a value: the rest goes too
         self.assertIn("token%3D«redacted»%26x%3D1", text)
         self.assertIn("api_key=«redacted»&page=2", text)
         self.assertIn("intent lights.on took 120 ms", text)
-        self.assertGreaterEqual(payload["redacted"], 7)
+        self.assertGreaterEqual(payload["redacted"], 6)
         self.assertEqual(grep_value["untrusted_text"], [])  # grep sees only the redacted text
         self.assertEqual(len(grep_name["untrusted_text"]), 3)
         self.assert_clean(json.dumps(payload))
