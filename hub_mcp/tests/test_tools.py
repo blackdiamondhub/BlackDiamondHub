@@ -287,33 +287,35 @@ LEGACY_SECRETS = [
 ]
 FAKE = "Zm9vYmFyLmZha2UtdmFsdWU6ODAwMA"
 M = redact.QUERY_MARK
-# The class, not one name (the same table as bdh_sdk's tests/test_logredact.py).
-QUERY_VECTORS = [
-    (f'"WebSocket /voice/api/listen?display=192.168.1.99&v=1.21&screen={FAKE}" [accepted]',
-     f'"WebSocket /voice/api/listen?display=192.168.1.99&v=1.21&screen={M}" [accepted]'),
-    (f"/x?sig={FAKE}&code={FAKE}&pin=1234&otp=987654", f"/x?sig={M}&code={M}&pin={M}&otp={M}"),
-    (f"/x?session={FAKE};ticket={FAKE}", f"/x?session={M};ticket={M}"),
-    (f"/x?access_token={FAKE}&a=1", f"/x?access_token={M}&a=1"),
-    (f"/x?apiKey={FAKE}", f"/x?apiKey={M}"),
-    (f"/x?X-Amz-Signature={FAKE}&X-Amz-Date=20261216", f"/x?X-Amz-Signature={M}&X-Amz-Date=20261216"),
-    (f"/x?client_secret={FAKE}&Password={FAKE}", f"/x?client_secret={M}&Password={M}"),
-    (f"/x?%74oken={FAKE}", f"/x?%74oken={M}"),
-    (f"/login?next=%2Fcb%3Ftoken%3D{FAKE}%26x%3D1", f"/login?next=%2Fcb%3Ftoken%3D{M}%26x%3D1"),
-    (f"/login?next=%2Fcb%3Fa%3D1%26sig%3D{FAKE}", f"/login?next=%2Fcb%3Fa%3D1%26sig%3D{M}"),
-    (f"GET /x?token={FAKE} HTTP/1.1", f"GET /x?token={M} HTTP/1.1"),
-    (f"/x?hmac={FAKE}#frag", f"/x?hmac={M}#frag"),
-    ("/voice/api/listen?display=192.168.1.99&v=1.21", "/voice/api/listen?display=192.168.1.99&v=1.21"),
-    ("/x?token=&a=1", "/x?token=&a=1"),
-    ("/x?page=2&sort=name", "/x?page=2&sort=name"),
-]
+# The class, not one name: the shared vectors (a byte copy of bdh_sdk/testing/logredact_vectors.json,
+# also carried by bdh-display; test_fixture_matches_the_sdk checks this copy against the SDK's).
+VECTORS_PATH = os.path.join(os.path.dirname(__file__), "fixtures", "logredact_vectors.json")
+with open(VECTORS_PATH, encoding="utf-8") as _fh:
+    VECTORS = json.load(_fh)
+assert VECTORS["fake"] == FAKE
+
+
+def fill(s, mark=M):
+    return s.replace("{F}", FAKE).replace("{M}", mark)
+
+
+QUERY_VECTORS = [(fill(c["in"]), fill(c["out"])) for c in VECTORS["cases"]]
 
 
 class QueryRedactTests(SimpleTestCase):
     def test_vectors(self):
+        self.assertGreaterEqual(len(QUERY_VECTORS), 30)
         for text, want in QUERY_VECTORS:
             with self.subTest(text=text):
                 self.assertEqual(redact.query_secrets(text)[0], want)
                 self.assertEqual(redact.query_secrets(want), (want, 0))  # idempotent
+                self.assertNotIn(FAKE, want)
+
+    def test_names(self):
+        for name in ("screen", "api_key", "apiKey", "X-Amz-Signature", "id-token", "%74oken", "sessionId"):
+            self.assertTrue(redact.query_secret_name(name), name)
+        for name in ("keyboard", "author", "display", "pinned", "signal", "screens_page", "zip_code", "X-Amz-Date"):
+            self.assertFalse(redact.query_secret_name(name), name)
 
     def test_scrubber_keeps_the_rest_of_the_url(self):
         # the older ``token=\S+`` rule would take the whole tail; the query rule runs first
@@ -328,16 +330,52 @@ class QueryRedactTests(SimpleTestCase):
         self.assertEqual(redact.query_secrets(line)[0],
                          f'"WebSocket /voice/api/listen?display=1&screen={M}" [accepted]')
 
+    def test_fixture_matches_the_sdk(self):
+        try:
+            from importlib import resources
+
+            sdk = resources.files("bdh_sdk.testing").joinpath("logredact_vectors.json").read_bytes()
+        except (ImportError, FileNotFoundError, ModuleNotFoundError):
+            self.skipTest("the pinned bdh-sdk has no shared vectors yet")
+        with open(VECTORS_PATH, "rb") as fh:
+            self.assertEqual(fh.read(), sdk, "hub_mcp/tests/fixtures/logredact_vectors.json drifted from the SDK's")
+
     def test_parity_with_the_sdk(self):
         try:
             from bdh_sdk import logredact
         except ImportError:
             self.skipTest("the pinned bdh-sdk has no logredact yet")
+        if not hasattr(logredact, "WORDS"):
+            self.skipTest("the pinned bdh-sdk has the older rule")
         self.assertEqual(redact.QUERY_EXACT, logredact.EXACT)
-        self.assertEqual(redact.QUERY_CONTAINS, logredact.CONTAINS)
-        self.assertEqual(redact.QUERY_PAIR.pattern, logredact._PAIR.pattern)
+        self.assertEqual(redact.QUERY_WORDS, logredact.WORDS)
         for text, _ in QUERY_VECTORS:
             self.assertEqual(redact.query_secrets(text, mark=logredact.MARK)[0], logredact.redact(text), text)
+
+
+class QueryReadSideTests(ToolCase):
+    """Every shared vector through the real read path (``app_logs``), as an old container log line."""
+
+    def test_vectors_through_app_logs(self):
+        lines = [text for text, _ in QUERY_VECTORS if text]
+        with patch.object(supervisor, "logs", return_value="\n".join(lines) + "\n"):
+            payload, is_error = self.tool("app_logs", {"app": "voice", "lines": 500})
+        self.assertFalse(is_error, payload)
+        got = payload["untrusted_text"]
+        self.assertNotIn(FAKE, json.dumps(payload))
+        # The query rule's output, then only the hub's older patterns (which also mask a bare
+        # ``token=...`` with no URL around it); nothing else changes a line.
+        want = []
+        for text, out in QUERY_VECTORS:
+            if not text:
+                continue
+            for pattern, repl in redact.PATTERNS:
+                out = pattern.sub(repl, out)
+            want.append(out)
+        self.assertEqual(got, want)
+        for text, out in QUERY_VECTORS:
+            if "keyboard=" in text:
+                self.assertIn(out, got)  # benign names come back as they were
 
 
 class FilterTests(SimpleTestCase):

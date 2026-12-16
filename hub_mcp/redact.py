@@ -45,41 +45,154 @@ VOICE_PATTERNS = (
 # a redirect target). The same contract as bdh_sdk.logredact (tests check parity when that
 # is installed); a copy so the hub needn't pin the SDK that has it, and so lines written
 # before it (old container logs) are redacted on the way out.
+#
+# The rule, in short (bdh_sdk.logredact's docstring has it in full; the vectors in
+# tests/fixtures/logredact_vectors.json are a byte copy of the SDK's):
+# - a parameter list starts after a raw ``?`` or ``#`` (the fragment is its own list), or at a
+#   raw ``&``/``;`` directly followed by ``name=``; pairs split on raw ``&``/``;`` only (``%26``
+#   inside a value is part of it); a list ends at whitespace, a quote, ``<``, ``>``, ``\``;
+# - a name is secret if, percent-decoded, it is in QUERY_EXACT or one of its words
+#   (split on ``_ - . ~ +`` and camelCase) is in QUERY_WORDS: ``api_key``, ``X-Amz-Signature``
+#   are, ``keyboard``, ``author`` are not;
+# - a non-secret value holding a raw ``?``/``#`` is scanned as its own text; encoded nesting
+#   (``%3F``, ``%23``, ``%26``, ``%3B``, ``%3D``) is a second scan over the whole line.
 QUERY_MARK = "«redacted»"
-QUERY_EXACT = frozenset({"screen", "sig", "code", "pin", "otp", "session", "ticket", "pwd", "jwt"})
-QUERY_CONTAINS = ("token", "key", "secret", "signature", "password", "passwd", "credential", "auth", "hmac")
-QUERY_PAIR = re.compile(
-    r"(?P<head>(?:[?&;]|%3[Ff]|%26|%3[Bb])"
-    r"(?P<name>(?:(?!%3[DdFfBb]|%26)[A-Za-z0-9._~%+-])+)(?:=|%3[Dd]))"
-    r"(?P<value>(?:(?!%26)[^&;#\s\"'<>\\])+)")
+QUERY_EXACT = frozenset({
+    "screen", "sig", "code", "pin", "otp", "session", "ticket", "pwd", "jwt", "token", "key", "secret",
+    "signature", "password", "passwd", "passcode", "credential", "credentials", "auth", "hmac", "apikey",
+    "accesstoken", "authtoken", "idtoken", "refreshtoken", "clientsecret", "privatekey", "sessionid",
+    "jsessionid", "phpsessid",
+})
+QUERY_WORDS = frozenset({
+    "token", "key", "secret", "signature", "sig", "password", "passwd", "pwd", "passcode", "credential",
+    "credentials", "auth", "hmac", "jwt", "otp", "apikey", "sessionid",
+})
+_Q_NAME = re.compile(r"[A-Za-z0-9._~%+-]+\Z")
+_Q_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_Q_SPLIT = re.compile(r"[_.~+-]+")
+_Q_RAW_AHEAD = re.compile(r"[A-Za-z0-9._~%+-]+=")
+_Q_ENC_AHEAD = re.compile(r"(?i)(?:(?!%3d|%3f|%26|%3b|%23)[A-Za-z0-9._~%+-])+%3d")
+_Q_STOPS = frozenset("\"'<>\\")
+_Q_RAW = (("?",), ("#",), ("&", ";"), "=")
+_Q_ENC = (("%3f",), ("%23",), ("%26", "%3b"), "%3d")
 
 
 def query_secret_name(name):
     from urllib.parse import unquote
 
-    name = unquote(name).strip().lower()
-    return name in QUERY_EXACT or any(part in name for part in QUERY_CONTAINS)
+    for _ in range(3):
+        decoded = unquote(name)
+        if decoded == name:
+            break
+        name = decoded
+    name = name.strip()
+    if name.lower() in QUERY_EXACT:
+        return True
+    return any(w.lower() in QUERY_WORDS for w in _Q_SPLIT.split(_Q_CAMEL.sub("_", name)) if w)
+
+
+class _QueryScan:
+    def __init__(self, mark):
+        self.mark, self.n = mark, 0
+
+    @staticmethod
+    def stop(c):
+        return c.isspace() or c in _Q_STOPS
+
+    @staticmethod
+    def at(text, i, tokens, enc):
+        for t in tokens:
+            part = text[i:i + len(t)]
+            if (part.lower() if enc else part) == t:
+                return len(t)
+        return 0
+
+    @staticmethod
+    def ahead(text, j, enc):
+        return (_Q_ENC_AHEAD if enc else _Q_RAW_AHEAD).match(text, j) is not None
+
+    def pair(self, pair, enc, out):
+        eq = _Q_ENC[3] if enc else "="
+        idx = pair.lower().find(eq) if enc else pair.find(eq)
+        if idx <= 0:
+            out.append(pair)
+            return
+        name, sep, value = pair[:idx], pair[idx:idx + len(eq)], pair[idx + len(eq):]
+        if value and value != self.mark and _Q_NAME.match(name) and query_secret_name(name):
+            out.append(name + sep + self.mark)
+            self.n += 1
+        elif not enc and ("?" in value or "#" in value):
+            out.append(name + sep + self.scan(value, False))
+        else:
+            out.append(pair)
+
+    def list(self, text, i, enc, frag, out):
+        _, fstart, seps, _ = _Q_ENC if enc else _Q_RAW
+        n = len(text)
+        while True:
+            j = i
+            while j < n:
+                c = text[j]
+                if self.stop(c) or (enc and c in "&;#"):
+                    break
+                if self.at(text, j, seps, enc) or (not frag and self.at(text, j, fstart, enc)):
+                    break
+                j += 1
+            self.pair(text[i:j], enc, out)
+            if j >= n or self.stop(text[j]):
+                return j
+            k = self.at(text, j, seps, enc)
+            if k:
+                out.append(text[j:j + k])
+                i = j + k
+                continue
+            k = 0 if frag else self.at(text, j, fstart, enc)
+            if k:
+                out.append(text[j:j + k])
+                return self.list(text, j + k, enc, True, out)
+            return j
+
+    def scan(self, text, enc):
+        qstart, fstart, seps, _ = _Q_ENC if enc else _Q_RAW
+        out, i, n = [], 0, len(text)
+        if enc and self.ahead(text, 0, enc):
+            i = self.list(text, 0, enc, False, out)
+        while i < n:
+            k = self.at(text, i, qstart, enc)
+            if k:
+                out.append(text[i:i + k])
+                i = self.list(text, i + k, enc, False, out)
+                continue
+            k = self.at(text, i, fstart, enc)
+            if k:
+                out.append(text[i:i + k])
+                i = self.list(text, i + k, enc, True, out)
+                continue
+            k = self.at(text, i, seps, enc)
+            if k and self.ahead(text, i + k, enc):
+                out.append(text[i:i + k])
+                i = self.list(text, i + k, enc, False, out)
+                continue
+            if enc and text[i] == "=" and self.ahead(text, i + 1, enc):
+                out.append("=")
+                i = self.list(text, i + 1, enc, False, out)
+                continue
+            out.append(text[i])
+            i += 1
+        return "".join(out)
 
 
 def query_secrets(text, mark=QUERY_MARK):
     """``(text, n)``: ``text`` with ``n`` secret-looking query values replaced by ``mark``."""
-    if "=" not in text and "%3d" not in text.lower():
+    has_enc = "%3d" in text.lower()
+    if "=" not in text and not has_enc:
         return text, 0
-    out, pos, n = [], 0, 0
-    while True:
-        match = QUERY_PAIR.search(text, pos)
-        if match is None:
-            break
-        if match.group("value") == mark or not query_secret_name(match.group("name")):
-            # only the head is consumed, so a pair nested in the value is still found
-            out.append(text[pos:match.end("head")])
-            pos = match.end("head")
-            continue
-        out.append(text[pos:match.start()] + match.group("head") + mark)
-        pos = match.end()
-        n += 1
-    out.append(text[pos:])
-    return "".join(out), n
+    scan = _QueryScan(mark)
+    if "=" in text:
+        text = scan.scan(text, False)
+    if has_enc:
+        text = scan.scan(text, True)
+    return text, scan.n
 
 
 _lock = threading.Lock()
