@@ -13,7 +13,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:13
+        image: mirror.gcr.io/library/postgres:13
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -75,7 +75,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:13
+        image: mirror.gcr.io/library/postgres:13
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -154,7 +154,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:16
+        image: mirror.gcr.io/library/postgres:16
         env:
           POSTGRES_PASSWORD: postgres
           POSTGRES_DB: smoke_db
@@ -169,6 +169,10 @@ jobs:
     steps:
     - name: Checkout code
       uses: actions/checkout@v7
+
+    - name: Pull from Docker Hub anonymously
+      # The runner's built-in Docker Hub login is rejected at times (#582).
+      run: bash scripts/ci_dockerhub_anonymous.sh
 
     - name: Build image
       run: docker build -t bdh-smoke .

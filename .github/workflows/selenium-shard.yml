@@ -24,7 +24,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:13
+        image: mirror.gcr.io/library/postgres:13
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -38,6 +38,10 @@ jobs:
     steps:
     - name: Checkout code
       uses: actions/checkout@v7
+
+    - name: Pull from Docker Hub anonymously
+      # The runner's built-in Docker Hub login is rejected at times (#582).
+      run: bash scripts/ci_dockerhub_anonymous.sh
 
     - name: Set up Python
       uses: actions/setup-python@v7
@@ -53,7 +57,7 @@ jobs:
         docker run -d --name go2rtc \
           -p 1984:1984 -p 8555:8555 \
           -v /tmp/go2rtc:/config \
-          alexxit/go2rtc
+          ghcr.io/alexxit/go2rtc
         for i in $(seq 1 30); do
           if curl -sf http://localhost:1984/api/streams > /dev/null 2>&1; then
             echo "go2rtc is ready"

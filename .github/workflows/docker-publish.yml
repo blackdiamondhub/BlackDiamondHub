@@ -37,6 +37,11 @@ jobs:
       - name: Check out code
         uses: actions/checkout@v7
 
+      # 1b. Pull from Docker Hub anonymously: the runner's built-in Docker Hub
+      #     login is rejected at times (401, then 429), failing the base pull (#582).
+      - name: Pull from Docker Hub anonymously
+        run: bash scripts/ci_dockerhub_anonymous.sh
+
       # 2. Log in to GitHub Container Registry (GHCR)
       - name: Log in to GHCR
         uses: docker/login-action@v4
