@@ -252,6 +252,131 @@ class ToolTests(ToolCase):
         self.assertEqual(scrubber.log_line('DETAIL:  Failing row contains (1, Zebulon, 2026).'),
                          "DETAIL:  Failing row contains («row»).")
 
+    def test_legacy_app_log_query_secrets(self):
+        # Lines as uvicorn wrote them before the SDK redacted them (bdh-app-voice#47): the
+        # display's listen URL with its signed screen id, and other credential-looking params.
+        with open(LEGACY_LOG, encoding="utf-8") as fh:
+            legacy = fh.read()
+        planted = [m for m in LEGACY_SECRETS if m in legacy]
+        self.assertEqual(len(planted), len(LEGACY_SECRETS))  # the fixture still holds them
+        with patch.object(supervisor, "logs", return_value=legacy):
+            payload, is_error = self.tool("app_logs", {"app": "voice"})
+            grep_value, _ = self.tool("app_logs", {"app": "voice", "grep": "FakeScreenId"})
+            grep_name, _ = self.tool("app_logs", {"app": "voice", "grep": "screen="})
+        self.assertFalse(is_error, payload)
+        text = "\n".join(payload["untrusted_text"])
+        for value in LEGACY_SECRETS:
+            self.assertNotIn(value, text)
+        self.assertIn("display=192.168.1.99&v=1.21&screen=«redacted»\" [accepted]", text)
+        self.assertIn("listen?screen=«redacted»&display=192.168.1.99&v=1.21", text)
+        self.assertIn("stream?sig=«redacted»\" 403", text)  # a ; doesn't end a value: the rest goes too
+        self.assertIn("token%3D«redacted»%26x%3D1", text)
+        self.assertIn("api_key=«redacted»&page=2", text)
+        self.assertIn("intent lights.on took 120 ms", text)
+        self.assertGreaterEqual(payload["redacted"], 6)
+        self.assertEqual(grep_value["untrusted_text"], [])  # grep sees only the redacted text
+        self.assertEqual(len(grep_name["untrusted_text"]), 3)
+        self.assert_clean(json.dumps(payload))
+
+
+LEGACY_LOG = os.path.join(os.path.dirname(__file__), "fixtures", "legacy_query_secrets.log")
+LEGACY_SECRETS = [
+    "eyJrIjoiZmFrZS1zY3JlZW4ta2V5IiwiaXAiOiIxOTIuMTY4LjEuOTkifQ:1vFAKE:FakeSignatureValue0123456789abcdef",
+    "FakeScreenIdFirstParam00000000000000", "FakeSigValue000000000000000000", "FakeAmzSignature00000000000000",
+    "FakeNestedToken0000000000000", "FakeApiKeyValue00000000000000",
+]
+FAKE = "Zm9vYmFyLmZha2UtdmFsdWU6ODAwMA"
+M = redact.QUERY_MARK
+# The class, not one name: the shared vectors (a byte copy of bdh_sdk/testing/logredact_vectors.json,
+# also carried by bdh-display; test_fixture_matches_the_sdk checks this copy against the SDK's).
+VECTORS_PATH = os.path.join(os.path.dirname(__file__), "fixtures", "logredact_vectors.json")
+with open(VECTORS_PATH, encoding="utf-8") as _fh:
+    VECTORS = json.load(_fh)
+assert VECTORS["fake"] == FAKE
+
+
+def fill(s, mark=M):
+    return s.replace("{F}", FAKE).replace("{M}", mark)
+
+
+QUERY_VECTORS = [(fill(c["in"]), fill(c["out"])) for c in VECTORS["cases"]]
+
+
+class QueryRedactTests(SimpleTestCase):
+    def test_vectors(self):
+        self.assertGreaterEqual(len(QUERY_VECTORS), 30)
+        for text, want in QUERY_VECTORS:
+            with self.subTest(text=text):
+                self.assertEqual(redact.query_secrets(text)[0], want)
+                self.assertEqual(redact.query_secrets(want), (want, 0))  # idempotent
+                self.assertNotIn(FAKE, want)
+
+    def test_names(self):
+        for name in ("screen", "api_key", "apiKey", "X-Amz-Signature", "id-token", "%74oken", "sessionId"):
+            self.assertTrue(redact.query_secret_name(name), name)
+        for name in ("keyboard", "author", "display", "pinned", "signal", "screens_page", "zip_code", "X-Amz-Date"):
+            self.assertFalse(redact.query_secret_name(name), name)
+
+    def test_scrubber_keeps_the_rest_of_the_url(self):
+        # the older ``token=\S+`` rule would take the whole tail; the query rule runs first
+        scrubber = redact.Scrubber.__new__(redact.Scrubber)  # patterns only, no known values
+        scrubber.count = 0
+        line = f"GET /x?token={FAKE}&display=kitchen&v=1.22"
+        self.assertEqual(scrubber.patterns(line), f"GET /x?token={M}&display=kitchen&v=1.22")
+        self.assertEqual(scrubber.count, 1)
+
+    def test_sdk_already_redacted_lines(self):
+        line = '"WebSocket /voice/api/listen?display=1&screen=[redacted]" [accepted]'
+        self.assertEqual(redact.query_secrets(line)[0],
+                         f'"WebSocket /voice/api/listen?display=1&screen={M}" [accepted]')
+
+    def test_fixture_matches_the_sdk(self):
+        try:
+            from importlib import resources
+
+            sdk = resources.files("bdh_sdk.testing").joinpath("logredact_vectors.json").read_bytes()
+        except (ImportError, FileNotFoundError, ModuleNotFoundError):
+            self.skipTest("the pinned bdh-sdk has no shared vectors yet")
+        with open(VECTORS_PATH, "rb") as fh:
+            self.assertEqual(fh.read(), sdk, "hub_mcp/tests/fixtures/logredact_vectors.json drifted from the SDK's")
+
+    def test_parity_with_the_sdk(self):
+        try:
+            from bdh_sdk import logredact
+        except ImportError:
+            self.skipTest("the pinned bdh-sdk has no logredact yet")
+        if not hasattr(logredact, "WORDS"):
+            self.skipTest("the pinned bdh-sdk has the older rule")
+        self.assertEqual(redact.QUERY_EXACT, logredact.EXACT)
+        self.assertEqual(redact.QUERY_WORDS, logredact.WORDS)
+        for text, _ in QUERY_VECTORS:
+            self.assertEqual(redact.query_secrets(text, mark=logredact.MARK)[0], logredact.redact(text), text)
+
+
+class QueryReadSideTests(ToolCase):
+    """Every shared vector through the real read path (``app_logs``), as an old container log line."""
+
+    def test_vectors_through_app_logs(self):
+        lines = [text for text, _ in QUERY_VECTORS if text]
+        with patch.object(supervisor, "logs", return_value="\n".join(lines) + "\n"):
+            payload, is_error = self.tool("app_logs", {"app": "voice", "lines": 500})
+        self.assertFalse(is_error, payload)
+        got = payload["untrusted_text"]
+        self.assertNotIn(FAKE, json.dumps(payload))
+        # The query rule's output, then only the hub's older patterns (which also mask a bare
+        # ``token=...`` with no URL around it); nothing else changes a line.
+        want = []
+        for text, out in QUERY_VECTORS:
+            if not text:
+                continue
+            for pattern, repl in redact.PATTERNS:
+                out = pattern.sub(repl, out)
+            want.append(out)
+        self.assertEqual(got, want)
+        for text, out in QUERY_VECTORS:
+            if "keyboard=" in text:
+                self.assertIn(out, got)  # benign names come back as they were
+
 
 class FilterTests(SimpleTestCase):
     NOW = datetime(2026, 1, 1, 12, 0, tzinfo=dt_timezone.utc)
