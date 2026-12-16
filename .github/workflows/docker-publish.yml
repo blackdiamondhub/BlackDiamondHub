@@ -33,6 +33,14 @@ jobs:
       packages: write
     
     steps:
+      # 0. Hosted runners ship ~/.docker/config.json with a Docker Hub login that
+      #    Docker Hub rejects at times (401, then 429 "too many failed login
+      #    attempts"), which fails the python base pull. Pull anonymously.
+      - name: Drop the runner's built-in Docker Hub login
+        run: |
+          docker logout >/dev/null
+          ! grep -qs 'index.docker.io' "${DOCKER_CONFIG:-$HOME/.docker}/config.json"
+
       # 1. Check out the repo code
       - name: Check out code
         uses: actions/checkout@v7

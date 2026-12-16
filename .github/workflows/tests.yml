@@ -167,6 +167,13 @@ jobs:
           --health-retries 5
 
     steps:
+    - name: Drop the runner's built-in Docker Hub login
+      # Same as docker-publish.yml: the runner's baked-in Docker Hub login is
+      # rejected at times (401/429), failing the python base pull.
+      run: |
+        docker logout >/dev/null
+        ! grep -qs 'index.docker.io' "${DOCKER_CONFIG:-$HOME/.docker}/config.json"
+
     - name: Checkout code
       uses: actions/checkout@v7
 
