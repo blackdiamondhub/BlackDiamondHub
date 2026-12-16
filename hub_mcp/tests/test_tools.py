@@ -252,6 +252,93 @@ class ToolTests(ToolCase):
         self.assertEqual(scrubber.log_line('DETAIL:  Failing row contains (1, Zebulon, 2026).'),
                          "DETAIL:  Failing row contains («row»).")
 
+    def test_legacy_app_log_query_secrets(self):
+        # Lines as uvicorn wrote them before the SDK redacted them (bdh-app-voice#47): the
+        # display's listen URL with its signed screen id, and other credential-looking params.
+        with open(LEGACY_LOG, encoding="utf-8") as fh:
+            legacy = fh.read()
+        planted = [m for m in LEGACY_SECRETS if m in legacy]
+        self.assertEqual(len(planted), len(LEGACY_SECRETS))  # the fixture still holds them
+        with patch.object(supervisor, "logs", return_value=legacy):
+            payload, is_error = self.tool("app_logs", {"app": "voice"})
+            grep_value, _ = self.tool("app_logs", {"app": "voice", "grep": "FakeScreenId"})
+            grep_name, _ = self.tool("app_logs", {"app": "voice", "grep": "screen="})
+        self.assertFalse(is_error, payload)
+        text = "\n".join(payload["untrusted_text"])
+        for value in LEGACY_SECRETS:
+            self.assertNotIn(value, text)
+        self.assertIn("display=192.168.1.99&v=1.21&screen=«redacted»\" [accepted]", text)
+        self.assertIn("listen?screen=«redacted»&display=192.168.1.99&v=1.21", text)
+        self.assertIn("sig=«redacted»;X-Amz-Signature=«redacted»", text)
+        self.assertIn("token%3D«redacted»%26x%3D1", text)
+        self.assertIn("api_key=«redacted»&page=2", text)
+        self.assertIn("intent lights.on took 120 ms", text)
+        self.assertGreaterEqual(payload["redacted"], 7)
+        self.assertEqual(grep_value["untrusted_text"], [])  # grep sees only the redacted text
+        self.assertEqual(len(grep_name["untrusted_text"]), 3)
+        self.assert_clean(json.dumps(payload))
+
+
+LEGACY_LOG = os.path.join(os.path.dirname(__file__), "fixtures", "legacy_query_secrets.log")
+LEGACY_SECRETS = [
+    "eyJrIjoiZmFrZS1zY3JlZW4ta2V5IiwiaXAiOiIxOTIuMTY4LjEuOTkifQ:1vFAKE:FakeSignatureValue0123456789abcdef",
+    "FakeScreenIdFirstParam00000000000000", "FakeSigValue000000000000000000", "FakeAmzSignature00000000000000",
+    "FakeNestedToken0000000000000", "FakeApiKeyValue00000000000000",
+]
+FAKE = "Zm9vYmFyLmZha2UtdmFsdWU6ODAwMA"
+M = redact.QUERY_MARK
+# The class, not one name (the same table as bdh_sdk's tests/test_logredact.py).
+QUERY_VECTORS = [
+    (f'"WebSocket /voice/api/listen?display=192.168.1.99&v=1.21&screen={FAKE}" [accepted]',
+     f'"WebSocket /voice/api/listen?display=192.168.1.99&v=1.21&screen={M}" [accepted]'),
+    (f"/x?sig={FAKE}&code={FAKE}&pin=1234&otp=987654", f"/x?sig={M}&code={M}&pin={M}&otp={M}"),
+    (f"/x?session={FAKE};ticket={FAKE}", f"/x?session={M};ticket={M}"),
+    (f"/x?access_token={FAKE}&a=1", f"/x?access_token={M}&a=1"),
+    (f"/x?apiKey={FAKE}", f"/x?apiKey={M}"),
+    (f"/x?X-Amz-Signature={FAKE}&X-Amz-Date=20261216", f"/x?X-Amz-Signature={M}&X-Amz-Date=20261216"),
+    (f"/x?client_secret={FAKE}&Password={FAKE}", f"/x?client_secret={M}&Password={M}"),
+    (f"/x?%74oken={FAKE}", f"/x?%74oken={M}"),
+    (f"/login?next=%2Fcb%3Ftoken%3D{FAKE}%26x%3D1", f"/login?next=%2Fcb%3Ftoken%3D{M}%26x%3D1"),
+    (f"/login?next=%2Fcb%3Fa%3D1%26sig%3D{FAKE}", f"/login?next=%2Fcb%3Fa%3D1%26sig%3D{M}"),
+    (f"GET /x?token={FAKE} HTTP/1.1", f"GET /x?token={M} HTTP/1.1"),
+    (f"/x?hmac={FAKE}#frag", f"/x?hmac={M}#frag"),
+    ("/voice/api/listen?display=192.168.1.99&v=1.21", "/voice/api/listen?display=192.168.1.99&v=1.21"),
+    ("/x?token=&a=1", "/x?token=&a=1"),
+    ("/x?page=2&sort=name", "/x?page=2&sort=name"),
+]
+
+
+class QueryRedactTests(SimpleTestCase):
+    def test_vectors(self):
+        for text, want in QUERY_VECTORS:
+            with self.subTest(text=text):
+                self.assertEqual(redact.query_secrets(text)[0], want)
+                self.assertEqual(redact.query_secrets(want), (want, 0))  # idempotent
+
+    def test_scrubber_keeps_the_rest_of_the_url(self):
+        # the older ``token=\S+`` rule would take the whole tail; the query rule runs first
+        scrubber = redact.Scrubber.__new__(redact.Scrubber)  # patterns only, no known values
+        scrubber.count = 0
+        line = f"GET /x?token={FAKE}&display=kitchen&v=1.22"
+        self.assertEqual(scrubber.patterns(line), f"GET /x?token={M}&display=kitchen&v=1.22")
+        self.assertEqual(scrubber.count, 1)
+
+    def test_sdk_already_redacted_lines(self):
+        line = '"WebSocket /voice/api/listen?display=1&screen=[redacted]" [accepted]'
+        self.assertEqual(redact.query_secrets(line)[0],
+                         f'"WebSocket /voice/api/listen?display=1&screen={M}" [accepted]')
+
+    def test_parity_with_the_sdk(self):
+        try:
+            from bdh_sdk import logredact
+        except ImportError:
+            self.skipTest("the pinned bdh-sdk has no logredact yet")
+        self.assertEqual(redact.QUERY_EXACT, logredact.EXACT)
+        self.assertEqual(redact.QUERY_CONTAINS, logredact.CONTAINS)
+        self.assertEqual(redact.QUERY_PAIR.pattern, logredact._PAIR.pattern)
+        for text, _ in QUERY_VECTORS:
+            self.assertEqual(redact.query_secrets(text, mark=logredact.MARK)[0], logredact.redact(text), text)
+
 
 class FilterTests(SimpleTestCase):
     NOW = datetime(2026, 1, 1, 12, 0, tzinfo=dt_timezone.utc)
