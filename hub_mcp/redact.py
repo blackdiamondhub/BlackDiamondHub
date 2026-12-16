@@ -50,7 +50,7 @@ VOICE_PATTERNS = (
 # tests/fixtures/logredact_vectors.json are a byte copy of the SDK's):
 # - a parameter list starts after a raw ``?`` or ``#`` (the fragment is its own list), or at a
 #   raw ``&``/``;`` directly followed by ``name=``; pairs split on raw ``&``/``;`` only (``%26``
-#   inside a value is part of it); a fragment's leading route (``#/callback?``) is kept and the
+#   inside a value is part of it); a fragment's leading route (``#/callback?``: starts with ``/`` or ``!``, no ``=`` before the ``?``) is kept and the
 #   parameters after its first ``?`` scanned; a list ends at whitespace, a quote, ``<``, ``>``, ``\``;
 # - a name is secret if, percent-decoded, it is in QUERY_EXACT or one of its words
 #   (split on ``_ - . ~ +`` and camelCase) is in QUERY_WORDS: ``api_key``, ``X-Amz-Signature``
@@ -76,6 +76,8 @@ _Q_ENC_AHEAD = re.compile(r"(?i)(?:(?!%3d|%3f|%26|%3b|%23)[A-Za-z0-9._~%+-])+%3d
 _Q_STOPS = frozenset("\"'<>\\")
 _Q_RAW = (("?",), ("#",), ("&", ";"), "=")
 _Q_ENC = (("%3f",), ("%23",), ("%26", "%3b"), "%3d")
+ROUTE_STARTS = ("/", "!")
+ROUTE_STARTS_ENC = ("/", "!", "%2f", "%21")
 
 
 def query_secret_name(name):
@@ -128,9 +130,11 @@ class _QueryScan:
             out.append(pair)
 
     def list(self, text, i, enc, frag, out):
-        qstart, fstart, seps, _ = _Q_ENC if enc else _Q_RAW
+        qstart, fstart, seps, eq = _Q_ENC if enc else _Q_RAW
         n = len(text)
-        route = frag  # a fragment may start with a route: #/callback?screen=...
+        # A fragment is a route (#/callback?screen=...) only if it starts with / or ! and has no
+        # = before its first ?; otherwise (#token=ab?cd) it is one parameter list.
+        route = frag and self.at(text, i, ROUTE_STARTS_ENC if enc else ROUTE_STARTS, enc) > 0
         while True:
             j = i
             while j < n:
@@ -139,6 +143,8 @@ class _QueryScan:
                     break
                 if self.at(text, j, seps, enc) or (not frag and self.at(text, j, fstart, enc)):
                     break
+                if route and self.at(text, j, (eq,), enc):
+                    route = False  # an assignment before the ?: a parameter list, not a route
                 if route and self.at(text, j, qstart, enc):
                     break
                 j += 1
