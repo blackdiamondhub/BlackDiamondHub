@@ -50,7 +50,8 @@ VOICE_PATTERNS = (
 # tests/fixtures/logredact_vectors.json are a byte copy of the SDK's):
 # - a parameter list starts after a raw ``?`` or ``#`` (the fragment is its own list), or at a
 #   raw ``&``/``;`` directly followed by ``name=``; pairs split on raw ``&``/``;`` only (``%26``
-#   inside a value is part of it); a list ends at whitespace, a quote, ``<``, ``>``, ``\``;
+#   inside a value is part of it); a fragment's leading route (``#/callback?``) is kept and the
+#   parameters after its first ``?`` scanned; a list ends at whitespace, a quote, ``<``, ``>``, ``\``;
 # - a name is secret if, percent-decoded, it is in QUERY_EXACT or one of its words
 #   (split on ``_ - . ~ +`` and camelCase) is in QUERY_WORDS: ``api_key``, ``X-Amz-Signature``
 #   are, ``keyboard``, ``author`` are not;
@@ -127,8 +128,9 @@ class _QueryScan:
             out.append(pair)
 
     def list(self, text, i, enc, frag, out):
-        _, fstart, seps, _ = _Q_ENC if enc else _Q_RAW
+        qstart, fstart, seps, _ = _Q_ENC if enc else _Q_RAW
         n = len(text)
+        route = frag  # a fragment may start with a route: #/callback?screen=...
         while True:
             j = i
             while j < n:
@@ -137,7 +139,18 @@ class _QueryScan:
                     break
                 if self.at(text, j, seps, enc) or (not frag and self.at(text, j, fstart, enc)):
                     break
+                if route and self.at(text, j, qstart, enc):
+                    break
                 j += 1
+            if route and j < n:
+                q = self.at(text, j, qstart, enc)
+                if q:
+                    # keep the route and its ?; what follows is the parameter list
+                    out.append(text[i:j + q])
+                    i = j + q
+                    route = False
+                    continue
+            route = False
             self.pair(text[i:j], enc, out)
             if j >= n or self.stop(text[j]):
                 return j

@@ -1,6 +1,6 @@
 {
   "about": "Shared vectors for the secret-looking query value rule (bdh-app-voice#47). Canonical copy: bdh-sdk bdh_sdk/testing/logredact_vectors.json. BlackDiamondHub (hub_mcp/tests/fixtures/) and bdh-display (test/fixtures/) carry byte-identical copies; the hub test compares its copy with the installed SDK's. In each case replace {F} with a fake value and {M} with the implementation's marker. All values are fake.",
-  "version": 2,
+  "version": 3,
   "fake": "Zm9vYmFyLmZha2UtdmFsdWU6ODAwMA",
   "cases": [
     {"name": "listen handshake", "in": "\"WebSocket /voice/api/listen?display=192.168.1.99&v=1.21&screen={F}\" [accepted]", "out": "\"WebSocket /voice/api/listen?display=192.168.1.99&v=1.21&screen={M}\" [accepted]"},
@@ -34,6 +34,12 @@
     {"name": "two urls", "in": "wss://h:9110/voice/api/listen?screen={F} then https://h/x?key={F}", "out": "wss://h:9110/voice/api/listen?screen={M} then https://h/x?key={M}"},
     {"name": "query string without ?", "in": "query b'display=1&screen={F}'", "out": "query b'display=1&screen={M}'"},
     {"name": "already redacted", "in": "\"WebSocket /l?display=1&screen={M}\" [accepted] /c%3Ftoken%3D{M}", "out": "\"WebSocket /l?display=1&screen={M}\" [accepted] /c%3Ftoken%3D{M}"},
+    {"name": "routed fragment", "in": "/app#/callback?screen={F}&sig={F}&v=1", "out": "/app#/callback?screen={M}&sig={M}&v=1"},
+    {"name": "routed fragment after a query", "in": "/app?display=1#/callback?access_token={F}", "out": "/app?display=1#/callback?access_token={M}"},
+    {"name": "routed fragment in a nested raw url", "in": "/login?next=https://h/app#/cb?token={F}&x=1", "out": "/login?next=https://h/app#/cb?token={M}&x=1"},
+    {"name": "routed fragment, once encoded", "in": "/login?next=%2Fapp%23%2Fcallback%3Fscreen%3D{F}%26sig%3D{F}", "out": "/login?next=%2Fapp%23%2Fcallback%3Fscreen%3D{M}%26sig%3D{M}"},
+    {"name": "routed fragment, once encoded, lower case", "in": "/login?next=%2fapp%23%2fcb%3ftoken%3d{F}", "out": "/login?next=%2fapp%23%2fcb%3ftoken%3d{M}"},
+    {"name": "routed fragment, benign", "in": "/app#/settings?page=2&keyboard=1", "out": "/app#/settings?page=2&keyboard=1"},
     {"name": "benign names", "in": "/x?keyboard=qwerty&author=ann&display=kitchen&pinned=1&signal=3&screens_page=2&zip_code=98040&monkey=1", "out": "/x?keyboard=qwerty&author=ann&display=kitchen&pinned=1&signal=3&screens_page=2&zip_code=98040&monkey=1"},
     {"name": "benign listen url", "in": "/voice/api/listen?display=192.168.1.99&v=1.21", "out": "/voice/api/listen?display=192.168.1.99&v=1.21"},
     {"name": "benign encoded value", "in": "/x?data=YWJj%3D%3D&page=2", "out": "/x?data=YWJj%3D%3D&page=2"},
