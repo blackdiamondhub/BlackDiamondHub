@@ -4,10 +4,18 @@
 <section class="hst-card ha-card" id="ha">
     <h3>What it can control in Home Assistant{% if c.changed %} · {{ c.changed }} scene{{ c.changed|pluralize }} need{{ c.changed|pluralize:"s," }} a check{% endif %}</h3>
     {% if c.status %}<div class="hst-note ha-top" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ c.status.text }}</div>{% endif %}
-    {% if c.dropped and not c.status %}<div class="hst-note warn ha-top ha-dropped" role="status"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> {{ c.dropped.text }}
-        {% if c.state == 'unlimited' %}{% if c.log_mode %} To let it control Home Assistant again, turn on Control Home Assistant under Permissions.{% endif %}{% elif c.state != 'rollback' %} Check what it can control below, then tap Save.{% endif %}</div>{% endif %}
+    {% if c.dropped and not c.status %}<div class="hst-note warn ha-top ha-dropped" role="status"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> <span><b>{{ c.dropped.text }}</b>
+        {% if c.state == 'unlimited' %}{% if c.dropped.restore %} In ‘Permissions’, tap ‘Change’, turn on ‘Control anything in Home Assistant’, then tap ‘Save’ there.{% elif c.update %} Use ‘Update to v{{ c.update }}’ to get a version that limits what {{ c.name }} can control.{% else %} This hub doesn't allow unlimited Home Assistant control. To use this feature again, {{ c.name }} needs a version that limits what it can control.{% endif %}{% elif c.state != 'rollback' %} Turn on only what you want {{ c.name }} to control below, then tap ‘Save’ in this card.{% endif %}</span></div>{% endif %}
 
     {% if c.state == 'unlimited' %}
+    {# The dropped note already says it's off (UX): no second "permission is off" line, only the scope hint the note doesn't give. #}
+    {% if c.dropped and not c.status and c.off and not c.refused %}
+    {% if c.dropped.restore %}
+    <div class="hst-row ha-line"><i class="fas fa-circle-info" aria-hidden="true"></i>
+        <div class="lbl"><small>{% if c.update %}Update it to limit what it can control.{% else %}A version that limits this isn't out yet.{% endif %}</small></div>
+    </div>
+    {% endif %}
+    {% else %}
     <div class="hst-row ha-line"><i class="fas fa-triangle-exclamation" style="color:#fcd34d" aria-hidden="true"></i>
         <div class="lbl">
             {% if c.refused %}<b>This version of {{ c.name }} asks to control anything in Home Assistant, so it can't control anything right now.</b>
@@ -16,6 +24,7 @@
             <small>{% if c.update %}Update it to limit what it can control.{% else %}A version that limits this isn't out yet.{% endif %}</small>
         </div>
     </div>
+    {% endif %}
     {% include 'hub_settings/_ha_used.html' with used=c.used %}
 
     {% elif c.state == 'rollback' %}

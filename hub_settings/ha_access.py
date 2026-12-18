@@ -342,7 +342,10 @@ def stamp(dt, now=None):
 def dropped_note(record, now=None):
     """What Manage says when the hub turned the app's Home Assistant control
     off itself (``ha_dropped``, services.reconcile_running) and nothing is in
-    force since: ``{"text"}``, or None. Plain words: no digests (#584)."""
+    force since, or None: ``text`` leads with what stopped working (UX),
+    ``detail`` (when and which version) goes under Details for support,
+    ``unlimited`` whether unlimited access was among what was turned off.
+    Plain words: no digests (#584)."""
     from django.utils.dateparse import parse_datetime
 
     info = record.ha_dropped if isinstance(record.ha_dropped, dict) else None
@@ -354,7 +357,9 @@ def dropped_note(record, now=None):
             else f"v{to}, which you hadn't approved")
     when = f" ({stamp(at, now)})" if at else ""
     name = app_names.install_name(record)
-    return {"text": f"Turned off by the hub{when}: {name} started running {what}."}
+    return {"text": f"The hub turned off Home Assistant control for {name} after the app changed.",
+            "detail": f"Turned off{when}: {name} started running {what}.",
+            "unlimited": bool(_legacy([s for s in info.get("strings") or () if isinstance(s, str)]))}
 
 
 def _hub_time(dt):
@@ -680,11 +685,15 @@ def card(record, *, limiting_update=False, names_of=names_for, reach=None, now=N
     pick_map = ha_policy.picks(record)
     uses = _uses(record.app_id, since=now - timedelta(days=USED_DAYS))
     found = findings(record, now=now, names_of=names_of)
+    dropped = dropped_note(record, now)
     out = {"name": name, "app_id": record.app_id, "log_mode": log_mode, "mode": ha_policy.mode(),
            # The time zone note only where the card shows a time: a use or a finding.
-           "support": sorted(calls), "tz_note": tz_note() if uses or found else "", "findings": found,
+           "support": ([dropped["detail"]] if dropped else []) + sorted(calls),
+           "tz_note": tz_note() if uses or found or dropped else "", "findings": found,
            "status": services.ha_access_status(record) if record.pending_access else None,
-           "dropped": dropped_note(record, now)}
+           # Unlimited access the hub turned off can be turned back on (the Permissions
+           # switch, services.set_permissions) only while the hub accepts it.
+           "dropped": dropped and dict(dropped, restore=dropped["unlimited"] and log_mode)}
     if not scoped_req:
         saved_before = bool(pick_map) or HaSceneApproval.objects.filter(install=record).exists() \
             or any(s.confirmed_at for s in pick_states.values())

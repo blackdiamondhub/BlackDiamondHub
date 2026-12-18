@@ -103,7 +103,9 @@ const top = (n, i) => { const r = document.createRange(); r.setStart(n, i); r.se
   const b = r.getClientRects(); return b.length ? b[0].top : null; };
 for (const row of document.querySelectorAll('.ap-item')) {
   const go = row.querySelector('.ap-go'); if (!go) continue;
-  const name = go.querySelector('b'), det = go.querySelector('small:not(.ap-flags)'), flags = go.querySelector('.ap-flags');
+  const name = go.querySelector('b'), det = go.querySelector('small:not(.ap-flags)');
+  // The visible copy: in the link (wide), or the full-width line under the row (phone).
+  const flags = [...row.querySelectorAll('.ap-flags')].find(f => f.getBoundingClientRect().width > 1);
   const label = name ? name.textContent.trim() : '?';
   const w = document.createTreeWalker(go, NodeFilter.SHOW_TEXT), chars = [];
   for (let n; (n = w.nextNode());) for (let i = 0; i < n.data.length; i++) chars.push([n, i]);
@@ -141,6 +143,7 @@ for (const row of document.querySelectorAll('.ap-item')) {
         const fl = ft.getBoundingClientRect().left;
         const lines = [...r.getClientRects()].filter(x => x.width > 0);
         if (lines.some(x => Math.abs(x.left - fl) > 1)) out.push([label, 'wrapped flag line not under its text', t]);
+        if (new Set(lines.map(x => Math.round(x.top))).size > 2) out.push([label, 'flag over two lines', t]);
         if (icons.length) {
           const ib = icons[0].getBoundingClientRect();
           if (ib.right > fl + 0.5) out.push([label, 'flag text overlaps its icon', t]);
@@ -150,7 +153,9 @@ for (const row of document.querySelectorAll('.ap-item')) {
       prev = b.bottom;
     }
   }
-  const rb = row.getBoundingClientRect(), mid = rb.top + rb.height / 2;
+  // Centred in the row, or in its first line when the flags have a line of their own.
+  const out1 = flags && flags.matches('.ap-flags-out');
+  const rb = (out1 ? go : row).getBoundingClientRect(), mid = rb.top + rb.height / 2;
   for (const s of ['.ap-st', '.go']) {
     const e = row.querySelector(s); if (!e) continue;
     const b = e.getBoundingClientRect();

@@ -84,6 +84,17 @@
     .ap-item .ap-flags .ap-ft { display: block; min-width: 0; }
     /* A short marker stays on one line (as before the flags became rows); only long flags wrap. */
     .ap-item .ap-flags > .ap-check .ap-ft { white-space: nowrap; }
+    /* The phone copy (UX): beside the status the flags got ~110 px and wrapped to four lines;
+       on a phone they take a full-width line under the row's details, lined up with the name
+       (48 px icon + 18 px gap). The row's link still covers it: one tappable row. */
+    .ap-item small.ap-flags-out { display: none; flex-direction: column; align-items: flex-start; gap: 3px; }
+    @media (max-width: 600px) {
+        .ap-item .ap-go small.ap-flags:not(.ap-flags-out) { position: absolute; width: 1px; height: 1px; overflow: hidden;
+            clip-path: inset(50%); white-space: nowrap; }
+        .ap-item small.ap-flags-out { display: flex; flex: 1 0 100%; margin: 3px 0 0 66px; max-width: calc(100% - 66px); }
+        .ap-item:has(> .ap-flags-out) { row-gap: 0; }
+        .ap-item:has(> .ap-flags-out) > a.ap-go { justify-content: flex-end; }
+    }
     .ap-note.bad { color: #ff8a80; }
     /* A third-party app's Control appliances row: information, the Settings accent blue, hanging indent. */
     .hst-row .lbl small.ap-3p { display: flex; align-items: baseline; gap: 6px; margin-top: 4px; color: var(--acc2); }

@@ -3239,11 +3239,15 @@ def _binding(install, view, generation):
       binding began (``ha_image`` not set yet). Never while the supervisor
       holds a rollback pin: a rolled-back build that later becomes the
       catalog's head is still a rollback.
-    * MISMATCH: another version, or another build of it the hub didn't
-      admit (an older build: the supervisor's own rollback).
+    * MISMATCH: another version, or, on positive evidence only, another
+      build of it: one the hub admitted before the bound or the admitted
+      build, or from another publisher; a rollback pin; or a build a
+      current catalog copy doesn't list (or lists for another version or
+      publisher).
     * UNCONFIRMED: the hub can't tell (the container isn't running, no
       image or token fingerprint, the catalog build unknown, the caller's
-      token isn't the one the container runs). A supervisor too old to
+      token isn't the one it runs, or the hub's catalog copy can't be read
+      or isn't current: it defers rather than drop, #584). A supervisor too old to
       report the container's evidence never gets BOUND or ADOPT."""
     if "container_image" not in view:
         how = _binding_on(install, view, generation, view.get("image") or "", view.get("token_id"))
@@ -3283,9 +3287,65 @@ def _binding_on(install, view, generation, image, tid):
         return ADOPT
     if not install.ha_image and "catalog_image" not in view:
         return ADOPT  # first sight on a supervisor too old to name the catalog's build
+    if _admitted_before(install, image):
+        return MISMATCH  # the hub admitted it, then a newer build or another publisher's: a rollback
+    if catalog_image and _same_build(image, catalog_image):
+        return ADOPT
     if not catalog_image:
         return UNCONFIRMED
-    return ADOPT if _same_build(image, catalog_image) else MISMATCH
+    return _hub_catalog_says(install, image)
+
+
+def _admitted_before(install, image):
+    """Positive evidence that ``image`` isn't the build to run now: the hub
+    admitted it for ``install`` from another publisher, before the bound
+    build, or before the build it admitted since (``admitted_image``)."""
+    running = _first_admission(install, image)
+    if running is None:
+        return False
+    if install.publisher and running.publisher != install.publisher:
+        return True
+    for other in (install.ha_image, install.admitted_image):
+        if other and not _same_build(other, image):
+            seen = _first_admission(install, other)
+            if seen is not None and running.pk < seen.pk:
+                return True
+    return False
+
+
+# How long a catalog copy counts as current for judging a build: an hourly
+# refresh plus slack. Older (the catalog can't be fetched), the hub defers.
+CATALOG_CURRENT_FOR = 3600.0 + 900.0
+_deferred_logged = {}
+
+
+def _hub_catalog_says(install, image):
+    """The build that runs isn't the supervisor's catalog build and the hub
+    holds no admission for it: the hub's own catalog copy decides, read
+    without waiting on the network (an RPC may be waiting). MISMATCH only on
+    positive evidence: a current copy that doesn't list the build, or lists
+    it for another version or publisher. Otherwise (no copy, a copy not
+    confirmed current, or a listed build the hub hasn't admitted yet) it
+    defers (#584): UNCONFIRMED keeps the grants and the binding, and the
+    next sweep looks again."""
+    data = catalog.snapshot()
+    if data is not None and catalog.confirmed_age() < CATALOG_CURRENT_FOR:
+        entry = catalog.by_image(install.app_id, image, data=data)
+        if entry is None:
+            return MISMATCH
+        if (entry.get("version") or "") != install.version \
+                or (install.publisher and entry.publisher and entry.publisher != install.publisher):
+            return MISMATCH
+        why = "the catalog lists it, but the hub hasn't admitted it yet"
+    else:
+        why = "the catalog can't be read now"
+    key = (install.app_id, _digest(image))
+    now = time.monotonic()
+    if now - _deferred_logged.get(key, -1e9) >= 900:
+        _deferred_logged[key] = now
+        log.warning("%s: runs %s, not the build its Home Assistant access is bound to, and %s; "
+                    "its access stays as it is until the hub can tell", install.app_id, _digest(image), why)
+    return UNCONFIRMED
 
 
 def _first_admission(install, image):
@@ -3448,6 +3508,12 @@ def reconcile_all():
     except supervisor.SupervisorError as exc:
         log.info("HA access not reconciled: %s", exc)
         return done
+    try:
+        # A build the supervisor runs is judged against a current catalog
+        # (_hub_catalog_says); without one the sweep defers, never drops.
+        catalog.refresh()
+    except catalog.CatalogError as exc:
+        log.info("catalog not refreshed for the HA access sweep: %s", exc)
     for record in AppInstall.objects.filter(runtime=AppInstall.CONTAINER, pending_access__isnull=True):
         if record.app_id not in views or not ha_policy.current_grants(record):
             continue

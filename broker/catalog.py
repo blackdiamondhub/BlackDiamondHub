@@ -41,7 +41,7 @@ DEFAULT_URL = "https://raw.githubusercontent.com/blackdiamondhub/bdh-app-catalog
 transport = None
 
 _lock = threading.Lock()
-_cache = {"data": None, "etag": "", "fetched": 0.0, "dir": None, "disk_mtime": 0.0}
+_cache = {"data": None, "etag": "", "fetched": 0.0, "dir": None, "disk_mtime": 0.0, "ok": 0.0}
 
 
 class CatalogError(Exception):
@@ -166,7 +166,7 @@ def _ensure_loaded():
 
 def reset():
     with _lock:
-        _cache.update(data=None, etag="", fetched=0.0, dir=None, disk_mtime=0.0)
+        _cache.update(data=None, etag="", fetched=0.0, dir=None, disk_mtime=0.0, ok=0.0)
         _background["thread"] = None
 
 
@@ -187,7 +187,7 @@ def refresh(force=False):
             _cache["fetched"] = time.time() - MAX_AGE + 300  # retry in 5 minutes, not every call
             raise CatalogError(f"catalog fetch failed: {exc}") from exc
         if resp.status_code == 304 and _cache["data"] is not None:
-            _cache["fetched"] = time.time()
+            _cache["fetched"] = _cache["ok"] = time.time()
             _touch_disk()
             _cache["disk_mtime"] = _disk_mtime()
             return "unchanged"
@@ -207,7 +207,7 @@ def refresh(force=False):
             raise
         etag = resp.headers.get("etag", "")
         _save_disk(raw, etag)
-        _cache.update(data=data, etag=etag, fetched=time.time(), disk_mtime=_disk_mtime())
+        _cache.update(data=data, etag=etag, fetched=time.time(), disk_mtime=_disk_mtime(), ok=time.time())
         return "updated"
 
 
@@ -275,6 +275,16 @@ def snapshot():
             finally:
                 _lock.release()
     return data
+
+
+def confirmed_age():
+    """Seconds since this hub last knew its catalog copy was current (a fetch
+    that answered, here or by another process saving the shared copy);
+    infinite when never. ``fetched`` can't say: a failure backdates it."""
+    root = str(cache_dir())
+    ok = _cache["ok"] if _cache["dir"] == root else 0.0
+    last = max(ok, _disk_mtime())
+    return time.time() - last if last else float("inf")
 
 
 # --- reading it ----------------------------------------------------------------

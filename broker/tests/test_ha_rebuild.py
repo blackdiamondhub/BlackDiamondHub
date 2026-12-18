@@ -10,17 +10,20 @@ while it runs a build the hub admitted for its version after the bound one;
 a real unexpected build still loses its writes, and says so on Manage; the
 admin can turn the access back on."""
 import hashlib
+from unittest import mock
 
+import httpx
 from django.contrib.auth import get_user_model
 from django.urls import reverse
 
-from broker import ha_policy, services, supervisor
+from broker import catalog, ha_policy, services, supervisor
 from broker.models import AdmittedBuild, AppInstall, AuditEntry
 from broker.tokens import token_for
 from hub_settings import ha_access
 
 from .test_ha_access import KITCHEN, LEGACY, v, version
 from .test_ha_bound import BoundBase
+from .test_supervisor import catalog_data
 
 MINE = "blackdiamondhub"
 
@@ -151,11 +154,15 @@ class UnexpectedBuildStillDropsTests(RebuildBase):
         record = self.assert_dropped(token)
         self.assertEqual(record.ha_image, first)
         note = ha_access.dropped_note(record)
-        self.assertIn("Turned off by the hub", note["text"])
-        self.assertIn("a build of v1.0.0 you hadn't approved", note["text"])
-        self.assertNotIn("sha256", note["text"])
+        self.assertEqual(note["text"], "The hub turned off Home Assistant control for "
+                         f"{ha_access.card(record)['name']} after the app changed.")
+        self.assertIn("a build of v1.0.0 you hadn't approved", note["detail"])
+        self.assertTrue(note["detail"].startswith("Turned off ("), note["detail"])
+        self.assertNotIn("sha256", note["text"] + note["detail"])
         self.assertEqual(ha_access.list_flag(record), ("Home Assistant control turned off", True))
-        self.assertEqual(ha_access.card(record)["dropped"], note)
+        self.assertEqual(ha_access.card(record)["dropped"], dict(note, restore=False))
+        # When and which version: under Details for support, not in the headline (UX).
+        self.assertEqual(ha_access.card(record)["support"][0], note["detail"])
 
     def test_a_build_from_another_publisher_is_not_adopted(self):
         token = self.installed(KITCHEN)
@@ -172,6 +179,88 @@ class UnexpectedBuildStillDropsTests(RebuildBase):
         token = self.installed(KITCHEN)
         self.sup.pinned = True
         self.rebuilt(build("pinned"), catalog=build("pinned"))
+        self.assert_dropped(token)
+
+
+class CatalogUnavailableDefersTests(RebuildBase):
+    """A build the hub holds no admission for, while it can't read a current
+    catalog: it defers (keeps the grants and the binding, logs, looks again
+    next sweep); it drops only once a current catalog says the build isn't
+    the one to run."""
+
+    def unknown_build_runs(self, perm):
+        token = self.installed(perm)
+        bound = self.record().ha_image
+        self.running, self.catalog = build("applied-unseen"), build("catalog-head")
+        supervisor.forget_views()
+        return token, bound
+
+    def assert_deferred(self, perm, bound):
+        record = self.record()
+        self.assertEqual(ha_policy.current_grants(record), [perm])
+        self.assertEqual(record.ha_image, bound)
+        self.assertIsNone(record.ha_dropped)
+        self.assertFalse(AuditEntry.objects.filter(app_id="hello", op="ha.reconciled").exists())
+
+    def catalog_down(self):
+        self.served = httpx.ConnectError("no route to GitHub")
+        aged = mock.patch("broker.catalog.confirmed_age", lambda: float("inf"))
+        aged.start()
+        self.addCleanup(aged.stop)
+        return aged
+
+    def sweep_defers(self, perm):
+        token, bound = self.unknown_build_runs(perm)
+        self.catalog_down()
+        services._deferred_logged.clear()
+        with self.assertLogs("broker.services", "WARNING") as logs:
+            self.assertEqual(services.reconcile_all(), [])
+        self.assertIn("can't be read now", "\n".join(logs.output))
+        self.assert_deferred(perm, bound)
+        self.light(token)  # an app's own call defers the same way
+        self.assert_deferred(perm, bound)
+
+    def test_the_sweep_defers_limited_access_while_the_catalog_cant_be_read(self):
+        self.sweep_defers(KITCHEN)
+
+    def test_the_sweep_defers_unlimited_access_while_the_catalog_cant_be_read(self):
+        self.sweep_defers(LEGACY)
+
+    def test_with_no_catalog_copy_at_all_it_defers(self):
+        _, bound = self.unknown_build_runs(KITCHEN)
+        catalog.reset()
+        self.served = httpx.ConnectError("down")
+        with mock.patch("broker.catalog.snapshot", lambda: None):
+            services.reconcile_all()
+        self.assert_deferred(KITCHEN, bound)
+
+    def test_a_build_the_current_catalog_lists_but_the_hub_hasnt_admitted_defers(self):
+        _, bound = self.unknown_build_runs(KITCHEN)
+        listed = catalog_data(v("1.0.0", KITCHEN) | {"image": self.running})
+        listed["apps"]["hello"]["repo"] = f"{MINE}/bdh-app-hello"
+        self.served = listed
+        catalog.refresh(force=True)
+        services.reconcile_all()
+        self.assert_deferred(KITCHEN, bound)
+
+    def test_once_a_current_catalog_doesnt_list_it_the_writes_drop(self):
+        token, _ = self.unknown_build_runs(KITCHEN)
+        aged = self.catalog_down()
+        services.reconcile_all()
+        self.assertEqual(ha_policy.current_grants(self.record()), [KITCHEN])
+        aged.stop()
+        self.served = catalog_data(v("1.0.0", KITCHEN))
+        catalog.refresh(force=True)
+        services.reconcile_all()
+        self.assert_dropped(token)
+
+    def test_known_evidence_drops_even_while_the_catalog_is_down(self):
+        token = self.installed(KITCHEN)
+        first = self.running
+        self.rebuilt(build("newer"), catalog=build("newer"))
+        self.assertEqual(self.light(token).status_code, 200)
+        self.catalog_down()
+        self.rebuilt(first, catalog=build("newer"))  # an older build the hub admitted before
         self.assert_dropped(token)
 
 
@@ -238,3 +327,53 @@ class ApproveAgainTests(RebuildBase):
         self.assertEqual(ha_policy.current_grants(record), [KITCHEN])
         self.assertIsNone(record.ha_dropped)
         self.assertEqual(self.light(token).status_code, 200)
+
+    # What Manage tells the admin to do (UX copy): one instruction per case.
+    def card_text(self, **kw):
+        import html as htmllib
+        import re
+
+        from django.template.loader import render_to_string
+
+        c = ha_access.card(self.record(), **kw)
+        page = render_to_string("hub_settings/_ha_card.html", {"ha_card": c, "app": {"id": "hello"}})
+        return c["name"], " ".join(htmllib.unescape(re.sub(r"<[^>]+>", " ", page)).split())
+
+    def note_of(self, text):
+        return text.split("Details for support")[0]
+
+    def test_manage_says_how_to_turn_unlimited_access_back_on(self):
+        self.dropped(LEGACY)
+        name, text = self.card_text()
+        head = f"The hub turned off Home Assistant control for {name} after the app changed."
+        self.assertIn(head + " In ‘Permissions’, tap ‘Change’, turn on ‘Control anything in Home Assistant’, "
+                      "then tap ‘Save’ there.", text)
+        # The switch it names is the one the Permissions form shows.
+        from hub_settings import apps_views
+        self.assertEqual(apps_views.describe(LEGACY)["title"], "Control anything in Home Assistant")
+        self.assertNotIn("that permission is off", text)  # said once, by the note
+        self.assertIn("A version that limits this isn't out yet.", text)  # the scope hint stays
+        self.assertNotIn("v1.0.0", self.note_of(text))  # build details are for support
+        self.assertIn("a build of v1.0.0 you hadn't approved", text.split("Details for support")[1])
+
+    def test_manage_says_when_the_hub_no_longer_allows_unlimited_access(self):
+        self.dropped(LEGACY)
+        ha_policy.set_legacy_accept(False)
+        name, text = self.card_text()
+        self.assertIn("This hub doesn't allow unlimited Home Assistant control. To use this feature again, "
+                      f"{name} needs a version that limits what it can control.", text)
+        self.assertNotIn("Control anything in Home Assistant", self.note_of(text))
+        self.assertNotIn("that permission is off", text)
+
+    def test_manage_points_to_a_limiting_update_when_there_is_one(self):
+        self.dropped(LEGACY)
+        ha_policy._store_mode("enforce")
+        name, text = self.card_text(limiting_update="1.2.0")
+        self.assertIn(f"Use ‘Update to v1.2.0’ to get a version that limits what {name} can control.", text)
+        self.assertNotIn("Permissions", self.note_of(text))
+
+    def test_manage_says_to_turn_on_limited_access_then_save_on_the_card(self):
+        self.dropped(KITCHEN)
+        name, text = self.card_text()
+        self.assertIn(f"The hub turned off Home Assistant control for {name} after the app changed. "
+                      f"Turn on only what you want {name} to control below, then tap ‘Save’ in this card.", text)
