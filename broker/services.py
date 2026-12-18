@@ -6,6 +6,7 @@ index is the supervisor's slot) and what the admin approved. An update that
 asks for more than was approved (permissions, network, companions) raises
 :class:`ReapprovalRequired` until it is approved.
 """
+import hashlib
 import json
 import logging
 import re
@@ -998,9 +999,15 @@ def _restore(record, before, *, reput):
 
 def dropped_token(record):
     """What names the hub's current drop of ``record``'s Home Assistant
-    access (``ha_dropped``) on a form that offers to turn it back on, or ""."""
+    access (``ha_dropped``) and the build it would be turned back on for (the
+    version, the bound build and its token generation) on a form that offers
+    to: a form loaded before the app changed again never matches (#584), or
+    "" when nothing was dropped."""
     info = record.ha_dropped if isinstance(record.ha_dropped, dict) else None
-    return str(info.get("at") or "") if info else ""
+    if not info or not info.get("at"):
+        return ""
+    named = "|".join((str(info["at"]), record.version or "", record.ha_image or "", str(record.generation)))
+    return hashlib.sha256(named.encode()).hexdigest()[:40]
 
 
 def set_permissions(app_id, permissions, *, keep_scoped_ha=False, restore=""):
@@ -1012,10 +1019,12 @@ def set_permissions(app_id, permissions, *, keep_scoped_ha=False, restore=""):
     and nothing is recorded as declined.
 
     ``restore``: the :func:`dropped_token` of the drop the form was loaded
-    after. Only with the current one does a checked unlimited string the
-    hub turned off come back (the admin turned that switch on, on a form
-    that showed it off): a form from before the drop, another form's save,
-    or one from before a later drop never restores anything (#584)."""
+    after. Only with the current one, checked here under the app's lease,
+    does a checked unlimited string the hub turned off come back (the admin
+    turned that switch on, on a form that showed it off): a form from before
+    the drop, another form's save, one from before a later drop, or one
+    loaded before the app moved to another version or build never restores
+    anything (#584)."""
     from . import shares
 
     with leases.held(app_id, "access"), transaction.atomic():
@@ -3207,6 +3216,9 @@ def reconcile_running(record, view, *, build=False):
             row.ha_dropped = {"at": timezone.now().isoformat(), "strings": sorted(set(had)), "from": old_version,
                               "to": live, "build": bool(build and old_version == live)}
             fields.append("ha_dropped")
+        if row.ha_paused:
+            row.ha_paused = None
+            fields.append("ha_paused")
         with leases.fence():
             row.save(update_fields=fields)
         AuditEntry.record(row.app_id, "ha.reconciled", True, json.dumps(
@@ -3215,7 +3227,8 @@ def reconcile_running(record, view, *, build=False):
     log.warning("%s: the supervisor runs %s (%s), not the build its Home Assistant access was approved "
                 "for; its writes are off until the admin approves them again", row.app_id, live,
                 _digest(image))
-    for name in ("version", "requested_permissions", "granted_permissions", "ha_held", "ha_image", "ha_dropped"):
+    for name in ("version", "requested_permissions", "granted_permissions", "ha_held", "ha_image", "ha_dropped",
+                 "ha_paused"):
         setattr(record, name, getattr(row, name))
     return True
 
@@ -3494,9 +3507,11 @@ def _ha_access_now(install, generation, deadline):
         return install
     how = _binding(install, view, generation)
     if how == BOUND:
+        _unpaused(install)
         return install
     if how == ADOPT:
         _adopt_build(install, running_image(view))
+        _unpaused(install)
         return install
     if how == UNCONFIRMED:
         install.running_unconfirmed = True
@@ -3521,6 +3536,9 @@ def _ha_access_now(install, generation, deadline):
                     install.running_unconfirmed = True  # it couldn't be settled now
             elif again == ADOPT:
                 _adopt_build(install, running_image(now))
+                _unpaused(install)
+            elif again == BOUND:
+                _unpaused(install)
             elif again == UNVERIFIED:
                 _unverified(install)
             elif again == UNCONFIRMED:
@@ -3537,6 +3555,29 @@ def _unverified(install):
     Home Assistant write it makes is refused (``not_ready``), legacy ones
     too, while its grants stay stored for when it is (#584)."""
     install.running_unconfirmed = install.running_unverified = True
+    _paused(install, sweep=False)
+
+
+def _paused(install, *, sweep):
+    """Record that ``install``'s writes are paused (``ha_paused``): Manage says
+    so at once; the Apps list once a later ``app_autoupdate`` sweep still
+    finds it paused (``checks``), never on the first check (UX)."""
+    if not install.ha_paused:
+        info = {"since": timezone.now().isoformat(), "checks": 0}
+        if AppInstall.objects.filter(pk=install.pk, ha_paused__isnull=True).update(ha_paused=info):
+            install.ha_paused = info
+        return
+    if sweep:
+        info = dict(install.ha_paused, checks=int(install.ha_paused.get("checks") or 0) + 1)
+        AppInstall.objects.filter(pk=install.pk).update(ha_paused=info)
+        install.ha_paused = info
+
+
+def _unpaused(install):
+    """The hub can tell the build ``install`` runs again: the pause ends."""
+    if getattr(install, "ha_paused", None):
+        AppInstall.objects.filter(pk=install.pk).update(ha_paused=None)
+        install.ha_paused = None
 
 
 def _view_now(app_id, deadline=None):
@@ -3576,6 +3617,11 @@ def reconcile_all():
                 how = _binding(fresh, now, None) if now else UNCONFIRMED
                 if how == ADOPT:
                     _adopt_build(fresh, running_image(now))
+                    _unpaused(fresh)
+                elif how == BOUND:
+                    _unpaused(fresh)
+                elif how == UNVERIFIED:
+                    _paused(fresh, sweep=True)  # the grants stay; Manage and the Apps list say so
                 elif how == MISMATCH and reconcile_running(fresh, now, build=True):
                     supervisor.forget_view(record.app_id)
                     done.append(record.app_id)

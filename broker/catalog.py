@@ -138,8 +138,27 @@ def _touch_disk():
         pass
 
 
-def _disk_mtime():
+def _mark_failed():
+    """A refresh failed: here, and for every process sharing the cache dir
+    (``refresh_failed``'s mtime), so none takes the copy as current (#584)."""
+    _cache["failed"] = time.time()
+    marker = _paths()[0].with_name("refresh_failed")
     try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+        os.utime(marker)
+    except OSError as exc:
+        log.warning("catalog refresh failure not shared: %s", exc)
+
+
+def _failed_mtime():
+    try:
+        return _paths()[0].with_name("refresh_failed").stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _disk_mtime():    try:
         return _paths()[0].stat().st_mtime
     except OSError:
         return 0.0
@@ -167,6 +186,10 @@ def _ensure_loaded():
 def reset():
     with _lock:
         _cache.update(data=None, etag="", fetched=0.0, dir=None, disk_mtime=0.0, ok=0.0, failed=0.0)
+        try:
+            _paths()[0].with_name("refresh_failed").unlink()
+        except OSError:
+            pass
         _background["thread"] = None
 
 
@@ -185,7 +208,8 @@ def refresh(force=False):
                 resp = client.get(url(), headers=headers)
         except httpx.HTTPError as exc:
             # retry in 5 minutes, not every call
-            _cache["fetched"], _cache["failed"] = time.time() - MAX_AGE + 300, time.time()
+            _cache["fetched"] = time.time() - MAX_AGE + 300
+            _mark_failed()
             raise CatalogError(f"catalog fetch failed: {exc}") from exc
         if resp.status_code == 304 and _cache["data"] is not None:
             _cache["fetched"] = _cache["ok"] = time.time()
@@ -193,19 +217,22 @@ def refresh(force=False):
             _cache["disk_mtime"] = _disk_mtime()
             return "unchanged"
         if resp.status_code != 200:
-            _cache["fetched"], _cache["failed"] = time.time() - MAX_AGE + 300, time.time()
+            _cache["fetched"] = time.time() - MAX_AGE + 300
+            _mark_failed()
             raise CatalogError(f"catalog fetch failed: HTTP {resp.status_code}")
         raw = resp.content
         if len(raw) > MAX_BYTES:
-            _cache["failed"] = time.time()
+            _mark_failed()
             raise CatalogError("catalog is too large")
         try:
             data = validate(json.loads(raw))
         except ValueError as exc:
-            _cache["fetched"], _cache["failed"] = time.time() - MAX_AGE + 300, time.time()
+            _cache["fetched"] = time.time() - MAX_AGE + 300
+            _mark_failed()
             raise CatalogError(f"catalog is not JSON: {exc}") from exc
         except CatalogError:
-            _cache["fetched"], _cache["failed"] = time.time() - MAX_AGE + 300, time.time()
+            _cache["fetched"] = time.time() - MAX_AGE + 300
+            _mark_failed()
             raise
         etag = resp.headers.get("etag", "")
         _save_disk(raw, etag)
@@ -282,13 +309,13 @@ def snapshot():
 def confirmed_age():
     """Seconds since this hub last knew its catalog copy was current (a fetch
     that answered, here or by another process saving the shared copy);
-    infinite when never, or when this process's own last fetch failed since
-    (the copy may predate what was published meanwhile). ``fetched`` can't
-    say: a failure backdates it."""
+    infinite when never, or when a fetch failed since, in this process or any
+    other sharing the cache dir (``refresh_failed``): the copy may predate
+    what was published meanwhile. ``fetched`` can't say: a failure backdates it."""
     root = str(cache_dir())
     ok = _cache["ok"] if _cache["dir"] == root else 0.0
     last = max(ok, _disk_mtime())
-    if not last or _cache.get("failed", 0.0) > last:
+    if not last or max(_cache.get("failed", 0.0), _failed_mtime()) > last:
         return float("inf")
     return time.time() - last
 

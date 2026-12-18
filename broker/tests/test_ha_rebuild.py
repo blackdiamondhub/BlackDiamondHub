@@ -292,6 +292,86 @@ class UnverifiedBuildTests(RebuildBase):
         self.assert_waiting(LEGACY, bound, token)
         self.recovers(LEGACY, token)
 
+    def test_another_process_never_drops_on_a_copy_the_sweeps_refresh_couldnt_confirm(self):
+        # Round 2, item 3: app_autoupdate (the sweep) and the broker answering the app's calls
+        # are separate processes sharing the cache dir; the broker's copy is minutes old and
+        # its own last fetch answered. The sweep's refresh fails: the broker must wait too.
+        token, bound = self.unknown_build_runs(LEGACY, head="")
+        catalog.refresh(force=True)  # minutes old, from before the rebuild was published
+        self.catalog_down()
+        services.reconcile_all()  # the sweep's refresh fails
+        catalog._cache.update(failed=0.0, ok=catalog._disk_mtime())  # the broker never saw that failure
+        self.assertEqual(catalog.confirmed_age(), float("inf"))
+        self.assert_waiting(LEGACY, bound, token)  # its call is refused, nothing dropped
+        self.recovers(LEGACY, token)
+        self.assertLess(catalog.confirmed_age(), services.CATALOG_CURRENT_FOR)  # an answer clears it
+
+    def test_a_refresh_that_answers_after_another_processes_failure_is_current_again(self):
+        catalog.refresh(force=True)
+        self.catalog_down()
+        with self.assertRaises(catalog.CatalogError):
+            catalog.refresh(force=True)
+        catalog._cache.update(failed=0.0)  # read from a process that didn't fail itself
+        self.assertEqual(catalog.confirmed_age(), float("inf"))
+        self.served = self.listed()
+        catalog.refresh(force=True)
+        self.assertLess(catalog.confirmed_age(), services.CATALOG_CURRENT_FOR)
+
+    # -- what the admin sees while it waits (UX) ---------------------------------------------
+
+    def apps_page(self):
+        users = get_user_model().objects
+        admin = users.filter(username="stefan").first() or users.create_superuser("stefan", "s@example.com", "pw")
+        self.client.force_login(admin)
+        return self.client.get(reverse("hub_settings_apps")).content.decode()
+
+    def manage_note(self):
+        from django.template.loader import render_to_string
+
+        c = ha_access.card(self.record())
+        return c["name"], render_to_string("hub_settings/_ha_card.html", {"ha_card": c, "app": {"id": "hello"}})
+
+    def test_a_pause_says_so_on_manage_at_once_and_on_the_apps_list_after_the_next_check(self):
+        token, bound = self.unknown_build_runs(LEGACY)
+        self.catalog_down()
+        self.assertEqual(self.reason(self.light(token)), "not_ready")  # the app's call finds it first
+        name, page = self.manage_note()
+        self.assertIn(f"Home Assistant control is paused for {name}. Your choices are saved. The hub will "
+                      "check the running version again.", page)
+        self.assertNotIn("turned off", page)
+        self.assertNotIn("Home Assistant control paused", self.apps_page())  # not on the first check
+        services.reconcile_all()  # the next normal check still can't tell
+        self.assertEqual(ha_access.list_flag(self.record()), ("Home Assistant control paused", False))
+        self.assertIn("Home Assistant control paused", self.apps_page())
+        self.assert_waiting(LEGACY, bound)
+        self.recovers(LEGACY, token)  # the pause ends: both clear, no admin action
+        self.assertIsNone(self.record().ha_paused)
+        self.assertNotIn("is paused", self.manage_note()[1])
+        self.assertNotIn("Home Assistant control paused", self.apps_page())
+
+    def test_a_pause_the_sweep_finds_first_is_listed_from_its_second_check(self):
+        token, bound = self.unknown_build_runs(KITCHEN)
+        self.catalog_down()
+        services.reconcile_all()
+        self.assertTrue(self.record().ha_paused)
+        self.assertNotEqual(ha_access.list_flag(self.record()), ("Home Assistant control paused", False))
+        services.reconcile_all()
+        self.assertEqual(ha_access.list_flag(self.record()), ("Home Assistant control paused", False))
+
+    def test_a_pause_that_ends_in_a_drop_shows_only_the_drop(self):
+        token, _ = self.unknown_build_runs(KITCHEN, head="")
+        self.catalog_down()
+        services.reconcile_all()
+        services.reconcile_all()
+        self.assertTrue(self.record().ha_paused)
+        self.served = self.listed(ver="0.9.0")  # the catalog answers: another version's build
+        services.reconcile_all()
+        self.assert_dropped(token)
+        record = self.record()
+        self.assertIsNone(record.ha_paused)
+        self.assertEqual(ha_access.list_flag(record), ("Home Assistant control turned off", True))
+        self.assertNotIn("is paused", self.manage_note()[1])
+
     # -- review 1: the supervisor's head is never proof on its own --------------------------
 
     def head_listed_unadmitted(self, how):
@@ -415,6 +495,38 @@ class ApproveAgainTests(RebuildBase):
         self.post(["alerts", LEGACY], ha_restore=earlier)
         self.assertEqual(ha_policy.current_grants(self.record()), [])
 
+    # Round 2, item 5: the form names the build too.
+    def test_a_form_loaded_before_another_build_was_bound_never_turns_it_on_for_that_one(self):
+        self.dropped(LEGACY)
+        stale = self.restore()
+        AppInstall.objects.filter(app_id="hello").update(ha_image=build("bound-since"))
+        self.assertNotEqual(self.restore(), stale)
+        self.admin()
+        self.post(["alerts", LEGACY], ha_restore=stale)
+        record = self.record()
+        self.assertEqual(ha_policy.current_grants(record), [])
+        self.assertTrue(record.ha_dropped)
+
+    def test_a_form_loaded_before_an_update_never_turns_it_on_for_the_new_version(self):
+        token = self.dropped(LEGACY)
+        stale = self.restore()
+        # The hub updates it to 1.1.0 (still asking for the same unlimited access) while its
+        # writes are off: the drop note stays, the access binds to 1.1.0's build.
+        self.publish(v("1.1.0", LEGACY), v("1.0.0", LEGACY))
+        self.running = self.catalog = version("1.1.0")["image"]
+        services.update_to("hello", approve=True)
+        record = self.record()
+        self.assertEqual((record.version, record.ha_image), ("1.1.0", version("1.1.0")["image"]))
+        self.assertTrue(record.ha_dropped)
+        self.assertEqual(ha_policy.current_grants(record), [])
+        self.admin()
+        self.post(["alerts", LEGACY], ha_restore=stale)
+        self.assertEqual(ha_policy.current_grants(self.record()), [])
+        # A form loaded now, on 1.1.0, does: the admin chose it for the build that runs.
+        self.post(["alerts", LEGACY], ha_restore=self.restore())
+        self.assertEqual(ha_policy.current_grants(self.record()), [LEGACY])
+        self.assertEqual(self.light(token_for(self.record())).status_code, 200)
+
     def test_an_unrelated_save_on_a_fresh_form_leaves_it_off(self):
         self.dropped(LEGACY)
         self.admin()
@@ -460,10 +572,21 @@ class ApproveAgainTests(RebuildBase):
         c = ha_access.card(self.record())
         self.assertFalse(c["dropped"]["restore"])
         name, text = self.card_text()
-        self.assertIn(f"This version of {name} asks for different unlimited access, so it can't be turned "
-                      f"back on. To use this feature again, {name} needs a version that limits what it can "
-                      "control.", text)
+        self.assertIn(f"The hub turned off Home Assistant control for {name} after the app changed. "
+                      "This version asks for different Home Assistant permissions, so the hub can't restore "
+                      "the previous access. The app needs a version that limits what it can control.", text)
         self.assertNotIn("Control anything in Home Assistant", self.note_of(text))
+
+    def test_a_version_asking_for_other_access_points_to_a_limiting_update_when_there_is_one(self):
+        self.dropped(LEGACY)
+        other = LEGACY.replace("light", "switch")
+        AppInstall.objects.filter(app_id="hello").update(requested_permissions=["alerts", other])
+        name, text = self.card_text(limiting_update="1.2.0")
+        self.assertIn("This version asks for different Home Assistant permissions, so the hub can't restore "
+                      f"the previous access. Use ‘Update to v1.2.0’ to get a version that limits what {name} "
+                      "can control.", text)
+        self.assertNotIn("The app needs a version", text)
+
     def test_save_on_the_card_brings_limited_access_back_and_clears_the_note(self):
         token = self.dropped(KITCHEN)
         services.save_ha_access("hello", permissions=[KITCHEN])

@@ -149,6 +149,11 @@ class AppInstall(LockFirstDelete):
     # Manage and the Apps list to say so, until an admin saves its access again. Nullable, so an
     # older hub image can still insert rows.
     ha_dropped = models.JSONField(null=True, blank=True)
+    # Its Home Assistant writes are paused: the build it runs can't be verified yet (services._binding:
+    # UNVERIFIED), its access stays stored. {"since", "checks": the app_autoupdate sweeps that found it
+    # still paused since}, for Manage (any) and the Apps list (from the second check) to say so; cleared
+    # when the hub can tell. Nullable, so an older hub image can still insert rows (#584).
+    ha_paused = models.JSONField(null=True, blank=True)
     # Provenance (appliances.bindings, admission): the GitHub account of the app's repo per the catalog
     # read that admitted the image it RUNS, "" when unknown (installed before this was kept), and that
     # image. An update stages its admission in pending_* and it is promoted only once the manifest is
