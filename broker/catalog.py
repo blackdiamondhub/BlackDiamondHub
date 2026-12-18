@@ -158,7 +158,8 @@ def _failed_mtime():
         return 0.0
 
 
-def _disk_mtime():    try:
+def _disk_mtime():
+    try:
         return _paths()[0].stat().st_mtime
     except OSError:
         return 0.0
