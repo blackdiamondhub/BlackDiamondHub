@@ -122,6 +122,7 @@
             <span class="hst-btn ghost" style="display:inline-flex;align-items:center">Change</span>
         </summary>
         <form method="post" action="{% url 'hub_settings_app_permissions' app.id %}" style="margin-top:12px">{% csrf_token %}
+            {% if ha_card.dropped.restore %}<input type="hidden" name="ha_restore" value="{{ ha_card.dropped.token }}">{% endif %}
             {% for p in perms %}
             <label class="hst-row ap-perm" style="padding-left:0;padding-right:0">
                 <i class="fa-solid {{ p.icon }}" aria-hidden="true"></i>

@@ -692,6 +692,12 @@ def _call_service(install, payload, domain, service, instance, marker):
         from . import services
 
         install = services.ha_access_now(install, generation)
+        if getattr(install, "running_unverified", False):
+            # Another build of the approved version runs and the hub can't
+            # verify it yet: its grants are kept, but no write of any kind
+            # (legacy included) until it can (#584).
+            raise ScopeError("not_ready", f"{install.app_id}: the hub can't verify the build that runs yet; "
+                             "Home Assistant writes wait until it can")
         how, checked = ha_policy.decide(install, domain, service, entity_id, extra, instance,
                                         generation=generation)
         if how != "legacy" and getattr(install, "running_unconfirmed", False):

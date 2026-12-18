@@ -357,9 +357,14 @@ def dropped_note(record, now=None):
             else f"v{to}, which you hadn't approved")
     when = f" ({stamp(at, now)})" if at else ""
     name = app_names.install_name(record)
+    legacy = _legacy([s for s in info.get("strings") or () if isinstance(s, str)])
     return {"text": f"The hub turned off Home Assistant control for {name} after the app changed.",
             "detail": f"Turned off{when}: {name} started running {what}.",
-            "unlimited": bool(_legacy([s for s in info.get("strings") or () if isinstance(s, str)]))}
+            "unlimited": bool(legacy),
+            # What the Permissions switch can turn back on: only what was turned
+            # off that this version still asks for (services.set_permissions).
+            "restorable": bool(set(legacy) & set(_legacy(record.requested_permissions or ()))),
+            "token": services.dropped_token(record)}
 
 
 def _hub_time(dt):
@@ -693,7 +698,7 @@ def card(record, *, limiting_update=False, names_of=names_for, reach=None, now=N
            "status": services.ha_access_status(record) if record.pending_access else None,
            # Unlimited access the hub turned off can be turned back on (the Permissions
            # switch, services.set_permissions) only while the hub accepts it.
-           "dropped": dropped and dict(dropped, restore=dropped["unlimited"] and log_mode)}
+           "dropped": dropped and dict(dropped, restore=dropped["restorable"] and log_mode)}
     if not scoped_req:
         saved_before = bool(pick_map) or HaSceneApproval.objects.filter(install=record).exists() \
             or any(s.confirmed_at for s in pick_states.values())

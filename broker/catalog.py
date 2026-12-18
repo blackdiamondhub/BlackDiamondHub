@@ -41,7 +41,7 @@ DEFAULT_URL = "https://raw.githubusercontent.com/blackdiamondhub/bdh-app-catalog
 transport = None
 
 _lock = threading.Lock()
-_cache = {"data": None, "etag": "", "fetched": 0.0, "dir": None, "disk_mtime": 0.0, "ok": 0.0}
+_cache = {"data": None, "etag": "", "fetched": 0.0, "dir": None, "disk_mtime": 0.0, "ok": 0.0, "failed": 0.0}
 
 
 class CatalogError(Exception):
@@ -166,7 +166,7 @@ def _ensure_loaded():
 
 def reset():
     with _lock:
-        _cache.update(data=None, etag="", fetched=0.0, dir=None, disk_mtime=0.0, ok=0.0)
+        _cache.update(data=None, etag="", fetched=0.0, dir=None, disk_mtime=0.0, ok=0.0, failed=0.0)
         _background["thread"] = None
 
 
@@ -184,7 +184,8 @@ def refresh(force=False):
             with httpx.Client(transport=transport, timeout=TIMEOUT, follow_redirects=True) as client:
                 resp = client.get(url(), headers=headers)
         except httpx.HTTPError as exc:
-            _cache["fetched"] = time.time() - MAX_AGE + 300  # retry in 5 minutes, not every call
+            # retry in 5 minutes, not every call
+            _cache["fetched"], _cache["failed"] = time.time() - MAX_AGE + 300, time.time()
             raise CatalogError(f"catalog fetch failed: {exc}") from exc
         if resp.status_code == 304 and _cache["data"] is not None:
             _cache["fetched"] = _cache["ok"] = time.time()
@@ -192,18 +193,19 @@ def refresh(force=False):
             _cache["disk_mtime"] = _disk_mtime()
             return "unchanged"
         if resp.status_code != 200:
-            _cache["fetched"] = time.time() - MAX_AGE + 300
+            _cache["fetched"], _cache["failed"] = time.time() - MAX_AGE + 300, time.time()
             raise CatalogError(f"catalog fetch failed: HTTP {resp.status_code}")
         raw = resp.content
         if len(raw) > MAX_BYTES:
+            _cache["failed"] = time.time()
             raise CatalogError("catalog is too large")
         try:
             data = validate(json.loads(raw))
         except ValueError as exc:
-            _cache["fetched"] = time.time() - MAX_AGE + 300
+            _cache["fetched"], _cache["failed"] = time.time() - MAX_AGE + 300, time.time()
             raise CatalogError(f"catalog is not JSON: {exc}") from exc
         except CatalogError:
-            _cache["fetched"] = time.time() - MAX_AGE + 300
+            _cache["fetched"], _cache["failed"] = time.time() - MAX_AGE + 300, time.time()
             raise
         etag = resp.headers.get("etag", "")
         _save_disk(raw, etag)
@@ -280,11 +282,15 @@ def snapshot():
 def confirmed_age():
     """Seconds since this hub last knew its catalog copy was current (a fetch
     that answered, here or by another process saving the shared copy);
-    infinite when never. ``fetched`` can't say: a failure backdates it."""
+    infinite when never, or when this process's own last fetch failed since
+    (the copy may predate what was published meanwhile). ``fetched`` can't
+    say: a failure backdates it."""
     root = str(cache_dir())
     ok = _cache["ok"] if _cache["dir"] == root else 0.0
     last = max(ok, _disk_mtime())
-    return time.time() - last if last else float("inf")
+    if not last or _cache.get("failed", 0.0) > last:
+        return float("inf")
+    return time.time() - last
 
 
 # --- reading it ----------------------------------------------------------------

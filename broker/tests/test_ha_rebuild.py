@@ -182,77 +182,168 @@ class UnexpectedBuildStillDropsTests(RebuildBase):
         self.assert_dropped(token)
 
 
-class CatalogUnavailableDefersTests(RebuildBase):
-    """A build the hub holds no admission for, while it can't read a current
-    catalog: it defers (keeps the grants and the binding, logs, looks again
-    next sweep); it drops only once a current catalog says the build isn't
-    the one to run."""
+class PublisherChangeTests(RebuildBase):
+    """Review 1: a build admitted since a publisher change never keeps the
+    grants, even when it is the supervisor's catalog head."""
 
-    def unknown_build_runs(self, perm):
+    def check(self, how):
+        token = self.installed(KITCHEN)
+        theirs = build(f"theirs-{how}")
+        self.rebuilt(theirs, catalog=theirs, publisher="someone-else")  # the head, admitted from them
+        resp = self.seen(how, token)
+        if resp is not None:
+            self.assertNotEqual(resp.status_code, 200)
+        record = self.record()
+        self.assertEqual(ha_policy.current_grants(record), [])
+        self.assertTrue(record.ha_dropped)
+        self.assertEqual(record.ha_image, theirs)
+
+    def test_on_an_apps_own_call(self):
+        self.check("call")
+
+    def test_on_the_sweep(self):
+        self.check("reconcile_all")
+
+
+class UnverifiedBuildTests(RebuildBase):
+    """A build of the approved version the hub can neither tie (its own
+    admission) nor rule out (positive evidence): the grants and the binding
+    stay, every Home Assistant write from it is refused (legacy ones too),
+    and once the hub can tell it works again with no admin action. Drops
+    only on positive evidence from a catalog confirmed now (#584 review)."""
+
+    def unknown_build_runs(self, perm, *, head=None):
+        """``head``: the supervisor's catalog head (default: another build)."""
         token = self.installed(perm)
         bound = self.record().ha_image
-        self.running, self.catalog = build("applied-unseen"), build("catalog-head")
+        self.running = build(f"applied-unseen-{perm}")
+        self.catalog = build("catalog-head") if head is None else head
         supervisor.forget_views()
         return token, bound
 
-    def assert_deferred(self, perm, bound):
+    def assert_waiting(self, perm, bound, token=None):
         record = self.record()
         self.assertEqual(ha_policy.current_grants(record), [perm])
         self.assertEqual(record.ha_image, bound)
         self.assertIsNone(record.ha_dropped)
         self.assertFalse(AuditEntry.objects.filter(app_id="hello", op="ha.reconciled").exists())
+        if token is not None:
+            sent = (len(self.ha.posted), len(self.ha.legacy))
+            self.assertEqual(self.reason(self.light(token)), "not_ready")
+            self.assertEqual((len(self.ha.posted), len(self.ha.legacy)), sent)  # nothing reached HA
+            self.assertEqual(ha_policy.current_grants(self.record()), [perm])  # still kept
+
+    def listed(self, image=None, publisher=MINE, ver="1.0.0", perm=KITCHEN):
+        data = catalog_data(v(ver, perm) | {"image": image or self.running})
+        data["apps"]["hello"]["repo"] = f"{publisher}/bdh-app-hello"
+        return data
 
     def catalog_down(self):
         self.served = httpx.ConnectError("no route to GitHub")
-        aged = mock.patch("broker.catalog.confirmed_age", lambda: float("inf"))
-        aged.start()
-        self.addCleanup(aged.stop)
-        return aged
 
-    def sweep_defers(self, perm):
+    def recovers(self, perm, token):
+        """The hub's catalog answers and lists the build; the hub admits it."""
+        self.served = self.listed(perm=perm)
+        catalog.refresh(force=True)
+        self.admit(self.running)
+        services.reconcile_all()
+        record = self.record()
+        self.assertEqual(ha_policy.current_grants(record), [perm])
+        self.assertEqual(record.ha_image, self.running)
+        self.assertIsNone(record.ha_dropped)
+        self.assertEqual(self.light(token).status_code, 200)
+
+    # -- the catalog can't be read (lead ruling 2, review 4) --------------------------------
+
+    def outage(self, perm):
         token, bound = self.unknown_build_runs(perm)
         self.catalog_down()
         services._deferred_logged.clear()
         with self.assertLogs("broker.services", "WARNING") as logs:
             self.assertEqual(services.reconcile_all(), [])
-        self.assertIn("can't be read now", "\n".join(logs.output))
-        self.assert_deferred(perm, bound)
-        self.light(token)  # an app's own call defers the same way
-        self.assert_deferred(perm, bound)
+        self.assertIn("isn't current", "\n".join(logs.output))
+        self.assert_waiting(perm, bound, token)
+        self.recovers(perm, token)
 
-    def test_the_sweep_defers_limited_access_while_the_catalog_cant_be_read(self):
-        self.sweep_defers(KITCHEN)
+    def test_limited_access_waits_through_a_catalog_outage_then_works_again(self):
+        self.outage(KITCHEN)
 
-    def test_the_sweep_defers_unlimited_access_while_the_catalog_cant_be_read(self):
-        self.sweep_defers(LEGACY)
+    def test_unlimited_access_waits_through_a_catalog_outage_and_nothing_reaches_ha(self):
+        self.outage(LEGACY)
 
-    def test_with_no_catalog_copy_at_all_it_defers(self):
-        _, bound = self.unknown_build_runs(KITCHEN)
+    def test_with_no_catalog_copy_at_all_it_waits(self):
+        token, bound = self.unknown_build_runs(KITCHEN)
         catalog.reset()
-        self.served = httpx.ConnectError("down")
+        self.catalog_down()
         with mock.patch("broker.catalog.snapshot", lambda: None):
             services.reconcile_all()
-        self.assert_deferred(KITCHEN, bound)
+            self.assert_waiting(KITCHEN, bound, token)
 
-    def test_a_build_the_current_catalog_lists_but_the_hub_hasnt_admitted_defers(self):
-        _, bound = self.unknown_build_runs(KITCHEN)
-        listed = catalog_data(v("1.0.0", KITCHEN) | {"image": self.running})
-        listed["apps"]["hello"]["repo"] = f"{MINE}/bdh-app-hello"
-        self.served = listed
-        catalog.refresh(force=True)
-        services.reconcile_all()
-        self.assert_deferred(KITCHEN, bound)
+    # -- review 3: a recent copy from before the rebuild, then a failed refresh -------------
 
-    def test_once_a_current_catalog_doesnt_list_it_the_writes_drop(self):
-        token, _ = self.unknown_build_runs(KITCHEN)
-        aged = self.catalog_down()
+    def test_a_failed_refresh_never_turns_a_recent_copys_silence_into_a_drop(self):
+        token, bound = self.unknown_build_runs(LEGACY)
+        catalog.refresh(force=True)  # a good copy, minutes old, from before the rebuild was published
+        self.assertLess(catalog.confirmed_age(), services.CATALOG_CURRENT_FOR)
+        self.assertIsNone(catalog.by_image("hello", self.running))
+        self.catalog_down()  # the sweep's own refresh fails
         services.reconcile_all()
-        self.assertEqual(ha_policy.current_grants(self.record()), [KITCHEN])
-        aged.stop()
-        self.served = catalog_data(v("1.0.0", KITCHEN))
+        self.assertEqual(catalog.confirmed_age(), float("inf"))
+        self.assert_waiting(LEGACY, bound, token)
+        self.recovers(LEGACY, token)
+
+    # -- review 1: the supervisor's head is never proof on its own --------------------------
+
+    def head_listed_unadmitted(self, how):
+        token, bound = self.unknown_build_runs(KITCHEN, head=build("applied-unseen-" + KITCHEN))
+        self.served = self.listed()
         catalog.refresh(force=True)
+        self.seen(how, token)
+        self.assert_waiting(KITCHEN, bound, token)
+        self.recovers(KITCHEN, token)
+
+    def test_the_supervisors_head_listed_but_unadmitted_waits_on_a_call(self):
+        self.head_listed_unadmitted("call")
+
+    def test_the_supervisors_head_listed_but_unadmitted_waits_on_the_sweep(self):
+        self.head_listed_unadmitted("reconcile_all")
+
+    def test_the_supervisors_head_the_hubs_copy_doesnt_list_yet_waits(self):
+        # The supervisor's copy is newer than the hub's (fetched on its own schedule).
+        token, bound = self.unknown_build_runs(KITCHEN, head=build("applied-unseen-" + KITCHEN))
+        services.reconcile_all()
+        self.assert_waiting(KITCHEN, bound, token)
+
+    def test_the_supervisors_head_listed_for_another_publisher_drops(self):
+        token, _ = self.unknown_build_runs(KITCHEN, head=build("applied-unseen-" + KITCHEN))
+        self.served = self.listed(publisher="someone-else")
         services.reconcile_all()
         self.assert_dropped(token)
+
+    def test_a_listed_build_for_another_version_drops(self):
+        token, _ = self.unknown_build_runs(KITCHEN)
+        self.served = self.listed(ver="0.9.0")
+        services.reconcile_all()
+        self.assert_dropped(token)
+
+    # -- review 2: no supervisor head doesn't skip the hub's own evidence --------------------
+
+    def test_no_supervisor_head_and_a_current_copy_that_doesnt_list_it_drops(self):
+        token, _ = self.unknown_build_runs(KITCHEN, head="")
+        services.reconcile_all()  # its refresh answers: the copy is current, and silent on the build
+        self.assert_dropped(token)
+
+    def test_no_supervisor_head_and_no_usable_evidence_waits(self):
+        token, bound = self.unknown_build_runs(KITCHEN, head="")
+        self.catalog_down()
+        services.reconcile_all()
+        self.assert_waiting(KITCHEN, bound, token)
+
+    def test_an_apps_call_never_drops_on_an_older_copy(self):
+        # Between sweeps the app's own call has only a copy from the last one: it waits.
+        token, bound = self.unknown_build_runs(KITCHEN, head="")
+        with mock.patch("broker.catalog.confirmed_age", lambda: services.CATALOG_CURRENT_FOR + 1):
+            self.assert_waiting(KITCHEN, bound, token)
 
     def test_known_evidence_drops_even_while_the_catalog_is_down(self):
         token = self.installed(KITCHEN)
@@ -263,7 +354,6 @@ class CatalogUnavailableDefersTests(RebuildBase):
         self.rebuilt(first, catalog=build("newer"))  # an older build the hub admitted before
         self.assert_dropped(token)
 
-
 class ApproveAgainTests(RebuildBase):
     def dropped(self, perm):
         """Writes dropped for a build the hub never admitted."""
@@ -273,43 +363,85 @@ class ApproveAgainTests(RebuildBase):
         self.assert_dropped(token)
         return token
 
+    def restore(self):
+        """What a Permissions form loaded after the drop carries."""
+        return services.dropped_token(self.record())
+
+    def admin(self):
+        admin = get_user_model().objects.create_superuser("stefan", "s@example.com", "pw")
+        self.client.force_login(admin)
+
+    def post(self, perms, **extra):
+        resp = self.client.post(reverse("hub_settings_app_permissions", args=["hello"]),
+                                {"perm": perms, **extra})
+        self.assertIn(resp.status_code, (200, 302))
+
     def test_the_permissions_switch_turns_unlimited_access_back_on(self):
         token = self.dropped(LEGACY)
-        services.set_permissions("hello", ["alerts", LEGACY], keep_scoped_ha=True)
+        services.set_permissions("hello", ["alerts", LEGACY], keep_scoped_ha=True, restore=self.restore())
         record = self.record()
         self.assertEqual(ha_policy.current_grants(record), [LEGACY])
         self.assertIsNone(record.ha_dropped)
         self.assertIsNone(ha_access.dropped_note(record))
         self.assertEqual(self.light(token).status_code, 200)
 
-    def test_the_manage_form_turns_unlimited_access_back_on(self):
+    def test_the_manage_form_loaded_after_the_drop_turns_it_back_on(self):
+        import re
+
         token = self.dropped(LEGACY)
-        admin = get_user_model().objects.create_superuser("stefan", "s@example.com", "pw")
-        self.client.force_login(admin)
-        resp = self.client.post(reverse("hub_settings_app_permissions", args=["hello"]),
-                                {"perm": ["alerts", LEGACY]})
-        self.assertIn(resp.status_code, (200, 302))
+        self.admin()
+        page = self.client.get(reverse("hub_settings_app_manage", args=["hello"])).content.decode()
+        found = re.search(r'name="ha_restore" value="([^"]+)"', page)
+        self.assertIsNotNone(found, "the Permissions form carries the drop it was loaded after")
+        self.post(["alerts", LEGACY], ha_restore=found.group(1))
         self.assertEqual(ha_policy.current_grants(self.record()), [LEGACY])
         self.assertEqual(self.light(token).status_code, 200)
+
+    # Review 5: only an explicit, fresh choice restores.
+    def test_a_form_loaded_before_the_drop_never_turns_it_back_on(self):
+        self.dropped(LEGACY)
+        self.admin()
+        self.post(["alerts", LEGACY])  # the switch was on when that form was loaded
+        record = self.record()
+        self.assertEqual(ha_policy.current_grants(record), [])
+        self.assertTrue(record.ha_dropped)
+
+    def test_a_form_from_an_earlier_drop_never_turns_a_later_one_back_on(self):
+        self.dropped(LEGACY)
+        earlier = self.restore()
+        info = dict(self.record().ha_dropped, at="2099-01-01T00:00:00+00:00")
+        AppInstall.objects.filter(app_id="hello").update(ha_dropped=info)  # dropped again since
+        self.admin()
+        self.post(["alerts", LEGACY], ha_restore=earlier)
+        self.assertEqual(ha_policy.current_grants(self.record()), [])
+
+    def test_an_unrelated_save_on_a_fresh_form_leaves_it_off(self):
+        self.dropped(LEGACY)
+        self.admin()
+        self.post(["alerts"], ha_restore=self.restore())  # the switch left off
+        record = self.record()
+        self.assertEqual(ha_policy.current_grants(record), [])
+        self.assertTrue(record.ha_dropped)
 
     def test_not_once_the_hub_stops_accepting_unlimited_access(self):
         self.dropped(LEGACY)
         ha_policy.set_legacy_accept(False)
-        services.set_permissions("hello", ["alerts", LEGACY], keep_scoped_ha=True)
+        services.set_permissions("hello", ["alerts", LEGACY], keep_scoped_ha=True, restore=self.restore())
         self.assertEqual(ha_policy.current_grants(self.record()), [])
         self.assertTrue(self.record().ha_dropped)
 
     def test_not_while_the_hub_blocks(self):
         self.dropped(LEGACY)
         ha_policy._store_mode("enforce")
-        services.set_permissions("hello", ["alerts", LEGACY], keep_scoped_ha=True)
+        services.set_permissions("hello", ["alerts", LEGACY], keep_scoped_ha=True, restore=self.restore())
         self.assertEqual(ha_policy.current_grants(self.record()), [])
 
     def test_one_the_admin_turns_off_afterwards_stays_off(self):
         self.dropped(LEGACY)
-        services.set_permissions("hello", ["alerts", LEGACY], keep_scoped_ha=True)
+        token = self.restore()
+        services.set_permissions("hello", ["alerts", LEGACY], keep_scoped_ha=True, restore=token)
         services.set_permissions("hello", ["alerts"], keep_scoped_ha=True)
-        services.set_permissions("hello", ["alerts", LEGACY], keep_scoped_ha=True)
+        services.set_permissions("hello", ["alerts", LEGACY], keep_scoped_ha=True, restore=token)
         self.assertEqual(ha_policy.current_grants(self.record()), [])
 
     def test_never_one_the_hub_did_not_turn_off(self):
@@ -317,9 +449,21 @@ class ApproveAgainTests(RebuildBase):
         other = LEGACY.replace("light", "switch")
         AppInstall.objects.filter(app_id="hello").update(
             requested_permissions=["alerts", LEGACY, other])
-        services.set_permissions("hello", ["alerts", LEGACY, other], keep_scoped_ha=True)
+        services.set_permissions("hello", ["alerts", LEGACY, other], keep_scoped_ha=True, restore=self.restore())
         self.assertEqual(ha_policy.current_grants(self.record()), [LEGACY])
 
+    def test_manage_never_offers_a_restore_this_version_cant_take(self):
+        # Review note: a version that asks for other unlimited access than was turned off.
+        self.dropped(LEGACY)
+        other = LEGACY.replace("light", "switch")
+        AppInstall.objects.filter(app_id="hello").update(requested_permissions=["alerts", other])
+        c = ha_access.card(self.record())
+        self.assertFalse(c["dropped"]["restore"])
+        name, text = self.card_text()
+        self.assertIn(f"This version of {name} asks for different unlimited access, so it can't be turned "
+                      f"back on. To use this feature again, {name} needs a version that limits what it can "
+                      "control.", text)
+        self.assertNotIn("Control anything in Home Assistant", self.note_of(text))
     def test_save_on_the_card_brings_limited_access_back_and_clears_the_note(self):
         token = self.dropped(KITCHEN)
         services.save_ha_access("hello", permissions=[KITCHEN])

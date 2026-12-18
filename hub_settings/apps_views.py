@@ -1304,7 +1304,7 @@ def manage_permissions(request, app_id):
     # Limited Home Assistant control isn't on this form (it's the card's).
     services.set_permissions(app_id, [p for p in request.POST.getlist("perm")
                                       if p in (record.requested_permissions or ()) and not _scoped_call(p)],
-                             keep_scoped_ha=True)
+                             keep_scoped_ha=True, restore=request.POST.get("ha_restore", "")[:64])
     messages.success(request, "Permissions saved.")
     return saved_redirect(request, reverse("hub_settings_app_manage", args=[app_id]))
 

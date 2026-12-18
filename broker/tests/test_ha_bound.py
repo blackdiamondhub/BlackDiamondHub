@@ -108,13 +108,26 @@ class RunningBuildTests(BoundBase):
         services.save_ha_access("hello", permissions=[KITCHEN])
         self.assertEqual(self.light(token).status_code, 200)
 
-    def test_a_catalog_rebuild_of_the_same_version_is_adopted(self):
+    def test_a_catalog_rebuild_of_the_same_version_is_adopted_once_the_hub_admits_it(self):
+        from broker.models import AdmittedBuild
+
         self.publish(v("1.0.0", KITCHEN))
         services.install("hello")
         token = token_for(self.record())
         self.assertEqual(self.light(token).status_code, 200)
-        # The supervisor's own same-version rebuild: the catalog's image now.
+        rec = self.record()
+        AppInstall.objects.filter(pk=rec.pk).update(publisher="blackdiamondhub", admitted_image=rec.ha_image)
+        AdmittedBuild.objects.create(install_id=rec.pk, app_id="hello", image=rec.ha_image,
+                                     publisher="blackdiamondhub")
+        # The supervisor's own same-version rebuild: the catalog's image now. Its
+        # head alone isn't the hub's admission: it waits (grants kept, no writes).
         self.sup.image_for = self.sup.catalog_image_for = lambda app_id, ver: NEW_BUILD
+        self.assertEqual(self.reason(self.light(token)), "not_ready")
+        self.assertEqual(ha_policy.current_grants(self.record()), [KITCHEN])
+        # The hub admits it (appliances.bindings.admit_running): adopted, writes again.
+        AppInstall.objects.filter(pk=rec.pk).update(admitted_image=NEW_BUILD)
+        AdmittedBuild.objects.create(install_id=rec.pk, app_id="hello", image=NEW_BUILD,
+                                     publisher="blackdiamondhub")
         self.assertEqual(self.light(token).status_code, 200)
         self.assertEqual(self.record().ha_image, NEW_BUILD)
         self.assertTrue(AuditEntry.objects.filter(app_id="hello", op="ha.build_adopted").exists())
@@ -126,7 +139,9 @@ class RunningBuildTests(BoundBase):
         self.assertEqual(self.light(token).status_code, 200)
         self.sup.catalog_image_for = lambda app_id, ver: ""  # unknown
         self.sup.image_for = lambda app_id, ver: OLD_BUILD
-        self.assertEqual(self.reason(self.light(token)), "not_ready")
+        # And the hub's own catalog copy isn't current either: nothing says what it is.
+        with mock.patch("broker.catalog.confirmed_age", lambda: float("inf")):
+            self.assertEqual(self.reason(self.light(token)), "not_ready")
         self.assertEqual(ha_policy.current_grants(self.record()), [KITCHEN])  # nothing dropped on a guess
 
     def test_a_rollback_to_a_legacy_version_once_legacy_acceptance_is_off(self):
