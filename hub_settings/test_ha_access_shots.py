@@ -694,6 +694,27 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
         ha_policy._store_mode("log")
         self.report("problems_off.json")
 
+    def test_dropped_by_the_hub(self):
+        # #584: the hub turned the access off itself (a build it hadn't approved runs). Written so it
+        # runs on main too: there the same state shows no note (the "before" shots).
+        apps = reverse("hub_settings_apps")
+        for perm, tag in ((LEGACY, "unlimited"), ("ha.call:switch.turn_on@switch.eco_dhw", "limited")):
+            self.reset()
+            self.sup.image_for = lambda app_id, v: version(v)["image"]
+            self.sup.catalog_image_for = lambda app_id, v: version(v)["image"]
+            _sup.forget_views()
+            self.publish(ver("1.0.0", perm))
+            services.install("hello")
+            foreign = "ghcr.io/blackdiamondhub/bdh-app-hello@sha256:" + "f" * 64
+            self.sup.image_for = lambda app_id, v: foreign
+            self.sup.catalog_image_for = lambda app_id, v: "ghcr.io/blackdiamondhub/bdh-app-hello@sha256:" + "e" * 64
+            _sup.forget_views()
+            services.reconcile_all()
+            assert not ha_policy.current_grants(AppInstall.objects.get()), "the foreign build kept its access"
+            self.shoot(f"95_dropped_{tag}_manage", self.manage(), TWO, anchor="#ha")
+            self.shoot(f"95_dropped_{tag}_apps", apps, TWO, full=False)
+        self.report("problems_dropped.json")
+
     def report(self, name="problems.json"):
         with open(f"{OUT}/{name}", "w") as f:
             json.dump(self.problems, f, indent=1)
