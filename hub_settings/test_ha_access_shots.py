@@ -763,6 +763,10 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
                            anchor=".hst-note.ok[role=status], #ha")  # the saved note when there is one
                 print("SAVED", tag, size, ha_policy.current_grants(AppInstall.objects.get()))
             self.shoot(f"97_dropped_{tag}_saved_apps", apps, TWO, full=False)
+        # This version asks for other unlimited access than what was turned off: nothing to restore.
+        dropped(LEGACY)
+        AppInstall.objects.update(requested_permissions=["alerts", "ha.call:light.turn_on"])
+        self.shoot("98_dropped_unlimited_other_ask_manage", self.manage(), TWO, anchor="#ha")
         self.report("problems_dropped.json")
 
     def report(self, name="problems.json"):
