@@ -340,7 +340,11 @@ class ApproveAgainTests(RebuildBase):
         return c["name"], " ".join(htmllib.unescape(re.sub(r"<[^>]+>", " ", page)).split())
 
     def note_of(self, text):
-        return text.split("Details for support")[0]
+        """The card's text above Details for support (its style sheet, which names it too, dropped)."""
+        return text.rsplit("Details for support", 1)[0].split("What it can control in Home Assistant", 1)[1]
+
+    def support_of(self, text):
+        return text.rsplit("Details for support", 1)[1]
 
     def test_manage_says_how_to_turn_unlimited_access_back_on(self):
         self.dropped(LEGACY)
@@ -354,7 +358,7 @@ class ApproveAgainTests(RebuildBase):
         self.assertNotIn("that permission is off", text)  # said once, by the note
         self.assertIn("A version that limits this isn't out yet.", text)  # the scope hint stays
         self.assertNotIn("v1.0.0", self.note_of(text))  # build details are for support
-        self.assertIn("a build of v1.0.0 you hadn't approved", text.split("Details for support")[1])
+        self.assertIn("a build of v1.0.0 you hadn't approved", self.support_of(text))
 
     def test_manage_says_when_the_hub_no_longer_allows_unlimited_access(self):
         self.dropped(LEGACY)
