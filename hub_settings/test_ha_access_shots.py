@@ -248,8 +248,7 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
                 pg.wait_for_timeout(400)  # let transitions (fold chevrons) finish
             if anchor:
                 # clear of the fixed header, so the anchored heading or note shows (#584 shots)
-                pg.add_style_tag(content=f"{anchor}{{scroll-margin-top:88px}}")
-                pg.evaluate(f"document.querySelector({json.dumps(anchor)}).scrollIntoView()")
+                pg.evaluate(f"document.querySelector({json.dumps(anchor)}).scrollIntoView(); window.scrollBy(0, -88)")
             over = pg.evaluate("() => {" + OVERFLOW + "}")
             if over[0] or over[1]:
                 self.problems.append((name, w, over))
@@ -270,7 +269,7 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
             if rows:
                 self.problems.append((name, w, "list row", rows[:8]))
             if anchor:
-                pg.evaluate(f"document.querySelector({json.dumps(anchor)}).scrollIntoView()")
+                pg.evaluate(f"document.querySelector({json.dumps(anchor)}).scrollIntoView(); window.scrollBy(0, -88)")
             if full and not anchor:
                 # the layout scrolls an inner element, so page through it with viewport shots
                 info = pg.evaluate("""() => {
