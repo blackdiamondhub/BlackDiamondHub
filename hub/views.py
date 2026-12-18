@@ -176,7 +176,9 @@ def assist_page(request, ticket):
 
     A refused ticket answers the popup frame (``show``) with a bare 410/404,
     but a whole-page ``open`` (``?nav=1``) is sent back to the page it came
-    from, so a screen is never left on a blank error page."""
+    from, so a screen is never left on a blank error page. A redeemed ``open``
+    lands with a ``#bdh-assist`` fragment (unless the page has its own): the
+    BDH Display kiosk's sign that a voice "open" succeeded."""
     from django.http import HttpResponseRedirect
     from django.utils.http import url_has_allowed_host_and_scheme
 
@@ -193,6 +195,8 @@ def assist_page(request, ticket):
         if not safe or "/hub/api/assist/" in back:
             back = "/"
         return HttpResponseRedirect(back)
+    if request.GET.get("nav") == "1" and "#" not in url:
+        url += "#bdh-assist"  # bdh-display 1.23: the kiosk yields its overlay to this page
     response = HttpResponseRedirect(url)
     response["Referrer-Policy"] = "no-referrer"
     return response
