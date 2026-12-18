@@ -151,6 +151,14 @@ def _mark_failed():
         log.warning("catalog refresh failure not shared: %s", exc)
 
 
+def _clear_failed():
+    """A refresh answered: the copy is current again for every process."""
+    try:
+        _paths()[0].with_name("refresh_failed").unlink()
+    except OSError:
+        pass
+
+
 def _failed_mtime():
     try:
         return _paths()[0].with_name("refresh_failed").stat().st_mtime
@@ -187,10 +195,7 @@ def _ensure_loaded():
 def reset():
     with _lock:
         _cache.update(data=None, etag="", fetched=0.0, dir=None, disk_mtime=0.0, ok=0.0, failed=0.0)
-        try:
-            _paths()[0].with_name("refresh_failed").unlink()
-        except OSError:
-            pass
+        _clear_failed()
         _background["thread"] = None
 
 
@@ -215,6 +220,7 @@ def refresh(force=False):
         if resp.status_code == 304 and _cache["data"] is not None:
             _cache["fetched"] = _cache["ok"] = time.time()
             _touch_disk()
+            _clear_failed()
             _cache["disk_mtime"] = _disk_mtime()
             return "unchanged"
         if resp.status_code != 200:
@@ -237,6 +243,7 @@ def refresh(force=False):
             raise
         etag = resp.headers.get("etag", "")
         _save_disk(raw, etag)
+        _clear_failed()
         _cache.update(data=data, etag=etag, fetched=time.time(), disk_mtime=_disk_mtime(), ok=time.time())
         return "updated"
 
@@ -311,12 +318,13 @@ def confirmed_age():
     """Seconds since this hub last knew its catalog copy was current (a fetch
     that answered, here or by another process saving the shared copy);
     infinite when never, or when a fetch failed since, in this process or any
-    other sharing the cache dir (``refresh_failed``): the copy may predate
+    other sharing the cache dir (``refresh_failed``, removed by the next fetch
+    that answers; the same file-time tick counts as after): the copy may predate
     what was published meanwhile. ``fetched`` can't say: a failure backdates it."""
     root = str(cache_dir())
     ok = _cache["ok"] if _cache["dir"] == root else 0.0
     last = max(ok, _disk_mtime())
-    if not last or max(_cache.get("failed", 0.0), _failed_mtime()) > last:
+    if not last or _cache.get("failed", 0.0) > last or _failed_mtime() >= last:
         return float("inf")
     return time.time() - last
 

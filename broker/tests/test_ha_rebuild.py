@@ -301,9 +301,7 @@ class UnverifiedBuildTests(RebuildBase):
         self.catalog_down()
         services.reconcile_all()  # the sweep's refresh fails
         catalog._cache.update(failed=0.0, ok=catalog._disk_mtime())  # the broker never saw that failure
-        self.assertEqual(catalog.confirmed_age(), float("inf"),
-                         (catalog._failed_mtime(), catalog._disk_mtime(), catalog._cache["ok"],
-                          sorted(p.name for p in catalog.cache_dir().iterdir())))
+        self.assertEqual(catalog.confirmed_age(), float("inf"))
         self.assert_waiting(LEGACY, bound, token)  # its call is refused, nothing dropped
         self.recovers(LEGACY, token)
         self.assertLess(catalog.confirmed_age(), services.CATALOG_CURRENT_FOR)  # an answer clears it
