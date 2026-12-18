@@ -19,7 +19,8 @@ jobs:
   selenium:
     name: selenium (shard ${{ inputs.shard }}/${{ inputs.of }})
     runs-on: ubuntu-22.04
-    # Setup is ~2 min and a shard's tests ~5 min: both limits keep 2x headroom.
+    # Setup is ~2 min and a shard's tests up to ~8 min (4 shards, measured
+    # weights): about 10 min of the 20.
     timeout-minutes: 20
 
     services:
@@ -108,7 +109,8 @@ jobs:
         python -m tests.selenium_shards --shard ${{ inputs.shard }} --of ${{ inputs.of }} --summary >> "$GITHUB_STEP_SUMMARY"
 
     - name: Run Selenium Tests
-      # At least 2x the shard's measured time (#515).
+      # A shard's tests take up to ~8 min in CI (tests/selenium_weights.py, 4
+      # shards): this leaves ~4 min. Add a shard rather than raise it (#515).
       timeout-minutes: 12
       run: |
         set -o pipefail

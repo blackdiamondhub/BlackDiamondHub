@@ -8,16 +8,48 @@ tests, fails here before it can be skipped or run twice in CI.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 from collections import Counter
+from pathlib import Path
 
 from django.conf import settings
 from django.test import SimpleTestCase
 
 from tests import selenium_shards
 
-SHARDS = 3  # .github/workflows/tests.yml: jobs selenium-1..3
+WORKFLOW = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "tests.yml"
+SHARD_JOB = re.compile(r"^  (selenium-(\d+)):\n    uses: \./\.github/workflows/selenium-shard\.yml\n"
+                       r"    with: \{shard: (\d+), of: (\d+)\}$", re.M)
+
+
+def ci_shards():
+    """The selenium shard jobs in tests.yml: [(job, number in its name, shard, of), ...]."""
+    return [(job, int(k), int(s), int(o)) for job, k, s, o in SHARD_JOB.findall(WORKFLOW.read_text(encoding="utf-8"))]
+
+
+# The shard count CI uses (every shard job's `of`), so these checks follow tests.yml.
+SHARDS = max((o for *_, o in ci_shards()), default=0)
+
+
+class CiShardJobsTest(SimpleTestCase):
+    """tests.yml has one job per shard, selenium-1..N, each with of: N, and the
+    required selenium-tests job waits for and checks every one of them."""
+
+    def test_one_job_per_shard(self):
+        jobs = ci_shards()
+        self.assertGreater(SHARDS, 0, "no selenium shard jobs found in tests.yml")
+        self.assertEqual([(k, s, o) for _, k, s, o in jobs], [(n, n, SHARDS) for n in range(1, SHARDS + 1)])
+
+    def test_the_required_job_waits_for_every_shard(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        block = re.split(r"\n  (?=[\w-]+:\n)", text.split("\n  selenium-tests:\n", 1)[1], 1)[0]
+        needs = re.search(r"^    needs: \[(.*)\]$", block, re.M).group(1)
+        names = [job for job, *_ in ci_shards()]
+        self.assertEqual([n.strip() for n in needs.split(",")], names)
+        for name in names:
+            self.assertIn("${{ needs.%s.result }}" % name, block, f"selenium-tests never checks {name}")
 
 
 class SeleniumShardsTest(SimpleTestCase):
