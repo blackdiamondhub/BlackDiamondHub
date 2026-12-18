@@ -6,10 +6,14 @@ reached the grip after that, so the row stuck where it was, its autoscroll timer
 ran on and the next press started a second drag on top. Every drag here moves a
 row between groups (so it changes place in the DOM), is made with the mouse, the
 pen or a finger, follows the pointer all the way, ends clean (no lifted row, no
-transform, no timer left running) and is followed by another drag.
+transform, no timer left running) and is followed by another drag. Only a release
+drops a row on its placeholder: a cancel, a lost capture, a release the page never
+heard, or a form action mid-drag puts the row back exactly where it was.
 
 Presses go through HomeEditUiTest's guarded helpers (test_selenium_hold_lint).
 """
+import json
+
 from django.contrib.auth import get_user_model
 from django.test import tag
 from django.urls import reverse
@@ -63,6 +67,19 @@ const s = (o === 'auto' || o === 'scroll') && b.scrollHeight > b.clientHeight ? 
 s.scrollTop += arguments[0];
 return s.scrollTop;
 """
+# The group the placeholder is in, or null.
+PH_GROUP = "const p = document.querySelector('.hl-ph'); return p && p.closest('.hl-group').dataset.key;"
+# What Save would send.
+SERIALIZED = "return document.getElementById('hl-form').bdhState();"
+# A pointer event the browser can't be made to send itself, for the pointer the last press used.
+POINTER_EVENT = """
+const [type, target, init] = arguments;
+const el = target ? document.querySelector('.hl-row[data-id="' + target + '"] .hl-grip') : document.body;
+const b = el.getBoundingClientRect();
+el.dispatchEvent(new PointerEvent(type, Object.assign({pointerId: window.__pid, pointerType: window.__ptype,
+    isPrimary: true, bubbles: true, cancelable: true, clientX: b.left + b.width / 2, clientY: b.top + b.height / 2},
+    init)));
+"""
 
 
 @tag("selenium")
@@ -89,6 +106,7 @@ class HomeLayoutDragTest(SeleniumTestCase):
         lodge = [t for t in groups["lodge"] if t != "hub:lodge"]
         self.assertGreaterEqual(len(lodge), 5, groups)
         self.lodge, self.more = lodge[:-3], lodge[-3:]
+        self.mountain = groups["mountain"]
         AppSetting.objects.update_or_create(app_id="hub", key="home_layout", defaults={"value": {"groups": [
             {"key": "mountain", "title": "Outside", "tiles": [{"id": t, "size": "m"} for t in groups["mountain"]]},
             {"key": "lodge", "title": "In the lodge", "tiles": [{"id": t, "size": "m"} for t in ["hub:lodge"] + self.lodge]},
@@ -180,6 +198,25 @@ class HomeLayoutDragTest(SeleniumTestCase):
         self.assertEqual(s["live"], 0, f"{what}: the drag left its autoscroll timer running")
         self.assertEqual(self.js("return window.__errs"), [], what)
 
+    def hold_over(self, kind, row, onto, group, steps=4):
+        """Press ``row``'s grip and move it over row ``onto`` until the placeholder is in
+        ``group``. Doesn't let go."""
+        x0, y0 = self.grip(row)
+        self.down(kind, x0, y0)
+        _l, top, _w, h = self.js(ROW_BOX, onto)
+        for i in range(1, steps + 1):
+            self.go(kind, x0, y0 + (top + h * 0.3 - y0) * i / steps)
+        self.go(kind, x0, top + h * 0.3 + 1)
+        self.assertTrue(self.state(row)["lifted"], f"{kind}: {row} is held")
+        self.assertEqual(self.js(PH_GROUP), group, f"{kind}: the placeholder moved into {group}")
+
+    def assert_put_back(self, what, row, rows, serialized):
+        """The drag ended and left the page exactly as it was before it started."""
+        WebDriverWait(self.browser, 3).until(lambda d: not self.state(row)["lifted"], f"{what} never ended the drag")
+        self.assertEqual({k: v for k, v in self.rows().items() if k in rows}, rows, f"{what}: the order changed")
+        self.assertEqual(self.js(SERIALIZED), serialized, f"{what}: what Save would send changed")
+        self.assert_clean(what, row)
+
     def assert_before(self, row, onto, group):
         rows = self.rows()
         self.assertIn(row, rows[group], rows)
@@ -244,33 +281,120 @@ class HomeLayoutDragTest(SeleniumTestCase):
         self.open(390, 844, True)
         self.drag_up_and_back("touch")
 
-    def test_a_cancelled_touch_or_a_lost_capture_ends_the_drag(self):
+    def test_a_cancelled_touch_or_a_lost_capture_puts_the_row_back(self):
         self.open(390, 844, True)
+        rows, serialized = self.rows(), self.js(SERIALIZED)
+        # The browser takes the finger over (a system gesture): touchcancel.
         row = self.more[0]
-        x, y = self.grip(row)
-        self.touch("touchStart", x, y)
-        self.touch("touchMove", round(x), round(y - 40))
-        self.assertTrue(self.state(row)["lifted"])
+        self.hold_over("touch", row, self.lodge[-1], "lodge")
         self.touch("touchCancel")
-        WebDriverWait(self.browser, 3).until(lambda d: not self.state(row)["lifted"], "cancel never ended it")
-        self.assert_clean("touchcancel", row)
+        self.assert_put_back("touchcancel", row, rows, serialized)
         # The page loses the pen's capture (as when the browser takes the pointer over).
         row = self.more[1]
-        x, y = self.grip(row)
-        self.press_down((x, y), "pen")
         try:
-            self.move_to(x, y - 30, "pen")
-            self.assertTrue(self.state(row)["lifted"])
+            self.hold_over("pen", row, self.lodge[-1], "lodge")
             self.js("const g = document.querySelector('.hl-row.is-drag .hl-grip');"
                     "if (g.hasPointerCapture(window.__pid)) g.releasePointerCapture(window.__pid);")
-            self.move_to(x, y - 40, "pen")  # the loss is reported with the pointer's next event
-            WebDriverWait(self.browser, 3).until(lambda d: not self.state(row)["lifted"], "lost capture never ended it")
-            self.assert_clean("lostpointercapture", row)
+            x, y = self.grip(self.more[2])
+            self.move_to(x, y, "pen")  # the loss is reported with the pointer's next event
+            self.assert_put_back("lostpointercapture", row, rows, serialized)
         finally:
             self.lift("pen")
+        self.assertEqual(self.rows(), rows, "letting go after the loss moves nothing")
         # And a drag after both works.
         self.drag("touch", self.more[2], self.lodge[-1])
         self.assert_before(self.more[2], self.lodge[-1], "lodge")
+
+    def test_a_mouse_let_go_outside_the_page_puts_the_row_back(self):
+        # The release can happen where the page can't hear it (outside the window, or with
+        # the focus gone). Whatever shows the page it missed one puts the row back, and the
+        # next press of a grip doesn't drop the abandoned row where it was last dragged.
+        # The browser can't be made to lose a release, so these events are made in the page.
+        self.open()
+        rows, serialized = self.rows(), self.js(SERIALIZED)
+        row = self.more[0]
+        signs = [
+            ("a move with the button up", lambda: self.js(POINTER_EVENT, "pointermove", None, {"buttons": 0})),
+            ("the window losing focus", lambda: self.js("window.dispatchEvent(new Event('blur'))")),
+            ("the pointer leaving the page", lambda: self.js(POINTER_EVENT, "pointerout", None,
+                                                             {"buttons": 1, "relatedTarget": None})),
+        ]
+        for what, sign in signs:
+            with self.subTest(what):
+                try:
+                    self.hold_over("mouse", row, self.lodge[-1], "lodge")
+                    sign()
+                    self.assert_put_back(what, row, rows, serialized)
+                finally:
+                    self.lift()
+                self.assertEqual(self.rows(), rows, f"{what}: letting go after it moves nothing")
+        # A press on another grip with the drag still open: that one starts, this one goes back.
+        other = self.more[1]
+        try:
+            self.hold_over("mouse", row, self.lodge[-1], "lodge")
+            self.js(POINTER_EVENT, "pointerdown", other, {"button": 0, "buttons": 1})
+            self.assertTrue(self.state(other)["lifted"], "the new press starts a drag")
+            self.assertEqual(self.js(PH_GROUP), "more")
+            self.assertEqual({k: v for k, v in self.rows().items() if k in rows}, rows, "the abandoned move was dropped")
+            self.assertEqual(self.state(row)["lifted"], False)
+        finally:
+            self.lift()  # lets go of the new drag where it started
+        self.assert_put_back("a second press", other, rows, serialized)
+        # And a real drag after all that works.
+        self.drag("mouse", self.more[2], self.lodge[-1])
+        self.assert_before(self.more[2], self.lodge[-1], "lodge")
+
+    def test_saving_or_changing_sections_mid_drag_puts_the_row_back(self):
+        self.open()
+        # "Outside" (the section a new one is copied from) and "More" both on screen.
+        self.js(SCROLL_BY, -100000)
+        self.js(SCROLL_BY, self.js(ROW_BOX, self.mountain[-1])[1] - 200)
+        wait_for_paint(self.browser)
+        rows, serialized = self.rows(), self.js(SERIALIZED)
+        row, onto = self.more[0], self.mountain[-1]
+        # Save with a row held over another section: it's saved where it was.
+        self.js("""
+            const f = document.getElementById('hl-form');
+            f.addEventListener('submit', e => {
+                e.preventDefault();
+                window.__sent = [document.getElementById('hl-layout').value,
+                                 document.querySelectorAll('.hl-ph, .hl-row.is-drag').length];
+            });""")
+        try:
+            self.hold_over("pen", row, onto, "mountain")
+            self.js("document.getElementById('hl-form').requestSubmit()")
+            sent, held = self.js("return window.__sent")
+            self.assertEqual(held, 0, "the drag ended before the form was read")
+            self.assertEqual(sent, serialized, "Save sends the layout as it was")
+            self.assert_put_back("saving", row, rows, serialized)
+        finally:
+            self.lift("pen")
+        # A new section with a row held over the first section (the one it's copied from).
+        try:
+            self.hold_over("pen", row, onto, "mountain")
+            self.js("document.getElementById('hl-add').click()")
+            WebDriverWait(self.browser, 3).until(lambda d: not self.state(row)["lifted"], "adding never ended the drag")
+            self.assertEqual({k: v for k, v in self.rows().items() if k in rows}, rows, "adding: the order changed")
+            self.assert_clean("adding a section", row)
+            new = self.js("""
+                const g = [...document.querySelectorAll('.hl-group')].pop();
+                return [g.dataset.key, g.querySelectorAll('.hl-row, .hl-ph').length, g.classList.contains('is-empty'),
+                        getComputedStyle(g.querySelector('.hl-hint')).display];""")
+            self.assertNotIn(new[0], rows)
+            self.assertEqual(new[1:], [0, True, "grid"], "the new section is empty and shows its drop hint")
+        finally:
+            self.lift("pen")
+        # Moving a section with a row held: the drag goes back first.
+        try:
+            self.hold_over("pen", row, onto, "mountain")
+            self.js("document.querySelector('.hl-group[data-key=\"more\"] .hl-gbtn.up').click()")
+            WebDriverWait(self.browser, 3).until(lambda d: not self.state(row)["lifted"], "moving never ended the drag")
+            self.assertEqual(self.rows()["more"], self.more, "moving a section: its rows stay put")
+            self.assert_clean("moving a section", row)
+        finally:
+            self.lift("pen")
+        self.assertEqual([g["key"] for g in json.loads(self.js(SERIALIZED))["groups"]][1:3],
+                         ["more", "lodge"], "the section moved")
 
     def test_a_second_pointer_does_not_start_a_second_drag(self):
         self.open(390, 844, True)

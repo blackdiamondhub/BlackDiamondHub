@@ -189,6 +189,7 @@
             }
             var group = btn.closest('.hl-group');
             if (!group || !btn.classList.contains('hl-gbtn')) return;
+            cancelDrag();  // sections change under it: the held row goes back first
             if (btn.classList.contains('up') && group.previousElementSibling) {
                 holder.insertBefore(group, group.previousElementSibling);
             } else if (btn.classList.contains('down') && group.nextElementSibling) {
@@ -205,9 +206,10 @@
         });
 
         addBtn.addEventListener('click', function () {
+            cancelDrag();
             var group = groups()[0].cloneNode(true);
             group.setAttribute('data-key', 'g-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
-            group.querySelectorAll('.hl-row').forEach(function (r) { r.remove(); });
+            group.querySelectorAll('.hl-row, .hl-ph').forEach(function (r) { r.remove(); });
             var gap = group.querySelector('.hl-gbtn-gap');
             if (gap) {
                 var del = document.createElement('button');
@@ -234,9 +236,12 @@
         // While it is held the row never moves in the DOM (moving a captured element
         // releases its pointer capture, #587): it floats over the page and a placeholder
         // shows where it will land. The drag listens on window, so the release reaches
-        // it however the pointer is captured, and it ends on release, cancel or a touch or
-        // pen's lost capture. One drag at a time.
+        // it however the pointer is captured. Only a release drops the row on the
+        // placeholder; everything else that ends a drag (cancel, a touch or pen's lost
+        // capture, the window losing focus, a mouse leaving the page or coming back with
+        // its button up, a form action) puts it back where it was. One drag at a time.
         var dragging = null;
+        function cancelDrag() { if (dragging) dragging.end(false); }
         function scroller() {
             var b = document.body, s = getComputedStyle(b).overflowY;
             if ((s === 'auto' || s === 'scroll') && b.scrollHeight > b.clientHeight) return b;
@@ -247,9 +252,10 @@
             if (!grip) return;
             if (e.pointerType === 'mouse' && e.button !== 0) return;
             if (dragging) {
-                // The same pointer pressing again means its release never came: start over.
+                // The same pointer pressing again means its release never came: drop that
+                // drag where it started and begin this one.
                 if (dragging.pid !== e.pointerId) return;
-                dragging.end();
+                cancelDrag();
             }
             var row = grip.closest('.hl-row');
             var box = row.getBoundingClientRect();
@@ -294,25 +300,39 @@
             }
             function move(ev) {
                 if (ev.pointerId !== pid) return;
+                // The button came up where the page couldn't hear it (outside the window).
+                if (!(ev.buttons & 1)) { end(false); return; }
                 x = ev.clientX;
                 y = ev.clientY;
                 place();
             }
-            function done(ev) { if (ev.pointerId === pid) end(); }
+            function up(ev) { if (ev.pointerId === pid) end(true); }
+            function cancel(ev) { if (ev.pointerId === pid) end(false); }
             // A mouse doesn't need the capture (window hears it while a button is down) and
             // Chrome can drop a mouse's capture at its first move, so only a touch or pen's
             // lost capture ends the drag.
-            function lost(ev) { if (ev.pointerType !== 'mouse') done(ev); }
-            function end() {
+            function lost(ev) { if (ev.pointerType !== 'mouse') cancel(ev); }
+            // Leaving the page uncaptured: its release may never reach the page.
+            function out(ev) {
+                if (ev.pointerId !== pid || ev.relatedTarget) return;
+                var held = false;
+                try { held = grip.hasPointerCapture(pid); } catch (err) { /* gone */ }
+                if (!held) end(false);
+            }
+            function blur() { end(false); }
+            // commit: the row takes the placeholder's place; otherwise it stays where it was.
+            function end(commit) {
                 if (dragging !== d) return;
                 dragging = null;
                 clearInterval(scrollTimer);
                 window.removeEventListener('pointermove', move);
-                window.removeEventListener('pointerup', done);
-                window.removeEventListener('pointercancel', done);
+                window.removeEventListener('pointerup', up);
+                window.removeEventListener('pointercancel', cancel);
+                document.removeEventListener('pointerout', out);
+                window.removeEventListener('blur', blur);
                 grip.removeEventListener('lostpointercapture', lost);
                 try { if (grip.hasPointerCapture(pid)) grip.releasePointerCapture(pid); } catch (err) { /* gone */ }
-                if (ph.parentNode) ph.parentNode.insertBefore(row, ph);
+                if (commit && ph.parentNode) ph.parentNode.insertBefore(row, ph);
                 ph.remove();
                 row.classList.remove('is-drag');
                 row.style.left = row.style.width = row.style.transform = '';
@@ -322,8 +342,10 @@
             var d = dragging = { pid: pid, end: end };
             scrollTimer = setInterval(autoscroll, 16);
             window.addEventListener('pointermove', move);
-            window.addEventListener('pointerup', done);
-            window.addEventListener('pointercancel', done);
+            window.addEventListener('pointerup', up);
+            window.addEventListener('pointercancel', cancel);
+            document.addEventListener('pointerout', out);
+            window.addEventListener('blur', blur);
             grip.addEventListener('lostpointercapture', lost);
         });
 
@@ -341,6 +363,7 @@
         form.bdhState = function () { return JSON.stringify(layout()); };
 
         form.addEventListener('submit', function (e) {
+            cancelDrag();  // a held row is saved where it was, never half-moved
             if (e.submitter && e.submitter.name === '_use_default') return;
             var bad = null;
             groups().forEach(function (g) {
