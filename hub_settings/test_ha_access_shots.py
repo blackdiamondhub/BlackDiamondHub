@@ -170,9 +170,6 @@ def ver(v, *perms, app="hello", **kw):
     return version(v, permissions=["alerts", *perms], **kw)
 
 
-@skipUnless(os.environ.get("BDH_SHOTS") == "1", "screenshots: set BDH_SHOTS=1 (needs Playwright)")
-@tag("shots")
-@override_settings(**SUPERVISOR)
 # Scroll the anchor into view, then back by the fixed header's height on whatever
 # actually scrolls (the layout scrolls an inner element, not the window).
 ANCHOR_JS = """(sel) => {
@@ -183,6 +180,10 @@ ANCHOR_JS = """(sel) => {
     (p || document.scrollingElement).scrollBy(0, -88);
 }"""
 
+
+@skipUnless(os.environ.get("BDH_SHOTS") == "1", "screenshots: set BDH_SHOTS=1 (needs Playwright)")
+@tag("shots")
+@override_settings(**SUPERVISOR)
 class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
     def setUp(self):
         super().setUp()
