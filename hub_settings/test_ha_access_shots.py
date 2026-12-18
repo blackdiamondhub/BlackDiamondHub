@@ -701,9 +701,13 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
 
     def test_dropped_by_the_hub(self):
         # #584: the hub turned the access off itself (a build it hadn't approved runs). Written so it
-        # runs on main too: there the same state shows no note (the "before" shots).
+        # runs on main too: there the same state shows no note (the "before" shots). Then the way
+        # back (UX): unlimited through Permissions (Change, the switch, Save), limited through the
+        # card (a control on, Save), each shot open and after saving, at both widths.
         apps = reverse("hub_settings_apps")
-        for perm, tag in ((LEGACY, "unlimited"), ("ha.call:switch.turn_on@switch.eco_dhw", "limited")):
+        perms_fold = "details:has(> form[action$='/permissions/'])"
+
+        def dropped(perm):
             self.reset()
             self.sup.image_for = lambda app_id, v: version(v)["image"]
             self.sup.catalog_image_for = lambda app_id, v: version(v)["image"]
@@ -716,8 +720,36 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
             _sup.forget_views()
             services.reconcile_all()
             assert not ha_policy.current_grants(AppInstall.objects.get()), "the foreign build kept its access"
+
+        def open_switch(p):
+            p.click(f"{perms_fold} > summary")
+            p.locator(f"{perms_fold} input[name=perm][value='{LEGACY}']").check(force=True)
+
+        def switch_save(p):
+            open_switch(p)
+            with p.expect_navigation():
+                p.locator(f"{perms_fold} [data-save]").click()
+
+        def card_on(p):
+            p.locator("#ha form input[name=line]").first.check(force=True)
+
+        def card_save(p):
+            card_on(p)
+            with p.expect_navigation():
+                p.locator("#ha form .ha-foot [data-save]").click()
+
+        for perm, tag, open_, save in ((LEGACY, "unlimited", open_switch, switch_save),
+                                       ("ha.call:switch.turn_on@switch.eco_dhw", "limited", card_on, card_save)):
+            dropped(perm)
             self.shoot(f"95_dropped_{tag}_manage", self.manage(), TWO, anchor="#ha")
             self.shoot(f"95_dropped_{tag}_apps", apps, TWO, full=False)
+            self.shoot(f"96_dropped_{tag}_turning_on", self.manage(), TWO, act=open_,
+                       anchor=perms_fold if tag == "unlimited" else "#ha")
+            for size in TWO:  # each width saves from the dropped state
+                dropped(perm)
+                self.shoot(f"97_dropped_{tag}_saved", self.manage(), [size], act=save, anchor="#ha")
+                print("SAVED", tag, size, ha_policy.current_grants(AppInstall.objects.get()))
+            self.shoot(f"97_dropped_{tag}_saved_apps", apps, TWO, full=False)
         self.report("problems_dropped.json")
 
     def report(self, name="problems.json"):
