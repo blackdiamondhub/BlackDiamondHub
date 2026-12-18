@@ -374,6 +374,22 @@ class TicketViewTests(AssistTestCase):
         self.assertEqual((resp.status_code, resp["Location"]), (302, "/apps/pizza/_bare/confirm/7/"))
         self.assertEqual(self.client.get(f"/hub/api/assist/{ticket}/", REMOTE_ADDR=KITCHEN).status_code, 404)
 
+    def test_whole_page_open_marks_the_landing(self):
+        # A redeemed whole-page open lands with #bdh-assist: the kiosk's only sign
+        # that a voice "open" succeeded (WebView reports just the redirect target).
+        _opened, session = self.open(self.screen("kitchen"))
+        tools.call(session, "pizza__draft", {})
+        ticket = self.channel.to("kitchen")[0]["ticket"]
+        resp = self.client.get(f"/hub/api/assist/{ticket}/?nav=1", REMOTE_ADDR=KITCHEN)
+        self.assertEqual((resp.status_code, resp["Location"]), (302, "/apps/pizza/_bare/confirm/7/#bdh-assist"))
+
+    def test_marker_never_replaces_a_fragment(self):
+        from unittest import mock
+
+        with mock.patch.object(assist, "redeem", return_value=("/apps/pizza/#menu", None)):
+            resp = self.client.get("/hub/api/assist/" + "a" * 20 + "/?nav=1", REMOTE_ADDR=KITCHEN)
+        self.assertEqual((resp.status_code, resp["Location"]), (302, "/apps/pizza/#menu"))
+
     def test_spoofed_forwarded_for_cant_redeem(self):
         _opened, session = self.open(self.screen("kitchen"))
         tools.call(session, "pizza__draft", {})
