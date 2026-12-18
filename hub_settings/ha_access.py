@@ -363,8 +363,7 @@ def dropped_note(record, now=None):
             "unlimited": bool(legacy),
             # What the Permissions switch can turn back on: only what was turned
             # off that this version still asks for (services.set_permissions).
-            "restorable": bool(set(legacy) & set(_legacy(record.requested_permissions or ()))),
-            "token": services.dropped_token(record)}
+            "restorable": bool(set(legacy) & set(_legacy(record.requested_permissions or ())))}
 
 
 def paused_note(record):
@@ -705,6 +704,10 @@ def card(record, *, limiting_update=False, names_of=names_for, reach=None, now=N
     uses = _uses(record.app_id, since=now - timedelta(days=USED_DAYS))
     found = findings(record, now=now, names_of=names_of)
     dropped = dropped_note(record, now)
+    if dropped and dropped["restorable"] and log_mode:
+        # What the Permissions form carries: this drop and the build the
+        # supervisor says runs now (services.restore_token), re-checked at Save.
+        dropped["token"] = services.restore_token(record)
     out = {"name": name, "app_id": record.app_id, "log_mode": log_mode, "mode": ha_policy.mode(),
            # The time zone note only where the card shows a time: a use or a finding.
            "support": ([dropped["detail"]] if dropped else []) + sorted(calls),

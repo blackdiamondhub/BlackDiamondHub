@@ -21,7 +21,7 @@
         <div class="lbl">
             {% if c.refused %}<b>This version of {{ c.name }} asks to control anything in Home Assistant, so it can't control anything right now.</b>
             {% elif c.off %}<b>It can't control Home Assistant: that permission is off.</b>
-            {% else %}<b>Can control anything in Home Assistant.</b>{% endif %}
+            {% elif c.paused %}<b>Saved permission: Control anything in Home Assistant.</b>{% else %}<b>Can control anything in Home Assistant.</b>{% endif %}
             <small>{% if c.update %}Update it to limit what it can control.{% else %}A version that limits this isn't out yet.{% endif %}</small>
         </div>
     </div>

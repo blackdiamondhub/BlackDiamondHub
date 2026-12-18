@@ -341,6 +341,8 @@ class UnverifiedBuildTests(RebuildBase):
         self.assertIn(f"Home Assistant control is paused for {name}. Your choices are saved. The hub will "
                       "check the running version again.", page)
         self.assertNotIn("turned off", page)
+        self.assertIn("Saved permission: Control anything in Home Assistant.", page)  # UX: not "Can control"
+        self.assertNotIn("Can control anything in Home Assistant.", page)
         self.assertNotIn("Home Assistant control paused", self.apps_page())  # not on the first check
         services.reconcile_all()  # the next normal check still can't tell
         self.assertEqual(ha_access.list_flag(self.record()), ("Home Assistant control paused", False))
@@ -447,7 +449,7 @@ class ApproveAgainTests(RebuildBase):
 
     def restore(self):
         """What a Permissions form loaded after the drop carries."""
-        return services.dropped_token(self.record())
+        return services.restore_token(self.record())
 
     def admin(self):
         admin = get_user_model().objects.create_superuser("stefan", "s@example.com", "pw")
@@ -528,6 +530,37 @@ class ApproveAgainTests(RebuildBase):
         self.post(["alerts", LEGACY], ha_restore=self.restore())
         self.assertEqual(ha_policy.current_grants(self.record()), [LEGACY])
         self.assertEqual(self.light(token_for(self.record())).status_code, 200)
+
+    # Round 3, item 5: the supervisor's own same-version rebuild while writes are off moves
+    # neither the binding nor the token generation; the build the form was loaded on does.
+    def test_a_form_loaded_before_the_supervisor_rebuilt_it_never_turns_it_on_for_the_rebuild(self):
+        self.dropped(LEGACY)
+        record = self.record()
+        before = (record.version, record.ha_image, record.generation)
+        stale = self.restore()
+        self.assertTrue(stale)
+        self.rebuilt(build("rebuilt-same-version"), catalog=build("rebuilt-same-version"))  # admitted, same version
+        services.reconcile_all()  # writes are off: the sweep leaves the binding alone
+        record = self.record()
+        self.assertEqual((record.version, record.ha_image, record.generation), before)
+        self.assertNotEqual(self.restore(), stale)
+        self.admin()
+        self.post(["alerts", LEGACY], ha_restore=stale)
+        record = self.record()
+        self.assertEqual(ha_policy.current_grants(record), [])
+        self.assertTrue(record.ha_dropped)
+        # A form loaded on the rebuild does: the admin chose it for the build that runs.
+        self.post(["alerts", LEGACY], ha_restore=self.restore())
+        self.assertEqual(ha_policy.current_grants(self.record()), [LEGACY])
+
+    def test_no_restore_while_the_running_build_cant_be_told(self):
+        self.dropped(LEGACY)
+        token = self.restore()
+        with mock.patch("broker.services._view_now", lambda *a, **k: None):  # supervisor down at Save
+            self.assertEqual(services.restore_token(self.record()), "")
+            services.set_permissions("hello", ["alerts", LEGACY], keep_scoped_ha=True, restore=token)
+        self.assertEqual(ha_policy.current_grants(self.record()), [])
+        self.assertTrue(self.record().ha_dropped)
 
     def test_an_unrelated_save_on_a_fresh_form_leaves_it_off(self):
         self.dropped(LEGACY)

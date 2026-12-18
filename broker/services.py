@@ -997,17 +997,38 @@ def _restore(record, before, *, reput):
     remote.installs_changed()
 
 
-def dropped_token(record):
+def deployed_build(record, view):
+    """The image ``record``'s container runs per the supervisor's inspection
+    in ``view`` (running, on the record's version), or "" when that can't be
+    told: a supervisor too old to inspect, a stopped container, no view."""
+    if not isinstance(view, dict) or "container_image" not in view or view.get("running") is not True:
+        return ""
+    if view.get("status") != "installed" or (view.get("installed_version") or "") != (record.version or ""):
+        return ""
+    return view.get("container_image") or ""
+
+
+def dropped_token(record, deployed):
     """What names the hub's current drop of ``record``'s Home Assistant
     access (``ha_dropped``) and the build it would be turned back on for (the
-    version, the bound build and its token generation) on a form that offers
-    to: a form loaded before the app changed again never matches (#584), or
-    "" when nothing was dropped."""
+    version, the bound build, its token generation and ``deployed``, the
+    image the container runs: :func:`deployed_build`) on a form that offers
+    to. A form loaded before the app changed again, the supervisor's own
+    same-version rebuild included, never matches (#584). "" when nothing was
+    dropped or the running build can't be told."""
     info = record.ha_dropped if isinstance(record.ha_dropped, dict) else None
-    if not info or not info.get("at"):
+    if not info or not info.get("at") or not deployed:
         return ""
-    named = "|".join((str(info["at"]), record.version or "", record.ha_image or "", str(record.generation)))
+    named = "|".join((str(info["at"]), record.version or "", record.ha_image or "", str(record.generation),
+                      deployed))
     return hashlib.sha256(named.encode()).hexdigest()[:40]
+
+
+def restore_token(record):
+    """:func:`dropped_token` for a form loaded now (the supervisor asked now)."""
+    if not (isinstance(record.ha_dropped, dict) and record.ha_dropped.get("at")):
+        return ""
+    return dropped_token(record, deployed_build(record, _view_now(record.app_id)))
 
 
 def set_permissions(app_id, permissions, *, keep_scoped_ha=False, restore=""):
@@ -1019,7 +1040,8 @@ def set_permissions(app_id, permissions, *, keep_scoped_ha=False, restore=""):
     and nothing is recorded as declined.
 
     ``restore``: the :func:`dropped_token` of the drop the form was loaded
-    after. Only with the current one, checked here under the app's lease,
+    after (:func:`restore_token`). Only with the current one, checked here
+    under the app's lease against the build the container runs now,
     does a checked unlimited string the hub turned off come back (the admin
     turned that switch on, on a form that showed it off): a form from before
     the drop, another form's save, one from before a later drop, or one
@@ -1027,7 +1049,15 @@ def set_permissions(app_id, permissions, *, keep_scoped_ha=False, restore=""):
     anything (#584)."""
     from . import shares
 
-    with leases.held(app_id, "access"), transaction.atomic():
+    with leases.held(app_id, "access"):
+        # The build that runs, asked now under the lease: a restore is for the
+        # build the form was loaded on, never a replacement (#584).
+        view = _view_now(app_id) if restore else None
+        return _set_permissions(app_id, permissions, keep_scoped_ha, restore, view, shares)
+
+
+def _set_permissions(app_id, permissions, keep_scoped_ha, restore, view, shares):
+    with transaction.atomic():
         record = AppInstall.objects.select_for_update().get(app_id=app_id)
         _refuse_mid_swap(record)
         before = contracts.readable(record)
@@ -1036,7 +1066,8 @@ def set_permissions(app_id, permissions, *, keep_scoped_ha=False, restore=""):
             permissions = [p for p in _strings(permissions) if not (_is_call(p) and not _is_legacy_call(p))]
             permissions += [p for p in record.granted_permissions or () if _is_call(p) and not _is_legacy_call(p)]
         record.granted_permissions = _grantable(_narrow(record.requested_permissions or [], permissions))
-        if ha_policy.accepts_legacy() and restore and restore == dropped_token(record):
+        if ha_policy.accepts_legacy() and restore \
+                and restore == dropped_token(record, deployed_build(record, view)):
             # The admin turns back on unlimited access the hub itself turned
             # off (reconcile_running), while this hub still accepts it. Only
             # those strings: one the admin turned off stays off, and
