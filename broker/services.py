@@ -3369,10 +3369,10 @@ def _admitted_before(install, image):
     if install.publisher and running.publisher != install.publisher:
         return True
     bound = _first_admission(install, install.ha_image) if install.ha_image else None
-    owner = _bound_publisher(install, bound) if bound is not None else ""
-    if owner and owner != running.publisher:
+    made_by = _bound_publisher(install, bound) if bound is not None else ""
+    if made_by and made_by != running.publisher:
         return True  # the publisher changed since the access was approved: approve it again
-    if bound is not None and not owner and running.pk > bound.pk \
+    if bound is not None and not made_by and running.pk > bound.pk \
             and _recorded_between(install, bound.pk, running.pk) - {running.publisher}:
         return True  # admitted from another publisher since the backfilled bound build
     for other in (install.ha_image, install.admitted_image):
