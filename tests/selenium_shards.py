@@ -1,7 +1,7 @@
 """Split the Selenium suite into CI shards by test module (issue #515).
 
-    python -m tests.selenium_shards --shard 2 --of 3          # the module labels for shard 2
-    python -m tests.selenium_shards --shard 2 --of 3 --ids    # the test ids those labels select
+    python -m tests.selenium_shards --shard 2 --of 4          # the module labels for shard 2
+    python -m tests.selenium_shards --shard 2 --of 4 --ids    # the test ids those labels select
     python -m tests.selenium_shards --ids                     # the whole selenium suite
 
 CI runs ``manage.py test --tag=selenium <labels>`` once per shard. Modules are

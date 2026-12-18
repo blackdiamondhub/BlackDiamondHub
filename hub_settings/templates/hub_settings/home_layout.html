@@ -33,10 +33,13 @@
         touch-action: pan-y; user-select: none;
     }
     .hl-row:last-child { border-bottom: 0; }
+    /* A held row floats over the page (left, width and translateY set by the drag)
+       while .hl-ph keeps its place in the list. */
     .hl-row.is-drag {
-        position: relative; z-index: 5; background: var(--card2); box-shadow: 0 10px 30px rgba(0,0,0,.45);
+        position: fixed; top: 0; z-index: 20; background: var(--card2); box-shadow: 0 10px 30px rgba(0,0,0,.45);
         border-radius: 14px; pointer-events: none;
     }
+    .hl-ph { list-style: none; margin: 0 14px; border: 2px dashed var(--line); border-radius: 14px; }
     .hl-grip {
         width: 48px; height: 48px; flex: none; display: grid; place-items: center;
         color: var(--dim); font-size: 18px; cursor: grab; touch-action: none;
@@ -163,7 +166,8 @@
         function refresh() {
             var all = groups();
             all.forEach(function (g, i) {
-                g.classList.toggle('is-empty', !g.querySelector('.hl-row'));
+                // The held row doesn't count; the placeholder does.
+                g.classList.toggle('is-empty', !g.querySelector('.hl-row:not(.is-drag), .hl-ph'));
                 g.querySelector('.up').disabled = i === 0;
                 g.querySelector('.down').disabled = i === all.length - 1;
                 var del = g.querySelector('.del');
@@ -185,6 +189,7 @@
             }
             var group = btn.closest('.hl-group');
             if (!group || !btn.classList.contains('hl-gbtn')) return;
+            cancelDrag();  // sections change under it: the held row goes back first
             if (btn.classList.contains('up') && group.previousElementSibling) {
                 holder.insertBefore(group, group.previousElementSibling);
             } else if (btn.classList.contains('down') && group.nextElementSibling) {
@@ -201,9 +206,10 @@
         });
 
         addBtn.addEventListener('click', function () {
+            cancelDrag();
             var group = groups()[0].cloneNode(true);
             group.setAttribute('data-key', 'g-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
-            group.querySelectorAll('.hl-row').forEach(function (r) { r.remove(); });
+            group.querySelectorAll('.hl-row, .hl-ph').forEach(function (r) { r.remove(); });
             var gap = group.querySelector('.hl-gbtn-gap');
             if (gap) {
                 var del = document.createElement('button');
@@ -227,55 +233,120 @@
         });
 
         // Touch-friendly drag: a row follows the finger by its grip, into any group.
+        // While it is held the row never moves in the DOM (moving a captured element
+        // releases its pointer capture, #587): it floats over the page and a placeholder
+        // shows where it will land. The drag listens on window, so the release reaches
+        // it however the pointer is captured. Only a release drops the row on the
+        // placeholder; everything else that ends a drag (cancel, a touch or pen's lost
+        // capture, the window losing focus, a mouse leaving the page or coming back with
+        // its button up, a form action) puts it back where it was. One drag at a time.
+        var dragging = null;
+        function cancelDrag() { if (dragging) dragging.end(false); }
+        function scroller() {
+            var b = document.body, s = getComputedStyle(b).overflowY;
+            if ((s === 'auto' || s === 'scroll') && b.scrollHeight > b.clientHeight) return b;
+            return document.scrollingElement || document.documentElement;
+        }
         holder.addEventListener('pointerdown', function (e) {
             var grip = e.target.closest('.hl-grip');
             if (!grip) return;
+            if (e.pointerType === 'mouse' && e.button !== 0) return;
+            if (dragging) {
+                // The same pointer pressing again means its release never came: drop that
+                // drag where it started and begin this one.
+                if (dragging.pid !== e.pointerId) return;
+                cancelDrag();
+            }
             var row = grip.closest('.hl-row');
-            var grab = e.clientY - row.getBoundingClientRect().top;
-            var x = e.clientX, y = e.clientY, scrollTimer = null;
+            var box = row.getBoundingClientRect();
+            var grab = e.clientY - box.top;
+            var x = e.clientX, y = e.clientY, pid = e.pointerId, scrollTimer = null;
+            var ph = document.createElement('li');
+            ph.className = 'hl-ph';
+            ph.setAttribute('aria-hidden', 'true');
+            ph.style.height = box.height + 'px';
             e.preventDefault();
-            grip.setPointerCapture(e.pointerId);
+            row.parentNode.insertBefore(ph, row);
             row.classList.add('is-drag');
+            row.style.left = box.left + 'px';
+            row.style.width = box.width + 'px';
+            row.style.transform = 'translateY(' + box.top + 'px)';
+            try { grip.setPointerCapture(pid); } catch (err) { /* window still hears it */ }
 
             function place() {
-                row.style.transform = '';
                 var hit = document.elementFromPoint(x, y);
                 var over = hit && hit.closest('.hl-row');
                 var group = hit && hit.closest('.hl-group');
                 if (over && over !== row) {
                     var mid = over.getBoundingClientRect().top + over.offsetHeight / 2;
-                    over.parentNode.insertBefore(row, y < mid ? over : over.nextSibling);
+                    over.parentNode.insertBefore(ph, y < mid ? over : over.nextSibling);
                 } else if (!over && group) {
                     var list = group.querySelector('.hl-list');
-                    if (row.parentNode !== list) {
-                        if (y < list.getBoundingClientRect().top) list.insertBefore(row, list.firstChild);
-                        else list.appendChild(row);
+                    if (ph.parentNode !== list) {
+                        if (y < list.getBoundingClientRect().top) list.insertBefore(ph, list.firstChild);
+                        else list.appendChild(ph);
                     }
                 }
-                row.style.transform = 'translateY(' + (y - grab - row.getBoundingClientRect().top) + 'px)';
+                row.style.transform = 'translateY(' + (y - grab) + 'px)';
                 refresh();
             }
-            // Scroll the page while the row is held near the top or bottom edge.
+            // Scroll the page while the row is held near the top or bottom edge. Settings
+            // pages scroll the body, not the window, so window.scrollBy would do nothing.
             function autoscroll() {
                 var edge = 80, step = 0;
                 if (y < edge) step = -Math.ceil((edge - y) / 6);
                 else if (y > window.innerHeight - edge) step = Math.ceil((y - window.innerHeight + edge) / 6);
-                if (step) { window.scrollBy(0, step); place(); }
+                if (step) { scroller().scrollTop += step; place(); }
             }
-            function move(ev) { x = ev.clientX; y = ev.clientY; place(); }
-            function end() {
+            function move(ev) {
+                if (ev.pointerId !== pid) return;
+                // The button came up where the page couldn't hear it (outside the window).
+                if (!(ev.buttons & 1)) { end(false); return; }
+                x = ev.clientX;
+                y = ev.clientY;
+                place();
+            }
+            function up(ev) { if (ev.pointerId === pid) end(true); }
+            function cancel(ev) { if (ev.pointerId === pid) end(false); }
+            // A mouse doesn't need the capture (window hears it while a button is down) and
+            // Chrome can drop a mouse's capture at its first move, so only a touch or pen's
+            // lost capture ends the drag.
+            function lost(ev) { if (ev.pointerType !== 'mouse') cancel(ev); }
+            // Leaving the page uncaptured: its release may never reach the page.
+            function out(ev) {
+                if (ev.pointerId !== pid || ev.relatedTarget) return;
+                var held = false;
+                try { held = grip.hasPointerCapture(pid); } catch (err) { /* gone */ }
+                if (!held) end(false);
+            }
+            function blur() { end(false); }
+            // commit: the row takes the placeholder's place; otherwise it stays where it was.
+            function end(commit) {
+                if (dragging !== d) return;
+                dragging = null;
                 clearInterval(scrollTimer);
+                window.removeEventListener('pointermove', move);
+                window.removeEventListener('pointerup', up);
+                window.removeEventListener('pointercancel', cancel);
+                document.removeEventListener('pointerout', out);
+                window.removeEventListener('blur', blur);
+                grip.removeEventListener('lostpointercapture', lost);
+                try { if (grip.hasPointerCapture(pid)) grip.releasePointerCapture(pid); } catch (err) { /* gone */ }
+                if (commit && ph.parentNode) ph.parentNode.insertBefore(row, ph);
+                ph.remove();
                 row.classList.remove('is-drag');
-                row.style.transform = '';
-                grip.removeEventListener('pointermove', move);
-                grip.removeEventListener('pointerup', end);
-                grip.removeEventListener('pointercancel', end);
+                row.style.left = row.style.width = row.style.transform = '';
+                if (!row.getAttribute('style')) row.removeAttribute('style');
                 refresh();
             }
+            var d = dragging = { pid: pid, end: end };
             scrollTimer = setInterval(autoscroll, 16);
-            grip.addEventListener('pointermove', move);
-            grip.addEventListener('pointerup', end);
-            grip.addEventListener('pointercancel', end);
+            window.addEventListener('pointermove', move);
+            window.addEventListener('pointerup', up);
+            window.addEventListener('pointercancel', cancel);
+            document.addEventListener('pointerout', out);
+            window.addEventListener('blur', blur);
+            grip.addEventListener('lostpointercapture', lost);
         });
 
         function layout() {
@@ -292,6 +363,7 @@
         form.bdhState = function () { return JSON.stringify(layout()); };
 
         form.addEventListener('submit', function (e) {
+            cancelDrag();  // a held row is saved where it was, never half-moved
             if (e.submitter && e.submitter.name === '_use_default') return;
             var bad = null;
             groups().forEach(function (g) {

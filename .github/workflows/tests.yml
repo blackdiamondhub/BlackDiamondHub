@@ -115,23 +115,29 @@ jobs:
         DB_PASSWORD: postgres
       run: python manage.py hub_smoke
 
-  # The Selenium suite runs as 3 shards in parallel (#515); see
-  # selenium-shard.yml and tests/selenium_shards.py.
+  # The Selenium suite runs as 4 shards in parallel (#515); see
+  # selenium-shard.yml and tests/selenium_shards.py. tests/test_selenium_shards.py
+  # reads the shard count from these jobs. With the measured weights in
+  # tests/selenium_weights.py each shard's tests take about 8 minutes at most,
+  # under the 12-minute step limit.
   selenium-1:
     uses: ./.github/workflows/selenium-shard.yml
-    with: {shard: 1, of: 3}
+    with: {shard: 1, of: 4}
   selenium-2:
     uses: ./.github/workflows/selenium-shard.yml
-    with: {shard: 2, of: 3}
+    with: {shard: 2, of: 4}
   selenium-3:
     uses: ./.github/workflows/selenium-shard.yml
-    with: {shard: 3, of: 3}
+    with: {shard: 3, of: 4}
+  selenium-4:
+    uses: ./.github/workflows/selenium-shard.yml
+    with: {shard: 4, of: 4}
 
   # The required check. Green only when every shard succeeded: a failed,
   # cancelled or skipped shard fails it.
   selenium-tests:
     if: always()
-    needs: [selenium-1, selenium-2, selenium-3]
+    needs: [selenium-1, selenium-2, selenium-3, selenium-4]
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:
@@ -140,9 +146,10 @@ jobs:
         SHARD_1: ${{ needs.selenium-1.result }}
         SHARD_2: ${{ needs.selenium-2.result }}
         SHARD_3: ${{ needs.selenium-3.result }}
+        SHARD_4: ${{ needs.selenium-4.result }}
       run: |
         failed=0
-        for result in "$SHARD_1" "$SHARD_2" "$SHARD_3"; do
+        for result in "$SHARD_1" "$SHARD_2" "$SHARD_3" "$SHARD_4"; do
           echo "shard: ${result:-<none>}"
           [ "$result" = success ] || failed=1
         done
