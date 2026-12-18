@@ -140,13 +140,13 @@ def _touch_disk():
 
 def _mark_failed():
     """A refresh failed: here, and for every process sharing the cache dir
-    (``refresh_failed``'s mtime), so none takes the copy as current (#584)."""
+    (``refresh_failed`` holds when, as ``time.time()``: file times are too
+    coarse to order against it), so none takes the copy as current (#584)."""
     _cache["failed"] = time.time()
     marker = _paths()[0].with_name("refresh_failed")
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.touch()
-        os.utime(marker)
+        marker.write_text(repr(_cache["failed"]), encoding="utf-8")
     except OSError as exc:
         log.warning("catalog refresh failure not shared: %s", exc)
 
@@ -159,11 +159,20 @@ def _clear_failed():
         pass
 
 
-def _failed_mtime():
+def _failed_at():
+    """When a refresh last failed in any process sharing the cache dir (0.0:
+    none since one answered). An unreadable record counts as just now."""
+    marker = _paths()[0].with_name("refresh_failed")
     try:
-        return _paths()[0].with_name("refresh_failed").stat().st_mtime
-    except OSError:
+        text = marker.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
         return 0.0
+    except OSError:
+        return time.time()
+    try:
+        return float(text)
+    except ValueError:
+        return time.time()
 
 
 def _disk_mtime():
@@ -319,12 +328,12 @@ def confirmed_age():
     that answered, here or by another process saving the shared copy);
     infinite when never, or when a fetch failed since, in this process or any
     other sharing the cache dir (``refresh_failed``, removed by the next fetch
-    that answers; the same file-time tick counts as after): the copy may predate
+    that answers): the copy may predate
     what was published meanwhile. ``fetched`` can't say: a failure backdates it."""
     root = str(cache_dir())
     ok = _cache["ok"] if _cache["dir"] == root else 0.0
     last = max(ok, _disk_mtime())
-    if not last or _cache.get("failed", 0.0) > last or _failed_mtime() >= last:
+    if not last or max(_cache.get("failed", 0.0), _failed_at()) >= last:
         return float("inf")
     return time.time() - last
 
