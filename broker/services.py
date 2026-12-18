@@ -1014,12 +1014,14 @@ def set_permissions(app_id, permissions, *, keep_scoped_ha=False):
             permissions = [p for p in _strings(permissions) if not (_is_call(p) and not _is_legacy_call(p))]
             permissions += [p for p in record.granted_permissions or () if _is_call(p) and not _is_legacy_call(p)]
         record.granted_permissions = _grantable(_narrow(record.requested_permissions or [], permissions))
-        if ha_policy.accepts_legacy():
-            # The admin turns unlimited access on (Manage's Permissions form)
-            # while this hub still accepts it: e.g. again, after the hub
-            # turned it off itself (reconcile_running). apply_access never
-            # grants one anew on any other path.
-            holdings = sorted(set(holdings) | {p for p in record.granted_permissions if _is_legacy_call(p)})
+        if ha_policy.accepts_legacy() and record.ha_dropped:
+            # The admin turns back on unlimited access the hub itself turned
+            # off (reconcile_running), while this hub still accepts it. Only
+            # those strings: one the admin turned off stays off, and
+            # apply_access never grants one anew on any other path.
+            dropped = set((record.ha_dropped or {}).get("strings") or ())
+            holdings = sorted(set(holdings) | {p for p in record.granted_permissions
+                                               if _is_legacy_call(p) and p in dropped})
         apply_access(record, holdings)
         bump_grants(record.pk, None, record.granted_permissions)
         fields = ["granted_permissions", "ha_held", "updated"]
@@ -2572,8 +2574,9 @@ def resync(record):
 #
 # Every writer of granted_permissions goes through apply_access: it never
 # grants an unlimited (legacy) ha.call string the install didn't already
-# hold (only the admin's own Permissions switch does, set_permissions, and
-# only while the hub accepts unlimited access), keeps a held one while the
+# hold (only the admin's Permissions switch does, set_permissions, for the
+# strings the hub itself turned off (ha_dropped), and only while the hub
+# accepts unlimited access), keeps a held one while the
 # admin hasn't checked the limited list that replaces it (ha_held), and
 # leaves the limited strings of such a domain waiting for that check (Save
 # on Manage, save_ha_access). An update
@@ -3188,7 +3191,7 @@ def reconcile_running(record, view, *, build=False):
         fields = ["version", "requested_permissions", "granted_permissions", "ha_held", "ha_image", "updated"]
         if had:
             # Said on Manage and the Apps list until an admin saves its access again.
-            row.ha_dropped = {"at": timezone.now().isoformat(), "strings": had, "from": old_version,
+            row.ha_dropped = {"at": timezone.now().isoformat(), "strings": sorted(set(had)), "from": old_version,
                               "to": live, "build": bool(build and old_version == live)}
             fields.append("ha_dropped")
         with leases.fence():

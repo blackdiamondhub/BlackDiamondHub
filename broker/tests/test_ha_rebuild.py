@@ -216,6 +216,21 @@ class ApproveAgainTests(RebuildBase):
         services.set_permissions("hello", ["alerts", LEGACY], keep_scoped_ha=True)
         self.assertEqual(ha_policy.current_grants(self.record()), [])
 
+    def test_one_the_admin_turns_off_afterwards_stays_off(self):
+        self.dropped(LEGACY)
+        services.set_permissions("hello", ["alerts", LEGACY], keep_scoped_ha=True)
+        services.set_permissions("hello", ["alerts"], keep_scoped_ha=True)
+        services.set_permissions("hello", ["alerts", LEGACY], keep_scoped_ha=True)
+        self.assertEqual(ha_policy.current_grants(self.record()), [])
+
+    def test_never_one_the_hub_did_not_turn_off(self):
+        self.dropped(LEGACY)
+        other = LEGACY.replace("light", "switch")
+        AppInstall.objects.filter(app_id="hello").update(
+            requested_permissions=["alerts", LEGACY, other])
+        services.set_permissions("hello", ["alerts", LEGACY, other], keep_scoped_ha=True)
+        self.assertEqual(ha_policy.current_grants(self.record()), [LEGACY])
+
     def test_save_on_the_card_brings_limited_access_back_and_clears_the_note(self):
         token = self.dropped(KITCHEN)
         services.save_ha_access("hello", permissions=[KITCHEN])
