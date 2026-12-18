@@ -7,6 +7,7 @@ from django.contrib.auth.models import User
 from django.test import override_settings, tag
 from django.urls import reverse
 from selenium.webdriver.common.action_chains import ActionChains
+from selenium.webdriver.common.actions.pointer_input import PointerInput
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
@@ -197,17 +198,28 @@ class HomeEditUiTest(SeleniumTestCase):
             self.wait_armed(button)
         return x, y
 
-    def press_down(self, element):
+    def press_down(self, element, kind="mouse"):
+        """Press a pointer on ``element`` (or an (x, y) point): the mouse, or ``kind="pen"``."""
         x, y = self.arm_if_hold(element)
-        chain = ActionChains(self.browser)
+        chain = self.pointer(kind)
         chain.w3c_actions.pointer_action.move_to_location(x, y)
         chain.click_and_hold().perform()
 
-    def move_to(self, x, y):
-        """Move the mouse (pressed or not) to (x, y). Not a press."""
-        chain = ActionChains(self.browser)
+    def pointer(self, kind="mouse"):
+        """An action chain for the mouse, or the pen (its own input source, kept across calls)."""
+        if kind == "mouse":
+            return ActionChains(self.browser)
+        return ActionChains(self.browser, devices=[PointerInput(kind, kind)])
+
+    def move_to(self, x, y, kind="mouse"):
+        """Move the mouse or pen (pressed or not) to (x, y). Not a press."""
+        chain = self.pointer(kind)
         chain.w3c_actions.pointer_action.move_to_location(round(x), round(y))
         chain.perform()
+
+    def lift(self, kind="mouse"):
+        """Let go of the mouse or pen."""
+        self.pointer(kind).release().perform()
 
     @contextlib.contextmanager
     def held(self, element):
