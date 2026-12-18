@@ -767,6 +767,24 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
         dropped(LEGACY)
         AppInstall.objects.update(requested_permissions=["alerts", "ha.call:light.turn_on"])
         self.shoot("98_dropped_unlimited_other_ask_manage", self.manage(), TWO, anchor="#ha")
+        # Paused: a build the hub can't verify yet (its catalog copy can't speak for it), still
+        # paused after the next check: the neutral note on Manage, the muted flag on the Apps list.
+        for perm, tag in ((LEGACY, "unlimited"), ("ha.call:switch.turn_on@switch.eco_dhw", "limited")):
+            self.reset()
+            self.sup.image_for = self.sup.catalog_image_for = lambda app_id, v: version(v)["image"]
+            _sup.forget_views()
+            self.publish(ver("1.0.0", perm))
+            services.install("hello")
+            unseen = "ghcr.io/blackdiamondhub/bdh-app-hello@sha256:" + "d" * 64
+            self.sup.image_for = self.sup.catalog_image_for = lambda app_id, v: unseen
+            _sup.forget_views()
+            with mock.patch("broker.catalog.confirmed_age", lambda: float("inf")):
+                services.reconcile_all()
+                services.reconcile_all()
+            record = AppInstall.objects.get()
+            assert ha_policy.current_grants(record) and record.ha_paused["checks"] >= 1, record.ha_paused
+            self.shoot(f"99_paused_{tag}_manage", self.manage(), TWO, anchor="#ha")
+            self.shoot(f"99_paused_{tag}_apps", apps, TWO, full=False)
         self.report("problems_dropped.json")
 
     def report(self, name="problems.json"):
