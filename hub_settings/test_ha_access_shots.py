@@ -247,6 +247,8 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
                 act(pg)
                 pg.wait_for_timeout(400)  # let transitions (fold chevrons) finish
             if anchor:
+                # clear of the fixed header, so the anchored heading or note shows (#584 shots)
+                pg.add_style_tag(content=f"{anchor}{{scroll-margin-top:88px}}")
                 pg.evaluate(f"document.querySelector({json.dumps(anchor)}).scrollIntoView()")
             over = pg.evaluate("() => {" + OVERFLOW + "}")
             if over[0] or over[1]:
@@ -747,7 +749,8 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
                        anchor=perms_fold if tag == "unlimited" else "#ha")
             for size in TWO:  # each width saves from the dropped state
                 dropped(perm)
-                self.shoot(f"97_dropped_{tag}_saved", self.manage(), [size], act=save, anchor="#ha")
+                self.shoot(f"97_dropped_{tag}_saved", self.manage(), [size], act=save,
+                           anchor=".hst-note.ok[role=status], #ha")  # the saved note when there is one
                 print("SAVED", tag, size, ha_policy.current_grants(AppInstall.objects.get()))
             self.shoot(f"97_dropped_{tag}_saved_apps", apps, TWO, full=False)
         self.report("problems_dropped.json")
