@@ -20,6 +20,7 @@ WEIGHTS = {
     "broker.tests.test_share_blob_selenium": 7,
     "hub_settings.test_manage_header_ui": 6,
     "hub_settings.test_text_setting_ui": 35,  # measured on builder.mi; refresh from CI
+    "hub_settings.test_home_layout_drag_ui": 63,  # measured on builder.mi; refresh from CI
     "hub_settings.test_apps_resources_ui": 4,
     "hub.tests.test_reveal": 4,
     "hub_settings.test_mcp": 2,
