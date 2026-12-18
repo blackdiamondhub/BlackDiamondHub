@@ -326,10 +326,16 @@ class ActivationTests(CallMixin, AccessBase):
             self.assertEqual(self.reason(self.ha_call(token, "light", "turn_on", "light.hall")), "legacy_grant")
         self.assertEqual(self.ha.legacy, self.legacy_before)
 
+    def admitted(self, image):
+        rec = self.record()
+        AppInstall.objects.filter(pk=rec.pk).update(publisher="blackdiamondhub", admitted_image=image)
+        AdmittedBuild.objects.create(install_id=rec.pk, app_id="hello", image=image, publisher="blackdiamondhub")
+
     def test_an_update_in_flight_is_not_mistaken_for_a_rollback(self):
         self.publish(v("1.0.0", KITCHEN))
         services.install("hello")
         token = token_for(self.record())
+        self.admitted(version("1.0.0")["image"])  # what admit_running records after the install
         self.publish(v("1.1.0", KITCHEN), v("1.0.0", KITCHEN))
         # The update (another request) holds the app and has written 1.1.0
         # before the supervisor runs it.
@@ -342,11 +348,7 @@ class ActivationTests(CallMixin, AccessBase):
         self.sup.catalog_image_for = lambda app_id, ver: version(ver)["image"]
         supervisor.running_view("hello")  # a last good view of 1.0.0
         self.sup.apps["hello"]["version"] = "1.1.0"
-        rec = self.record()
-        AppInstall.objects.filter(pk=rec.pk).update(publisher="blackdiamondhub",
-                                                    admitted_image=version("1.1.0")["image"])
-        AdmittedBuild.objects.create(install_id=rec.pk, app_id="hello", image=version("1.1.0")["image"],
-                                     publisher="blackdiamondhub")
+        self.admitted(version("1.1.0")["image"])
         resp = self.ha_call(token, "light", "turn_on", "light.kitchen")
         self.assertEqual(resp.status_code, 200, resp.content)
         self.assertEqual(self.record().granted_permissions[-1], KITCHEN)
