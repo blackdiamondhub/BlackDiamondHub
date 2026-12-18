@@ -173,6 +173,16 @@ def ver(v, *perms, app="hello", **kw):
 @skipUnless(os.environ.get("BDH_SHOTS") == "1", "screenshots: set BDH_SHOTS=1 (needs Playwright)")
 @tag("shots")
 @override_settings(**SUPERVISOR)
+# Scroll the anchor into view, then back by the fixed header's height on whatever
+# actually scrolls (the layout scrolls an inner element, not the window).
+ANCHOR_JS = """(sel) => {
+    const el = document.querySelector(sel);
+    el.scrollIntoView();
+    let p = el.parentElement;
+    while (p && !(p.scrollHeight > p.clientHeight && /(auto|scroll)/.test(getComputedStyle(p).overflowY))) p = p.parentElement;
+    (p || document.scrollingElement).scrollBy(0, -88);
+}"""
+
 class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
     def setUp(self):
         super().setUp()
@@ -248,7 +258,7 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
                 pg.wait_for_timeout(400)  # let transitions (fold chevrons) finish
             if anchor:
                 # clear of the fixed header, so the anchored heading or note shows (#584 shots)
-                pg.evaluate(f"document.querySelector({json.dumps(anchor)}).scrollIntoView(); window.scrollBy(0, -88)")
+                pg.evaluate(ANCHOR_JS, anchor)
             over = pg.evaluate("() => {" + OVERFLOW + "}")
             if over[0] or over[1]:
                 self.problems.append((name, w, over))
@@ -269,7 +279,7 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
             if rows:
                 self.problems.append((name, w, "list row", rows[:8]))
             if anchor:
-                pg.evaluate(f"document.querySelector({json.dumps(anchor)}).scrollIntoView(); window.scrollBy(0, -88)")
+                pg.evaluate(ANCHOR_JS, anchor)
             if full and not anchor:
                 # the layout scrolls an inner element, so page through it with viewport shots
                 info = pg.evaluate("""() => {
