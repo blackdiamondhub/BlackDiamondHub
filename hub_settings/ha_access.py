@@ -339,6 +339,24 @@ def stamp(dt, now=None):
     return "Today, " + _clock(dt, _tz()) if text == "just now" else text
 
 
+def dropped_note(record, now=None):
+    """What Manage says when the hub turned the app's Home Assistant control
+    off itself (``ha_dropped``, services.reconcile_running) and nothing is in
+    force since: ``{"text"}``, or None. Plain words: no digests (#584)."""
+    from django.utils.dateparse import parse_datetime
+
+    info = record.ha_dropped if isinstance(record.ha_dropped, dict) else None
+    if not info or ha_policy.current_grants(record):
+        return None
+    at = parse_datetime(str(info.get("at") or ""))
+    to = str(info.get("to") or record.version or "")
+    what = (f"a build of v{to} you hadn't approved" if info.get("build")
+            else f"v{to}, which you hadn't approved")
+    when = f" ({stamp(at, now)})" if at else ""
+    name = app_names.install_name(record)
+    return {"text": f"Turned off by the hub{when}: {name} started running {what}."}
+
+
 def _hub_time(dt):
     """``dt`` in the hub's own zone, the one :func:`tz_note` names."""
     from wallscreens.views import _tz
@@ -665,7 +683,8 @@ def card(record, *, limiting_update=False, names_of=names_for, reach=None, now=N
     out = {"name": name, "app_id": record.app_id, "log_mode": log_mode, "mode": ha_policy.mode(),
            # The time zone note only where the card shows a time: a use or a finding.
            "support": sorted(calls), "tz_note": tz_note() if uses or found else "", "findings": found,
-           "status": services.ha_access_status(record) if record.pending_access else None}
+           "status": services.ha_access_status(record) if record.pending_access else None,
+           "dropped": dropped_note(record, now)}
     if not scoped_req:
         saved_before = bool(pick_map) or HaSceneApproval.objects.filter(install=record).exists() \
             or any(s.confirmed_at for s in pick_states.values())
@@ -725,6 +744,8 @@ def list_flag(record):
     calls = _calls(requested)
     if not calls:
         return None
+    if dropped_note(record) is not None:
+        return ("Home Assistant control turned off", True)
     legacy_req = _legacy(requested)
     if len(legacy_req) == len(calls):
         saved = HaPickState.objects.filter(install=record).exists() \

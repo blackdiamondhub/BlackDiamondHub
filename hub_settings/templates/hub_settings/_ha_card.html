@@ -4,6 +4,8 @@
 <section class="hst-card ha-card" id="ha">
     <h3>What it can control in Home Assistant{% if c.changed %} · {{ c.changed }} scene{{ c.changed|pluralize }} need{{ c.changed|pluralize:"s," }} a check{% endif %}</h3>
     {% if c.status %}<div class="hst-note ha-top" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i> {{ c.status.text }}</div>{% endif %}
+    {% if c.dropped and not c.status %}<div class="hst-note warn ha-top ha-dropped" role="status"><i class="fas fa-triangle-exclamation" aria-hidden="true"></i> {{ c.dropped.text }}
+        {% if c.state == 'unlimited' %}{% if c.log_mode %} To let it control Home Assistant again, turn on Control Home Assistant under Permissions.{% endif %}{% elif c.state != 'rollback' %} Check what it can control below, then tap Save.{% endif %}</div>{% endif %}
 
     {% if c.state == 'unlimited' %}
     <div class="hst-row ha-line"><i class="fas fa-triangle-exclamation" style="color:#fcd34d" aria-hidden="true"></i>
