@@ -155,7 +155,7 @@ class UnexpectedBuildStillDropsTests(RebuildBase):
         self.assertIn("a build of v1.0.0 you hadn't approved", note["text"])
         self.assertNotIn("sha256", note["text"])
         self.assertEqual(ha_access.list_flag(record), ("Home Assistant control turned off", True))
-        self.assertEqual(ha_access.card(record, names_of=lambda inst: {})["dropped"], note)
+        self.assertEqual(ha_access.card(record)["dropped"], note)
 
     def test_a_build_from_another_publisher_is_not_adopted(self):
         token = self.installed(KITCHEN)
