@@ -95,6 +95,7 @@ class MigrationTests(TransactionTestCase):
         from broker import tokens
         from broker.models import AppInstall as Live
 
+        _latest()  # the live model queries every column a later migration adds
         row = Live.objects.get(pk=econet.pk)
         self.assertTrue(tokens.minted_for(row, 7) and tokens.minted_for(row, 6))
         # Proof of admission for the build it runs (what a rollback to it restores); none for arctic,

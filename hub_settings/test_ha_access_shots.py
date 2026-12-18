@@ -103,7 +103,9 @@ const top = (n, i) => { const r = document.createRange(); r.setStart(n, i); r.se
   const b = r.getClientRects(); return b.length ? b[0].top : null; };
 for (const row of document.querySelectorAll('.ap-item')) {
   const go = row.querySelector('.ap-go'); if (!go) continue;
-  const name = go.querySelector('b'), det = go.querySelector('small:not(.ap-flags)'), flags = go.querySelector('.ap-flags');
+  const name = go.querySelector('b'), det = go.querySelector('small:not(.ap-flags)');
+  // The visible copy: in the link (wide), or the full-width line under the row (phone).
+  const flags = [...row.querySelectorAll('.ap-flags')].find(f => f.getBoundingClientRect().width > 1);
   const label = name ? name.textContent.trim() : '?';
   const w = document.createTreeWalker(go, NodeFilter.SHOW_TEXT), chars = [];
   for (let n; (n = w.nextNode());) for (let i = 0; i < n.data.length; i++) chars.push([n, i]);
@@ -141,6 +143,7 @@ for (const row of document.querySelectorAll('.ap-item')) {
         const fl = ft.getBoundingClientRect().left;
         const lines = [...r.getClientRects()].filter(x => x.width > 0);
         if (lines.some(x => Math.abs(x.left - fl) > 1)) out.push([label, 'wrapped flag line not under its text', t]);
+        if (new Set(lines.map(x => Math.round(x.top))).size > 2) out.push([label, 'flag over two lines', t]);
         if (icons.length) {
           const ib = icons[0].getBoundingClientRect();
           if (ib.right > fl + 0.5) out.push([label, 'flag text overlaps its icon', t]);
@@ -150,7 +153,9 @@ for (const row of document.querySelectorAll('.ap-item')) {
       prev = b.bottom;
     }
   }
-  const rb = row.getBoundingClientRect(), mid = rb.top + rb.height / 2;
+  // Centred in the row, or in its first line when the flags have a line of their own.
+  const out1 = flags && flags.matches('.ap-flags-out');
+  const rb = (out1 ? go : row).getBoundingClientRect(), mid = rb.top + rb.height / 2;
   for (const s of ['.ap-st', '.go']) {
     const e = row.querySelector(s); if (!e) continue;
     const b = e.getBoundingClientRect();
@@ -163,6 +168,17 @@ return out;
 
 def ver(v, *perms, app="hello", **kw):
     return version(v, permissions=["alerts", *perms], **kw)
+
+
+# Scroll the anchor into view, then back by the fixed header's height on whatever
+# actually scrolls (the layout scrolls an inner element, not the window).
+ANCHOR_JS = """(sel) => {
+    const el = document.querySelector(sel);
+    el.scrollIntoView();
+    let p = el.parentElement;
+    while (p && !(p.scrollHeight > p.clientHeight && /(auto|scroll)/.test(getComputedStyle(p).overflowY))) p = p.parentElement;
+    (p || document.scrollingElement).scrollBy(0, -88);
+}"""
 
 
 @skipUnless(os.environ.get("BDH_SHOTS") == "1", "screenshots: set BDH_SHOTS=1 (needs Playwright)")
@@ -242,7 +258,8 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
                 act(pg)
                 pg.wait_for_timeout(400)  # let transitions (fold chevrons) finish
             if anchor:
-                pg.evaluate(f"document.querySelector({json.dumps(anchor)}).scrollIntoView()")
+                # clear of the fixed header, so the anchored heading or note shows (#584 shots)
+                pg.evaluate(ANCHOR_JS, anchor)
             over = pg.evaluate("() => {" + OVERFLOW + "}")
             if over[0] or over[1]:
                 self.problems.append((name, w, over))
@@ -263,7 +280,7 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
             if rows:
                 self.problems.append((name, w, "list row", rows[:8]))
             if anchor:
-                pg.evaluate(f"document.querySelector({json.dumps(anchor)}).scrollIntoView()")
+                pg.evaluate(ANCHOR_JS, anchor)
             if full and not anchor:
                 # the layout scrolls an inner element, so page through it with viewport shots
                 info = pg.evaluate("""() => {
@@ -693,6 +710,82 @@ class Shots(SupervisorMixin, CatalogTestCase, StaticLiveServerTestCase):
             pg.context.close()
         ha_policy._store_mode("log")
         self.report("problems_off.json")
+
+    def test_dropped_by_the_hub(self):
+        # #584: the hub turned the access off itself (a build it hadn't approved runs). Written so it
+        # runs on main too: there the same state shows no note (the "before" shots). Then the way
+        # back (UX): unlimited through Permissions (Change, the switch, Save), limited through the
+        # card (a control on, Save), each shot open and after saving, at both widths.
+        apps = reverse("hub_settings_apps")
+        perms_fold = "details:has(> form[action$='/permissions/'])"
+
+        def dropped(perm):
+            self.reset()
+            self.sup.image_for = lambda app_id, v: version(v)["image"]
+            self.sup.catalog_image_for = lambda app_id, v: version(v)["image"]
+            _sup.forget_views()
+            self.publish(ver("1.0.0", perm))
+            services.install("hello")
+            foreign = "ghcr.io/blackdiamondhub/bdh-app-hello@sha256:" + "f" * 64
+            self.sup.image_for = lambda app_id, v: foreign
+            self.sup.catalog_image_for = lambda app_id, v: "ghcr.io/blackdiamondhub/bdh-app-hello@sha256:" + "e" * 64
+            _sup.forget_views()
+            services.reconcile_all()
+            assert not ha_policy.current_grants(AppInstall.objects.get()), "the foreign build kept its access"
+
+        def open_switch(p):
+            p.click(f"{perms_fold} > summary")
+            p.locator(f"{perms_fold} input[name=perm][value='{LEGACY}']").check(force=True)
+
+        def switch_save(p):
+            open_switch(p)
+            with p.expect_navigation():
+                p.locator(f"{perms_fold} [data-save]").click()
+
+        def card_on(p):
+            p.locator("#ha form input[name=line]").first.check(force=True)
+
+        def card_save(p):
+            card_on(p)
+            with p.expect_navigation():
+                p.locator("#ha form .ha-foot [data-save]").click()
+
+        for perm, tag, open_, save in ((LEGACY, "unlimited", open_switch, switch_save),
+                                       ("ha.call:switch.turn_on@switch.eco_dhw", "limited", card_on, card_save)):
+            dropped(perm)
+            self.shoot(f"95_dropped_{tag}_manage", self.manage(), TWO, anchor="#ha")
+            self.shoot(f"95_dropped_{tag}_apps", apps, TWO, full=False)
+            self.shoot(f"96_dropped_{tag}_turning_on", self.manage(), TWO, act=open_,
+                       anchor=perms_fold if tag == "unlimited" else "#ha")
+            for size in TWO:  # each width saves from the dropped state
+                dropped(perm)
+                self.shoot(f"97_dropped_{tag}_saved", self.manage(), [size], act=save,
+                           anchor=".hst-note.ok[role=status], #ha")  # the saved note when there is one
+                print("SAVED", tag, size, ha_policy.current_grants(AppInstall.objects.get()))
+            self.shoot(f"97_dropped_{tag}_saved_apps", apps, TWO, full=False)
+        # This version asks for other unlimited access than what was turned off: nothing to restore.
+        dropped(LEGACY)
+        AppInstall.objects.update(requested_permissions=["alerts", "ha.call:light.turn_on"])
+        self.shoot("98_dropped_unlimited_other_ask_manage", self.manage(), TWO, anchor="#ha")
+        # Paused: a build the hub can't verify yet (its catalog copy can't speak for it), still
+        # paused after the next check: the neutral note on Manage, the muted flag on the Apps list.
+        for perm, tag in ((LEGACY, "unlimited"), ("ha.call:switch.turn_on@switch.eco_dhw", "limited")):
+            self.reset()
+            self.sup.image_for = self.sup.catalog_image_for = lambda app_id, v: version(v)["image"]
+            _sup.forget_views()
+            self.publish(ver("1.0.0", perm))
+            services.install("hello")
+            unseen = "ghcr.io/blackdiamondhub/bdh-app-hello@sha256:" + "d" * 64
+            self.sup.image_for = self.sup.catalog_image_for = lambda app_id, v: unseen
+            _sup.forget_views()
+            with mock.patch("broker.catalog.confirmed_age", lambda: float("inf")):
+                services.reconcile_all()
+                services.reconcile_all()
+            record = AppInstall.objects.get()
+            assert ha_policy.current_grants(record) and record.ha_paused["checks"] >= 1, record.ha_paused
+            self.shoot(f"99_paused_{tag}_manage", self.manage(), TWO, anchor="#ha")
+            self.shoot(f"99_paused_{tag}_apps", apps, TWO, full=False)
+        self.report("problems_dropped.json")
 
     def report(self, name="problems.json"):
         with open(f"{OUT}/{name}", "w") as f:

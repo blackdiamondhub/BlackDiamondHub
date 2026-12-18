@@ -29,6 +29,7 @@ from .test_ha_bound import NEW_BUILD, OLD_BUILD, BoundBase
 from .test_supervisor import supervisor_down_for, version
 
 A_BUILD = version("1.0.0")["image"]
+THIRD_BUILD = "ghcr.io/blackdiamondhub/bdh-app-hello@sha256:" + "3" * 64
 
 
 def gets(sup, app_id="hello"):
@@ -86,8 +87,11 @@ class ContainerEvidenceTests(BoundBase):
 
     def test_a_rolled_back_build_that_later_becomes_the_catalog_head_is_not_adopted(self):
         token = self.installed()
-        # The supervisor's own same-version rebuild to NEW (the catalog's head): adopted.
+        self.admit(A_BUILD)  # what admit_running records after the hub's install
+        # The supervisor's own same-version rebuild to NEW (the catalog's head),
+        # once the hub admits it: adopted.
         self.sup.image_for = self.sup.catalog_image_for = lambda app_id, ver: NEW_BUILD
+        self.admit(NEW_BUILD)
         self.assertEqual(self.light(token).status_code, 200)
         self.assertEqual(self.record().ha_image, NEW_BUILD)
         adopted = AuditEntry.objects.filter(op="ha.build_adopted").count()
@@ -102,11 +106,15 @@ class ContainerEvidenceTests(BoundBase):
 
     def test_the_same_change_without_a_pin_is_an_admitted_rebuild(self):
         token = self.installed()
+        self.admit(A_BUILD)
         self.sup.image_for = self.sup.catalog_image_for = lambda app_id, ver: NEW_BUILD
+        self.admit(NEW_BUILD)
         self.assertEqual(self.light(token).status_code, 200)
-        self.sup.image_for = self.sup.catalog_image_for = lambda app_id, ver: A_BUILD
+        # Another rebuild, unpinned, which the hub admits after NEW: adopted.
+        self.sup.image_for = self.sup.catalog_image_for = lambda app_id, ver: THIRD_BUILD
+        self.admit(THIRD_BUILD)
         self.assertEqual(self.light(token).status_code, 200)  # the supervisor rebuilt to the catalog's head
-        self.assertEqual(self.record().ha_image, A_BUILD)
+        self.assertEqual(self.record().ha_image, THIRD_BUILD)
 
     def test_the_hubs_own_install_never_binds_to_a_pinned_build(self):
         self.installed()

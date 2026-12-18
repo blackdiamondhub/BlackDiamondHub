@@ -19,6 +19,10 @@
     .ha-card .ha-top { margin: 14px 22px 0; }
     .ha-card .hst-note.ha-top:not(.ok):not(.bad):not(.warn) { background: rgba(91,164,230,.10); color: var(--fg); }
     .ha-card .ha-top + .ha-top { margin-top: 8px; }
+    /* The hub turned control off (#584, UX): what stopped working first, on its own line, larger; the steps under it. */
+    .ha-card .ha-dropped { display: flex; gap: 10px; align-items: baseline; line-height: 1.45; }
+    .ha-card .ha-dropped > i { flex: none; }
+    .ha-card .ha-dropped b { display: block; font-size: 16.5px; margin-bottom: 4px; }
     .ha-card .ha-muted .lbl small.ha-names, .ha-card .ha-muted .lbl small.ha-names .sep { color: var(--mut); }
     .ha-card details > summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 12px; min-height: 48px; }
     .ha-card details > summary::-webkit-details-marker { display: none; }

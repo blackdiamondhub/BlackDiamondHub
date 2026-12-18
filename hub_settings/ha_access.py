@@ -339,6 +339,47 @@ def stamp(dt, now=None):
     return "Today, " + _clock(dt, _tz()) if text == "just now" else text
 
 
+def dropped_note(record, now=None):
+    """What Manage says when the hub turned the app's Home Assistant control
+    off itself (``ha_dropped``, services.reconcile_running) and nothing is in
+    force since, or None: ``text`` leads with what stopped working (UX),
+    ``detail`` (when and which version) goes under Details for support,
+    ``unlimited`` whether unlimited access was among what was turned off.
+    Plain words: no digests (#584)."""
+    from django.utils.dateparse import parse_datetime
+
+    info = record.ha_dropped if isinstance(record.ha_dropped, dict) else None
+    if not info or ha_policy.current_grants(record):
+        return None
+    at = parse_datetime(str(info.get("at") or ""))
+    to = str(info.get("to") or record.version or "")
+    what = (f"a build of v{to} you hadn't approved" if info.get("build")
+            else f"v{to}, which you hadn't approved")
+    when = f" ({stamp(at, now)})" if at else ""
+    name = app_names.install_name(record)
+    legacy = _legacy([s for s in info.get("strings") or () if isinstance(s, str)])
+    return {"text": f"The hub turned off Home Assistant control for {name} after the app changed.",
+            "detail": f"Turned off{when}: {name} started running {what}.",
+            "unlimited": bool(legacy),
+            # What the Permissions switch can turn back on: only what was turned
+            # off that this version still asks for (services.set_permissions).
+            "restorable": bool(set(legacy) & set(_legacy(record.requested_permissions or ())))}
+
+
+def paused_note(record):
+    """What Manage says while the hub has paused the app's Home Assistant
+    writes (``ha_paused``: it can't verify the build that runs yet, its access
+    stays stored), or None: a neutral note, nothing to do (UX, #584)."""
+    info = record.ha_paused if isinstance(record.ha_paused, dict) else None
+    if not info or not ha_policy.current_grants(record) or dropped_note(record) is not None:
+        return None
+    name = app_names.install_name(record)
+    return {"text": f"Home Assistant control is paused for {name}. Your choices are saved. "
+                    "The hub will check the running version again.",
+            # The Apps list says so only once a later check still finds it paused.
+            "listed": int(info.get("checks") or 0) >= 1}
+
+
 def _hub_time(dt):
     """``dt`` in the hub's own zone, the one :func:`tz_note` names."""
     from wallscreens.views import _tz
@@ -662,10 +703,20 @@ def card(record, *, limiting_update=False, names_of=names_for, reach=None, now=N
     pick_map = ha_policy.picks(record)
     uses = _uses(record.app_id, since=now - timedelta(days=USED_DAYS))
     found = findings(record, now=now, names_of=names_of)
+    dropped = dropped_note(record, now)
+    if dropped and dropped["restorable"] and log_mode:
+        # What the Permissions form carries: this drop and the build the
+        # supervisor says runs now (services.restore_token), re-checked at Save.
+        dropped["token"] = services.restore_token(record)
     out = {"name": name, "app_id": record.app_id, "log_mode": log_mode, "mode": ha_policy.mode(),
            # The time zone note only where the card shows a time: a use or a finding.
-           "support": sorted(calls), "tz_note": tz_note() if uses or found else "", "findings": found,
-           "status": services.ha_access_status(record) if record.pending_access else None}
+           "support": ([dropped["detail"]] if dropped else []) + sorted(calls),
+           "tz_note": tz_note() if uses or found or dropped else "", "findings": found,
+           "status": services.ha_access_status(record) if record.pending_access else None,
+           # Unlimited access the hub turned off can be turned back on (the Permissions
+           # switch, services.set_permissions) only while the hub accepts it.
+           "dropped": dropped and dict(dropped, restore=dropped["restorable"] and log_mode),
+           "paused": paused_note(record)}
     if not scoped_req:
         saved_before = bool(pick_map) or HaSceneApproval.objects.filter(install=record).exists() \
             or any(s.confirmed_at for s in pick_states.values())
@@ -725,6 +776,11 @@ def list_flag(record):
     calls = _calls(requested)
     if not calls:
         return None
+    if dropped_note(record) is not None:
+        return ("Home Assistant control turned off", True)
+    paused = paused_note(record)
+    if paused and paused["listed"]:
+        return ("Home Assistant control paused", False)
     legacy_req = _legacy(requested)
     if len(legacy_req) == len(calls):
         saved = HaPickState.objects.filter(install=record).exists() \

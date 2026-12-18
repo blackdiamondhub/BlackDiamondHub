@@ -913,9 +913,10 @@ def _ha_card(record, row):
     try:
         data = _catalog()
         update = services.update_available(record, data, version=row.get("version")) if data else None
-        limiting = bool(update) and not any(
+        # The limiting version's number (the card names it), or False.
+        limiting = update["version"] if update and not any(
             isinstance(p, str) and p.startswith("ha.call:") and not _scoped_call(p)
-            for p in update.get("permissions") or ())
+            for p in update.get("permissions") or ()) else False
         return ha_access.card(record, limiting_update=limiting)
     except Exception:
         log.exception("Home Assistant card for %s", record.app_id)
@@ -1303,7 +1304,7 @@ def manage_permissions(request, app_id):
     # Limited Home Assistant control isn't on this form (it's the card's).
     services.set_permissions(app_id, [p for p in request.POST.getlist("perm")
                                       if p in (record.requested_permissions or ()) and not _scoped_call(p)],
-                             keep_scoped_ha=True)
+                             keep_scoped_ha=True, restore=request.POST.get("ha_restore", "")[:64])
     messages.success(request, "Permissions saved.")
     return saved_redirect(request, reverse("hub_settings_app_manage", args=[app_id]))
 

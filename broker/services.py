@@ -6,6 +6,7 @@ index is the supervisor's slot) and what the admin approved. An update that
 asks for more than was approved (permissions, network, companions) raises
 :class:`ReapprovalRequired` until it is approved.
 """
+import hashlib
 import json
 import logging
 import re
@@ -996,16 +997,67 @@ def _restore(record, before, *, reput):
     remote.installs_changed()
 
 
-def set_permissions(app_id, permissions, *, keep_scoped_ha=False):
+def deployed_build(record, view):
+    """The image ``record``'s container runs per the supervisor's inspection
+    in ``view`` (running, on the record's version), or "" when that can't be
+    told: a supervisor too old to inspect, a stopped container, no view."""
+    if not isinstance(view, dict) or "container_image" not in view or view.get("running") is not True:
+        return ""
+    if view.get("status") != "installed" or (view.get("installed_version") or "") != (record.version or ""):
+        return ""
+    return view.get("container_image") or ""
+
+
+def dropped_token(record, deployed):
+    """What names the hub's current drop of ``record``'s Home Assistant
+    access (``ha_dropped``) and the build it would be turned back on for (the
+    version, the bound build, its token generation and ``deployed``, the
+    image the container runs: :func:`deployed_build`) on a form that offers
+    to. A form loaded before the app changed again, the supervisor's own
+    same-version rebuild included, never matches (#584). "" when nothing was
+    dropped or the running build can't be told."""
+    info = record.ha_dropped if isinstance(record.ha_dropped, dict) else None
+    if not info or not info.get("at") or not deployed:
+        return ""
+    named = "|".join((str(info["at"]), record.version or "", record.ha_image or "", str(record.generation),
+                      deployed))
+    return hashlib.sha256(named.encode()).hexdigest()[:40]
+
+
+def restore_token(record):
+    """:func:`dropped_token` for a form loaded now (the supervisor asked now)."""
+    if not (isinstance(record.ha_dropped, dict) and record.ha_dropped.get("at")):
+        return ""
+    return dropped_token(record, deployed_build(record, _view_now(record.app_id)))
+
+
+def set_permissions(app_id, permissions, *, keep_scoped_ha=False, restore=""):
     """Grant ``app_id`` exactly ``permissions`` (only ones it asks for).
 
     ``keep_scoped_ha``: the caller's list leaves out the limited ``ha.call``
     strings (Manage's Permissions form: they're on the Home Assistant card,
     saved by :func:`save_ha_access`), so the ones granted now stay granted
-    and nothing is recorded as declined."""
+    and nothing is recorded as declined.
+
+    ``restore``: the :func:`dropped_token` of the drop the form was loaded
+    after (:func:`restore_token`). Only with the current one, checked here
+    under the app's lease against the build the container runs now,
+    does a checked unlimited string the hub turned off come back (the admin
+    turned that switch on, on a form that showed it off): a form from before
+    the drop, another form's save, one from before a later drop, or one
+    loaded before the app moved to another version or build never restores
+    anything (#584)."""
     from . import shares
 
-    with leases.held(app_id, "access"), transaction.atomic():
+    with leases.held(app_id, "access"):
+        # The build that runs, asked now under the lease: a restore is for the
+        # build the form was loaded on, never a replacement (#584).
+        view = _view_now(app_id) if restore else None
+        return _set_permissions(app_id, permissions, keep_scoped_ha, restore, view, shares)
+
+
+def _set_permissions(app_id, permissions, keep_scoped_ha, restore, view, shares):
+    with transaction.atomic():
         record = AppInstall.objects.select_for_update().get(app_id=app_id)
         _refuse_mid_swap(record)
         before = contracts.readable(record)
@@ -1014,9 +1066,22 @@ def set_permissions(app_id, permissions, *, keep_scoped_ha=False):
             permissions = [p for p in _strings(permissions) if not (_is_call(p) and not _is_legacy_call(p))]
             permissions += [p for p in record.granted_permissions or () if _is_call(p) and not _is_legacy_call(p)]
         record.granted_permissions = _grantable(_narrow(record.requested_permissions or [], permissions))
+        if ha_policy.accepts_legacy() and restore \
+                and restore == dropped_token(record, deployed_build(record, view)):
+            # The admin turns back on unlimited access the hub itself turned
+            # off (reconcile_running), while this hub still accepts it. Only
+            # those strings: one the admin turned off stays off, and
+            # apply_access never grants one anew on any other path.
+            dropped = set((record.ha_dropped or {}).get("strings") or ())
+            holdings = sorted(set(holdings) | {p for p in record.granted_permissions
+                                               if _is_legacy_call(p) and p in dropped})
         apply_access(record, holdings)
         bump_grants(record.pk, None, record.granted_permissions)
-        record.save(update_fields=["granted_permissions", "ha_held", "updated"])
+        fields = ["granted_permissions", "ha_held", "updated"]
+        if record.ha_dropped and ha_policy.current_grants(record):
+            record.ha_dropped = None
+            fields.append("ha_dropped")
+        record.save(update_fields=fields)
         if not keep_scoped_ha:
             _note_ha_declines(record, permissions)
         transaction.on_commit(lambda: _reads_changed(shares, app_id, before))
@@ -2562,9 +2627,12 @@ def resync(record):
 #
 # Every writer of granted_permissions goes through apply_access: it never
 # grants an unlimited (legacy) ha.call string the install didn't already
-# hold, keeps a held one while the admin hasn't checked the limited list
-# that replaces it (ha_held), and leaves the limited strings of such a
-# domain waiting for that check (Save on Manage, save_ha_access). An update
+# hold (only the admin's Permissions switch does, set_permissions, for the
+# strings the hub itself turned off (ha_dropped), and only while the hub
+# accepts unlimited access), keeps a held one while the
+# admin hasn't checked the limited list that replaces it (ha_held), and
+# leaves the limited strings of such a domain waiting for that check (Save
+# on Manage, save_ha_access). An update
 # that changes what the app can control in Home Assistant gets a new token
 # generation, and its access starts only once the new container is up
 # (pending_access, settle_ha_access).
@@ -3144,9 +3212,12 @@ def reconcile_running(record, view, *, build=False):
     promoted (to an older version, or to an older build of the same one),
     or any other change the hub didn't make. The running version gets no
     Home Assistant writes: every ha.call grant and held string is dropped
-    (whatever the version asks for, the admin approves it again on Manage),
+    (the admin approves them again on Manage: Save on the Home Assistant
+    card for limited access, the Permissions switch for unlimited access
+    while the hub accepts it), ``ha_dropped`` says so on Manage until then,
     and the access is bound to the build that runs from now on. Audited.
-    Returns True when it changed anything."""
+    The hub's own admitted same-version rebuild is never this: it is
+    adopted (_binding_on). Returns True when it changed anything."""
     from .models import AuditEntry
 
     if not isinstance(view, dict) or record.pending_access:
@@ -3170,16 +3241,25 @@ def reconcile_running(record, view, *, build=False):
         row.granted_permissions = [p for p in row.granted_permissions or () if not _is_call(p) and p in asked]
         old_version, old_image = row.version, row.ha_image
         row.version, row.ha_held, row.ha_image = live, [], image or None
+        fields = ["version", "requested_permissions", "granted_permissions", "ha_held", "ha_image", "updated"]
+        if had:
+            # Said on Manage and the Apps list until an admin saves its access again.
+            row.ha_dropped = {"at": timezone.now().isoformat(), "strings": sorted(set(had)), "from": old_version,
+                              "to": live, "build": bool(build and old_version == live)}
+            fields.append("ha_dropped")
+        if row.ha_paused:
+            row.ha_paused = None
+            fields.append("ha_paused")
         with leases.fence():
-            row.save(update_fields=["version", "requested_permissions", "granted_permissions", "ha_held",
-                                    "ha_image", "updated"])
+            row.save(update_fields=fields)
         AuditEntry.record(row.app_id, "ha.reconciled", True, json.dumps(
             {"from": old_version, "to": live, "build": bool(build and old_version == live),
              "from_image": _digest(old_image), "to_image": _digest(image), "dropped": had})[:500])
     log.warning("%s: the supervisor runs %s (%s), not the build its Home Assistant access was approved "
                 "for; its writes are off until the admin approves them again", row.app_id, live,
                 _digest(image))
-    for name in ("version", "requested_permissions", "granted_permissions", "ha_held", "ha_image"):
+    for name in ("version", "requested_permissions", "granted_permissions", "ha_held", "ha_image", "ha_dropped",
+                 "ha_paused"):
         setattr(record, name, getattr(row, name))
     return True
 
@@ -3189,7 +3269,7 @@ def _digest(image):
 
 
 # What ha_access_now finds about the container that runs.
-BOUND, ADOPT, UNCONFIRMED, MISMATCH = "bound", "adopt", "unconfirmed", "mismatch"
+BOUND, ADOPT, UNCONFIRMED, UNVERIFIED, MISMATCH = "bound", "adopt", "unconfirmed", "unverified", "mismatch"
 
 
 def running_image(view):
@@ -3208,21 +3288,31 @@ def _binding(install, view, generation):
     supervisor's record says should run:
 
     * BOUND: the approved version and build, running the caller's token.
-    * ADOPT: the approved version on a build the hub can tie to the
-      catalog (the supervisor's ``catalog_image`` for that version: its own
-      admitted same-version rebuild), or the first build seen since the
-      binding began (``ha_image`` not set yet). Never while the supervisor
+    * ADOPT: the approved version on the build the hub itself admitted
+      (``admitted_image``, from the install's publisher) after the bound
+      one, or with no build bound yet (``ha_image`` not set), even once
+      the catalog has moved on to a newer rebuild; with no build bound
+      yet, also one the hub's own catalog copy lists for that version and
+      publisher. The supervisor's ``catalog_image`` alone never adopts. Never while the supervisor
       holds a rollback pin: a rolled-back build that later becomes the
       catalog's head is still a rollback.
-    * MISMATCH: another version, or another build of it the hub didn't
-      admit (an older build: the supervisor's own rollback).
-    * UNCONFIRMED: the hub can't tell (the container isn't running, no
-      image or token fingerprint, the catalog build unknown, the caller's
-      token isn't the one the container runs). A supervisor too old to
-      report the container's evidence never gets BOUND or ADOPT."""
+    * MISMATCH: another version, or, on positive evidence only, another
+      build of it: one the hub admitted before the bound or the admitted
+      build, from another publisher, or admitted since a publisher change;
+      a rollback pin; or a build a current catalog copy lists for another
+      version or publisher, or doesn't list while the supervisor's head
+      isn't it either.
+    * UNVERIFIED: another build of the approved version that the hub can
+      neither tie nor rule out yet (listed but not admitted yet, or the
+      hub's catalog copy isn't current): the grants stay, but that build
+      gets no Home Assistant writes until the hub can tell (#584).
+    * UNCONFIRMED: the hub can't see what runs (the container isn't
+      running, no image or token fingerprint, the caller's token isn't
+      the one it runs). A supervisor too old to report the container's
+      evidence never gets BOUND or ADOPT."""
     if "container_image" not in view:
         how = _binding_on(install, view, generation, view.get("image") or "", view.get("token_id"))
-        return MISMATCH if how == MISMATCH else UNCONFIRMED
+        return how if how in (MISMATCH, UNVERIFIED) else UNCONFIRMED
     if view.get("running") is not True:
         return UNCONFIRMED
     image, tid = view.get("container_image") or "", view.get("container_token_id")
@@ -3244,18 +3334,125 @@ def _binding_on(install, view, generation, image, tid):
         return MISMATCH
     if not image:
         return UNCONFIRMED
-    catalog_image = view.get("catalog_image") or ""
+    catalog_image = view.get("catalog_image") or ""  # the supervisor's head: never proof alone
     if install.ha_image and _same_build(image, install.ha_image):
         return BOUND
     if view.get("pinned"):
         # The supervisor rolled it back and the hub hasn't moved it since:
         # whatever build that is, it isn't one the hub admitted.
         return MISMATCH
-    if not install.ha_image and "catalog_image" not in view:
-        return ADOPT  # first sight on a supervisor too old to name the catalog's build
-    if not catalog_image:
-        return UNCONFIRMED
-    return ADOPT if _same_build(image, catalog_image) else MISMATCH
+    if _admitted_after_bound(install, image):
+        # The hub's own admission of the build that runs, newer than the
+        # bound one: a same-version rebuild the catalog may have moved past
+        # already (its catalog_image is the next rebuild, not yet applied).
+        # Only the hub's admission ties a build: the supervisor's catalog
+        # head never does on its own (#584 review).
+        return ADOPT
+    if _admitted_before(install, image):
+        return MISMATCH  # an older build, another publisher's, or one since a publisher change
+    return _hub_catalog_says(install, image, catalog_image)
+
+
+def _admitted_before(install, image):
+    """Positive evidence that ``image`` isn't the build to run now: the hub
+    admitted it for ``install`` from another publisher, before the bound
+    build, or before the build it admitted since (``admitted_image``)."""
+    running = _first_admission(install, image)
+    if running is None:
+        return False
+    if install.publisher and running.publisher != install.publisher:
+        return True
+    bound = _first_admission(install, install.ha_image) if install.ha_image else None
+    if bound is not None and bound.publisher != running.publisher:
+        return True  # the publisher changed since the access was approved: approve it again
+    for other in (install.ha_image, install.admitted_image):
+        if other and not _same_build(other, image):
+            seen = _first_admission(install, other)
+            if seen is not None and running.pk < seen.pk:
+                return True
+    return False
+
+
+# How long the hub's catalog copy counts as current for evidence against a
+# build: the sweep (reconcile_all, every half hour) revalidates it first, so a
+# copy confirmed in this window is that pass's own. Older, or a fetch failed
+# since (a copy from before a rebuild was published can't speak for it), the
+# hub can't tell and waits (#584).
+CATALOG_CURRENT_FOR = 600.0
+_deferred_logged = {}
+
+
+def _hub_catalog_says(install, image, catalog_image=""):
+    """The build that runs isn't one the hub's admissions tie to the access
+    (or rule out): the hub's own catalog copy decides, read without waiting
+    on the network (an RPC may be waiting). MISMATCH only on positive
+    evidence from a current copy: it lists the build for another version or
+    publisher (the install's, or the bound build's), or doesn't list it at
+    all while the supervisor's catalog doesn't name it either (its head, a
+    copy fetched on its own schedule, may be newer than the hub's).
+    Otherwise UNVERIFIED (#584): the grants and the binding stay as they
+    are, the build's Home Assistant writes are refused until the hub can
+    tell (its admission of a listed build, or the next sweep), and nothing
+    is asked of the admin."""
+    data = catalog.snapshot()
+    current = data is not None and catalog.confirmed_age() < CATALOG_CURRENT_FOR
+    entry = catalog.by_image(install.app_id, image, data=data) if data is not None else None
+    bound = _first_admission(install, install.ha_image) if install.ha_image else None
+    if entry is not None:
+        others = {p for p in (install.publisher, bound.publisher if bound else "") if p}
+        if (entry.get("version") or "") != install.version \
+                or (entry.publisher and others and others != {entry.publisher}):
+            if current:
+                return MISMATCH
+            why = "the hub's catalog copy isn't current"
+        elif not install.ha_image:
+            # No build bound yet (a row from before builds were bound): its
+            # access was approved for the version, and the hub's own catalog
+            # lists this build for it, from its publisher. Its first binding.
+            return ADOPT
+        else:
+            why = "the catalog lists it, but the hub hasn't admitted it yet"
+    elif current and not (catalog_image and _same_build(image, catalog_image)):
+        return MISMATCH
+    elif current:
+        why = "the supervisor's catalog lists it, the hub's copy doesn't yet"
+    else:
+        why = "the hub's catalog copy isn't current"
+    key = (install.app_id, _digest(image))
+    now = time.monotonic()
+    if now - _deferred_logged.get(key, -1e9) >= 900:
+        _deferred_logged[key] = now
+        log.warning("%s: runs %s, not the build its Home Assistant access is bound to, and %s; "
+                    "its access is kept but its writes wait until the hub can tell", install.app_id,
+                    _digest(image), why)
+    return UNVERIFIED
+
+def _first_admission(install, image):
+    """The oldest AdmittedBuild record of ``install`` for ``image`` (by digest), or None."""
+    from .models import AdmittedBuild
+
+    for row in AdmittedBuild.objects.filter(install_id=install.pk).order_by("id"):
+        if _same_build(row.image, image):
+            return row
+    return None
+
+
+def _admitted_after_bound(install, image):
+    """Whether ``image`` (the build that runs, on the approved version) is the
+    one the hub admitted for ``install`` (``admitted_image``, from a known
+    publisher) and was first admitted after the build its HA access is bound
+    to (or no build is bound yet): the hub's own same-version rebuild, never
+    an older build coming back. A bound build with no admission record, or
+    another publisher's, ties nothing (#584)."""
+    if not image or not install.publisher or not _same_build(image, install.admitted_image):
+        return False
+    running = _first_admission(install, image)
+    if running is None or running.publisher != install.publisher:
+        return False
+    if not install.ha_image:
+        return True
+    bound = _first_admission(install, install.ha_image)
+    return bound is not None and bound.publisher == install.publisher and running.pk > bound.pk
 
 
 def _bind_installed_build(record, view):
@@ -3305,7 +3502,10 @@ def ha_access_now(install, generation):
     what runs (the supervisor down past its grace, no image, the caller's
     token not the one it runs, an update holding the app) the row comes
     back marked ``running_unconfirmed``: the caller refuses scoped calls
-    (``not_ready``), never legacy ones while the hub records."""
+    (``not_ready``), never legacy ones while the hub records. A build of the
+    approved version the hub can't verify yet (UNVERIFIED) comes back marked
+    ``running_unverified`` as well: every write is refused, legacy ones
+    too, and its grants are kept."""
     if not install.is_container or not supervisor.enabled():
         return install
     # One FENCE_DEADLINE per RPC, shared by every supervisor ask (started
@@ -3338,12 +3538,17 @@ def _ha_access_now(install, generation, deadline):
         return install
     how = _binding(install, view, generation)
     if how == BOUND:
+        _unpaused(install)
         return install
     if how == ADOPT:
         _adopt_build(install, running_image(view))
+        _unpaused(install)
         return install
     if how == UNCONFIRMED:
         install.running_unconfirmed = True
+        return install
+    if how == UNVERIFIED:
+        _unverified(install)
         return install
     try:
         # Not while the hub itself changes the app (its update writes the
@@ -3362,6 +3567,11 @@ def _ha_access_now(install, generation, deadline):
                     install.running_unconfirmed = True  # it couldn't be settled now
             elif again == ADOPT:
                 _adopt_build(install, running_image(now))
+                _unpaused(install)
+            elif again == BOUND:
+                _unpaused(install)
+            elif again == UNVERIFIED:
+                _unverified(install)
             elif again == UNCONFIRMED:
                 install.running_unconfirmed = True
     except Busy:
@@ -3369,6 +3579,36 @@ def _ha_access_now(install, generation, deadline):
     except AppInstall.DoesNotExist:
         install.running_unconfirmed = True
     return install
+
+
+def _unverified(install):
+    """The build that runs can't be verified yet (_binding: UNVERIFIED): every
+    Home Assistant write it makes is refused (``not_ready``), legacy ones
+    too, while its grants stay stored for when it is (#584)."""
+    install.running_unconfirmed = install.running_unverified = True
+    _paused(install, sweep=False)
+
+
+def _paused(install, *, sweep):
+    """Record that ``install``'s writes are paused (``ha_paused``): Manage says
+    so at once; the Apps list once a later ``app_autoupdate`` sweep still
+    finds it paused (``checks``), never on the first check (UX)."""
+    if not install.ha_paused:
+        info = {"since": timezone.now().isoformat(), "checks": 0}
+        if AppInstall.objects.filter(pk=install.pk, ha_paused__isnull=True).update(ha_paused=info):
+            install.ha_paused = info
+        return
+    if sweep:
+        info = dict(install.ha_paused, checks=int(install.ha_paused.get("checks") or 0) + 1)
+        AppInstall.objects.filter(pk=install.pk).update(ha_paused=info)
+        install.ha_paused = info
+
+
+def _unpaused(install):
+    """The hub can tell the build ``install`` runs again: the pause ends."""
+    if getattr(install, "ha_paused", None):
+        AppInstall.objects.filter(pk=install.pk).update(ha_paused=None)
+        install.ha_paused = None
 
 
 def _view_now(app_id, deadline=None):
@@ -3390,6 +3630,12 @@ def reconcile_all():
     except supervisor.SupervisorError as exc:
         log.info("HA access not reconciled: %s", exc)
         return done
+    try:
+        # A build the supervisor runs is judged against a catalog confirmed
+        # now (_hub_catalog_says); when that fails, the sweep waits, never drops.
+        catalog.refresh(force=True)
+    except catalog.CatalogError as exc:
+        log.info("catalog not refreshed for the HA access sweep: %s", exc)
     for record in AppInstall.objects.filter(runtime=AppInstall.CONTAINER, pending_access__isnull=True):
         if record.app_id not in views or not ha_policy.current_grants(record):
             continue
@@ -3402,6 +3648,11 @@ def reconcile_all():
                 how = _binding(fresh, now, None) if now else UNCONFIRMED
                 if how == ADOPT:
                     _adopt_build(fresh, running_image(now))
+                    _unpaused(fresh)
+                elif how == BOUND:
+                    _unpaused(fresh)
+                elif how == UNVERIFIED:
+                    _paused(fresh, sweep=True)  # the grants stay; Manage and the Apps list say so
                 elif how == MISMATCH and reconcile_running(fresh, now, build=True):
                     supervisor.forget_view(record.app_id)
                     done.append(record.app_id)
@@ -3485,7 +3736,8 @@ def _save_ha_access(app_id, *, picks, permissions, reapprove, by, reader_for, se
         granted = [p for p in record.granted_permissions or () if not _is_call(p)]
         record.granted_permissions = granted + limited
         record.ha_held = []
-        record.save(update_fields=["granted_permissions", "ha_held", "updated"])
+        record.ha_dropped = None  # the admin has seen and saved its access
+        record.save(update_fields=["granted_permissions", "ha_held", "ha_dropped", "updated"])
         _note_ha_declines(record)
         current = ha_policy.picks(record)
         # Each (instance, list) on its own: the same list on two instances is
