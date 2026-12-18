@@ -301,7 +301,9 @@ class UnverifiedBuildTests(RebuildBase):
         self.catalog_down()
         services.reconcile_all()  # the sweep's refresh fails
         catalog._cache.update(failed=0.0, ok=catalog._disk_mtime())  # the broker never saw that failure
-        self.assertEqual(catalog.confirmed_age(), float("inf"))
+        self.assertEqual(catalog.confirmed_age(), float("inf"),
+                         (catalog._failed_mtime(), catalog._disk_mtime(), catalog._cache["ok"],
+                          sorted(p.name for p in catalog.cache_dir().iterdir())))
         self.assert_waiting(LEGACY, bound, token)  # its call is refused, nothing dropped
         self.recovers(LEGACY, token)
         self.assertLess(catalog.confirmed_age(), services.CATALOG_CURRENT_FOR)  # an answer clears it
@@ -334,6 +336,8 @@ class UnverifiedBuildTests(RebuildBase):
     def test_a_pause_says_so_on_manage_at_once_and_on_the_apps_list_after_the_next_check(self):
         token, bound = self.unknown_build_runs(LEGACY)
         self.catalog_down()
+        with self.assertRaises(catalog.CatalogError):
+            catalog.refresh(force=True)  # the broker's own refresh fails: its copy can't speak for the build
         self.assertEqual(self.reason(self.light(token)), "not_ready")  # the app's call finds it first
         name, page = self.manage_note()
         self.assertIn(f"Home Assistant control is paused for {name}. Your choices are saved. The hub will "
