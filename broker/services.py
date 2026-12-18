@@ -3247,8 +3247,9 @@ def _binding(install, view, generation):
     * ADOPT: the approved version on the build the hub itself admitted
       (``admitted_image``, from the install's publisher) after the bound
       one, or with no build bound yet (``ha_image`` not set), even once
-      the catalog has moved on to a newer rebuild. The supervisor's
-      ``catalog_image`` alone never adopts. Never while the supervisor
+      the catalog has moved on to a newer rebuild; with no build bound
+      yet, also one the hub's own catalog copy lists for that version and
+      publisher. The supervisor's ``catalog_image`` alone never adopts. Never while the supervisor
       holds a rollback pin: a rolled-back build that later becomes the
       catalog's head is still a rollback.
     * MISMATCH: another version, or, on positive evidence only, another
@@ -3360,6 +3361,11 @@ def _hub_catalog_says(install, image, catalog_image=""):
             if current:
                 return MISMATCH
             why = "the hub's catalog copy isn't current"
+        elif not install.ha_image:
+            # No build bound yet (a row from before builds were bound): its
+            # access was approved for the version, and the hub's own catalog
+            # lists this build for it, from its publisher. Its first binding.
+            return ADOPT
         else:
             why = "the catalog lists it, but the hub hasn't admitted it yet"
     elif current and not (catalog_image and _same_build(image, catalog_image)):

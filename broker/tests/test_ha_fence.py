@@ -86,8 +86,10 @@ class ContainerEvidenceTests(BoundBase):
 
     def test_a_rolled_back_build_that_later_becomes_the_catalog_head_is_not_adopted(self):
         token = self.installed()
-        # The supervisor's own same-version rebuild to NEW (the catalog's head): adopted.
+        # The supervisor's own same-version rebuild to NEW (the catalog's head),
+        # once the hub admits it: adopted.
         self.sup.image_for = self.sup.catalog_image_for = lambda app_id, ver: NEW_BUILD
+        self.admit(NEW_BUILD)
         self.assertEqual(self.light(token).status_code, 200)
         self.assertEqual(self.record().ha_image, NEW_BUILD)
         adopted = AuditEntry.objects.filter(op="ha.build_adopted").count()
@@ -103,8 +105,10 @@ class ContainerEvidenceTests(BoundBase):
     def test_the_same_change_without_a_pin_is_an_admitted_rebuild(self):
         token = self.installed()
         self.sup.image_for = self.sup.catalog_image_for = lambda app_id, ver: NEW_BUILD
+        self.admit(NEW_BUILD)
         self.assertEqual(self.light(token).status_code, 200)
         self.sup.image_for = self.sup.catalog_image_for = lambda app_id, ver: A_BUILD
+        self.admit(A_BUILD)  # the hub admits the catalog's head (A had no admission record before)
         self.assertEqual(self.light(token).status_code, 200)  # the supervisor rebuilt to the catalog's head
         self.assertEqual(self.record().ha_image, A_BUILD)
 
