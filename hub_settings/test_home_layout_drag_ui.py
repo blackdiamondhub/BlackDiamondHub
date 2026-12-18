@@ -91,7 +91,6 @@ class HomeLayoutDragTest(SeleniumTestCase):
     arm_if_hold = _ui.arm_if_hold
     wait_armed = _ui.wait_armed
     press_down = _ui.press_down
-    pointer = _ui.pointer
     move_to = _ui.move_to
     lift = _ui.lift
     touch = _ui.touch

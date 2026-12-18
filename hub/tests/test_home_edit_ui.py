@@ -133,6 +133,15 @@ window.fetch = function (url, opts) {
 """
 
 
+def pointer_chain(browser, kind="mouse"):
+    """An action chain for the mouse, or the pen (its own input source, kept across calls).
+    A module function, not a method, so the press helpers other test classes borrow from
+    HomeEditUiTest (press_down, held, move_to, lift) need nothing else from it."""
+    if kind == "mouse":
+        return ActionChains(browser)
+    return ActionChains(browser, devices=[PointerInput(kind, kind)])
+
+
 @tag("selenium")
 @FULL_HOMEPAGE
 class HomeEditUiTest(SeleniumTestCase):
@@ -201,25 +210,19 @@ class HomeEditUiTest(SeleniumTestCase):
     def press_down(self, element, kind="mouse"):
         """Press a pointer on ``element`` (or an (x, y) point): the mouse, or ``kind="pen"``."""
         x, y = self.arm_if_hold(element)
-        chain = self.pointer(kind)
+        chain = pointer_chain(self.browser, kind)
         chain.w3c_actions.pointer_action.move_to_location(x, y)
         chain.click_and_hold().perform()
 
-    def pointer(self, kind="mouse"):
-        """An action chain for the mouse, or the pen (its own input source, kept across calls)."""
-        if kind == "mouse":
-            return ActionChains(self.browser)
-        return ActionChains(self.browser, devices=[PointerInput(kind, kind)])
-
     def move_to(self, x, y, kind="mouse"):
         """Move the mouse or pen (pressed or not) to (x, y). Not a press."""
-        chain = self.pointer(kind)
+        chain = pointer_chain(self.browser, kind)
         chain.w3c_actions.pointer_action.move_to_location(round(x), round(y))
         chain.perform()
 
     def lift(self, kind="mouse"):
         """Let go of the mouse or pen."""
-        self.pointer(kind).release().perform()
+        pointer_chain(self.browser, kind).release().perform()
 
     @contextlib.contextmanager
     def held(self, element):
