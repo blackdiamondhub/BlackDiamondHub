@@ -205,6 +205,79 @@ class PublisherChangeTests(RebuildBase):
         self.check("reconcile_all")
 
 
+class BackfilledAdmissionTests(RebuildBase):
+    """Mercer Island's flights (#584, after the fix shipped): the access was
+    bound to a build whose only admission record was backfilled by migration
+    0011, before the hub recorded publishers. A blank publisher there is
+    unknown, never another publisher: the admissions the hub recorded since
+    decide."""
+
+    def backfilled(self, image):
+        """``image``'s admission records as migration 0011 left them: no publisher."""
+        rows = AdmittedBuild.objects.filter(install_id=self.record().pk)
+        ids = [r.pk for r in rows if r.image.rsplit("@", 1)[-1] == image.rsplit("@", 1)[-1]]
+        self.assertTrue(ids)
+        AdmittedBuild.objects.filter(pk__in=ids).update(publisher="")
+
+    def bound_to_backfilled(self, *, since=MINE):
+        """Installed and bound to a backfilled build; then (``since``) another
+        build admitted from that publisher, as every hub re-admitted its apps
+        once it recorded publishers."""
+        token = self.installed(LEGACY)
+        bound = self.running
+        self.backfilled(bound)
+        if since:
+            self.admit(build("admitted-since"), since)
+        return token, bound
+
+    def check_kept(self, how):
+        token, _ = self.bound_to_backfilled()
+        rebuilt = build(f"rebuilt-{how}")
+        self.rebuilt(rebuilt, catalog=rebuilt)  # admitted from the install's publisher
+        resp = self.seen(how, token)
+        if resp is not None:
+            self.assertEqual(resp.status_code, 200, resp.content)
+        self.assert_kept([LEGACY], rebuilt)
+        self.assertEqual(self.light(token).status_code, 200)
+
+    def test_a_rebuild_keeps_the_grants_on_an_apps_own_call(self):
+        self.check_kept("call")
+
+    def test_a_rebuild_keeps_the_grants_on_the_sweep(self):
+        self.check_kept("reconcile_all")
+
+    def test_a_build_from_another_publisher_since_drops(self):
+        token, _ = self.bound_to_backfilled()
+        self.rebuilt(build("theirs"), catalog=build("theirs"), publisher="someone-else")
+        self.assert_dropped(token)
+
+    def test_the_backfilled_build_coming_back_still_drops(self):
+        token, first = self.bound_to_backfilled()
+        self.rebuilt(build("newer"), catalog=build("newer"))
+        self.assertEqual(self.light(token).status_code, 200)
+        self.rebuilt(first, catalog=build("newer"))  # older, and admitted first
+        self.assert_dropped(token)
+
+    def check_waits(self, publisher):
+        # Nothing recorded between the backfilled build and the one that runs: nothing
+        # says whose the backfilled build was, so the grants stay and writes wait.
+        token, bound = self.bound_to_backfilled(since="")
+        theirs = build(f"first-recorded-{publisher}")
+        self.rebuilt(theirs, catalog=theirs, publisher=publisher)
+        services.reconcile_all()
+        self.assertNotEqual(self.light(token).status_code, 200)
+        record = self.record()
+        self.assertEqual(ha_policy.current_grants(record), [LEGACY])
+        self.assertEqual(record.ha_image, bound)
+        self.assertIsNone(record.ha_dropped)
+        self.assertTrue(record.ha_paused)
+
+    def test_the_first_recorded_admission_from_its_publisher_doesnt_vouch_for_it(self):
+        self.check_waits(MINE)
+
+    def test_the_first_recorded_admission_from_another_publisher_doesnt_vouch_for_it(self):
+        self.check_waits("someone-else")
+
 class UnverifiedBuildTests(RebuildBase):
     """A build of the approved version the hub can neither tie (its own
     admission) nor rule out (positive evidence): the grants and the binding
