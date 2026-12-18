@@ -3350,6 +3350,12 @@ def _binding_on(install, view, generation, image, tid):
         return ADOPT
     if _admitted_before(install, image):
         return MISMATCH  # an older build, another publisher's, or one since a publisher change
+    if _unknown_origin(install, image):
+        # Admitted, on the approved version, after the bound build, but nothing
+        # says who published the bound one: never tied, never dropped, whatever
+        # the catalogs list by now (#584).
+        _log_deferred(install, image, "nothing says who published the build its access is bound to")
+        return UNVERIFIED
     return _hub_catalog_says(install, image, catalog_image)
 
 
@@ -3363,8 +3369,12 @@ def _admitted_before(install, image):
     if install.publisher and running.publisher != install.publisher:
         return True
     bound = _first_admission(install, install.ha_image) if install.ha_image else None
-    if bound is not None and bound.publisher != running.publisher:
+    made_by = _bound_publisher(install, bound) if bound is not None else ""
+    if made_by and made_by != running.publisher:
         return True  # the publisher changed since the access was approved: approve it again
+    if bound is not None and not made_by and running.pk > bound.pk \
+            and _recorded_between(install, bound.pk, running.pk) - {running.publisher}:
+        return True  # admitted from another publisher since the backfilled bound build
     for other in (install.ha_image, install.admitted_image):
         if other and not _same_build(other, image):
             seen = _first_admission(install, other)
@@ -3399,7 +3409,7 @@ def _hub_catalog_says(install, image, catalog_image=""):
     entry = catalog.by_image(install.app_id, image, data=data) if data is not None else None
     bound = _first_admission(install, install.ha_image) if install.ha_image else None
     if entry is not None:
-        others = {p for p in (install.publisher, bound.publisher if bound else "") if p}
+        others = {p for p in (install.publisher, _bound_publisher(install, bound) if bound else "") if p}
         if (entry.get("version") or "") != install.version \
                 or (entry.publisher and others and others != {entry.publisher}):
             if current:
@@ -3418,6 +3428,11 @@ def _hub_catalog_says(install, image, catalog_image=""):
         why = "the supervisor's catalog lists it, the hub's copy doesn't yet"
     else:
         why = "the hub's catalog copy isn't current"
+    _log_deferred(install, image, why)
+    return UNVERIFIED
+
+
+def _log_deferred(install, image, why):
     key = (install.app_id, _digest(image))
     now = time.monotonic()
     if now - _deferred_logged.get(key, -1e9) >= 900:
@@ -3425,7 +3440,45 @@ def _hub_catalog_says(install, image, catalog_image=""):
         log.warning("%s: runs %s, not the build its Home Assistant access is bound to, and %s; "
                     "its access is kept but its writes wait until the hub can tell", install.app_id,
                     _digest(image), why)
-    return UNVERIFIED
+
+def _bound_publisher(install, bound):
+    """Who published ``bound`` (the admission record of the build the HA
+    access is bound to), on evidence from no later than its admission: its
+    own record, else the install's publisher recorded at or before it (the
+    newest admission up to it that names one). "" when nothing says: a
+    record backfilled by migration 0011 (publisher unknown) with nothing
+    recorded before it. Never what was recorded later, nor the catalog (it
+    names the app's publisher today, whoever built that digest): a new
+    publisher's own admissions never vouch for an older build (#584)."""
+    if bound.publisher:
+        return bound.publisher
+    from .models import AdmittedBuild
+
+    before = (AdmittedBuild.objects.filter(install_id=install.pk, id__lte=bound.pk).exclude(publisher="")
+              .order_by("-id").values_list("publisher", flat=True).first())
+    return before or ""
+
+
+def _unknown_origin(install, image):
+    """Whether the build that runs (``image``) is one the hub admitted from the
+    install's publisher after the bound build, but nothing says who published
+    the bound build (:func:`_bound_publisher`): neither tied nor ruled out."""
+    if not image or not install.ha_image or not install.publisher:
+        return False
+    bound = _first_admission(install, install.ha_image)
+    running = _first_admission(install, image)
+    return bound is not None and running is not None and running.pk > bound.pk \
+        and running.publisher == install.publisher and not _bound_publisher(install, bound)
+
+
+def _recorded_between(install, after, before):
+    """The publishers ``install``'s admissions recorded strictly between
+    admission records ``after`` and ``before`` (by id), blanks left out."""
+    from .models import AdmittedBuild
+
+    return set(AdmittedBuild.objects.filter(install_id=install.pk, id__gt=after, id__lt=before)
+               .exclude(publisher="").values_list("publisher", flat=True))
+
 
 def _first_admission(install, image):
     """The oldest AdmittedBuild record of ``install`` for ``image`` (by digest), or None."""
@@ -3443,7 +3496,14 @@ def _admitted_after_bound(install, image):
     publisher) and was first admitted after the build its HA access is bound
     to (or no build is bound yet): the hub's own same-version rebuild, never
     an older build coming back. A bound build with no admission record, or
-    another publisher's, ties nothing (#584)."""
+    another publisher's, ties nothing (#584).
+
+    A bound build whose admission records no publisher (backfilled by
+    migration 0011, before the hub recorded them) is unknown, never another
+    publisher's: it ties only on evidence from no later than its admission
+    (:func:`_bound_publisher`). Without that, the build waits (UNVERIFIED,
+    :func:`_unknown_origin`), however many builds its publisher has had
+    admitted since."""
     if not image or not install.publisher or not _same_build(image, install.admitted_image):
         return False
     running = _first_admission(install, image)
@@ -3452,7 +3512,9 @@ def _admitted_after_bound(install, image):
     if not install.ha_image:
         return True
     bound = _first_admission(install, install.ha_image)
-    return bound is not None and bound.publisher == install.publisher and running.pk > bound.pk
+    if bound is None or running.pk <= bound.pk:
+        return False
+    return _bound_publisher(install, bound) == install.publisher
 
 
 def _bind_installed_build(record, view):

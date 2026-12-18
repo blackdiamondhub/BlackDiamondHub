@@ -205,6 +205,112 @@ class PublisherChangeTests(RebuildBase):
         self.check("reconcile_all")
 
 
+class BackfilledAdmissionTests(RebuildBase):
+    """Mercer Island's flights (#584, after the fix shipped): the access was
+    bound to a build whose only admission record was backfilled by migration
+    0011, before the hub recorded publishers. A blank publisher there is
+    unknown, never another publisher. Only evidence from no later than the
+    bound build's admission ties a later build to it; without that the build
+    waits (grants kept, writes refused), never dropped (#586 review)."""
+
+    def backfilled(self, image, *, recorded_before=""):
+        """``image``'s admission record as migration 0011 left it: no publisher;
+        ``recorded_before``: a publisher the hub recorded for the install
+        before it."""
+        rec = self.record()
+        rows = [r for r in AdmittedBuild.objects.filter(install_id=rec.pk)
+                if r.image.rsplit("@", 1)[-1] == image.rsplit("@", 1)[-1]]
+        self.assertTrue(rows)
+        gen = rows[0].generation
+        AdmittedBuild.objects.filter(pk__in=[r.pk for r in rows]).delete()
+        if recorded_before:
+            AdmittedBuild.objects.create(install_id=rec.pk, app_id="hello", image=build("earlier"),
+                                         publisher=recorded_before)
+        AdmittedBuild.objects.create(install_id=rec.pk, app_id="hello", image=image, publisher="",
+                                     generation=gen)
+
+    def bound_to_backfilled(self, *, recorded_before="", since=MINE):
+        """Installed and bound to a backfilled build; then (``since``) another
+        build admitted from that publisher, as every hub re-admitted its apps
+        once it recorded publishers."""
+        token = self.installed(LEGACY)
+        bound = self.running
+        self.backfilled(bound, recorded_before=recorded_before)
+        if since:
+            self.admit(build("admitted-since"), since)
+        return token, bound
+
+    def waiting(self, bound, token):
+        UnverifiedBuildTests.assert_waiting(self, LEGACY, bound, token)
+        self.assertTrue(self.record().ha_paused)
+
+    # -- evidence from no later than the bound build's admission ties it --------------------
+
+    def check_kept(self, how):
+        token, _ = self.bound_to_backfilled(recorded_before=MINE)
+        rebuilt = build(f"rebuilt-{how}")
+        self.rebuilt(rebuilt, catalog=rebuilt)  # admitted from the install's publisher
+        resp = self.seen(how, token)
+        if resp is not None:
+            self.assertEqual(resp.status_code, 200, resp.content)
+        self.assert_kept([LEGACY], rebuilt)
+        self.assertEqual(self.light(token).status_code, 200)
+
+    def test_recorded_before_it_a_rebuild_keeps_the_grants_on_an_apps_own_call(self):
+        self.check_kept("call")
+
+    def test_recorded_before_it_a_rebuild_keeps_the_grants_on_the_sweep(self):
+        self.check_kept("reconcile_all")
+
+    def test_recorded_before_it_from_another_publisher_drops(self):
+        token, _ = self.bound_to_backfilled(recorded_before="someone-else")
+        self.rebuilt(build("mine"), catalog=build("mine"))
+        self.assert_dropped(token)
+
+    # -- without it, the build waits ---------------------------------------------------------
+
+    def test_the_publishers_later_admissions_never_vouch_for_it(self):
+        # Mercer Island's flights: three admissions from its publisher since, none before.
+        token, bound = self.bound_to_backfilled()
+        self.admit(build("admitted-since-2"))
+        self.rebuilt(build("rebuilt"), catalog=build("rebuilt"))
+        services.reconcile_all()
+        self.waiting(bound, token)
+
+    def test_a_new_publishers_second_build_never_inherits_the_grants(self):
+        # Review 1: the replacement's first build waits; its next one, with the first now
+        # in between, must wait too.
+        token, bound = self.bound_to_backfilled(since="")
+        for tag in ("theirs-1", "theirs-2", "theirs-3"):
+            with self.subTest(tag):
+                self.rebuilt(build(tag), catalog=build(tag), publisher="someone-else")
+                services.reconcile_all()
+                self.waiting(bound, token)
+
+    def test_it_waits_even_when_both_catalogs_have_moved_ahead(self):
+        # Review 2: neither the supervisor's head nor the hub's current copy lists the
+        # build that runs; it is still the hub's own admission, so it waits, never drops.
+        token, bound = self.bound_to_backfilled()
+        self.rebuilt(build("running"), catalog=build("supervisor-ahead"))
+        self.served = UnverifiedBuildTests.listed(self, image=build("hub-ahead"), perm=LEGACY)
+        services.reconcile_all()
+        self.assertLess(catalog.confirmed_age(), services.CATALOG_CURRENT_FOR)
+        self.waiting(bound, token)
+
+    # -- positive evidence still drops ---------------------------------------------------------
+
+    def test_another_publisher_admitted_since_drops(self):
+        token, _ = self.bound_to_backfilled()
+        self.rebuilt(build("theirs"), catalog=build("theirs"), publisher="someone-else")
+        self.assert_dropped(token)
+
+    def test_the_backfilled_build_coming_back_drops(self):
+        token, first = self.bound_to_backfilled(recorded_before=MINE)
+        self.rebuilt(build("newer"), catalog=build("newer"))
+        self.assertEqual(self.light(token).status_code, 200)
+        self.rebuilt(first, catalog=build("newer"))  # older, and admitted first
+        self.assert_dropped(token)
+
 class UnverifiedBuildTests(RebuildBase):
     """A build of the approved version the hub can neither tie (its own
     admission) nor rule out (positive evidence): the grants and the binding
