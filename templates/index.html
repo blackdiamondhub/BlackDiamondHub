@@ -2068,7 +2068,9 @@ function textOf(node) {
     // The voice assistant switch. The kiosk closes its listen socket and mic
     // stream for the assistant as soon as it's told; the hub's kiosk API also
     // leaves the voice app out while it's off, so older kiosks stop too.
-    function showAssistant(a) {
+    // tellKiosk false: show the state but leave the kiosk as it is (a tap
+    // turning it on, before the hub has saved it: bdh-app-voice#48).
+    function showAssistant(a, tellKiosk) {
         var btn = document.getElementById('va-tog');
         if (!btn) return;
         btn.hidden = !a;
@@ -2081,6 +2083,7 @@ function textOf(node) {
         var wake = btn.getAttribute('data-wake');
         btn.setAttribute('aria-label', on ? 'Voice assistant on' + (wake ? ', listening for \u201c' + wake + '\u201d' : '') + '. Tap to turn it off'
                                           : 'Voice assistant off. Tap to turn it on');
+        if (tellKiosk === false) return;
         try {
             if (window.BDHDisplay && window.BDHDisplay.assistantEnabled) window.BDHDisplay.assistantEnabled(on);
         } catch (e) {}
@@ -2091,7 +2094,9 @@ function textOf(node) {
         if (!btn || btn.dataset.busy) return;
         var was = btn.dataset.on !== 'false';
         btn.dataset.busy = '1';
-        showAssistant({ enabled: !was });
+        // Off reaches the kiosk at once. On only once the hub has saved it: a kiosk
+        // told earlier asks the hub, still hears "off" and stops again (bdh-app-voice#48).
+        showAssistant({ enabled: !was }, was);
         var token = document.querySelector('[name=csrfmiddlewaretoken]');
         fetch(btn.dataset.url, {
             method: 'POST',
