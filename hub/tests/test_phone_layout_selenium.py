@@ -349,6 +349,55 @@ class PhoneLayoutTest(SeleniumTestCase):
         self.assertEqual(state(), ("switch", "true", "true"))
         self.assertIn("Voice assistant on", sw.get_attribute("aria-label"))
 
+    def test_voice_switch_tells_the_kiosk_on_only_after_the_save(self):
+        # bdh-app-voice#48: a kiosk told "on" before the hub has saved it asks the hub, hears
+        # "off" and stops again. Off reaches the kiosk at once; on only after the POST says
+        # enabled:true; a failed save never tells it on.
+        b = self.browser
+        self.open("/")
+        sw = b.find_element(By.ID, "va-tog")
+        b.execute_script("""
+            window.__calls = [];
+            window.BDHDisplay = {assistantEnabled: v => window.__calls.push(v)};
+            window.__realFetch = window.fetch;
+            window.__fail = false;
+            window.fetch = function (url, opts) {
+                if (!opts || opts.method !== 'POST') return window.__realFetch(url, opts);
+                return new Promise((ok, no) => { window.__release = () => {
+                    if (window.__fail) no(new Error('offline')); else window.__realFetch(url, opts).then(ok, no);
+                }; });
+            };
+        """)
+
+        def calls():
+            return b.execute_script("return window.__calls.slice()")
+
+        def settle():
+            b.execute_script("window.__release()")
+            WebDriverWait(b, 5).until(lambda d: not sw.get_attribute("data-busy"))
+
+        sw.click()  # on -> off: the kiosk hears it before the save
+        self.assertEqual(calls(), [False])
+        settle()
+        self.assertEqual(sw.get_attribute("data-on"), "false")
+        self.assertNotIn(True, calls())
+
+        sw.click()  # off -> on: the button flips, the kiosk waits for the save
+        self.assertEqual(sw.get_attribute("aria-checked"), "true")
+        time.sleep(0.3)
+        self.assertNotIn(True, calls(), "the kiosk heard on before the hub saved it")
+        settle()
+        self.assertEqual(calls()[-1], True)
+        self.assertEqual(calls().count(True), 1)
+
+        sw.click()  # back off, then a failed on
+        settle()
+        b.execute_script("window.__calls = []; window.__fail = true")
+        sw.click()
+        settle()
+        self.assertNotIn(True, calls(), "a failed save told the kiosk on")
+        self.assertEqual(sw.get_attribute("aria-checked"), "false")
+
     def test_voice_switch_keeps_keyboard_focus(self):
         # Space or Enter on the focused switch: focus stays on it through the
         # instant flip, the server's answer and a failed save, on a phone (where
