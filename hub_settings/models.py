@@ -259,8 +259,11 @@ class Preference(models.Model):
 
 class AccountChallenge(models.Model):
     """One account-card button the hub rendered (plan §1.7.1): a tap is honoured only by consuming its
-    row, with one ``DELETE`` that matches every field and an unexpired ``expires_at``. Only the hash of
-    the challenge is kept. A save of the app's account settings deletes its rows."""
+    row: one ``UPDATE`` matching every field, an unexpired ``expires_at`` and no ``consumed_at`` sets
+    ``consumed_at``. A redraw never changes an existing row (who it was rendered for, its expiry, whether
+    it was used), so a challenge the app hands out again is never re-armed or moved to another session.
+    Rows are swept a day after they expire. Only the hash of the challenge is kept. A save of the app's
+    account settings deletes its rows."""
 
     challenge_hash = models.CharField(max_length=64, unique=True)
     app_id = models.CharField(max_length=64)
@@ -273,6 +276,7 @@ class AccountChallenge(models.Model):
     cred_rev = models.CharField(max_length=64)
     created_at = models.DateTimeField(default=timezone.now)
     expires_at = models.DateTimeField()
+    consumed_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         indexes = [models.Index(fields=["app_id"], name="hub_setting_app_id_7c1f0e_idx"),

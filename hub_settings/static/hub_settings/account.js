@@ -4,13 +4,14 @@
 (function () {
     'use strict';
     var POLL_MS = 2000, POLL_FOR_MS = 60000;
-    var KEEP_CODE = { bad_format: 1, error: 1, not_lan: 1 };
+    var KEEP_CODE = { bad_format: 1, error: 1, not_lan: 1, no_answer: 1 };
 
     function csrf() {
         var el = document.querySelector('input[name="csrfmiddlewaretoken"]');
         return el ? el.value : '';
     }
-    function digits(v) { return (v || '').replace(/[\s-]/g, ''); }
+    // As bdh_sdk.appliances.normalize_code: whitespace, hyphens and en dashes are dropped (review A13).
+    function digits(v) { return (v || '').replace(/[\s\-\u2013]/g, ''); }
     function six(v) { return /^[0-9]{6}$/.test(digits(v)); }
     function now() { return Date.now() / 1000; }
 
@@ -23,13 +24,26 @@
         old.replaceWith(fresh);
         return fresh;
     }
-    function apply(data, keep) {
+    function apply(data, keep, settled) {
         swap('account', data.html);
         swap('machines', data.machines);
         var input = document.getElementById('sq-code');
-        if (input && keep && !input.readOnly) { input.value = keep; }
+        if (input && keep && !input.readOnly) {
+            input.value = keep;  // a kept code can be tapped again at once
+            var sign = document.querySelector('#account [data-acct="mfa_verify"]');
+            if (sign && !sign.hasAttribute('data-until')) sign.disabled = !six(keep);
+        }
         tick();
-        if (data.state === 'finishing') poll();
+        if (data.state === 'finishing' && !settled) poll(null, reveal);
+    }
+    // The reload note and button of a sign-in still finishing, once the polling window is over.
+    function reveal() {
+        document.querySelectorAll('#account [data-after-poll]').forEach(function (el) { el.hidden = false; });
+    }
+    function read(extra) {
+        return fetch(location.pathname + '?account=1' + (extra || ''),
+                     { credentials: 'same-origin', headers: { 'Accept': 'application/json' } })
+            .then(function (r) { if (!r.ok) throw new Error(String(r.status)); return r.json(); });
     }
 
     function post(url, fields) {
@@ -43,22 +57,26 @@
         });
     }
 
+    // While a sign-in finishes: read the card every 2 s for 60 s. A settled answer redraws at once; at the
+    // end of the window ``expired(last)`` runs (review A9: the tapped button stays busy until one of them).
     var polling = null;
-    function poll() {
+    function poll(last, expired) {
         if (polling) return;
-        var card = document.getElementById('account');
-        if (!card) return;
-        var started = Date.now();
+        var started = Date.now(), every = window.bdhAccountPollMs || POLL_MS,
+            window_ = window.bdhAccountPollForMs || POLL_FOR_MS;  // tests shorten both
         polling = setInterval(function () {
-            if (Date.now() - started > POLL_FOR_MS) { clearInterval(polling); polling = null; return; }
-            fetch(location.pathname + '?account=1', { credentials: 'same-origin', headers: { 'Accept': 'application/json' } })
-                .then(function (r) { return r.ok ? r.json() : null; })
-                .then(function (data) {
-                    if (!data || data.state === 'finishing') return;
-                    clearInterval(polling); polling = null;
-                    apply(data);
-                }).catch(function () {});
-        }, POLL_MS);
+            if (Date.now() - started > window_) {
+                clearInterval(polling); polling = null;
+                if (expired) expired(last);
+                return;
+            }
+            read().then(function (data) {
+                if (!polling) return;
+                if (data.state === 'finishing') { last = data; return; }
+                clearInterval(polling); polling = null;
+                apply(data);
+            }).catch(function () {});
+        }, every);
     }
 
     function busy(btn, label) {
@@ -87,11 +105,16 @@
         card.querySelectorAll('[data-acct]').forEach(function (b) { b.disabled = true; });
         busy(btn, action === 'mfa_verify' ? 'Signing in\u2026' : action === 'mfa_send' ? 'Sending\u2026' : 'Saving\u2026');
         post(card.getAttribute('data-url'), fields).then(function (data) {
+            if (data && data.state === 'finishing' && data.outcome !== 'stale') {
+                // GE took the code: the tapped button stays busy while the hub finishes, then the card.
+                poll(data, function (last) { apply(last, '', true); reveal(); });
+                return;
+            }
             apply(data, data && KEEP_CODE[data.outcome] ? typed : '');
         }).catch(function () {
-            // The hub didn't answer: redraw from a fresh read, keeping what was typed.
-            fetch(location.pathname + '?account=1', { credentials: 'same-origin', headers: { 'Accept': 'application/json' } })
-                .then(function (r) { return r.json(); })
+            // The hub's answer was lost: the tap may have gone out, so never resend it. Redraw from a read
+            // with GE-didn't-answer (review A5), keeping what was typed.
+            read('&lost=' + encodeURIComponent(action))
                 .then(function (data) { apply(data, typed); })
                 .catch(function () { location.reload(); });
         });
@@ -160,6 +183,6 @@
         tick();
         setInterval(tick, 1000);
         var card = document.getElementById('account');
-        if (card && card.getAttribute('data-state') === 'finishing') poll();
+        if (card && card.getAttribute('data-state') === 'finishing') poll(null, reveal);
     });
 })();

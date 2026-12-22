@@ -20,6 +20,8 @@ log = logging.getLogger(__name__)
 
 #: A rendered account-card button can be tapped for this long (plan §1.7.1).
 CHALLENGE_TTL = timedelta(minutes=10)
+#: A challenge's row outlives its expiry by this much, so the same challenge seen again stays used.
+SWEEP_AFTER = timedelta(days=1)
 #: Per action: (signed deadline, read timeout) in seconds (plan §1.8.2). Send code may run a password
 #: sign-in, the chooser and two sends; still inside the runtime's 30 s nonce window.
 TAP_TIMING = {"accept": (12, 15), "mfa_verify": (12, 15), "mfa_send": (25, 30)}
@@ -139,9 +141,11 @@ def _session_hash(request):
 
 def read_state(request, install):
     """The app's ``account`` hook for this admin: ``(AccountState or None, cred_rev)``. None when the app
-    can't be asked (stopped, held, not answering, a bad answer). A challenge in the answer is stored (its
-    hash) for this user and session, so the button it backs can be tapped once within
-    :data:`CHALLENGE_TTL`, never on a wall screen. Expired challenges are swept here. Staff only."""
+    can't be asked (stopped, held, not answering, a bad answer) and, before anything is sent, for anyone who
+    isn't :func:`account_admin` (a leased wall screen is never asked for account data). A challenge in the
+    answer is stored (its hash) for this user and session the first time it is seen, so the button it backs
+    can be tapped once within :data:`CHALLENGE_TTL`; a later redraw never changes that row. Rows are swept
+    a day after they expire."""
     import requests
     from bdh_sdk import appliances as ap
 
@@ -150,11 +154,9 @@ def read_state(request, install):
 
     from .models import AccountChallenge
 
-    AccountChallenge.objects.filter(expires_at__lte=timezone.now()).delete()
+    AccountChallenge.objects.filter(expires_at__lte=timezone.now() - SWEEP_AFTER).delete()
     rev = install_cred_rev(install) if install is not None else ""
-    from hub.guest_access import is_admin
-
-    if install is None or not install.enabled or not is_admin(getattr(request, "user", None)):
+    if install is None or not install.enabled or not account_admin(request):
         return None, rev
     image = bindings.admitted_now(install)
     if image is None:
@@ -169,8 +171,9 @@ def read_state(request, install):
     except (remote.RemoteError, requests.RequestException, ValueError, KeyError, TypeError) as exc:
         log.info("%s: account not read: %s", install.app_id, type(exc).__name__)
         return None, rev
-    if state.challenge and account_admin(request):  # a wall screen sees the state but gets nothing to tap
-        AccountChallenge.objects.update_or_create(challenge_hash=_hash(state.challenge), defaults=dict(
+    if state.challenge:
+        # First sight only: the binding (user, session), expiry and consumption never change on a redraw.
+        AccountChallenge.objects.get_or_create(challenge_hash=_hash(state.challenge), defaults=dict(
             app_id=install.app_id, install_pk=install.pk, image_digest=image or "", purpose=state.purpose,
             stage=state.mfa_stage if state.purpose == "mfa" else "", user_id=request.user.pk,
             session_hash=_session_hash(request), cred_rev=rev, expires_at=timezone.now() + CHALLENGE_TTL))
@@ -178,11 +181,19 @@ def read_state(request, install):
 
 
 def machines(state, rev):
-    """The serials the account lists now, or None when unknown (no state, or a list for another
-    credential revision): plan §0.5.10 item 2."""
-    if state is None or not state.machines or state.machines_cred_rev != rev:
+    """The serials the account lists now, or None when unknown: no state, a state other than ``ok``, or a
+    list for another credential revision (plan §0.5.10 item 2). ``()`` is a real, empty list."""
+    if state is None or state.state != "ok" or not rev or state.machines_cred_rev != rev:
         return None
-    return tuple(state.machines)
+    return tuple(state.machines or ())
+
+
+def listen_check(request, install, local_id):
+    """The ``account_check`` a bind of ``local_id`` to an account connector needs (#592, review A3), read
+    outside every lock, or None when the account doesn't list machines now (the bind is then refused)."""
+    state, rev = read_state(request, install)
+    serials = machines(state, rev)
+    return None if serials is None else (local_id, serials, rev)
 
 
 @sensitive_variables()
@@ -191,7 +202,8 @@ def tap(request, install, challenge, action, code=None):
 
     Off the home network a code action is ``not_lan`` and a malformed code ``bad_format``, both before the
     challenge is touched. The challenge must fit the action, else ``stale`` (kept). It is consumed with one
-    ``DELETE`` matching every field, in the transaction that writes the attempt's audit entry. Then, under
+    ``UPDATE`` of ``consumed_at`` (the row stays, so no redraw re-arms it) matching every field, in the
+    transaction that writes the attempt's audit entry. Then, under
     the install row lock, the install must still be enabled and run the image and credential revision the
     challenge was rendered for, and one signed, image-pinned ``account_accept`` goes out with a deadline.
     No retry. The code goes into that body only."""
@@ -224,8 +236,9 @@ def tap(request, install, challenge, action, code=None):
     who = {"uid": request.user.pk, "username": request.user.get_username(), "install": install.pk,
            "image": row.image_digest, "purpose": row.purpose}
     with transaction.atomic():
-        if not AccountChallenge.objects.filter(pk=row.pk, expires_at__gt=timezone.now(), purpose=row.purpose,
-                                               stage=row.stage, cred_rev=row.cred_rev, **match).delete()[0]:
+        if not AccountChallenge.objects.filter(pk=row.pk, expires_at__gt=timezone.now(), consumed_at__isnull=True,
+                                               purpose=row.purpose, stage=row.stage, cred_rev=row.cred_rev,
+                                               **match).update(consumed_at=timezone.now()):
             return {"outcome": "stale"}
         AuditEntry.record(install.app_id, f"account.{action}.attempt", True, json.dumps(who, sort_keys=True))
     deadline_s, timeout = TAP_TIMING[action]
@@ -240,14 +253,17 @@ def tap(request, install, challenge, action, code=None):
             if code is not None:
                 body["code"] = code
             try:
-                resp = remote.signed_request(
-                    locked, "POST", "/_bdh/hook", body, timeout=timeout, identity=visitor.for_request(request),
-                    wake=False, image=digest or None, guard=lambda: bindings.admitted_now(locked) == digest)
-                answer = resp.json() if resp.status_code == 200 else None
-                result = ap.AccountResult.from_dict(answer["result"]).to_dict() if answer else {"outcome": "error"}
+                resp = remote.signed_request(locked, "POST", "/_bdh/hook", body, timeout=timeout,
+                                             identity=visitor.for_request(request), wake=False, image=digest or None,
+                                             guard=lambda: bindings.admitted_now(locked) == digest)
+                if resp.status_code == 200:
+                    result = ap.AccountResult.from_dict(resp.json()["result"]).to_dict()
+                else:
+                    log.warning("account.%s answered %s", action, resp.status_code)
+                    result = {"outcome": "error" if resp.status_code in REFUSED_UNREAD else "no_answer"}
             except (remote.RemoteError, requests.RequestException, ValueError, KeyError, TypeError) as exc:
                 log.warning("account.%s dispatch failed: %s", action, type(exc).__name__)
-                result = {"outcome": "error"}
+                result = {"outcome": "error" if _not_sent(exc) else "no_answer"}
             del body
     code = None
     AuditEntry.record(install.app_id, f"account.{action}.outcome", result["outcome"] not in ("error", "stale"),
@@ -255,20 +271,47 @@ def tap(request, install, challenge, action, code=None):
     return result
 
 
+#: Statuses the app's runtime answers before it calls the app's hook (bad signature, body or identity):
+#: the hook never ran, so nothing went to the vendor.
+REFUSED_UNREAD = frozenset({400, 401, 403, 404, 405, 413, 415})
+
+
+def _not_sent(exc):
+    """Whether a failed ``account_accept`` dispatch certainly sent nothing (review A5): the hub or the
+    supervisor refused before the app got it (no supervisor, another build, the app stopped, the connection
+    never made). Anything else (a timeout, a cut connection, an answer from the wrong build, a bad answer)
+    may have reached the app: ``no_answer``, never retried."""
+    import requests
+
+    from broker import remote
+
+    if isinstance(exc, remote.RemoteError):
+        return not getattr(exc, "sent", False)
+    if isinstance(exc, remote._NotRunning):
+        return True
+    return isinstance(exc, requests.ConnectionError) and getattr(exc, "connected", None) is False
+
+
 # -- the account card (ux.md v5.3 §3) ----------------------------------------------------------------------
 
-READY = ("Tap Send code and GE emails a 6-digit code to the account's address. It usually arrives in about "
+READY = ("Tap Send code and GE emails a 6\u2011digit code to the account's address. It usually arrives in about "
          "30 seconds.")
-SENT = ("GE emailed a 6-digit code to the account's address. It usually arrives in about 30 seconds; check spam "
+SENT = ("GE emailed a 6\u2011digit code to the account's address. It usually arrives in about 30 seconds; check spam "
         "too.")
 #: Notes for a tap's own outcome, over the state the card shows after it.
 OUTCOME_NOTES = {
     "stale": ("info", "This changed in the meantime. Here's where it is now."),
     "rejected": ("bad", "GE didn't take that. Try again in a minute."),
     "bad_format": ("info", "Enter only the 6 digits from the email."),
-    "error": ("info", "That didn't go through, and nothing was sent. Try again."),
     "no_answer": ("bad", "Code not sent: GE didn't answer. Try again in a minute."),
     "send_failed": ("bad", "Code not sent: GE didn't answer. Try again in a minute."),
+}
+#: ``error`` (the hub knows nothing was sent, review A5) per tapped action; anything that may have gone out
+#: is ``no_answer`` and keeps its note above.
+ERROR_NOTES_BY_ACTION = {
+    "mfa_send": ("bad", "Code not sent: something went wrong on the hub. Try again."),
+    "mfa_verify": ("bad", "Not signed in yet: something went wrong on the hub. Try again with the same code."),
+    "accept": ("bad", "That didn't go through, and nothing was sent. Try again."),
 }
 #: The state's own result line (``last_error``).
 ERROR_NOTES = {
@@ -287,7 +330,8 @@ def clock(ts):
 
     from django.utils import dateformat
 
-    return dateformat.format(timezone.localtime(datetime.fromtimestamp(ts, tz.utc)), "g:i A T")
+    # Non-breaking spaces: the time never wraps apart on a phone (ux review B11).
+    return dateformat.format(timezone.localtime(datetime.fromtimestamp(ts, tz.utc)), "g:i A T").replace(" ", "\u00a0")
 
 
 def when(ts):
@@ -302,15 +346,37 @@ def _note(tone, text):
     return {"tone": tone, "icon": ICONS.get(tone, "fa-circle-info"), "text": text}
 
 
-def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome=None, now=None):
+#: GE terms pages the account card may link to (plan §1.7.1): exact URLs, added only after review. Empty until
+#: the real link is recorded, so no "Read GE's terms ›" link is drawn before then.
+GE_TERMS_LINKS = frozenset()
+
+
+def _terms_link(url):
+    """Whether ``url`` may be drawn as the terms link: exactly a reviewed entry, ``https``, no userinfo, query
+    or fragment."""
+    if not isinstance(url, str) or url not in GE_TERMS_LINKS:
+        return False
+    u = urlsplit(url)
+    return u.scheme == "https" and bool(u.hostname) and "@" not in u.netloc and not u.query and not u.fragment
+
+
+def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome=None, tapped=None, now=None):
     """What the account card shows for ``state`` (None: the app couldn't be asked) as plain values for
     ``hub_settings/_account_card.html``: icon, tone, heading, text, at most one button (with the time it
-    re-enables), the code row, a reload button, notes and the challenge its buttons send."""
+    re-enables), the code row, a reload button, notes and the challenge its buttons send. ``tapped``: the
+    action whose ``outcome`` this is.
+
+    Not :func:`account_admin` (a wall screen): the app was never asked (review A1), so the card carries no
+    account data at all: no state, note, challenge or link."""
     from django.urls import reverse
 
     now = time.time() if now is None else now
     c = {"icon": "fa-user", "tone": "", "head": "Not signed in", "text": READY, "button": None, "code": None,
-         "link": None, "reload": False, "notes": [], "challenge": "", "state": "", "lan_off": False}
+         "link": None, "reload": False, "notes": [], "challenge": "", "state": "", "lan_off": False,
+         "spin": False, "terms": None}
+    if not admin:
+        c.update(head="SmartHQ account", text="Open this page on a phone or computer to see the sign-in.")
+        return c
     if state is None:
         c.update(head="Can't check the sign-in", text=f"The {label} app isn't running.",
                  link={"label": "Start it in Apps", "url": reverse("hub_settings_app_manage", args=[app_id])})
@@ -335,12 +401,17 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
         c.update(icon="fa-check", tone="ok", head=f"Signed in as {state.email}".strip(),
                  text="The hub stays signed in. Changing the email or password above signs it out.")
     elif s == "finishing":
-        c.update(icon="fa-envelope", head="Code sent", text=SENT, reload=True)
-        c["notes"].append(_note("warn", "GE took the code. The hub is still finishing the sign-in; reload this "
-                                        "page in a minute to check."))
+        # Checking first (account.js polls for 60 s, the tapped button kept busy); the reload note and button
+        # are drawn hidden and shown when that window ends (review A9, B15).
+        c.update(icon="fa-envelope", head="Checking the sign-in\u2026", text="This takes a few seconds.", spin=True,
+                 reload=True)
+        c["notes"].append({**_note("warn", "GE took the code. The hub is still finishing the sign-in; reload this "
+                                           "page in a minute to check."), "after_poll": True})
     elif s in ("needs_terms", "needs_consent"):
         terms = s == "needs_terms"
         who = state.email or "the account"
+        if terms and _terms_link(state.terms_url):
+            c["terms"] = state.terms_url
         c.update(icon="fa-file-signature", tone="warn",
                  head="GE needs you to accept its terms" if terms else "GE needs you to allow the hub",
                  text=(f"GE won't share your machines with the hub until {who} accepts GE's updated terms. "
@@ -353,8 +424,7 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
                  text=f"The hub tries again by itself at {clock(state.retry_at)}." if state.retry_at else
                  "The hub tries again by itself later.")
     elif s == "starting":
-        c.update(head="Checking the sign-in", text="The hub is checking its SmartHQ sign-in. Reload this page in "
-                                                   "a minute.", reload=True)
+        c.update(head="Checking the sign-in\u2026", text="This takes a few seconds.", spin=True)
     elif s == "mfa_locked":
         until = state.hold_until or wait
         c.update(icon="fa-lock", head="GE has paused sign-ins",
@@ -370,7 +440,7 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
         button("Send code", "mfa_send")
         c["notes"].append(_note("bad", "GE refused the email or password. Check them above, tap Save, then send "
                                        "the code again."))
-    elif s == "needs_mfa" and state.mfa_stage == "code":
+    elif s == "needs_mfa" and state.mfa_stage == "code" and err not in ("expired", "too_many"):
         c.update(icon="fa-envelope", head="Code sent", text=SENT)
         c["code"] = {"resend_at": state.resend_at if state.resend_at and state.resend_at > now else None,
                      "until": wait if err == "busy" else None,
@@ -402,19 +472,14 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
         elif err in ERROR_NOTES:
             c["notes"].append(_note(*ERROR_NOTES[err]))
         button("Send code again" if again else "Send code", "mfa_send")
-    if outcome in OUTCOME_NOTES:
-        n = _note(*OUTCOME_NOTES[outcome])
+    pick = (ERROR_NOTES_BY_ACTION.get(tapped, ERROR_NOTES_BY_ACTION["accept"]) if outcome == "error"
+            else OUTCOME_NOTES.get(outcome))
+    if pick:
+        n = _note(*pick)
         if all(x["text"] != n["text"] for x in c["notes"]):
             c["notes"].insert(0, n)
     needs_code = (c["button"] or {}).get("action") == "mfa_send" or c["code"] is not None
-    if not admin:
-        c.update(button=None, code=None, reload=False)
-        if c["text"].startswith("Tap "):
-            c["text"] = "GE emails a 6-digit code to the account's address."
-        if needs_code or s in ("needs_terms", "needs_consent"):
-            c["notes"].append(_note("info", "Sign in from a phone or computer: codes aren't entered on a wall "
-                                            "screen."))
-    elif needs_code and not lan:
+    if needs_code and not lan:
         c.update(button=None, code=None, text="Sign-in needs a code from GE.", lan_off=True)
         if c["head"] == "Code sent":
             c.update(icon="fa-user", head="Not signed in")
@@ -445,20 +510,24 @@ def machine_rows(install, serials):
 
 
 def machines_card(install, state, rev, *, admin=True, outcome=None, failed=""):
-    """What the Machines card shows: ``rows`` (None: signed out or unknown, the one-line message) and notes."""
-    serials = machines(state, rev) if state is not None and state.state == "ok" else None
+    """What the Machines card shows: ``rows`` (None: signed out or unknown, the one-line message) and notes.
+    Rows only for a list the account gives now, for the credentials saved now (review A3): a signed-in
+    state whose list is missing or for older credentials shows the sign-in line, never "no machines"."""
+    serials = machines(state, rev)
     c = {"rows": None, "notes": [], "admin": admin,
          "empty": "Sign in above to see the machines on this SmartHQ account."}
-    if state is not None and state.state == "ok":
+    if not admin:  # a wall screen: the app was never asked (review A1)
+        c["empty"] = "Open this page on a phone or computer to pick the machines."
+        return c
+    if serials is not None:
         c["rows"] = machine_rows(install, serials) if serials else []
         c["empty"] = "No laundry machines on this SmartHQ account yet. New ones show here within 10 minutes."
     if outcome == "stale":
         c["notes"].append(_note("info", "This list changed in the meantime. Here's where it is now."))
     elif outcome == "failed" and failed:
         c["notes"].append(_note("bad", f"Couldn't change {failed}. Try again."))
-    if not admin and c["rows"]:
-        c["notes"].append(_note("info", "Change these from a phone or computer."))
     return c
+
 
 def connectors_line(install, state, rev, label):
     """Settings → Connectors: ``{head, line, warn}`` for an account connector's card (ux.md §5)."""

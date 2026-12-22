@@ -1,26 +1,27 @@
-{# A connector's cloud sign-in (#592, ux.md §3). Drawn from hub_settings.account.card; account.js taps it and swaps it. #}
+{% load navpath %}{# A connector's cloud sign-in (#592, ux.md §3). Drawn from hub_settings.account.card; account.js taps it and swaps it. #}
 {# No field here has a name: nothing on this card goes out with the page's Save. #}
 <section class="hst-card sq-acct" id="account" data-url="{{ acct_url }}" data-state="{{ a.state }}"
          data-challenge="{{ a.challenge }}">
     <h3>SmartHQ account</h3>
     <div class="hst-row sq-state">
         <span class="sq-ic {{ a.tone }}"><i class="fas {{ a.icon }}" aria-hidden="true"></i></span>
-        <div class="lbl"><b>{{ a.head }}</b><small>{{ a.text }}</small></div>
+        <div class="lbl"><b>{% if a.spin %}<i class="fas fa-spinner fa-spin" aria-hidden="true"></i>{% endif %}{{ a.head }}</b><small>{{ a.text }}</small>
+            {% if a.terms %}<a class="sq-terms" href="{{ a.terms }}" target="_blank" rel="noopener noreferrer">Read GE&#39;s terms&nbsp;›</a>{% endif %}</div>
         {% if a.button %}
         <div class="ctl">
-            <button type="button" class="hst-btn" data-acct="{{ a.button.action }}" data-ready="{{ a.button.ready }}"
+            <button type="button" class="hst-btn wrap" data-acct="{{ a.button.action }}" data-ready="{{ a.button.ready }}"
                     {% if a.button.until %}data-until="{{ a.button.until|floatformat:'0' }}" {% endif %}{% if a.button.until or a.button.disabled %}disabled{% endif %}>{{ a.button.label }}</button>
         </div>
         {% elif a.link %}
-        <div class="ctl"><a class="hst-btn ghost" href="{{ a.link.url }}">{{ a.link.label }}</a></div>
+        <div class="ctl"><a class="hst-btn ghost wrap" href="{{ a.link.url }}">{{ a.link.label }}</a></div>
         {% endif %}
     </div>
     {% for n in a.notes %}
-    <div class="hst-note {{ n.tone }} sq-res" role="status"><i class="fas {{ n.icon }}" aria-hidden="true"></i><span>{{ n.text }}</span></div>
+    <div class="hst-note {{ n.tone }} sq-res" role="status"{% if n.after_poll %} data-after-poll hidden{% endif %}><i class="fas {{ n.icon }}" aria-hidden="true"></i><span>{{ n.text }}</span></div>
     {% endfor %}
     {% if a.lan_off %}
     <div class="hst-note info sq-res" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i>
-        <span>{% if lan_address %}Codes can only be entered on the home network. On Wi-Fi or VPN, open <a class="sq-lan" href="{{ lan_url }}"><b>{{ lan_address }}</b></a>{% else %}Codes can only be entered on the home network. On Wi-Fi or VPN, open Settings → {{ label }} on the hub.{% endif %}</span>
+        <span>{% if lan_address %}Codes can only be entered on the home network. On Wi-Fi or VPN, open <a class="sq-lan" href="{{ lan_url }}"><b>{{ lan_address }}</b></a>{% else %}Codes can only be entered on the home network. On Wi-Fi or VPN, open {% navpath "Settings" label %} on the hub.{% endif %}</span>
     </div>
     {% endif %}
     {% if a.code %}
@@ -30,16 +31,16 @@
             <input id="sq-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="12"
                    spellcheck="false" data-clean{% if a.code.until %} readonly{% endif %}>
         </div>
-        <button type="button" class="hst-btn" data-acct="mfa_verify" data-ready="Sign in"
+        <button type="button" class="hst-btn wrap" data-acct="mfa_verify" data-ready="Sign in"
                 {% if a.code.until %}data-until="{{ a.code.until|floatformat:'0' }}" {% endif %}disabled>{{ a.code.sign }}</button>
         <span class="gap"></span>
         {% if not a.code.until %}
-        <button type="button" class="hst-btn ghost" data-acct="mfa_send" data-ready="Send a new code"
+        <button type="button" class="hst-btn ghost wrap" data-acct="mfa_send" data-ready="Send a new code"
                 {% if a.code.resend_at %}data-until="{{ a.code.resend_at|floatformat:'0' }}" data-count="Send a new code in" disabled{% endif %}>Send a new code</button>
         {% endif %}
     </div>
     {% endif %}
     {% if a.reload %}
-    <div class="hst-row sq-code"><button type="button" class="hst-btn ghost" data-acct-reload>Reload</button></div>
+    <div class="hst-row sq-code" data-after-poll hidden><button type="button" class="hst-btn ghost" data-acct-reload>Reload</button></div>
     {% endif %}
 </section>

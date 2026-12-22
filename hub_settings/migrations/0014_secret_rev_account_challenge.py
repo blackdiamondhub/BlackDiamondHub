@@ -28,6 +28,7 @@ class Migration(migrations.Migration):
                 ("cred_rev", models.CharField(max_length=64)),
                 ("created_at", models.DateTimeField(default=django.utils.timezone.now)),
                 ("expires_at", models.DateTimeField()),
+                ("consumed_at", models.DateTimeField(blank=True, null=True)),
             ],
             options={
                 "indexes": [models.Index(fields=["app_id"], name="hub_setting_app_id_7c1f0e_idx"),

@@ -38,6 +38,11 @@ class Reply:
         return {"result": self._result}
 
 
+class BadJson(Reply):
+    def json(self):
+        raise ValueError("not JSON")
+
+
 class FakeApp:
     """The connector's two hooks, as ``remote.signed_request`` reaches them: the bodies it got (for
     assertions) and the state / result it answers with."""
@@ -112,6 +117,23 @@ class Base(TestCase):
             data["code"] = code
         return self.client.post(reverse("hub_settings_app_account", args=["smarthq"]), data, **{**LAN, **extra})
 
+    def connect(self, p):
+        """Connect ``p`` as a Listen On does: with the account's current list (review A3)."""
+        return connector_ops.connect(p.pk, self.admin,
+                                     account_check=(p.local_id, SERIALS, account.install_cred_rev(self.install)))
+
+    def lease(self):
+        """This session becomes a leased wall screen (a staff user on a screen)."""
+        from wallscreens.core import SESSION_DEVICE
+
+        s = self.client.session
+        s[SESSION_DEVICE] = "wall-1"
+        s.save()
+        self.enterContext(mock.patch("wallscreens.core.lease_allows", return_value=True))  # a live lease
+
+    def unconsumed(self):
+        return AccountChallenge.objects.filter(consumed_at__isnull=True).count()
+
     def register(self, serial, name):
         resp = self.client.post(f"/_broker/rpc/appliances.register",
                                 json.dumps({"local_id": serial, "type": LAUNDRY, "name": name,
@@ -129,7 +151,7 @@ class PageTests(Base):
                                           'name="message"')]
         self.assertEqual(order, sorted(order))
         self.assertIn("hub_settings/account.js", html)
-        self.assertIn("Tap Send code and GE emails a 6-digit code", html)
+        self.assertIn("Tap Send code and GE emails a 6\u2011digit code", html)
         # The card's controls have no names: nothing on it goes out with the page's Save.
         card = html[html.index('id="account"'):html.index('id="machines"')]
         self.assertNotIn(" name=", card)
@@ -143,7 +165,7 @@ class PageTests(Base):
     def test_signed_in_lists_the_machines_on_the_account(self):
         for serial, name in zip(SERIALS, ("Home Washer Dryer", "BDL Left", "BDL Right")):
             self.register(serial, name)
-        connector_ops.connect(ApplianceProposal.objects.get(local_id=SERIALS[0]).pk, self.admin)
+        self.connect(ApplianceProposal.objects.get(local_id=SERIALS[0]))
         self.register("ZZ999999", "Not on the account")
         self.app.state = {"state": "ok", "email": "s\u2022\u2022\u2022@example.com", "_machines": True}
         html = self.page()
@@ -163,7 +185,17 @@ class PageTests(Base):
     def test_a_list_for_another_credential_revision_is_not_shown(self):
         self.register(SERIALS[0], "Home Washer Dryer")
         self.app.state = {"state": "ok", "machines": list(SERIALS), "machines_cred_rev": "old"}
-        self.assertNotIn("Listen to Home", self.page())
+        html = self.page()
+        self.assertNotIn("Listen to Home", html)
+        # Unknown, not empty (review A3): the sign-in line, never "no machines".
+        self.assertIn("Sign in above to see the machines on this SmartHQ account.", html)
+
+    def test_a_list_from_a_state_other_than_ok_is_not_shown(self):
+        self.register(SERIALS[0], "Home Washer Dryer")
+        self.app.state = {"state": "needs_mfa", "mfa_stage": "send", "_machines": True}
+        html = self.page()
+        self.assertNotIn("Listen to Home", html)
+        self.assertIn("Sign in above to see the machines on this SmartHQ account.", html)
 
     def test_app_not_running(self):
         self.app.down = True
@@ -171,17 +203,40 @@ class PageTests(Base):
         self.assertIn("Can't check the sign-in", html)
         self.assertIn("Start it in Apps", html)
 
-    def test_a_wall_screen_sees_the_state_but_gets_nothing_to_tap(self):
-        from wallscreens.core import SESSION_DEVICE
-
-        s = self.client.session
-        s[SESSION_DEVICE] = "wall-1"
-        s.save()
-        self.enterContext(mock.patch("wallscreens.core.lease_allows", return_value=True))  # a live lease
-        html = unescape(self.page())
-        self.assertIn("Sign in from a phone or computer: codes aren't entered on a wall screen.", html)
-        self.assertNotIn('data-acct="mfa_send"', html)
+    def test_a_leased_wall_screen_gets_no_account_data(self):
+        # Review A1: a staff user's session on a leased wall screen. The app is never asked, and nothing of
+        # the account is drawn: no state, note, challenge, terms link or machine; nothing is cached.
+        self.register(SERIALS[0], "Home Washer Dryer")
+        self.app.state = {"state": "needs_terms", "challenge": "t1", "purpose": "terms",
+                          "email": "s\u2022\u2022\u2022@example.com", "_machines": True}
+        self.lease()
+        resp = self.client.get(self.url, **LAN)
+        html = unescape(resp.content.decode())
+        self.assertEqual(self.app.calls, [])
+        self.assertEqual(resp["Cache-Control"], "private, no-store")
+        self.assertIn("Open this page on a phone or computer to see the sign-in.", html)
+        for leak in ("terms", "s\u2022\u2022\u2022", 'data-challenge="t1"', "hst-note", "data-acct=",
+                     "Listen to", "Signed in", "Read GE"):
+            self.assertNotIn(leak, html.split('id="account"', 1)[1].split("When a cycle is done", 1)[0], leak)
         self.assertFalse(AccountChallenge.objects.exists())
+        # Its poll and the Connectors page too.
+        self.assertEqual(self.client.get(self.url + "?account=1", **LAN)["Cache-Control"], "private, no-store")
+        conn = self.client.get(reverse("appliances_connectors"), **LAN)
+        self.assertEqual(conn["Cache-Control"], "private, no-store")
+        self.assertNotIn("terms accepted", conn.content.decode())
+        self.assertEqual(self.app.calls, [])
+
+    def test_the_settings_and_connectors_pages_are_never_cached(self):
+        self.assertEqual(self.client.get(self.url, **LAN)["Cache-Control"], "private, no-store")
+        self.assertEqual(self.client.get(reverse("appliances_connectors"), **LAN)["Cache-Control"],
+                         "private, no-store")
+
+    def test_the_subtitle_is_the_catalog_description(self):
+        with mock.patch("broker.names._catalog_app", lambda app_id, data=None: {
+                "description": "Shows a message on the wall screens when a laundry cycle finishes."}):
+            html = self.page()
+        self.assertIn("<p>Shows a message on the wall screens when a laundry cycle finishes.</p>", html)
+        self.assertNotIn("override the server's environment", html)
 
     def test_off_the_home_network_points_at_the_lan_address(self):
         with mock.patch.dict("os.environ", {"HUB_LAN_URL": "http://192.168.1.179:8000"}):
@@ -222,9 +277,11 @@ class TapTests(Base):
                          ("mfa_send", c, account.install_cred_rev(self.install)))
         self.assertNotIn("code", body)
         self.assertTrue(before * 1000 < body["deadline"] <= (time.time() + 25) * 1000 + 1)
-        # A double tap (or a replay) of the same rendered button does nothing.
-        AccountChallenge.objects.all().delete()
-        self.app.state = {"state": "needs_mfa", "mfa_stage": "send"}
+        # A double tap (or a replay) of the same rendered button does nothing, even after a redraw that shows
+        # the same challenge again (review A4): the consumed row is never re-armed.
+        self.assertEqual(self.unconsumed(), 0)
+        self.page()
+        self.assertEqual(self.unconsumed(), 0)
         self.assertEqual(self.tap("mfa_send", c).json()["outcome"], "stale")
         self.assertEqual(len(self.app.taps()), 1)
         ops = list(AuditEntry.objects.filter(op__startswith="account.").order_by("pk").values_list("op", flat=True))
@@ -287,16 +344,38 @@ class TapTests(Base):
         self.assertEqual(self.app.taps(), [])
         self.challenge()
         self.client.post(self.url, {"email": "other@example.com", "message": "x"}, **LAN)  # through the page
-        self.assertFalse(AccountChallenge.objects.exists())
+        self.assertEqual(self.unconsumed(), 0)
+
+    def test_a_redraw_keeps_the_first_binding_and_expiry(self):
+        # Review A4: an ordinary redraw of the same challenge changes nothing about its row.
+        c = self.challenge()
+        row = AccountChallenge.objects.get()
+        later = mock.patch("django.utils.timezone.now",
+                           return_value=row.expires_at - account.CHALLENGE_TTL + account.CHALLENGE_TTL / 2)
+        with later:
+            self.page()
+        again = AccountChallenge.objects.get()
+        self.assertEqual((again.pk, again.expires_at, again.session_hash, again.user_id, again.consumed_at),
+                         (row.pk, row.expires_at, row.session_hash, row.user_id, None))
+        self.assertEqual(self.tap("mfa_send", c).json()["outcome"], "sent")
+
+    def test_two_admin_sessions_one_challenge(self):
+        # Review A4: the second admin's page shows the same challenge; it stays bound to the first session.
+        c = self.challenge()
+        other = self.client_class()
+        other.force_login(self.admin)
+        self.assertEqual(other.get(self.url, **LAN).status_code, 200)
+        self.assertEqual(AccountChallenge.objects.count(), 1)
+        resp = other.post(reverse("hub_settings_app_account", args=["smarthq"]),
+                          {"action": "mfa_send", "challenge": c}, **LAN)
+        self.assertEqual(resp.json()["outcome"], "stale")
+        self.assertEqual(self.tap("mfa_send", c).json()["outcome"], "sent")
+        self.assertEqual(self.tap("mfa_send", c).json()["outcome"], "stale")
+        self.assertEqual(len(self.app.taps()), 1)
 
     def test_a_wall_screen_and_a_guest_are_refused(self):
-        from wallscreens.core import SESSION_DEVICE
-
         c = self.challenge()
-        s = self.client.session
-        s[SESSION_DEVICE] = "wall-1"
-        s.save()
-        self.enterContext(mock.patch("wallscreens.core.lease_allows", return_value=True))  # a live lease
+        self.lease()
         self.assertEqual(self.tap("mfa_send", c).status_code, 403)
         guest = get_user_model().objects.create_user("guest")
         self.client.force_login(guest)
@@ -323,15 +402,94 @@ class TapTests(Base):
         self.assertIn(f'data-until="{int(later)}', got["html"])
         self.assertEqual(len(self.app.taps()), 1)  # never retried by the hub
 
-    def test_an_error_from_the_app_says_nothing_was_sent(self):
-        c = self.challenge()
-        self.app.result = None
-        with mock.patch.object(Reply, "json", side_effect=ValueError("bad")):
-            got = self.client.post(reverse("hub_settings_app_account", args=["smarthq"]),
-                                   {"action": "mfa_send", "challenge": c}, **LAN)
-        self.assertEqual(got.json()["outcome"], "error")
+    def test_a_bad_answer_from_the_app_may_have_been_sent(self):
+        # The app answered, so its hook ran: never "nothing was sent" (review A5).
+        got = self.dispatch_fails("mfa_send", BadJson(None))
+        self.assertEqual(got["outcome"], "no_answer")
+        self.assertIn("Code not sent: GE didn&#x27;t answer. Try again in a minute.", got["html"])
         self.assertEqual(json.loads(AuditEntry.objects.get(op="account.mfa_send.outcome").detail)["outcome"],
-                         "error")
+                         "no_answer")
+
+    def dispatch_fails(self, action, failure, code=None):
+        """One tap (on a fresh challenge) whose dispatch ``failure`` (an exception, an HTTP status or a reply)
+        ends it; the hub's answer."""
+        self.n = getattr(self, "n", 0) + 1
+        c = f"c-{self.n}"
+        stage = "code" if action == "mfa_verify" else "send"
+        self.app.state = {"state": "needs_mfa", "mfa_stage": stage, "challenge": c, "purpose": "mfa"}
+        self.page()
+        real = self.app.__call__
+
+        def fake(install, method, path, payload, **kw):
+            if payload["hook"] == "account_accept":
+                self.app.calls.append(dict(payload))
+                if isinstance(failure, int):
+                    return Reply(None, status=failure)
+                if isinstance(failure, Reply):
+                    return failure
+                raise failure
+            return real(install, method, path, payload, **kw)
+
+        with mock.patch.object(remote, "signed_request", fake):
+            return self.tap(action, c, code=code).json()
+
+    def test_known_not_sent_is_error_and_may_have_been_sent_is_no_answer(self):
+        import requests
+
+        sent = remote.RemoteError("supervisor: lost reply")
+        sent.sent = True
+        held_after = remote.Held("answered by another build")
+        held_after.sent = True
+        lost = requests.ConnectionError("didn't answer")
+        cases = [(remote.RemoteError("no supervisor"), "error"), (remote.Held("not admitted"), "error"),
+                 (remote._NotRunning("stopped"), "error"), (403, "error"), (401, "error"), (400, "error"),
+                 (sent, "no_answer"), (held_after, "no_answer"), (lost, "no_answer"),
+                 (requests.Timeout("slow"), "no_answer"), (500, "no_answer"), (502, "no_answer")]
+        for failure, want in cases:
+            with self.subTest(failure=failure):
+                self.assertEqual(self.dispatch_fails("mfa_send", failure)["outcome"], want)
+
+    def test_error_copy_is_per_button(self):
+        got = self.dispatch_fails("mfa_send", remote.RemoteError("no supervisor"))
+        self.assertIn("Code not sent: something went wrong on the hub. Try again.", unescape(got["html"]))
+        got = self.dispatch_fails("mfa_verify", remote.RemoteError("no supervisor"), code=CODE)
+        self.assertIn("Not signed in yet: something went wrong on the hub. Try again with the same code.",
+                      unescape(got["html"]))
+        got = self.dispatch_fails("mfa_send", requests_timeout())
+        self.assertNotIn("something went wrong on the hub", unescape(got["html"]))
+
+    def test_a_lost_answer_redraws_as_no_answer_and_sends_nothing(self):
+        # The browser lost the hub's answer to a tap (review A5): its redraw says GE didn't answer.
+        resp = self.client.get(self.url + "?account=1&lost=mfa_send", **LAN)
+        self.assertIn("Code not sent: GE didn't answer. Try again in a minute.", unescape(resp.json()["html"]))
+        self.assertEqual(self.app.taps(), [])
+        resp = self.client.get(self.url + "?account=1&lost=bogus", **LAN)
+        self.assertNotIn("GE didn't answer", unescape(resp.json()["html"]))
+
+    def test_too_many_keeps_its_wait_and_a_lockout_stays_a_lockout(self):
+        # Review A9: the tap's too_many retry_at shows on the resend button; GE's own lockout keeps its card.
+        self.app.state = {"state": "needs_mfa", "mfa_stage": "code", "challenge": "c-code-1", "purpose": "mfa"}
+        self.page()
+        later = float(int(time.time()) + 600)
+        self.app.result = {"outcome": "too_many", "retry_at": later}
+        got = self.tap("mfa_verify", "c-code-1", code=CODE).json()
+        html = unescape(got["html"])
+        self.assertIn("That code didn't work twice. Send a new one.", html)
+        self.assertIn(f'data-until="{int(later)}', got["html"])
+        self.assertIn("Send code again at ", html)
+        # GE locked the account meanwhile: the card stays the lockout, not the tap's reason.
+        self.app.state = {"state": "mfa_locked", "hold_until": later + 600, "challenge": "c-send-9", "purpose": "mfa",
+                          "mfa_stage": "send"}
+        self.page()
+        html = unescape(self.tap("mfa_send", "c-send-9").json()["html"])
+        self.assertIn("GE has paused sign-ins", html)
+        self.assertNotIn("didn't work twice", html)
+
+
+def requests_timeout():
+    import requests
+
+    return requests.Timeout("slow")
 
 
 class LanTests(TestCase):
@@ -385,16 +543,22 @@ class CardTests(TestCase):
         c = self.card(state="ok", email="s\u2022\u2022\u2022@x.com")
         self.assertEqual((c["head"], c["button"], c["code"]), ("Signed in as s\u2022\u2022\u2022@x.com", None, None))
         c = self.card(state="finishing")
-        self.assertTrue(c["reload"])
+        self.assertEqual((c["head"], c["spin"], c["reload"], c["button"]), ("Checking the sign-in\u2026", True, True, None))
+        self.assertTrue(c["notes"][-1]["after_poll"])  # shown once account.js's polling window ends (A9)
+        c = self.card(state="starting")
+        self.assertEqual((c["head"], c["text"], c["spin"], c["button"]),
+                         ("Checking the sign-in\u2026", "This takes a few seconds.", True, None))
         c = self.card(state="needs_terms", challenge="t", purpose="terms")
         self.assertEqual(c["button"]["action"], "accept")
 
     def test_not_lan_and_wall(self):
         c = self.card(lan=False, state="needs_mfa", mfa_stage="code")
         self.assertEqual((c["code"], c["lan_off"], c["head"]), (None, True, "Not signed in"))
-        c = self.card(admin=False, state="needs_mfa", mfa_stage="send")
-        self.assertEqual((c["button"], c["code"]), (None, None))
-        self.assertIn("wall screen", c["notes"][-1]["text"])
+        c = self.card(admin=False, state="needs_terms", challenge="t", purpose="terms", email="s@x",
+                      terms_url="https://x")
+        self.assertEqual((c["button"], c["code"], c["challenge"], c["notes"], c["terms"], c["state"]),
+                         (None, None, "", [], None, ""))
+        self.assertEqual(c["text"], "Open this page on a phone or computer to see the sign-in.")
         # Accept needs no code: it works off the home network.
         c = self.card(lan=False, state="needs_terms", challenge="t", purpose="terms")
         self.assertEqual(c["button"]["action"], "accept")
@@ -488,24 +652,68 @@ class MachinesTests(Base):
         self.assertFalse(Appliance.objects.exists())
         self.assertFalse(Binding.objects.exists())
 
-    def test_wall_screens_cannot_switch(self):
-        from wallscreens.core import SESSION_DEVICE
-
-        s = self.client.session
-        s[SESSION_DEVICE] = "wall-1"
-        s.save()
-        self.enterContext(mock.patch("wallscreens.core.lease_allows", return_value=True))  # a live lease
+    def test_wall_screens_cannot_switch_or_see_the_machines(self):
+        self.lease()
         self.assertEqual(self.on().status_code, 403)
+        self.app.calls.clear()
         html = self.page()
-        self.assertIn("Change these from a phone or computer.", html)
-        self.assertRegex(html, r'aria-label="Listen to BDL Left"[^>]*disabled')
+        self.assertIn("Open this page on a phone or computer to pick the machines.", html)
+        self.assertNotIn("Listen to", html)
+        self.assertEqual(self.app.calls, [])
+
+    def legacy_connect(self, p=None):
+        p = p or self.p
+        return self.client.post(reverse("appliances_found_connect", args=[p.pk]),
+                                {"stamp": connector_ops.connect_stamp(p, self.install)}, **LAN)
+
+    def test_the_legacy_connect_needs_a_current_list(self):
+        # Review A3: Connectors' old Connect button binds an account connector's machine only when the account
+        # lists it now, from state ok and the current credential revision.
+        rev = account.install_cred_rev(self.install)
+        for state in ({"state": "needs_mfa", "mfa_stage": "send", "_machines": True},  # not ok
+                      {"state": "ok", "machines": list(SERIALS), "machines_cred_rev": "old"},  # another revision
+                      {"state": "ok", "machines": list(SERIALS[1:]), "machines_cred_rev": rev},  # not listed
+                      {"state": "ok"}):  # no list
+            with self.subTest(state=state):
+                self.app.state = state
+                self.assertEqual(self.legacy_connect().status_code, 302)
+                self.assertFalse(Binding.objects.exists())
+        self.app.down = True
+        self.legacy_connect()
+        self.assertFalse(Binding.objects.exists())
+        self.app.down = False
+        self.app.state = {"state": "ok", "_machines": True}
+        self.legacy_connect()
+        self.assertIsNotNone(bindings.active(Appliance.objects.get(local_id=SERIALS[0])))
+
+    def test_the_legacy_connect_is_unchanged_for_other_connectors(self):
+        other = make_install("petkit", manifest=feeder_manifest())
+        registry.record("petkit", "", other.manifest)
+        resp = self.client.post("/_broker/rpc/appliances.register",
+                                json.dumps({"local_id": "F1", "type": "pet_feeder/1", "name": "Kitchen feeder"}),
+                                content_type="application/json", SERVER_PORT="8099", HTTP_AUTHORIZATION=auth(other))
+        self.assertEqual(resp.status_code, 200, resp.content)
+        p = ApplianceProposal.objects.get(local_id="F1")
+        calls = len(self.app.calls)
+        self.client.post(reverse("appliances_found_connect", args=[p.pk]),
+                         {"stamp": connector_ops.connect_stamp(p, other)}, **LAN)
+        self.assertIsNotNone(bindings.active(Appliance.objects.get(local_id="F1")))
+        self.assertEqual(len(self.app.calls), calls)
+
+    def test_two_ons_audit_one_bind(self):
+        # Review A11: two Ons for the same row (the second arrives after the first committed): one bind audit.
+        self.assertEqual(self.on().json()["outcome"], "ok")
+        second = self.on(self.p).json()["outcome"]
+        self.assertIn(second, ("ok", "stale"))
+        self.assertEqual(Binding.objects.count(), 1)
+        self.assertEqual(AuditEntry.objects.filter(op="appliance_bind").count(), 1)
 
 
 class ConnectorsPageTests(Base):
     def test_the_sign_in_line_and_no_found_rows(self):
         for serial, name in zip(SERIALS, ("Home Washer Dryer", "BDL Left", "BDL Right")):
             self.register(serial, name)
-        connector_ops.connect(ApplianceProposal.objects.get(local_id=SERIALS[0]).pk, self.admin)
+        self.connect(ApplianceProposal.objects.get(local_id=SERIALS[0]))
         self.app.state = {"state": "ok", "email": "s\u2022\u2022\u2022@example.com", "_machines": True}
         html = self.client.get(reverse("appliances_connectors"), **LAN).content.decode()
         self.assertIn("Signed in as s\u2022\u2022\u2022@example.com", html)

@@ -308,7 +308,8 @@ def signed_request(install, method, path, payload=None, timeout=HOOK_TIMEOUT, id
     def accept(resp):
         try:
             check()
-        except Held:
+        except Held as exc:
+            exc.sent = True  # the answer is in: the request reached the app
             resp.close()
             raise
         return resp
@@ -432,7 +433,7 @@ def _dispatch(install, image, method, path, headers, body, timeout):
             install.app_id, image, method, path, headers, body, timeout)
     except supervisor.Conflict as exc:
         if exc.kind == "not_running":
-            raise requests.ConnectionError(f"{install.app_id} isn't running") from None
+            raise _NotRunning(f"{install.app_id} isn't running") from None
         raise Held(f"{install.app_id}: the supervisor runs another build than the one admitted") from None
     except supervisor.Unsupported as exc:
         log.warning("%s: not sent: %s", install.app_id, exc)
@@ -440,9 +441,13 @@ def _dispatch(install, image, method, path, headers, body, timeout):
     except supervisor.SupervisorError as exc:
         if exc.status == 502:
             raise requests.ConnectionError(f"{install.app_id} didn't answer") from None
-        raise RemoteError(f"{install.app_id}: the supervisor: {exc}") from None
+        err = RemoteError(f"{install.app_id}: the supervisor: {exc}")
+        err.sent = True  # a lost or bad reply from the supervisor: it may have forwarded the call
+        raise err from None
     if not _same_build(served, image):
-        raise Held(f"{install.app_id}: answered by another build than the one admitted")
+        exc = Held(f"{install.app_id}: answered by another build than the one admitted")
+        exc.sent = True  # a build answered it, so it was delivered
+        raise exc
     resp = requests.Response()
     resp.status_code = status
     resp._content = data

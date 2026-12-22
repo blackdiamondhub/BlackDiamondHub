@@ -12,7 +12,7 @@
     <div class="hst-head">
         <div>
             <h2>{{ label }}</h2>
-            {% if rows %}<p>Saved here, these override the server's environment.</p>{% endif %}
+            {% if subtitle %}<p>{{ subtitle }}</p>{% elif rows %}<p>Saved here, these override the server's environment.</p>{% endif %}
         </div>
         {% if rows %}<div class="act"><button type="submit" class="hst-btn" data-save>Save</button></div>{% endif %}
     </div>
