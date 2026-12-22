@@ -102,8 +102,12 @@ class AccountCardUiTest(SeleniumTestCase):
                                   ".some(e => !e.hidden && e.offsetParent !== null)"), timeout=10)
         self.assertGreater(time.monotonic() - started, 2.4)
         text = self.browser.find_element(By.ID, "account").text
-        self.assertIn("Checking the sign-in\u2026", text)
+        # The spinner has stopped; Code sent above the reload note (ux review U1).
+        self.assertIn("Code sent", text)
+        self.assertNotIn("Checking the sign-in", text)
+        self.assertFalse(self.js("return !!document.querySelector('#account .fa-spinner')"))
         self.assertIn("GE took the code.", text)
+        self.assertLess(text.index("Code sent"), text.index("GE took the code."))
         self.assertTrue(self.browser.find_element(By.CSS_SELECTOR, "#account [data-acct-reload]").is_displayed())
         self.assertEqual(len(self.app.taps()), 1)
 
@@ -121,3 +125,43 @@ class AccountCardUiTest(SeleniumTestCase):
         self.assertTrue(self.sign_in().is_enabled())  # the same code can be tried again by hand
         time.sleep(1)
         self.assertEqual(len(self.app.taps()), 1)  # no retry
+
+    def test_a_csrf_refusal_restores_the_card(self):
+        # Review R3: the hub's real JSON 403 from the CSRF check (no view ran, nothing was sent). The card
+        # comes back with the typed code, the button usable and a note above the buttons (U2).
+        self.js("document.querySelectorAll('input[name=csrfmiddlewaretoken]').forEach(e => { e.value = 'x'.repeat(64); })")
+        status = self.js("return fetch(document.getElementById('account').dataset.url, {method: 'POST',"
+                         " credentials: 'same-origin', headers: {'X-CSRFToken': 'x'.repeat(64), 'Accept': 'application/json'},"
+                         " body: new URLSearchParams({action: 'mfa_verify', challenge: 'c'})})"
+                         ".then(r => r.json().then(j => [r.status, j.error]))")
+        self.assertEqual(status, [403, "csrf"])  # what the card's own post gets
+        self.type_code("482913")
+        self.sign_in().click()
+        self.wait(lambda: "The hub refused that before anything was sent."
+                  in self.js("return document.getElementById('account').innerText"))  # the card is replaced
+        self.assertEqual(self.app.taps(), [])
+        self.assertEqual(self.js("return document.getElementById('sq-code').value"), "482913")
+        self.assertTrue(self.sign_in().is_enabled())
+        self.assertEqual(self.sign_in().text, "Sign in")
+        self.assertFalse(self.js("return !!document.querySelector('#account .fa-spinner')"))
+        self.assertTrue(self.js("const n = [...document.querySelectorAll('#account .hst-note')].pop();"
+                                " const b = document.querySelector('#account [data-acct=\"mfa_verify\"]');"
+                                " return !!(n.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);"))
+
+    def test_a_used_challenge_offers_refresh_which_keeps_the_code(self):
+        # Review R1: the card's challenge was used elsewhere; no live tap, Refresh reads a new one.
+        from django.utils import timezone
+
+        from .models import AccountChallenge
+
+        AccountChallenge.objects.update(consumed_at=timezone.now())
+        self.browser.get(self.live_server_url + URL)
+        wait_for_paint(self.browser)
+        self.type_code("482913")
+        self.assertFalse(self.sign_in().is_enabled())
+        self.app.state = {**CODE, "challenge": "c-code-2"}
+        self.browser.find_element(By.CSS_SELECTOR, "#account [data-acct-refresh]").click()
+        self.wait(lambda: self.js("return !document.getElementById('account').hasAttribute('data-locked')"))
+        self.assertEqual(self.js("return document.getElementById('sq-code').value"), "482913")
+        self.assertTrue(self.sign_in().is_enabled())
+        self.assertEqual(self.app.taps(), [])

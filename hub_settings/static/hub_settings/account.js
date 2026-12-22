@@ -24,6 +24,8 @@
         old.replaceWith(fresh);
         return fresh;
     }
+    // A card whose challenge can't be tapped any more offers only Refresh (review R1).
+    function locked() { var c = document.getElementById('account'); return !!(c && c.hasAttribute('data-locked')); }
     function apply(data, keep, settled) {
         swap('account', data.html);
         swap('machines', data.machines);
@@ -31,14 +33,49 @@
         if (input && keep && !input.readOnly) {
             input.value = keep;  // a kept code can be tapped again at once
             var sign = document.querySelector('#account [data-acct="mfa_verify"]');
-            if (sign && !sign.hasAttribute('data-until')) sign.disabled = !six(keep);
+            if (sign && !sign.hasAttribute('data-until')) sign.disabled = locked() || !six(keep);
         }
         tick();
         if (data.state === 'finishing' && !settled) poll(null, reveal);
     }
     // The reload note and button of a sign-in still finishing, once the polling window is over.
+    // The spinner stops and the card reads as Code sent again, above them (ux review U1).
     function reveal() {
         document.querySelectorAll('#account [data-after-poll]').forEach(function (el) { el.hidden = false; });
+        var row = document.querySelector('#account [data-after-head]');
+        if (!row) return;
+        var b = row.querySelector('.lbl b'), small = row.querySelector('.lbl small');
+        if (b) b.textContent = row.getAttribute('data-after-head');
+        if (small) small.textContent = row.getAttribute('data-after-text');
+    }
+    // The hub refused a tap before anything was sent (a CSRF failure: the session ended or the page is old;
+    // review R3): the card comes back as it was, with a note under the status text.
+    function refused(before, typed) {
+        var card = swap('account', before);
+        if (!card) return;
+        var input = document.getElementById('sq-code');
+        if (input && typed) { input.readOnly = false; input.value = typed; }
+        var note = document.createElement('div');
+        note.className = 'hst-note bad sq-res';
+        note.setAttribute('role', 'status');
+        note.innerHTML = '<i class="fas fa-circle-xmark" aria-hidden="true"></i>';
+        var span = document.createElement('span');
+        span.textContent = 'The hub refused that before anything was sent. Reload this page or sign in again.';
+        note.appendChild(span);
+        var state = card.querySelector('.sq-state'), ctl = state && state.querySelector('.ctl');
+        var after = state;
+        card.querySelectorAll('.hst-note').forEach(function (n) { if (!n.hidden) after = n; });
+        after.after(note);
+        if (ctl) {  // notes sit above the buttons (ux review U2)
+            var row = document.createElement('div');
+            row.className = 'hst-row sq-code sq-btnrow';
+            while (ctl.firstChild) row.appendChild(ctl.firstChild);
+            ctl.remove();
+            note.after(row);
+        }
+        var sign = card.querySelector('[data-acct="mfa_verify"]');
+        if (sign && !sign.hasAttribute('data-until')) sign.disabled = locked() || !six(typed);
+        tick();
     }
     function read(extra) {
         return fetch(location.pathname + '?account=1' + (extra || ''),
@@ -102,9 +139,11 @@
             fields.code = digits(typed);
             input.readOnly = true;
         }
+        var before = card.outerHTML;
         card.querySelectorAll('[data-acct]').forEach(function (b) { b.disabled = true; });
         busy(btn, action === 'mfa_verify' ? 'Signing in\u2026' : action === 'mfa_send' ? 'Sending\u2026' : 'Saving\u2026');
         post(card.getAttribute('data-url'), fields).then(function (data) {
+            if (!data || !data.html) { refused(before, typed); return; }  // a JSON 403 from the CSRF check
             if (data && data.state === 'finishing' && data.outcome !== 'stale') {
                 // GE took the code: the tapped button stays busy while the hub finishes, then the card.
                 poll(data, function (last) { apply(last, '', true); reveal(); });
@@ -129,7 +168,10 @@
         post(card.getAttribute('data-url'), {
             row: input.getAttribute('data-row'), on: on ? '1' : '0',
             gen: input.getAttribute('data-gen') || '', stamp: input.getAttribute('data-stamp') || '',
-        }).then(function (data) { apply(data); }).catch(function () {
+        }).then(function (data) {
+            if (!data || !data.machines) throw new Error('refused');  // a JSON 403: nothing changed
+            apply(data);
+        }).catch(function () {
             input.checked = !on;
             card.querySelectorAll('input[data-row]').forEach(function (x) { x.disabled = false; });
         });
@@ -149,9 +191,9 @@
                 var input = document.getElementById('sq-code');
                 if (b.getAttribute('data-acct') === 'mfa_verify') {
                     if (input) input.readOnly = false;
-                    b.disabled = !(input && six(input.value));
+                    b.disabled = locked() || !(input && six(input.value));
                 } else {
-                    b.disabled = false;
+                    b.disabled = locked();
                 }
             } else if (b.hasAttribute('data-count')) {
                 b.textContent = b.getAttribute('data-count') + ' ' + clockLeft(left);
@@ -162,12 +204,20 @@
     document.addEventListener('click', function (e) {
         var btn = e.target.closest('#account [data-acct]');
         if (btn) { e.preventDefault(); tap(btn); return; }
-        if (e.target.closest('#account [data-acct-reload]')) { e.preventDefault(); location.reload(); }
+        if (e.target.closest('#account [data-acct-reload]')) { e.preventDefault(); location.reload(); return; }
+        var fresh = e.target.closest('#account [data-acct-refresh]');
+        if (fresh) {
+            // A new account read brings a new challenge; what was typed stays (review R1).
+            e.preventDefault();
+            var input = document.getElementById('sq-code'), typed = input ? input.value : '';
+            fresh.disabled = true;
+            read().then(function (data) { apply(data, typed); }).catch(function () { location.reload(); });
+        }
     });
     document.addEventListener('input', function (e) {
         if (e.target.id !== 'sq-code') return;
         var sign = document.querySelector('#account [data-acct="mfa_verify"]');
-        if (sign && !sign.hasAttribute('data-until')) sign.disabled = !six(e.target.value);
+        if (sign && !sign.hasAttribute('data-until')) sign.disabled = locked() || !six(e.target.value);
     });
     document.addEventListener('keydown', function (e) {
         if (e.target.id !== 'sq-code' || e.key !== 'Enter') return;

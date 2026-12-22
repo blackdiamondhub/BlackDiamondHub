@@ -688,11 +688,14 @@ def _account_cards(request, spec, install, *, outcome=None, retry_at=None, tappe
     url, address = account.lan_url(spec.id)
     return {
         "account": account.card(state, label=_label(spec), app_id=spec.id, configured=all(k in have for k in keys),
-                                admin=admin, lan=account.lan_origin(request), outcome=outcome, tapped=tapped),
+                                admin=admin, lan=account.lan_origin(request), outcome=outcome, tapped=tapped,
+                                usable=account.challenge_usable(request, install, state)),
         "machines": account.machines_card(install, state, rev, admin=admin, outcome=m_outcome, failed=failed),
         "acct_url": reverse("hub_settings_app_account", args=[spec.id]),
         "mach_url": reverse("hub_settings_app_machines", args=[spec.id]),
         "lan_url": url, "lan_address": address,
+        # Breaks only after a "/" on a phone (ux review U4).
+        "lan_parts": [p + "/" for p in address.rstrip("/").split("/")] if address else [],
         # The page subtitle: what the connector does, from its catalog entry (ux review B1).
         "subtitle": app_description(spec.id),
     }

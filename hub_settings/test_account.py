@@ -63,6 +63,9 @@ class FakeApp:
             if st.pop("_machines", False):
                 st.update(machines=list(SERIALS), machines_cred_rev=payload["cred_rev"])
             return Reply(st)
+        if self.state.get("challenge") == payload.get("challenge"):
+            # As the connector: a tap that reached it leaves a new challenge for the next one (plan §1.7.2).
+            self.state = {**self.state, "challenge": payload["challenge"] + "+"}
         return Reply(self.result)
 
     def taps(self):
@@ -131,8 +134,9 @@ class Base(TestCase):
         s.save()
         self.enterContext(mock.patch("wallscreens.core.lease_allows", return_value=True))  # a live lease
 
-    def unconsumed(self):
-        return AccountChallenge.objects.filter(consumed_at__isnull=True).count()
+    def unconsumed(self, challenge=None):
+        rows = AccountChallenge.objects.filter(consumed_at__isnull=True)
+        return (rows.filter(challenge_hash=account._hash(challenge)) if challenge else rows).count()
 
     def register(self, serial, name):
         resp = self.client.post(f"/_broker/rpc/appliances.register",
@@ -242,7 +246,9 @@ class PageTests(Base):
         with mock.patch.dict("os.environ", {"HUB_LAN_URL": "http://192.168.1.179:8000"}):
             html = self.page(REMOTE_ADDR="203.0.113.9", HTTP_HOST="hub.example.org")
         self.assertIn("Codes can only be entered on the home network.", html)
-        self.assertIn("<b>192.168.1.179:8000/settings/app/smarthq/</b>", html)
+        # In bold, breaking only after a "/" (ux review U4).
+        self.assertIn("<b><span>192.168.1.179:8000/</span><wbr><span>settings/</span><wbr><span>app/</span><wbr>"
+                      "<span>smarthq/</span><wbr></b>", html)
         self.assertNotIn('data-acct="mfa_send"', html)
 
     def test_poll_answers_json_not_cached(self):
@@ -279,9 +285,10 @@ class TapTests(Base):
         self.assertTrue(before * 1000 < body["deadline"] <= (time.time() + 25) * 1000 + 1)
         # A double tap (or a replay) of the same rendered button does nothing, even after a redraw that shows
         # the same challenge again (review A4): the consumed row is never re-armed.
-        self.assertEqual(self.unconsumed(), 0)
+        self.assertEqual(self.unconsumed(c), 0)
+        self.app.state = {**self.app.state, "challenge": c}  # a connector still showing it
         self.page()
-        self.assertEqual(self.unconsumed(), 0)
+        self.assertEqual(self.unconsumed(c), 0)
         self.assertEqual(self.tap("mfa_send", c).json()["outcome"], "stale")
         self.assertEqual(len(self.app.taps()), 1)
         ops = list(AuditEntry.objects.filter(op__startswith="account.").order_by("pk").values_list("op", flat=True))
@@ -406,7 +413,8 @@ class TapTests(Base):
         # The app answered, so its hook ran: never "nothing was sent" (review A5).
         got = self.dispatch_fails("mfa_send", BadJson(None))
         self.assertEqual(got["outcome"], "no_answer")
-        self.assertIn("Code not sent: GE didn&#x27;t answer. Try again in a minute.", got["html"])
+        self.assertIn("GE didn't answer, so the hub can't tell if a code was sent.", unescape(got["html"]))
+        self.assertNotIn("not sent", unescape(got["html"]))
         self.assertEqual(json.loads(AuditEntry.objects.get(op="account.mfa_send.outcome").detail)["outcome"],
                          "no_answer")
 
@@ -461,7 +469,7 @@ class TapTests(Base):
     def test_a_lost_answer_redraws_as_no_answer_and_sends_nothing(self):
         # The browser lost the hub's answer to a tap (review A5): its redraw says GE didn't answer.
         resp = self.client.get(self.url + "?account=1&lost=mfa_send", **LAN)
-        self.assertIn("Code not sent: GE didn't answer. Try again in a minute.", unescape(resp.json()["html"]))
+        self.assertIn("GE didn't answer, so the hub can't tell if a code was sent.", unescape(resp.json()["html"]))
         self.assertEqual(self.app.taps(), [])
         resp = self.client.get(self.url + "?account=1&lost=bogus", **LAN)
         self.assertNotIn("GE didn't answer", unescape(resp.json()["html"]))
@@ -484,6 +492,114 @@ class TapTests(Base):
         html = unescape(self.tap("mfa_send", "c-send-9").json()["html"])
         self.assertIn("GE has paused sign-ins", html)
         self.assertNotIn("didn't work twice", html)
+
+
+class RedrawTests(Base):
+    """Review R1: a card never offers a tap the hub would refuse; Refresh gets a new challenge instead."""
+
+    def card(self, html):
+        return unescape(html).split('id="account"', 1)[1].split('id="machines"', 1)[0]
+
+    def test_a_used_challenge_redraws_as_refresh(self):
+        self.page()
+        self.tap("mfa_send", "c-send-1")
+        self.app.state = {**self.app.state, "challenge": "c-send-1"}  # as if the tap never reached the app
+        card = self.card(self.page())
+        self.assertIn("data-locked", card)
+        self.assertNotIn('data-acct="mfa_send"', card)
+        self.assertIn("data-acct-refresh", card)
+        self.assertIn(account.USED, card)
+        self.assertEqual(self.unconsumed("c-send-1"), 0)  # never re-armed
+        # Refresh is a new read; the app's new challenge brings the button back.
+        self.app.state = {**self.app.state, "challenge": "c-send-new"}
+        card = self.card(self.client.get(self.url + "?account=1", **LAN).json()["html"])
+        self.assertNotIn("data-locked", card)
+        self.assertRegex(card, r'data-acct="mfa_send" data-ready="Send code"\s*>Send code<')
+        self.assertEqual(self.tap("mfa_send", "c-send-new").json()["outcome"], "sent")
+
+    def test_another_sessions_challenge_redraws_as_refresh(self):
+        self.page()
+        other = self.client_class()
+        other.force_login(self.admin)
+        card = self.card(other.get(self.url, **LAN).content.decode())
+        self.assertIn("data-acct-refresh", card)
+        self.assertNotIn('data-acct="mfa_send"', card)
+        self.assertEqual(self.tap("mfa_send", "c-send-1").json()["outcome"], "sent")  # still the first session's
+
+    def test_an_expired_code_challenge_locks_the_code_row(self):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        self.app.state = {"state": "needs_mfa", "mfa_stage": "code", "challenge": "c-code-1", "purpose": "mfa",
+                          "resend_at": time.time() + 40}
+        self.page()
+        AccountChallenge.objects.update(expires_at=timezone.now() - timedelta(seconds=1))
+        card = self.card(self.page())
+        self.assertIn("data-locked", card)
+        self.assertIn("data-acct-refresh", card)
+        self.assertRegex(card, r'data-acct="mfa_verify"[^>]*disabled>Sign in<')
+        self.assertRegex(card, r'data-acct="mfa_send"[^>]*disabled>Send a new code<')
+        self.assertNotIn("data-until", card)  # nothing comes back by itself
+        self.assertEqual(self.tap("mfa_verify", "c-code-1", code=CODE).json()["outcome"], "stale")
+        self.assertEqual(self.app.taps(), [])
+
+    def test_no_answer_names_the_tapped_button_and_keeps_it(self):
+        # Review R2: a tap that may have reached GE never reads "not sent"; the button the note names is live.
+        import requests
+
+        consent = "GE didn't answer, so the hub can't tell if that went through. Reload this page in a minute; " \
+                  "if this card is still here, tap {} again."
+        cases = [({"state": "needs_mfa", "mfa_stage": "send", "purpose": "mfa"}, "mfa_send", None,
+                  "GE didn't answer, so the hub can't tell if a code was sent.",
+                  r'data-acct="mfa_send" data-ready="Send code"\s*>Send code<'),
+                 ({"state": "needs_mfa", "mfa_stage": "code", "purpose": "mfa"}, "mfa_verify", CODE,
+                  "Not signed in yet: GE didn't answer. Wait a minute, then tap Sign in again with the same code.",
+                  r'data-acct="mfa_verify"'),
+                 ({"state": "needs_terms", "purpose": "terms"}, "accept", None, consent.format("Accept"),
+                  r'data-acct="accept" data-ready="Accept"\s*>Accept<'),
+                 ({"state": "needs_consent", "purpose": "consent"}, "accept", None, consent.format("Allow"),
+                  r'data-acct="accept" data-ready="Allow"\s*>Allow<')]
+        real = self.app.__call__
+
+        def slow(install, method, path, payload, **kw):
+            got = real(install, method, path, payload, **kw)  # it reached the app, which moved on
+            if payload["hook"] == "account_accept":
+                raise requests.Timeout("slow")
+            return got
+
+        with mock.patch.object(remote, "signed_request", slow):
+            for i, (state, action, code, line, live) in enumerate(cases):
+                with self.subTest(action=action, state=state["state"]):
+                    self.app.state = {**state, "challenge": f"c-na-{i}"}
+                    self.page()
+                    got = self.tap(action, f"c-na-{i}", code=code).json()
+                    html = unescape(got["html"])
+                    self.assertEqual(got["outcome"], "no_answer")
+                    self.assertIn(line, html)
+                    self.assertNotIn("not sent", html)
+                    self.assertNotIn("data-locked", html)
+                    self.assertRegex(html, live)
+        self.assertEqual(len(self.app.taps()), 4)  # never retried
+
+    def test_a_resend_told_too_soon_waits_for_its_retry_at(self):
+        # Review R4: the card's resend_at is already past when the resend is answered too_soon: the resend
+        # waits for the tap's retry_at. A long wait names the time instead of counting down.
+        self.app.state = {"state": "needs_mfa", "mfa_stage": "code", "challenge": "c-code-1", "purpose": "mfa",
+                          "resend_at": time.time() - 30}
+        self.page()
+        later = float(int(time.time()) + 420)
+        self.app.result = {"outcome": "too_soon", "retry_at": later}
+        html = unescape(self.tap("mfa_send", "c-code-1").json()["html"])
+        self.assertRegex(html, rf'data-acct="mfa_send"[^>]*data-until="{int(later)}" data-count="Send a new code in" '
+                               r'disabled>Send a new code<')
+        self.assertIn("You can send another code at", html)
+        far = float(int(time.time()) + 6 * 3600)
+        self.app.result = {"outcome": "daily_limit", "retry_at": far}
+        html = unescape(self.tap("mfa_send", "c-code-1+").json()["html"])
+        self.assertRegex(html, rf'data-acct="mfa_send"[^>]*data-until="{int(far)}" disabled>Send a new code at ')
+        self.assertIn("at most 3 times a day", html)
+        self.assertEqual(len(self.app.taps()), 2)
 
 
 def requests_timeout():
@@ -705,6 +821,27 @@ class MachinesTests(Base):
         self.assertEqual(self.on().json()["outcome"], "ok")
         second = self.on(self.p).json()["outcome"]
         self.assertIn(second, ("ok", "stale"))
+        self.assertEqual(Binding.objects.count(), 1)
+        self.assertEqual(AuditEntry.objects.filter(op="appliance_bind").count(), 1)
+
+    def test_a_bind_that_commits_between_the_proposal_reads_audits_once(self):
+        # Review R5: the second On has read the proposal (outside the locks) when the first On binds and
+        # commits; the second then takes the locks, finds it consumed and returns the appliance. One audit.
+        from broker import leases
+
+        real, ran = leases.held, []
+
+        def held(app_id, kind):
+            if not ran:
+                ran.append(kind)
+                with mock.patch.object(leases, "held", real):
+                    self.assertEqual(self.on().json()["outcome"], "ok")  # the first On, start to finish
+                self.assertEqual(AuditEntry.objects.filter(op="appliance_bind").count(), 1)
+            return real(app_id, kind)
+
+        with mock.patch.object(leases, "held", held):
+            second = self.on().json()["outcome"]
+        self.assertEqual((ran, second), (["add"], "ok"))
         self.assertEqual(Binding.objects.count(), 1)
         self.assertEqual(AuditEntry.objects.filter(op="appliance_bind").count(), 1)
 

@@ -1,0 +1,3 @@
+{# The account card's one state button (_account_card.html): a tap, or Refresh when the card's challenge can't be tapped (review R1). #}
+{% if a.button.refresh %}<button type="button" class="hst-btn ghost wrap" data-acct-refresh>{{ a.button.label }}</button>{% else %}<button type="button" class="hst-btn wrap" data-acct="{{ a.button.action }}" data-ready="{{ a.button.ready }}"
+        {% if a.button.until %}data-until="{{ a.button.until|floatformat:'0' }}" {% endif %}{% if a.button.until or a.button.disabled %}disabled{% endif %}>{{ a.button.label }}</button>{% endif %}

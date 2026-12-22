@@ -180,6 +180,21 @@ def read_state(request, install):
     return state, rev
 
 
+def challenge_usable(request, install, state):
+    """Whether this request can still tap ``state``'s challenge (review R1): its row is unconsumed, unexpired
+    and bound to this user and session. A redraw never re-arms a row, so a card whose challenge fails this
+    offers Refresh (a new ``account`` read, which brings a new challenge) instead of a tap that would be
+    ``stale``."""
+    from .models import AccountChallenge
+
+    if state is None or not state.challenge or install is None:
+        return True
+    return AccountChallenge.objects.filter(
+        challenge_hash=_hash(state.challenge), app_id=install.app_id, install_pk=install.pk,
+        user_id=request.user.pk, session_hash=_session_hash(request), consumed_at__isnull=True,
+        expires_at__gt=timezone.now()).exists()
+
+
 def machines(state, rev):
     """The serials the account lists now, or None when unknown: no state, a state other than ``ok``, or a
     list for another credential revision (plan §0.5.10 item 2). ``()`` is a real, empty list."""
@@ -303,9 +318,20 @@ OUTCOME_NOTES = {
     "stale": ("info", "This changed in the meantime. Here's where it is now."),
     "rejected": ("bad", "GE didn't take that. Try again in a minute."),
     "bad_format": ("info", "Enter only the 6 digits from the email."),
-    "no_answer": ("bad", "Code not sent: GE didn't answer. Try again in a minute."),
     "send_failed": ("bad", "Code not sent: GE didn't answer. Try again in a minute."),
 }
+#: ``no_answer`` (the tap may have reached GE, review A5/R2) per tapped action; never "not sent". The Send
+#: code line is a placeholder: a code from that send can still be used (plan §1.8.1 step 7), so ux.md v5.5's
+#: "it won't work here" line isn't shipped.
+NO_ANSWER_NOTES = {
+    "mfa_send": ("bad", "GE didn't answer, so the hub can't tell if a code was sent."),
+    "mfa_verify": ("bad", "Not signed in yet: GE didn't answer. Wait a minute, then tap Sign in again with the "
+                          "same code."),
+    "accept": ("bad", "GE didn't answer, so the hub can't tell if that went through. Reload this page in a "
+                      "minute; if this card is still here, tap {button} again."),
+}
+#: A challenge this request can no longer tap (review R1).
+USED = "This step was already used or opened on another screen. Tap Refresh to get a new one."
 #: ``error`` (the hub knows nothing was sent, review A5) per tapped action; anything that may have gone out
 #: is ``no_answer`` and keeps its note above.
 ERROR_NOTES_BY_ACTION = {
@@ -319,7 +345,7 @@ ERROR_NOTES = {
     "expired": ("bad", "That code has expired. Send a new one."),
     "too_many": ("bad", "That code didn't work twice. Send a new one."),
     "send_failed": OUTCOME_NOTES["send_failed"],
-    "no_answer": OUTCOME_NOTES["no_answer"],
+    "no_answer": NO_ANSWER_NOTES["mfa_send"],
 }
 ICONS = {"info": "fa-circle-info", "bad": "fa-circle-xmark", "warn": "fa-hourglass-half"}
 
@@ -360,7 +386,8 @@ def _terms_link(url):
     return u.scheme == "https" and bool(u.hostname) and "@" not in u.netloc and not u.query and not u.fragment
 
 
-def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome=None, tapped=None, now=None):
+def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome=None, tapped=None, now=None,
+         usable=True):
     """What the account card shows for ``state`` (None: the app couldn't be asked) as plain values for
     ``hub_settings/_account_card.html``: icon, tone, heading, text, at most one button (with the time it
     re-enables), the code row, a reload button, notes and the challenge its buttons send. ``tapped``: the
@@ -405,6 +432,8 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
         # are drawn hidden and shown when that window ends (review A9, B15).
         c.update(icon="fa-envelope", head="Checking the sign-in\u2026", text="This takes a few seconds.", spin=True,
                  reload=True)
+        # When the window ends the spinner stops and the card reads as Code sent again (ux review U1).
+        c["after"] = {"head": "Code sent", "text": SENT}
         c["notes"].append({**_note("warn", "GE took the code. The hub is still finishing the sign-in; reload this "
                                            "page in a minute to check."), "after_poll": True})
     elif s in ("needs_terms", "needs_consent"):
@@ -442,7 +471,19 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
                                        "the code again."))
     elif s == "needs_mfa" and state.mfa_stage == "code" and err not in ("expired", "too_many"):
         c.update(icon="fa-envelope", head="Code sent", text=SENT)
-        c["code"] = {"resend_at": state.resend_at if state.resend_at and state.resend_at > now else None,
+        resend = state.resend_at if state.resend_at and state.resend_at > now else None
+        if wait and err in ("too_soon", "daily_limit"):
+            # The tap's own wait governs the resend it answered, over a resend_at read before it (review R4).
+            resend = max(resend or 0, wait)
+            c["notes"].append(_note("warn", (
+                f"The hub signed in to SmartHQ a few minutes ago. You can send another code at {clock(wait)}."
+                if err == "too_soon" else
+                "The hub signs in to SmartHQ at most 3 times a day so GE doesn't block it. You can send a code "
+                f"again at {when(wait)}.")))
+        # A short wait counts down; a long one names the time.
+        long = bool(resend and resend - now > 600)
+        c["code"] = {"resend_at": resend, "count": not long,
+                     "resend_label": f"Send a new code at {clock(resend)}" if long else "Send a new code",
                      "until": wait if err == "busy" else None,
                      "sign": f"Sign in at {clock(wait)}" if wait and err == "busy" else "Sign in"}
         if err == "busy" and wait:
@@ -472,8 +513,15 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
         elif err in ERROR_NOTES:
             c["notes"].append(_note(*ERROR_NOTES[err]))
         button("Send code again" if again else "Send code", "mfa_send")
-    pick = (ERROR_NOTES_BY_ACTION.get(tapped, ERROR_NOTES_BY_ACTION["accept"]) if outcome == "error"
-            else OUTCOME_NOTES.get(outcome))
+    if outcome == "error":
+        pick = ERROR_NOTES_BY_ACTION.get(tapped, ERROR_NOTES_BY_ACTION["accept"])
+    elif outcome == "no_answer":
+        tone, text = NO_ANSWER_NOTES.get(tapped, NO_ANSWER_NOTES["accept"])
+        pick = (tone, text.replace("{button}", "Allow" if s == "needs_consent" else "Accept"))
+        # The state's own GE-didn't-answer line would repeat this one in other words.
+        c["notes"] = [x for x in c["notes"] if x["text"] != _note(*ERROR_NOTES["no_answer"])["text"]]
+    else:
+        pick = OUTCOME_NOTES.get(outcome)
     if pick:
         n = _note(*pick)
         if all(x["text"] != n["text"] for x in c["notes"]):
@@ -483,6 +531,16 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
         c.update(button=None, code=None, text="Sign-in needs a code from GE.", lan_off=True)
         if c["head"] == "Code sent":
             c.update(icon="fa-user", head="Not signed in")
+    elif not usable and c["challenge"] and (c["button"] or c["code"]):
+        # Its challenge was used, ran out or belongs to another screen (review R1): no tap the hub would refuse.
+        # Refresh reads the account again, which brings a new challenge; the old row is never re-armed.
+        c["notes"].append(_note("info", USED))
+        c["button"] = {"label": "Refresh", "action": "", "primary": False, "until": None, "ready": "Refresh",
+                       "refresh": True}
+        if c["code"]:
+            c["code"].update(locked=True, until=None, resend_at=None, count=False, resend_label="Send a new code",
+                             sign="Sign in")
+        c["locked"] = True
     return c
 
 

@@ -16,7 +16,9 @@
     .sq-state .ctl { align-self: center; }
     .hst-card > .hst-note.sq-res { margin: 0 22px 16px; display: flex; gap: 10px; align-items: baseline; }
     .sq-lan { color: inherit; }
-    .hst-note.sq-res > span { min-width: 0; overflow-wrap: anywhere; }  /* the hub's address breaks on a phone */
+    .hst-note.sq-res > span { min-width: 0; overflow-wrap: break-word; }
+    .sq-lan b > span { white-space: nowrap; }  /* the hub's address breaks only after a "/" (ux review U4) */
+    .sq-btnrow .hst-btn { height: auto; }
     .sq-code { align-items: flex-end; padding-top: 4px; }
     .sq-code .fld { display: flex; flex-direction: column; gap: 6px; }
     .sq-code label { font-size: 14px; color: var(--mut); }
