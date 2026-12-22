@@ -1,0 +1,485 @@
+"""A connector's cloud sign-in on its Settings page (#592, plan §1.4, §1.7, §1.8).
+
+The hub owns the credential revision (``cred_rev``), the single-use challenges behind every button on
+the account card, and the tap that sends one of them to the app's ``account_accept`` hook. Nothing here
+logs, stores or audits a one-time code.
+"""
+import hashlib
+import ipaddress
+import json
+import logging
+import os
+import time
+from datetime import timedelta
+from urllib.parse import urlsplit
+
+from django.utils import timezone
+from django.views.decorators.debug import sensitive_variables
+
+log = logging.getLogger(__name__)
+
+#: A rendered account-card button can be tapped for this long (plan §1.7.1).
+CHALLENGE_TTL = timedelta(minutes=10)
+#: Per action: (signed deadline, read timeout) in seconds (plan §1.8.2). Send code may run a password
+#: sign-in, the chooser and two sends; still inside the runtime's 30 s nonce window.
+TAP_TIMING = {"accept": (12, 15), "mfa_verify": (12, 15), "mfa_send": (25, 30)}
+#: Reading the card's state.
+READ_TIMEOUT = 8
+#: Which challenge purpose and stage each action may consume (plan §1.8.2).
+FITS = {"accept": {("terms", ""), ("consent", "")}, "mfa_send": {("mfa", "send"), ("mfa", "code")},
+        "mfa_verify": {("mfa", "code")}}
+#: Headers a request that came through the public tunnel (Cloudflare) or any proxy carries.
+PROXY_HEADERS = ("HTTP_CF_CONNECTING_IP", "HTTP_CF_RAY", "HTTP_CF_VISITOR", "HTTP_X_FORWARDED_FOR",
+                 "HTTP_FORWARDED")
+_LAN_NETS = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
+
+
+def account_keys(install):
+    """The setting keys ``install``'s ``cred_rev`` covers: ``()`` unless its manifest declares the
+    ``account`` hook with a valid ``account_settings`` list."""
+    from broker.remote import _account_settings
+
+    manifest = getattr(install, "manifest", None)
+    if not isinstance(manifest, dict) or "account" not in (manifest.get("hooks") or ()):
+        return ()
+    return _account_settings(manifest)
+
+
+def cred_rev(app_id, keys):
+    """SHA-256 over ``keys`` in order: a secret's ``(name, key_id, nonce)`` (every save writes a fresh
+    nonce, so every save is a new revision), a plain setting's ``(key, value, updated_at)``, else
+    ``default``. ``""`` for an app with no account keys. Values never leave this function."""
+    from .models import AppSecret, AppSetting
+
+    if not keys:
+        return ""
+    secrets = {r.name: r for r in AppSecret.objects.filter(app_id=app_id, name__in=keys)}
+    plain = {r.key: r for r in AppSetting.objects.filter(app_id=app_id, key__in=keys)}
+    parts = []
+    for key in keys:
+        if key in secrets:
+            row = secrets[key]
+            parts.append([key, "secret", row.key_id, bytes(row.nonce).hex()])
+        elif key in plain:
+            row = plain[key]
+            parts.append([key, "setting", json.dumps(row.value, sort_keys=True), row.updated_at.isoformat()])
+        else:
+            parts.append([key, "default"])
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+
+
+def install_cred_rev(install):
+    return cred_rev(install.app_id, account_keys(install))
+
+
+def account_admin(request):
+    """Who may see the account card's controls and tap them: an active staff user, not on a wall screen
+    (its session carries ``wallscreens.core.SESSION_DEVICE``), plan §1.7.1."""
+    from hub.guest_access import is_admin
+    from wallscreens.core import SESSION_DEVICE
+
+    session = getattr(request, "session", None)
+    return is_admin(getattr(request, "user", None)) and not (session is not None and session.get(SESSION_DEVICE))
+
+
+def _lan_ip(text):
+    try:
+        ip = ipaddress.ip_address((text or "").strip("[]"))
+    except ValueError:
+        return False
+    return any(ip in net for net in _LAN_NETS if net.version == ip.version)
+
+
+def _public_host():
+    """The hub's public name: HOST's host when HOST is https (the tunnel), else ""."""
+    u = urlsplit((os.getenv("HOST") or "").split(",")[0].strip())
+    return (u.hostname or "") if u.scheme == "https" else ""
+
+
+def lan_origin(request):
+    """Whether ``request`` came from the site's home network (plan §1.8.8): a private (RFC 1918 / ULA)
+    peer, a LAN name for the hub (a private IP, or an ALLOWED_HOSTS name that isn't the public one) and
+    no proxy or tunnel header. A code is entered only from here."""
+    from django.conf import settings
+
+    meta = request.META
+    if not _lan_ip(meta.get("REMOTE_ADDR", "")) or any(meta.get(h) for h in PROXY_HEADERS):
+        return False
+    host = urlsplit("//" + request.get_host()).hostname or ""
+    if _lan_ip(host):
+        return True
+    names = {h.lower() for h in settings.ALLOWED_HOSTS if h and h != "*" and not h.startswith(".")}
+    return host.lower() in names and host.lower() != _public_host().lower()
+
+
+def lan_url(app_id):
+    """``(url, address)`` of ``app_id``'s settings page on the home network, or ``("", "")``: the base is
+    ``HUB_LAN_URL``, else HOST when it is http on a private IP (plan §1.8.4). Shown only on that page."""
+    base = (os.getenv("HUB_LAN_URL") or "").strip().rstrip("/")
+    if not base:
+        u = urlsplit((os.getenv("HOST") or "").split(",")[0].strip())
+        if u.scheme == "http" and _lan_ip(u.hostname or ""):
+            base = f"http://{u.netloc}"
+    if not base:
+        return "", ""
+    url = f"{base}/settings/app/{app_id}/"
+    return url, url.split("://", 1)[-1]
+
+
+def _hash(challenge):
+    return hashlib.sha256(challenge.encode()).hexdigest()
+
+
+def _session_hash(request):
+    from broker.visitor import vid
+
+    session = getattr(request, "session", None)
+    return vid(getattr(session, "session_key", "") or "")
+
+
+def read_state(request, install):
+    """The app's ``account`` hook for this admin: ``(AccountState or None, cred_rev)``. None when the app
+    can't be asked (stopped, held, not answering, a bad answer). A challenge in the answer is stored (its
+    hash) for this user and session, so the button it backs can be tapped once within
+    :data:`CHALLENGE_TTL`, never on a wall screen. Expired challenges are swept here. Staff only."""
+    import requests
+    from bdh_sdk import appliances as ap
+
+    from appliances import bindings
+    from broker import remote, visitor
+
+    from .models import AccountChallenge
+
+    AccountChallenge.objects.filter(expires_at__lte=timezone.now()).delete()
+    rev = install_cred_rev(install) if install is not None else ""
+    from hub.guest_access import is_admin
+
+    if install is None or not install.enabled or not is_admin(getattr(request, "user", None)):
+        return None, rev
+    image = bindings.admitted_now(install)
+    if image is None:
+        return None, rev
+    try:
+        resp = remote.signed_request(install, "POST", "/_bdh/hook", {"hook": "account", "cred_rev": rev},
+                                     timeout=READ_TIMEOUT, identity=visitor.for_request(request), wake=False,
+                                     image=image or None)
+        if resp.status_code != 200:
+            return None, rev
+        state = ap.AccountState.from_dict(resp.json()["result"])
+    except (remote.RemoteError, requests.RequestException, ValueError, KeyError, TypeError) as exc:
+        log.info("%s: account not read: %s", install.app_id, type(exc).__name__)
+        return None, rev
+    if state.challenge and account_admin(request):  # a wall screen sees the state but gets nothing to tap
+        AccountChallenge.objects.update_or_create(challenge_hash=_hash(state.challenge), defaults=dict(
+            app_id=install.app_id, install_pk=install.pk, image_digest=image or "", purpose=state.purpose,
+            stage=state.mfa_stage if state.purpose == "mfa" else "", user_id=request.user.pk,
+            session_hash=_session_hash(request), cred_rev=rev, expires_at=timezone.now() + CHALLENGE_TTL))
+    return state, rev
+
+
+def machines(state, rev):
+    """The serials the account lists now, or None when unknown (no state, or a list for another
+    credential revision): plan §0.5.10 item 2."""
+    if state is None or not state.machines or state.machines_cred_rev != rev:
+        return None
+    return tuple(state.machines)
+
+
+@sensitive_variables()
+def tap(request, install, challenge, action, code=None):
+    """One account-card tap (plan §1.7.1, §1.8.2): ``{"outcome": ..., ["retry_at": ...]}``.
+
+    Off the home network a code action is ``not_lan`` and a malformed code ``bad_format``, both before the
+    challenge is touched. The challenge must fit the action, else ``stale`` (kept). It is consumed with one
+    ``DELETE`` matching every field, in the transaction that writes the attempt's audit entry. Then, under
+    the install row lock, the install must still be enabled and run the image and credential revision the
+    challenge was rendered for, and one signed, image-pinned ``account_accept`` goes out with a deadline.
+    No retry. The code goes into that body only."""
+    import requests
+    from bdh_sdk import appliances as ap
+    from django.db import transaction
+
+    from appliances import bindings
+    from broker import remote, visitor
+    from broker.models import AppInstall, AuditEntry
+
+    from .models import AccountChallenge
+
+    if action not in TAP_TIMING or not isinstance(challenge, str) or not challenge:
+        return {"outcome": "stale"}
+    if action in ("mfa_send", "mfa_verify") and not lan_origin(request):
+        return {"outcome": "not_lan"}
+    if action == "mfa_verify":
+        try:
+            code = ap.normalize_code(code or "")
+        except ValueError:
+            return {"outcome": "bad_format"}
+    else:
+        code = None
+    match = dict(challenge_hash=_hash(challenge), app_id=install.app_id, install_pk=install.pk,
+                 user_id=request.user.pk, session_hash=_session_hash(request))
+    row = AccountChallenge.objects.filter(expires_at__gt=timezone.now(), **match).first()
+    if row is None or (row.purpose, row.stage) not in FITS[action]:
+        return {"outcome": "stale"}
+    who = {"uid": request.user.pk, "username": request.user.get_username(), "install": install.pk,
+           "image": row.image_digest, "purpose": row.purpose}
+    with transaction.atomic():
+        if not AccountChallenge.objects.filter(pk=row.pk, expires_at__gt=timezone.now(), purpose=row.purpose,
+                                               stage=row.stage, cred_rev=row.cred_rev, **match).delete()[0]:
+            return {"outcome": "stale"}
+        AuditEntry.record(install.app_id, f"account.{action}.attempt", True, json.dumps(who, sort_keys=True))
+    deadline_s, timeout = TAP_TIMING[action]
+    result = {"outcome": "stale"}
+    with transaction.atomic():
+        locked = AppInstall.objects.select_for_update().filter(pk=install.pk, app_id=install.app_id).first()
+        digest = row.image_digest
+        if (locked is not None and locked.enabled and bindings.admitted_now(locked) == digest
+                and install_cred_rev(locked) == row.cred_rev):
+            body = {"hook": "account_accept", "challenge": challenge, "cred_rev": row.cred_rev, "action": action,
+                    "deadline": int((time.time() + deadline_s) * 1000)}
+            if code is not None:
+                body["code"] = code
+            try:
+                resp = remote.signed_request(
+                    locked, "POST", "/_bdh/hook", body, timeout=timeout, identity=visitor.for_request(request),
+                    wake=False, image=digest or None, guard=lambda: bindings.admitted_now(locked) == digest)
+                answer = resp.json() if resp.status_code == 200 else None
+                result = ap.AccountResult.from_dict(answer["result"]).to_dict() if answer else {"outcome": "error"}
+            except (remote.RemoteError, requests.RequestException, ValueError, KeyError, TypeError) as exc:
+                log.warning("account.%s dispatch failed: %s", action, type(exc).__name__)
+                result = {"outcome": "error"}
+            del body
+    code = None
+    AuditEntry.record(install.app_id, f"account.{action}.outcome", result["outcome"] not in ("error", "stale"),
+                      json.dumps({**who, "outcome": result["outcome"]}, sort_keys=True))
+    return result
+
+
+# -- the account card (ux.md v5.3 §3) ----------------------------------------------------------------------
+
+READY = ("Tap Send code and GE emails a 6-digit code to the account's address. It usually arrives in about "
+         "30 seconds.")
+SENT = ("GE emailed a 6-digit code to the account's address. It usually arrives in about 30 seconds; check spam "
+        "too.")
+#: Notes for a tap's own outcome, over the state the card shows after it.
+OUTCOME_NOTES = {
+    "stale": ("info", "This changed in the meantime. Here's where it is now."),
+    "rejected": ("bad", "GE didn't take that. Try again in a minute."),
+    "bad_format": ("info", "Enter only the 6 digits from the email."),
+    "error": ("info", "That didn't go through, and nothing was sent. Try again."),
+    "no_answer": ("bad", "Code not sent: GE didn't answer. Try again in a minute."),
+    "send_failed": ("bad", "Code not sent: GE didn't answer. Try again in a minute."),
+}
+#: The state's own result line (``last_error``).
+ERROR_NOTES = {
+    "wrong_code": ("bad", "That code didn't work. One more try: check it's the newest code from GE."),
+    "expired": ("bad", "That code has expired. Send a new one."),
+    "too_many": ("bad", "That code didn't work twice. Send a new one."),
+    "send_failed": OUTCOME_NOTES["send_failed"],
+    "no_answer": OUTCOME_NOTES["no_answer"],
+}
+ICONS = {"info": "fa-circle-info", "bad": "fa-circle-xmark", "warn": "fa-hourglass-half"}
+
+
+def clock(ts):
+    """``4:05 PM PST`` in the hub's time zone."""
+    from datetime import datetime, timezone as tz
+
+    from django.utils import dateformat
+
+    return dateformat.format(timezone.localtime(datetime.fromtimestamp(ts, tz.utc)), "g:i A T")
+
+
+def when(ts):
+    """``{clock}``, or ``tomorrow at {clock}`` when it falls after midnight (ux.md §8.17)."""
+    from datetime import datetime, timezone as tz
+
+    day = timezone.localtime(datetime.fromtimestamp(ts, tz.utc)).date()
+    return clock(ts) if day <= timezone.localdate() else f"tomorrow at {clock(ts)}"
+
+
+def _note(tone, text):
+    return {"tone": tone, "icon": ICONS.get(tone, "fa-circle-info"), "text": text}
+
+
+def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome=None, now=None):
+    """What the account card shows for ``state`` (None: the app couldn't be asked) as plain values for
+    ``hub_settings/_account_card.html``: icon, tone, heading, text, at most one button (with the time it
+    re-enables), the code row, a reload button, notes and the challenge its buttons send."""
+    from django.urls import reverse
+
+    now = time.time() if now is None else now
+    c = {"icon": "fa-user", "tone": "", "head": "Not signed in", "text": READY, "button": None, "code": None,
+         "link": None, "reload": False, "notes": [], "challenge": "", "state": "", "lan_off": False}
+    if state is None:
+        c.update(head="Can't check the sign-in", text=f"The {label} app isn't running.",
+                 link={"label": "Start it in Apps", "url": reverse("hub_settings_app_manage", args=[app_id])})
+        return c
+    c["state"], c["challenge"] = state.state, state.challenge
+    wait = max((t for t in (state.hold_until, state.retry_at) if t and t > now), default=None)
+    err = state.last_error
+
+    def button(text, action, primary=True):
+        b = {"label": text, "action": action, "primary": primary, "until": None, "ready": text}
+        if wait:
+            b.update(until=wait, label=f"{text} at {clock(wait)}")
+        c["button"] = b
+
+    s = state.state
+    if not configured:
+        c["text"] = "Enter the SmartHQ email and password above and tap Save. Then send the code here."
+        c["button"] = {"label": "Send code", "action": "", "primary": True, "until": None, "ready": "Send code",
+                       "disabled": True}
+        return c
+    if s == "ok":
+        c.update(icon="fa-check", tone="ok", head=f"Signed in as {state.email}".strip(),
+                 text="The hub stays signed in. Changing the email or password above signs it out.")
+    elif s == "finishing":
+        c.update(icon="fa-envelope", head="Code sent", text=SENT, reload=True)
+        c["notes"].append(_note("warn", "GE took the code. The hub is still finishing the sign-in; reload this "
+                                        "page in a minute to check."))
+    elif s in ("needs_terms", "needs_consent"):
+        terms = s == "needs_terms"
+        who = state.email or "the account"
+        c.update(icon="fa-file-signature", tone="warn",
+                 head="GE needs you to accept its terms" if terms else "GE needs you to allow the hub",
+                 text=(f"GE won't share your machines with the hub until {who} accepts GE's updated terms. "
+                       "Accepting here is the same as tapping Accept in the SmartHQ app.") if terms else
+                 (f"GE won't share your machines with the hub until {who} allows it to use the SmartHQ account. "
+                  "Allowing here is the same as tapping Allow in the SmartHQ app."))
+        button("Accept" if terms else "Allow", "accept")
+    elif s == "refused":
+        c.update(icon="fa-lock", head="SmartHQ is refusing sign-ins",
+                 text=f"The hub tries again by itself at {clock(state.retry_at)}." if state.retry_at else
+                 "The hub tries again by itself later.")
+    elif s == "starting":
+        c.update(head="Checking the sign-in", text="The hub is checking its SmartHQ sign-in. Reload this page in "
+                                                   "a minute.", reload=True)
+    elif s == "mfa_locked":
+        until = state.hold_until or wait
+        c.update(icon="fa-lock", head="GE has paused sign-ins",
+                 text="GE stopped accepting codes for this account for now."
+                 + (f" You can send a new code at {clock(until)}." if until else ""))
+        button("Send code", "mfa_send")
+    elif s == "mfa_unsupported":
+        c.update(icon="fa-triangle-exclamation", tone="warn", head="Can't sign in from the hub",
+                 text="SmartHQ asked for a sign-in step the hub doesn't know. Sign in once in the SmartHQ app on "
+                      "your phone, then tap Send code again.")
+        button("Send code", "mfa_send")
+    elif s == "bad_credentials":
+        button("Send code", "mfa_send")
+        c["notes"].append(_note("bad", "GE refused the email or password. Check them above, tap Save, then send "
+                                       "the code again."))
+    elif s == "needs_mfa" and state.mfa_stage == "code":
+        c.update(icon="fa-envelope", head="Code sent", text=SENT)
+        c["code"] = {"resend_at": state.resend_at if state.resend_at and state.resend_at > now else None,
+                     "until": wait if err == "busy" else None,
+                     "sign": f"Sign in at {clock(wait)}" if wait and err == "busy" else "Sign in"}
+        if err == "busy" and wait:
+            c.update(icon="fa-clock", head="GE asked the hub to wait",
+                     text=f"GE is getting too many requests right now. You can try again at {when(wait)}.")
+        elif err in ERROR_NOTES:
+            c["notes"].append(_note(*ERROR_NOTES[err]))
+    elif s == "needs_mfa":
+        if err == "save_failed":
+            c.update(icon="fa-triangle-exclamation", tone="warn", head="Sign in again",
+                     text="GE took the code, but the hub couldn't save the sign-in. Send a new code to try again.")
+        elif state.mfa_reason == "signed_out":
+            c.update(icon="fa-triangle-exclamation", tone="warn", head="Sign in again",
+                     text="GE signed the hub out, so laundry alerts are paused. Send a code to sign back in.")
+        again = err in ("expired", "too_many")
+        if again:
+            c["text"] = "The code can't be used any more."
+        if err == "daily_limit" and wait:
+            c.update(icon="fa-clock", head="Too many sign-ins today",
+                     text="The hub signs in to SmartHQ at most 3 times a day so GE doesn't block it. You can send "
+                          f"a code again at {when(wait)}.")
+        elif err == "busy" and wait:
+            c.update(icon="fa-clock", head="GE asked the hub to wait",
+                     text=f"GE is getting too many requests right now. You can try again at {when(wait)}.")
+        elif err == "too_soon" and wait:
+            c["text"] = f"The hub signed in to SmartHQ a few minutes ago. You can send another code at {clock(wait)}."
+        elif err in ERROR_NOTES:
+            c["notes"].append(_note(*ERROR_NOTES[err]))
+        button("Send code again" if again else "Send code", "mfa_send")
+    if outcome in OUTCOME_NOTES:
+        n = _note(*OUTCOME_NOTES[outcome])
+        if all(x["text"] != n["text"] for x in c["notes"]):
+            c["notes"].insert(0, n)
+    needs_code = (c["button"] or {}).get("action") == "mfa_send" or c["code"] is not None
+    if not admin:
+        c.update(button=None, code=None, reload=False)
+        if c["text"].startswith("Tap "):
+            c["text"] = "GE emails a 6-digit code to the account's address."
+        if needs_code or s in ("needs_terms", "needs_consent"):
+            c["notes"].append(_note("info", "Sign in from a phone or computer: codes aren't entered on a wall "
+                                            "screen."))
+    elif needs_code and not lan:
+        c.update(button=None, code=None, text="Sign-in needs a code from GE.", lan_off=True)
+        if c["head"] == "Code sent":
+            c.update(icon="fa-user", head="Not signed in")
+    return c
+
+
+# -- the Machines card (ux.md v5.3 §4, plan §0.5.3) --------------------------------------------------------
+
+def machine_rows(install, serials):
+    """One row per machine on the account (``serials``, from :func:`machines`): the connector's proposals
+    and its appliances bound to ``install``, by name. ``row`` is ``p<proposal pk>`` (off) or
+    ``a<appliance pk>`` (on, with its binding as ``gen``); ``stamp`` is what an On is checked against."""
+    from appliances import connector_ops
+    from appliances.models import ApplianceProposal, Binding
+
+    keep = set(serials or ())
+    rows = []
+    for p in ApplianceProposal.objects.filter(install_id=install.pk, app_id=install.app_id, local_id__in=keep):
+        rows.append({"row": f"p{p.pk}", "name": p.name, "model": (p.identity or {}).get("model") or "", "on": False,
+                     "stamp": connector_ops.connect_stamp(p, install), "gen": ""})
+    for b in (Binding.objects.select_related("appliance")
+              .filter(install_id=install.pk, until__isnull=True, appliance__source_app=install.app_id,
+                      appliance__local_id__in=keep, appliance__remove_requested_at__isnull=True)):
+        a = b.appliance
+        rows.append({"row": f"a{a.pk}", "name": a.name, "model": (a.identity or {}).get("model") or "", "on": True,
+                     "stamp": "", "gen": b.pk})
+    return sorted(rows, key=lambda r: (r["name"].lower(), r["row"]))
+
+
+def machines_card(install, state, rev, *, admin=True, outcome=None, failed=""):
+    """What the Machines card shows: ``rows`` (None: signed out or unknown, the one-line message) and notes."""
+    serials = machines(state, rev) if state is not None and state.state == "ok" else None
+    c = {"rows": None, "notes": [], "admin": admin,
+         "empty": "Sign in above to see the machines on this SmartHQ account."}
+    if state is not None and state.state == "ok":
+        c["rows"] = machine_rows(install, serials) if serials else []
+        c["empty"] = "No laundry machines on this SmartHQ account yet. New ones show here within 10 minutes."
+    if outcome == "stale":
+        c["notes"].append(_note("info", "This list changed in the meantime. Here's where it is now."))
+    elif outcome == "failed" and failed:
+        c["notes"].append(_note("bad", f"Couldn't change {failed}. Try again."))
+    if not admin and c["rows"]:
+        c["notes"].append(_note("info", "Change these from a phone or computer."))
+    return c
+
+def connectors_line(install, state, rev, label):
+    """Settings → Connectors: ``{head, line, warn}`` for an account connector's card (ux.md §5)."""
+    from appliances import bindings
+
+    if state is None:
+        return {"head": "Can't check the sign-in", "line": f"The {label} app isn't running.", "warn": False}
+    s = state.state
+    if s == "ok":
+        serials = machines(state, rev) or ()
+        n = bindings.bound_to(install).filter(local_id__in=serials).count() if serials else 0
+        total = len(serials)
+        line = ("Not listening to any machines yet." if n == 0 else "Listening to 1 machine." if total == 1
+                else f"Listening to {n} of {total} machines.")
+        return {"head": f"Signed in as {state.email}".strip(), "line": line, "warn": False}
+    if s in ("needs_terms", "needs_consent"):
+        return {"head": "Sign in again", "line": "GE needs its terms accepted, so laundry alerts are paused.",
+                "warn": True}
+    if s == "bad_credentials":
+        return {"head": "Sign in again", "line": "GE refused the email or password.", "warn": True}
+    if s in ("mfa_locked", "mfa_unsupported", "refused") or state.mfa_reason == "signed_out" \
+            or state.last_error == "save_failed":
+        return {"head": "Sign in again", "line": "GE signed the hub out, so laundry alerts are paused.", "warn": True}
+    return {"head": "Not signed in", "line": "Sign in and pick the machines in its settings.", "warn": False}

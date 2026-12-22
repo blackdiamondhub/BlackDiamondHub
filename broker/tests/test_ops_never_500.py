@@ -34,6 +34,7 @@ MINIMAL = {
     "state.set": {"key": "k", "value": 1},
     "state.delete": {"key": "k"},
     "secrets.get": {"name": "k"},
+    "secrets.get_record": {"name": "k"},
     "secrets.set": {"name": "k", "value": "v"},
     "secrets.delete": {"name": "k"},
     "alerts.push": {"title": "t", "message": "m"},
@@ -63,7 +64,7 @@ JUNK = {
     "key": ["x"], "name": 5, "title": {}, "message": [], "topic": 7, "pattern": None, "data": "x",
     "entity_id": 5, "entity_ids": "light.kitchen", "hours": "x", "domain": [], "service": {},
     "filename": 3, "path": [], "url": 4, "enabled": "yes", "appliances": {}, "seconds": "x", "at": 12,
-    "instance": [], "target": "x", "service_data": [],
+    "instance": [], "target": "x", "service_data": [], "rev": "x", "cred_rev": 5, "respect_quiet_hours": "yes",
 }
 
 

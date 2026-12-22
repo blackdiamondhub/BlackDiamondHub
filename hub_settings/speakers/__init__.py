@@ -445,7 +445,13 @@ def _send(jobs, message, volume, seconds, deadline, prepare=None):
     return _run(coro, deadline)
 
 
-def _finish(what, ids, statuses, jobs, detail):
+class _Quiet(Exception):
+    """Quiet hours began while the announcement waited for its turn."""
+
+
+def _finish(what, ids, statuses, jobs, detail, quiet_ok=False):
+    """``quiet_ok`` (an announce that respects quiet hours): skipped speakers aren't failures, and a call
+    whose every speaker was skipped answers ``"quiet"``."""
     sdk = _sdk()
     paths = {j.id: j.path for j in jobs}
     for job in jobs:
@@ -455,7 +461,9 @@ def _finish(what, ids, statuses, jobs, detail):
         f"{i}={paths.get(i, '-')}:{statuses.get(i)}" for i in ids) or "no speakers")
     if detail:
         return {i: statuses[i] for i in ids}
-    failed = [i for i in ids if statuses[i] != sdk.PLAYED]
+    if quiet_ok and all(statuses[i] == sdk.QUIET for i in ids):
+        return sdk.QUIET
+    failed = [i for i in ids if statuses[i] not in (sdk.PLAYED, sdk.QUIET if quiet_ok else sdk.PLAYED)]
     if failed and len(failed) == len(ids):
         raise sdk.AnnounceError("announcement failed on every speaker")
     return failed
@@ -496,8 +504,12 @@ class HubSpeakers:
         sdk = _sdk()
         return sdk.ha_tts_audio(message, tts_engine or sdk.DEFAULT_TTS, voice)
 
-    def announce(self, message, speakers, volume=None, chime=None, tts_engine=None, voice=None, detail=False):
+    def announce(self, message, speakers, volume=None, chime=None, tts_engine=None, voice=None, detail=False,
+                 respect_quiet_hours=False):
+        """``respect_quiet_hours`` skips the speakers (``quiet``) while the hub is in its quiet hours,
+        checked before the speech is made and again once it is our turn to play (SDK 0.68+)."""
         from bdh_sdk.alerts import CHIMES, SILENT
+        from hub.quiet_hours import quiet_now
 
         deadline = time.monotonic() + CALL_TIMEOUT
         sdk = _sdk()
@@ -509,6 +521,9 @@ class HubSpeakers:
         ids = _ids(speakers)
         message = " ".join(message.split())
         jobs, statuses = plan(inventory.resolve(ids, wait=_remaining(deadline) - SEND_MARGIN), message)
+        if respect_quiet_hours and jobs and quiet_now():
+            statuses.update({j.id: sdk.QUIET for j in jobs})
+            jobs = []
         clip_list, seconds = [], 0.0
         if any(j.route != "alexa" for j in jobs):
             try:
@@ -522,8 +537,16 @@ class HubSpeakers:
                 jobs = [j for j in jobs if j.route == "alexa"]
         urls_for(jobs, clip_list)
         if jobs:
-            statuses.update(_send(jobs, message, volume, seconds, deadline))
-        return _finish(f"announce {message[:40]!r} chime={chime or '-'}", ids, statuses, jobs, detail)
+            def still_allowed():  # on our turn, just before anything plays
+                if respect_quiet_hours and quiet_now():
+                    raise _Quiet
+
+            try:
+                statuses.update(_send(jobs, message, volume, seconds, deadline, still_allowed))
+            except _Quiet:
+                statuses.update({j.id: sdk.QUIET for j in jobs})
+        return _finish(f"announce {message[:40]!r} chime={chime or '-'}", ids, statuses, jobs, detail,
+                       quiet_ok=respect_quiet_hours)
 
     def play(self, data, speakers, volume=None, night=False, detail=False):
         from hub_settings.models import SpeechClip

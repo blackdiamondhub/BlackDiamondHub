@@ -223,19 +223,43 @@ def get_secret(app_id, name):
 
 
 @sensitive_variables()
-def set_secret(app_id, name, value, user=None):
+def get_record(app_id, name, *, lock=False):
+    """``(value, rev)`` of the secret (``rev`` None when unversioned); ``KeyError`` when unset.
+
+    ``lock`` reads it ``select_for_update`` (inside the caller's transaction)."""
+    rows = _model().objects.filter(app_id=app_id, name=name)
+    row = (rows.select_for_update() if lock else rows).first()
+    if row is None:
+        raise KeyError(name)
+    return decrypt(app_id, name, row.key_id, row.nonce, row.ciphertext), row.rev
+
+
+@sensitive_variables()
+def set_secret(app_id, name, value, user=None, rev=None):
+    """Store ``value``; ``rev`` is its rotation counter (``bdh_sdk.secrets.set(rev=)``), None for an
+    ordinary secret. A write without ``rev`` leaves the row unversioned."""
     from bdh_sdk.secrets import check_name, check_value
 
     check_name(name)
     check_value(value)
     kid, nonce, ciphertext = encrypt(app_id, name, value)
     _model().objects.update_or_create(app_id=app_id, name=name, defaults={
-        "key_id": kid, "nonce": nonce, "ciphertext": ciphertext, "updated_by": user,
+        "key_id": kid, "nonce": nonce, "ciphertext": ciphertext, "updated_by": user, "rev": rev,
     })
 
 
+class Versioned(Exception):
+    """A versioned secret (one written with a ``rev``) can't be deleted: its ``rev`` is what keeps a
+    late write of an older rotation out (plan §1.4). Only a purged uninstall removes it."""
+
+
 def delete_secret(app_id, name):
-    return _model().objects.filter(app_id=app_id, name=name).delete()[0] > 0
+    rows = _model().objects.filter(app_id=app_id, name=name)
+    if rows.filter(rev__isnull=True).delete()[0] > 0:
+        return True
+    if rows.exists():  # only a versioned row is left
+        raise Versioned(f"{app_id}.{name} is versioned")
+    return False
 
 
 def names(app_id):

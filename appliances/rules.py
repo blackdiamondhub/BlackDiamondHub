@@ -203,6 +203,9 @@ READINGS = {
     # What the generator itself reported at its last check-in: battery, engine hours, whether the engine
     # runs, and when the vendor last heard from it. A null value (unknown) is never a reading.
     "generator/1": frozenset({"battery_v", "run_hours", "running", "last_seen_at"}),
+    # What the machine itself reports about the cycle: its name, phase, times and the door.
+    "laundry/1": frozenset({"cycle", "phase", "remaining_s", "delay_remaining_s", "door_open", "door_locked",
+                             "cycle_started_at", "last_finished_at"}),
 }
 #: Sensors a decoder emits even with no reading in hand: settings (what someone chose), link flags (the
 #: decoder computes them, e.g. online=False with only settings), defaults (operation "unknown", defrost False)
@@ -223,6 +226,9 @@ NOT_READINGS = {
     "generator/1": frozenset({"online", "state", "utility_lost", "exercise_due_at", "exercise_started_at",
                               "next_exercise_at", "exercise_result", "exercise_minutes", "maintenance_due",
                               "fault_codes"}),
+    # online and state are the connector's link flag and status word (state is "unknown" with nothing
+    # read), kind is the model's fixed type, fault_codes a code list (empty with no fault input).
+    "laundry/1": frozenset({"online", "state", "kind", "fault_codes"}),
 }
 #: The headline while the hub has no reading to judge by (never heard from it, or every reading is gone).
 NO_READINGS = "No readings yet."

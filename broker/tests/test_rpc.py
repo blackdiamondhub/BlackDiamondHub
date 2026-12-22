@@ -171,6 +171,46 @@ class AlertTests(RpcTestCase):
     def test_push_invalid(self):
         self.refused("alerts.push", {"app": "cams", "key": "", "title": "Door"}, code="invalid", status=400)
 
+    def test_text_only_push(self):
+        # A headless app (SmartHQ) has no page: the hub draws its message, so
+        # nothing is resolved onto the app's origin and the tone is passed as is.
+        with mock.patch("bdh_sdk.alerts.push") as push:
+            self.ok("alerts.push", {"app": "cams", "key": "done:A1", "title": "Laundry done",
+                                    "message": "The laundry cycle has completed.", "tone": "warn", "ttl": 15,
+                                    "admins_only": True})
+        alert = push.call_args.args[0]
+        self.assertEqual((alert.message, alert.tone, alert.embed_url, alert.ttl, alert.admins_only),
+                         ("The laundry cycle has completed.", "warn", "", 15, True))
+        self.assertNotIn("icon", alert.as_dict())
+
+    def test_text_only_push_still_needs_grant_and_own_app(self):
+        body = {"app": "cams", "key": "k", "title": "t", "message": "m"}
+        with mock.patch("bdh_sdk.alerts.push") as push:
+            self.refused("alerts.push", {**body, "app": "weather"})
+            self.app.granted_permissions = []
+            save_all(self.app)
+            self.refused("alerts.push", body)
+        push.assert_not_called()
+
+    @mock.patch.object(limiter, "allow", return_value=True)
+    def test_text_only_push_refuses_bad_shapes(self, _allow):
+        base = {"app": "cams", "key": "k", "title": "t"}
+        bad = [
+            {"message": "m", "embed_url": "/cameras/popup/front"},     # exactly one content source
+            {"message": "m", "tone": "danger"},                        # tone from a fixed set
+            {"message": "m", "tone": "<b>"},
+            {"message": "x" * 401},                                    # the SDK's MAX_MESSAGE
+            {"message": ["m"]},
+            {"message": "m", "ttl": 0},
+        ]
+        with mock.patch("bdh_sdk.alerts.push") as push:
+            for extra in bad:
+                with self.subTest(extra=str(extra)[:60]):
+                    self.refused("alerts.push", {**base, **extra}, code="invalid", status=400)
+            push.assert_not_called()
+            self.ok("alerts.push", {**base, "message": "x" * 400})
+        self.assertEqual(len(push.call_args.args[0].message), 400)
+
     @mock.patch.object(limiter, "allow", return_value=True)
     def test_push_refuses_paths_out_of_the_app(self, _allow):
         from .test_paths import HOSTILE
@@ -397,6 +437,25 @@ class SpeakerTests(RpcTestCase):
             resp = self.refused("speakers.announce", {"message": "x" * 201, "speakers": ["a"]}, code="invalid", status=400)
         backend.announce.assert_not_called()
         self.assertIn("at most 200 characters", resp.json()["error"]["message"])
+
+    @mock.patch.object(limiter, "allow", return_value=True)
+    def test_announce_respect_quiet_hours(self, _allow):
+        self.grant()
+        with mock.patch("bdh_sdk.speakers._backend") as backend:
+            backend.announce.return_value = "quiet"
+            self.assertEqual(self.ok("speakers.announce", {"message": "hi", "speakers": ["a"],
+                                                           "respect_quiet_hours": True}), "quiet")
+            self.assertIs(backend.announce.call_args.kwargs["respect_quiet_hours"], True)
+            backend.announce.reset_mock()
+            backend.announce.return_value = []
+            self.assertEqual(self.ok("speakers.announce", {"message": "hi", "speakers": ["a"]}), [])
+            self.assertNotIn("respect_quiet_hours", backend.announce.call_args.kwargs)
+            backend.announce.reset_mock()
+            for bad in ("yes", 1, None):
+                with self.subTest(bad=bad):
+                    self.refused("speakers.announce", {"message": "hi", "speakers": ["a"],
+                                                       "respect_quiet_hours": bad}, code="invalid", status=400)
+            backend.announce.assert_not_called()
 
     def test_play(self):
         allow = mock.patch.object(limiter, "allow", return_value=True)  # SLOW allows only 3 in a burst
@@ -745,6 +804,35 @@ class AuditTests(TestCase):
         AuditEntry.trim(keep=50)
         details = list(AuditEntry.objects.order_by("id").values_list("detail", flat=True))
         self.assertEqual(details, [str(i) for i in range(70, 120)])
+
+
+class QuietHoursOpTests(RpcTestCase):
+    def test_needs_no_grant_and_answers_the_sdk_shape(self):
+        from datetime import datetime, timezone as dt_tz
+
+        from bdh_sdk import quiet_hours as sdk_quiet
+
+        night = datetime(2026, 12, 22, 23, 30, tzinfo=dt_tz.utc)
+        day = datetime(2026, 12, 22, 12, 0, tzinfo=dt_tz.utc)
+        with mock.patch("hub.quiet_hours.site_tz", return_value=dt_tz.utc), \
+                mock.patch("hub.quiet_hours._window", return_value=((22 * 60, 7 * 60), "default")):
+            with mock.patch("django.utils.timezone.now", return_value=night):
+                res = self.ok("hub.quiet_hours")
+            self.assertEqual(res, {"quiet": True, "from": "22:00", "until": "07:00", "source": "default",
+                                   "announce_respects_quiet_hours": True})
+            with mock.patch("django.utils.timezone.now", return_value=day):
+                self.assertFalse(self.ok("hub.quiet_hours")["quiet"])
+        with mock.patch("hub.quiet_hours._window", return_value=((21 * 60 + 5, 6 * 60 + 30), "display")):
+            res = self.ok("hub.quiet_hours")
+        self.assertEqual((res["from"], res["until"], res["source"]), ("21:05", "06:30", "display"))
+        # The SDK's reader accepts it as is.
+        with mock.patch("bdh_sdk.rpc.client") as client:
+            client.return_value.call.return_value = res
+            self.assertEqual(sdk_quiet.now()["source"], "display")
+
+    def test_an_empty_window_is_never_quiet(self):
+        with mock.patch("hub.quiet_hours._window", return_value=((0, 0), "display")):
+            self.assertFalse(self.ok("hub.quiet_hours")["quiet"])
 
 
 # Ops bdh_sdk.testing.PERMISSION_RULES knows that this hub doesn't serve yet: the SDK ships first (none now:

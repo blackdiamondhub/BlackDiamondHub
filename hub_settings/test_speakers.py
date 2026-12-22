@@ -593,6 +593,31 @@ class BackendTests(InventoryCase):
         self.assertEqual(tv.args[2], ["media_player.tv"])
         self.assertEqual(tv.args[3]["media_content_id"], url)
 
+    def test_announce_respecting_quiet_hours_skips_every_speaker(self):
+        ids = ["media_player.kitchen", "alexa:1:media_player.echo", "media_player.tv", "nope"]
+        with mock.patch("hub.quiet_hours.quiet_now", return_value=True):
+            self.assertEqual(sdk.announce("Hi", ids, detail=True, respect_quiet_hours=True),
+                             {**dict.fromkeys(ids[:3], sdk.QUIET), "nope": sdk.FAILED})
+            self.assertEqual(sdk.announce("Hi", ids[:3], respect_quiet_hours=True), sdk.QUIET)
+            self.assertEqual(sdk.announce("Hi", ids, respect_quiet_hours=True), ["nope"])
+        self.play_clip.assert_not_called()
+        self.call.assert_not_called()
+        self.tts.assert_not_called()
+        # Without the flag, quiet hours change nothing.
+        with mock.patch("hub.quiet_hours.quiet_now", return_value=True):
+            self.assertEqual(sdk.announce("Hi", ["media_player.kitchen"]), [])
+        self.play_clip.assert_called_once()
+
+    def test_quiet_hours_that_begin_while_waiting_for_a_turn_skip_too(self):
+        answers = iter([False, True])  # not quiet at the start; quiet once it's our turn
+        with mock.patch("hub.quiet_hours.quiet_now", side_effect=lambda: next(answers)):
+            self.assertEqual(sdk.announce("Hi", ["media_player.kitchen"], detail=True, respect_quiet_hours=True),
+                             {"media_player.kitchen": sdk.QUIET})
+        self.play_clip.assert_not_called()
+        # The turn was given back: the next announcement plays.
+        self.assertEqual(sdk.announce("Hi", ["media_player.kitchen"]), [])
+        self.play_clip.assert_called_once()
+
     def test_announce_legacy_list_result(self):
         self.play_clip.side_effect = RuntimeError("rejected")
         self.assertEqual(sdk.announce("Hi", ["media_player.kitchen", "media_player.tv"]), ["media_player.kitchen"])

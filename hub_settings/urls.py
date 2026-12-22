@@ -50,6 +50,8 @@ urlpatterns = [
     path("apps/connection-reports/", egress_views.reporting, name="hub_settings_egress_reporting"),
     path("apps/<str:app_id>/uninstall/", apps_views.manage_uninstall, name="hub_settings_app_uninstall"),
     path("app/<str:app_id>/", views.app_settings, name="hub_settings_app"),
+    path("app/<str:app_id>/account", views.app_account, name="hub_settings_app_account"),
+    path("app/<str:app_id>/machines", views.app_machines, name="hub_settings_app_machines"),
     path("push/", views.push_stats, name="hub_settings_push"),
     path("away-home/", views.occupancy_page, name="hub_settings_occupancy"),
     path("wall-screens/", include(wallscreen_urls)),

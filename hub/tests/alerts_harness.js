@@ -56,7 +56,7 @@ const out = [];
 for (const msg of JSON.parse(fs.readFileSync(0, 'utf8'))) {
     opened = [];
     socket.onmessage({data: JSON.stringify(msg)});
-    out.push(opened.length ? opened[opened.length - 1].src : null);
+    out.push(opened.length ? opened[opened.length - 1].src : (window.BDHAlerts.isOpen() ? 'text' : null));
     // Close it so the next message is a new alert, not a repeat.
     window.BDHAlerts.close();
 }

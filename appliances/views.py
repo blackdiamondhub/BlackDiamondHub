@@ -472,6 +472,8 @@ def _guest_row(install, shares):
 def connectors(request, errors=None, form=None, status=200):
     from broker import grants
 
+    from hub_settings.account import account_keys
+
     from . import bindings, connector_ops
     from .control import access
 
@@ -496,17 +498,30 @@ def connectors(request, errors=None, form=None, status=200):
                           "source": _source_line(install, install.app_id) if own else ""})
         # An app that finds its appliances itself (appliances.register) adds none by hand here.
         finds = grants.APPLIANCES_REGISTER in (install.requested_permissions or ())
+        account = _account_line(request, install) if account_keys(install) else None
         rows.append({"install": install, "name": _install_name(install), "types": [(t, _type_title(t)) for t in types],
                      "appliances": items, "guests": _guest_row(install, shares), "finds": finds,
-                     "settle_note": _settle_note(install)})
+                     "settle_note": _settle_note(install), "account": account})
     form = form or {}
     q = request.GET
-    found = _found_rows(connector_ops.found(), just_ignored=notes.pop("ignored_pk", ""))
+    # An account connector's machines are picked on its own Settings page (Listen), never here (#592).
+    on_page = {r["install"].app_id for r in rows if r["account"] is not None}
+    found = _found_rows([p for p in connector_ops.found() if p.app_id not in on_page],
+                        just_ignored=notes.pop("ignored_pk", ""))
     return _render(request, "appliances/connectors.html", "connectors", paused=quiesce.notice(), rows=rows,
                    loose=_loose_rows(now),
                    found=found, ignored=_ignored_rows(connector_ops.ignored()),
                    errors_for=(errors or {}).get(form.get("app_id"), {}), form=form, created=q.get("created", ""),
                    deleted=q.get("deleted") == "1", status=status, **notes)
+
+
+def _account_line(request, install):
+    """The sign-in line on an account connector's card, linking to its Settings page (ux.md §5)."""
+    from hub_settings import account
+
+    state, rev = account.read_state(request, install)
+    return {**account.connectors_line(install, state, rev, _install_name(install)),
+            "url": reverse("hub_settings_app", args=[install.app_id])}
 
 
 def _settle_note(install):

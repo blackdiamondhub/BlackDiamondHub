@@ -52,7 +52,7 @@ CACHE_TTL = 2.0
 RECHECK_EVERY = 15.0
 # Apps whose alerts reach guests whether or not they're shared: they exist to
 # alert whoever is at the screen (each alert's own admins_only still applies).
-ALERT_PASSTHROUGH = frozenset({"sentinel", "feedback", "unifi_screens", "vacation_mode", "voice"})
+ALERT_PASSTHROUGH = frozenset({"sentinel", "feedback", "smarthq", "unifi_screens", "vacation_mode", "voice"})
 NOT_AVAILABLE_SAY = "Sorry, I can't help with that here."
 
 _lock = threading.Lock()

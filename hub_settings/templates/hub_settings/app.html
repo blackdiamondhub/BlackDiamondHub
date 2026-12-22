@@ -19,115 +19,26 @@
     {% if just_saved %}<div class="hst-note ok" role="status"><i class="fas fa-check" aria-hidden="true"></i> Saved.</div>{% endif %}
     {% if has_errors %}<div class="hst-note bad" role="alert">Not saved. Some values need fixing; nothing on this page changed.</div>{% endif %}
     {% if guests %}{% include 'hub_settings/_guests_card.html' with own_save=rows|yesno:",1" %}{% endif %}
-    {% if rows %}
+    {% if rows_top %}
     <section class="hst-card">
         <h3>{{ label }}</h3>
-        {% for r in rows %}
-        {% if r.s.type == 'multi' %}
-        <div class="hst-row multi" role="group" aria-labelledby="hs-{{ r.s.key }}">
-            <div class="lbl" id="hs-{{ r.s.key }}">
-                <b>{{ r.s.label }}</b>
-                {% if r.error %}<small class="err">{{ r.error }}</small>{% elif r.s.help %}<small>{{ r.s.help }}</small>{% endif %}
-            </div>
-            <div class="ctl">
-                {% if r.saved %}
-                <button type="submit" name="_use_default" value="{{ r.s.key }}" class="hst-reset" formnovalidate title="Use the default">Reset</button>
-                {% else %}
-                <input type="hidden" name="{{ r.s.key }}__unset" value="1">
-                {% endif %}
-            </div>
-            <div class="hst-picks">
-                {% for v, l, on in r.picks %}
-                <label class="hst-pick"><input type="checkbox" name="{{ r.s.key }}" value="{{ v }}"{% if on %} checked{% endif %}> {{ l }}</label>
-                {% empty %}
-                <span class="hst-none">Nothing to pick from right now.</span>
-                {% endfor %}
-            </div>
-            {% if r.facts %}<div class="hst-full">{% include 'hub_settings/_site_facts.html' %}</div>{% endif %}
-        </div>
-        {% elif r.s.type == 'text' %}
-        {# One paragraph with a counter (bdh-sdk Setting(type=TEXT), sdk/bdh/textsetting.js). The server cleans and checks it on save. #}
-        <div class="hst-row text">
-            <label class="lbl" for="{{ r.dom_id }}">
-                <b>{{ r.s.label }}</b>
-                {% if r.error %}<small class="err">{{ r.error }}</small>{% elif r.s.help %}<small>{{ r.s.help }}</small>{% endif %}
-            </label>
-            {% if r.saved %}
-            <div class="ctl">
-                <button type="submit" name="_use_default" value="{{ r.s.key }}" class="hst-reset" formnovalidate title="Use the default">Reset</button>
-            </div>
-            {% endif %}
-            {# Ids are hst-text-N, never built from the key: textsetting.js puts them in CSS selectors. #}
-            <div class="hst-full">
-                <textarea class="hst-in area{% if r.error %} bad{% endif %}" id="{{ r.dom_id }}" name="{{ r.s.key }}" rows="3"
-                          data-bdh-text data-max-length="{{ r.s.max_length }}"{% if r.s.placeholder %} placeholder="{{ r.s.placeholder }}"{% endif %}>{{ r.value|default_if_none:'' }}</textarea>
-                <div class="hst-count" data-bdh-text-count="{{ r.dom_id }}" aria-hidden="true">{{ r.count }} / {{ r.s.max_length }}</div>
-                <div class="visually-hidden" data-bdh-text-live="{{ r.dom_id }}" aria-live="polite"></div>
-                <div class="hst-tnote" data-bdh-text-breaks="{{ r.dom_id }}" hidden>
-                    <i class="fas fa-circle-info" aria-hidden="true"></i>
-                    <span>Line breaks became spaces. This is saved as one paragraph.</span>
-                </div>
-                {% include 'hub_settings/_site_facts.html' %}
-            </div>
-        </div>
-        {% elif r.secret %}
-        <div class="hst-row secret">
-            <label class="lbl" for="hs-{{ r.s.key }}">
-                <b>{{ r.s.label }}</b>
-                {% if r.error %}<small class="err">{{ r.error }}</small>{% elif r.s.help %}<small>{{ r.s.help }}</small>{% endif %}
-            </label>
-            <div class="ctl">
-                <span class="hst-secret" data-secret-state>{% if r.is_set %}<i class="fas fa-lock" aria-hidden="true"></i> &bull;&bull;&bull;&bull; set{% else %}not set{% endif %}</span>
-                {% if r.is_set %}
-                <button type="submit" name="clear_secret" value="{{ r.s.key }}" class="hst-reset" formnovalidate
-                        title="Forget the saved secret">Clear</button>
-                {% endif %}
-                <input type="password" class="hst-in txt{% if r.error %} bad{% endif %}" id="hs-{{ r.s.key }}" name="{{ r.s.key }}"
-                       value="" autocomplete="new-password" spellcheck="false"
-                       placeholder="{% if r.is_set %}Replace (blank keeps it){% else %}Enter to set{% endif %}">
-            </div>
-            {% if r.facts %}<div class="hst-full">{% include 'hub_settings/_site_facts.html' %}</div>{% endif %}
-        </div>
-        {% else %}
-        <div class="hst-row">
-            <label class="lbl" for="hs-{{ r.s.key }}">
-                <b>{{ r.s.label }}</b>
-                {% if r.error %}<small class="err">{{ r.error }}</small>{% elif r.s.help %}<small>{{ r.s.help }}</small>{% endif %}
-            </label>
-            <div class="ctl">
-                {% if r.saved %}
-                <button type="submit" name="_use_default" value="{{ r.s.key }}" class="hst-reset" formnovalidate
-                        title="Use the default ({{ r.default }})">Reset</button>
-                {% endif %}
-                {% if r.s.type == 'bool' %}
-                <span class="hst-tog">
-                    <input type="checkbox" role="switch" id="hs-{{ r.s.key }}" name="{{ r.s.key }}"{% if r.value %} checked{% endif %}>
-                    <span></span>
-                </span>
-                {% elif r.s.type == 'choice' %}
-                <select class="hst-in{% if r.error %} bad{% endif %}" id="hs-{{ r.s.key }}" name="{{ r.s.key }}">
-                    {% for v, l in r.s.options %}<option value="{{ v }}"{% if v|stringformat:'s' == r.value|stringformat:'s' %} selected{% endif %}>{{ l }}</option>{% endfor %}
-                </select>
-                {% elif r.s.type == 'int' %}
-                <input type="number" inputmode="numeric" class="hst-in num{% if r.error %} bad{% endif %}" id="hs-{{ r.s.key }}" name="{{ r.s.key }}"
-                       value="{{ r.value|default_if_none:'' }}"{% if r.s.minimum is not None %} min="{{ r.s.minimum }}"{% endif %}{% if r.s.maximum is not None %} max="{{ r.s.maximum }}"{% endif %}>
-                {% if r.s.unit %}<span class="hst-unit">{{ r.s.unit }}</span>{% endif %}
-                {% elif r.s.type == 'time' %}
-                <input type="time" class="hst-in time{% if r.error %} bad{% endif %}" id="hs-{{ r.s.key }}" name="{{ r.s.key }}" value="{{ r.value|default_if_none:'' }}">
-                {% else %}
-                <input type="text" class="hst-in txt{% if r.error %} bad{% endif %}" id="hs-{{ r.s.key }}" name="{{ r.s.key }}"
-                       value="{{ r.value|default_if_none:'' }}" placeholder="{{ r.default|default_if_none:'' }}">
-                {% if r.s.unit %}<span class="hst-unit">{{ r.s.unit }}</span>{% endif %}
-                {% endif %}
-            </div>
-            {% if r.facts %}<div class="hst-full">{% include 'hub_settings/_site_facts.html' %}</div>{% endif %}
-        </div>
-        {% endif %}
-        {% endfor %}
+        {% for r in rows_top %}{% include 'hub_settings/_app_row.html' %}{% endfor %}
+    </section>
+    {% endif %}
+    {% if account %}
+    {% include 'hub_settings/_account_style.html' %}
+    {% include 'hub_settings/_account_card.html' with a=account %}
+    {% include 'hub_settings/_machines_card.html' with m=machines %}
+    {% endif %}
+    {% if rows_rest %}
+    <section class="hst-card">
+        <h3>{% if account %}When a cycle is done{% else %}{{ label }}{% endif %}</h3>
+        {% for r in rows_rest %}{% include 'hub_settings/_app_row.html' %}{% endfor %}
     </section>
     {% endif %}
     {% include 'hub_settings/_app_pages.html' %}
 </form>
 {% if has_text %}<script src="{% static 'sdk/bdh/textsetting.js' %}"></script>{% endif %}
+{% if account %}<script src="{% static 'hub_settings/account.js' %}"></script>{% endif %}
 {% endif %}
 {% endblock %}

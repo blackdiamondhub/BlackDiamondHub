@@ -38,7 +38,8 @@ def identity(user, mode, stay, host, session_key=""):
     if session_key:
         ident["vid"] = vid(session_key)
     if user is not None and user.is_authenticated:
-        ident.update(u=user.get_username(), n=user.first_name or "", staff=bool(user.is_staff))
+        # uid (bdh-sdk 0.68+, HubUser.uid): the stable id the account hooks audit by.
+        ident.update(u=user.get_username(), n=user.first_name or "", staff=bool(user.is_staff), uid=user.pk)
     return ident
 
 
