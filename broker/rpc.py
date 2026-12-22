@@ -233,17 +233,20 @@ def secrets_get(install, grants, payload):
 @sensitive_variables()
 def secrets_get_record(install, grants, payload):
     """The secret with its ``rev`` and the app's current ``cred_rev`` (read-only; plan §1.4). Its
-    existence is how an app knows this hub fences writes, before it writes anything."""
+    existence is how an app knows this hub fences writes, before it writes anything. The value and
+    ``cred_rev`` are read under the install-row lock the writers hold (Settings saves, fenced
+    ``secrets.set``), so they always come from the same committed credentials."""
     from hub_settings import account, vault
 
     name = _secret_name(payload)
-    try:
-        value, rev = _vault(vault.get_record, install.app_id, name)
-        found = True
-    except KeyError:
-        value, rev, found = None, None, False
-    return {"found": found, "value": value, "rev": rev, "fenced": True,
-            "cred_rev": account.install_cred_rev(install)}
+    with _while_installed(install):
+        try:
+            value, rev = _vault(vault.get_record, install.app_id, name)
+            found = True
+        except KeyError:
+            value, rev, found = None, None, False
+        cred = account.install_cred_rev(install)
+    return {"found": found, "value": value, "rev": rev, "fenced": True, "cred_rev": cred}
 
 
 def _fence_args(payload):

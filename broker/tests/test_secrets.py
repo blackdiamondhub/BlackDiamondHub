@@ -1,5 +1,7 @@
 from unittest import mock
 
+from django.test import TransactionTestCase
+
 from broker.models import AuditEntry
 from broker.ratelimit import limiter
 from hub_settings import vault
@@ -196,3 +198,55 @@ class FencedSecretsTests(RpcTestCase):
         self.record()
         for entry in AuditEntry.objects.filter(op__startswith="secrets."):
             self.assertNotIn("tok-value-xyz", entry.detail)
+
+
+class GetRecordFenceTests(TransactionTestCase):
+    """get_record reads the value and cred_rev under the install-row lock a Settings save holds (A7), so a
+    concurrent save can never pair the old password with the new cred_rev."""
+
+    def setUp(self):
+        vault.set_provider(vault.StaticKeyProvider(("k1", b"\x07" * 32)))
+        self.addCleanup(vault.set_provider, None)
+        self.ge = make_install("ge", manifest=account_manifest(), upstream="http://127.0.0.1:9203")
+        vault.set_secret("ge", "password", "old password")
+
+    def test_a_concurrent_settings_save_is_read_whole_or_not_at_all(self):
+        import threading
+
+        from django.db import connection, transaction
+
+        from broker import rpc
+        from broker.models import AppInstall
+        from hub_settings import account
+
+        locked, release, got = threading.Event(), threading.Event(), {}
+
+        def save():  # what app_settings does: the install row, then the write, in one transaction
+            try:
+                with transaction.atomic():
+                    list(AppInstall.objects.select_for_update().filter(pk=self.ge.pk))
+                    vault.set_secret("ge", "password", "new password")
+                    locked.set()
+                    release.wait(10)
+            finally:
+                connection.close()
+
+        def read():
+            try:
+                got["rec"] = rpc.secrets_get_record(self.ge, None, {"name": "password"})
+            finally:
+                connection.close()
+
+        saver = threading.Thread(target=save)
+        saver.start()
+        self.assertTrue(locked.wait(10))
+        reader = threading.Thread(target=read)
+        reader.start()
+        reader.join(0.5)
+        self.assertTrue(reader.is_alive(), "get_record read past an uncommitted Settings save")
+        release.set()
+        saver.join(10)
+        reader.join(10)
+        rec = got["rec"]
+        self.assertEqual(rec["value"], "new password")
+        self.assertEqual(rec["cred_rev"], account.install_cred_rev(self.ge))
