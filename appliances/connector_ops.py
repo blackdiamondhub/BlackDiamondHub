@@ -377,7 +377,7 @@ def _connected(app_id, local_id, install_pk):
     return a
 
 
-def connect(proposal_pk, by, name=None, stamp=None, account_check=None):
+def connect(proposal_pk, by, name=None, stamp=None, account_check=None, audit=None):
     """An admin's Connect: the proposal becomes an appliance bound to its install (or the appliance it
     names is bound again and marked connected), named ``name`` (the admin's; the connector's name when
     None). Connecting an ignored one stops ignoring it. Returns the appliance. Raises :class:`ConnectError`
@@ -392,9 +392,15 @@ def connect(proposal_pk, by, name=None, stamp=None, account_check=None):
     ``account_check`` ``(serial, machines, machines_cred_rev)``: a Listen On from Settings → <app> (#592,
     plan §0.5.10 item 2). The machines list was read from the app's ``account`` hook outside any lock; under
     the install row lock (the one a credential save takes) the hub's ``cred_rev`` must still be the list's
-    and the proposal's serial must be in it, else ``stale`` and nothing is bound."""
+    and the proposal's serial must be in it, else ``stale`` and nothing is bound. An account connector (its
+    manifest has ``account_settings``) binds only with one (review A3): every Connect path must vouch for
+    the machine with the account's current list.
+
+    ``audit``: an ``appliance_bind`` entry's detail, recorded in the bind's transaction only when this call
+    binds (never on the idempotent return of a Connect that already happened)."""
     from broker import leases
-    from broker.models import AppInstall
+    from broker.models import AppInstall, AuditEntry
+    from hub_settings.account import account_keys
 
     from . import bindings, rules
     from .control import epoch
@@ -426,6 +432,8 @@ def connect(proposal_pk, by, name=None, stamp=None, account_check=None):
             raise ConnectError("not_a_connector")
         if stamp is not None and stamp != connect_stamp(p, install):
             raise ConnectError("changed")
+        if account_check is None and account_keys(install):
+            raise ConnectError("stale")
         if account_check is not None and not _on_account(install, p, account_check):
             raise ConnectError("stale")
         if not bindings.serves(install, p.type):
@@ -445,6 +453,8 @@ def connect(proposal_pk, by, name=None, stamp=None, account_check=None):
             else:
                 raise ConnectError("key_taken")
             ApplianceProposal.objects.filter(pk=p.pk).delete()
+            if audit:
+                AuditEntry.record(p.app_id, "appliance_bind", True, f"{appliance.key}: {audit}")
             return appliance
         # A known appliance (a rollback-era row, or one whose connector was reinstalled): bound again and
         # marked connected. Only the very appliance this app found: its (app, local id) never moves.
@@ -462,6 +472,8 @@ def connect(proposal_pk, by, name=None, stamp=None, account_check=None):
         if current is None:
             bindings._quiet(appliance, now)
             bindings._new_binding(appliance, install, Binding.ADMIN, by, now)
+            if audit:
+                AuditEntry.record(p.app_id, "appliance_bind", True, f"{appliance.key}: {audit}")
         Appliance.objects.filter(pk=appliance.pk).update(approved_at=now)
         epoch.ensure(appliance.pk)
         epoch.bump(appliance.pk)

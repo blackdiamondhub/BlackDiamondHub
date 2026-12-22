@@ -285,7 +285,9 @@
         </form>
         {% endif %}
         {% endwith %}
-        {% if row.finds %}
+        {% if row.account_app %}
+        <div class="hst-row"><span class="hst-none">Pick which machines it listens to in its <a href="{% url 'hub_settings_app' row.install.app_id %}">Settings&nbsp;›</a>.</span></div>
+        {% elif row.finds %}
         <div class="hst-row"><span class="hst-none">{{ row.name }} finds its appliances by itself. New ones show under “Found by apps”.</span></div>
         {% else %}
         <form method="post" action="{% url 'appliances_new' row.install.app_id %}" class="ap-new">
