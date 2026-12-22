@@ -65,11 +65,18 @@ def shots_manifest():
 
 
 class SlowApp(FakeApp):
-    """A tap that takes a few seconds, so the spinner can be shot; ``fail`` makes the next tap's dispatch fail."""
+    """A tap that takes a few seconds, so the spinner can be shot; ``fail`` makes the next tap's dispatch fail.
+    Every ``account`` read brings a new challenge, as the connector's does (review R1: a redraw after a tap
+    gets a challenge it can tap)."""
 
     fail = None
+    mint = True
+    minted = 0
 
     def __call__(self, install, method, path, payload, **kw):
+        if payload.get("hook") == "account" and self.mint and self.state.get("challenge"):
+            SlowApp.minted += 1
+            self.state = {**self.state, "challenge": f"m{SlowApp.minted}"}
         if payload.get("hook") == "account_accept":
             if self.fail is not None:
                 self.calls.append(dict(payload))
@@ -138,13 +145,15 @@ class AccountShots(StaticLiveServerTestCase):
                 contract=bindings.contract_for(self.install, LAUNDRY), name=name,
                 identity={"model": "PFQ97HSPV2RS"}, created=now, updated=now)
 
-    def page(self, w, h, base=None, cookie=True, headers=None, clock=None):
+    def page(self, w, h, base=None, cookie=True, headers=None, clock=None, init=None):
         base = base or self.live_server_url
         ctx = self.browser.new_context(viewport={"width": w, "height": h}, extra_http_headers=headers or {},
                                        timezone_id=TZ)
         if cookie:
             ctx.add_cookies([{"name": "sessionid", "value": self.client.cookies["sessionid"].value, "url": base}])
         pg = ctx.new_page()
+        if init:
+            pg.add_init_script(init)
         if clock:
             pg.clock.set_fixed_time(clock)  # a real day or night clock: the page picks its own theme
         return pg
@@ -162,10 +171,10 @@ class AccountShots(StaticLiveServerTestCase):
             self.problems.append((name, w, "template text", leaked))
 
     def shoot(self, name, path, at="#account", sizes=TWO, act=None, base=None, cookie=True, end_check=True,
-              headers=None, clock=None, full=False):
+              headers=None, clock=None, full=False, init=None):
         base = base or self.live_server_url
         for w, h in sizes:
-            pg = self.page(w, h, base, cookie, headers, clock)
+            pg = self.page(w, h, base, cookie, headers, clock, init)
             pg.goto(base + path)
             pg.wait_for_load_state("networkidle")
             pg.add_style_tag(content=".hst-dirty:not(.on){display:none!important} *{scroll-behavior:auto!important}")
@@ -222,6 +231,10 @@ class AccountShots(StaticLiveServerTestCase):
 
         self.state(**send, mfa_reason="first")
         self.shoot("01_ready", url)
+        # The page as it opens at the top: the heading and Save under the navbar (ux review U5).
+        self.shoot("01a_ready_top", url, at=None, sizes=[(1920, 1080)],
+                   act=lambda pg: pg.evaluate("() => { window.scrollTo(0, 0); document.querySelectorAll('*')"
+                                              ".forEach(e => { if (e.scrollTop) e.scrollTop = 0; }); }"))
         self.shoot("01b_full_page", url, at=None, sizes=[(390, 844)], full=True)
         self.app.result = {"outcome": "sent"}
         self.state(**{**send, "challenge": "c-send-a"})
@@ -239,15 +252,18 @@ class AccountShots(StaticLiveServerTestCase):
         self.shoot("05_expired", url)
         self.state(state="finishing")
         self.shoot("06_finishing", url)  # inside the polling window: no reload note yet
-        self.shoot("06b_finishing_after_poll", url,
-                   act=lambda pg: (pg.evaluate("() => document.querySelectorAll('#account [data-after-poll]')"
-                                               ".forEach(e => { e.hidden = false; })"), pg.wait_for_timeout(200)))
+        # The real polling window, shortened: account.js stops the spinner and reads Code sent again (U1).
+        self.shoot("06b_finishing_after_poll", url, init="window.bdhAccountPollMs = 200; window.bdhAccountPollForMs = 800;",
+                   act=lambda pg: pg.wait_for_selector("#account [data-acct-reload]", state="visible"))
         self.state(state="mfa_locked", retry_at=time.time() + 1800)
         self.shoot("07_locked", url)
         self.state(**send, last_error="daily_limit", retry_at=time.time() + 6 * 3600)
         self.shoot("08_daily_limit", url)
         self.state(**send, last_error="too_soon", retry_at=time.time() + 420)
         self.shoot("09_too_soon", url)
+        # A code-stage resend answered too_soon: the resend waits for it (review R4).
+        self.state(**code(last_error="too_soon", retry_at=time.time() + 420, resend_at=time.time() - 30))
+        self.shoot("09b_resend_too_soon", url)
         self.state(**code(last_error="busy", retry_at=time.time() + 300))
         self.shoot("10_busy", url)
         self.state(**send, last_error="busy", retry_at=time.time() + 300)
@@ -287,6 +303,18 @@ class AccountShots(StaticLiveServerTestCase):
                        act=lambda pg: (pg.fill("#sq-code", "482913"), pg.click('[data-acct="mfa_verify"]'),
                                        pg.wait_for_timeout(800)))
         self.app.fail = None
+        # A challenge this session already used (the connector still shows it): Refresh, no dead tap (R1).
+        from .models import AccountChallenge
+
+        from django.utils import timezone
+
+        self.app.mint = False
+        for w, h in TWO:
+            self.state(**code())
+            self.client.get(url)  # the same session as the browser's: its row for this challenge
+            AccountChallenge.objects.update(consumed_at=timezone.now())
+            self.shoot("13e_used_refresh", url, sizes=[(w, h)], act=lambda pg: pg.fill("#sq-code", "482913"))
+        self.app.mint = True
 
         # Machines: signed out (in 01), none listening, one listening.
         self.register()
