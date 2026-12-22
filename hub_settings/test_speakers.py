@@ -491,6 +491,22 @@ class SonosFallbackTests(SimpleTestCase):
         self.assertEqual(status, sdk.FAILED)
         call.assert_not_called()
 
+    def test_quiet_hours_are_rechecked_before_the_fallback(self):
+        # Sonos isn't reached; by the time the Home Assistant fallback would play, it's night (A6).
+        night = {"on": False}
+
+        async def unreachable(*a):
+            night["on"] = True
+            raise sonos.NotSent("refused")
+
+        job = self.job()
+        call = mock.Mock(return_value=(True, None))
+        with mock.patch.object(sonos, "play_clip", mock.AsyncMock(side_effect=unreachable)), \
+                mock.patch.object(hub, "_call_service", call):
+            status = asyncio.run(hub._sonos_play(job, 30, lambda: night["on"]))
+        self.assertEqual(status, sdk.QUIET)
+        call.assert_not_called()
+
     def test_unreachable_without_ha_is_offline(self):
         status, call = self.run_job(self.job(ha=False), mock.AsyncMock(side_effect=sonos.NotSent("x")))
         self.assertEqual(status, sdk.OFFLINE)
@@ -617,6 +633,26 @@ class BackendTests(InventoryCase):
         # The turn was given back: the next announcement plays.
         self.assertEqual(sdk.announce("Hi", ["media_player.kitchen"]), [])
         self.play_clip.assert_called_once()
+
+    def test_quiet_hours_are_rechecked_before_every_playback_attempt(self):
+        # Mixed routes across the boundary: Sonos plays, then quiet hours begin before the Home Assistant
+        # speaker and the Alexa call. The one that played stays played; the batch isn't reported as unsent.
+        night = {"on": False}
+
+        async def played(*a):
+            night["on"] = True
+            return {}
+
+        self.play_clip.side_effect = played
+        ids = ["media_player.kitchen", "media_player.tv", "alexa:1:media_player.echo"]
+        with mock.patch("hub.quiet_hours.quiet_now", return_value=False), \
+                mock.patch("hub.quiet_hours.checker", return_value=lambda: night["on"]):
+            self.assertEqual(sdk.announce("Hi", ids, detail=True, respect_quiet_hours=True),
+                             {"media_player.kitchen": sdk.PLAYED, "media_player.tv": sdk.QUIET,
+                              "alexa:1:media_player.echo": sdk.QUIET})
+            night["on"] = False
+            self.assertEqual(sdk.announce("Hi", ids, respect_quiet_hours=True), [])
+        self.call.assert_not_called()
 
     def test_announce_legacy_list_result(self):
         self.play_clip.side_effect = RuntimeError("rejected")

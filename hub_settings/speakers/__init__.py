@@ -318,10 +318,12 @@ async def _ha_play(row, urls, volume):
             await asyncio.sleep(seconds + GAP)
 
 
-async def _sonos_play(job, volume):
+async def _sonos_play(job, volume, quiet=None):
     sdk = _sdk()
     row = job.row
     i = 0
+    if quiet is not None and quiet():
+        return sdk.QUIET
     try:
         for i, (url, seconds) in enumerate(job.urls):
             await sonos.play_clip(row.native_id.split(":", 1)[1], row.address, url, volume)
@@ -339,6 +341,8 @@ async def _sonos_play(job, volume):
             return sdk.OFFLINE
         job.path = "sonos>ha"
         log.info("speakers: %s unreachable (%s), playing through Home Assistant", row.name, exc)
+        if quiet is not None and quiet():  # the fallback is a new attempt: quiet hours may have begun
+            return sdk.QUIET
         try:
             await _ha_play(row, job.urls, volume)
             return sdk.PLAYED
@@ -351,13 +355,16 @@ async def _sonos_play(job, volume):
         return sdk.FAILED
 
 
-async def _alexa(jobs, message):
+async def _alexa(jobs, message, quiet=None):
     sdk = _sdk()
     by_instance = {}
     for job in jobs:
         by_instance.setdefault(job.row.ha_instance, []).append(job)
     out = {}
     for instance, group in by_instance.items():
+        if quiet is not None and quiet():
+            out.update({job.id: sdk.QUIET for job in group})
+            continue
         targets = [j.row.ha_entity for j in group]
         try:
             ok, err = await loop.blocking(lambda i=instance, t=targets: _call_service(
@@ -372,8 +379,10 @@ async def _alexa(jobs, message):
     return out
 
 
-async def _media(job, volume):
+async def _media(job, volume, quiet=None):
     sdk = _sdk()
+    if quiet is not None and quiet():
+        return sdk.QUIET
     try:
         await _ha_play(job.row, job.urls, volume)
         return sdk.PLAYED
@@ -382,8 +391,10 @@ async def _media(job, volume):
         return sdk.FAILED
 
 
-async def deliver(jobs, message, volume, seconds):
-    """Send every job in parallel (the turn is already ours, see :func:`_turn`); ``{id: status}``."""
+async def deliver(jobs, message, volume, seconds, quiet=None):
+    """Send every job in parallel (the turn is already ours, see :func:`_turn`); ``{id: status}``. ``quiet()``
+    (an announce that respects quiet hours) is asked right before every playback attempt, fallbacks included:
+    a speaker reached after quiet hours begin is ``QUIET``; one that already played stays ``PLAYED``."""
     sdk = _sdk()
     played = False
     try:
@@ -391,14 +402,14 @@ async def deliver(jobs, message, volume, seconds):
         alexa = [j for j in jobs if j.route == "alexa"]
         for job in jobs:
             if job.route == "sonos":
-                tasks.append(_sonos_play(job, volume))
+                tasks.append(_sonos_play(job, volume, quiet))
                 ids.append(job.id)
             elif job.route == "ha_media":
-                tasks.append(_media(job, volume))
+                tasks.append(_media(job, volume, quiet))
                 ids.append(job.id)
         results = dict(zip(ids, await asyncio.gather(*tasks))) if tasks else {}
         if alexa:
-            results.update(await _alexa(alexa, message))
+            results.update(await _alexa(alexa, message, quiet))
         played = any(results.get(j.id) == sdk.PLAYED and j.route != "alexa" for j in jobs)
         return results
     finally:
@@ -432,13 +443,13 @@ def _release():
     loop.loop().call_soon_threadsafe(gate.hold, 0)
 
 
-def _send(jobs, message, volume, seconds, deadline, prepare=None):
+def _send(jobs, message, volume, seconds, deadline, prepare=None, quiet=None):
     """Take a turn, run ``prepare()`` (database work, here in the caller's thread), send."""
     _turn(deadline)
     try:
         if prepare is not None:
             prepare()
-        coro = deliver(jobs, message, volume, seconds)
+        coro = deliver(jobs, message, volume, seconds, quiet)
     except BaseException:
         _release()
         raise
@@ -509,6 +520,7 @@ class HubSpeakers:
         """``respect_quiet_hours`` skips the speakers (``quiet``) while the hub is in its quiet hours,
         checked before the speech is made and again once it is our turn to play (SDK 0.68+)."""
         from bdh_sdk.alerts import CHIMES, SILENT
+        from hub import quiet_hours
         from hub.quiet_hours import quiet_now
 
         deadline = time.monotonic() + CALL_TIMEOUT
@@ -542,7 +554,8 @@ class HubSpeakers:
                     raise _Quiet
 
             try:
-                statuses.update(_send(jobs, message, volume, seconds, deadline, still_allowed))
+                statuses.update(_send(jobs, message, volume, seconds, deadline, still_allowed,
+                                      quiet_hours.checker() if respect_quiet_hours else None))
             except _Quiet:
                 statuses.update({j.id: sdk.QUIET for j in jobs})
         return _finish(f"announce {message[:40]!r} chime={chime or '-'}", ids, statuses, jobs, detail,

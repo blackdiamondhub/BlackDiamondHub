@@ -60,6 +60,15 @@ def quiet_now(now=None):
     return is_night(now or timezone.now(), night_window(), site_tz())
 
 
+def checker():
+    """A no-argument function answering :func:`quiet_now` for the window and zone read now: no database, so
+    the speakers' event loop can ask it right before every playback attempt."""
+    from django.utils import timezone
+
+    window, tz = night_window(), site_tz()
+    return lambda: is_night(timezone.now(), window, tz)
+
+
 def status(now=None):
     """The broker's ``hub.quiet_hours`` answer (bdh_sdk.quiet_hours)."""
     from django.utils import timezone
