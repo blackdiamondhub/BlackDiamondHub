@@ -121,7 +121,7 @@
 
     function textOnly(msg) {
         return !!msg && (msg.embed_url === undefined || msg.embed_url === null || msg.embed_url === '')
-            && typeof msg.message === 'string' && msg.message.length > 0 && msg.message.length <= MAX_MESSAGE;
+            && typeof msg.message === 'string' && msg.message.length > 0 && Array.from(msg.message).length <= MAX_MESSAGE;
     }
 
     function toneOf(msg) {

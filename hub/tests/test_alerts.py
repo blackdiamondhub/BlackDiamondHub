@@ -535,6 +535,20 @@ class AlertsJsPathTests(SimpleTestCase):
         self.assertEqual(self.shown([page]), ["/apps/cams/_bare/door/"])
         self.assertEqual(Alert(app="smarthq", key="k", title="t", message="m").as_dict()["embed_url"], "")
 
+    def test_the_message_limit_counts_characters_as_the_sdk_does(self):
+        # Review A12: 400 code points, not UTF-16 units. A supplementary character (two units) at the boundary.
+        from bdh_sdk import alerts as sdk_alerts
+
+        at = "x" * 399 + "\U0001F9FA"  # 400 characters, 401 UTF-16 units
+        over = "x" * 400 + "\U0001F9FA"
+        Alert(app="smarthq", key="k", title="t", message=at)  # the SDK takes it
+        with self.assertRaises(ValueError):
+            Alert(app="smarthq", key="k", title="t", message=over)
+        self.assertEqual(sdk_alerts.MAX_MESSAGE, 400)
+        msgs = [{"type": "alert", "app": "smarthq", "key": f"k{i}", "title": "t", "message": m}
+                for i, m in enumerate((at, over))]
+        self.assertEqual(self.shown(msgs), ["text", None])
+
     def test_text_only_draws_with_text_content_and_fixed_tones(self):
         # The page never parses the message as markup, and an unknown tone gets the plain look.
         import json
