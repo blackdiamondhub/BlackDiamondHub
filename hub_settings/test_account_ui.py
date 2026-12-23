@@ -6,6 +6,7 @@ from unittest import mock
 
 from django.contrib.auth.models import User
 from django.test import override_settings, tag
+from selenium.common.exceptions import StaleElementReferenceException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
@@ -83,7 +84,9 @@ class AccountCardUiTest(SeleniumTestCase):
         return self.browser.find_element(By.CSS_SELECTOR, '#account [data-acct="mfa_verify"]')
 
     def wait(self, check, timeout=10):
-        return WebDriverWait(self.browser, timeout, poll_frequency=0.1).until(lambda d: check())
+        # The script replaces the card's HTML while a check may be reading it: a stale element is "not yet".
+        return WebDriverWait(self.browser, timeout, poll_frequency=0.1,
+                             ignored_exceptions=(StaleElementReferenceException,)).until(lambda d: check())
 
     def test_a_formatted_paste_is_cleaned_as_the_sdk_does(self):
         self.type_code("482\u2013913")  # an en dash, as a mail client may format it
