@@ -344,6 +344,10 @@ USED = "This page is out of date: the sign-in was used or opened on another scre
 #: Send code got no answer and the attempt moved to the code stage anyway (plan §1.8.1 step 7, ux.md v5.6).
 MAYBE_SENT = ("A code may be on its way", "GE didn't answer, so the hub can't tell if a code was sent. If one "
               "arrives, type it in below. If nothing arrives within a minute, tap Send a new code.")
+#: The code stage says GE didn't answer, but this read has no tap to say whether that was Send code or Sign in
+#: (review round 3): neither "a code may be on its way" nor "code sent" is known. Placeholder pending UX.
+UNSURE = ("Waiting for GE", "GE didn't answer the hub's last step. If you have a code from GE, type it in below. "
+          "If none arrives within a minute, tap Send a new code.")
 #: ``error`` (the hub knows nothing was sent, review A5) per tapped action; anything that may have gone out
 #: is ``no_answer`` and keeps its note above.
 ERROR_NOTES_BY_ACTION = {
@@ -435,8 +439,11 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
     c["lost"] = json.dumps({**{a: _no_answer(a, state.state)[1] for a in NO_ANSWER_NOTES}, "used": USED})
     wait = max((t for t in (state.hold_until, state.retry_at) if t and t > now), default=None)
     err = state.last_error
-    maybe_sent = state.state == "needs_mfa" and state.mfa_stage == "code" and (
-        err == "no_answer" or (outcome == "no_answer" and tapped == "mfa_send"))
+    in_code = state.state == "needs_mfa" and state.mfa_stage == "code"
+    # The tap this answers decides (review round 3): only a Send code can leave a code that may be on its way; a
+    # Sign in that got no answer is still "Code sent" with its own note. A read with no tap can't tell the two.
+    maybe_sent = in_code and tapped == "mfa_send" and (err == "no_answer" or outcome == "no_answer")
+    unsure = in_code and not tapped and err == "no_answer"
 
     def button(text, action, primary=True):
         b = {"label": text, "action": action, "primary": primary, "until": None, "ready": text}
@@ -499,6 +506,8 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
         c.update(icon="fa-envelope", head="Code sent", text=SENT)
         if maybe_sent:
             c.update(head=MAYBE_SENT[0], text=MAYBE_SENT[1])
+        elif unsure:
+            c.update(head=UNSURE[0], text=UNSURE[1])
         resend = state.resend_at if state.resend_at and state.resend_at > now else None
         if wait and err in ("too_soon", "daily_limit"):
             # The tap's own wait governs the resend it answered, over a resend_at read before it (review R4).
@@ -516,7 +525,7 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
         if err == "busy" and wait:
             c.update(icon="fa-clock", head="GE asked the hub to wait",
                      text=f"GE is getting too many requests right now. You can try again at {when(wait)}.")
-        elif err in ERROR_NOTES and not maybe_sent:
+        elif err in ERROR_NOTES and not (err == "no_answer" and in_code):  # the heading or the tap's note says it
             c["notes"].append(_note(*ERROR_NOTES[err]))
     elif s == "needs_mfa":
         if err == "save_failed":

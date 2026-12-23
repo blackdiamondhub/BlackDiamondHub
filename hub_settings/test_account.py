@@ -632,6 +632,39 @@ class RedrawTests(Base):
         self.assertIn(account.NO_ANSWER_NOTES["mfa_verify"][1], shown(got["html"]))
         self.assertEqual(len(self.app.taps()), 1)
 
+    def test_a_lost_sign_in_with_ges_no_answer_in_the_state_keeps_its_own_note(self):
+        # Review round 3: Sign in timed out; the app's state still on the code stage with last_error="no_answer".
+        # The answer to that tap names Sign in, never "A code may be on its way".
+        import requests
+
+        self.app.state = {"state": "needs_mfa", "mfa_stage": "code", "challenge": "c-code-1", "purpose": "mfa"}
+        self.page()
+        real = self.app.__call__
+
+        def lost(install, method, path, payload, **kw):
+            got = real(install, method, path, payload, **kw)
+            if payload["hook"] == "account_accept":
+                self.app.state = {**self.app.state, "last_error": "no_answer"}
+                raise requests.Timeout("slow")
+            return got
+
+        with mock.patch.object(remote, "signed_request", lost):
+            got = self.tap("mfa_verify", "c-code-1", code=CODE).json()
+        html = self.card(got["html"])
+        self.assertEqual((got["outcome"], got["state"]), ("no_answer", "needs_mfa"))
+        self.assertIn(account.NO_ANSWER_NOTES["mfa_verify"][1], html)
+        self.assertIn("Code sent", html)
+        self.assertNotIn(account.MAYBE_SENT[0], html)
+        self.assertNotIn(account.NO_ANSWER_NOTES["mfa_send"][1], html)
+        # The browser's lost-answer read for that Sign in says the same; a plain read is neutral.
+        html = self.card(self.client.get(self.url + "?account=1&lost=mfa_verify", **LAN).json()["html"])
+        self.assertIn(account.NO_ANSWER_NOTES["mfa_verify"][1], html)
+        self.assertNotIn(account.MAYBE_SENT[0], html)
+        html = self.card(self.client.get(self.url + "?account=1", **LAN).json()["html"])
+        self.assertIn(account.UNSURE[0], html)
+        self.assertNotIn(account.MAYBE_SENT[0], html)
+        self.assertEqual(len(self.app.taps()), 1)
+
     def test_a_resend_told_too_soon_waits_for_its_retry_at(self):
         # Review R4: the card's resend_at is already past when the resend is answered too_soon: the resend
         # waits for the tap's retry_at. A long wait names the time instead of counting down.
@@ -719,7 +752,8 @@ class CardTests(TestCase):
 
     def test_a_send_with_no_answer_reads_as_a_code_that_may_be_on_its_way(self):
         # ux.md v5.6: the connector moved to the code stage after a Send with no answer (plan §1.8.1 step 7).
-        for c in (self.card(state="needs_mfa", mfa_stage="code", last_error="no_answer", resend_at=1059.0),
+        for c in (self.card(state="needs_mfa", mfa_stage="code", last_error="no_answer", resend_at=1059.0,
+                            tapped="mfa_send"),
                   self.card(state="needs_mfa", mfa_stage="code", resend_at=1059.0, outcome="no_answer",
                             tapped="mfa_send")):
             self.assertEqual((c["icon"], c["head"], c["text"]), ("fa-envelope",) + account.MAYBE_SENT)
@@ -729,6 +763,17 @@ class CardTests(TestCase):
         c = self.card(state="needs_mfa", mfa_stage="code", outcome="no_answer", tapped="mfa_verify")
         self.assertEqual(c["head"], "Code sent")
         self.assertIn("Not signed in yet: GE didn't answer.", c["notes"][0]["text"])
+        # Review round 3: the same with the app's own last_error="no_answer": the known tap wins.
+        c = self.card(state="needs_mfa", mfa_stage="code", last_error="no_answer", outcome="no_answer",
+                      tapped="mfa_verify")
+        self.assertEqual((c["head"], c["text"]), ("Code sent", account.SENT))
+        self.assertEqual([n["text"] for n in c["notes"]], [account.NO_ANSWER_NOTES["mfa_verify"][1]])
+        # A read with no tap can't tell Send from Sign in: neutral copy, no step-specific line.
+        c = self.card(state="needs_mfa", mfa_stage="code", last_error="no_answer", resend_at=1059.0)
+        self.assertEqual((c["icon"], c["head"], c["text"], c["notes"]), ("fa-envelope",) + account.UNSURE + ([],))
+        self.assertEqual((c["code"]["resend_at"], c["code"]["sign"]), (1059.0, "Sign in"))
+        for text in (account.MAYBE_SENT[0], "Code sent", "a code was sent", "Sign in again with the same code"):
+            self.assertNotIn(text, c["head"] + c["text"])
 
     def test_a_resend_cooldown_does_not_claim_a_recent_sign_in(self):
         # Review R4/R3: code-stage too_soon is the resend cooldown; its countdown stays.
