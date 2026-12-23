@@ -59,6 +59,8 @@ class AppSecret(models.Model):
     key_id = models.CharField(max_length=32)
     nonce = models.BinaryField()
     ciphertext = models.BinaryField()
+    # The rotation counter of a versioned secret (bdh_sdk.secrets.set(rev=)); None for every other.
+    rev = models.BigIntegerField(null=True, blank=True)
     created = models.DateTimeField(auto_now_add=True)
     updated = models.DateTimeField(auto_now=True)
     updated_by = models.ForeignKey(
@@ -253,3 +255,29 @@ class Preference(models.Model):
 
     def __str__(self):
         return f"{self.kind}: {self.text}"
+
+
+class AccountChallenge(models.Model):
+    """One account-card button the hub rendered (plan §1.7.1): a tap is honoured only by consuming its
+    row: one ``UPDATE`` matching every field, an unexpired ``expires_at`` and no ``consumed_at`` sets
+    ``consumed_at``. A redraw never changes an existing row (who it was rendered for, its expiry, whether
+    it was used), so a challenge the app hands out again is never re-armed or moved to another session.
+    Rows are swept a day after they expire. Only the hash of the challenge is kept. A save of the app's
+    account settings deletes its rows."""
+
+    challenge_hash = models.CharField(max_length=64, unique=True)
+    app_id = models.CharField(max_length=64)
+    install_pk = models.BigIntegerField()
+    image_digest = models.CharField(max_length=255, blank=True, default="")
+    purpose = models.CharField(max_length=16)
+    stage = models.CharField(max_length=8, blank=True, default="")
+    user_id = models.BigIntegerField()
+    session_hash = models.CharField(max_length=64)
+    cred_rev = models.CharField(max_length=64)
+    created_at = models.DateTimeField(default=timezone.now)
+    expires_at = models.DateTimeField()
+    consumed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["app_id"], name="hub_setting_app_id_7c1f0e_idx"),
+                   models.Index(fields=["expires_at"], name="hub_setting_expires_4b2d9a_idx")]

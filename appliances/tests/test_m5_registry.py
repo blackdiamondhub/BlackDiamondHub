@@ -352,7 +352,8 @@ class RegisterTests(OpsBase):
         self.assertEqual(self.register(), {"status": "connected", "key": a.key})
         self.assertFalse(ApplianceProposal.objects.exists())
         self.assertEqual(self.ok("appliances.mine", {})["appliances"],
-                         [{"key": a.key, "type": FEEDER, "name": "Kitchen", "extends": EXT_ID, "local_id": "d1"}])
+                         [{"key": a.key, "type": FEEDER, "name": "Kitchen", "extends": EXT_ID, "local_id": "d1",
+                           "binding_gen": b.pk}])
 
     def test_two_devices_with_clashing_slugs_get_distinct_keys(self):
         self.register(local_id="A 1")

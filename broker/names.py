@@ -64,6 +64,19 @@ def _catalog_app(app_id, data):
     return entry if isinstance(entry, dict) else {}
 
 
+DESCRIPTION_MAX = 200
+
+
+def app_description(app_id, data=None):
+    """The catalog's one-line description of ``app_id`` as plain text, or "" (unknown, control characters or
+    longer than ``DESCRIPTION_MAX``). Used as a connector's Settings page subtitle."""
+    text = _catalog_app(app_id, data).get("description")
+    if not isinstance(text, str) or any(ord(c) < 32 or ord(c) == 127 for c in text):
+        return ""
+    text = " ".join(text.split())
+    return text if len(text) <= DESCRIPTION_MAX else ""
+
+
 def _spec_tile(spec):
     tiles = getattr(spec, "tiles", None) or ()
     return tiles[0] if tiles else None

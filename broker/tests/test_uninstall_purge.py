@@ -43,6 +43,7 @@ DROPPED = {
 
 KEPT = {
     "broker.AuditEntry": "audit",
+    "hub_settings.AccountChallenge": "security: a consumed challenge stays so no redraw re-arms it; swept after a day",
     "broker.IssuedGeneration": "security: a token generation is never given to the app id again",
     "broker.PendingOp": "operation journal, settled by broker.oplog",
     "broker.TicketUse": "security: spent tickets, pruned once expired",

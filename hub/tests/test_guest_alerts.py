@@ -91,6 +91,26 @@ class GuestAlertTests(TransactionTestCase):
         self.assertEqual([(m["app"], m["key"], m["guest_ok"]) for m in got],
                          [("sentinel", "s", True), ("cams", "c", False)])
 
+    def test_smarthq_text_pop_ups_reach_guests_but_admins_only_stays_private(self):
+        def done(**kw):
+            return Alert(app="smarthq", key="done:A1", title="Laundry done", ttl=15,
+                         message="The laundry cycle has completed.", **kw)
+
+        async def run():
+            guest = self.screen()
+            await self.connect(guest)
+            await self.push(done(admins_only=True))
+            await self.push(done())
+            got = await guest.receive_json_from(timeout=2)
+            self.assertTrue(await guest.receive_nothing(timeout=0.3))
+            await guest.disconnect()
+            return got
+
+        self.assertNotIn("smarthq", guest_access.shared_ids())
+        got = async_to_sync(run)()
+        self.assertEqual((got["app"], got["guest_ok"], got["message"], got["embed_url"], got["admins_only"]),
+                         ("smarthq", True, "The laundry cycle has completed.", "", False))
+
     def test_t9_unshare_clears_open_pop_ups(self):
         async def run():
             guest = self.screen()

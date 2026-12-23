@@ -472,10 +472,13 @@ def _guest_row(install, shares):
 def connectors(request, errors=None, form=None, status=200):
     from broker import grants
 
+    from hub_settings.account import account_admin, account_keys
+
     from . import bindings, connector_ops
     from .control import access
 
     now = timezone.now()
+    admin = account_admin(request)  # a wall screen never asks an app for account data (review A1)
     notes = _notes(request)
     shares = access.shared_list()
     rows = []
@@ -496,17 +499,34 @@ def connectors(request, errors=None, form=None, status=200):
                           "source": _source_line(install, install.app_id) if own else ""})
         # An app that finds its appliances itself (appliances.register) adds none by hand here.
         finds = grants.APPLIANCES_REGISTER in (install.requested_permissions or ())
+        account = _account_line(request, install) if admin and account_keys(install) else None
         rows.append({"install": install, "name": _install_name(install), "types": [(t, _type_title(t)) for t in types],
                      "appliances": items, "guests": _guest_row(install, shares), "finds": finds,
-                     "settle_note": _settle_note(install)})
+                     "settle_note": _settle_note(install), "account": account,
+                     "account_app": bool(account_keys(install))})
     form = form or {}
     q = request.GET
-    found = _found_rows(connector_ops.found(), just_ignored=notes.pop("ignored_pk", ""))
-    return _render(request, "appliances/connectors.html", "connectors", paused=quiesce.notice(), rows=rows,
-                   loose=_loose_rows(now),
-                   found=found, ignored=_ignored_rows(connector_ops.ignored()),
-                   errors_for=(errors or {}).get(form.get("app_id"), {}), form=form, created=q.get("created", ""),
-                   deleted=q.get("deleted") == "1", status=status, **notes)
+    # An account connector's machines are picked on its own Settings page (Listen), never here (#592).
+    on_page = {r["install"].app_id for r in rows if r["account_app"]}
+    found = _found_rows([p for p in connector_ops.found() if p.app_id not in on_page],
+                        just_ignored=notes.pop("ignored_pk", ""))
+    response = _render(request, "appliances/connectors.html", "connectors", paused=quiesce.notice(), rows=rows,
+                       loose=_loose_rows(now),
+                       found=found, ignored=_ignored_rows(connector_ops.ignored()),
+                       errors_for=(errors or {}).get(form.get("app_id"), {}), form=form,
+                       created=q.get("created", ""), deleted=q.get("deleted") == "1", status=status, **notes)
+    if any(r["account_app"] for r in rows):
+        response["Cache-Control"] = "private, no-store"  # it can carry an account's state (review A1)
+    return response
+
+
+def _account_line(request, install):
+    """The sign-in line on an account connector's card, linking to its Settings page (ux.md §5)."""
+    from hub_settings import account
+
+    state, rev = account.read_state(request, install)
+    return {**account.connectors_line(install, state, rev, _install_name(install)),
+            "url": reverse("hub_settings_app", args=[install.app_id])}
 
 
 def _settle_note(install):
@@ -612,6 +632,23 @@ def _posted_proposal(request, pk):
     return ApplianceProposal.objects.filter(pk=pk).first()
 
 
+def _account_check(request, p):
+    """For an account connector's proposal (review A3): the account's current list, read outside every lock,
+    or ``ConnectError("changed")`` when it can't vouch for the machine now. None for any other connector."""
+    from broker.models import AppInstall
+    from hub_settings import account
+
+    from . import connector_ops
+
+    install = AppInstall.objects.filter(pk=p.install_id, app_id=p.app_id).first()
+    if install is None or not account.account_keys(install):
+        return None
+    check = account.listen_check(request, install, p.local_id) if account.account_admin(request) else None
+    if check is None:
+        raise connector_ops.ConnectError("changed")
+    return check
+
+
 @staff_page
 @require_POST
 def proposal_connect(request, pk):
@@ -625,8 +662,9 @@ def proposal_connect(request, pk):
         return redirect(reverse("appliances_connectors"))
     name = request.POST.get("appliance_name")
     try:
+        check = _account_check(request, p)
         appliance = connector_ops.connect(p.pk, request.user, name=name if name is not None else None,
-                                          stamp=request.POST.get("stamp", ""))
+                                          stamp=request.POST.get("stamp", ""), account_check=check)
     except connector_ops.ConnectError as exc:
         _flash(request, connect_err=CONNECT_ERRORS.get(exc.code, CONNECT_ERRORS["gone"]))
         return redirect(reverse("appliances_connectors") + "#found")

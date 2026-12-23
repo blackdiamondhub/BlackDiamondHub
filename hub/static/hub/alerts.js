@@ -54,10 +54,14 @@
             '<button type="button" class="hub-alert-close" aria-label="Close">' +
             '<i class="fas fa-times"></i></button></div>' +
             '<div class="hub-alert-frame"></div>' +
+            '<div class="hub-alert-textonly"><i class="hub-alert-glyph fas" aria-hidden="true"></i>' +
+            '<div class="hub-alert-message"></div>' +
+            '<button type="button" class="hub-alert-dismiss">Dismiss</button></div>' +
             '<div class="hub-alert-bar"><span></span></div></div>';
         root.addEventListener('click', e => {
             if (e.target.closest('.hub-alert-keep')) keepOpen();
-            else if (e.target === root || e.target.closest('.hub-alert-close')) close();
+            else if (e.target === root || e.target.closest('.hub-alert-close')
+                || e.target.closest('.hub-alert-dismiss')) close();
         });
         document.body.appendChild(root);
     }
@@ -73,7 +77,7 @@
     /* Stop the countdown; the alert stays until closed, up to a safety cap so a
      * forgotten live feed doesn't stream (and hold off the screensaver) forever. */
     function keepOpen() {
-        if (!current || kept) return;
+        if (!current || kept || textOnly(current)) return;
         setKept(true);
         clearTimeout(closeTimer);
         closeTimer = setTimeout(close, KEEP_MAX_S * 1000);
@@ -82,7 +86,7 @@
     /* While held the alert behaves as kept open (with the same safety cap); on
      * release a not-kept alert gets a fresh short countdown. */
     function hold(on) {
-        if (!current || held === on) return;
+        if (!current || held === on || textOnly(current)) return;
         held = on;
         root.classList.toggle('held', on);
         if (kept) return;
@@ -108,6 +112,33 @@
         bar.style.transform = 'scaleX(0)';
     }
 
+    /* A text-only alert (bdh_sdk.alerts.Alert.message): no app page, so the hub
+     * draws it. Every field from the payload goes in with textContent, and the
+     * tone only picks from these fixed maps. */
+    const TONE_CLASS = {'': '', warn: 'tone-warn'};
+    const TONE_GLYPH = {'': 'fa-bell', warn: 'fa-triangle-exclamation'};
+    const MAX_MESSAGE = 400;
+
+    function textOnly(msg) {
+        return !!msg && (msg.embed_url === undefined || msg.embed_url === null || msg.embed_url === '')
+            && typeof msg.message === 'string' && msg.message.length > 0 && Array.from(msg.message).length <= MAX_MESSAGE;
+    }
+
+    function toneOf(msg) {
+        return typeof msg.tone === 'string' && Object.prototype.hasOwnProperty.call(TONE_CLASS, msg.tone)
+            ? msg.tone : '';
+    }
+
+    function drawText(alert) {
+        // Leaving an embedded alert: drop its iframe so a live feed stops.
+        root.querySelector('.hub-alert-frame').textContent = '';
+        const tone = toneOf(alert);
+        Object.keys(TONE_CLASS).forEach(t => { if (TONE_CLASS[t]) root.classList.remove(TONE_CLASS[t]); });
+        if (TONE_CLASS[tone]) root.classList.add(TONE_CLASS[tone]);
+        root.querySelector('.hub-alert-glyph').className = 'hub-alert-glyph fas ' + TONE_GLYPH[tone];
+        root.querySelector('.hub-alert-message').textContent = alert.message;
+    }
+
     function hush() {
         if (stopVoice) stopVoice();
         stopVoice = null;
@@ -130,14 +161,18 @@
             if (alert.wake !== false && saver.wake) saver.wake();
             if (saver.pause) saver.pause();
         }
-        const same = current && current.key === alert.key && current.embed_url === alert.embed_url;
+        const text = textOnly(alert);
+        const same = current && current.key === alert.key && current.embed_url === alert.embed_url
+            && textOnly(current) === text;
         current = alert;
         // Delivered just now, so the hub checked its audience just now.
         current.checked = Date.now();
         // A new alert chimes; repeats (another ring) stay quiet unless they ask to
         // resound, and the night window is always quiet.
         if ((!same || alert.resound) && !alert.quiet && !(saver && saver.isNight && saver.isNight())) sound(alert);
-        if (!same) {
+        root.classList.toggle('text-only', text);
+        if (text) drawText(alert);
+        if (!same && !text) {
             const frame = root.querySelector('.hub-alert-frame');
             frame.textContent = '';
             const iframe = el('iframe');
@@ -281,7 +316,7 @@
             if (msg && msg.type === 'screen') named(msg.id);
             else if (msg && msg.type === 'assist') assist(msg);
             else if (msg && msg.type === 'assist_end') conversation(false);
-            else if (msg && msg.type === 'alert' && alertUrl(msg)) show(msg);
+            else if (msg && msg.type === 'alert' && (textOnly(msg) || (!msg.message && alertUrl(msg)))) show(msg);
             else if (msg && msg.type === 'clear') cleared(msg);
             else if (msg && msg.type === 'dismiss' && current
                 && current.app === msg.app && current.key === msg.key) close();

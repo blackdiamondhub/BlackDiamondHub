@@ -155,6 +155,9 @@ def mine(install, grants, payload):
             ref["extends"] = b.contract
         if a.local_id:
             ref["local_id"] = a.local_id
+        # bdh-sdk 0.68 ApplianceRef.binding_gen: the active binding (a new one on every re-listen), so the
+        # connector drops what it held for an earlier one (plan §4.4).
+        ref["binding_gen"] = b.pk
         out.append(ref)
     return {"appliances": out}
 
@@ -374,7 +377,7 @@ def _connected(app_id, local_id, install_pk):
     return a
 
 
-def connect(proposal_pk, by, name=None, stamp=None):
+def connect(proposal_pk, by, name=None, stamp=None, account_check=None, audit=None):
     """An admin's Connect: the proposal becomes an appliance bound to its install (or the appliance it
     names is bound again and marked connected), named ``name`` (the admin's; the connector's name when
     None). Connecting an ignored one stops ignoring it. Returns the appliance. Raises :class:`ConnectError`
@@ -384,9 +387,20 @@ def connect(proposal_pk, by, name=None, stamp=None):
     had none): Connect authorises exactly that proposal and that build, checked under the app's lease, the
     install row lock and the proposal row lock, with ``serves`` checked again there. None: no page (code
     and tests), no stamp check. Idempotent: once the proposal is consumed, Connect again returns the
-    appliance it became."""
+    appliance it became.
+
+    ``account_check`` ``(serial, machines, machines_cred_rev)``: a Listen On from Settings → <app> (#592,
+    plan §0.5.10 item 2). The machines list was read from the app's ``account`` hook outside any lock; under
+    the install row lock (the one a credential save takes) the hub's ``cred_rev`` must still be the list's
+    and the proposal's serial must be in it, else ``stale`` and nothing is bound. An account connector (its
+    manifest has ``account_settings``) binds only with one (review A3): every Connect path must vouch for
+    the machine with the account's current list.
+
+    ``audit``: an ``appliance_bind`` entry's detail, recorded in the bind's transaction only when this call
+    binds (never on the idempotent return of a Connect that already happened)."""
     from broker import leases
-    from broker.models import AppInstall
+    from broker.models import AppInstall, AuditEntry
+    from hub_settings.account import account_keys
 
     from . import bindings, rules
     from .control import epoch
@@ -418,6 +432,10 @@ def connect(proposal_pk, by, name=None, stamp=None):
             raise ConnectError("not_a_connector")
         if stamp is not None and stamp != connect_stamp(p, install):
             raise ConnectError("changed")
+        if account_check is None and account_keys(install):
+            raise ConnectError("stale")
+        if account_check is not None and not _on_account(install, p, account_check):
+            raise ConnectError("stale")
         if not bindings.serves(install, p.type):
             raise ConnectError("not_a_connector")
         if name is not None:
@@ -435,6 +453,8 @@ def connect(proposal_pk, by, name=None, stamp=None):
             else:
                 raise ConnectError("key_taken")
             ApplianceProposal.objects.filter(pk=p.pk).delete()
+            if audit:
+                AuditEntry.record(p.app_id, "appliance_bind", True, f"{appliance.key}: {audit}")
             return appliance
         # A known appliance (a rollback-era row, or one whose connector was reinstalled): bound again and
         # marked connected. Only the very appliance this app found: its (app, local id) never moves.
@@ -452,6 +472,8 @@ def connect(proposal_pk, by, name=None, stamp=None):
         if current is None:
             bindings._quiet(appliance, now)
             bindings._new_binding(appliance, install, Binding.ADMIN, by, now)
+            if audit:
+                AuditEntry.record(p.app_id, "appliance_bind", True, f"{appliance.key}: {audit}")
         Appliance.objects.filter(pk=appliance.pk).update(approved_at=now)
         epoch.ensure(appliance.pk)
         epoch.bump(appliance.pk)
@@ -459,6 +481,70 @@ def connect(proposal_pk, by, name=None, stamp=None):
     appliance.refresh_from_db()
     rules.evaluate(appliance)
     return appliance
+
+
+def _on_account(install, p, account_check):
+    """Whether the proposal ``p`` is on the account list ``account_check`` still vouches for (the caller
+    holds ``install``'s row lock)."""
+    from hub_settings.account import install_cred_rev
+
+    serial, machines, machines_rev = account_check
+    return (bool(machines_rev) and machines_rev == install_cred_rev(install) and serial == p.local_id
+            and serial in tuple(machines or ()))
+
+
+def listen_off(install_pk, appliance_pk, expected_gen, by):
+    """Settings → <app>'s Listen Off (#592, plan §0.5.10 item 1): end the appliance's binding to
+    ``install_pk`` and propose it again, in one step, only while its active binding is still
+    ``expected_gen`` (the one the page showed). Readings, events and history stay; the next On is
+    :func:`connect` on that proposal (the same appliance, a new binding).
+
+    Locks as :func:`bindings.bind`: the app's lease, the appliance's strict history fence (held through
+    commit), ``rules._lock``, then install → appliance → binding → proposal. Everything the proposal
+    holds comes from the locked install and appliance. Returns the proposal; raises
+    :class:`ConnectError` (``stale``: nothing changed; ``busy``: the fence couldn't be taken) or
+    ``leases.Busy``."""
+    from appliance_history.store import FenceUnavailable
+    from broker import leases
+    from broker.models import AppInstall
+
+    from . import bindings, rules
+    from .models import Appliance, ApplianceProposal, Binding
+
+    app_id = AppInstall.objects.filter(pk=install_pk).values_list("app_id", flat=True).first()
+    key = Appliance.objects.filter(pk=appliance_pk).values_list("key", flat=True).first()
+    if app_id is None or key is None or not isinstance(expected_gen, int):
+        raise ConnectError("stale")
+    try:
+        with leases.held(app_id, "bind"), bindings.history_fence([key], strict=True), rules._lock, \
+                transaction.atomic():
+            install = AppInstall.objects.select_for_update().filter(pk=install_pk, app_id=app_id).first()
+            appliance = Appliance.objects.select_for_update().filter(pk=appliance_pk, key=key).first()
+            if install is None or appliance is None:
+                raise ConnectError("stale")
+            b = Binding.objects.select_for_update().filter(appliance=appliance, until__isnull=True).first()
+            if (b is None or b.pk != expected_gen or b.install_id != install.pk or not appliance.local_id
+                    or appliance.source_app != install.app_id or appliance.remove_requested_at is not None):
+                raise ConnectError("stale")
+            p = (ApplianceProposal.objects.select_for_update()
+                 .filter(app_id=install.app_id, local_id=appliance.local_id).first())
+            now = timezone.now()
+            who = getattr(by, "get_username", lambda: "")()
+            bindings._end_locked(appliance, "listen_off", now, detail=f" by {who}" if who else "")
+            fields = {"install_id": install.pk, "publisher": install.publisher or "", "type": appliance.type,
+                      "contract": bindings.contract_for(install, appliance.type), "name": appliance.name,
+                      "identity": dict(appliance.identity or {}), "appliance_id": appliance.pk, "updated": now}
+            if p is None:
+                p = ApplianceProposal.objects.create(app_id=install.app_id, local_id=appliance.local_id,
+                                                     created=now, **fields)
+            else:
+                for k, v in fields.items():
+                    setattr(p, k, v)
+                p.save()
+            rules.evaluate(appliance, now)
+    except FenceUnavailable:
+        raise ConnectError("busy") from None
+    return p
 
 
 def ignore(proposal_pk):

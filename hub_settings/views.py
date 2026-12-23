@@ -500,14 +500,29 @@ def _save(request, spec, saved, values):
             if value:  # blank = keep the current secret
                 vault.set_secret(spec.id, key, value, user=request.user)
                 AppSetting.objects.filter(app_id=spec.id, key=key).delete()
+                _account_changed(spec, key)
             continue
         if key in saved:
             if saved[key] != value:
                 row = AppSetting.objects.get(app_id=spec.id, key=key)
                 row.value, row.updated_by = value, request.user
                 row.save()
+                _account_changed(spec, key)
         elif value != store.fallback(spec.id, setting):
             AppSetting.objects.create(app_id=spec.id, key=key, value=value, updated_by=request.user)
+            _account_changed(spec, key)
+
+
+def _account_changed(spec, key):
+    """A save of a sign-in key (``account_settings``) ends every open account-card challenge: the
+    connector's paused attempt was for the old credentials (plan §1.4). Runs in the save's transaction. The
+    rows are marked used, not deleted, so a redraw can't arm the same challenge again."""
+    if key in (getattr(spec, "account_settings", None) or ()):
+        from django.utils import timezone as tz
+
+        from .models import AccountChallenge
+
+        AccountChallenge.objects.filter(app_id=spec.id, consumed_at__isnull=True).update(consumed_at=tz.now())
 
 
 def _secret_keys(spec):
@@ -556,14 +571,20 @@ def app_settings(request, app_id):
         reset = request.POST.get("_use_default")
         if reset:
             with _still_installed(spec, install_pk):
-                AppSetting.objects.filter(app_id=spec.id, key=reset).delete()
+                if AppSetting.objects.filter(app_id=spec.id, key=reset).delete()[0]:
+                    _account_changed(spec, reset)
             return redirect(f"{request.path}?saved=1")
         clear = request.POST.get("clear_secret")
         if clear:
             if clear in _secret_keys(spec):
                 with _still_installed(spec, install_pk):
-                    vault.delete_secret(spec.id, clear)
-                    AppSetting.objects.filter(app_id=spec.id, key=clear).delete()
+                    try:
+                        vault.delete_secret(spec.id, clear)
+                    except vault.Versioned:
+                        pass  # an app's rotating token, not something this page clears
+                    else:
+                        AppSetting.objects.filter(app_id=spec.id, key=clear).delete()
+                        _account_changed(spec, clear)
             return redirect(f"{request.path}?saved=1")
         values, errors, raw = {}, {}, {}
         store_ok = None
@@ -607,17 +628,189 @@ def app_settings(request, app_id):
             return saved_redirect(request, f"{request.path}?saved=1")
         if guests is not None and request.POST.get("guests_card") == "1":
             guests["shared"] = request.POST.get("guests") == "on"
-        return _render(request, "hub_settings/app.html", spec.id, spec=spec, label=_label(spec),
-                       rows=_rows(spec, saved, raw, errors), pages=_pages(spec), has_errors=True,
-                       guests=guests, has_text=_has_text(spec), status=400)
+        rows = _rows(spec, saved, raw, errors)
+        return _private(spec, _render(request, "hub_settings/app.html", spec.id, spec=spec, label=_label(spec),
+                                      rows=rows, pages=_pages(spec), has_errors=True, guests=guests,
+                                      has_text=_has_text(spec), status=400, **_account_page(request, spec, rows)))
 
     pages = _pages(spec)
     if not spec.settings and len(pages) == 1 and guests is None:
         # Nothing to show here but one link: skip straight to the page.
         return redirect(pages[0]["url"])
-    return _render(request, "hub_settings/app.html", spec.id, spec=spec, label=_label(spec),
-                   rows=_rows(spec, saved), pages=pages, guests=guests, has_text=_has_text(spec),
-                   just_saved=request.GET.get("saved") == "1")
+    if request.GET.get("account") == "1" and getattr(spec, "account", None):
+        # The account card polling while a sign-in finishes, or redrawing after the browser lost a tap's
+        # answer: that tap may have gone out, so it shows GE-didn't-answer and is never resent (review A5).
+        from .account import TAP_TIMING
+
+        lost = request.GET.get("lost", "")
+        if lost in TAP_TIMING:
+            return _account_json(request, spec, None, outcome="no_answer", tapped=lost)
+        return _account_json(request, spec, None)
+    rows = _rows(spec, saved)
+    return _private(spec, _render(request, "hub_settings/app.html", spec.id, spec=spec, label=_label(spec),
+                                  rows=rows, pages=pages, guests=guests, has_text=_has_text(spec),
+                                  just_saved=request.GET.get("saved") == "1", **_account_page(request, spec, rows)))
+
+
+# -- a connector's cloud sign-in and its machines (#592, ux.md §2-4) ---------------------------------------
+
+def _account_install(spec):
+    from broker.models import AppInstall
+
+    if not getattr(spec, "account", None):
+        return None
+    return AppInstall.objects.filter(app_id=spec.id).first()
+
+
+#: A tap's outcomes that carry a `retry_at` the card waits for (ux.md §8.17).
+WAIT_OUTCOMES = ("busy", "daily_limit", "too_soon", "too_many")
+
+
+def _account_cards(request, spec, install, *, outcome=None, retry_at=None, tapped=None, m_outcome=None, failed=""):
+    """The account and Machines cards' context for ``install``: read from the app now for an
+    :func:`account.account_admin`; for anyone else (a wall screen) the app isn't asked and the cards carry no
+    account data (review A1)."""
+    from broker.names import app_description
+
+    from . import account
+
+    admin = account.account_admin(request)
+    state, rev = account.read_state(request, install) if admin else (None, "")
+    if state is not None and outcome in WAIT_OUTCOMES and retry_at:
+        # The tap's own wait wins over a state read a moment before GE answered. A GE lockout (mfa_locked)
+        # stays that state; any other state shows the tap's reason (review A9).
+        from dataclasses import replace
+
+        state = replace(state, retry_at=max(state.retry_at or 0, retry_at),
+                        last_error=state.last_error if state.state == "mfa_locked" else outcome)
+    keys = getattr(spec, "account_settings", ()) or ()
+    have = set(vault.names(spec.id)) | {k for k, v in store.saved(spec.id).items() if v not in (None, "")}
+    url, address = account.lan_url(spec.id)
+    return {
+        "account": account.card(state, label=_label(spec), app_id=spec.id, configured=all(k in have for k in keys),
+                                admin=admin, lan=account.lan_origin(request), outcome=outcome, tapped=tapped,
+                                usable=account.challenge_usable(request, install, state),
+                                expires=account.challenge_expires(request, install, state)),
+        "machines": account.machines_card(install, state, rev, admin=admin, outcome=m_outcome, failed=failed),
+        "acct_url": reverse("hub_settings_app_account", args=[spec.id]),
+        "mach_url": reverse("hub_settings_app_machines", args=[spec.id]),
+        "lan_url": url, "lan_address": address,
+        # Breaks only after a "/" on a phone (ux review U4).
+        "lan_parts": [p + "/" for p in address.rstrip("/").split("/")] if address else [],
+        # The page subtitle: what the connector does, from its catalog entry (ux review B1).
+        "subtitle": app_description(spec.id),
+    }
+
+
+def _account_page(request, spec, rows):
+    """``rows`` split around the account cards: the sign-in keys first (up to the last of them), the rest
+    under them. An app without the account hook keeps one card."""
+    install = _account_install(spec)
+    keys = getattr(spec, "account_settings", ()) or ()
+    if install is None or not keys:
+        return {"rows_top": rows, "rows_rest": []}
+    last = max((i for i, r in enumerate(rows) if r["s"].key in keys), default=-1)
+    return {"rows_top": rows[:last + 1], "rows_rest": rows[last + 1:], **_account_cards(request, spec, install)}
+
+
+def _no_store(response):
+    response["Cache-Control"] = "private, no-store"
+    return response
+
+
+def _private(spec, response):
+    """An account connector's Settings page is never cached (review A1): it can carry the account's state."""
+    return _no_store(response) if getattr(spec, "account", None) else response
+
+
+def _account_json(request, spec, result, **kw):
+    from django.template.loader import render_to_string
+
+    install = _account_install(spec)
+    if install is None:
+        raise Http404(f"{spec.id} has no account")
+    ctx = {**_account_cards(request, spec, install, **kw), "label": _label(spec)}
+    body = {"state": ctx["account"]["state"],
+            "html": render_to_string("hub_settings/_account_card.html", {**ctx, "a": ctx["account"]}, request),
+            "machines": render_to_string("hub_settings/_machines_card.html", {**ctx, "m": ctx["machines"]}, request)}
+    if result is not None:
+        body["outcome"] = result["outcome"]
+        if result.get("retry_at"):
+            body["retry_at"] = result["retry_at"]
+    return _no_store(JsonResponse(body))
+
+
+@staff_page
+@sensitive_post_parameters("code")
+@sensitive_variables("code")
+def app_account(request, app_id):
+    """One tap on the account card (Send code, Sign in, Accept). Answers with the redrawn cards, never
+    the code (plan §1.7.1)."""
+    from . import account
+
+    if request.method != "POST":
+        return _no_store(JsonResponse({"error": "POST only"}, status=405))
+    spec = _spec(app_id)
+    install = _account_install(spec)
+    if install is None:
+        raise Http404(f"{app_id} has no account")
+    if not account.account_admin(request):
+        return _no_store(JsonResponse({"outcome": "forbidden"}, status=403))
+    code, action = request.POST.get("code"), request.POST.get("action", "")
+    result = account.tap(request, install, request.POST.get("challenge", ""), action, code)
+    code = None
+    return _account_json(request, spec, result, outcome=result["outcome"], retry_at=result.get("retry_at"),
+                         tapped=action)
+
+
+@staff_page
+def app_machines(request, app_id):
+    """One Listen switch on the Machines card: On connects the machine's proposal (if the account still
+    lists it, for the credentials saved now), Off ends its binding and puts the proposal back (plan §0.5.3)."""
+    from appliances import connector_ops
+    from appliances.connector_ops import ConnectError
+    from appliances.models import Appliance, ApplianceProposal
+    from broker import leases
+
+    from . import account
+
+    if request.method != "POST":
+        return _no_store(JsonResponse({"error": "POST only"}, status=405))
+    spec = _spec(app_id)
+    install = _account_install(spec)
+    if install is None:
+        raise Http404(f"{app_id} has no account")
+    if not account.account_admin(request):
+        return _no_store(JsonResponse({"outcome": "forbidden"}, status=403))
+    row, on = request.POST.get("row", ""), request.POST.get("on") == "1"
+    kind, pk = row[:1], row[1:]
+    outcome, name = "ok", ""
+    try:
+        if not pk.isdigit() or kind not in ("p", "a") or (kind == "p") != on:
+            raise ConnectError("stale")
+        if on:
+            p = ApplianceProposal.objects.filter(pk=int(pk), app_id=spec.id, install_id=install.pk).first()
+            if p is None:
+                raise ConnectError("stale")
+            name = p.name
+            check = account.listen_check(request, install, p.local_id)  # outside every lock (plan §0.5.10 item 2)
+            if check is None:
+                raise ConnectError("stale")
+            # Audited by connect() only when this request is the one that binds (review A11).
+            connector_ops.connect(p.pk, request.user, stamp=request.POST.get("stamp", ""), account_check=check,
+                                  audit=f"listen_on by {request.user.get_username()}")
+        else:
+            a = Appliance.objects.filter(pk=int(pk), source_app=spec.id).first()
+            gen = request.POST.get("gen", "")
+            if a is None or not gen.isdigit():
+                raise ConnectError("stale")
+            name = a.name
+            connector_ops.listen_off(install.pk, a.pk, int(gen), request.user)
+    except ConnectError as exc:
+        outcome = "stale" if str(exc) in ("stale", "changed", "gone") else "failed"
+    except leases.Busy:
+        outcome = "failed"
+    return _account_json(request, spec, {"outcome": outcome}, m_outcome=outcome, failed=name)
 
 
 def _has_text(spec):

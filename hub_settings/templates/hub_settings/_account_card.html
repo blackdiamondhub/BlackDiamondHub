@@ -1,0 +1,47 @@
+{% load navpath %}{# A connector's cloud sign-in (#592, ux.md §3). Drawn from hub_settings.account.card; account.js taps it and swaps it. #}
+{# No field here has a name: nothing on this card goes out with the page's Save. #}
+<section class="hst-card sq-acct" id="account" data-url="{{ acct_url }}" data-state="{{ a.state }}"
+         data-challenge="{{ a.challenge }}"{% if a.locked %} data-locked{% endif %}{% if a.expires %} data-expires="{{ a.expires|floatformat:'0' }}"{% endif %}{% if a.lost %} data-lost="{{ a.lost }}"{% endif %}>
+    <h3>SmartHQ account</h3>
+    <div class="hst-row sq-state"{% if a.after %} data-after-head="{{ a.after.head }}" data-after-text="{{ a.after.text }}"{% endif %}>
+        <span class="sq-ic {{ a.tone }}"><i class="fas {{ a.icon }}" aria-hidden="true"></i></span>
+        <div class="lbl"><b>{% if a.spin %}<i class="fas fa-spinner fa-spin" aria-hidden="true"></i>{% endif %}{{ a.head }}</b><small>{{ a.text }}</small>
+            {% if a.terms %}<a class="sq-terms" href="{{ a.terms }}" target="_blank" rel="noopener noreferrer">Read GE&#39;s terms&nbsp;›</a>{% endif %}</div>
+        {% if a.button and not a.notes %}
+        <div class="ctl">{% include "hub_settings/_account_button.html" %}</div>
+        {% elif a.link %}
+        <div class="ctl"><a class="hst-btn ghost wrap" href="{{ a.link.url }}">{{ a.link.label }}</a></div>
+        {% endif %}
+    </div>
+    {% for n in a.notes %}
+    <div class="hst-note {{ n.tone }} sq-res" role="status"{% if n.after_poll %} data-after-poll hidden{% endif %}><i class="fas {{ n.icon }}" aria-hidden="true"></i><span>{{ n.text }}</span></div>
+    {% endfor %}
+    {% if a.lan_off %}
+    <div class="hst-note info sq-res" role="status"><i class="fas fa-circle-info" aria-hidden="true"></i>
+        <span>{% if lan_address %}Codes can only be entered on the home network. On Wi-Fi or VPN, open <a class="sq-lan" href="{{ lan_url }}"><b>{% for p in lan_parts %}<span>{{ p }}</span><wbr>{% endfor %}</b></a>{% else %}Codes can only be entered on the home network. On Wi-Fi or VPN, open {% navpath "Settings" label %} on the hub.{% endif %}</span>
+    </div>
+    {% endif %}
+    {% if a.button and a.notes %}
+    {# Notes sit under the status text, above the buttons (ux review U2). #}
+    <div class="hst-row sq-code sq-btnrow">{% include "hub_settings/_account_button.html" %}</div>
+    {% endif %}
+    {% if a.code %}
+    <div class="hst-row sq-code">
+        <div class="fld">
+            <label for="sq-code">Code from the email</label>
+            <input id="sq-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="12"
+                   spellcheck="false" data-clean{% if a.code.until %} readonly{% endif %}>
+        </div>
+        <button type="button" class="hst-btn wrap" data-acct="mfa_verify" data-ready="Sign in"
+                {% if a.code.until %}data-until="{{ a.code.until|floatformat:'0' }}" {% endif %}disabled>{{ a.code.sign }}</button>
+        <span class="gap"></span>
+        {% if not a.code.until %}
+        <button type="button" class="hst-btn ghost wrap" data-acct="mfa_send" data-ready="Send a new code"
+                {% if a.code.resend_at %}data-until="{{ a.code.resend_at|floatformat:'0' }}" {% if a.code.count %}data-count="Send a new code in" {% endif %}{% endif %}{% if a.code.resend_at or a.code.locked %}disabled{% endif %}>{{ a.code.resend_label|default:"Send a new code" }}</button>
+        {% endif %}
+    </div>
+    {% endif %}
+    {% if a.reload %}
+    <div class="hst-row sq-code" data-after-poll hidden><button type="button" class="hst-btn ghost" data-acct-reload>Reload</button></div>
+    {% endif %}
+</section>

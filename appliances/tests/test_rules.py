@@ -308,6 +308,8 @@ KINDS = {
                                      "next_exercise_at": None, "exercise_result": None, "exercise_minutes": None,
                                      "maintenance_due": None, "fault_codes": []},
                     "readings": {"online": True, "state": "ready", "battery_v": 12.7, "run_hours": 77}},
+    "laundry/1": {"not_readings": {"online": False, "state": "unknown", "kind": "combo", "fault_codes": []},
+                  "readings": {"online": True, "state": "running", "phase": "wash", "remaining_s": 1800}},
 }
 PAYLOADS = Path(__file__).parent / "decoder_payloads" / "payloads.json"
 

@@ -6,6 +6,10 @@
     .ap-con .hst-row .lbl small.why { color: var(--mut); }
     .ap-con .st { color: var(--mut); font-size: 13.5px; white-space: nowrap; }
     .ap-con .st.ok { color: var(--ok); }
+    .ap-acct { text-decoration: none; color: inherit; }
+    .ap-con .ap-acct .lbl small.warn { color: #fcd34d; }
+    .ap-acct-go { color: var(--acc2); display: inline-flex; align-items: center; gap: 6px; min-height: 48px; font-size: 14.5px; white-space: nowrap; }
+    .ap-acct-inline { text-decoration: none; display: inline; min-height: 0; padding: 14px 0; }  /* the footer's link reads like the row's (ux review U3) */
     .ap-con a.hst-btn, .ap-con button.hst-btn { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; min-height: 48px; padding: 0 18px; font-size: 14.5px; }
     .ap-con .acts { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; justify-content: flex-end; }
     .ap-con .acts form { margin: 0; }
@@ -184,6 +188,16 @@
     {% for row in rows %}
     <section class="hst-card" id="connector-{{ row.install.app_id }}">
         <h3>{{ row.name }}</h3>
+        {% if row.account %}
+        {# A connector with a cloud sign-in (#592): its state and the way to its settings page, where sign-in and the machines are. #}
+        <a class="hst-row hst-link ap-acct" href="{{ row.account.url }}">
+            <div class="lbl">
+                {% if row.account.head %}<b>{{ row.account.head }}</b>{% endif %}
+                {% if row.account.line %}<small class="{% if row.account.warn %}warn{% endif %}">{% if row.account.warn %}<i class="fas fa-triangle-exclamation" aria-hidden="true"></i> {% endif %}{{ row.account.line }}</small>{% endif %}
+            </div>
+            <span class="ap-acct-go">Settings <i class="fas fa-chevron-right" aria-hidden="true"></i></span>
+        </a>
+        {% endif %}
         {% if row.settle_note %}
         <div class="ap-settle-note" id="settle-note-{{ row.settle_note.pk }}" role="status">
             <i class="fas fa-circle-info" aria-hidden="true"></i>
@@ -272,7 +286,9 @@
         </form>
         {% endif %}
         {% endwith %}
-        {% if row.finds %}
+        {% if row.account_app %}
+        <div class="hst-row"><span class="hst-none">To pick the machines it listens to, open its <a class="ap-acct-go ap-acct-inline" href="{% url 'hub_settings_app' row.install.app_id %}">Settings&nbsp;›</a></span></div>
+        {% elif row.finds %}
         <div class="hst-row"><span class="hst-none">{{ row.name }} finds its appliances by itself. New ones show under “Found by apps”.</span></div>
         {% else %}
         <form method="post" action="{% url 'appliances_new' row.install.app_id %}" class="ap-new">

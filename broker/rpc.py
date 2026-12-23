@@ -28,7 +28,7 @@ MAX_SUBSCRIPTIONS = 32
 AUDITED = frozenset({
     "ha.call_service", "ha.upload_media", "speakers.announce", "speakers.play",
     "alerts.push", "alerts.dismiss", "state.set", "state.delete", "events.subscribe",
-    "secrets.get", "secrets.set", "secrets.delete",
+    "secrets.get", "secrets.get_record", "secrets.set", "secrets.delete",
     "shares.missing", "shares.put_blob", "shares.publish", "shares.list", "shares.open",
     "tools.open", "tools.call", "tools.close", "assistant.set", "notify.phone",
     "appliances.signal", "appliances.command", "lifecycle.hold", "lifecycle.release", "lifecycle.wake_at",
@@ -36,13 +36,13 @@ AUDITED = frozenset({
 })
 
 # Ops whose audit entry records only the secret's name, never the payload.
-SECRET_OPS = frozenset({"secrets.get", "secrets.set", "secrets.delete"})
+SECRET_OPS = frozenset({"secrets.get", "secrets.get_record", "secrets.set", "secrets.delete"})
 
 
 class OpError(Exception):
     STATUS = {"forbidden": 403, "invalid": 400, "unknown_op": 404, "not_found": 404,
               "rate_limited": 429, "too_large": 413, "bad_ticket": 403, "not_admitted": 403, "bad_session": 400, "ha_error": 500,
-              "announce_error": 500, "unavailable": 503, "error": 500}
+              "announce_error": 500, "unavailable": 503, "versioned": 409, "error": 500}
 
     def __init__(self, code, message, reason=None, entity_name=None):
         super().__init__(message)
@@ -231,9 +231,43 @@ def secrets_get(install, grants, payload):
 
 
 @sensitive_variables()
+def secrets_get_record(install, grants, payload):
+    """The secret with its ``rev`` and the app's current ``cred_rev`` (read-only; plan §1.4). Its
+    existence is how an app knows this hub fences writes, before it writes anything. The value and
+    ``cred_rev`` are read under the install-row lock the writers hold (Settings saves, fenced
+    ``secrets.set``), so they always come from the same committed credentials."""
+    from hub_settings import account, vault
+
+    name = _secret_name(payload)
+    with _while_installed(install):
+        try:
+            value, rev = _vault(vault.get_record, install.app_id, name)
+            found = True
+        except KeyError:
+            value, rev, found = None, None, False
+        cred = account.install_cred_rev(install)
+    return {"found": found, "value": value, "rev": rev, "fenced": True, "cred_rev": cred}
+
+
+def _fence_args(payload):
+    rev, cred_rev = payload.get("rev"), payload.get("cred_rev")
+    if rev is not None and (isinstance(rev, bool) or not isinstance(rev, int) or rev < 1):
+        raise invalid("rev must be a positive integer")
+    if cred_rev is not None and not isinstance(cred_rev, str):
+        raise invalid("cred_rev must be a string")
+    return rev, cred_rev
+
+
+@sensitive_variables()
 def secrets_set(install, grants, payload):
+    """Without ``rev``/``cred_rev`` as always (the row becomes unversioned). With them the write is
+    fenced, decided inside the install-row transaction against what committed before it (plan §1.4):
+    a ``cred_rev`` that no longer matches writes nothing; then a missing, unversioned or lower stored
+    ``rev`` is written, the same ``rev`` and value is ``same``, anything else ``conflict``."""
+    import hmac
+
     from bdh_sdk.secrets import check_value
-    from hub_settings import vault
+    from hub_settings import account, vault
 
     name = _secret_name(payload)
     value = payload.get("value")
@@ -241,15 +275,33 @@ def secrets_set(install, grants, payload):
         check_value(value)
     except (TypeError, ValueError) as exc:
         raise invalid(str(exc)) from None
+    rev, cred_rev = _fence_args(payload)
+    if rev is None and cred_rev is None:
+        with _while_installed(install):
+            _vault(vault.set_secret, install.app_id, name, value)
+        return None
     with _while_installed(install):
-        _vault(vault.set_secret, install.app_id, name, value)
-    return None
+        if cred_rev is not None and cred_rev != account.install_cred_rev(install):
+            return {"result": "cred_changed"}
+        try:
+            stored_value, stored = _vault(lambda: vault.get_record(install.app_id, name, lock=True))
+        except KeyError:
+            stored_value, stored = None, None
+        if rev is None or stored is None or stored < rev:
+            _vault(lambda: vault.set_secret(install.app_id, name, value, rev=rev))
+            return {"result": "written", "rev": rev}
+        if stored == rev and hmac.compare_digest(stored_value.encode(), value.encode()):
+            return {"result": "same", "rev": rev}
+        return {"result": "conflict", "rev": stored}
 
 
 def secrets_delete(install, grants, payload):
     from hub_settings import vault
 
-    vault.delete_secret(install.app_id, _secret_name(payload))
+    try:
+        vault.delete_secret(install.app_id, _secret_name(payload))
+    except vault.Versioned:
+        raise OpError("versioned", "a versioned secret can't be deleted") from None
     return None
 
 
@@ -263,12 +315,20 @@ def alerts_push(install, grants, payload):
     _require(grants, g.ALERTS)
     _own(install, payload)
     fields = {k: payload[k] for k in ("app", "key", "title", "embed_url", "body", "ttl", "wake",
-                                      "sound", "speak", "resound", "admins_only") if k in payload}
-    # The app's paths are on its own origin: show them through the hub, and
-    # only ever its own pages (never a hub page or another app's).
-    fields["embed_url"] = app_url(install.app_id, fields.get("embed_url"), "/_bare")
-    if not fields["embed_url"]:
-        raise invalid("embed_url must be a path within the app")
+                                      "sound", "speak", "resound", "admins_only", "message", "tone")
+              if k in payload}
+    if fields.get("message"):
+        # A text-only alert: the hub draws it (alerts.js, textContent only), so
+        # there is no app page to show and an embed_url as well is refused.
+        if fields.get("embed_url"):
+            raise invalid("an alert has either embed_url or message, not both")
+        fields.pop("embed_url", None)
+    else:
+        # The app's paths are on its own origin: show them through the hub, and
+        # only ever its own pages (never a hub page or another app's).
+        fields["embed_url"] = app_url(install.app_id, fields.get("embed_url"), "/_bare")
+        if not fields["embed_url"]:
+            raise invalid("embed_url must be a path within the app")
     sound = fields.get("sound")
     if isinstance(sound, str) and sound.startswith("/"):
         fields["sound"] = app_url(install.app_id, sound, "/_raw")
@@ -1010,6 +1070,11 @@ def speakers_announce(install, grants, payload):
     kwargs = _tts_kwargs(payload)
     if detail:
         kwargs["detail"] = True
+    respect = payload.get("respect_quiet_hours", False)
+    if not isinstance(respect, bool):
+        raise invalid("respect_quiet_hours must be true or false")
+    if respect:
+        kwargs["respect_quiet_hours"] = True
     try:
         message = speakers.check_message(_str(payload, "message"))
     except ValueError as exc:
@@ -1018,6 +1083,8 @@ def speakers_announce(install, grants, payload):
                             _str(payload, "chime", required=False), **kwargs)
     if detail:
         return dict(result or {})
+    if respect and result == speakers.QUIET:
+        return speakers.QUIET
     return list(result or ())
 
 
@@ -1057,6 +1124,14 @@ def hub_brand(install, grants, payload):
 
     brand = branding.brand()
     return {"name": str(brand.get("name") or ""), "subtitle": str(brand.get("subtitle") or "")}
+
+
+def hub_quiet_hours(install, grants, payload):
+    """The hub's quiet hours now (bdh_sdk.quiet_hours, SDK 0.68+). Needs no permission: it is the same
+    night window every wall screen shows."""
+    from hub import quiet_hours
+
+    return quiet_hours.status()
 
 
 def displays_status(install, grants, payload):
@@ -1318,6 +1393,7 @@ OPS = {
     "state.delete": state_delete,
     "state.keys": state_keys,
     "secrets.get": secrets_get,
+    "secrets.get_record": secrets_get_record,
     "secrets.set": secrets_set,
     "secrets.delete": secrets_delete,
     "alerts.push": alerts_push,
@@ -1341,6 +1417,7 @@ OPS = {
     "speakers.play": speakers_play,
     "speakers.tts": speakers_tts,
     "hub.brand": hub_brand,
+    "hub.quiet_hours": hub_quiet_hours,
     "displays.status": displays_status,
     "stays.current": stays_current,
     "assistant.status": assistant_status,

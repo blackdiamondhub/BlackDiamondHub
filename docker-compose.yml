@@ -16,6 +16,8 @@ services:
       DJANGO_DEBUG: ${DJANGO_DEBUG:-false}
       ALLOWED_HOSTS: ${ALLOWED_HOSTS}
       HOST: ${HOST}
+      # The hub on the home network, for the 'open this on the LAN' hint on a connector's sign-in (#592).
+      HUB_LAN_URL: ${HUB_LAN_URL:-}
       DB_HOST: ${DB_HOST}
       DB_NAME: ${DB_NAME}
       DB_USER: ${DB_USER}

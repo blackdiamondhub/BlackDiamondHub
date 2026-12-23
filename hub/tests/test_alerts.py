@@ -58,7 +58,7 @@ class AlertSocketTests(SimpleTestCase):
                 "type": "alert", "app": "cameras", "key": "doorbell:front", "title": "Front door",
                 "body": "Someone is at the door", "embed_url": "/cameras/popup/front/",
                 "ttl": 45, "wake": True, "sound": None, "speak": "", "resound": False,
-                "admins_only": False,
+                "admins_only": False, "message": "", "tone": "",
             })
 
     def test_dismiss_reaches_connected_screens(self):
@@ -275,6 +275,53 @@ class AlertKeepOpenTest(SeleniumTestCase):
 
 
 @tag("selenium")
+class TextOnlyAlertTest(SeleniumTestCase):
+    """A text-only pop-up (Alert.message): drawn by the hub, 15 s and no hold."""
+    SHOWN = (By.CSS_SELECTOR, ".hub-alert.on")
+
+    def show(self, **kw):
+        self.browser.execute_script(
+            "BDHAlerts.show(Object.assign({app: 'smarthq', key: 'done:A1', title: 'Laundry done',"
+            " body: 'BDL Left · finished at 3:32 PM', message: 'The laundry cycle has completed.',"
+            " embed_url: '', ttl: 15}, arguments[0]))", kw)
+
+    def test_closes_after_its_15_seconds_and_cannot_be_kept(self):
+        browser = self.browser
+        browser.get(f"{self.live_server_url}/accounts/login/")
+        wait_for_paint(browser)
+        self.show()
+        WebDriverWait(browser, 5).until(EC.visibility_of_element_located(self.SHOWN))
+        started = time.monotonic()
+        self.assertEqual(browser.find_elements(By.CSS_SELECTOR, ".hub-alert-frame iframe"), [])
+        self.assertFalse(browser.find_element(By.CSS_SELECTOR, ".hub-alert-keep").is_displayed())
+        self.assertEqual(browser.find_element(By.CSS_SELECTOR, ".hub-alert-message").text,
+                         "The laundry cycle has completed.")
+        browser.execute_script("BDHAlerts.keepOpen()")  # no effect on a text-only pop-up
+        time.sleep(max(0, 14 - (time.monotonic() - started)))
+        self.assertTrue(browser.find_elements(*self.SHOWN), "closed before 14 s")
+        WebDriverWait(browser, 3).until(EC.invisibility_of_element_located(self.SHOWN))
+        self.assertLess(time.monotonic() - started, 16.5)
+
+    def test_message_is_text_and_dismiss_closes(self):
+        browser = self.browser
+        browser.get(f"{self.live_server_url}/accounts/login/")
+        wait_for_paint(browser)
+        self.show(message="<img src=x onerror=\"window.pwned=1\">", tone="warn")
+        WebDriverWait(browser, 5).until(EC.visibility_of_element_located(self.SHOWN))
+        msg = browser.find_element(By.CSS_SELECTOR, ".hub-alert-message")
+        self.assertEqual(msg.text, "<img src=x onerror=\"window.pwned=1\">")
+        self.assertEqual(browser.find_elements(By.CSS_SELECTOR, ".hub-alert-message *"), [])
+        self.assertIsNone(browser.execute_script("return window.pwned"))
+        self.assertEqual(msg.value_of_css_property("color"), "rgba(252, 211, 77, 1)")
+        self.assertIn("fa-triangle-exclamation",
+                      browser.find_element(By.CSS_SELECTOR, ".hub-alert-glyph").get_attribute("class"))
+        dismiss = browser.find_element(By.CSS_SELECTOR, ".hub-alert-dismiss")
+        self.assertGreaterEqual(dismiss.size["height"], 48)
+        dismiss.click()
+        WebDriverWait(browser, 5).until(EC.invisibility_of_element_located(self.SHOWN))
+
+
+@tag("selenium")
 class ScreenChimeTest(SeleniumTestCase):
     """Screens play the speakers' chime MP3s: one joined clip for chime + speech."""
 
@@ -469,3 +516,61 @@ class AlertsJsPathTests(SimpleTestCase):
         self.assertEqual(results[:len(good)], good)
         for path, src in zip(bad, results[len(good):]):
             self.assertIsNone(src, path)
+
+    def test_text_only_alerts_open_without_a_frame(self):
+        # A message and no embed_url: drawn by the hub, no iframe. A message
+        # with an embed_url as well, an empty or over-long one, or a non-string
+        # never opens (the broker refuses these too).
+        ok = [{"message": "The laundry cycle has completed."}, {"message": "m", "tone": "warn"},
+              {"message": "m", "tone": "evil"}, {"message": "x" * 400}, {"message": "m", "embed_url": ""}]
+        bad = [{"message": "m", "embed_url": "/apps/cams/_bare/door/"}, {"message": ""}, {"message": "x" * 401},
+               {"message": ["m"]}, {"message": {"toString": "x"}}, {"message": None}]
+        msgs = [{"type": "alert", "app": "smarthq", "key": f"k{i}", "title": "t", **m}
+                for i, m in enumerate(ok + bad)]
+        results = self.shown(msgs)
+        self.assertEqual(results, ["text"] * len(ok) + [None] * len(bad))
+        # An app page alert as the SDK sends it (as_dict carries message "" and tone "") still opens.
+        page = {"type": "alert", "app": "cams", "key": "d", "title": "t", "embed_url": "/apps/cams/_bare/door/",
+                "message": "", "tone": ""}
+        self.assertEqual(self.shown([page]), ["/apps/cams/_bare/door/"])
+        self.assertEqual(Alert(app="smarthq", key="k", title="t", message="m").as_dict()["embed_url"], "")
+
+    def test_the_message_limit_counts_characters_as_the_sdk_does(self):
+        # Review A12: 400 code points, not UTF-16 units. A supplementary character (two units) at the boundary.
+        from bdh_sdk import alerts as sdk_alerts
+
+        at = "x" * 399 + "\U0001F9FA"  # 400 characters, 401 UTF-16 units
+        over = "x" * 400 + "\U0001F9FA"
+        Alert(app="smarthq", key="k", title="t", message=at)  # the SDK takes it
+        with self.assertRaises(ValueError):
+            Alert(app="smarthq", key="k", title="t", message=over)
+        self.assertEqual(sdk_alerts.MAX_MESSAGE, 400)
+        msgs = [{"type": "alert", "app": "smarthq", "key": f"k{i}", "title": "t", "message": m}
+                for i, m in enumerate((at, over))]
+        self.assertEqual(self.shown(msgs), ["text", None])
+
+    def test_text_only_draws_with_text_content_and_fixed_tones(self):
+        # The page never parses the message as markup, and an unknown tone gets the plain look.
+        import json
+        import subprocess
+        from pathlib import Path
+
+        here = Path(__file__).resolve()
+        msgs = [{"type": "alert", "app": "smarthq", "key": "a", "title": "<b>t</b>", "tone": "warn",
+                 "message": "<img src=x onerror=alert(1)>"},
+                {"type": "alert", "app": "smarthq", "key": "b", "title": "t", "tone": "x\" onload=\"1",
+                 "message": "m"}]
+        out = subprocess.run(["node", str(here.with_name("alerts_text_harness.js")),
+                              str(here.parents[1] / "static" / "hub" / "alerts.js")],
+                             input=json.dumps(msgs), capture_output=True, text=True, timeout=30, check=True)
+        shots = json.loads(out.stdout)
+        self.assertEqual(shots[0]["message"], "<img src=x onerror=alert(1)>")
+        self.assertEqual(shots[0]["glyph"], "hub-alert-glyph fas fa-triangle-exclamation")
+        self.assertIn("tone-warn", shots[0]["classes"])
+        self.assertIn("text-only", shots[0]["classes"])
+        self.assertEqual(shots[0]["frames"], 0)
+        self.assertEqual(shots[0]["ttl_ms"], 60000)
+        self.assertEqual(shots[1]["glyph"], "hub-alert-glyph fas fa-bell")
+        self.assertNotIn("tone-warn", shots[1]["classes"])
+        # innerHTML is written once, by build(), with the fixed shell only.
+        self.assertEqual(shots[1]["inner_html_writes"], 1)

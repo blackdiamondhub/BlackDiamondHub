@@ -16,6 +16,7 @@ import io
 import itertools
 import json
 import logging
+import re
 import threading
 import time
 from contextlib import contextmanager
@@ -47,7 +48,7 @@ STALE_RETRY = 10.0
 STOPPED_RETRY = 60.0
 HOOK_TIMEOUT = (2.0, 5.5)
 REMOTE_HOOKS = ("status", "shortcuts", "run_shortcut", "run_action", "stay", "card", "tools", "run_tool",
-                "occupancy", "occupancy_status")
+                "occupancy", "occupancy_status", "account", "account_accept")
 # An assistant tool may take a while (it may call out to a service).
 TOOL_TIMEOUT = (2.0, 20.0)
 # Occupancy hooks only record the request; allow for a busy app thread.
@@ -307,7 +308,8 @@ def signed_request(install, method, path, payload=None, timeout=HOOK_TIMEOUT, id
     def accept(resp):
         try:
             check()
-        except Held:
+        except Held as exc:
+            exc.sent = True  # the answer is in: the request reached the app
             resp.close()
             raise
         return resp
@@ -431,7 +433,7 @@ def _dispatch(install, image, method, path, headers, body, timeout):
             install.app_id, image, method, path, headers, body, timeout)
     except supervisor.Conflict as exc:
         if exc.kind == "not_running":
-            raise requests.ConnectionError(f"{install.app_id} isn't running") from None
+            raise _NotRunning(f"{install.app_id} isn't running") from None
         raise Held(f"{install.app_id}: the supervisor runs another build than the one admitted") from None
     except supervisor.Unsupported as exc:
         log.warning("%s: not sent: %s", install.app_id, exc)
@@ -439,9 +441,13 @@ def _dispatch(install, image, method, path, headers, body, timeout):
     except supervisor.SupervisorError as exc:
         if exc.status == 502:
             raise requests.ConnectionError(f"{install.app_id} didn't answer") from None
-        raise RemoteError(f"{install.app_id}: the supervisor: {exc}") from None
+        err = RemoteError(f"{install.app_id}: the supervisor: {exc}")
+        err.sent = True  # a lost or bad reply from the supervisor: it may have forwarded the call
+        raise err from None
     if not _same_build(served, image):
-        raise Held(f"{install.app_id}: answered by another build than the one admitted")
+        exc = Held(f"{install.app_id}: answered by another build than the one admitted")
+        exc.sent = True  # a build answered it, so it was delivered
+        raise exc
     resp = requests.Response()
     resp.status_code = status
     resp._content = data
@@ -993,6 +999,10 @@ class RemoteSpec:
     run_tool: str | None = None
     occupancy: str | None = None
     occupancy_status: str | None = None
+    # bdh-sdk 0.68+: a connector's cloud sign-in on its Settings page (hub_settings.account).
+    account: str | None = None
+    account_accept: str | None = None
+    account_settings: tuple = ()
     occupancy_label: str = ""
     assistant: bool = True
     settings: tuple = ()
@@ -1127,6 +1137,24 @@ def _appliance_types(manifest):
     return tuple(t for t in manifest.get("appliance_types") or () if isinstance(t, str))
 
 
+#: At most this many keys in a manifest's ``account_settings`` (bdh-sdk caps it the same way).
+MAX_ACCOUNT_SETTINGS = 8
+
+
+def _account_settings(manifest):
+    """The setting keys an account-enabled app's ``cred_rev`` covers; ``()`` if the list is missing or
+    malformed or names a key that isn't one of its settings (then the account hooks are dropped: the hub
+    can't fence a sign-in without it)."""
+    keys = manifest.get("account_settings")
+    if not isinstance(keys, list) or not 0 < len(keys) <= MAX_ACCOUNT_SETTINGS:
+        return ()
+    declared = {s.get("key") for s in manifest.get("settings") or () if isinstance(s, dict)}
+    if not all(isinstance(k, str) and re.fullmatch(r"[a-z0-9_]{1,64}", k) and k in declared for k in keys) \
+            or len(set(keys)) != len(keys):
+        return ()
+    return tuple(keys)
+
+
 def spec_from_manifest(install, manifest):
     app_id = install.app_id
     hooks = set(manifest.get("hooks") or ())
@@ -1143,6 +1171,10 @@ def spec_from_manifest(install, manifest):
         occupancy_label = str(manifest.get("occupancy_label") or app_name(app_id, manifest=manifest))[:40]
     else:
         markers.update(occupancy=None, occupancy_status=None)
+    # Like PluginSpec: account_accept needs account, and account needs the keys its cred_rev covers.
+    account_settings = _account_settings(manifest) if markers["account"] else ()
+    if not account_settings:
+        markers.update(account=None, account_accept=None)
     provides = {cap: f"{PREFIX}{app_id}:provide:{cap}"
                 for cap in manifest.get("provides") or () if isinstance(cap, str)}
     stat_keys = tuple((str(k), str(v)) for k, v in manifest.get("stat_keys") or ())
@@ -1153,7 +1185,7 @@ def spec_from_manifest(install, manifest):
         settings_pages=_pages(app_id, manifest), provides=provides, stat_keys=stat_keys,
         saver_sources=_saver_sources(app_id, manifest),
         permissions=tuple(manifest.get("permissions") or ()), assistant=assistant,
-        occupancy_label=occupancy_label, kind=_kind(manifest),
+        occupancy_label=occupancy_label, kind=_kind(manifest), account_settings=account_settings,
         appliance_types=_appliance_types(manifest), **markers)
 
 
