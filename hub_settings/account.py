@@ -345,9 +345,9 @@ USED = "This page is out of date: the sign-in was used or opened on another scre
 MAYBE_SENT = ("A code may be on its way", "GE didn't answer, so the hub can't tell if a code was sent. If one "
               "arrives, type it in below. If nothing arrives within a minute, tap Send a new code.")
 #: The code stage says GE didn't answer, but this read has no tap to say whether that was Send code or Sign in
-#: (review round 3): neither "a code may be on its way" nor "code sent" is known. Placeholder pending UX.
-UNSURE = ("Waiting for GE", "GE didn't answer the hub's last step. If you have a code from GE, type it in below. "
-          "If none arrives within a minute, tap Send a new code.")
+#: (review round 3): neither "a code may be on its way" nor "code sent" is known. ux.md v5.7 §3.
+UNSURE = ("Sign-in not finished", "GE didn't answer the hub's last step, so the sign-in isn't finished. If you have "
+          "a code from the email, type it in below. If nothing arrives within a minute, tap Send a new code.")
 #: ``error`` (the hub knows nothing was sent, review A5) per tapped action; anything that may have gone out
 #: is ``no_answer`` and keeps its note above.
 ERROR_NOTES_BY_ACTION = {
