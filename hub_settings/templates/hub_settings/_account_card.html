@@ -1,7 +1,7 @@
 {% load navpath %}{# A connector's cloud sign-in (#592, ux.md §3). Drawn from hub_settings.account.card; account.js taps it and swaps it. #}
 {# No field here has a name: nothing on this card goes out with the page's Save. #}
 <section class="hst-card sq-acct" id="account" data-url="{{ acct_url }}" data-state="{{ a.state }}"
-         data-challenge="{{ a.challenge }}"{% if a.locked %} data-locked{% endif %}>
+         data-challenge="{{ a.challenge }}"{% if a.locked %} data-locked{% endif %}{% if a.expires %} data-expires="{{ a.expires|floatformat:'0' }}"{% endif %}{% if a.lost %} data-lost="{{ a.lost }}"{% endif %}>
     <h3>SmartHQ account</h3>
     <div class="hst-row sq-state"{% if a.after %} data-after-head="{{ a.after.head }}" data-after-text="{{ a.after.text }}"{% endif %}>
         <span class="sq-ic {{ a.tone }}"><i class="fas {{ a.icon }}" aria-hidden="true"></i></span>

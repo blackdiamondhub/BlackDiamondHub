@@ -75,6 +75,13 @@ class FakeApp:
 LAUNDRY = "laundry/1"
 
 
+def shown(html):
+    """The card's HTML as it reads: without the data-lost lines account.js keeps for a redraw it can't make."""
+    import re
+
+    return unescape(re.sub(r' data-lost="[^"]*"', "", html))
+
+
 def ge_manifest():
     m = feeder_manifest("smarthq", types=[LAUNDRY])
     m["name"] = "GE SmartHQ"
@@ -413,7 +420,7 @@ class TapTests(Base):
         # The app answered, so its hook ran: never "nothing was sent" (review A5).
         got = self.dispatch_fails("mfa_send", BadJson(None))
         self.assertEqual(got["outcome"], "no_answer")
-        self.assertIn("GE didn't answer, so the hub can't tell if a code was sent.", unescape(got["html"]))
+        self.assertIn("GE didn't answer, so the hub can't tell if a code was sent.", shown(got["html"]))
         self.assertNotIn("not sent", unescape(got["html"]))
         self.assertEqual(json.loads(AuditEntry.objects.get(op="account.mfa_send.outcome").detail)["outcome"],
                          "no_answer")
@@ -469,10 +476,10 @@ class TapTests(Base):
     def test_a_lost_answer_redraws_as_no_answer_and_sends_nothing(self):
         # The browser lost the hub's answer to a tap (review A5): its redraw says GE didn't answer.
         resp = self.client.get(self.url + "?account=1&lost=mfa_send", **LAN)
-        self.assertIn("GE didn't answer, so the hub can't tell if a code was sent.", unescape(resp.json()["html"]))
+        self.assertIn("GE didn't answer, so the hub can't tell if a code was sent.", shown(resp.json()["html"]))
         self.assertEqual(self.app.taps(), [])
         resp = self.client.get(self.url + "?account=1&lost=bogus", **LAN)
-        self.assertNotIn("GE didn't answer", unescape(resp.json()["html"]))
+        self.assertNotIn("GE didn't answer", shown(resp.json()["html"]))
 
     def test_too_many_keeps_its_wait_and_a_lockout_stays_a_lockout(self):
         # Review A9: the tap's too_many retry_at shows on the resend button; GE's own lockout keeps its card.
@@ -498,7 +505,7 @@ class RedrawTests(Base):
     """Review R1: a card never offers a tap the hub would refuse; Refresh gets a new challenge instead."""
 
     def card(self, html):
-        return unescape(html).split('id="account"', 1)[1].split('id="machines"', 1)[0]
+        return shown(html).split('id="account"', 1)[1].split('id="machines"', 1)[0]
 
     def test_a_used_challenge_redraws_as_refresh(self):
         self.page()
@@ -574,13 +581,56 @@ class RedrawTests(Base):
                     self.app.state = {**state, "challenge": f"c-na-{i}"}
                     self.page()
                     got = self.tap(action, f"c-na-{i}", code=code).json()
-                    html = unescape(got["html"])
+                    html = shown(got["html"])
                     self.assertEqual(got["outcome"], "no_answer")
                     self.assertIn(line, html)
                     self.assertNotIn("not sent", html)
                     self.assertNotIn("data-locked", html)
                     self.assertRegex(html, live)
         self.assertEqual(len(self.app.taps()), 4)  # never retried
+
+    def test_a_card_carries_its_challenges_expiry(self):
+        # Review R1: a wait that outlives the challenge's ten minutes must not re-enable its button; account.js
+        # reads the card again at data-expires. The card says when.
+        far = float(int(time.time()) + 3 * 3600)
+        self.app.state = {"state": "needs_mfa", "mfa_stage": "code", "challenge": "c-code-1", "purpose": "mfa",
+                          "last_error": "daily_limit", "retry_at": far}
+        html = self.page()
+        card = self.card(html)
+        row = AccountChallenge.objects.get()
+        self.assertIn(f'data-expires="{int(round(row.expires_at.timestamp()))}"', card)
+        self.assertLess(row.expires_at.timestamp(), far)
+        self.assertIn(f'data-until="{int(far)}"', card)
+        lines = json.loads(unescape(html.split('data-lost="', 1)[1].split('"', 1)[0]))
+        self.assertEqual(lines["used"], account.USED)
+        self.assertEqual(lines["mfa_verify"], account.NO_ANSWER_NOTES["mfa_verify"][1])
+
+    def test_a_lost_sign_in_with_the_app_unreadable_keeps_its_line(self):
+        # Review R2: the tap timed out after reaching the app, then the app couldn't be read: the answer still
+        # says GE didn't answer (state empty, so account.js keeps the card and the code), and nothing is resent.
+        import requests
+
+        self.app.state = {"state": "needs_mfa", "mfa_stage": "code", "challenge": "c-code-1", "purpose": "mfa"}
+        self.page()
+        real = self.app.__call__
+
+        def lost(install, method, path, payload, **kw):
+            got = real(install, method, path, payload, **kw)
+            if payload["hook"] == "account_accept":
+                self.app.down = True
+                raise requests.Timeout("slow")
+            return got
+
+        with mock.patch.object(remote, "signed_request", lost):
+            got = self.tap("mfa_verify", "c-code-1", code=CODE).json()
+        self.assertEqual((got["outcome"], got["state"]), ("no_answer", ""))
+        self.assertIn(account.NO_ANSWER_NOTES["mfa_verify"][1], shown(got["html"]))
+        self.assertNotIn(CODE, got["html"])
+        # The browser's own recovery read, with the app still down, says the same.
+        got = self.client.get(self.url + "?account=1&lost=mfa_verify", **LAN).json()
+        self.assertEqual(got["state"], "")
+        self.assertIn(account.NO_ANSWER_NOTES["mfa_verify"][1], shown(got["html"]))
+        self.assertEqual(len(self.app.taps()), 1)
 
     def test_a_resend_told_too_soon_waits_for_its_retry_at(self):
         # Review R4: the card's resend_at is already past when the resend is answered too_soon: the resend
@@ -635,9 +685,9 @@ class LanTests(TestCase):
 
 
 class CardTests(TestCase):
-    def card(self, admin=True, lan=True, outcome=None, configured=True, **state):
+    def card(self, admin=True, lan=True, outcome=None, configured=True, tapped=None, **state):
         return account.card(ap.AccountState(**state), label="GE SmartHQ", app_id="smarthq", admin=admin, lan=lan,
-                            outcome=outcome, configured=configured, now=1000.0)
+                            outcome=outcome, configured=configured, tapped=tapped, now=1000.0)
 
     def test_states(self):
         c = self.card(state="needs_mfa", mfa_stage="code", resend_at=1042.0)
@@ -666,6 +716,34 @@ class CardTests(TestCase):
                          ("Checking the sign-in\u2026", "This takes a few seconds.", True, None))
         c = self.card(state="needs_terms", challenge="t", purpose="terms")
         self.assertEqual(c["button"]["action"], "accept")
+
+    def test_a_send_with_no_answer_reads_as_a_code_that_may_be_on_its_way(self):
+        # ux.md v5.6: the connector moved to the code stage after a Send with no answer (plan §1.8.1 step 7).
+        for c in (self.card(state="needs_mfa", mfa_stage="code", last_error="no_answer", resend_at=1059.0),
+                  self.card(state="needs_mfa", mfa_stage="code", resend_at=1059.0, outcome="no_answer",
+                            tapped="mfa_send")):
+            self.assertEqual((c["icon"], c["head"], c["text"]), ("fa-envelope",) + account.MAYBE_SENT)
+            self.assertEqual(c["notes"], [])  # the heading says it; no second GE-didn't-answer line
+            self.assertEqual((c["code"]["resend_at"], c["code"]["count"], c["code"]["sign"]), (1059.0, True, "Sign in"))
+        # A lost Sign in on the code stage is not a maybe-sent code.
+        c = self.card(state="needs_mfa", mfa_stage="code", outcome="no_answer", tapped="mfa_verify")
+        self.assertEqual(c["head"], "Code sent")
+        self.assertIn("Not signed in yet: GE didn't answer.", c["notes"][0]["text"])
+
+    def test_a_resend_cooldown_does_not_claim_a_recent_sign_in(self):
+        # Review R4/R3: code-stage too_soon is the resend cooldown; its countdown stays.
+        c = self.card(state="needs_mfa", mfa_stage="code", last_error="too_soon", retry_at=1300.0)
+        self.assertEqual(len(c["notes"]), 1)
+        self.assertTrue(c["notes"][0]["text"].startswith("You can send another code at "))
+        self.assertNotIn("signed in", c["notes"][0]["text"])
+        self.assertEqual((c["code"]["resend_at"], c["code"]["count"]), (1300.0, True))
+
+    def test_a_card_that_cannot_read_keeps_the_taps_uncertainty(self):
+        # Review R2: the redraw after a lost answer couldn't read the app either.
+        c = account.card(None, label="GE SmartHQ", app_id="smarthq", outcome="no_answer", tapped="mfa_verify")
+        self.assertEqual(c["head"], "Can't check the sign-in")
+        self.assertEqual([n["text"] for n in c["notes"]], [account.NO_ANSWER_NOTES["mfa_verify"][1]])
+        self.assertEqual(account.card(None, label="GE SmartHQ", app_id="smarthq")["notes"], [])
 
     def test_not_lan_and_wall(self):
         c = self.card(lan=False, state="needs_mfa", mfa_stage="code")

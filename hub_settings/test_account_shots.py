@@ -264,6 +264,9 @@ class AccountShots(StaticLiveServerTestCase):
         # A code-stage resend answered too_soon: the resend waits for it (review R4).
         self.state(**code(last_error="too_soon", retry_at=time.time() + 420, resend_at=time.time() - 30))
         self.shoot("09b_resend_too_soon", url)
+        # Send code got no answer; the connector moved to the code stage anyway (ux.md v5.6).
+        self.state(**code(last_error="no_answer", resend_at=time.time() + 59))
+        self.shoot("13f_send_no_answer", url, sizes=[(1920, 1080), (390, 844)])
         self.state(**code(last_error="busy", retry_at=time.time() + 300))
         self.shoot("10_busy", url)
         self.state(**send, last_error="busy", retry_at=time.time() + 300)

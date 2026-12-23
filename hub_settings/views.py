@@ -689,7 +689,8 @@ def _account_cards(request, spec, install, *, outcome=None, retry_at=None, tappe
     return {
         "account": account.card(state, label=_label(spec), app_id=spec.id, configured=all(k in have for k in keys),
                                 admin=admin, lan=account.lan_origin(request), outcome=outcome, tapped=tapped,
-                                usable=account.challenge_usable(request, install, state)),
+                                usable=account.challenge_usable(request, install, state),
+                                expires=account.challenge_expires(request, install, state)),
         "machines": account.machines_card(install, state, rev, admin=admin, outcome=m_outcome, failed=failed),
         "acct_url": reverse("hub_settings_app_account", args=[spec.id]),
         "mach_url": reverse("hub_settings_app_machines", args=[spec.id]),

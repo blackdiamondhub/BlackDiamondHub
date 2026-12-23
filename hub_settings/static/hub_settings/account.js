@@ -48,6 +48,20 @@
         if (b) b.textContent = row.getAttribute('data-after-head');
         if (small) small.textContent = row.getAttribute('data-after-text');
     }
+    // A note under the status text (after the last visible note), as the hub draws it (ux review U2).
+    function placeNote(card, tone, text) {
+        var note = document.createElement('div');
+        note.className = 'hst-note ' + tone + ' sq-res';
+        note.setAttribute('role', 'status');
+        note.innerHTML = '<i class="fas ' + (tone === 'bad' ? 'fa-circle-xmark' : 'fa-circle-info') + '" aria-hidden="true"></i>';
+        var span = document.createElement('span');
+        span.textContent = text;
+        note.appendChild(span);
+        var after = card.querySelector('.sq-state');
+        card.querySelectorAll('.hst-note').forEach(function (n) { if (!n.hidden) after = n; });
+        after.after(note);
+        return note;
+    }
     // The hub refused a tap before anything was sent (a CSRF failure: the session ended or the page is old;
     // review R3): the card comes back as it was, with a note under the status text.
     function refused(before, typed) {
@@ -55,17 +69,8 @@
         if (!card) return;
         var input = document.getElementById('sq-code');
         if (input && typed) { input.readOnly = false; input.value = typed; }
-        var note = document.createElement('div');
-        note.className = 'hst-note bad sq-res';
-        note.setAttribute('role', 'status');
-        note.innerHTML = '<i class="fas fa-circle-xmark" aria-hidden="true"></i>';
-        var span = document.createElement('span');
-        span.textContent = 'The hub refused that before anything was sent. Reload this page or sign in again.';
-        note.appendChild(span);
+        var note = placeNote(card, 'bad', 'The hub refused that before anything was sent. Reload this page or sign in again.');
         var state = card.querySelector('.sq-state'), ctl = state && state.querySelector('.ctl');
-        var after = state;
-        card.querySelectorAll('.hst-note').forEach(function (n) { if (!n.hidden) after = n; });
-        after.after(note);
         if (ctl) {  // notes sit above the buttons (ux review U2)
             var row = document.createElement('div');
             row.className = 'hst-row sq-code sq-btnrow';
@@ -76,6 +81,58 @@
         var sign = card.querySelector('[data-acct="mfa_verify"]');
         if (sign && !sign.hasAttribute('data-until')) sign.disabled = locked() || !six(typed);
         tick();
+    }
+    // What the card says when it can't be redrawn from the hub: ``key`` in its data-lost lines.
+    function line(card, key) {
+        try { return JSON.parse(card.getAttribute('data-lost') || '{}')[key] || ''; } catch (e) { return ''; }
+    }
+    // The card can't offer a tap the hub would honour and the hub couldn't redraw it (reviews R1, R2): every
+    // tap is disabled, what was typed stays, a note says why and Refresh reads the card again.
+    function stranded(tone, text) {
+        var card = document.getElementById('account');
+        if (!card) return;
+        card.setAttribute('data-locked', '');
+        card.querySelectorAll('[data-acct]').forEach(function (b) {
+            b.disabled = true;
+            if (b.hasAttribute('data-until')) {
+                b.removeAttribute('data-until');
+                b.textContent = b.getAttribute('data-ready') || b.textContent;
+            }
+        });
+        var input = document.getElementById('sq-code');
+        if (input) input.readOnly = false;
+        var own = card.querySelector('.sq-state .ctl [data-acct], .sq-btnrow [data-acct]');
+        if (own) own.closest('.ctl, .sq-btnrow').remove();
+        var note = text ? placeNote(card, tone, text) : card.querySelector('.sq-state');
+        if (card.querySelector('[data-acct-refresh]')) return;
+        var row = document.createElement('div');
+        row.className = 'hst-row sq-code sq-btnrow';
+        var r = document.createElement('button');
+        r.type = 'button';
+        r.className = 'hst-btn ghost';
+        r.setAttribute('data-acct-refresh', '');
+        r.textContent = 'Refresh';
+        row.appendChild(r);
+        note.after(row);
+    }
+    // A wait ended after the card's challenge ran out (review R1): read the card again rather than enable a
+    // tap the hub would refuse as stale. If that read fails, offer Refresh.
+    var renewing = false;
+    function renew() {
+        if (renewing) return;
+        renewing = true;
+        var input = document.getElementById('sq-code'), typed = input ? input.value : '';
+        var card = document.getElementById('account'), used = card ? line(card, 'used') : '';
+        read().then(function (data) {
+            renewing = false;
+            if (!data.state) { stranded('info', used); return; }
+            apply(data, typed);
+        }).catch(function () { renewing = false; stranded('info', used); });
+    }
+    function expired() {
+        var card = document.getElementById('account');
+        if (!card || !card.getAttribute('data-challenge') || locked()) return false;
+        return !(parseFloat(card.getAttribute('data-expires')) > now());
     }
     function read(extra) {
         return fetch(location.pathname + '?account=1' + (extra || ''),
@@ -139,11 +196,20 @@
             fields.code = digits(typed);
             input.readOnly = true;
         }
-        var before = card.outerHTML;
+        var before = card.outerHTML, text = line(card, action);
+        // The tap may have gone out but the hub can't redraw the card from the app: it stays as it was with
+        // the action's GE-didn't-answer line, the typed code kept and Refresh; nothing is resent (review R2).
+        function hold() {
+            var back = swap('account', before);
+            var box = document.getElementById('sq-code');
+            if (box) { box.readOnly = false; box.value = typed; }
+            if (back) stranded('bad', text);
+        }
         card.querySelectorAll('[data-acct]').forEach(function (b) { b.disabled = true; });
         busy(btn, action === 'mfa_verify' ? 'Signing in\u2026' : action === 'mfa_send' ? 'Sending\u2026' : 'Saving\u2026');
         post(card.getAttribute('data-url'), fields).then(function (data) {
             if (!data || !data.html) { refused(before, typed); return; }  // a JSON 403 from the CSRF check
+            if (!data.state && data.outcome === 'no_answer') { hold(); return; }
             if (data && data.state === 'finishing' && data.outcome !== 'stale') {
                 // GE took the code: the tapped button stays busy while the hub finishes, then the card.
                 poll(data, function (last) { apply(last, '', true); reveal(); });
@@ -154,8 +220,8 @@
             // The hub's answer was lost: the tap may have gone out, so never resend it. Redraw from a read
             // with GE-didn't-answer (review A5), keeping what was typed.
             read('&lost=' + encodeURIComponent(action))
-                .then(function (data) { apply(data, typed); })
-                .catch(function () { location.reload(); });
+                .then(function (data) { if (!data.state) hold(); else apply(data, typed); })
+                .catch(hold);
         });
         fields = null;
     }
@@ -186,6 +252,7 @@
         document.querySelectorAll('#account [data-until]').forEach(function (b) {
             var left = parseFloat(b.getAttribute('data-until')) - now();
             if (left <= 0) {
+                if (expired()) { b.disabled = true; renew(); return; }  // review R1
                 b.removeAttribute('data-until');
                 b.textContent = b.getAttribute('data-ready') || b.textContent;
                 var input = document.getElementById('sq-code');
@@ -211,7 +278,10 @@
             e.preventDefault();
             var input = document.getElementById('sq-code'), typed = input ? input.value : '';
             fresh.disabled = true;
-            read().then(function (data) { apply(data, typed); }).catch(function () { location.reload(); });
+            read().then(function (data) {
+                if (!data.state) { fresh.disabled = false; return; }  // still can't read: keep the card and code
+                apply(data, typed);
+            }).catch(function () { fresh.disabled = false; });
         }
     });
     document.addEventListener('input', function (e) {

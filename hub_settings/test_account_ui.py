@@ -22,12 +22,21 @@ CODE = {"state": "needs_mfa", "mfa_stage": "code", "challenge": "c-code-1", "pur
 
 
 class FinishingApp(FakeApp):
-    """GE took the code; the connector is still finishing the sign-in afterwards."""
+    """GE took the code; the connector is still finishing the sign-in afterwards. ``then_down``: after a tap
+    the app can't be read any more ("lost": and the tap's own answer never came back either)."""
+
+    then_down = None
 
     def __call__(self, install, method, path, payload, **kw):
         got = super().__call__(install, method, path, payload, **kw)
         if payload.get("hook") == "account_accept" and self.result.get("outcome") == "accepted":
             self.state = {"state": "finishing"}
+        if payload.get("hook") == "account_accept" and self.then_down:
+            self.down = True
+            if self.then_down == "lost":
+                import requests
+
+                raise requests.Timeout("slow")
         return got
 
 
@@ -165,3 +174,90 @@ class AccountCardUiTest(SeleniumTestCase):
         self.assertEqual(self.js("return document.getElementById('sq-code').value"), "482913")
         self.assertTrue(self.sign_in().is_enabled())
         self.assertEqual(self.app.taps(), [])
+
+    def account_text(self):
+        return self.js("return document.getElementById('account').innerText")
+
+    def test_a_lost_sign_in_with_the_app_unreadable_keeps_the_line_and_the_code(self):
+        # Review R2: the Sign in may have reached GE, and the recovery read can't reach the app either. The
+        # card keeps the Sign in line, the typed code and offers Refresh; nothing is resent.
+        line = "Not signed in yet: GE didn't answer. Wait a minute, then tap Sign in again with the same code."
+        for how in ("browser", "lost"):
+            with self.subTest(how=how):
+                self.app.down, self.app.calls = False, []
+                self.app.state = {**CODE, "challenge": f"c-{how}"}
+                self.browser.get(self.live_server_url + URL)
+                wait_for_paint(self.browser)
+                if how == "browser":  # the hub's answer never reaches the page
+                    self.app.then_down = "down"
+                    self.js("const f = window.fetch; window.fetch = function (u, o) {"
+                            " if (o && o.method === 'POST') return f(u, o).then(() => { throw new TypeError('lost'); });"
+                            " return f(u, o); };")
+                else:  # the hub's own dispatch timed out after reaching the app
+                    self.app.then_down = "lost"
+                self.type_code("482913")
+                self.sign_in().click()
+                self.wait(lambda: line in self.account_text())
+                self.assertEqual(len(self.app.taps()), 1)
+                self.assertEqual(self.js("return document.getElementById('sq-code').value"), "482913")
+                self.assertFalse(self.js("return document.getElementById('sq-code').readOnly"))
+                self.assertFalse(self.js("return !!document.querySelector('#account .fa-spinner')"))
+                refresh = self.browser.find_element(By.CSS_SELECTOR, "#account [data-acct-refresh]")
+                self.assertFalse(self.sign_in().is_enabled())
+                # Still down: Refresh keeps the card and the code.
+                refresh.click()
+                time.sleep(0.8)
+                self.assertIn(line, self.account_text())
+                self.assertEqual(self.js("return document.getElementById('sq-code').value"), "482913")
+                # Back up: Refresh draws the app's card with the code kept, still not resent.
+                self.app.then_down, self.app.down = None, False
+                self.app.state = {**CODE, "challenge": f"c-{how}-2"}
+                self.browser.find_element(By.CSS_SELECTOR, "#account [data-acct-refresh]").click()
+                self.wait(lambda: not self.js("return document.getElementById('account').hasAttribute('data-locked')"))
+                self.assertEqual(self.js("return document.getElementById('sq-code').value"), "482913")
+                self.assertTrue(self.sign_in().is_enabled())
+                self.assertEqual(len(self.app.taps()), 1)
+
+    def test_a_wait_that_outlives_the_challenge_never_enables_a_stale_button(self):
+        # Review R1: a cooldown (here a daily limit) that ends after the challenge's ten minutes. When the wait
+        # ends the card is read again instead of re-enabling the button; nothing stale is ever tapped.
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from .models import AccountChallenge
+
+        for how in ("same", "new", "down"):
+            with self.subTest(how=how):
+                self.app.down, self.app.calls = False, []
+                self.app.state = {**CODE, "challenge": f"c-wait-{how}", "last_error": "daily_limit",
+                                  "retry_at": time.time() + 3 * 3600}
+                self.browser.get(self.live_server_url + URL)
+                wait_for_paint(self.browser)
+                send = '#account [data-acct="mfa_send"]'
+                self.assertTrue(self.js(f"return document.querySelector('{send}').hasAttribute('data-until')"))
+                expires = float(self.js("return document.getElementById('account').dataset.expires"))
+                self.assertLess(expires, time.time() + 3 * 3600)
+                # Hours pass: the challenge's row runs out, then the wait does.
+                AccountChallenge.objects.update(expires_at=timezone.now() - timedelta(seconds=1))
+                if how == "new":
+                    self.app.state = {**CODE, "challenge": "c-wait-fresh"}
+                elif how == "down":
+                    self.app.down = True
+                self.js("const c = document.getElementById('account'); c.dataset.expires = String(Date.now() / 1000 - 1);"
+                        f"document.querySelector('{send}').dataset.until = String(Date.now() / 1000 + 1);")
+                seen = []
+                deadline = time.monotonic() + 4
+                while time.monotonic() < deadline:  # never enabled with the old challenge
+                    seen.append(self.js("const c = document.getElementById('account'), b = c.querySelector("
+                                        "'[data-acct=\"mfa_send\"]'); return [c.dataset.challenge, !!b && !b.disabled];"))
+                    time.sleep(0.1)
+                self.assertNotIn([f"c-wait-{how}", True], seen)
+                text = self.account_text()
+                if how == "new":  # the read brought the app's new challenge: a live button
+                    self.assertEqual(seen[-1], ["c-wait-fresh", True])
+                else:  # the old one only (or no read): Refresh and the out-of-date line
+                    self.assertIn("This page is out of date: the sign-in was used or opened on another screen. "
+                                  "Tap Refresh to update it.", text)
+                    self.assertTrue(self.browser.find_elements(By.CSS_SELECTOR, "#account [data-acct-refresh]"))
+                self.assertEqual(self.app.taps(), [])

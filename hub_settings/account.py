@@ -185,14 +185,23 @@ def challenge_usable(request, install, state):
     and bound to this user and session. A redraw never re-arms a row, so a card whose challenge fails this
     offers Refresh (a new ``account`` read, which brings a new challenge) instead of a tap that would be
     ``stale``."""
+    if state is None or not state.challenge or install is None:
+        return True
+    return challenge_expires(request, install, state) is not None
+
+
+def challenge_expires(request, install, state):
+    """When this request's row for ``state``'s challenge stops being tappable (epoch seconds), or None when
+    there's no such usable row."""
     from .models import AccountChallenge
 
     if state is None or not state.challenge or install is None:
-        return True
-    return AccountChallenge.objects.filter(
+        return None
+    row = AccountChallenge.objects.filter(
         challenge_hash=_hash(state.challenge), app_id=install.app_id, install_pk=install.pk,
         user_id=request.user.pk, session_hash=_session_hash(request), consumed_at__isnull=True,
-        expires_at__gt=timezone.now()).exists()
+        expires_at__gt=timezone.now()).only("expires_at").first()
+    return row.expires_at.timestamp() if row else None
 
 
 def machines(state, rev):
@@ -331,7 +340,10 @@ NO_ANSWER_NOTES = {
                       "minute; if this card is still here, tap {button} again."),
 }
 #: A challenge this request can no longer tap (review R1).
-USED = "This step was already used or opened on another screen. Tap Refresh to get a new one."
+USED = "This page is out of date: the sign-in was used or opened on another screen. Tap Refresh to update it."
+#: Send code got no answer and the attempt moved to the code stage anyway (plan §1.8.1 step 7, ux.md v5.6).
+MAYBE_SENT = ("A code may be on its way", "GE didn't answer, so the hub can't tell if a code was sent. If one "
+              "arrives, type it in below. If nothing arrives within a minute, tap Send a new code.")
 #: ``error`` (the hub knows nothing was sent, review A5) per tapped action; anything that may have gone out
 #: is ``no_answer`` and keeps its note above.
 ERROR_NOTES_BY_ACTION = {
@@ -372,6 +384,11 @@ def _note(tone, text):
     return {"tone": tone, "icon": ICONS.get(tone, "fa-circle-info"), "text": text}
 
 
+def _no_answer(tapped, state):
+    tone, text = NO_ANSWER_NOTES.get(tapped, NO_ANSWER_NOTES["accept"])
+    return tone, text.replace("{button}", "Allow" if state == "needs_consent" else "Accept")
+
+
 #: GE terms pages the account card may link to (plan §1.7.1): exact URLs, added only after review. Empty until
 #: the real link is recorded, so no "Read GE's terms ›" link is drawn before then.
 GE_TERMS_LINKS = frozenset()
@@ -387,7 +404,7 @@ def _terms_link(url):
 
 
 def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome=None, tapped=None, now=None,
-         usable=True):
+         usable=True, expires=None):
     """What the account card shows for ``state`` (None: the app couldn't be asked) as plain values for
     ``hub_settings/_account_card.html``: icon, tone, heading, text, at most one button (with the time it
     re-enables), the code row, a reload button, notes and the challenge its buttons send. ``tapped``: the
@@ -407,10 +424,19 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
     if state is None:
         c.update(head="Can't check the sign-in", text=f"The {label} app isn't running.",
                  link={"label": "Start it in Apps", "url": reverse("hub_settings_app_manage", args=[app_id])})
+        if outcome == "no_answer":
+            # The redraw after a lost answer couldn't read the app: the tap's uncertainty stays (review R2).
+            c["notes"].append(_note(*_no_answer(tapped, "")))
         return c
     c["state"], c["challenge"] = state.state, state.challenge
+    # A challenge's tap window (review R1): when a wait outlives it, account.js reads the card again instead of
+    # re-enabling a button the hub would refuse. The per-action lost-answer lines, for a redraw that can't read.
+    c["expires"] = expires
+    c["lost"] = json.dumps({**{a: _no_answer(a, state.state)[1] for a in NO_ANSWER_NOTES}, "used": USED})
     wait = max((t for t in (state.hold_until, state.retry_at) if t and t > now), default=None)
     err = state.last_error
+    maybe_sent = state.state == "needs_mfa" and state.mfa_stage == "code" and (
+        err == "no_answer" or (outcome == "no_answer" and tapped == "mfa_send"))
 
     def button(text, action, primary=True):
         b = {"label": text, "action": action, "primary": primary, "until": None, "ready": text}
@@ -471,13 +497,14 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
                                        "the code again."))
     elif s == "needs_mfa" and state.mfa_stage == "code" and err not in ("expired", "too_many"):
         c.update(icon="fa-envelope", head="Code sent", text=SENT)
+        if maybe_sent:
+            c.update(head=MAYBE_SENT[0], text=MAYBE_SENT[1])
         resend = state.resend_at if state.resend_at and state.resend_at > now else None
         if wait and err in ("too_soon", "daily_limit"):
             # The tap's own wait governs the resend it answered, over a resend_at read before it (review R4).
             resend = max(resend or 0, wait)
             c["notes"].append(_note("warn", (
-                f"The hub signed in to SmartHQ a few minutes ago. You can send another code at {clock(wait)}."
-                if err == "too_soon" else
+                f"You can send another code at {clock(wait)}." if err == "too_soon" else  # a resend cooldown
                 "The hub signs in to SmartHQ at most 3 times a day so GE doesn't block it. You can send a code "
                 f"again at {when(wait)}.")))
         # A short wait counts down; a long one names the time.
@@ -489,7 +516,7 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
         if err == "busy" and wait:
             c.update(icon="fa-clock", head="GE asked the hub to wait",
                      text=f"GE is getting too many requests right now. You can try again at {when(wait)}.")
-        elif err in ERROR_NOTES:
+        elif err in ERROR_NOTES and not maybe_sent:
             c["notes"].append(_note(*ERROR_NOTES[err]))
     elif s == "needs_mfa":
         if err == "save_failed":
@@ -516,8 +543,7 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
     if outcome == "error":
         pick = ERROR_NOTES_BY_ACTION.get(tapped, ERROR_NOTES_BY_ACTION["accept"])
     elif outcome == "no_answer":
-        tone, text = NO_ANSWER_NOTES.get(tapped, NO_ANSWER_NOTES["accept"])
-        pick = (tone, text.replace("{button}", "Allow" if s == "needs_consent" else "Accept"))
+        pick = None if maybe_sent else _no_answer(tapped, s)
         # The state's own GE-didn't-answer line would repeat this one in other words.
         c["notes"] = [x for x in c["notes"] if x["text"] != _note(*ERROR_NOTES["no_answer"])["text"]]
     else:
