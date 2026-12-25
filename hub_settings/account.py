@@ -8,6 +8,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+import math
 import os
 import time
 from datetime import timedelta
@@ -344,6 +345,10 @@ USED = "This page is out of date: the sign-in was used or opened on another scre
 #: Send code got no answer and the attempt moved to the code stage anyway (plan §1.8.1 step 7, ux.md v5.6).
 MAYBE_SENT = ("A code may be on its way", "GE didn't answer, so the hub can't tell if a code was sent. If one "
               "arrives, type it in below. If nothing arrives within a minute, tap Send a new code.")
+#: Send code got no answer and the connector kept no code form to check a code against (plan v16.4 §1.8.1 step 7,
+#: ux.md v5.8): no code box, only the resend. Used for a tap and for a page load alike.
+NO_CODE = ("No code to enter yet", "GE didn't answer, so the hub can't tell if a code was sent. If one arrives, "
+           "ignore it: it can't be used here. Tap Send a new code when it's ready.")
 #: The code stage says GE didn't answer, but this read has no tap to say whether that was Send code or Sign in
 #: (review round 3): neither "a code may be on its way" nor "code sent" is known. ux.md v5.7 §3.
 UNSURE = ("Sign-in not finished", "GE didn't answer the hub's last step, so the sign-in isn't finished. If you have "
@@ -444,6 +449,7 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
     # Sign in that got no answer is still "Code sent" with its own note. A read with no tap can't tell the two.
     maybe_sent = in_code and tapped == "mfa_send" and (err == "no_answer" or outcome == "no_answer")
     unsure = in_code and not tapped and err == "no_answer"
+    no_code = state.state == "needs_mfa" and state.mfa_stage != "code" and err == "no_answer"
 
     def button(text, action, primary=True):
         b = {"label": text, "action": action, "primary": primary, "until": None, "ready": text}
@@ -527,6 +533,20 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
                      text=f"GE is getting too many requests right now. You can try again at {when(wait)}.")
         elif err in ERROR_NOTES and not (err == "no_answer" and in_code):  # the heading or the tap's note says it
             c["notes"].append(_note(*ERROR_NOTES[err]))
+    elif no_code:
+        c.update(icon="fa-envelope", head=NO_CODE[0], text=NO_CODE[1])
+        resend = max([t for t in (state.resend_at, wait) if t and t > now], default=None)
+        b = {"label": "Send a new code", "action": "mfa_send", "primary": True, "until": None,
+             "ready": "Send a new code"}
+        if resend:
+            # A short wait counts down, a long one (the password gap) names the time, as in the code row.
+            if resend - now > 600:
+                b.update(until=resend, label=f"Send a new code at {clock(resend)}")
+            else:
+                left = max(0, math.ceil(resend - now))
+                b.update(until=resend, count="Send a new code in",
+                         label=f"Send a new code in {left // 60}:{left % 60:02d}")
+        c["button"] = b
     elif s == "needs_mfa":
         if err == "save_failed":
             c.update(icon="fa-triangle-exclamation", tone="warn", head="Sign in again",
@@ -552,7 +572,7 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
     if outcome == "error":
         pick = ERROR_NOTES_BY_ACTION.get(tapped, ERROR_NOTES_BY_ACTION["accept"])
     elif outcome == "no_answer":
-        pick = None if maybe_sent else _no_answer(tapped, s)
+        pick = None if maybe_sent or no_code else _no_answer(tapped, s)
         # The state's own GE-didn't-answer line would repeat this one in other words.
         c["notes"] = [x for x in c["notes"] if x["text"] != _note(*ERROR_NOTES["no_answer"])["text"]]
     else:

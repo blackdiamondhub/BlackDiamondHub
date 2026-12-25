@@ -182,7 +182,7 @@ class PageTests(Base):
         html = self.page()
         self.assertIn("Signed in as s\u2022\u2022\u2022@example.com", html)
         self.assertIn('aria-label="Listen to Home Washer Dryer"', html)
-        self.assertIn("Washer-dryer \u00b7 PFQ97HSPV2RS", html)
+        self.assertIn("Laundry machine \u00b7 PFQ97HSPV2RS", html)
         self.assertEqual(html.count('role="switch" aria-label="Listen to'), 3)
         self.assertNotIn("Not on the account", html)
         self.assertRegex(html, r'aria-label="Listen to Home Washer Dryer"[^>]*checked')
@@ -774,6 +774,40 @@ class CardTests(TestCase):
         self.assertEqual((c["code"]["resend_at"], c["code"]["sign"]), (1059.0, "Sign in"))
         for text in (account.MAYBE_SENT[0], "Code sent", "a code was sent", "Sign in again with the same code"):
             self.assertNotIn(text, c["head"] + c["text"])
+
+    def test_a_send_with_no_answer_and_no_code_form_has_no_code_box(self):
+        # ux.md v5.8 / plan v16.4 step 7: the connector keeps no code form after a Send code with no answer, so
+        # there is nothing to type a code into; only the resend, counting down. A tap or a page load alike.
+        for kw in ({"tapped": "mfa_send", "outcome": "no_answer"}, {"tapped": "mfa_send"}, {}):
+            c = self.card(state="needs_mfa", mfa_stage="send", last_error="no_answer", resend_at=1059.0,
+                          challenge="t", purpose="mfa", **kw)
+            self.assertEqual((c["icon"], c["head"], c["text"]), ("fa-envelope",) + account.NO_CODE, kw)
+            self.assertIsNone(c["code"], "no code box and no Sign in")
+            self.assertEqual(c["notes"], [], "the text says GE didn't answer; no second line")
+            b = c["button"]
+            self.assertEqual((b["action"], b["until"], b["count"], b["label"], b["ready"]),
+                             ("mfa_send", 1059.0, "Send a new code in", "Send a new code in 0:59", "Send a new code"))
+        # A long wait (the password gap) names the time instead of counting.
+        c = self.card(state="needs_mfa", mfa_stage="send", last_error="no_answer", resend_at=1700.0)
+        self.assertTrue(c["button"]["label"].startswith("Send a new code at "))
+        self.assertNotIn("count", c["button"])
+        # Ready: a plain Send a new code.
+        c = self.card(state="needs_mfa", mfa_stage="send", last_error="no_answer")
+        self.assertEqual((c["button"]["label"], c["button"]["until"]), ("Send a new code", None))
+        # Off the home network it's the not-LAN card, as for any send.
+        c = self.card(lan=False, state="needs_mfa", mfa_stage="send", last_error="no_answer", resend_at=1059.0)
+        self.assertEqual((c["button"], c["lan_off"]), (None, True))
+
+    def test_the_no_code_screen_renders_no_code_box(self):
+        from django.template.loader import render_to_string
+        c = self.card(state="needs_mfa", mfa_stage="send", last_error="no_answer", resend_at=1059.0, challenge="t",
+                      purpose="mfa")
+        html = render_to_string("hub_settings/_account_card.html", {"a": c, "acct_url": "/x/"})
+        self.assertIn("No code to enter yet", html)
+        self.assertNotIn('id="sq-code"', html)
+        self.assertNotIn('data-acct="mfa_verify"', html)
+        self.assertIn('data-count="Send a new code in"', html)
+        self.assertIn('data-until="1059"', html)
 
     def test_a_resend_cooldown_does_not_claim_a_recent_sign_in(self):
         # Review R4/R3: code-stage too_soon is the resend cooldown; its countdown stays.

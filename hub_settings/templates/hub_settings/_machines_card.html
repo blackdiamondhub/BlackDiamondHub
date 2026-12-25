@@ -8,7 +8,7 @@
     <div class="sq-colhead"><p>The hub sends alerts only for the machines it listens to. Turning one off keeps its history. Switches save straight away.</p><span>Listen</span></div>
     {% for r in m.rows %}
     <label class="hst-row sq-m{% if not r.on %} off{% endif %}{% if not m.admin %} dis{% endif %}">
-        <span class="lbl"><b>{{ r.name }}</b><small>Washer-dryer{% if r.model %} · {{ r.model }}{% endif %}</small></span>
+        <span class="lbl"><b>{{ r.name }}</b><small>Laundry machine{% if r.model %} · {{ r.model }}{% endif %}</small></span>
         <span class="ctl"><span class="hst-tog"><input type="checkbox" role="switch" aria-label="Listen to {{ r.name }}"
               data-row="{{ r.row }}" data-gen="{{ r.gen }}" data-stamp="{{ r.stamp }}" data-name="{{ r.name }}"
               {% if r.on %}checked {% endif %}{% if not m.admin %}disabled {% endif %}data-clean><span></span></span></span>
