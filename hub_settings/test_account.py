@@ -789,8 +789,16 @@ class CardTests(TestCase):
                              ("mfa_send", 1059.0, "Send a new code in", "Send a new code in 0:59", "Send a new code"))
         # A long wait (the password gap) names the time instead of counting.
         c = self.card(state="needs_mfa", mfa_stage="send", last_error="no_answer", resend_at=1700.0)
-        self.assertTrue(c["button"]["label"].startswith("Send a new code at "))
+        # ux.md v5.9: over 10 min the disabled button names the time, with non-breaking spaces in {clock}.
+        self.assertEqual(c["button"]["label"], f"Send a new code at {account.clock(1700.0)}")
+        self.assertIn("\u00a0", c["button"]["label"].removeprefix("Send a new code at "))
+        self.assertNotIn(" ", c["button"]["label"].removeprefix("Send a new code at "))
         self.assertNotIn("count", c["button"])
+        from django.template.loader import render_to_string
+        html = render_to_string("hub_settings/_account_card.html", {"a": c, "acct_url": "/x/"})
+        self.assertIn('data-until="1700"', html)
+        self.assertNotIn("data-count", html)
+        self.assertRegex(html, r'data-acct="mfa_send"[^>]*disabled>Send a new code at ')
         # Ready: a plain Send a new code.
         c = self.card(state="needs_mfa", mfa_stage="send", last_error="no_answer")
         self.assertEqual((c["button"]["label"], c["button"]["until"]), ("Send a new code", None))

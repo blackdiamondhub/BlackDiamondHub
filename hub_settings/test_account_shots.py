@@ -294,6 +294,9 @@ class AccountShots(StaticLiveServerTestCase):
         self.app.fail = self.app.then = None
         self.state(**send, last_error="no_answer", resend_at=time.time() + 59)
         self.shoot("13i_no_code_page_load", url, sizes=[(1920, 1080), (390, 844)])
+        # ux.md v5.9: a wait over 10 min (the password gap) names the time on the disabled button.
+        self.state(**send, last_error="no_answer", resend_at=time.time() + 900)
+        self.shoot("13j_no_code_long_wait", url, sizes=[(390, 844)])
         self.state(**code(last_error="busy", retry_at=time.time() + 300))
         self.shoot("10_busy", url)
         self.state(**send, last_error="busy", retry_at=time.time() + 300)
