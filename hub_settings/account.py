@@ -348,6 +348,13 @@ SAVE_NOTES = {
     "save_failed": ("warn", "The hub can't save its SmartHQ sign-in, but laundry alerts still work. It keeps trying; "
                             "if it can't, you'll be asked to sign in again."),
 }
+#: The sign-in in memory ran out while the hub still couldn't save it (``save_lost``, ux.md v5.12). The connector
+#: reports it as needs_mfa with ``last_error`` save_failed and no challenge: its writer keeps trying and the
+#: account resumes by itself, so the card offers nothing to tap. When the writer gives up the connector falls
+#: to the ordinary signed-out card.
+SAVE_LOST = ("Laundry alerts paused", "The hub couldn't save its SmartHQ sign-in, so laundry alerts are paused. "
+             "It keeps trying and resumes by itself; you don't need to do anything.")
+SAVE_LOST_LINE = "The hub couldn't save its sign-in. It keeps trying and resumes by itself."
 #: A challenge this request can no longer tap (review R1).
 USED = "This page is out of date: the sign-in was used or opened on another screen. Tap Refresh to update it."
 #: Send code got no answer and the attempt moved to the code stage anyway (plan §1.8.1 step 7, ux.md v5.6).
@@ -535,6 +542,8 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
         button("Send code", "mfa_send")
         c["notes"].append(_note("bad", "GE refused the email or password. Check them above, tap Save, then send "
                                        "the code again."))
+    elif s == "needs_mfa" and err == "save_failed":  # save_lost: no button, before any no-code card (ux.md v5.12)
+        c.update(icon="fa-triangle-exclamation", tone="warn", head=SAVE_LOST[0], text=SAVE_LOST[1])
     elif s == "needs_mfa" and state.mfa_stage == "code" and err not in ("expired", "too_many"):
         c.update(icon="fa-envelope", head="Code sent", text=SENT)
         if maybe_sent:
@@ -575,10 +584,7 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
                          label=f"Send a new code in {left // 60}:{left % 60:02d}")
         c["button"] = b
     elif s == "needs_mfa":
-        if err == "save_failed":
-            c.update(icon="fa-triangle-exclamation", tone="warn", head="Sign in again",
-                     text="GE took the code, but the hub couldn't save the sign-in. Send a new code to try again.")
-        elif state.mfa_reason == "signed_out":
+        if state.mfa_reason == "signed_out":
             c.update(icon="fa-triangle-exclamation", tone="warn", head="Sign in again",
                      text="GE signed the hub out, so laundry alerts are paused. Send a code to sign back in.")
         again = err in ("expired", "too_many")
@@ -691,7 +697,8 @@ def connectors_line(install, state, rev, label):
                 "warn": True}
     if s == "bad_credentials":
         return {"head": "Sign in again", "line": "GE refused the email or password.", "warn": True}
-    if s in ("mfa_locked", "mfa_unsupported", "refused") or state.mfa_reason == "signed_out" \
-            or state.last_error == "save_failed":
+    if s == "needs_mfa" and state.last_error == "save_failed":  # save_lost (ux.md v5.12)
+        return {"head": SAVE_LOST[0], "line": SAVE_LOST_LINE, "warn": True}
+    if s in ("mfa_locked", "mfa_unsupported", "refused") or state.mfa_reason == "signed_out":
         return {"head": "Sign in again", "line": "GE signed the hub out, so laundry alerts are paused.", "warn": True}
     return {"head": "Not signed in", "line": "Sign in and pick the machines in its settings.", "warn": False}

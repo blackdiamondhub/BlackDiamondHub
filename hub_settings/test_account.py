@@ -797,6 +797,23 @@ class CardTests(TestCase):
         self.assertEqual((c["after"]["head"], c["after"]["text"]), account.FINISHING_AFTER)
         self.assertEqual([(n["tone"], n["text"]) for n in c["notes"]], [("info", account.FINISHING_NOTE)])
 
+    def test_save_lost_is_paused_with_nothing_to_tap(self):
+        # ux.md v5.12: the sign-in in memory ran out while the hub still couldn't save it. The connector's writer
+        # keeps trying and resumes by itself, so the card has no button, no code row and no challenge.
+        c = self.card(state="needs_mfa", mfa_reason="signed_out", last_error="save_failed")
+        self.assertEqual((c["icon"], c["tone"], c["head"], c["text"]),
+                         ("fa-triangle-exclamation", "warn", "Laundry alerts paused",
+                          "The hub couldn't save its SmartHQ sign-in, so laundry alerts are paused. It keeps trying "
+                          "and resumes by itself; you don't need to do anything."))
+        self.assertEqual((c["button"], c["code"], c["notes"]), (None, None, []))
+        # A Send tap that got no answer before the state read never turns it into a no-code card with a button.
+        c = self.card(state="needs_mfa", mfa_reason="signed_out", last_error="save_failed", tapped="mfa_send",
+                      outcome="no_answer")
+        self.assertEqual((c["head"], c["button"], c["code"]), ("Laundry alerts paused", None, None))
+        # When the writer gives up the connector reports plain signed_out: the ordinary card, which can Send.
+        c = self.card(state="needs_mfa", mfa_stage="send", mfa_reason="signed_out", challenge="s", purpose="mfa")
+        self.assertEqual((c["head"], c["button"]["action"]), ("Sign in again", "mfa_send"))
+
     def test_signed_in_with_an_unsaved_sign_in_says_so(self):
         # Lead ruling b, ux.md v5.10: alerts still run on the sign-in in memory; an info note while the hub is
         # saving, a warning after 10 min of failed saves. Signed in either way: no buttons, no re-sign-in.
@@ -1099,5 +1116,11 @@ class ConnectorsPageTests(Base):
                                "warn": True})
         self.assertIn("can't save", got["line"])
         self.assertNotIn("paused", got["line"])
+        got = line(state="needs_mfa", mfa_reason="signed_out", last_error="save_failed")  # save_lost, v5.12
+        self.assertEqual(got, {"head": "Laundry alerts paused",
+                               "line": "The hub couldn't save its sign-in. It keeps trying and resumes by itself.",
+                               "warn": True})
+        got = line(state="needs_mfa", mfa_stage="send", mfa_reason="signed_out")  # the writer gave up
+        self.assertEqual((got["head"], got["warn"]), ("Sign in again", True))
         self.assertEqual(account.connectors_line(self.install, None, "", "GE SmartHQ")["line"],
                          "The GE SmartHQ app isn't running.")
