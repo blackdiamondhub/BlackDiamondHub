@@ -773,6 +773,17 @@ class CardTests(TestCase):
         c = self.card(state="needs_terms", challenge="t", purpose="terms")
         self.assertEqual(c["button"]["action"], "accept")
 
+    def test_signed_in_with_an_unsaved_sign_in_says_so(self):
+        # Lead ruling b: alerts still run on the sign-in in memory; after 10 min the card says the save fails,
+        # and once that runs out it says alerts are paused. Signed in either way: no buttons, no re-sign-in.
+        for err, tone in (("save_pending", "warn"), ("save_failed", "bad")):
+            c = self.card(state="ok", email="s@x.com", last_error=err)
+            self.assertEqual((c["head"], c["button"], c["code"]), ("Signed in as s@x.com", None, None))
+            self.assertEqual([(n["tone"], n["text"]) for n in c["notes"]], [account.SAVE_NOTES[err]])
+        self.assertIn("still work", account.SAVE_NOTES["save_pending"][1])
+        self.assertIn("paused", account.SAVE_NOTES["save_failed"][1])
+        self.assertEqual(self.card(state="ok", email="s@x.com")["notes"], [])
+
     def test_a_send_with_no_answer_reads_as_a_code_that_may_be_on_its_way(self):
         # ux.md v5.6: the connector moved to the code stage after a Send with no answer (plan §1.8.1 step 7).
         for c in (self.card(state="needs_mfa", mfa_stage="code", last_error="no_answer", resend_at=1059.0,
@@ -1054,5 +1065,9 @@ class ConnectorsPageTests(Base):
         self.assertEqual(line(state="bad_credentials")["line"], "GE refused the email or password.")
         self.assertIn("terms accepted", line(state="needs_terms")["line"])
         self.assertEqual(line(state="ok")["line"], "Not listening to any machines yet.")
+        self.assertFalse(line(state="ok", last_error="save_pending")["warn"])  # alerts still run
+        got = line(state="ok", email="s@x.com", last_error="save_failed")
+        self.assertEqual((got["head"], got["warn"]), ("Signed in as s@x.com", True))
+        self.assertIn("paused", got["line"])
         self.assertEqual(account.connectors_line(self.install, None, "", "GE SmartHQ")["line"],
                          "The GE SmartHQ app isn't running.")

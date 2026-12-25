@@ -340,6 +340,14 @@ NO_ANSWER_NOTES = {
     "accept": ("bad", "GE didn't answer, so the hub can't tell if that went through. Reload this page in a "
                       "minute; if this card is still here, tap {button} again."),
 }
+#: Signed in, but the hub can't save GE's newest sign-in (lead ruling b): after 10 min it says so while alerts still
+#: run; once the sign-in in memory runs out, alerts pause until a save lands. Placeholder copy, pending UX.
+SAVE_NOTES = {
+    "save_pending": ("warn", "The hub can't save its SmartHQ sign-in. Laundry alerts still work for now; the hub "
+                             "keeps trying."),
+    "save_failed": ("bad", "Laundry alerts are paused: the hub can't save its SmartHQ sign-in. It keeps trying "
+                           "and resumes by itself."),
+}
 #: A challenge this request can no longer tap (review R1).
 USED = "This page is out of date: the sign-in was used or opened on another screen. Tap Refresh to update it."
 #: Send code got no answer and the attempt moved to the code stage anyway (plan §1.8.1 step 7, ux.md v5.6).
@@ -470,6 +478,8 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
     if s == "ok":
         c.update(icon="fa-check", tone="ok", head=f"Signed in as {state.email}".strip(),
                  text="The hub stays signed in. Changing the email or password above signs it out.")
+        if err in SAVE_NOTES:
+            c["notes"].append(_note(*SAVE_NOTES[err]))
     elif s == "finishing":
         # Checking first (account.js polls for 60 s, the tapped button kept busy); the reload note and button
         # are drawn hidden and shown when that window ends (review A9, B15).
@@ -659,6 +669,9 @@ def connectors_line(install, state, rev, label):
         total = len(serials)
         line = ("Not listening to any machines yet." if n == 0 else "Listening to 1 machine." if total == 1
                 else f"Listening to {n} of {total} machines.")
+        if state.last_error == "save_failed":
+            return {"head": f"Signed in as {state.email}".strip(), "line": "Laundry alerts are paused: the hub "
+                    "can't save its sign-in.", "warn": True}
         return {"head": f"Signed in as {state.email}".strip(), "line": line, "warn": False}
     if s in ("needs_terms", "needs_consent"):
         return {"head": "Sign in again", "line": "GE needs its terms accepted, so laundry alerts are paused.",
