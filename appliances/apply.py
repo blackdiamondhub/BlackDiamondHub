@@ -107,6 +107,10 @@ def apply(appliance, decoded, source, evaluate=True, ticket=None, served=None, a
                 locked.identity = appliance.identity = merged
                 locked.save(update_fields=["identity"])
         for s in decoded.signals:
+            if s.active and not rules_laundry_ok(locked.type, s):
+                log.warning("appliances: %s: refused a %s signal with code %s (reserved for laundry machines)",
+                            locked.key, s.family, s.code)
+                continue
             if not s.active:
                 ActiveSignal.objects.filter(appliance=appliance, code=s.code).delete()
                 continue
@@ -154,3 +158,9 @@ def write_status(ticket, fields, evaluate):
         Mapping.objects.filter(appliance=locked, version=ticket[3]).update(**fields)
     if evaluate:
         rules.evaluate(locked)
+
+
+def rules_laundry_ok(appliance_type, s):
+    from .rules import laundry_fault_allowed
+
+    return laundry_fault_allowed(appliance_type, s.family, s.code)
