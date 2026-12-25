@@ -500,6 +500,28 @@ class TapTests(Base):
         self.assertIn("GE has paused sign-ins", html)
         self.assertNotIn("didn't work twice", html)
 
+    def test_an_uncertain_send_dispatch_is_the_no_code_card_and_a_refusal_is_not(self):
+        # Lead ruling (a), through the pinned supervisor dispatch path: a Send code whose dispatch may have reached
+        # the app (a timeout, a lost reply after sending) reads "No code to enter yet", with no code box and no
+        # automatic resend. A definite refusal before dispatch stays its own case: "Code not sent", nothing sent.
+        import requests
+
+        sent = remote.RemoteError("supervisor: lost reply")
+        sent.sent = True
+        for failure in (requests.Timeout("slow"), sent):
+            with self.subTest(failure=type(failure).__name__):
+                got = self.dispatch_fails("mfa_send", failure)
+                html = shown(got["html"])
+                self.assertEqual(got["outcome"], "no_answer")
+                self.assertIn("No code to enter yet", html)
+                self.assertNotIn('id="sq-code"', html)
+                self.assertNotIn("not sent", html)
+        got = self.dispatch_fails("mfa_send", remote.RemoteError("no supervisor"))
+        html = shown(got["html"])
+        self.assertEqual(got["outcome"], "error")
+        self.assertIn("Code not sent: something went wrong on the hub. Try again.", html)
+        self.assertNotIn("No code to enter yet", html)
+
 
 class RedrawTests(Base):
     """Review R1: a card never offers a tap the hub would refuse; Refresh gets a new challenge instead."""
@@ -558,8 +580,9 @@ class RedrawTests(Base):
         consent = "GE didn't answer, so the hub can't tell if that went through. Reload this page in a minute; " \
                   "if this card is still here, tap {} again."
         cases = [({"state": "needs_mfa", "mfa_stage": "send", "purpose": "mfa"}, "mfa_send", None,
-                  "GE didn't answer, so the hub can't tell if a code was sent.",
-                  r'data-acct="mfa_send" data-ready="Send code"\s*>Send code<'),
+                  # Lead ruling (a): an uncertain Send code dispatch is the no-code card (ux.md v5.8), its
+                  # resend live but never pressed by the hub.
+                  account.NO_CODE[1], r'No code to enter yet[\s\S]*data-acct="mfa_send" data-ready="Send a new code"\s*>Send a new code<'),
                  ({"state": "needs_mfa", "mfa_stage": "code", "purpose": "mfa"}, "mfa_verify", CODE,
                   "Not signed in yet: GE didn't answer. Wait a minute, then tap Sign in again with the same code.",
                   r'data-acct="mfa_verify"'),

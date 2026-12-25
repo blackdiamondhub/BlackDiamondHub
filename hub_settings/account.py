@@ -449,7 +449,11 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
     # Sign in that got no answer is still "Code sent" with its own note. A read with no tap can't tell the two.
     maybe_sent = in_code and tapped == "mfa_send" and (err == "no_answer" or outcome == "no_answer")
     unsure = in_code and not tapped and err == "no_answer"
-    no_code = state.state == "needs_mfa" and state.mfa_stage != "code" and err == "no_answer"
+    # No code form to type into (ux.md v5.8): the connector says GE didn't answer Send code, or this Send code tap
+    # itself may have reached the app and got no answer (lead ruling a: an uncertain dispatch is no_answer, never
+    # "didn't go through"). No automatic resend either way; a definite refusal before dispatch is ``error``.
+    no_code = state.state == "needs_mfa" and state.mfa_stage != "code" and (
+        err == "no_answer" or (tapped == "mfa_send" and outcome == "no_answer"))
 
     def button(text, action, primary=True):
         b = {"label": text, "action": action, "primary": primary, "until": None, "ready": text}
