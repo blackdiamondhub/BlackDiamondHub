@@ -352,10 +352,10 @@ SAVE_NOTES = {
 USED = "This page is out of date: the sign-in was used or opened on another screen. Tap Refresh to update it."
 #: Send code got no answer and the attempt moved to the code stage anyway (plan §1.8.1 step 7, ux.md v5.6).
 #: A sign-in still finishing (or being started by another screen) when account.js stops polling, unless this page
-#: itself tapped Sign in: GE may be on an Accept or Allow step, so nothing here claims a code (review r3 hub 2).
-#: Placeholder pending ux.md.
-FINISHING_AFTER = ("Sign-in not finished yet", "The hub is still waiting for GE.")
-FINISHING_NOTE = "The hub is still finishing the sign-in. Reload this page in a minute to check."
+#: itself tapped Sign in: GE may be on an Accept or Allow step, so nothing here claims a code (review r3 hub 2,
+#: ux.md v5.11). The note is info-toned, with a plain-outline Reload button.
+FINISHING_AFTER = ("Finishing the sign-in", "The hub is still waiting for GE to finish this step.")
+FINISHING_NOTE = "Reload this page in a minute to check."
 MAYBE_SENT = ("A code may be on its way", "GE didn't answer, so the hub can't tell if a code was sent. If one "
               "arrives, type it in below. If nothing arrives within a minute, tap Send a new code.")
 #: Send code got no answer and the connector kept no code form to check a code against (plan v16.4 §1.8.1 step 7,
@@ -497,7 +497,7 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
                                                "this page in a minute to check."), "after_poll": True})
         else:  # an Accept or Allow step, or a read that can't tell (review r3 hub 2)
             c["after"] = {"head": FINISHING_AFTER[0], "text": FINISHING_AFTER[1]}
-            c["notes"].append({**_note("warn", FINISHING_NOTE), "after_poll": True})
+            c["notes"].append({**_note("info", FINISHING_NOTE), "after_poll": True})
     elif s in ("needs_terms", "needs_consent"):
         terms = s == "needs_terms"
         who = state.email or "the account"
@@ -519,7 +519,7 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
         # spinner and offers Reload, as for finishing (review r3 hub 2).
         c.update(head="Checking the sign-in\u2026", text="This takes a few seconds.", spin=True, reload=True)
         c["after"] = {"head": FINISHING_AFTER[0], "text": FINISHING_AFTER[1]}
-        c["notes"].append({**_note("warn", FINISHING_NOTE), "after_poll": True})
+        c["notes"].append({**_note("info", FINISHING_NOTE), "after_poll": True})
     elif s == "mfa_locked":
         until = state.hold_until or wait
         c.update(icon="fa-lock", head="GE has paused sign-ins",

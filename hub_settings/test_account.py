@@ -785,9 +785,17 @@ class CardTests(TestCase):
             with self.subTest(**kw):
                 c = self.card(state="finishing", **kw)
                 self.assertEqual((c["after"]["head"], c["after"]["text"]), account.FINISHING_AFTER)
-                self.assertEqual([n["text"] for n in c["notes"]], [account.FINISHING_NOTE])
+                self.assertEqual([(n["tone"], n["text"]) for n in c["notes"]], [("info", account.FINISHING_NOTE)])
                 for text in ("Code sent", "GE took the code", "code"):
                     self.assertNotIn(text, c["after"]["head"] + c["after"]["text"] + c["notes"][-1]["text"])
+
+    def test_finishing_copy_is_ux_v511(self):
+        self.assertEqual(account.FINISHING_AFTER,
+                         ("Finishing the sign-in", "The hub is still waiting for GE to finish this step."))
+        self.assertEqual(account.FINISHING_NOTE, "Reload this page in a minute to check.")
+        c = self.card(state="starting")
+        self.assertEqual((c["after"]["head"], c["after"]["text"]), account.FINISHING_AFTER)
+        self.assertEqual([(n["tone"], n["text"]) for n in c["notes"]], [("info", account.FINISHING_NOTE)])
 
     def test_signed_in_with_an_unsaved_sign_in_says_so(self):
         # Lead ruling b, ux.md v5.10: alerts still run on the sign-in in memory; an info note while the hub is
