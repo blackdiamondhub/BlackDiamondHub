@@ -156,22 +156,38 @@
     // While a sign-in finishes (or another screen starts one): read the card every 2 s for 60 s. A settled
     // answer redraws at once; at the end of the window ``expired(last)`` runs (review A9: the tapped button
     // stays busy until one of them). ``via``: this page's own tap, for the finishing copy.
-    var polling = null;
+    // One window and one tap for the whole wait (review r4 hub 1): moving between starting and finishing
+    // redraws the card but keeps the deadline and ``via``; only a settled state ends the wait.
+    var polling = null, waitUntil = 0, waitVia = '';
     function poll(last, expired, state, via) {
         if (polling) return;
         state = state || 'finishing';
-        var started = Date.now(), every = window.bdhAccountPollMs || POLL_MS,
-            window_ = window.bdhAccountPollForMs || POLL_FOR_MS;  // tests shorten both
+        if (!waitUntil) {
+            waitUntil = Date.now() + (window.bdhAccountPollForMs || POLL_FOR_MS);  // tests shorten both
+            waitVia = via || '';
+        } else if (via) {
+            waitVia = via;
+        }
+        var every = window.bdhAccountPollMs || POLL_MS;
+        function stop() { clearInterval(polling); polling = null; waitUntil = 0; waitVia = ''; }
         polling = setInterval(function () {
-            if (Date.now() - started > window_) {
-                clearInterval(polling); polling = null;
+            if (Date.now() > waitUntil) {
+                stop();
                 if (expired) expired(last);
                 return;
             }
-            read(via ? '&via=' + encodeURIComponent(via) : '').then(function (data) {
+            read(waitVia ? '&via=' + encodeURIComponent(waitVia) : '').then(function (data) {
                 if (!polling) return;
-                if (data.state === state) { last = data; return; }
-                clearInterval(polling); polling = null;
+                if (WAITING[data.state]) {
+                    if (data.state !== state) {  // still waiting: redraw, same deadline
+                        state = data.state;
+                        swap('account', data.html);
+                        swap('machines', data.machines);
+                    }
+                    last = data;
+                    return;
+                }
+                stop();
                 apply(data);
             }).catch(function () {});
         }, every);
