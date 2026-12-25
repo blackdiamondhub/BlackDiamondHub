@@ -5,6 +5,8 @@
     'use strict';
     var POLL_MS = 2000, POLL_FOR_MS = 60000;
     var KEEP_CODE = { bad_format: 1, error: 1, not_lan: 1, no_answer: 1 };
+    // States a card waits out by polling, never for ever (review r3 hub 2): ``starting`` is another screen's tap.
+    var WAITING = { finishing: 1, starting: 1 };
 
     function csrf() {
         var el = document.querySelector('input[name="csrfmiddlewaretoken"]');
@@ -36,7 +38,7 @@
             if (sign && !sign.hasAttribute('data-until')) sign.disabled = locked() || !six(keep);
         }
         tick();
-        if (data.state === 'finishing' && !settled) poll(null, reveal);
+        if (WAITING[data.state] && !settled) poll(null, reveal, data.state);
     }
     // The reload note and button of a sign-in still finishing, once the polling window is over.
     // The spinner stops and the card reads as Code sent again, above them (ux review U1).
@@ -151,11 +153,13 @@
         });
     }
 
-    // While a sign-in finishes: read the card every 2 s for 60 s. A settled answer redraws at once; at the
-    // end of the window ``expired(last)`` runs (review A9: the tapped button stays busy until one of them).
+    // While a sign-in finishes (or another screen starts one): read the card every 2 s for 60 s. A settled
+    // answer redraws at once; at the end of the window ``expired(last)`` runs (review A9: the tapped button
+    // stays busy until one of them). ``via``: this page's own tap, for the finishing copy.
     var polling = null;
-    function poll(last, expired) {
+    function poll(last, expired, state, via) {
         if (polling) return;
+        state = state || 'finishing';
         var started = Date.now(), every = window.bdhAccountPollMs || POLL_MS,
             window_ = window.bdhAccountPollForMs || POLL_FOR_MS;  // tests shorten both
         polling = setInterval(function () {
@@ -164,9 +168,9 @@
                 if (expired) expired(last);
                 return;
             }
-            read().then(function (data) {
+            read(via ? '&via=' + encodeURIComponent(via) : '').then(function (data) {
                 if (!polling) return;
-                if (data.state === 'finishing') { last = data; return; }
+                if (data.state === state) { last = data; return; }
                 clearInterval(polling); polling = null;
                 apply(data);
             }).catch(function () {});
@@ -212,7 +216,7 @@
             if (!data.state && data.outcome === 'no_answer') { hold(); return; }
             if (data && data.state === 'finishing' && data.outcome !== 'stale') {
                 // GE took the code: the tapped button stays busy while the hub finishes, then the card.
-                poll(data, function (last) { apply(last, '', true); reveal(); });
+                poll(data, function (last) { apply(last, '', true); reveal(); }, 'finishing', action);
                 return;
             }
             apply(data, data && KEEP_CODE[data.outcome] ? typed : '');
@@ -303,6 +307,6 @@
         tick();
         setInterval(tick, 1000);
         var card = document.getElementById('account');
-        if (card && card.getAttribute('data-state') === 'finishing') poll(null, reveal);
+        if (card && WAITING[card.getAttribute('data-state')]) poll(null, reveal, card.getAttribute('data-state'));
     });
 })();

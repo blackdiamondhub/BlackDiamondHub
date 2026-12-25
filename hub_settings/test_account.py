@@ -741,9 +741,9 @@ class LanTests(TestCase):
 
 
 class CardTests(TestCase):
-    def card(self, admin=True, lan=True, outcome=None, configured=True, tapped=None, **state):
+    def card(self, admin=True, lan=True, outcome=None, configured=True, tapped=None, via=None, **state):
         return account.card(ap.AccountState(**state), label="GE SmartHQ", app_id="smarthq", admin=admin, lan=lan,
-                            outcome=outcome, configured=configured, tapped=tapped, now=1000.0)
+                            outcome=outcome, configured=configured, tapped=tapped, via=via, now=1000.0)
 
     def test_states(self):
         c = self.card(state="needs_mfa", mfa_stage="code", resend_at=1042.0)
@@ -770,8 +770,24 @@ class CardTests(TestCase):
         c = self.card(state="starting")
         self.assertEqual((c["head"], c["text"], c["spin"], c["button"]),
                          ("Checking the sign-in\u2026", "This takes a few seconds.", True, None))
+        self.assertTrue(c["reload"])  # bounded: account.js stops polling and offers Reload (review r3 hub 2)
+        self.assertTrue(c["notes"][-1]["after_poll"])
         c = self.card(state="needs_terms", challenge="t", purpose="terms")
         self.assertEqual(c["button"]["action"], "accept")
+
+    def test_finishing_claims_a_code_only_after_this_pages_sign_in(self):
+        # Review r3 hub 2: an Accept or Allow hop (or a read that can't tell) finishes with neutral copy.
+        for kw in ({"tapped": "mfa_verify"}, {"via": "mfa_verify"}):
+            c = self.card(state="finishing", **kw)
+            self.assertEqual(c["after"]["head"], "Code sent")
+            self.assertIn("GE took the code", c["notes"][-1]["text"])
+        for kw in ({}, {"tapped": "accept"}, {"via": "accept"}, {"via": "mfa_send"}):
+            with self.subTest(**kw):
+                c = self.card(state="finishing", **kw)
+                self.assertEqual((c["after"]["head"], c["after"]["text"]), account.FINISHING_AFTER)
+                self.assertEqual([n["text"] for n in c["notes"]], [account.FINISHING_NOTE])
+                for text in ("Code sent", "GE took the code", "code"):
+                    self.assertNotIn(text, c["after"]["head"] + c["after"]["text"] + c["notes"][-1]["text"])
 
     def test_signed_in_with_an_unsaved_sign_in_says_so(self):
         # Lead ruling b, ux.md v5.10: alerts still run on the sign-in in memory; an info note while the hub is

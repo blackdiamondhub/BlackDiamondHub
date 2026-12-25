@@ -645,7 +645,9 @@ def app_settings(request, app_id):
         lost = request.GET.get("lost", "")
         if lost in TAP_TIMING:
             return _account_json(request, spec, None, outcome="no_answer", tapped=lost)
-        return _account_json(request, spec, None)
+        # A poll after this page's own tap: which tap it was, for the finishing copy only (review r3 hub 2).
+        via = request.GET.get("via", "")
+        return _account_json(request, spec, None, via=via if via in TAP_TIMING else None)
     rows = _rows(spec, saved)
     return _private(spec, _render(request, "hub_settings/app.html", spec.id, spec=spec, label=_label(spec),
                                   rows=rows, pages=pages, guests=guests, has_text=_has_text(spec),
@@ -666,7 +668,8 @@ def _account_install(spec):
 WAIT_OUTCOMES = ("busy", "daily_limit", "too_soon", "too_many")
 
 
-def _account_cards(request, spec, install, *, outcome=None, retry_at=None, tapped=None, m_outcome=None, failed=""):
+def _account_cards(request, spec, install, *, outcome=None, retry_at=None, tapped=None, via=None, m_outcome=None,
+                   failed=""):
     """The account and Machines cards' context for ``install``: read from the app now for an
     :func:`account.account_admin`; for anyone else (a wall screen) the app isn't asked and the cards carry no
     account data (review A1)."""
@@ -688,7 +691,7 @@ def _account_cards(request, spec, install, *, outcome=None, retry_at=None, tappe
     url, address = account.lan_url(spec.id)
     return {
         "account": account.card(state, label=_label(spec), app_id=spec.id, configured=all(k in have for k in keys),
-                                admin=admin, lan=account.lan_origin(request), outcome=outcome, tapped=tapped,
+                                admin=admin, lan=account.lan_origin(request), outcome=outcome, tapped=tapped, via=via,
                                 usable=account.challenge_usable(request, install, state),
                                 expires=account.challenge_expires(request, install, state)),
         "machines": account.machines_card(install, state, rev, admin=admin, outcome=m_outcome, failed=failed),
