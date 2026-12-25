@@ -774,14 +774,17 @@ class CardTests(TestCase):
         self.assertEqual(c["button"]["action"], "accept")
 
     def test_signed_in_with_an_unsaved_sign_in_says_so(self):
-        # Lead ruling b: alerts still run on the sign-in in memory; after 10 min the card says the save fails,
-        # and once that runs out it says alerts are paused. Signed in either way: no buttons, no re-sign-in.
-        for err, tone in (("save_pending", "warn"), ("save_failed", "bad")):
+        # Lead ruling b, ux.md v5.10: alerts still run on the sign-in in memory; an info note while the hub is
+        # saving, a warning after 10 min of failed saves. Signed in either way: no buttons, no re-sign-in.
+        for err, tone in (("save_pending", "info"), ("save_failed", "warn")):
             c = self.card(state="ok", email="s@x.com", last_error=err)
             self.assertEqual((c["head"], c["button"], c["code"]), ("Signed in as s@x.com", None, None))
             self.assertEqual([(n["tone"], n["text"]) for n in c["notes"]], [account.SAVE_NOTES[err]])
-        self.assertIn("still work", account.SAVE_NOTES["save_pending"][1])
-        self.assertIn("paused", account.SAVE_NOTES["save_failed"][1])
+            self.assertEqual(account.SAVE_NOTES[err][0], tone)
+            self.assertNotIn("paused", account.SAVE_NOTES[err][1])
+        self.assertIn("aren't affected", account.SAVE_NOTES["save_pending"][1])
+        self.assertIn("still work", account.SAVE_NOTES["save_failed"][1])
+        self.assertIn("can't save", account.SAVE_NOTES["save_failed"][1])
         self.assertEqual(self.card(state="ok", email="s@x.com")["notes"], [])
 
     def test_a_send_with_no_answer_reads_as_a_code_that_may_be_on_its_way(self):
@@ -1065,9 +1068,12 @@ class ConnectorsPageTests(Base):
         self.assertEqual(line(state="bad_credentials")["line"], "GE refused the email or password.")
         self.assertIn("terms accepted", line(state="needs_terms")["line"])
         self.assertEqual(line(state="ok")["line"], "Not listening to any machines yet.")
-        self.assertFalse(line(state="ok", last_error="save_pending")["warn"])  # alerts still run
+        pending = line(state="ok", email="s@x.com", last_error="save_pending")  # the normal Signed in line
+        self.assertEqual(pending, line(state="ok", email="s@x.com"))
         got = line(state="ok", email="s@x.com", last_error="save_failed")
-        self.assertEqual((got["head"], got["warn"]), ("Signed in as s@x.com", True))
-        self.assertIn("paused", got["line"])
+        self.assertEqual(got, {"head": "Signed in as s@x.com", "line": "Signed in, but the hub can't save its sign-in.",
+                               "warn": True})
+        self.assertIn("can't save", got["line"])
+        self.assertNotIn("paused", got["line"])
         self.assertEqual(account.connectors_line(self.install, None, "", "GE SmartHQ")["line"],
                          "The GE SmartHQ app isn't running.")
