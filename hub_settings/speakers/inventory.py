@@ -57,7 +57,7 @@ SPEAKER_CHOICES = "bdh_sdk.speakers.list_speakers"
 # A container app's manifest only says a setting's choices are dynamic, not
 # where they come from, so these speaker pickers are named here.
 CONTAINER_SPEAKER_SETTINGS = frozenset({
-    ("announcements", "speakers"), ("shuttle", "speakers"), ("timers", "speakers"),
+    ("announcements", "speakers"), ("shuttle", "speakers"), ("smarthq", "speakers"), ("timers", "speakers"),
 })
 
 _lock = threading.Lock()
