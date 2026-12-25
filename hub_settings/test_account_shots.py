@@ -281,6 +281,19 @@ class AccountShots(StaticLiveServerTestCase):
         # The same state on a plain page load: no tap says which step GE didn't answer (placeholder, UX).
         self.state(**code(last_error="no_answer", resend_at=time.time() + 59))
         self.shoot("13g_no_answer_unknown_step", url, sizes=[(1920, 1080), (390, 844)])
+        # ux.md v5.8: Send code got no answer and the connector kept no code form: "No code to enter yet", no
+        # code box and no Sign in, only the resend counting down. The tap's answer, then a plain page load.
+        self.app.fail = requests.Timeout("slow")
+        for size in ((1920, 1080), (390, 844)):
+            self.app.then = {**send, "challenge": f"c-nc-{size[0]}b", "last_error": "no_answer",
+                             "resend_at": time.time() + 59}
+            self.state(**{**send, "challenge": f"c-nc-{size[0]}"})
+            self.shoot("13h_send_no_answer_no_code", url, sizes=[size],
+                       act=lambda pg: (pg.click('[data-acct="mfa_send"]'),
+                                       pg.wait_for_selector("text=No code to enter yet")))
+        self.app.fail = self.app.then = None
+        self.state(**send, last_error="no_answer", resend_at=time.time() + 59)
+        self.shoot("13i_no_code_page_load", url, sizes=[(1920, 1080), (390, 844)])
         self.state(**code(last_error="busy", retry_at=time.time() + 300))
         self.shoot("10_busy", url)
         self.state(**send, last_error="busy", retry_at=time.time() + 300)
