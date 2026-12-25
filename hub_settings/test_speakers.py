@@ -312,18 +312,20 @@ class InventoryTests(InventoryCase):
             ("timers", "speakers"): ["media_player.kitchen", "media_player.kitchen_sub", "alexa:1:media_player.echo",
                                      "media_player.gone"],
             ("shuttle", "speakers"): "media_player.tv",
+            ("smarthq", "speakers"): ["media_player.kitchen"],  # the laundry connector's picker
             ("announcements", "speakers"): [],
             ("frame", "tv"): "media_player.tv",  # not a speaker picker: left alone
         }
         for (app_id, key), value in saved.items():
             AppSetting.objects.create(app_id=app_id, key=key, value=value)
         with self.assertLogs("hub_settings.speakers.inventory", "INFO") as logs:
-            self.assertEqual(inventory.native_settings(), 2)
-        self.assertIn("switched 2 saved setting(s)", logs.output[0])
+            self.assertEqual(inventory.native_settings(), 3)
+        self.assertIn("switched 3 saved setting(s)", logs.output[0])
         value = {(s.app_id, s.key): s.value for s in AppSetting.objects.all()}
         self.assertEqual(value[("timers", "speakers")],
                          [f"sonos:{UID}", "alexa:1:media_player.echo", "media_player.gone"])
         self.assertEqual(value[("shuttle", "speakers")], "ha:1:media_player.tv")
+        self.assertEqual(value[("smarthq", "speakers")], [f"sonos:{UID}"])
         self.assertEqual(value[("announcements", "speakers")], [])
         self.assertEqual(value[("frame", "tv")], "media_player.tv")
         self.assertEqual(inventory.native_settings(), 0)  # idempotent

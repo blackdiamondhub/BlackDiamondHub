@@ -5,6 +5,8 @@
     'use strict';
     var POLL_MS = 2000, POLL_FOR_MS = 60000;
     var KEEP_CODE = { bad_format: 1, error: 1, not_lan: 1, no_answer: 1 };
+    // States a card waits out by polling, never for ever (review r3 hub 2): ``starting`` is another screen's tap.
+    var WAITING = { finishing: 1, starting: 1 };
 
     function csrf() {
         var el = document.querySelector('input[name="csrfmiddlewaretoken"]');
@@ -36,7 +38,7 @@
             if (sign && !sign.hasAttribute('data-until')) sign.disabled = locked() || !six(keep);
         }
         tick();
-        if (data.state === 'finishing' && !settled) poll(null, reveal);
+        if (WAITING[data.state] && !settled) poll(null, reveal, data.state);
     }
     // The reload note and button of a sign-in still finishing, once the polling window is over.
     // The spinner stops and the card reads as Code sent again, above them (ux review U1).
@@ -151,23 +153,41 @@
         });
     }
 
-    // While a sign-in finishes: read the card every 2 s for 60 s. A settled answer redraws at once; at the
-    // end of the window ``expired(last)`` runs (review A9: the tapped button stays busy until one of them).
-    var polling = null;
-    function poll(last, expired) {
+    // While a sign-in finishes (or another screen starts one): read the card every 2 s for 60 s. A settled
+    // answer redraws at once; at the end of the window ``expired(last)`` runs (review A9: the tapped button
+    // stays busy until one of them). ``via``: this page's own tap, for the finishing copy.
+    // One window and one tap for the whole wait (review r4 hub 1): moving between starting and finishing
+    // redraws the card but keeps the deadline and ``via``; only a settled state ends the wait.
+    var polling = null, waitUntil = 0, waitVia = '';
+    function poll(last, expired, state, via) {
         if (polling) return;
-        var started = Date.now(), every = window.bdhAccountPollMs || POLL_MS,
-            window_ = window.bdhAccountPollForMs || POLL_FOR_MS;  // tests shorten both
+        state = state || 'finishing';
+        if (!waitUntil) {
+            waitUntil = Date.now() + (window.bdhAccountPollForMs || POLL_FOR_MS);  // tests shorten both
+            waitVia = via || '';
+        } else if (via) {
+            waitVia = via;
+        }
+        var every = window.bdhAccountPollMs || POLL_MS;
+        function stop() { clearInterval(polling); polling = null; waitUntil = 0; waitVia = ''; }
         polling = setInterval(function () {
-            if (Date.now() - started > window_) {
-                clearInterval(polling); polling = null;
+            if (Date.now() > waitUntil) {
+                stop();
                 if (expired) expired(last);
                 return;
             }
-            read().then(function (data) {
+            read(waitVia ? '&via=' + encodeURIComponent(waitVia) : '').then(function (data) {
                 if (!polling) return;
-                if (data.state === 'finishing') { last = data; return; }
-                clearInterval(polling); polling = null;
+                if (WAITING[data.state]) {
+                    if (data.state !== state) {  // still waiting: redraw, same deadline
+                        state = data.state;
+                        swap('account', data.html);
+                        swap('machines', data.machines);
+                    }
+                    last = data;
+                    return;
+                }
+                stop();
                 apply(data);
             }).catch(function () {});
         }, every);
@@ -212,7 +232,7 @@
             if (!data.state && data.outcome === 'no_answer') { hold(); return; }
             if (data && data.state === 'finishing' && data.outcome !== 'stale') {
                 // GE took the code: the tapped button stays busy while the hub finishes, then the card.
-                poll(data, function (last) { apply(last, '', true); reveal(); });
+                poll(data, function (last) { apply(last, '', true); reveal(); }, 'finishing', action);
                 return;
             }
             apply(data, data && KEEP_CODE[data.outcome] ? typed : '');
@@ -303,6 +323,6 @@
         tick();
         setInterval(tick, 1000);
         var card = document.getElementById('account');
-        if (card && card.getAttribute('data-state') === 'finishing') poll(null, reveal);
+        if (card && WAITING[card.getAttribute('data-state')]) poll(null, reveal, card.getAttribute('data-state'));
     });
 })();

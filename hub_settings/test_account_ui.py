@@ -123,6 +123,79 @@ class AccountCardUiTest(SeleniumTestCase):
         self.assertTrue(self.browser.find_element(By.CSS_SELECTOR, "#account [data-acct-reload]").is_displayed())
         self.assertEqual(len(self.app.taps()), 1)
 
+    def test_an_accept_that_is_still_finishing_ends_with_neutral_copy(self):
+        # Review r3 hub 2: an Accept (or Allow) hop pending at GE never reads as "Code sent" or "GE took the code".
+        from .account import FINISHING_AFTER, FINISHING_NOTE
+
+        self.app.state = {"state": "needs_terms", "challenge": "c-terms-1", "purpose": "terms"}
+        self.app.result = {"outcome": "accepted"}
+        self.browser.get(self.live_server_url + URL)
+        wait_for_paint(self.browser)
+        self.js("window.bdhAccountPollMs = 300; window.bdhAccountPollForMs = 1500;")
+        self.browser.find_element(By.CSS_SELECTOR, '#account [data-acct="accept"]').click()
+        self.wait(lambda: self.js("return [...document.querySelectorAll('#account [data-after-poll]')]"
+                                  ".some(e => !e.hidden && e.offsetParent !== null)"), timeout=10)
+        text = self.account_text()
+        self.assertIn(FINISHING_AFTER[0], text)
+        self.assertIn(FINISHING_NOTE, text)
+        self.assertNotIn("Code sent", text)
+        self.assertNotIn("GE took the code", text)
+        self.assertFalse(self.js("return !!document.querySelector('#account .fa-spinner')"))
+        self.assertEqual(len(self.app.taps()), 1)
+
+    def test_one_deadline_and_one_tap_across_starting_and_finishing(self):
+        # Review r4 hub 1: a move between the two waiting states near the deadline neither restarts the window
+        # nor forgets this page's own tap: Reload shows on time, and the card still reads as Code sent.
+        self.app.result = {"outcome": "accepted"}
+        self.js("window.bdhAccountPollMs = 250; window.bdhAccountPollForMs = 3000;")
+        self.type_code("482913")
+        started = time.monotonic()
+        self.sign_in().click()
+        self.wait(lambda: self.app.taps())
+        time.sleep(max(0, started + 1.6 - time.monotonic()))
+        self.app.state = {"state": "starting"}
+        time.sleep(max(0, started + 2.4 - time.monotonic()))
+        self.app.state = {"state": "finishing"}
+        self.wait(lambda: self.js("return [...document.querySelectorAll('#account [data-after-poll]')]"
+                                  ".some(e => !e.hidden && e.offsetParent !== null)"), timeout=10)
+        took = time.monotonic() - started
+        self.assertGreater(took, 2.9)
+        self.assertLess(took, 4.2)  # a restarted window would end at 1.6 s + 3 s or later
+        text = self.account_text()
+        self.assertIn("Code sent", text)  # the tap's via survived the move through starting
+        self.assertFalse(self.js("return !!document.querySelector('#account .fa-spinner')"))
+        self.assertTrue(self.browser.find_element(By.CSS_SELECTOR, "#account [data-acct-reload]").is_displayed())
+        self.assertEqual(len(self.app.taps()), 1)
+
+    def test_a_card_read_during_another_screens_tap_stops_spinning(self):
+        # Review r3 hub 2: "starting" (another screen's tap under way) polls for a bounded window, redraws as
+        # soon as the state settles, or else stops the spinner and offers Reload.
+        from .account import FINISHING_AFTER
+
+        # The page starts polling on load: shorten its window before any of its scripts run.
+        got = self.browser.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
+            "source": "window.bdhAccountPollMs = 300; window.bdhAccountPollForMs = 1500;"})
+        self.addCleanup(self.browser.execute_cdp_cmd, "Page.removeScriptToEvaluateOnNewDocument",
+                        {"identifier": got["identifier"]})
+        self.app.state = {"state": "starting"}
+        self.browser.get(self.live_server_url + URL)
+        wait_for_paint(self.browser)
+        self.assertTrue(self.js("return !!document.querySelector('#account .fa-spinner')"))
+        # Stuck: the window ends, the spinner stops and Reload shows.
+        self.wait(lambda: self.js("return [...document.querySelectorAll('#account [data-after-poll]')]"
+                                  ".some(e => !e.hidden && e.offsetParent !== null)"), timeout=10)
+        self.assertFalse(self.js("return !!document.querySelector('#account .fa-spinner')"))
+        self.assertIn(FINISHING_AFTER[0], self.account_text())
+        self.assertTrue(self.browser.find_element(By.CSS_SELECTOR, "#account [data-acct-reload]").is_displayed())
+        # Settles while polling: the card redraws at once.
+        self.app.state = {"state": "starting"}
+        self.browser.get(self.live_server_url + URL)
+        wait_for_paint(self.browser)
+        self.app.state = dict(CODE)
+        self.wait(lambda: self.browser.find_elements(By.ID, "sq-code"), timeout=10)
+        self.assertFalse(self.js("return !!document.querySelector('#account .fa-spinner')"))
+        self.assertEqual(self.app.taps(), [])
+
     def test_a_lost_answer_says_ge_didnt_answer_and_sends_nothing_more(self):
         # The tap reaches the hub, but its answer never reaches the page.
         self.js("const f = window.fetch; window.fetch = function (u, o) {"

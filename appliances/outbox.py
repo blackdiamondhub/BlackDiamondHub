@@ -63,8 +63,11 @@ def _deliverable(incident):
         return False
     if incident.appliance_id is None:
         return True
+    from . import rules
     from .models import Binding
 
+    if rules.is_muted_laundry_fault(incident.appliance.type, incident.family):
+        return False  # shown, never pushed by the hub: the connector delivers it (#592 plan §3.3)
     # An appliance with no connector never pushes (it keeps one admin note on the pages instead).
     return Binding.objects.filter(appliance_id=incident.appliance_id, until__isnull=True).exists()
 
@@ -163,7 +166,10 @@ def summary_appliances():
 def summary_text(appliances):
     """``(title, message)``, or None when there is nothing to say. Appliances with no connector (and
     those being removed) are left out entirely: not named, not counted. A summary with only those left
-    has nothing to say."""
+    has nothing to say. A laundry machine whose only live problem is its (muted) fault is not named or
+    counted either; its maintenance lines stay."""
+    from . import rules
+
     lines, n = [], 0
     for a in appliances:
         if getattr(a, "remove_requested_at", None) is not None:
@@ -171,15 +177,31 @@ def summary_text(appliances):
         if not getattr(a, "connected", True):
             continue
         n += 1
-        if a.verdict != ap.GOOD:
-            lines.append(f"{a.name}: {a.headline or a.verdict}")
+        verdict, headline = a.verdict, a.headline
+        if _muted_fault_live(a):
+            # The muted fault never decides the line: the headline comes from what is reportable, and a
+            # machine with nothing else is neither named nor called good (#592 plan §3.3).
+            verdict, headline = rules.summary_line(a)
+            if verdict == ap.GOOD:
+                n -= 1
+        if verdict != ap.GOOD:
+            lines.append(f"{a.name}: {headline or verdict}")
         for inc in a.incidents.filter(state__in=LIVE_STATES, severity=ap.MAINTENANCE, hidden=False):
+            if rules.is_muted_laundry_fault(a.type, inc.family):
+                continue
             lines.append(f"{a.name}: {inc.headline}")
-    if not n:
+    if not n and not lines:
         return None  # nothing but appliances with no connector (or none at all): no summary
     if not lines and n:
         lines.append(f"All {n} appliance{'s' if n != 1 else ''} good.")
     return "Weekly appliance summary", "\n".join(dict.fromkeys(lines))
+
+
+def _muted_fault_live(a):
+    from . import rules
+
+    return (rules.is_muted_laundry_fault(a.type, rules.LAUNDRY_FAULT)
+            and a.incidents.filter(state__in=LIVE_STATES, family=rules.LAUNDRY_FAULT).exists())
 
 
 def _backoff(attempts):

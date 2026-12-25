@@ -8,6 +8,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+import math
 import os
 import time
 from datetime import timedelta
@@ -339,11 +340,35 @@ NO_ANSWER_NOTES = {
     "accept": ("bad", "GE didn't answer, so the hub can't tell if that went through. Reload this page in a "
                       "minute; if this card is still here, tap {button} again."),
 }
+#: Signed in, but GE's newest sign-in isn't saved yet (lead ruling b, ux.md v5.10): alerts keep running on the
+#: sign-in in memory. ``save_pending`` while the hub is still trying; ``save_failed`` after 10 min of failed saves.
+#: If the sign-in in memory runs out first, the connector signs out instead (the signed_out card and push).
+SAVE_NOTES = {
+    "save_pending": ("info", "The hub is saving a new SmartHQ sign-in. Laundry alerts aren't affected."),
+    "save_failed": ("warn", "The hub can't save its SmartHQ sign-in, but laundry alerts still work. It keeps trying; "
+                            "if it can't, you'll be asked to sign in again."),
+}
+#: The sign-in in memory ran out while the hub still couldn't save it (``save_lost``, ux.md v5.12). The connector
+#: reports it as needs_mfa with ``last_error`` save_failed and no challenge: its writer keeps trying and the
+#: account resumes by itself, so the card offers nothing to tap. When the writer gives up the connector falls
+#: to the ordinary signed-out card.
+SAVE_LOST = ("Laundry alerts paused", "The hub couldn't save its SmartHQ sign-in, so laundry alerts are paused. "
+             "It keeps trying and resumes by itself; you don't need to do anything.")
+SAVE_LOST_LINE = "The hub couldn't save its sign-in. It keeps trying and resumes by itself."
 #: A challenge this request can no longer tap (review R1).
 USED = "This page is out of date: the sign-in was used or opened on another screen. Tap Refresh to update it."
 #: Send code got no answer and the attempt moved to the code stage anyway (plan §1.8.1 step 7, ux.md v5.6).
+#: A sign-in still finishing (or being started by another screen) when account.js stops polling, unless this page
+#: itself tapped Sign in: GE may be on an Accept or Allow step, so nothing here claims a code (review r3 hub 2,
+#: ux.md v5.11). The note is info-toned, with a plain-outline Reload button.
+FINISHING_AFTER = ("Finishing the sign-in", "The hub is still waiting for GE to finish this step.")
+FINISHING_NOTE = "Reload this page in a minute to check."
 MAYBE_SENT = ("A code may be on its way", "GE didn't answer, so the hub can't tell if a code was sent. If one "
               "arrives, type it in below. If nothing arrives within a minute, tap Send a new code.")
+#: Send code got no answer and the connector kept no code form to check a code against (plan v16.4 §1.8.1 step 7,
+#: ux.md v5.8): no code box, only the resend. Used for a tap and for a page load alike.
+NO_CODE = ("No code to enter yet", "GE didn't answer, so the hub can't tell if a code was sent. If one arrives, "
+           "ignore it: it can't be used here. Tap Send a new code when it's ready.")
 #: The code stage says GE didn't answer, but this read has no tap to say whether that was Send code or Sign in
 #: (review round 3): neither "a code may be on its way" nor "code sent" is known. ux.md v5.7 §3.
 UNSURE = ("Sign-in not finished", "GE didn't answer the hub's last step, so the sign-in isn't finished. If you have "
@@ -407,7 +432,7 @@ def _terms_link(url):
     return u.scheme == "https" and bool(u.hostname) and "@" not in u.netloc and not u.query and not u.fragment
 
 
-def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome=None, tapped=None, now=None,
+def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome=None, tapped=None, via=None, now=None,
          usable=True, expires=None):
     """What the account card shows for ``state`` (None: the app couldn't be asked) as plain values for
     ``hub_settings/_account_card.html``: icon, tone, heading, text, at most one button (with the time it
@@ -444,6 +469,11 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
     # Sign in that got no answer is still "Code sent" with its own note. A read with no tap can't tell the two.
     maybe_sent = in_code and tapped == "mfa_send" and (err == "no_answer" or outcome == "no_answer")
     unsure = in_code and not tapped and err == "no_answer"
+    # No code form to type into (ux.md v5.8): the connector says GE didn't answer Send code, or this Send code tap
+    # itself may have reached the app and got no answer (lead ruling a: an uncertain dispatch is no_answer, never
+    # "didn't go through"). No automatic resend either way; a definite refusal before dispatch is ``error``.
+    no_code = state.state == "needs_mfa" and state.mfa_stage != "code" and (
+        err == "no_answer" or (tapped == "mfa_send" and outcome == "no_answer"))
 
     def button(text, action, primary=True):
         b = {"label": text, "action": action, "primary": primary, "until": None, "ready": text}
@@ -460,15 +490,21 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
     if s == "ok":
         c.update(icon="fa-check", tone="ok", head=f"Signed in as {state.email}".strip(),
                  text="The hub stays signed in. Changing the email or password above signs it out.")
+        if err in SAVE_NOTES:
+            c["notes"].append(_note(*SAVE_NOTES[err]))
     elif s == "finishing":
         # Checking first (account.js polls for 60 s, the tapped button kept busy); the reload note and button
         # are drawn hidden and shown when that window ends (review A9, B15).
         c.update(icon="fa-envelope", head="Checking the sign-in\u2026", text="This takes a few seconds.", spin=True,
                  reload=True)
         # When the window ends the spinner stops and the card reads as Code sent again (ux review U1).
-        c["after"] = {"head": "Code sent", "text": SENT}
-        c["notes"].append({**_note("warn", "GE took the code. The hub is still finishing the sign-in; reload this "
-                                           "page in a minute to check."), "after_poll": True})
+        if "mfa_verify" in (tapped, via):
+            c["after"] = {"head": "Code sent", "text": SENT}
+            c["notes"].append({**_note("warn", "GE took the code. The hub is still finishing the sign-in; reload "
+                                               "this page in a minute to check."), "after_poll": True})
+        else:  # an Accept or Allow step, or a read that can't tell (review r3 hub 2)
+            c["after"] = {"head": FINISHING_AFTER[0], "text": FINISHING_AFTER[1]}
+            c["notes"].append({**_note("info", FINISHING_NOTE), "after_poll": True})
     elif s in ("needs_terms", "needs_consent"):
         terms = s == "needs_terms"
         who = state.email or "the account"
@@ -486,7 +522,11 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
                  text=f"The hub tries again by itself at {clock(state.retry_at)}." if state.retry_at else
                  "The hub tries again by itself later.")
     elif s == "starting":
-        c.update(head="Checking the sign-in\u2026", text="This takes a few seconds.", spin=True)
+        # Another screen's tap is under way (no challenge here): account.js polls for 60 s, then stops the
+        # spinner and offers Reload, as for finishing (review r3 hub 2).
+        c.update(head="Checking the sign-in\u2026", text="This takes a few seconds.", spin=True, reload=True)
+        c["after"] = {"head": FINISHING_AFTER[0], "text": FINISHING_AFTER[1]}
+        c["notes"].append({**_note("info", FINISHING_NOTE), "after_poll": True})
     elif s == "mfa_locked":
         until = state.hold_until or wait
         c.update(icon="fa-lock", head="GE has paused sign-ins",
@@ -502,6 +542,8 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
         button("Send code", "mfa_send")
         c["notes"].append(_note("bad", "GE refused the email or password. Check them above, tap Save, then send "
                                        "the code again."))
+    elif s == "needs_mfa" and err == "save_failed":  # save_lost: no button, before any no-code card (ux.md v5.12)
+        c.update(icon="fa-triangle-exclamation", tone="warn", head=SAVE_LOST[0], text=SAVE_LOST[1])
     elif s == "needs_mfa" and state.mfa_stage == "code" and err not in ("expired", "too_many"):
         c.update(icon="fa-envelope", head="Code sent", text=SENT)
         if maybe_sent:
@@ -527,11 +569,22 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
                      text=f"GE is getting too many requests right now. You can try again at {when(wait)}.")
         elif err in ERROR_NOTES and not (err == "no_answer" and in_code):  # the heading or the tap's note says it
             c["notes"].append(_note(*ERROR_NOTES[err]))
+    elif no_code:
+        c.update(icon="fa-envelope", head=NO_CODE[0], text=NO_CODE[1])
+        resend = max([t for t in (state.resend_at, wait) if t and t > now], default=None)
+        b = {"label": "Send a new code", "action": "mfa_send", "primary": True, "until": None,
+             "ready": "Send a new code"}
+        if resend:
+            # A short wait counts down, a long one (the password gap) names the time, as in the code row.
+            if resend - now > 600:
+                b.update(until=resend, label=f"Send a new code at {clock(resend)}")
+            else:
+                left = max(0, math.ceil(resend - now))
+                b.update(until=resend, count="Send a new code in",
+                         label=f"Send a new code in {left // 60}:{left % 60:02d}")
+        c["button"] = b
     elif s == "needs_mfa":
-        if err == "save_failed":
-            c.update(icon="fa-triangle-exclamation", tone="warn", head="Sign in again",
-                     text="GE took the code, but the hub couldn't save the sign-in. Send a new code to try again.")
-        elif state.mfa_reason == "signed_out":
+        if state.mfa_reason == "signed_out":
             c.update(icon="fa-triangle-exclamation", tone="warn", head="Sign in again",
                      text="GE signed the hub out, so laundry alerts are paused. Send a code to sign back in.")
         again = err in ("expired", "too_many")
@@ -552,7 +605,7 @@ def card(state, *, label, app_id, configured=True, admin=True, lan=True, outcome
     if outcome == "error":
         pick = ERROR_NOTES_BY_ACTION.get(tapped, ERROR_NOTES_BY_ACTION["accept"])
     elif outcome == "no_answer":
-        pick = None if maybe_sent else _no_answer(tapped, s)
+        pick = None if maybe_sent or no_code else _no_answer(tapped, s)
         # The state's own GE-didn't-answer line would repeat this one in other words.
         c["notes"] = [x for x in c["notes"] if x["text"] != _note(*ERROR_NOTES["no_answer"])["text"]]
     else:
@@ -635,13 +688,17 @@ def connectors_line(install, state, rev, label):
         total = len(serials)
         line = ("Not listening to any machines yet." if n == 0 else "Listening to 1 machine." if total == 1
                 else f"Listening to {n} of {total} machines.")
+        if state.last_error == "save_failed":
+            return {"head": f"Signed in as {state.email}".strip(),
+                    "line": "Signed in, but the hub can't save its sign-in.", "warn": True}
         return {"head": f"Signed in as {state.email}".strip(), "line": line, "warn": False}
     if s in ("needs_terms", "needs_consent"):
         return {"head": "Sign in again", "line": "GE needs its terms accepted, so laundry alerts are paused.",
                 "warn": True}
     if s == "bad_credentials":
         return {"head": "Sign in again", "line": "GE refused the email or password.", "warn": True}
-    if s in ("mfa_locked", "mfa_unsupported", "refused") or state.mfa_reason == "signed_out" \
-            or state.last_error == "save_failed":
+    if s == "needs_mfa" and state.last_error == "save_failed":  # save_lost (ux.md v5.12)
+        return {"head": SAVE_LOST[0], "line": SAVE_LOST_LINE, "warn": True}
+    if s in ("mfa_locked", "mfa_unsupported", "refused") or state.mfa_reason == "signed_out":
         return {"head": "Sign in again", "line": "GE signed the hub out, so laundry alerts are paused.", "warn": True}
     return {"head": "Not signed in", "line": "Sign in and pick the machines in its settings.", "warn": False}

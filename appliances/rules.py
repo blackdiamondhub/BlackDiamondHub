@@ -38,6 +38,36 @@ NOUNS = {"water_heater": "heater", "heat_pump": "heat pump", "lights": "light", 
 LOGIN_EXPIRED, FOOD_LOW, FOOD_EMPTY, DESICCANT = "login_expired", "food_low", "food_empty", "desiccant"
 FAMILY_SEVERITY = {LOGIN_EXPIRED: ap.CHECK, FOOD_LOW: ap.CHECK, FOOD_EMPTY: ap.PROBLEM, DESICCANT: ap.MAINTENANCE}
 
+#: Laundry faults are display-only in the hub (#592 plan §3.3): the SmartHQ connector delivers them itself
+#: through its own phone and speaker settings. The family is reserved: on a ``laundry/1`` appliance and only with
+#: these codes (the SDK's own; it refuses other codes when a Signal is made, and :func:`laundry_fault_allowed`
+#: refuses the rest at ingest, a laundry fault on another type included).
+LAUNDRY_FAULT = ap.LAUNDRY_FAULT
+LAUNDRY_TYPE = "laundry/1"
+LAUNDRY_FAULT_CODES = frozenset(ap.LAUNDRY_FAULT_CODES)
+
+
+def is_muted_laundry_fault(appliance_type, family):
+    """Whether an incident of ``family`` on an appliance of ``appliance_type`` is shown but never pushed by the
+    hub (no Delivery, no reminder, no weekly-summary line). Matches durable columns only."""
+    return appliance_type == LAUNDRY_TYPE and family == LAUNDRY_FAULT
+
+
+def laundry_fault_allowed(appliance_type, family, code):
+    """Whether a Signal may be stored: a ``laundry_fault`` Signal only on a laundry machine with a known code."""
+    return family != LAUNDRY_FAULT or (appliance_type == LAUNDRY_TYPE and code in LAUNDRY_FAULT_CODES)
+
+
+def summary_line(appliance, now=None):
+    """``(verdict, headline)`` for the weekly summary of an appliance with a live muted laundry fault: the same
+    chain as the verdict, with the muted family removed from the conditions first, so the headline comes only
+    from what is reportable."""
+    now = now or timezone.now()
+    conds, unknown, unknown_headline = conditions(appliance, now)
+    conds = {f: c for f, c in conds.items() if not is_muted_laundry_fault(appliance.type, f)}
+    return verdict(appliance, conds, hidden_families(conds), unknown, unknown_headline)
+
+
 # Rules run from the worker, the tick and broker requests: one at a time.
 _lock = threading.RLock()
 

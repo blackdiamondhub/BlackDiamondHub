@@ -182,7 +182,7 @@ class PageTests(Base):
         html = self.page()
         self.assertIn("Signed in as s\u2022\u2022\u2022@example.com", html)
         self.assertIn('aria-label="Listen to Home Washer Dryer"', html)
-        self.assertIn("Washer-dryer \u00b7 PFQ97HSPV2RS", html)
+        self.assertIn("Laundry machine \u00b7 PFQ97HSPV2RS", html)
         self.assertEqual(html.count('role="switch" aria-label="Listen to'), 3)
         self.assertNotIn("Not on the account", html)
         self.assertRegex(html, r'aria-label="Listen to Home Washer Dryer"[^>]*checked')
@@ -500,6 +500,28 @@ class TapTests(Base):
         self.assertIn("GE has paused sign-ins", html)
         self.assertNotIn("didn't work twice", html)
 
+    def test_an_uncertain_send_dispatch_is_the_no_code_card_and_a_refusal_is_not(self):
+        # Lead ruling (a), through the pinned supervisor dispatch path: a Send code whose dispatch may have reached
+        # the app (a timeout, a lost reply after sending) reads "No code to enter yet", with no code box and no
+        # automatic resend. A definite refusal before dispatch stays its own case: "Code not sent", nothing sent.
+        import requests
+
+        sent = remote.RemoteError("supervisor: lost reply")
+        sent.sent = True
+        for failure in (requests.Timeout("slow"), sent):
+            with self.subTest(failure=type(failure).__name__):
+                got = self.dispatch_fails("mfa_send", failure)
+                html = shown(got["html"])
+                self.assertEqual(got["outcome"], "no_answer")
+                self.assertIn("No code to enter yet", html)
+                self.assertNotIn('id="sq-code"', html)
+                self.assertNotIn("not sent", html)
+        got = self.dispatch_fails("mfa_send", remote.RemoteError("no supervisor"))
+        html = shown(got["html"])
+        self.assertEqual(got["outcome"], "error")
+        self.assertIn("Code not sent: something went wrong on the hub. Try again.", html)
+        self.assertNotIn("No code to enter yet", html)
+
 
 class RedrawTests(Base):
     """Review R1: a card never offers a tap the hub would refuse; Refresh gets a new challenge instead."""
@@ -558,8 +580,9 @@ class RedrawTests(Base):
         consent = "GE didn't answer, so the hub can't tell if that went through. Reload this page in a minute; " \
                   "if this card is still here, tap {} again."
         cases = [({"state": "needs_mfa", "mfa_stage": "send", "purpose": "mfa"}, "mfa_send", None,
-                  "GE didn't answer, so the hub can't tell if a code was sent.",
-                  r'data-acct="mfa_send" data-ready="Send code"\s*>Send code<'),
+                  # Lead ruling (a): an uncertain Send code dispatch is the no-code card (ux.md v5.8), its
+                  # resend live but never pressed by the hub.
+                  account.NO_CODE[1], r'No code to enter yet[\s\S]*data-acct="mfa_send" data-ready="Send a new code"\s*>Send a new code<'),
                  ({"state": "needs_mfa", "mfa_stage": "code", "purpose": "mfa"}, "mfa_verify", CODE,
                   "Not signed in yet: GE didn't answer. Wait a minute, then tap Sign in again with the same code.",
                   r'data-acct="mfa_verify"'),
@@ -718,9 +741,9 @@ class LanTests(TestCase):
 
 
 class CardTests(TestCase):
-    def card(self, admin=True, lan=True, outcome=None, configured=True, tapped=None, **state):
+    def card(self, admin=True, lan=True, outcome=None, configured=True, tapped=None, via=None, **state):
         return account.card(ap.AccountState(**state), label="GE SmartHQ", app_id="smarthq", admin=admin, lan=lan,
-                            outcome=outcome, configured=configured, tapped=tapped, now=1000.0)
+                            outcome=outcome, configured=configured, tapped=tapped, via=via, now=1000.0)
 
     def test_states(self):
         c = self.card(state="needs_mfa", mfa_stage="code", resend_at=1042.0)
@@ -747,8 +770,63 @@ class CardTests(TestCase):
         c = self.card(state="starting")
         self.assertEqual((c["head"], c["text"], c["spin"], c["button"]),
                          ("Checking the sign-in\u2026", "This takes a few seconds.", True, None))
+        self.assertTrue(c["reload"])  # bounded: account.js stops polling and offers Reload (review r3 hub 2)
+        self.assertTrue(c["notes"][-1]["after_poll"])
         c = self.card(state="needs_terms", challenge="t", purpose="terms")
         self.assertEqual(c["button"]["action"], "accept")
+
+    def test_finishing_claims_a_code_only_after_this_pages_sign_in(self):
+        # Review r3 hub 2: an Accept or Allow hop (or a read that can't tell) finishes with neutral copy.
+        for kw in ({"tapped": "mfa_verify"}, {"via": "mfa_verify"}):
+            c = self.card(state="finishing", **kw)
+            self.assertEqual(c["after"]["head"], "Code sent")
+            self.assertIn("GE took the code", c["notes"][-1]["text"])
+        for kw in ({}, {"tapped": "accept"}, {"via": "accept"}, {"via": "mfa_send"}):
+            with self.subTest(**kw):
+                c = self.card(state="finishing", **kw)
+                self.assertEqual((c["after"]["head"], c["after"]["text"]), account.FINISHING_AFTER)
+                self.assertEqual([(n["tone"], n["text"]) for n in c["notes"]], [("info", account.FINISHING_NOTE)])
+                for text in ("Code sent", "GE took the code", "code"):
+                    self.assertNotIn(text, c["after"]["head"] + c["after"]["text"] + c["notes"][-1]["text"])
+
+    def test_finishing_copy_is_ux_v511(self):
+        self.assertEqual(account.FINISHING_AFTER,
+                         ("Finishing the sign-in", "The hub is still waiting for GE to finish this step."))
+        self.assertEqual(account.FINISHING_NOTE, "Reload this page in a minute to check.")
+        c = self.card(state="starting")
+        self.assertEqual((c["after"]["head"], c["after"]["text"]), account.FINISHING_AFTER)
+        self.assertEqual([(n["tone"], n["text"]) for n in c["notes"]], [("info", account.FINISHING_NOTE)])
+
+    def test_save_lost_is_paused_with_nothing_to_tap(self):
+        # ux.md v5.12: the sign-in in memory ran out while the hub still couldn't save it. The connector's writer
+        # keeps trying and resumes by itself, so the card has no button, no code row and no challenge.
+        c = self.card(state="needs_mfa", mfa_reason="signed_out", last_error="save_failed")
+        self.assertEqual((c["icon"], c["tone"], c["head"], c["text"]),
+                         ("fa-triangle-exclamation", "warn", "Laundry alerts paused",
+                          "The hub couldn't save its SmartHQ sign-in, so laundry alerts are paused. It keeps trying "
+                          "and resumes by itself; you don't need to do anything."))
+        self.assertEqual((c["button"], c["code"], c["notes"]), (None, None, []))
+        # A Send tap that got no answer before the state read never turns it into a no-code card with a button.
+        c = self.card(state="needs_mfa", mfa_reason="signed_out", last_error="save_failed", tapped="mfa_send",
+                      outcome="no_answer")
+        self.assertEqual((c["head"], c["button"], c["code"]), ("Laundry alerts paused", None, None))
+        # When the writer gives up the connector reports plain signed_out: the ordinary card, which can Send.
+        c = self.card(state="needs_mfa", mfa_stage="send", mfa_reason="signed_out", challenge="s", purpose="mfa")
+        self.assertEqual((c["head"], c["button"]["action"]), ("Sign in again", "mfa_send"))
+
+    def test_signed_in_with_an_unsaved_sign_in_says_so(self):
+        # Lead ruling b, ux.md v5.10: alerts still run on the sign-in in memory; an info note while the hub is
+        # saving, a warning after 10 min of failed saves. Signed in either way: no buttons, no re-sign-in.
+        for err, tone in (("save_pending", "info"), ("save_failed", "warn")):
+            c = self.card(state="ok", email="s@x.com", last_error=err)
+            self.assertEqual((c["head"], c["button"], c["code"]), ("Signed in as s@x.com", None, None))
+            self.assertEqual([(n["tone"], n["text"]) for n in c["notes"]], [account.SAVE_NOTES[err]])
+            self.assertEqual(account.SAVE_NOTES[err][0], tone)
+            self.assertNotIn("paused", account.SAVE_NOTES[err][1])
+        self.assertIn("aren't affected", account.SAVE_NOTES["save_pending"][1])
+        self.assertIn("still work", account.SAVE_NOTES["save_failed"][1])
+        self.assertIn("can't save", account.SAVE_NOTES["save_failed"][1])
+        self.assertEqual(self.card(state="ok", email="s@x.com")["notes"], [])
 
     def test_a_send_with_no_answer_reads_as_a_code_that_may_be_on_its_way(self):
         # ux.md v5.6: the connector moved to the code stage after a Send with no answer (plan §1.8.1 step 7).
@@ -774,6 +852,48 @@ class CardTests(TestCase):
         self.assertEqual((c["code"]["resend_at"], c["code"]["sign"]), (1059.0, "Sign in"))
         for text in (account.MAYBE_SENT[0], "Code sent", "a code was sent", "Sign in again with the same code"):
             self.assertNotIn(text, c["head"] + c["text"])
+
+    def test_a_send_with_no_answer_and_no_code_form_has_no_code_box(self):
+        # ux.md v5.8 / plan v16.4 step 7: the connector keeps no code form after a Send code with no answer, so
+        # there is nothing to type a code into; only the resend, counting down. A tap or a page load alike.
+        for kw in ({"tapped": "mfa_send", "outcome": "no_answer"}, {"tapped": "mfa_send"}, {}):
+            c = self.card(state="needs_mfa", mfa_stage="send", last_error="no_answer", resend_at=1059.0,
+                          challenge="t", purpose="mfa", **kw)
+            self.assertEqual((c["icon"], c["head"], c["text"]), ("fa-envelope",) + account.NO_CODE, kw)
+            self.assertIsNone(c["code"], "no code box and no Sign in")
+            self.assertEqual(c["notes"], [], "the text says GE didn't answer; no second line")
+            b = c["button"]
+            self.assertEqual((b["action"], b["until"], b["count"], b["label"], b["ready"]),
+                             ("mfa_send", 1059.0, "Send a new code in", "Send a new code in 0:59", "Send a new code"))
+        # A long wait (the password gap) names the time instead of counting.
+        c = self.card(state="needs_mfa", mfa_stage="send", last_error="no_answer", resend_at=1700.0)
+        # ux.md v5.9: over 10 min the disabled button names the time, with non-breaking spaces in {clock}.
+        self.assertEqual(c["button"]["label"], f"Send a new code at {account.clock(1700.0)}")
+        self.assertIn("\u00a0", c["button"]["label"].removeprefix("Send a new code at "))
+        self.assertNotIn(" ", c["button"]["label"].removeprefix("Send a new code at "))
+        self.assertNotIn("count", c["button"])
+        from django.template.loader import render_to_string
+        html = render_to_string("hub_settings/_account_card.html", {"a": c, "acct_url": "/x/"})
+        self.assertIn('data-until="1700"', html)
+        self.assertNotIn("data-count", html)
+        self.assertRegex(html, r'data-acct="mfa_send"[^>]*disabled>Send a new code at ')
+        # Ready: a plain Send a new code.
+        c = self.card(state="needs_mfa", mfa_stage="send", last_error="no_answer")
+        self.assertEqual((c["button"]["label"], c["button"]["until"]), ("Send a new code", None))
+        # Off the home network it's the not-LAN card, as for any send.
+        c = self.card(lan=False, state="needs_mfa", mfa_stage="send", last_error="no_answer", resend_at=1059.0)
+        self.assertEqual((c["button"], c["lan_off"]), (None, True))
+
+    def test_the_no_code_screen_renders_no_code_box(self):
+        from django.template.loader import render_to_string
+        c = self.card(state="needs_mfa", mfa_stage="send", last_error="no_answer", resend_at=1059.0, challenge="t",
+                      purpose="mfa")
+        html = render_to_string("hub_settings/_account_card.html", {"a": c, "acct_url": "/x/"})
+        self.assertIn("No code to enter yet", html)
+        self.assertNotIn('id="sq-code"', html)
+        self.assertNotIn('data-acct="mfa_verify"', html)
+        self.assertIn('data-count="Send a new code in"', html)
+        self.assertIn('data-until="1059"', html)
 
     def test_a_resend_cooldown_does_not_claim_a_recent_sign_in(self):
         # Review R4/R3: code-stage too_soon is the resend cooldown; its countdown stays.
@@ -989,5 +1109,18 @@ class ConnectorsPageTests(Base):
         self.assertEqual(line(state="bad_credentials")["line"], "GE refused the email or password.")
         self.assertIn("terms accepted", line(state="needs_terms")["line"])
         self.assertEqual(line(state="ok")["line"], "Not listening to any machines yet.")
+        pending = line(state="ok", email="s@x.com", last_error="save_pending")  # the normal Signed in line
+        self.assertEqual(pending, line(state="ok", email="s@x.com"))
+        got = line(state="ok", email="s@x.com", last_error="save_failed")
+        self.assertEqual(got, {"head": "Signed in as s@x.com", "line": "Signed in, but the hub can't save its sign-in.",
+                               "warn": True})
+        self.assertIn("can't save", got["line"])
+        self.assertNotIn("paused", got["line"])
+        got = line(state="needs_mfa", mfa_reason="signed_out", last_error="save_failed")  # save_lost, v5.12
+        self.assertEqual(got, {"head": "Laundry alerts paused",
+                               "line": "The hub couldn't save its sign-in. It keeps trying and resumes by itself.",
+                               "warn": True})
+        got = line(state="needs_mfa", mfa_stage="send", mfa_reason="signed_out")  # the writer gave up
+        self.assertEqual((got["head"], got["warn"]), ("Sign in again", True))
         self.assertEqual(account.connectors_line(self.install, None, "", "GE SmartHQ")["line"],
                          "The GE SmartHQ app isn't running.")
