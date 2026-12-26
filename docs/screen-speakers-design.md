@@ -384,6 +384,9 @@ means the clip is stopped at once, and the result stays `played`.
 - **Allowed apps** (§0) see screens in `list_speakers`/`devices`. Others never do.
 - The filter is applied in the broker from the install's grants, passed to the hub backend
   through a hub-only context variable (`inventory.caller`). The SDK is unchanged.
+- One predicate, `inventory.screens_allowed(install)` (`alerts` grant absent, or on
+  `SCREEN_SPEAKER_APPS`), decides both the filter and the Settings → Speech card sentence
+  (§7.2). Nothing else repeats the rule.
 - **Announcements** (`buttons.py:219-224`):
   - It calls `announce(detail=True)` and counts only `played`.
   - Skips are reported separately ("Announced on 1 speaker; Wall screen is quiet overnight.";
@@ -424,9 +427,27 @@ Announcements' "{label} skipped".
 > Sonos rooms play the chime and the message together and lower the music while it plays.
 > Alexa speaks the message itself. Wall screens play it through the screen's own speaker at
 > its Pop-up chime volume (Settings → Display). They stay quiet overnight and skip it while
-> the doorbell talk-back or the voice assistant is in use. Other Home Assistant players that
-> can announce play through Home Assistant. Switch off anything apps shouldn't offer (TVs,
-> cars, groups): apps won't show it and it never plays.
+> the doorbell talk-back or the voice assistant is in use. Apps that already speak through
+> pop-ups on the screen, such as Timers and Shuttle, don't list wall screens. Other Home
+> Assistant players that can announce play through Home Assistant. Switch off anything apps
+> shouldn't offer (TVs, cars, groups): apps won't show it and it never plays.
+
+The sentence "Apps that already speak through pop-ups on the screen, such as Timers and
+Shuttle, don't list wall screens." (UX addition, approved with rev 3) is built at render time:
+
+- The names are the display names of installed apps for which `inventory.screens_allowed()`
+  (§6) is false, sorted alphabetically. They are not hard-coded; "Timers and Shuttle" is the
+  example for today's installs.
+- Joining: one name "such as Timers"; two "such as Timers and Shuttle"; three or more
+  "such as A, B and C".
+- If no installed app qualifies, the whole sentence is left out.
+- **Test** (`hub_settings` view test, rendering the card): with Timers and Shuttle installed
+  holding `alerts` and not allowlisted, the note contains the sentence exactly as above; with
+  one of them allowlisted, only the other is named; with neither installed (or both
+  allowlisted), the sentence is absent and the rest of the note is unchanged; an app without
+  `alerts` is never named. A second assertion checks that the names in the sentence are exactly
+  the installed apps that `list_speakers` filters screens out for, so the text and the filter
+  can't drift.
 
 **Table.**
 
@@ -551,7 +572,9 @@ code, not a re-upload of 1.23.
 - **Allowed apps:**
   - an app with `alerts` and not allowlisted gets no screens and `unsupported` on a `display:` id;
   - an allowlisted app gets screens, and its `alerts.push` has `speak`/`resound` dropped;
-  - an app without `alerts` gets screens.
+  - an app without `alerts` gets screens;
+  - the Speakers card sentence names exactly the apps the filter excludes, and is absent when
+    none are installed (§7.2).
 - **Signing and logs:** a cross-key path -> 403; no `sig=` anywhere; the APK `Redact.url` unit
   test.
 - **Labels and Test view:** the §3.3 cases and every row of the §7.1 table, including an unknown
