@@ -1,8 +1,11 @@
-# Wall screens as announcement speakers (design, rev 3)
+# Wall screens as announcement speakers (design, rev 4)
 
 Issue: blackdiamondhub/BlackDiamondHub#597. Status: design for review, no code yet.
-Rev 3, 2026-12-26 PT. Base: hub `main` 27f9169, bdh-sdk 0.68.0, BDH Display 1.23 (code 37).
-Rev 3 answers the reviewer's rev 2 findings 1-6 and UX's rev 2 items 1-5.
+Rev 4, 2026-12-26 PT. Base: hub `main` 27f9169, bdh-sdk 0.68.0, BDH Display 1.23 (code 37).
+Rev 3 answered the reviewer's rev 2 findings 1-6 and UX's rev 2 items 1-5. Rev 4 adds UX's
+card-note sentence (§7.2) and the reviewer's rev 3 findings: alert `sound` paths for
+allowlisted apps (§0, §6), the display-only quiet window and the start boundary (§5.1), and
+alert-speech busy handling moved to a follow-up PR (§5.3, §11).
 
 Stefan's rulings on #597:
 
@@ -12,7 +15,9 @@ Stefan's rulings on #597:
 - **Q4:** the label suffix rule.
 - **Q5:** one volume per screen.
 - **UX ruling 3:** during talk-back, alert speech is dropped; during a voice conversation it is
-  held.
+  held. Ships as a follow-up hub PR, not in the v1 hub PR (§5.3, §11).
+- **Quiet window (lead ruling on rev 3):** a display's quiet window is its Dark overnight window
+  only; the shared 22:00-07:00 fallback never applies to displays.
 
 ## 0. Scope cut for v1 (recommended)
 
@@ -23,12 +28,15 @@ arrives). Rev 3 offers two scopes.
 **Option A, recommended: screens play only explicit `announce()`/`play()` targets, and apps
 that can push alerts don't get screens.**
 
-- Alert speech is unchanged, apart from UX ruling 3 (§5.3), which is page-local and separable.
+- Alert speech is unchanged in v1. UX ruling 3 (§5.3) is a separate follow-up hub PR.
 - An app is offered screens (`list_speakers`, `devices`) and may play on them only if:
   - it does **not** hold the `alerts` grant; **or**
   - it is on the hub's `SCREEN_SPEAKER_APPS` allowlist. The allowlist is for apps checked not to
-    speak through alerts, and for those apps the broker drops `speak` and `resound` from every
-    `alerts.push`. That makes the check enforced, not assumed.
+    speak through alerts. For those apps the broker silences every audio path an app controls
+    in `alerts.push`: it drops `speak` and `resound`, and drops an app-supplied `sound` path
+    (one starting with `/`, which would otherwise be served from the app as `/_raw` audio and
+    could carry speech). A `sound` that names a built-in hub chime is kept, so the pop-up still
+    chimes. That makes the check enforced, not assumed (§6).
 - Hub callers such as the Settings -> Speech Test are not apps and always see screens.
 - **Never twice, by construction:**
   - An app that can make a screen speak through an alert can't also target it.
@@ -214,9 +222,10 @@ Labels:
 
 ```
 hub -> page  {"type": "speak", "id": <uuid4 hex>, "volume": <0-100>, "start_within": <ms>,
+              "quiet_in_ms": <ms, optional, §5.1>,
               "parts": [{"clip": <signed same-origin path>, "speech_from": <seconds or null>}, ...]}
 hub -> page  {"type": "speak_cancel", "id": ...}
-page -> hub  {"type": "spoke", "id": ..., "result": "started"|"busy"|"error"}
+page -> hub  {"type": "spoke", "id": ..., "result": "started"|"busy"|"quiet"|"error"}
 ```
 
 **Parts carry the real clip sequence and the speech boundary (finding 4).** `speech_from` is
@@ -299,12 +308,17 @@ Limits and edge cases:
 
 ### 5.1 Quiet hours, volume and current state (Q1; rev 2 finding 5)
 
-**Window.** The display's night window (Settings -> Display -> "Dark overnight"), in the hub's
-time zone (`bdh_sdk.location.tzinfo()`):
+**Window.** A display's quiet window is its Dark overnight window (Settings -> Display ->
+"Dark overnight") and nothing else, in the hub's time zone (`bdh_sdk.location.tzinfo()`):
 
 - MI is America/Los_Angeles.
 - SP follows BC's UTC-7 from 2026-11-01, with the hub's current zoneinfo.
-- Dark overnight off means screens are never quiet.
+- Dark overnight off means screens are never quiet, at any hour.
+- **Displays are excluded from the shared `respect_quiet_hours` fallback.** Today
+  `hub/quiet_hours.py` falls back to 22:00-07:00 when Dark overnight is off. `plan()` computes
+  quiet per speaker: displays use `display_quiet_now()` (the Dark overnight window only, `False`
+  when it is off); every other kind keeps the existing `respect_quiet_hours` rule, fallback
+  included. `play(night=...)` likewise keeps its current behaviour for other kinds.
 
 **The hub decides, from current state.**
 
@@ -315,8 +329,22 @@ time zone (`bdh_sdk.location.tzinfo()`):
   stale. A Dark overnight switched off is obeyed at once, with no page reload.
 - `volume` is read the same way at the send point. A volume set to 0 while the job waited in the
   Gate means nothing is sent and nothing is acked: `unsupported`, reason `volume_0`.
-- **Boundary.** If night begins after `speak` was sent (within `start_within`, at most a few
-  seconds), the clip plays. Once quiet is decided, it is not retried.
+- **Boundary: no new speech may start once the quiet window has begun.** Speech that has
+  already started may finish.
+  - At the send point the hub computes `quiet_in_ms`, the time until the window begins
+    (omitted when Dark overnight is off or the start is more than `ACK_WAIT` away), and puts it
+    in `speak`. It is relative, so the kiosk's clock doesn't matter: the page sets
+    `deadline = receipt time + quiet_in_ms` on its own monotonic clock.
+  - Just before starting the first part, the page checks that the speech itself will start
+    before `deadline`: `now + speech_offset < deadline`, where `speech_offset` is the time from
+    the first part's start to the speech (the joined clip's `speech_from`; or the chime part's
+    loaded duration + `GAP` for two clips; 0 otherwise, §4.1). If not, it plays nothing and
+    answers `quiet`.
+  - If the chime is playing when `deadline` passes and the speech hasn't started, the page
+    stops the chime and answers `quiet`. After `started`, nothing is stopped.
+  - The hub maps a page `quiet` to `quiet` (not `failed`). A `started` ack is trusted as
+    before; the hub doesn't second-guess it against its own clock.
+  - Once quiet is decided, it is not retried.
 
 **One rule for results, whatever `respect_quiet_hours` was.** A quiet screen is not a failure.
 
@@ -360,13 +388,22 @@ don't apply to screens.
 the clip is stopped and the page answers `busy`, which gives `failed`. Busy after `started`
 means the clip is stopped at once, and the result stays `played`.
 
-**Alert speech, page-local** (no pairing in v1):
+**Alert speech (UX ruling 3): follow-up hub PR, not v1.** The v1 hub PR leaves alert speech
+exactly as today. The follow-up PR (§11 row 4) does this, with its tests (§9.2 "Alert speech"):
 
 - **Talk-back on:** a spoken alert's speech and chime are dropped. The pop-up still shows.
-- **Conversation on:** the speech is **held**. It plays once, when `bdh-audio-busy` clears, if
-  the same pop-up is still open and the alert is under 60 s old. Otherwise it is dropped.
+- **Conversation on:** the speech is **held**. When `bdh-audio-busy` clears, it may play once,
+  only if all of these hold:
+  - the same pop-up (same alert key and push generation) is still open;
+  - the alert is under 60 s old;
+  - **the hub confirms the audience again.** The page sends `{"type":"alert_say_check","key",
+    "gen"}` on its socket; the hub answers `ok` only if that alert is still in the registry and
+    the socket's **current** audience (re-read from the session, as for §3.2's binding check,
+    including `admins_only`) still includes it. No answer within 2 s, or anything but `ok`,
+    means the speech is dropped.
+- If any of these fails, the held speech is dropped.
 - This applies only where `BDHDisplay.audioBusy` exists (APK 1.24). Other pages are unchanged.
-- It is separable: it can ship as its own hub PR.
+- It depends on APK 1.24 (already in v1 for announce busy) and on nothing else in v1.
 
 ### 5.4 Other cases
 
@@ -385,8 +422,21 @@ means the clip is stopped at once, and the result stays `played`.
 - The filter is applied in the broker from the install's grants, passed to the hub backend
   through a hub-only context variable (`inventory.caller`). The SDK is unchanged.
 - One predicate, `inventory.screens_allowed(install)` (`alerts` grant absent, or on
-  `SCREEN_SPEAKER_APPS`), decides both the filter and the Settings → Speech card sentence
-  (§7.2). Nothing else repeats the rule.
+  `SCREEN_SPEAKER_APPS`), decides the filter, the `alerts.push` silencing and the Settings →
+  Speech card sentence (§7.2). Nothing else repeats the rule.
+- **Silencing in `broker.rpc.alerts_push`** for an install that holds `alerts` and is on the
+  allowlist, applied after the field allowlist and before `alerts.Alert(**fields)`:
+  - `speak` and `resound` are removed;
+  - a `sound` starting with `/` (an app path) is removed, so the alert falls back to the hub's
+    default chime exactly as an alert without `sound` does. It is silenced rather than rejected,
+    so an allowlisted app's existing pushes keep working;
+  - a `sound` that is a built-in chime name is kept; any other value goes through `Alert`
+    validation as today;
+  - the install identity is the broker's authenticated install (from its token), never a
+    payload field, as `_own()` already enforces.
+- **Residual path:** an allowlisted app's alert page (`embed_url`) runs in an iframe and could
+  play audio itself. Allowlisting an app therefore includes checking that its alert pages play
+  no audio (R1); the allowlist is hub code, changed only by PR.
 - **Announcements** (`buttons.py:219-224`):
   - It calls `announce(detail=True)` and counts only `played`.
   - Skips are reported separately ("Announced on 1 speaker; Wall screen is quiet overnight.";
@@ -559,19 +609,32 @@ code, not a re-upload of 1.23.
   - fresh reads at every check point;
   - Dark overnight switched off while the page's cfg is stale -> plays;
   - volume set to 0 while queued -> nothing sent and no ack, `unsupported`/`volume_0`;
-  - the boundary;
+  - the boundary: `quiet_in_ms` sent only within `ACK_WAIT` of the start; the page refuses a
+    start whose speech would begin at or after `deadline` (-> `quiet`); the window begins during
+    the chime (chime stopped, `quiet`); the window begins after `started` (speech finishes,
+    `played`); a page `quiet` maps to `quiet`, never `failed`;
   - MI and SP zones at fixed instants;
+  - **mixed targets, Dark overnight off, inside the 22:00-07:00 fallback** (23:30 local, both
+    zones), through `broker.rpc.speakers_announce` with `respect_quiet_hours=True`: the Sonos
+    id is `quiet` and the display id is `played`; the same call with a Dark overnight window
+    covering 23:30 gives both `quiet`; `play()` at 23:30 with Dark overnight off plays on the
+    display, and the Sonos result equals today's `play()` result for that input;
   - every result shape in §5.1, asserted at `broker.rpc.speakers_announce`/`speakers_play`;
   - `play(night=True)`.
-- **Busy:**
+- **Busy (v1):**
   - announce: at receipt, while loading, during the chime, after the start;
-  - alert speech: dropped during talk-back;
-  - held during a conversation and played once on clear (pop-up open, under 60 s);
-  - dropped if the pop-up closed or 60 s passed;
-  - the page harness covers all of these.
-- **Allowed apps:**
+  - the page harness covers these.
+- **Allowed apps** (broker tests with real installs, each calling with its own authenticated
+  install token, never an `app` field in the payload):
   - an app with `alerts` and not allowlisted gets no screens and `unsupported` on a `display:` id;
-  - an allowlisted app gets screens, and its `alerts.push` has `speak`/`resound` dropped;
+    its `alerts.push` is emitted unchanged (`speak`, `resound`, path `sound` kept);
+  - an allowlisted app pushes an alert with `speak`, `resound` and `sound: "/ding.mp3"`: the
+    **emitted** `Alert` (captured at `alerts.push`, and on a connected test socket) has no
+    `speak`, no `resound` and no `sound`, and the pop-up gets the default chime; the same push
+    with a built-in chime name keeps that chime; the same install then calls `announce` and
+    `play` on a `display:` id and gets `played`;
+  - an install that claims another app in the payload is refused by `_own()` before any of
+    this;
   - an app without `alerts` gets screens;
   - the Speakers card sentence names exactly the apps the filter excludes, and is absent when
     none are installed (§7.2).
@@ -579,6 +642,16 @@ code, not a re-upload of 1.23.
   test.
 - **Labels and Test view:** the §3.3 cases and every row of the §7.1 table, including an unknown
   reason.
+- **Alert speech (follow-up PR, §11 row 4, not v1)** in the page harness plus
+  `hub/tests/test_alerts.py`:
+  - dropped during talk-back (doorbell pop-up and live camera page);
+  - held during a conversation and played once on clear (pop-up open, under 60 s, hub `ok`);
+  - dropped if the pop-up closed, a new push replaced it, or 60 s passed;
+  - dropped if the hub answers anything but `ok` or doesn't answer within 2 s;
+  - **audience recheck:** sign-out to guest between the hold and the clear for an
+    `admins_only` alert -> no speech; the alert dismissed while held -> no speech; the socket
+    re-bound to another screen -> no speech;
+  - played at most once, even if `bdh-audio-busy` toggles repeatedly.
 
 ### 9.3 Where they run
 
@@ -622,27 +695,34 @@ Put the MI screen watchdog in dry-run first.
 
 ## 10. Risks
 
-- **R1.** The allowlist depends on the broker dropping `speak`/`resound`. A test covers it, and
-  apps on the list lose alert speech by design.
+- **R1.** The allowlist depends on the broker silencing `speak`, `resound` and app `sound`
+  paths. Tests cover the emitted alert. An allowlisted app's own alert page could still play
+  audio, so allowlisting includes checking that; apps on the list lose alert speech by design.
 - **R2.** A frozen page holds a call for up to `ACK_WAIT` and reports `failed`.
 - **R3.** Screens read "Needs update" until APK 1.24 is on them; the APK goes first (§11).
 - **R4.** The registry is per process (MCP and management commands see screens offline).
 - **R5.** One volume knob per screen; the Display help says so.
-- **R6.** UX ruling 3 changes alert speech on 1.24 kiosks (dropped during talk-back, held during a
-  conversation). It is noted in the PR description.
+- **R6.** The follow-up PR (UX ruling 3) changes alert speech on 1.24 kiosks (dropped during
+  talk-back, held during a conversation, with an audience recheck). It is noted in that PR's
+  description.
 - **R7.** The APK's check-in after enrolment and after each cookie change adds requests; they
   are fenced to the live page like today's check-in.
+- **R8.** Kiosk timing at the quiet boundary: the page's start check uses a relative deadline,
+  so a skewed kiosk clock doesn't matter, but network delay between send and receipt can let a
+  start land up to that delay after the boundary. `quiet_in_ms` is computed on the web loop
+  right before the send to keep this to milliseconds on the LAN.
 
 ## 11. Repos and PR sequence (Option A)
 
 | # | Repo | Change | Ships by |
 |---|---|---|---|
 | 1 | bdh-display | `audioBusy()` and `bdh-audio-busy` (with teardown on navigation); forward `speaker` tickets on the port; check in after enrolment and after cookie changes; `Redact.url` in every WebView log; `VERSION_CODE=38`, `VERSION_NAME=1.24` | Merge -> release `v1.24` -> `connect.ps1 upload` MI, then SP; check `:8787/status` |
-| 2 | BlackDiamondHub | `feat/screen-speakers`: §3-§9, the broker caller filter and `speak` drop, the UI text, tests, the rollback rehearsal. UX reviews the screenshots. | Watchtower, both hubs; MI by ear, then SP |
+| 2 | BlackDiamondHub | `feat/screen-speakers`: §3-§9 except alert speech; the broker caller filter and the `alerts.push` silencing (`speak`, `resound`, app `sound` paths); displays out of the 22:00-07:00 fallback; the start boundary; the UI text, tests, the rollback rehearsal. UX reviews the screenshots. | Watchtower, both hubs; MI by ear, then SP |
 | 3 | bdh-app-announcements | Count only `played`; report skips | beta MI, then SP, then stable |
+| 4 | BlackDiamondHub | Follow-up `feat/alert-speech-busy`: UX ruling 3 (§5.3) with the `alert_say_check` audience recheck and its tests (§9.2 "Alert speech"). Own plan review. | Watchtower, both hubs, after 1 is on the kiosks |
 
-No SDK, supervisor, catalog, Timers, Shuttle or SmartHQ change in v1. Order: 1, then 2, then 3.
-2 without 1 is safe: screens read "Needs update".
+No SDK, supervisor, catalog, Timers, Shuttle or SmartHQ change in v1. Order: 1, then 2, then 3;
+4 any time after 1, independent of 2 and 3. 2 without 1 is safe: screens read "Needs update".
 
 ## 12. v2 outline (Option B, not in v1)
 
