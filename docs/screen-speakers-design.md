@@ -720,10 +720,10 @@ Put the MI screen watchdog in dry-run first.
 | 1 | bdh-display | `audioBusy()` and `bdh-audio-busy` (with teardown on navigation); forward `speaker` tickets on the port; check in after enrolment and after cookie changes; `Redact.url` in every WebView log; `VERSION_CODE=38`, `VERSION_NAME=1.24` | Merge -> release `v1.24` -> `connect.ps1 upload` MI, then SP; check `:8787/status` |
 | 2 | BlackDiamondHub | `feat/screen-speakers`: §3-§9 except alert speech; the broker caller filter and the `alerts.push` silencing (`speak`, `resound`, app `sound` paths); displays out of the 22:00-07:00 fallback; the start boundary; the UI text, tests, the rollback rehearsal. UX reviews the screenshots. | Watchtower, both hubs; MI by ear, then SP |
 | 3 | bdh-app-announcements | Count only `played`; report skips | beta MI, then SP, then stable |
-| 4 | BlackDiamondHub | Follow-up `feat/alert-speech-busy`: UX ruling 3 (§5.3) with the `alert_say_check` audience recheck and its tests (§9.2 "Alert speech"). Own plan review. | Watchtower, both hubs, after 1 is on the kiosks |
+| 4 | BlackDiamondHub | Follow-up `feat/alert-speech-busy`: UX ruling 3 (§5.3) with the `alert_say_check` audience recheck and its tests (§9.2 "Alert speech"). Own plan review. | Watchtower, both hubs, after 2 has merged and 1 is on the kiosks |
 
 No SDK, supervisor, catalog, Timers, Shuttle or SmartHQ change in v1. Order: 1, then 2, then 3;
-4 any time after 1, independent of 2 and 3. 2 without 1 is safe: screens read "Needs update".
+4 ships after 2 (`feat/screen-speakers`) has merged, and needs 1 on the kiosks. 2 without 1 is safe: screens read "Needs update".
 
 ## 12. v2 outline (Option B, not in v1)
 
