@@ -19,13 +19,13 @@ Stefan's rulings on #597:
 - **Quiet window (lead ruling on rev 3):** a display's quiet window is its Dark overnight window
   only; the shared 22:00-07:00 fallback never applies to displays.
 
-## 0. Scope cut for v1 (recommended)
+## 0. Scope cut for v1 (Option A, ruled)
 
 The risk in rev 2 was pairing a spoken `Alert` with an `announce` for the same event (SDK
 occurrences, a fallback that speaks the alert after a silent pop-up, hand-off when an ack never
 arrives). Rev 3 offers two scopes.
 
-**Option A, recommended: screens play only explicit `announce()`/`play()` targets, and apps
+**Option A, ruled for v1: screens play only explicit `announce()`/`play()` targets, and apps
 that can push alerts don't get screens.**
 
 - Alert speech is unchanged in v1. UX ruling 3 (§5.3) is a separate follow-up hub PR.
@@ -44,10 +44,11 @@ that can push alerts don't get screens.**
   - There is no timing, text match or correlation involved.
 - An app that isn't eligible and passes a `display:` id anyway (a stale pick, a hand-made id)
   gets `unsupported`, reason `app_speaks_alerts`.
+- **Ruled on #597: v1 is Option A, and `SCREEN_SPEAKER_APPS = {"smarthq", "announcements"}`.**
+  SmartHQ never sets `speak`, `resound` or `sound`, so silencing changes nothing for it.
 - **Effect today:** Timers and Shuttle (which hold `alerts` and speak through it) don't get
-  screens. Their alerts already speak on every screen. Announcements does. SmartHQ does if it
-  lacks `alerts`, or once it has been checked and allowlisted. The implementation PR lists each
-  of the four picker apps' grants and its verdict.
+  screens; their alerts already speak on every screen. Announcements and SmartHQ do, whether
+  or not they hold `alerts`, and any alert they push is silenced as above.
 - **What drops out of rev 2:** the SDK change (no 0.69, no occurrence), the alert/announce
   pairing, `alert_say`, the companion hand-off, and app changes to Timers and Shuttle. Shuttle's
   suffix regex (UX item 2 of rev 1) moves to v2, because Shuttle isn't offered screens in v1.
@@ -59,7 +60,7 @@ that can push alerts don't get screens.**
 - audience, binding and still-open rechecks before any fallback;
 - "unconfirmed" when an ack is missing.
 
-It needs SDK 0.69, Timers and Shuttle betas, and the largest test surface. **Not recommended
+It needs SDK 0.69, Timers and Shuttle betas, and the largest test surface. **Not chosen
 for v1.** It is kept as the outline for v2 (§12).
 
 The rest of this doc is Option A.
