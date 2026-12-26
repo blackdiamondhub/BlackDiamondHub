@@ -218,8 +218,8 @@ No bdh-display change. No supervisor change. No catalog change.
 
 Verification after deploy (MI, then SP): Settings -> Speech lists "<name> (Wall screen)",
 online; the Speech test button plays on the screen; an Announcements button aimed at the
-screen plays once; a Timers timer aimed at the screen speaks once (dedupe); the hub log shows
-`display:<id>=display:played`. The `offline` case is proven by tests on builder.mi, not by
+screen plays once; a Timers timer aimed at the screen speaks once (dedupe); the hub log records
+the screen as played. The `offline` case is proven by tests on builder.mi, not by
 taking a real screen down. Put the MI screen watchdog in dry-run before any check that reloads
 the screen.
 
