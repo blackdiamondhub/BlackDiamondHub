@@ -260,6 +260,8 @@ its own, possibly stale, cfg for a `speak`.
   - On timeout the hub sends `speak_cancel`, and the page stops that id at once.
   - Late replies, and replies naming an id the hub no longer waits for, are ignored and logged
     at debug.
+  - A `result` that isn't one of the page strings (including a list, object, number or null)
+    counts as `error`; the socket stays open and usable.
 - The hub's deadline is `ACK_WAIT = 4 s + chime length` (the sum before the speech part).
 
 ### 4.3 Event loops
@@ -347,6 +349,10 @@ Limits and edge cases:
     answers `quiet`.
   - If the chime is playing when `deadline` passes and the speech hasn't started, the page
     stops the chime and answers `quiet`. After `started`, nothing is stopped.
+  - Both deadlines (quiet and `start_within`) are rechecked from the clock at **every** playback
+    step: before each part starts, and again just before `started` is sent. Timers alone aren't
+    trusted, because a media event can run before an overdue timer. A joined chime+speech clip
+    needs a 1 s margin before either deadline, since the speech can't be cut out of it.
   - The hub maps a page `quiet` to `quiet` (not `failed`). A `started` ack is trusted as
     before; the hub doesn't second-guess it against its own clock.
   - Once quiet is decided, it is not retried.
@@ -366,13 +372,15 @@ Limits and edge cases:
 
 **Wording.**
 
-- Settings -> Display, Pop-up chime help: "Also sets how loud announcements play on this screen.
-  0 turns them off."
+- Settings -> Display, Pop-up sound card (setting label "Pop-up sound volume"; it was "Pop-up
+  chime"), help: "Also sets how loud announcements play on this screen. 0 turns them off."
+- Every visible wording says "Pop-up sound volume", never "Pop-up chime" (a test checks the
+  Speech and Display pages and the setting label).
 - The Speech Test texts are in §7.1.
 
 ### 5.2 Volume
 
-There is one volume per screen: the Pop-up chime volume. An app's `volume` and Max app volume
+There is one volume per screen: the Pop-up sound volume. An app's `volume` and Max app volume
 don't apply to screens.
 
 ### 5.3 Busy (Q2, UX ruling 3)
@@ -466,7 +474,7 @@ The Test button calls the hub backend's `announce(text, [id], detail=True, reaso
 | offline (`old_kiosk`) | "{label} can't play announcements until its BDH Display app is updated (it has {ver}; needs 1.24 or later)." | neutral |
 | offline (`old_kiosk_unknown`) | "{label} needs BDH Display 1.24 or later." | neutral |
 | quiet | "Not played: {label} stays quiet overnight (Settings → Display → Dark overnight)." | neutral |
-| unsupported (`volume_0`) | "Not played: {label} has Pop-up chime volume at 0 (Settings → Display)." | neutral |
+| unsupported (`volume_0`) | "Not played: {label} has Pop-up sound volume at 0 (Settings → Display)." | neutral |
 | unsupported (`switched_off`) | "Not played: {label} is switched off for announcements." | neutral |
 | failed (`busy`) | "Not played: {label} was busy with the doorbell or the voice assistant. Try again in a moment." | neutral |
 | failed (`timeout`, `error`, `gone`, `busy_hub`) | "Sent, but {label} didn't confirm it played." | error |
@@ -481,7 +489,7 @@ Announcements' "{label} skipped".
 
 > Sonos rooms play the chime and the message together and lower the music while it plays.
 > Alexa speaks the message itself. Wall screens play it through the screen's own speaker at
-> its Pop-up chime volume (Settings → Display). They stay quiet overnight and skip it while
+> its Pop-up sound volume (Settings → Display). They stay quiet overnight and skip it while
 > the doorbell talk-back or the voice assistant is in use. Apps that already speak through
 > pop-ups on the screen, such as Timers and Shuttle, don't list wall screens. Other Home
 > Assistant players that can announce play through Home Assistant. Switch off anything apps
@@ -514,7 +522,7 @@ Shuttle, don't list wall screens." (UX addition, approved with rev 3) is built a
   - Alexa: "Speaks the message";
   - HA: "Plays audio".
 - Status: the dot plus Online or Offline, or "Needs update" with an amber dot.
-- Under Max app volume: "Doesn't apply to wall screens; they use their Pop-up chime volume."
+- Under Max app volume: "Doesn't apply to wall screens; they use their Pop-up sound volume."
 
 ## 8. Rollback
 
@@ -537,18 +545,26 @@ Shuttle, don't list wall screens." (UX addition, approved with rev 3) is built a
 Steps:
 
 1. **New image:** migrate, then check the list, the Test view and an announce.
-2. **Old image `sha-27f9169`:**
+2. **Old image:** the published `ghcr.io/blackdiamondhub/blackdiamondhub/blackdiamondhub:sha-27f9169e74b9548b178f352a7d8d371ba05cc1de`
+   (GHCR tags carry the full SHA), run as published from `/app`:
    - the pickers have no screens;
    - `announce([screen], detail=True)` -> `{id: "failed"}`;
    - `announce([screen])` (screen-only, default) -> `AnnounceError("announcement failed on every
      speaker")`;
    - `announce([sonos, screen])` -> `[screen]`;
    - the app settings rows are byte-identical;
-   - enrolling and removing a screen works.
+   - enrolling and removing a screen works, and the settings stay byte-identical after it.
 3. **New image again:** screens are back, the switches are kept and the settings are identical.
 
-The script is `scripts/rehearse_screen_speakers_rollback.sh`, and its log goes into the PR
-description.
+All three steps run against one populated, disposable database. The new tree runs in the same
+image at `/w` (its requirements are unchanged since that commit). Screens are enrolled,
+checked in and removed only through the running hub's own endpoints (Settings -> Wall screens
+-> Set up, the app's `device/enrol` and `device/check-in`, Settings -> Remove), never by ORM
+writes.
+
+The script is `scripts/rehearse_screen_speakers_rollback.sh` (bash, `pipefail`). Any failed
+migration or phase makes the exit status nonzero, and `REH_INJECT=phase|migrate` proves it.
+Its log goes into the PR description.
 
 **APK rollback.** 1.23 ignores the `speaker` field and the hub falls back to `old_kiosk`. Connect
 deletes an APK with a lower versionCode, so rolling back the APK needs a 1.25 build of the older
@@ -671,8 +687,12 @@ code, not a re-upload of 1.23.
   `http://<builder LAN IP>:8000`.
 - A real broker client with an install token calls the ops over the broker port.
 - Headless Chrome uses `--autoplay-policy=no-user-gesture-required`, with a test shim standing
-  in for the APK. The shim does the native check-in with the screen's credential and the
-  browser's cookie, and forwards the ticket by `postMessage` to the top frame only.
+  in for the APK. The shim makes the APK's own HTTP calls (`device/enrol`, `device/check-in`,
+  `device/redeem`, with its headers, the browser's cookie jar and CSRF token), answers the
+  page's port messages (`hello`, `enrolled`, `result`, `checkedIn`, `speaker`), and forwards the
+  ticket by `postMessage` to the top frame only.
+- It runs in its own uniquely named database, refuses one that already exists and drops only
+  that one.
 
 Cases:
 
@@ -684,7 +704,12 @@ Cases:
 - **reconnect after a hub restart**: restart daphne, the page reconnects and re-sends its
   ticket -> `played`;
 - busy stub -> `failed`/`busy`;
-- the `sig=` scan of all output.
+- **session transitions**: sign-out to a guest session, then Settings sign-in redeemed through
+  `device/redeem` into a new session with a fresh ticket; the guest session's ticket is refused;
+- non-string `spoke` results (list, object, number, null) -> `failed`, and the same socket then
+  plays;
+- quiet (Dark overnight) and Pop-up sound volume 0 -> no `speak` reaches the page;
+- the `sig=` and ticket scan of all output, reporting counts and redacted lines only, never a URL.
 
 **On the real kiosks** (APK 1.24, MI then SP), by ear and with `/status`:
 
