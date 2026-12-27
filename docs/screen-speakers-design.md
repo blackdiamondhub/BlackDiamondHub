@@ -688,6 +688,8 @@ Cases:
 - busy, with talk-back started from the **doorbell pop-up**, then ended;
 - busy, with talk-back started from the **live camera page**, then torn down by navigating away
   (busy clears);
+- talk-back stopped and immediately restarted, and a quick camera switch during talk-back: the
+  new session gets the mic (no "mic busy"), busy stays set, then clears at the end;
 - busy during a voice conversation;
 - the quiet text in the night window;
 - the MI clip path refused at SP.
