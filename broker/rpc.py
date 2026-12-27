@@ -6,6 +6,7 @@ in-process SDK functions. Ops raise :class:`OpError` to refuse.
 """
 import base64
 import binascii
+import logging
 import re
 import time
 from contextlib import contextmanager
@@ -19,6 +20,8 @@ from django.utils.dateparse import parse_datetime
 from django.views.decorators.debug import sensitive_variables
 
 from . import grants as g
+
+log = logging.getLogger(__name__)
 
 MAX_BODY = 256 * 1024
 MAX_UPLOAD_BODY = 8 * 1024 * 1024
@@ -329,6 +332,7 @@ def alerts_push(install, grants, payload):
         fields["embed_url"] = app_url(install.app_id, fields.get("embed_url"), "/_bare")
         if not fields["embed_url"]:
             raise invalid("embed_url must be a path within the app")
+    _silence_if_allowlisted(install, grants, fields)
     sound = fields.get("sound")
     if isinstance(sound, str) and sound.startswith("/"):
         fields["sound"] = app_url(install.app_id, sound, "/_raw")
@@ -340,6 +344,25 @@ def alerts_push(install, grants, payload):
         raise invalid(str(exc)) from None
     alerts.push(alert)
     return None
+
+
+def _silence_if_allowlisted(install, grants, fields):
+    """An app offered wall screens although it holds ``alerts`` (inventory.SCREEN_SPEAKER_APPS) must not
+    also make a screen speak through an alert, or an announcement could play twice (#597): its alerts lose
+    ``speak`` and ``resound``, and an app ``sound`` path (which could carry speech) falls back to the hub's
+    default chime. A built-in chime name is kept. ``install`` is the authenticated caller (``_own``)."""
+    from hub_settings.speakers import inventory
+
+    if install.app_id not in inventory.SCREEN_SPEAKER_APPS or g.ALERTS not in grants:
+        return
+    dropped = [k for k in ("speak", "resound") if fields.pop(k, None) is not None]
+    sound = fields.get("sound")
+    if isinstance(sound, str) and sound.startswith("/"):
+        del fields["sound"]
+        dropped.append("sound")
+    if dropped:
+        log.info("alerts: %s may speak on wall screens; its alert's %s silenced", install.app_id,
+                 ", ".join(dropped))
 
 
 def alerts_dismiss(install, grants, payload):
@@ -1026,18 +1049,30 @@ def _speakers_call(fn, *args, **kwargs):
         raise invalid(str(exc)) from None
 
 
+def _as_caller(install, fn, *args, **kwargs):
+    """``_speakers_call`` with the hub's speaker layer told which app is asking: it offers wall screens
+    only to apps that can't make a screen speak through an alert (inventory.screens_allowed, #597)."""
+    from hub_settings.speakers import inventory
+
+    token = inventory.caller.set(install)
+    try:
+        return _speakers_call(fn, *args, **kwargs)
+    finally:
+        inventory.caller.reset(token)
+
+
 def speakers_list(install, grants, payload):
     from bdh_sdk import speakers
 
     _require(grants, g.SPEAKERS)
-    return [list(pair) for pair in _speakers_call(speakers.list_speakers) or ()]
+    return [list(pair) for pair in _as_caller(install, speakers.list_speakers) or ()]
 
 
 def speakers_devices(install, grants, payload):
     from bdh_sdk import speakers
 
     _require(grants, g.SPEAKERS)
-    return _speakers_call(speakers.devices) or []
+    return _as_caller(install, speakers.devices) or []
 
 
 def _tts_kwargs(payload):
@@ -1079,7 +1114,7 @@ def speakers_announce(install, grants, payload):
         message = speakers.check_message(_str(payload, "message"))
     except ValueError as exc:
         raise invalid(str(exc)) from None
-    result = _speakers_call(speakers.announce, message, ids, volume,
+    result = _as_caller(install, speakers.announce, message, ids, volume,
                             _str(payload, "chime", required=False), **kwargs)
     if detail:
         return dict(result or {})
@@ -1100,7 +1135,7 @@ def speakers_play(install, grants, payload):
     if len(audio) > speakers.MAX_PLAY_BYTES:
         raise OpError("too_large", "audio must be at most 2 MB")
     detail = payload.get("detail") is True
-    result = _speakers_call(speakers.play, audio, ids, volume, night=payload.get("night") is True, detail=detail)
+    result = _as_caller(install, speakers.play, audio, ids, volume, night=payload.get("night") is True, detail=detail)
     if detail:
         return dict(result or {})
     return list(result or ())

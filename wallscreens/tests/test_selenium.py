@@ -472,6 +472,28 @@ class WallPageTests(_Base):
         self.js("window.__appSay({t: 'enrolled', r: {ok: true, name: 'Kitchen'}})")
         self.wait(lambda d: self.js("return window.__r") == {"ok": True, "name": "Kitchen"}, 5)
 
+    def test_speaker_ticket_comes_only_over_the_apps_port(self):
+        # #597: the kiosk app hands the page the hub's speaker ticket after its native check-in.
+        self.load()
+        self.assertTrue(self.js("return !!window.BDHSpeaker"), "speaker.js loads on kiosk pages")
+        self.js("""window.__tickets = []; var t = BDHSpeaker.ticket;
+                   BDHSpeaker.ticket = function (v) { window.__tickets.push(v); t(v); };""")
+        # A frame offering its own port and posting a ticket is ignored.
+        self.js("""
+            var f = document.createElement('iframe'); document.body.appendChild(f);
+            var ch = new MessageChannel(); window.__evilPort = ch.port1;
+            f.contentWindow.__p = ch.port2;
+            f.contentWindow.eval("parent.postMessage('bdh-wall:v1', '*', [window.__p])");
+            setTimeout(function () { ch.port1.postMessage(JSON.stringify({t: 'speaker', ticket: 'E'.repeat(40)})); },
+                       100);""")
+        time.sleep(0.5)
+        self.assertEqual(self.js("return window.__tickets"), [])
+        # A frame of the page gets no speaker at all.
+        self.assertFalse(self.js("return !!document.querySelector('iframe').contentWindow.BDHSpeaker"))
+        self.js("window.__offer()")
+        self.js("window.__appSay({t: 'speaker', ticket: 'T'.repeat(40)})")
+        self.wait(lambda d: self.js("return window.__tickets") == ["T" * 40], 5)
+
 
 @tag("selenium")
 class SetUpRowTests(_Base):

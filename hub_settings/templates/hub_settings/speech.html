@@ -1,11 +1,14 @@
 {% extends 'hub_settings/_layout.html' %}
+{% load navpath %}
 
 {% block section %}
 <style>
     .hst-sp-test { display: flex; align-items: center; gap: 12px; padding: 12px 22px 16px; flex-wrap: wrap; }
     .hst-sp-test output { color: var(--mut); font-size: 14px; }
+    [data-test-card] .hst-sp-test output { flex-basis: 100%; }
     .hst-sp-test output.ok { color: var(--ok); }
     .hst-sp-test output.bad { color: var(--red); }
+    .hst-sp-test output.neutral { color: var(--fg, inherit); }
     .hst-sp-test .hst-btn { height: 48px; min-width: 48px; padding: 0 16px; font-size: 14px; }
     .hst-sp-text { padding: 12px 22px 0; }
     .hst-sp-text .hst-in { width: 100%; }
@@ -18,7 +21,13 @@
     .hst-sp-table .off { color: var(--red); }
     .hst-sp-table .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--ok); margin-right: 6px; }
     .hst-sp-table .dot.off { background: var(--red); }
+    .hst-sp-table .dot.upd { background: var(--amber, #e0a100); }
     .hst-sp-table .sw { width: 1%; vertical-align: middle; }
+    /* Phones: the ids don't fit next to five other columns, and apps show names anyway. */
+    @media (max-width: 600px) {
+        .hst-sp-table { width: calc(100% - 24px); margin: 4px 12px 12px; }
+        .hst-sp-table .ids { display: none; }
+    }
     .hst-sp-voice { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .hst-sp-voice .hst-btn { height: 48px; min-width: 48px; padding: 0 14px; font-size: 14px; }
     .hst-sp-voice output { color: var(--mut); font-size: 13px; }
@@ -105,19 +114,19 @@
 
     <section class="hst-card">
         <h3>Speakers</h3>
-        <p class="hst-sp-note">Sonos rooms play straight from the hub (a chime and the speech as one clip, ducking the music); Alexa speaks the text itself; other Home Assistant players that can announce play through Home Assistant. Apps may use either id. Switch off the ones apps shouldn't offer (TVs, cars, groups): they're hidden from apps and never play.</p>
+        <p class="hst-sp-note" data-speakers-note>Sonos rooms play the chime and the message together and lower the music while it plays. Alexa speaks the message itself. Wall screens play it through the screen&rsquo;s own speaker at its Pop-up sound volume ({% navpath "Settings" "Display" %}). They stay quiet overnight and skip it while the doorbell talk-back or the voice assistant is in use.{% if apps_sentence %} {{ apps_sentence }}{% endif %} Other Home Assistant players that can announce play through Home Assistant. Switch off anything apps shouldn&rsquo;t offer (TVs, cars, groups): apps won&rsquo;t show it and it never plays.</p>
         {% if speaker_rows %}
         <table class="hst-sp-table">
-            <thead><tr><th class="sw">Offer for announcements</th><th>Name</th><th>Kind</th><th>Can</th><th>Status</th><th>Ids</th></tr></thead>
+            <thead><tr><th class="sw">Offer for announcements</th><th>Name</th><th>Kind</th><th>Can</th><th>Status</th><th class="ids">Ids</th></tr></thead>
             <tbody>
             {% for s in speaker_rows %}
                 <tr{% if not s.row.enabled %} class="disabled"{% endif %}>
                     <td class="sw"><span class="hst-tog"><input type="checkbox" role="switch" data-clean data-speaker="{{ s.row.native_id }}"{% if s.row.enabled %} checked{% endif %} aria-label="Offer {{ s.row.name }} for announcements"><span></span></span></td>
                     <td>{{ s.row.name }}</td>
                     <td>{{ s.row.get_kind_display }}</td>
-                    <td>{{ s.caps|join:", "|default:"-" }}</td>
-                    <td><span class="dot{% if not s.row.online %} off{% endif %}" aria-hidden="true"></span>{% if s.row.online %}online{% else %}<span class="off">offline</span>{% endif %}</td>
-                    <td><code>{{ s.row.native_id }}</code>{% if s.row.legacy_id %}<br><code>{{ s.row.legacy_id }}</code>{% endif %}</td>
+                    <td>{{ s.can }}</td>
+                    <td data-status="{{ s.status }}">{% if s.status == "online" %}<span class="dot" aria-hidden="true"></span>Online{% elif s.status == "update" %}<span class="dot upd" aria-hidden="true"></span>Needs update{% else %}<span class="dot off" aria-hidden="true"></span><span class="off">Offline</span>{% endif %}</td>
+                    <td class="ids"><code>{{ s.row.native_id }}</code>{% if s.row.legacy_id %}<br><code>{{ s.row.legacy_id }}</code>{% endif %}</td>
                 </tr>
             {% endfor %}
             </tbody>
@@ -131,7 +140,7 @@
         <div class="hst-row">
             <label class="lbl" for="sp-maxvol">
                 <b>Max app volume</b>
-                {% if errors.max_volume %}<small class="err">{{ errors.max_volume }}</small>{% else %}<small>The loudest an app's own sound may play (0-100).</small>{% endif %}
+                {% if errors.max_volume %}<small class="err">{{ errors.max_volume }}</small>{% else %}<small>The loudest an app's own sound may play (0-100). Doesn&rsquo;t apply to wall screens; they use their Pop-up sound volume.</small>{% endif %}
             </label>
             <div class="ctl">
                 <input type="number" class="hst-in{% if errors.max_volume %} bad{% endif %}" id="sp-maxvol" name="max_volume"
@@ -203,7 +212,8 @@
                 headers: { 'X-CSRFToken': csrf, 'Content-Type': 'application/x-www-form-urlencoded' },
             });
         }
-        function show(ok, text) { out.className = ok ? 'ok' : 'bad'; out.textContent = text; }
+        var TONES = { ok: 'ok', error: 'bad', neutral: 'neutral' };
+        function show(ok, text, tone) { out.className = TONES[tone] || (ok ? 'ok' : 'bad'); out.textContent = text; }
         function playBlob(blob) {
             if (player) { player.pause(); URL.revokeObjectURL(player.src); }
             player = new Audio(URL.createObjectURL(blob));
@@ -253,7 +263,7 @@
                 return;
             }
             post(form.dataset.testUrl).then(function (r) { return r.json(); })
-                .then(function (d) { show(d.ok, d.message); })
+                .then(function (d) { show(d.ok, d.message, d.tone); })
                 .catch(function () { show(false, "Couldn't run the test."); })
                 .finally(function () { btn.disabled = false; });
         });

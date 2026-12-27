@@ -17,6 +17,12 @@ hasn't had for :data:`GRACE` (or ever) is pruned; until then it's offline. Satel
 not rooms: their ids (and HA entities) become ``aliases`` of the room they
 play in, so a pick saved with one of them plays on that room.
 
+Wall screens (``display:<public_id>``, #597) are made here from the enrolled
+``wallscreens.WallScreen`` rows (:class:`ScreenRow`), never stored as :class:`Speaker`
+rows; their switch is ``ScreenSpeakerSetting``. A screen is online while a page of it
+holds a speaker-eligible socket (:mod:`hub.screen_speakers`). Container apps that can
+make a screen speak through an alert don't get screens (:func:`screens_allowed`).
+
 A speaker the admin switched off (``enabled``) is left out of the listings
 and :func:`plan <hub_settings.speakers.plan>` answers ``unsupported`` for it
 (and for its aliases); refreshes never switch it back on.
@@ -33,6 +39,7 @@ Announcements (:func:`resolve`) refresh in the background and wait at most
 :data:`REQUEST_WAIT` seconds for it: a slow refresh, or one already running,
 leaves them the saved rows.
 """
+import contextvars
 import logging
 import threading
 import time
@@ -50,7 +57,14 @@ UNKNOWN_TTL = 30
 REQUEST_WAIT = 10
 GRACE = timedelta(days=7)
 SONOS_DRIVER, ALEXA_DRIVER, HA_DRIVER = "sonos", "ha_alexa", "ha_media"
-TITLES = {"sonos": "Sonos", "alexa": "Alexa", "ha": "Home Assistant"}
+TITLES = {"sonos": "Sonos", "alexa": "Alexa", "ha": "Home Assistant", "display": "Wall screen"}
+DISPLAY = "display"
+DISPLAY_PREFIX = "display:"
+# Container apps checked not to speak through alerts: they get wall screens even holding the
+# alerts grant, and the broker silences every sound their alerts could make (broker.rpc.alerts_push).
+SCREEN_SPEAKER_APPS = frozenset({"smarthq", "announcements"})
+# The container app calling (an `AppInstall`), set by the broker's speakers ops; None for the hub.
+caller = contextvars.ContextVar("speakers_caller", default=None)
 PLAY_MEDIA, MEDIA_ANNOUNCE = 512, 1048576
 API_CAPS = ("audio", "duck", "text", "volume")
 SPEAKER_CHOICES = "bdh_sdk.speakers.list_speakers"
@@ -320,15 +334,122 @@ def native_settings():
 
 
 def rows():
-    """The speakers offered to apps (the admin's enabled ones)."""
+    """The speakers offered to the caller (the admin's enabled ones, wall screens included when allowed)."""
     from hub_settings.models import Speaker
 
     _safe_refresh()
-    return list(Speaker.objects.filter(enabled=True))
+    out = list(Speaker.objects.filter(enabled=True))
+    if screens_ok():
+        out += [s for s in screen_rows() if s.enabled]
+    return out
+
+
+# --- wall screens (#597) ----------------------------------------------------------------
+
+class ScreenRow:
+    """A wall screen as a speaker: made from its ``WallScreen`` row, never saved (``pk`` is None)."""
+
+    kind = DISPLAY
+    driver = DISPLAY
+    pk = None
+    legacy_id = None
+    address = ""
+    ha_instance = ""
+    ha_entity = ""
+    household = ""
+    caps = {"audio": True, "duck": False, "text": False, "volume": False}
+
+    def __init__(self, public_id, name, enabled=True, online=False, reason="offline", version=""):
+        self.public_id = public_id
+        self.native_id = DISPLAY_PREFIX + public_id
+        self.name = name
+        self.enabled = enabled
+        self.online = online
+        # Why it can't play now (hub.screen_speakers.offline_reason), "" while online.
+        self.reason = "" if online else reason
+        self.version = version
+        self.aliases = []
+
+    def get_kind_display(self):
+        return TITLES[DISPLAY]
+
+    @property
+    def needs_update(self):
+        from hub import screen_speakers
+
+        return self.reason in (screen_speakers.OLD_KIOSK, screen_speakers.OLD_KIOSK_UNKNOWN)
+
+
+def _screen_row(screen, switches):
+    from hub import screen_speakers
+
+    online = screen_speakers.online(screen.public_id)
+    reason = "" if online else screen_speakers.offline_reason(screen.public_id, screen.app_version)
+    return ScreenRow(screen.public_id, screen.name, switches.get(screen.public_id, True), online, reason,
+                     screen.app_version)
+
+
+def screen_rows(public_ids=None):
+    """Every enrolled wall screen (or those in ``public_ids``) as a :class:`ScreenRow`, switched off ones too."""
+    from django.db import DatabaseError
+
+    from hub_settings.models import ScreenSpeakerSetting
+    from wallscreens.models import WallScreen
+
+    try:
+        screens = WallScreen.objects.all()
+        if public_ids is not None:
+            screens = screens.filter(public_id__in=list(public_ids))
+        screens = list(screens)
+        switches = dict(ScreenSpeakerSetting.objects.filter(public_id__in=[s.public_id for s in screens])
+                        .values_list("public_id", "enabled"))
+    except DatabaseError:  # wallscreens not migrated yet
+        log.warning("speakers: couldn't read the wall screens", exc_info=True)
+        return []
+    return [_screen_row(s, switches) for s in screens]
+
+
+def screens_allowed(install, grants=None):
+    """Whether container app ``install`` may be offered wall screens: it can't make a screen speak through an
+    alert (no ``alerts`` grant), or it is on :data:`SCREEN_SPEAKER_APPS`, whose alerts the broker silences.
+    The one rule for the speakers ops, ``alerts.push`` and the Settings → Speech note."""
+    from broker import grants as g
+
+    if install is None:
+        return True
+    if grants is None:
+        grants = install.grants
+    return g.ALERTS not in grants or install.app_id in SCREEN_SPEAKER_APPS
+
+
+def screens_ok():
+    """Whether the current caller (:data:`caller`; None is the hub itself) gets wall screens."""
+    return screens_allowed(caller.get())
+
+
+def apps_without_screens():
+    """The names of the installed apps that pick speakers but don't get wall screens, sorted."""
+    from broker import grants as g
+    from broker.models import AppInstall
+    from broker.names import install_name
+
+    out = []
+    for install in AppInstall.objects.filter(enabled=True):
+        grants = install.grants
+        if g.SPEAKERS in grants and not screens_allowed(install, grants):
+            out.append(install_name(install))
+    return sorted(out, key=str.lower)
+
+
+def name_label(row):
+    """``"Name (Sonos)"``; a wall screen whose name already says "screen" is just its name."""
+    if row.kind == DISPLAY and "screen" in row.name.lower():
+        return row.name
+    return f"{row.name} ({TITLES.get(row.kind, row.kind)})"
 
 
 def label(row):
-    out = f"{row.name} ({TITLES.get(row.kind, row.kind)})"
+    out = name_label(row)
     return out if row.online else out + " - offline"
 
 
@@ -350,8 +471,15 @@ def _lookup(ids):
     from hub_settings.models import Speaker
 
     found = {}
-    query = Q(native_id__in=ids) | Q(legacy_id__in=ids)
-    for i in ids:
+    screen_ids = [i for i in ids if i.startswith(DISPLAY_PREFIX)]
+    if screen_ids:
+        for row in screen_rows([i[len(DISPLAY_PREFIX):] for i in screen_ids]):
+            found[row.native_id] = row
+    ids_left = [i for i in ids if not i.startswith(DISPLAY_PREFIX)]
+    if not ids_left:
+        return {i: found.get(i) for i in ids}
+    query = Q(native_id__in=ids_left) | Q(legacy_id__in=ids_left)
+    for i in ids_left:
         query |= Q(aliases__contains=[i])
     matched = list(Speaker.objects.filter(query).order_by("id"))
     for row in matched:
@@ -402,7 +530,7 @@ def resolve(ids, wait=REQUEST_WAIT):
     end = time.monotonic() + max(0.0, min(wait, REQUEST_WAIT))
     _bounded_refresh(TTL, end - time.monotonic())
     out = _lookup(ids)
-    if any(v is None for v in out.values()):
+    if any(v is None and not i.startswith(DISPLAY_PREFIX) for i, v in out.items()):
         _bounded_refresh(UNKNOWN_TTL, end - time.monotonic())
         out = _lookup(ids)
     return out
@@ -412,6 +540,8 @@ def mark(row, online):
     """Record a live result (the websocket connect is the real online check)."""
     from hub_settings.models import Speaker
 
+    if row.pk is None:  # a wall screen: its socket is its state
+        return
     if row.online != online:
         row.online = online
         Speaker.objects.filter(pk=row.pk).update(online=online)

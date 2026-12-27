@@ -47,7 +47,7 @@ from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
 from channels.layers import get_channel_layer
 
-from . import screens
+from . import screen_speakers, screens
 
 log = logging.getLogger(__name__)
 
@@ -132,6 +132,7 @@ class AlertConsumer(AsyncJsonWebsocketConsumer):
     async def disconnect(self, code):
         conn = screens.channel_screen(self.channel_name)
         screens.gone(self.channel_name)
+        screen_speakers.channel_gone(self.channel_name)
         if conn is not None and conn.device:
             await database_sync_to_async(_wall_seen)(conn.device)
         if self.channel_layer is not None:
@@ -157,6 +158,12 @@ class AlertConsumer(AsyncJsonWebsocketConsumer):
         if isinstance(content, dict) and content.get("type") == "sync":
             await self._resync(content.get("ids"))
             return
+        if isinstance(content, dict) and content.get("type") == "speaker":
+            await self._speaker(content)
+            return
+        if isinstance(content, dict) and content.get("type") == "spoke":
+            await screen_speakers.reply(self.channel_name, content.get("id"), content.get("result"))
+            return
         if not isinstance(content, dict) or content.get("type") != "hello":
             return
         key = getattr(self.scope.get("session"), "session_key", None)
@@ -175,6 +182,34 @@ class AlertConsumer(AsyncJsonWebsocketConsumer):
         grant = event.get("grant")
         if isinstance(grant, str):
             await self.send_json({"type": "wall_signin", "grant": grant})
+
+    def _header(self, name):
+        for key, value in self.scope.get("headers") or ():
+            if key == name:
+                return value.decode("latin-1")
+        return ""
+
+    async def _speaker(self, content):
+        """The page's speaker ticket (hub.screen_speakers): this socket plays its screen's announcements
+        only if the ticket holds. A page that can't play audio (no ``audio``) never claims one."""
+        value = content.get("ticket")
+        if content.get("audio") != 1 or not isinstance(value, str):
+            screen_speakers.unmark(self.channel_name)
+            await self.send_json({"type": "speaker", "ok": False})
+            return
+        device = await screen_speakers.claim(self.channel_name, self._session_key(), value,
+                                             self._header(b"origin"), self._header(b"host"))
+        log.info("screen speaker: socket %s for %s", "eligible" if device else "refused",
+                 device[:8] if device else "-")
+        await self.send_json({"type": "speaker", "ok": device is not None})
+
+    async def hub_speak(self, event):
+        """Play an announcement (screen_speakers.screen_speak, already checked for this socket)."""
+        if isinstance(event.get("speak"), dict):
+            await self.send_json({**event["speak"], "type": "speak"})
+
+    async def hub_speak_cancel(self, event):
+        await self.send_json({"type": "speak_cancel", "id": str(event.get("id") or "")})
 
     async def hub_wall_signout(self, event):
         await self.send_json({"type": "wall_signout", "why": str(event.get("why") or "")})

@@ -95,14 +95,28 @@ def night_now():
 # --- clips ---------------------------------------------------------------------------
 
 class Clip:
-    """One stored clip: the key it's served under, its extension and length."""
+    """One stored clip: the key it's served under, its extension and length, and where the speech starts in
+    it (``speech_from`` seconds; None for a chime-only clip). Wall screens ack once the speech has started."""
 
-    def __init__(self, key, ext, seconds):
-        self.key, self.ext, self.seconds = key, ext, seconds
+    def __init__(self, key, ext, seconds, speech_from=0.0):
+        self.key, self.ext, self.seconds, self.speech_from = key, ext, seconds, speech_from
+
+    def path(self):
+        ttl = max(clips.TTL, int(self.seconds) + 300)
+        return clips.path(self.key, self.ext, ttl=ttl)
 
     def url(self, base):
-        ttl = max(clips.TTL, int(self.seconds) + 300)
-        return base + clips.path(self.key, self.ext, ttl=ttl)
+        return base + self.path()
+
+
+def speech_offset(clip_list):
+    """Seconds from the start of the first clip to the speech (the chime, plus :data:`GAP` between clips)."""
+    offset = 0.0
+    for clip in clip_list:
+        if clip.speech_from is not None:
+            return offset + clip.speech_from
+        offset += clip.seconds + GAP
+    return offset
 
 
 def _store(key, kind, data, ext, text=""):
@@ -154,12 +168,13 @@ def announce_clips(message, chime, speech_audio):
     if joined is not None:
         key = _sha("announce", chime, speech_sha)
         _store(key, SpeechClip.ANNOUNCE, joined.frames, audio.MP3, message)
-        return [Clip(key, audio.MP3, joined.duration)]
+        # The frames are back to back: the speech starts right where the chime ends (no GAP).
+        return [Clip(key, audio.MP3, joined.duration, speech_from=chime_mp3.duration)]
     log.info("speakers: speech isn't %d Hz mono MP3, playing the chime separately", chime_mp3.rate)
     chime_key, speech_key = _sha("chime", chime), _sha("speech", speech_sha)
     _store(chime_key, SpeechClip.ANNOUNCE, chime_mp3.frames, audio.MP3, f"chime {chime}")
     _store(speech_key, SpeechClip.ANNOUNCE, speech_audio, kind, message)
-    return [Clip(chime_key, audio.MP3, chime_mp3.duration), Clip(speech_key, kind, speech_seconds)]
+    return [Clip(chime_key, audio.MP3, chime_mp3.duration, speech_from=None), Clip(speech_key, kind, speech_seconds)]
 
 
 def screen_audio(message, chime, speech_audio, content_type):
@@ -195,22 +210,50 @@ def prune_custom(max_age=CUSTOM_TTL, keep=None):
 # --- routing ---------------------------------------------------------------------------
 
 class Job:
-    """What to do for one speaker: ``route`` is sonos, ha_media or alexa."""
+    """What to do for one speaker: ``route`` is one of :data:`ROUTES`."""
 
     def __init__(self, ident, row, route):
         self.id, self.row, self.route = ident, row, route
         self.path = route
+        self.reason = ""
 
 
-def plan(resolved, text):
-    """``(jobs, statuses)``: a job per playable id, a final status for the rest."""
+# Every route plan() can emit; deliver() sends each of them and fails anything else.
+ROUTES = ("sonos", "ha_media", "alexa", "display")
+
+
+def _display_status(row):
+    """A wall screen's status before anything is sent, or None when it may play (quiet and volume are read
+    fresh here and again right before sending, hub.screen_speakers)."""
+    from hub import screen_speakers as ss
+
     sdk = _sdk()
+    if not inventory.screens_ok():
+        return sdk.UNSUPPORTED, ss.APP_SPEAKS_ALERTS
+    if not row.online:
+        return sdk.OFFLINE, row.reason or ss.OFFLINE
+    if ss.quiet_now():
+        return sdk.QUIET, ss.QUIET
+    if ss.volume() <= 0:
+        return sdk.UNSUPPORTED, ss.VOLUME_0
+    return None
+
+
+def plan(resolved, text, reasons=None):
+    """``(jobs, statuses)``: a job per playable id, a final status for the rest (and its reason in
+    ``reasons``, when given)."""
+    from hub import screen_speakers as ss
+
+    sdk = _sdk()
+    reasons = {} if reasons is None else reasons
     jobs, statuses = [], {}
     for ident, row in resolved.items():
         if row is None:
             statuses[ident] = sdk.FAILED
+            reasons[ident] = "unknown_speaker"
         elif not row.enabled:  # switched off on Settings → Speech
             statuses[ident] = sdk.UNSUPPORTED
+            reasons[ident] = ss.SWITCHED_OFF
         elif row.kind == "sonos":
             if row.caps.get("audio_clip") and row.address:
                 jobs.append(Job(ident, row, "sonos"))
@@ -230,11 +273,21 @@ def plan(resolved, text):
                 statuses[ident] = sdk.OFFLINE
             else:
                 jobs.append(Job(ident, row, "alexa"))
-        else:
+        elif row.kind == "ha":
             if not row.online:
                 statuses[ident] = sdk.OFFLINE
             else:
                 jobs.append(Job(ident, row, "ha_media"))
+        elif row.kind == inventory.DISPLAY:
+            found = _display_status(row)
+            if found is None:
+                jobs.append(Job(ident, row, "display"))
+            else:
+                statuses[ident], reasons[ident] = found
+        else:  # a kind nobody taught this layer to play: never guess a sender
+            log.warning("speakers: %s is a %r, which can't be played", ident, row.kind)
+            statuses[ident] = sdk.FAILED
+            reasons[ident] = ss.UNKNOWN_KIND
     return jobs, statuses
 
 
@@ -250,9 +303,17 @@ def _ha_host(instance):
 
 
 def urls_for(jobs, clip_list):
-    """Each audio job's clip URLs, built toward the speaker (or its HA host)."""
+    """Each audio job's clip URLs, built toward the speaker (or its HA host). A wall screen gets the signed
+    same-origin paths and where the speech starts (``job.parts``) and how long to wait for it (``job.wait``)."""
+    from hub import screen_speakers
+
     bases = {}
     for job in jobs:
+        if job.route == "display":
+            job.urls = []
+            job.parts = [{"clip": c.path(), "speech_from": c.speech_from} for c in clip_list]
+            job.wait = screen_speakers.ack_wait(speech_offset(clip_list))
+            continue
         if job.route == "alexa" or not clip_list:
             job.urls = []
             continue
@@ -391,23 +452,60 @@ async def _media(job, volume, quiet=None):
         return sdk.FAILED
 
 
+async def _display(job):
+    """A wall screen: played on the web loop, where its socket lives (hub.screen_speakers)."""
+    from hub import screen_speakers
+
+    sdk = _sdk()
+    future = screen_speakers.start(job.row.public_id, job.parts, job.wait)
+    if future is None:
+        job.reason = screen_speakers.OFFLINE
+        return sdk.OFFLINE
+    try:
+        status, job.reason = await asyncio.wrap_future(future)
+    except asyncio.CancelledError:
+        future.cancel()  # cancels the web loop's task, which sends speak_cancel
+        raise
+    except Exception as exc:  # noqa: BLE001
+        log.warning("speakers: %s failed: %s", job.row.name, exc)
+        job.reason = screen_speakers.ERROR
+        return sdk.FAILED
+    return {"played": sdk.PLAYED, "quiet": sdk.QUIET, "offline": sdk.OFFLINE,
+            "unsupported": sdk.UNSUPPORTED}.get(status, sdk.FAILED)
+
+
+async def _unknown_route(job):
+    log.warning("speakers: no sender for route %r (%s)", job.route, job.id)
+    job.reason = "unknown_route"
+    return _sdk().FAILED
+
+
 async def deliver(jobs, message, volume, seconds, quiet=None):
     """Send every job in parallel (the turn is already ours, see :func:`_turn`); ``{id: status}``. ``quiet()``
     (an announce that respects quiet hours) is asked right before every playback attempt, fallbacks included:
-    a speaker reached after quiet hours begin is ``QUIET``; one that already played stays ``PLAYED``."""
+    a speaker reached after quiet hours begin is ``QUIET``; one that already played stays ``PLAYED``.
+    Wall screens never take ``quiet()``: theirs is their Dark overnight window, read on the web loop. A job
+    marked ``skip`` (a status decided at our turn) isn't sent."""
     sdk = _sdk()
     played = False
     try:
+        results = {j.id: j.skip for j in jobs if getattr(j, "skip", None)}
+        live = [j for j in jobs if j.id not in results]
         tasks, ids = [], []
-        alexa = [j for j in jobs if j.route == "alexa"]
-        for job in jobs:
+        alexa = [j for j in live if j.route == "alexa"]
+        for job in live:
             if job.route == "sonos":
                 tasks.append(_sonos_play(job, volume, quiet))
-                ids.append(job.id)
             elif job.route == "ha_media":
                 tasks.append(_media(job, volume, quiet))
-                ids.append(job.id)
-        results = dict(zip(ids, await asyncio.gather(*tasks))) if tasks else {}
+            elif job.route == "display":
+                tasks.append(_display(job))
+            elif job.route != "alexa":
+                tasks.append(_unknown_route(job))
+            else:
+                continue
+            ids.append(job.id)
+        results.update(dict(zip(ids, await asyncio.gather(*tasks))) if tasks else {})
         if alexa:
             results.update(await _alexa(alexa, message, quiet))
         played = any(results.get(j.id) == sdk.PLAYED and j.route != "alexa" for j in jobs)
@@ -456,25 +554,48 @@ def _send(jobs, message, volume, seconds, deadline, prepare=None, quiet=None):
     return _run(coro, deadline)
 
 
-class _Quiet(Exception):
-    """Quiet hours began while the announcement waited for its turn."""
+def _quiet_at_turn(jobs, hub_quiet=False):
+    """On our turn, just before anything plays: mark the jobs that must now stay quiet (``job.skip``). Wall
+    screens follow only their Dark overnight window; the others ``hub_quiet`` (respect_quiet_hours)."""
+    from hub import screen_speakers
 
-
-def _finish(what, ids, statuses, jobs, detail, quiet_ok=False):
-    """``quiet_ok`` (an announce that respects quiet hours): skipped speakers aren't failures, and a call
-    whose every speaker was skipped answers ``"quiet"``."""
     sdk = _sdk()
+    screens_quiet = None
+    for job in jobs:
+        if job.route == "display":
+            if screens_quiet is None:
+                screens_quiet = screen_speakers.quiet_now()
+            quiet = screens_quiet
+        else:
+            quiet = hub_quiet
+        if quiet:
+            job.skip, job.reason = sdk.QUIET, screen_speakers.QUIET
+
+
+def _finish(what, ids, statuses, jobs, detail, quiet_ok=False, reasons=None):
+    """The call's answer. A quiet speaker is never a failure; a call whose every speaker stayed quiet answers
+    ``"quiet"`` when it asked to respect quiet hours (``quiet_ok``), else ``[]``. ``AnnounceError`` only when
+    every speaker failed. ``reasons`` (``{id: reason}``) goes in the log line next to the status."""
+    sdk = _sdk()
+    reasons = {} if reasons is None else reasons
+    for job in jobs:
+        if job.reason:
+            reasons.setdefault(job.id, job.reason)
     paths = {j.id: j.path for j in jobs}
     for job in jobs:
         if hasattr(job, "online") and job.row.pk:
             inventory.mark(job.row, job.online)
-    log.info("speakers: %s: %s", what, ", ".join(
-        f"{i}={paths.get(i, '-')}:{statuses.get(i)}" for i in ids) or "no speakers")
+
+    def entry(i):
+        reason = reasons.get(i)
+        return f"{i}={paths.get(i, '-')}:{statuses.get(i)}" + (f"({reason})" if reason else "")
+
+    log.info("speakers: %s: %s", what, ", ".join(entry(i) for i in ids) or "no speakers")
     if detail:
         return {i: statuses[i] for i in ids}
-    if quiet_ok and all(statuses[i] == sdk.QUIET for i in ids):
-        return sdk.QUIET
-    failed = [i for i in ids if statuses[i] not in (sdk.PLAYED, sdk.QUIET if quiet_ok else sdk.PLAYED)]
+    if all(statuses[i] == sdk.QUIET for i in ids):
+        return sdk.QUIET if quiet_ok else []
+    failed = [i for i in ids if statuses[i] not in (sdk.PLAYED, sdk.QUIET)]
     if failed and len(failed) == len(ids):
         raise sdk.AnnounceError("announcement failed on every speaker")
     return failed
@@ -516,15 +637,18 @@ class HubSpeakers:
         return sdk.ha_tts_audio(message, tts_engine or sdk.DEFAULT_TTS, voice)
 
     def announce(self, message, speakers, volume=None, chime=None, tts_engine=None, voice=None, detail=False,
-                 respect_quiet_hours=False):
+                 respect_quiet_hours=False, reasons=None):
         """``respect_quiet_hours`` skips the speakers (``quiet``) while the hub is in its quiet hours,
-        checked before the speech is made and again once it is our turn to play (SDK 0.68+)."""
+        checked before the speech is made and again once it is our turn to play (SDK 0.68+). Wall screens
+        stay quiet in their Dark overnight window whatever the caller asked, and only then. ``reasons`` (a
+        dict, hub callers only) gets why each id that didn't play didn't."""
         from bdh_sdk.alerts import CHIMES, SILENT
         from hub import quiet_hours
         from hub.quiet_hours import quiet_now
 
         deadline = time.monotonic() + CALL_TIMEOUT
         sdk = _sdk()
+        reasons = {} if reasons is None else reasons
         # The one message limit (SDK MAX_TTS_TEXT, 200), before anything plays anywhere.
         message = sdk.check_message(message)
         if chime not in (None, SILENT) and chime not in CHIMES:
@@ -532,10 +656,11 @@ class HubSpeakers:
         volume = _volume(volume)
         ids = _ids(speakers)
         message = " ".join(message.split())
-        jobs, statuses = plan(inventory.resolve(ids, wait=_remaining(deadline) - SEND_MARGIN), message)
-        if respect_quiet_hours and jobs and quiet_now():
-            statuses.update({j.id: sdk.QUIET for j in jobs})
-            jobs = []
+        jobs, statuses = plan(inventory.resolve(ids, wait=_remaining(deadline) - SEND_MARGIN), message, reasons)
+        if respect_quiet_hours and any(j.route != "display" for j in jobs) and quiet_now():
+            for job in [j for j in jobs if j.route != "display"]:
+                statuses[job.id], reasons[job.id] = sdk.QUIET, "quiet"
+            jobs = [j for j in jobs if j.route == "display"]
         clip_list, seconds = [], 0.0
         if any(j.route != "alexa" for j in jobs):
             try:
@@ -545,27 +670,23 @@ class HubSpeakers:
             except Exception as exc:  # noqa: BLE001 - no engine, HA down or unreadable audio
                 log.warning("speakers: couldn't make the speech: %s", exc)
                 for job in [j for j in jobs if j.route != "alexa"]:
-                    statuses[job.id] = sdk.FAILED
+                    statuses[job.id], reasons[job.id] = sdk.FAILED, "speech"
                 jobs = [j for j in jobs if j.route == "alexa"]
         urls_for(jobs, clip_list)
         if jobs:
-            def still_allowed():  # on our turn, just before anything plays
-                if respect_quiet_hours and quiet_now():
-                    raise _Quiet
-
-            try:
-                statuses.update(_send(jobs, message, volume, seconds, deadline, still_allowed,
-                                      quiet_hours.checker() if respect_quiet_hours else None))
-            except _Quiet:
-                statuses.update({j.id: sdk.QUIET for j in jobs})
+            statuses.update(_send(jobs, message, volume, seconds, deadline,
+                                  lambda: _quiet_at_turn(jobs, respect_quiet_hours and quiet_now()),
+                                  quiet_hours.checker() if respect_quiet_hours else None))
         return _finish(f"announce {message[:40]!r} chime={chime or '-'}", ids, statuses, jobs, detail,
-                       quiet_ok=respect_quiet_hours)
+                       quiet_ok=respect_quiet_hours, reasons=reasons)
 
-    def play(self, data, speakers, volume=None, night=False, detail=False):
+    def play(self, data, speakers, volume=None, night=False, detail=False, reasons=None):
+        """``night=True`` plays in the hub's night too; wall screens stay quiet in it regardless."""
         from hub_settings.models import SpeechClip
 
         deadline = time.monotonic() + CALL_TIMEOUT
         sdk = _sdk()
+        reasons = {} if reasons is None else reasons
         if not isinstance(data, (bytes, bytearray)) or not data:
             raise ValueError("audio is required")
         if len(data) > sdk.MAX_PLAY_BYTES:
@@ -583,20 +704,23 @@ class HubSpeakers:
         if volume is not None:
             volume = min(volume, max_volume())
         ids = _ids(speakers)
-        if not night and night_now():
+        resolved = inventory.resolve(ids, wait=_remaining(deadline) - SEND_MARGIN)
+        # The night refusal is for the other speakers: a wall screen is just quiet in its night (plan()).
+        if not night and any(r is None or r.kind != inventory.DISPLAY for r in resolved.values()) and night_now():
             from hub import navpath
 
             raise sdk.AnnounceError(f"it's night on the hub ({navpath.settings('Display')}); pass night=True to play "
                                     "anyway")
-        jobs, statuses = plan(inventory.resolve(ids, wait=_remaining(deadline) - SEND_MARGIN), None)
+        jobs, statuses = plan(resolved, None, reasons)
         if jobs:
             data = bytes(data)
             key = _sha("custom", hashlib.sha256(data).hexdigest())
             urls_for(jobs, [Clip(key, kind, seconds)])
 
             def prepare():  # stored only once it's about to play
+                _quiet_at_turn(jobs)
                 _store(key, SpeechClip.CUSTOM, data, kind)
                 prune_custom()
 
             statuses.update(_send(jobs, None, volume, seconds, deadline, prepare))
-        return _finish(f"play {seconds:.1f}s clip", ids, statuses, jobs, detail)
+        return _finish(f"play {seconds:.1f}s clip", ids, statuses, jobs, detail, reasons=reasons)

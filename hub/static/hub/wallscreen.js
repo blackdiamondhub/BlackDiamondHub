@@ -61,6 +61,9 @@
             api.enrolled(m.r);
         } else if (m.t === 'checkedIn') {
             api.checkedIn(true);
+        } else if (m.t === 'speaker') {
+            // The hub's speaker ticket for this page's session (speaker.js).
+            if (window.BDHSpeaker) window.BDHSpeaker.ticket(m.ticket);
         }
     }
 

@@ -245,17 +245,21 @@ class SpeechPageTests(SpeechCase):
         self.assertIn("Google", resp.json()["message"])
 
     def test_speaker_test(self):
-        with mock.patch("bdh_sdk.speakers.announce", return_value=[]) as announce:
+        from . import speakers as hub_speakers
+
+        played = mock.Mock(side_effect=lambda text, ids, **kw: {i: "played" for i in ids})
+        with mock.patch.object(hub_speakers.HubSpeakers, "announce", played) as announce:
             resp = self.client.post(reverse("hub_settings_speech_test"),
                                     {"text": "Testing", "speaker": "media_player.kitchen"})
             self.assertTrue(resp.json()["ok"])
-            announce.assert_called_once_with("Testing", ["media_player.kitchen"])
+            self.assertEqual(announce.call_args.args, ("Testing", ["media_player.kitchen"]))
+            self.assertTrue(announce.call_args.kwargs["detail"])
             resp = self.client.post(reverse("hub_settings_speech_test"), {"speaker": "media_player.elsewhere"})
             self.assertEqual(resp.status_code, 400)
             announce.assert_called_once()
             Speaker.objects.create(native_id="sonos:RINCON_X", kind=Speaker.SONOS, name="Deck")
             resp = self.client.post(reverse("hub_settings_speech_test"), {"text": "Hi", "speaker": "sonos:RINCON_X"})
-            self.assertTrue(resp.json()["ok"])
+            self.assertEqual(resp.json(), {"ok": True, "tone": "ok", "message": "Played on Deck (Sonos)."})
             self.assertEqual(announce.call_args.args, ("Hi", ["sonos:RINCON_X"]))
 
     def test_speakers_section(self):
@@ -295,3 +299,127 @@ class SpeechPageTests(SpeechCase):
         self.assertEqual(self.client.post(url, {"id": "alexa:1:media_player.rivian", "enabled": "1"}).status_code,
                          302)
         self.assertFalse(Speaker.objects.get(name="Rivian").enabled)
+
+class ScreenSpeakerPageTests(SpeechPageTests):
+    """Wall screens on Settings → Speech (#597): the table row, the switch, the card note and the Test texts."""
+
+    def setUp(self):
+        super().setUp()
+        from hub import screen_speakers, screens
+        from wallscreens.tests.rig import Wall
+
+        screens.reset()
+        screen_speakers.reset()
+        self.addCleanup(screens.reset)
+        self.addCleanup(screen_speakers.reset)
+        self.great = Wall("Great room")
+        self.lobby = Wall("Lobby Screen")
+        self.lobby.check_in()  # its kiosk says 1.18
+        self.lobby.connect()
+        screen_speakers.mark("chan.great", self.great.id, "k")
+        self.gid = "display:" + self.great.id
+
+    def test_table_rows_and_status(self):
+        page = self.client.get(self.url)
+        rows = {r["row"].name: r for r in page.context["speaker_rows"]}
+        self.assertEqual((rows["Great room"]["status"], rows["Great room"]["can"]), ("online", "Plays audio"))
+        self.assertEqual(rows["Lobby Screen"]["status"], "update")
+        html = page.content.decode()
+        self.assertIn('<span class="dot upd" aria-hidden="true"></span>Needs update', html)
+        self.assertIn("Wall screen", html)
+        self.assertNotIn("Apps may use either id", html)
+        self.assertIn("Doesn&rsquo;t apply to wall screens; they use their Pop-up sound volume.", html)
+        self.assertIn("own speaker at its Pop-up sound volume (", html)
+        self.assertNotIn("Pop-up chime", html)
+
+    def test_display_card_heading_matches_the_speech_texts(self):
+        # Speech says "Pop-up sound volume"; the Display card it points at must be called that.
+        html = self.client.get(reverse("display_settings")).content.decode()
+        self.assertIn("<h3>Pop-up sound</h3>", html)
+        self.assertIn("Also sets how loud announcements play on this screen. 0 turns them off.", html)
+        self.assertNotIn("Pop-up chime", html)
+        # The setting's own label (validation errors, settings lists) says the same.
+        from display.options import SETTINGS
+
+        self.assertEqual({s.key: s.label for s in SETTINGS}["chime_volume"], "Pop-up sound volume")
+
+    def test_switch(self):
+        from .models import ScreenSpeakerSetting
+
+        url = reverse("hub_settings_speaker_enabled")
+        self.assertEqual(self.client.post(url, {"id": self.gid, "enabled": "0"}).json(), {"ok": True, "enabled": False})
+        self.assertFalse(ScreenSpeakerSetting.objects.get(public_id=self.great.id).enabled)
+        from .speakers import inventory
+        self.assertNotIn(self.gid, dict(inventory.pairs()))
+        self.assertEqual(self.client.post(url, {"id": "display:nope", "enabled": "0"}).status_code, 404)
+        self.client.post(url, {"id": self.gid, "enabled": "1"})
+        self.assertTrue(ScreenSpeakerSetting.objects.get(public_id=self.great.id).enabled)
+
+    def test_card_names_the_apps_that_dont_get_screens(self):
+        from broker.tests.base import make_install, manifest
+
+        from .speech_views import apps_sentence
+
+        self.assertEqual(apps_sentence(), "")
+        self.assertNotIn("Apps that already speak", self.client.get(self.url).content.decode())
+        make_install("timers", requested=["alerts", "speakers"], manifest=manifest(id="timers", name="Timers", tiles=[]))
+        self.assertEqual(apps_sentence(), "Apps that already speak through pop-ups on the screen, such as Timers, "
+                                          "don't list wall screens.")
+        make_install("shuttle", requested=["alerts", "speakers"], manifest=manifest(id="shuttle", name="Shuttle", tiles=[]))
+        # Allowlisted (their alerts are silenced) or without alerts: they do list screens.
+        make_install("announcements", requested=["alerts", "speakers"],
+                     manifest=manifest(id="announcements", name="Announcements", tiles=[]))
+        make_install("radio", requested=["speakers"], manifest=manifest(id="radio", name="Radio", tiles=[]))
+        text = apps_sentence()
+        self.assertEqual(text, "Apps that already speak through pop-ups on the screen, such as Shuttle and Timers, "
+                               "don't list wall screens.")
+        self.assertIn(text, self.client.get(self.url).content.decode().replace("&#x27;", "'"))
+
+    def test_test_texts(self):
+        from hub import screen_speakers as ss
+
+        from . import speakers as hub_speakers
+
+        from hub import navpath
+
+        cases = [
+            ("played", "", "ok", "Played on Great room (Wall screen)."),
+            ("offline", "offline", "error",
+             "Great room (Wall screen) is offline. Check that the screen is on and showing the hub."),
+            ("offline", "old_kiosk", "neutral",
+             "Great room (Wall screen) can't play announcements until its BDH Display app is updated "
+             "(it has 1.18; needs 1.24 or later)."),
+            ("offline", "old_kiosk_unknown", "neutral", "Great room (Wall screen) needs BDH Display 1.24 or later."),
+            ("quiet", "quiet", "neutral",
+             f"Not played: Great room (Wall screen) stays quiet overnight ({navpath.settings('Display', 'Dark overnight')})."),
+            ("unsupported", "volume_0", "neutral",
+             f"Not played: Great room (Wall screen) has Pop-up sound volume at 0 ({navpath.settings('Display')})."),
+            ("unsupported", "switched_off", "neutral", "Not played: Great room (Wall screen) is switched off for announcements."),
+            ("failed", "busy", "neutral", "Not played: Great room (Wall screen) was busy with the doorbell or the "
+                                          "voice assistant. Try again in a moment."),
+        ] + [("failed", r, "error", "Sent, but Great room (Wall screen) didn't confirm it played.")
+             for r in ("timeout", "error", "gone", "busy_hub", "something_new")]
+        # The version an old_kiosk text names is the screen's last check-in.
+        self.great.screen.__class__.objects.filter(pk=self.great.screen.pk).update(app_version="1.18")
+        for status, reason, tone, text in cases:
+            def fake(_self, message, ids, detail=False, reasons=None, **kw):
+                if reason:
+                    reasons[ids[0]] = reason
+                return {ids[0]: status}
+
+            with self.subTest(reason=reason or status), mock.patch.object(hub_speakers.HubSpeakers, "announce", fake):
+                got = self.client.post(reverse("hub_settings_speech_test"), {"text": "Hi", "speaker": self.gid}).json()
+                self.assertEqual((got["tone"], got["message"]), (tone, text))
+                self.assertEqual(got["ok"], status == "played")
+                self.assertNotIn(" - offline", got["message"])
+        self.assertEqual(ss.OLD_KIOSK, "old_kiosk")
+        # Offline: the label in the text never carries the picker's " - offline".
+        ss.unmark("chan.great")
+
+        def offline(_self, message, ids, detail=False, reasons=None, **kw):
+            reasons[ids[0]] = "offline"
+            return {ids[0]: "offline"}
+
+        with mock.patch.object(hub_speakers.HubSpeakers, "announce", offline):
+            got = self.client.post(reverse("hub_settings_speech_test"), {"text": "Hi", "speaker": self.gid}).json()
+        self.assertEqual(got["message"], "Great room (Wall screen) is offline. Check that the screen is on and showing the hub.")

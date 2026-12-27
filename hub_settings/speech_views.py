@@ -11,6 +11,8 @@ from django.http import HttpResponse, JsonResponse
 from django.views.decorators.debug import sensitive_post_parameters, sensitive_variables
 from django.views.decorators.http import require_POST
 
+from hub import navpath
+
 from . import speakers as hub_speakers
 from . import speech, vault
 from .models import AppSetting, Speaker, SpeechClip
@@ -39,9 +41,34 @@ def _speakers():
         return []
 
 
+# What each kind of speaker does with an announcement, in the Speakers table.
+CAN = {Speaker.SONOS: "Plays audio, lowers music", Speaker.ALEXA: "Speaks the message", Speaker.HA: "Plays audio",
+       inventory.DISPLAY: "Plays audio"}
+APPS_SENTENCE = "Apps that already speak through pop-ups on the screen, such as {}, don't list wall screens."
+
+
+def _status(row):
+    if row.online:
+        return "online"
+    return "update" if getattr(row, "needs_update", False) else "offline"
+
+
 def _speaker_rows():
-    return [{"row": r, "caps": [k for k in inventory.API_CAPS if r.caps.get(k)], "label": inventory.label(r)}
-            for r in Speaker.objects.order_by("name", "native_id")]
+    rows = list(Speaker.objects.order_by("name", "native_id")) + inventory.screen_rows()
+    rows.sort(key=lambda r: (r.name.lower(), r.native_id))
+    return [{"row": r, "can": CAN.get(r.kind, "-"), "label": inventory.label(r), "status": _status(r)}
+            for r in rows]
+
+
+def _join(names):
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def apps_sentence():
+    """The Speakers card's sentence naming the apps not offered wall screens (``inventory.screens_allowed``),
+    or "" when no installed app is left out."""
+    names = inventory.apps_without_screens()
+    return APPS_SENTENCE.format(_join(names)) if names else ""
 
 
 def _page(request, errors=None, posted=None, status=200, message=""):
@@ -57,7 +84,8 @@ def _page(request, errors=None, posted=None, status=200, message=""):
         engines=list(speech.ENGINES.items()), engine=posted.get("engine", cfg["engine"]),
         region=posted.get("region", cfg["region"]), voice=voice, voices=voices, voice_saved=bool(cfg["voice"]),
         key_set=key_set, vault_ok=vault.available(), speakers=_speakers(), sample=SAMPLE,
-        speaker_rows=_speaker_rows(), max_volume=posted.get("max_volume", hub_speakers.max_volume()),
+        speaker_rows=_speaker_rows(), apps_sentence=apps_sentence(),
+        max_volume=posted.get("max_volume", hub_speakers.max_volume()),
         lan_base=posted.get("lan_base", hub_speakers.lan_base_override()),
         refreshed=request.GET.get("refreshed") == "1",
         clip_count=SpeechClip.objects.count(), errors=errors or {}, has_errors=bool(errors) or bool(message),
@@ -199,33 +227,89 @@ def speech_voice_preview(request):
 @staff_page
 @require_POST
 def speaker_enabled(request):
-    """The "Offer for announcements" switch of one speaker (``id``, ``enabled`` 1/0)."""
+    """The "Offer for announcements" switch of one speaker (``id``, ``enabled`` 1/0); a wall screen's
+    (``display:<public_id>``) is kept in ``ScreenSpeakerSetting``."""
+    from wallscreens.models import WallScreen
+
+    from .models import ScreenSpeakerSetting
+
     enabled = request.POST.get("enabled")
     if enabled not in ("0", "1"):
         return JsonResponse({"ok": False, "message": "Say on or off."}, status=400)
-    updated = Speaker.objects.filter(native_id=request.POST.get("id", "")).update(enabled=enabled == "1")
+    ident = request.POST.get("id", "")
+    if ident.startswith(inventory.DISPLAY_PREFIX):
+        public_id = ident[len(inventory.DISPLAY_PREFIX):]
+        updated = WallScreen.objects.filter(public_id=public_id).exists()
+        if updated:
+            ScreenSpeakerSetting.objects.update_or_create(public_id=public_id, defaults={"enabled": enabled == "1"})
+    else:
+        updated = Speaker.objects.filter(native_id=ident).update(enabled=enabled == "1")
     if not updated:
         return JsonResponse({"ok": False, "message": "No such speaker; refresh the page."}, status=404)
     return JsonResponse({"ok": True, "enabled": enabled == "1"})
 
 
+# Settings → Speech Test: what each result says, and its colour (ok, neutral or error). {label} is the
+# speaker's bare label (never with " - offline").
+PLAYED_TEXT = ("Played on {label}.", "ok")
+UNCONFIRMED = ("Sent, but {label} didn't confirm it played.", "error")
+SCREEN_TEXTS = {
+    "offline": ("{label} is offline. Check that the screen is on and showing the hub.", "error"),
+    "old_kiosk": ("{label} can't play announcements until its BDH Display app is updated "
+                  "(it has {version}; needs 1.24 or later).", "neutral"),
+    "old_kiosk_unknown": ("{label} needs BDH Display 1.24 or later.", "neutral"),
+    "quiet": (f"Not played: {{label}} stays quiet overnight ({navpath.settings('Display', 'Dark overnight')}).",
+              "neutral"),
+    "volume_0": (f"Not played: {{label}} has Pop-up sound volume at 0 ({navpath.settings('Display')}).", "neutral"),
+    "switched_off": ("Not played: {label} is switched off for announcements.", "neutral"),
+    "busy": ("Not played: {label} was busy with the doorbell or the voice assistant. Try again in a moment.",
+             "neutral"),
+}
+OTHER_TEXTS = {
+    "offline": ("{label} is offline.", "error"),
+    "unsupported": ("Not played: {label} can't play this.", "neutral"),
+    "switched_off": ("Not played: {label} is switched off for announcements.", "neutral"),
+    "quiet": ("Not played: {label} is in quiet hours.", "neutral"),
+    "failed": ("{label} didn't play it.", "error"),
+}
+
+
+def test_result(row, status, reason):
+    """``(message, tone)`` for one speaker's Test result."""
+    label = inventory.name_label(row) if row is not None else "That speaker"
+    if status == "played":
+        text, tone = PLAYED_TEXT
+    elif row is not None and row.kind == inventory.DISPLAY:
+        if status == "quiet":
+            reason = "quiet"
+        elif status == "offline" and reason not in ("old_kiosk", "old_kiosk_unknown"):
+            reason = "offline"
+        text, tone = SCREEN_TEXTS.get(reason, UNCONFIRMED)
+    else:
+        text, tone = OTHER_TEXTS.get(reason) or OTHER_TEXTS.get(status) or OTHER_TEXTS["failed"]
+    return text.format(label=label, version=getattr(row, "version", "") or "an older version"), tone
+
+
 @staff_page
 @require_POST
 def speech_test(request):
-    """Speak ``text`` on one speaker with the saved settings."""
+    """Speak ``text`` on one speaker with the saved settings, and say what happened there."""
     from bdh_sdk import speakers
 
     speaker = request.POST.get("speaker", "")[:TEST_SPEAKER_LIMIT]
-    known = {eid for eid, _label in _speakers()} | set(Speaker.objects.values_list("native_id", flat=True))
+    known = ({eid for eid, _label in _speakers()} | set(Speaker.objects.values_list("native_id", flat=True))
+             | {r.native_id for r in inventory.screen_rows()})
     if speaker not in known:
-        return JsonResponse({"ok": False, "message": "Pick a speaker."}, status=400)
+        return JsonResponse({"ok": False, "tone": "error", "message": "Pick a speaker."}, status=400)
+    reasons = {}
     try:
         text = _text(request)
-        failed = speakers.announce(text, [speaker])
+        statuses = hub_speakers.HubSpeakers().announce(text, [speaker], detail=True, reasons=reasons)
     except ValueError as exc:
-        return JsonResponse({"ok": False, "message": str(exc)}, status=400)
+        return JsonResponse({"ok": False, "tone": "error", "message": str(exc)}, status=400)
     except speakers.AnnounceError as exc:
-        return JsonResponse({"ok": False, "message": f"Couldn't play it: {exc}"}, status=502)
-    if failed:
-        return JsonResponse({"ok": False, "message": "That speaker didn't play it."}, status=502)
-    return JsonResponse({"ok": True, "message": "Sent to the speaker."})
+        return JsonResponse({"ok": False, "tone": "error", "message": f"Couldn't play it: {exc}"}, status=502)
+    row = inventory._lookup([speaker]).get(speaker)
+    status = statuses.get(speaker, "failed")
+    message, tone = test_result(row, status, reasons.get(speaker, ""))
+    return JsonResponse({"ok": status == "played", "tone": tone, "message": message})
