@@ -296,7 +296,11 @@ Limits and edge cases:
 - **No clip URL in any log:**
   - The hub logs the request id and 12 characters of the key, never the path or `sig`.
   - The page never logs a clip path.
-  - The web daphne runs without `--access-log`.
+  - Daphne writes an access log to stdout by default (verbosity 1), query string included; the
+    end-to-end run caught clip signatures in it. `hub/access_log.py` patches daphne's
+    `AccessLogGenerator.write_entry` from `BlackDiamondHub/asgi.py` so every logged request
+    line keeps its path and replaces the query with `?…` (HTTP and websocket lines alike).
+    `hub/tests/test_access_log.py` covers every logged action.
   - **APK 1.24** adds `Redact.url(uri)`: scheme, host, port and path, never the query or
     fragment, and `/speech/clip/` keys shortened to 12 characters. It is used in
     `onReceivedHttpError`, `onReceivedError` and every other `DebugLog`/`log` call that prints
