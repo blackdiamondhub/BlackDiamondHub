@@ -183,6 +183,22 @@ class Speaker(models.Model):
     def __str__(self):
         return f"{self.name} ({self.native_id})"
 
+
+class ScreenSpeakerSetting(models.Model):
+    """The "Offer for announcements" switch of a wall screen speaker (``display:<public_id>``, #597).
+
+    Screen speakers aren't :class:`Speaker` rows: they are made from the enrolled
+    ``wallscreens.WallScreen`` rows (:mod:`hub_settings.speakers.inventory`), so an
+    older hub image never sees them. No foreign key, and a screen with no row is on.
+    """
+
+    public_id = models.CharField(max_length=32, unique=True)
+    enabled = models.BooleanField(default=True)
+
+    def __str__(self):
+        return f"display:{self.public_id} ({'on' if self.enabled else 'off'})"
+
+
 class AssistantSwitch(models.Model):
     """One change of the voice assistant's on/off switch (``hub.assistant_switch``).
 

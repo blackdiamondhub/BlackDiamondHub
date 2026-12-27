@@ -544,7 +544,7 @@ class GateTests(SimpleTestCase):
         asyncio.run(main())
 
 
-class BackendTests(InventoryCase):
+class BackendCase(InventoryCase):
     def setUp(self):
         super().setUp()
         from . import speech as hub_speech
@@ -571,6 +571,8 @@ class BackendTests(InventoryCase):
         self.assertEqual(resp.status_code, 200)
         return resp.content
 
+
+class BackendTests(BackendCase):
     def test_installed(self):
         self.assertIsInstance(sdk._backend, hub.HubSpeakers)
 
@@ -743,3 +745,286 @@ class BackendTests(InventoryCase):
         self.assertEqual(SpeechClip.objects.filter(kind=SpeechClip.CUSTOM).count(), 2)
         self.assertEqual(self.fetch(self.play_clip.call_args.args[2]), wav(1.3))
         self.assertEqual(len(hub_speech._mem), 0)
+
+# --- wall screens (#597) -----------------------------------------------------------------
+
+def _done(status, reason=""):
+    import concurrent.futures
+
+    future = concurrent.futures.Future()
+    future.set_result((status, reason))
+    return future
+
+
+def screen_row(online=True, enabled=True, reason="offline", name="Great room"):
+    return inventory.ScreenRow("abc123", name, enabled=enabled, online=online, reason=reason)
+
+
+class RouteClassTests(SimpleTestCase):
+    """The class of bug: a kind planned to one sender and sent by another (or by none). Every kind must plan
+    to its own route, every route plan() emits must have a sender in deliver(), and a kind or route nobody
+    taught the hub fails without sending anything."""
+
+    SENDERS = {"sonos": "_sonos_play", "ha_media": "_media", "display": "_display", "alexa": "_alexa"}
+
+    def setUp(self):
+        patcher = mock.patch("hub.screen_speakers.quiet_now", return_value=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch("hub.screen_speakers.volume", return_value=70)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_deliver(self, jobs):
+        calls = {}
+
+        def sender(name):
+            async def send(job_or_jobs, *a, **kw):
+                jobs_ = job_or_jobs if isinstance(job_or_jobs, list) else [job_or_jobs]
+                calls.setdefault(name, []).extend(j.id for j in jobs_)
+                if name == "_alexa":
+                    return {j.id: sdk.PLAYED for j in jobs_}
+                return sdk.PLAYED
+            return send
+
+        patchers = [mock.patch.object(hub, name, sender(name)) for name in self.SENDERS.values()]
+        for p in patchers:
+            p.start()
+        try:
+            for job in jobs:
+                job.urls, job.parts, job.wait = ["http://hub/clip"], [], 1.0
+            async def main():
+                await hub.gate.acquire(1)
+                return await hub.deliver(jobs, "hi", None, 1.0)
+
+            with mock.patch.object(hub, "gate", hub.Gate()):
+                results = asyncio.run(main())
+        finally:
+            for p in patchers:
+                p.stop()
+        return results, calls
+
+    def test_each_kind_reaches_its_own_sender(self):
+        clip = {"audio_clip": True}
+        cases = {
+            "sonos": (row("sonos", caps=clip, address="10.0.0.58"), "sonos"),
+            "sonos via HA": (row("sonos", caps={}, address="10.0.0.58", ha_instance="1", ha_entity="media_player.k"),
+                             "ha_media"),
+            "alexa": (row("alexa", ha_instance="1", ha_entity="media_player.echo"), "alexa"),
+            "ha": (row("ha", ha_instance="1", ha_entity="media_player.tv"), "ha_media"),
+            "display": (screen_row(), "display"),
+        }
+        kinds = {r.kind for r, _route in cases.values()}
+        self.assertEqual(kinds, {"sonos", "alexa", "ha", inventory.DISPLAY}, "a kind without a case here")
+        for name, (r, route) in cases.items():
+            with self.subTest(name):
+                jobs, statuses = hub.plan({name: r}, "hello")
+                self.assertEqual(([j.route for j in jobs], statuses), ([route], {}))
+                self.assertIn(route, hub.ROUTES)
+                results, calls = self.run_deliver(jobs)
+                self.assertEqual(results, {name: sdk.PLAYED})
+                self.assertEqual(calls, {self.SENDERS[route]: [name]})
+        self.assertEqual(set(hub.ROUTES), set(self.SENDERS), "a route without a sender (or the reverse)")
+
+    def test_sonos_unreachable_falls_back_to_its_ha_entity_only(self):
+        r = row("sonos", caps={"audio_clip": True}, address="10.0.0.58", ha_instance="1",
+                ha_entity="media_player.kitchen")
+        job = hub.Job("k", r, "sonos")
+        job.urls = [("http://hub/clip", 1.0)]
+        call = mock.Mock(return_value=(True, None))
+        with mock.patch.object(sonos, "play_clip", mock.AsyncMock(side_effect=sonos.NotSent("x"))), \
+                mock.patch.object(hub, "_call_service", call), \
+                mock.patch("hub.screen_speakers.start", side_effect=AssertionError("a screen")):
+            self.assertEqual(asyncio.run(hub._sonos_play(job, 30)), sdk.PLAYED)
+        self.assertEqual((job.path, call.call_args.args[2]), ("sonos>ha", ["media_player.kitchen"]))
+
+    def test_unknown_kind_and_route_fail_without_sending(self):
+        odd = Speaker(native_id="cast:1", kind="cast", name="Cast", online=True)
+        reasons = {}
+        jobs, statuses = hub.plan({"cast:1": odd}, "hello", reasons)
+        self.assertEqual((jobs, statuses, reasons), ([], {"cast:1": sdk.FAILED}, {"cast:1": "unknown_kind"}))
+        stray = hub.Job("x", screen_row(), "carrier_pigeon")
+        results, calls = self.run_deliver([stray])
+        self.assertEqual((results, calls, stray.reason), ({"x": sdk.FAILED}, {}, "unknown_route"))
+
+    def test_display_statuses_before_sending(self):
+        cases = [
+            (screen_row(online=False, reason="old_kiosk"), {}, (sdk.OFFLINE, "old_kiosk")),
+            (screen_row(online=False), {}, (sdk.OFFLINE, "offline")),
+            (screen_row(enabled=False), {}, (sdk.UNSUPPORTED, "switched_off")),
+            (screen_row(), {"quiet_now": True}, (sdk.QUIET, "quiet")),
+            (screen_row(), {"volume": 0}, (sdk.UNSUPPORTED, "volume_0")),
+        ]
+        for r, patch, want in cases:
+            with self.subTest(want), \
+                    mock.patch("hub.screen_speakers.quiet_now", return_value=patch.get("quiet_now", False)), \
+                    mock.patch("hub.screen_speakers.volume", return_value=patch.get("volume", 70)):
+                reasons = {}
+                jobs, statuses = hub.plan({"d": r}, "hi", reasons)
+                self.assertEqual((jobs, statuses["d"], reasons["d"]), ([], *want))
+        # An app that speaks through alerts isn't offered screens and can't send to one.
+        with mock.patch.object(inventory, "screens_ok", return_value=False):
+            reasons = {}
+            jobs, statuses = hub.plan({"d": screen_row()}, "hi", reasons)
+        self.assertEqual((jobs, statuses, reasons), ([], {"d": sdk.UNSUPPORTED}, {"d": "app_speaks_alerts"}))
+
+    def test_screen_results_map_to_sdk_statuses(self):
+        cases = [(("played", ""), sdk.PLAYED, ""), (("quiet", "quiet"), sdk.QUIET, "quiet"),
+                 (("failed", "busy"), sdk.FAILED, "busy"), (("failed", "error"), sdk.FAILED, "error"),
+                 (("failed", "timeout"), sdk.FAILED, "timeout"), (("offline", "offline"), sdk.OFFLINE, "offline"),
+                 (("unsupported", "volume_0"), sdk.UNSUPPORTED, "volume_0"), (("weird", "x"), sdk.FAILED, "x")]
+        for answer, status, reason in cases:
+            with self.subTest(answer), mock.patch("hub.screen_speakers.start", return_value=_done(*answer)):
+                job = hub.Job("d", screen_row(), "display")
+                job.parts, job.wait = [], 1.0
+                self.assertEqual((asyncio.run(hub._display(job)), job.reason), (status, reason))
+        with mock.patch("hub.screen_speakers.start", return_value=None):
+            job = hub.Job("d", screen_row(), "display")
+            job.parts, job.wait = [], 1.0
+            self.assertEqual((asyncio.run(hub._display(job)), job.reason), (sdk.OFFLINE, "offline"))
+
+
+class ScreenClipTests(TestCase):
+    def test_speech_starts_after_the_chime(self):
+        joined = hub.announce_clips("hi", "ding-dong", speech())
+        chime = audio.parse_mp3(hub.chime_bytes("ding-dong"))
+        self.assertEqual(len(joined), 1)
+        self.assertAlmostEqual(joined[0].speech_from, chime.duration, places=3)
+        self.assertAlmostEqual(hub.speech_offset(joined), chime.duration, places=3)  # no GAP inside one MP3
+        separate = hub.announce_clips("hi", "ding-dong", wav(1.0, byte_rate=16000))
+        self.assertEqual([c.speech_from for c in separate], [None, 0.0])
+        self.assertAlmostEqual(hub.speech_offset(separate), separate[0].seconds + hub.GAP, places=3)
+        alone = hub.announce_clips("hi", None, speech())
+        self.assertEqual((len(alone), hub.speech_offset(alone)), (1, 0.0))
+
+    def test_screen_parts_are_signed_same_origin_paths(self):
+        import re
+
+        clip_list = hub.announce_clips("hi", "ding-dong", wav(1.0, byte_rate=16000))
+        job = hub.Job("d", screen_row(), "display")
+        hub.urls_for([job], clip_list)
+        self.assertEqual(job.urls, [])
+        self.assertEqual([p["speech_from"] for p in job.parts], [None, 0.0])
+        for part in job.parts:
+            self.assertRegex(part["clip"], r"^/speech/clip/[0-9a-f]{64}\.(mp3|wav)\?exp=\d{1,12}&sig=[0-9a-f]{64}$")
+            self.assertFalse(re.match(r"^https?:", part["clip"]))
+        self.assertGreater(job.wait, hub.speech_offset(clip_list))
+
+
+class ScreenBackendTests(BackendCase):
+    """Announce/play with a wall screen next to the other speakers (the screen's socket is mocked at
+    hub.screen_speakers.start; hub/tests/test_screen_speakers.py covers the socket)."""
+
+    def setUp(self):
+        super().setUp()
+        from hub import screen_speakers
+        from wallscreens.tests.rig import Wall
+
+        screen_speakers.reset()
+        self.addCleanup(screen_speakers.reset)
+        self.wall = Wall("Great room")
+        screen_speakers.mark("chan.x", self.wall.id, "k")
+        self.screen = "display:" + self.wall.id
+        self.start = mock.Mock(return_value=_done("played"))
+        self.screen_quiet = mock.Mock(return_value=False)
+        for patcher in (mock.patch("hub.screen_speakers.start", self.start),
+                        mock.patch("hub.screen_speakers.quiet_now", self.screen_quiet),
+                        mock.patch("hub.screen_speakers.volume", return_value=70)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_listed_with_its_label(self):
+        self.assertIn((self.screen, "Great room (Wall screen)"), sdk.list_speakers())
+        from hub import screen_speakers
+
+        screen_speakers.unmark("chan.x")
+        self.assertIn((self.screen, "Great room (Wall screen) - offline"), sdk.list_speakers())
+
+    def test_announce_plays_the_chime_and_speech_on_the_screen(self):
+        self.assertEqual(sdk.announce("Dinner", [self.screen], chime="ding-dong", detail=True),
+                         {self.screen: sdk.PLAYED})
+        public_id, parts, wait = self.start.call_args.args
+        self.assertEqual(public_id, self.wall.id)
+        self.assertEqual(len(parts), 1)
+        self.assertGreater(parts[0]["speech_from"], 0)
+        self.assertGreater(wait, parts[0]["speech_from"])
+
+    def test_quiet_fallback_skips_other_speakers_not_screens(self):
+        # 23:30 with Dark overnight off: the shared 22:00–07:00 fallback keeps the Sonos quiet, the screen plays.
+        ids = ["media_player.kitchen", self.screen]
+        with mock.patch("hub.quiet_hours.quiet_now", return_value=True), \
+                mock.patch("hub.quiet_hours.checker", return_value=lambda: True):
+            self.assertEqual(sdk.announce("Hi", ids, detail=True, respect_quiet_hours=True),
+                             {"media_player.kitchen": sdk.QUIET, self.screen: sdk.PLAYED})
+        self.play_clip.assert_not_called()
+        self.start.assert_called_once()
+
+    def test_dark_overnight_silences_screens_whatever_the_app_asked(self):
+        self.screen_quiet.return_value = True
+        ids = ["media_player.kitchen", self.screen]
+        hub_quiet = mock.patch("hub.quiet_hours.quiet_now", return_value=False)
+        hub_quiet.start()
+        self.addCleanup(hub_quiet.stop)
+        hub_checker = mock.patch("hub.quiet_hours.checker", return_value=lambda: False)
+        hub_checker.start()
+        self.addCleanup(hub_checker.stop)
+        for respect in (False, True):
+            with self.subTest(respect=respect):
+                self.assertEqual(sdk.announce("Hi", ids, detail=True, respect_quiet_hours=respect),
+                                 {"media_player.kitchen": sdk.PLAYED, self.screen: sdk.QUIET})
+        self.start.assert_not_called()
+        # A screen-only call that stayed quiet: "quiet" when the app respects quiet hours, else [].
+        self.assertEqual(sdk.announce("Hi", [self.screen], respect_quiet_hours=True), sdk.QUIET)
+        self.assertEqual(sdk.announce("Hi", [self.screen]), [])
+        # play(night=True) plays on the hub's night, but never overrides a screen's.
+        with mock.patch.object(hub, "night_now", return_value=True):
+            self.assertEqual(sdk.play(speech(), ids, night=True, detail=True),
+                             {"media_player.kitchen": sdk.PLAYED, self.screen: sdk.QUIET})
+            # A screen-only play needs no night=True: the screen is just quiet.
+            self.assertEqual(sdk.play(speech(), [self.screen], detail=True), {self.screen: sdk.QUIET})
+        self.start.assert_not_called()
+
+    def test_quiet_begins_while_waiting_for_the_turn(self):
+        answers = iter([False, True])  # not dark at plan(); dark once it's our turn
+        self.screen_quiet.side_effect = lambda *a: next(answers)
+        self.assertEqual(sdk.announce("Hi", [self.screen], detail=True), {self.screen: sdk.QUIET})
+        self.start.assert_not_called()
+
+    def test_result_shapes_with_a_quiet_screen(self):
+        self.screen_quiet.return_value = True
+        ids = ["media_player.kitchen", self.screen]
+        self.assertEqual(sdk.announce("Hi", ids), [])  # Sonos played, screen quiet: nothing failed
+        self.play_clip.side_effect = RuntimeError("rejected")
+        # Sonos failed, screen quiet: the Sonos is the failure; the quiet screen isn't, so no AnnounceError.
+        self.assertEqual(sdk.announce("Hi", ids), ["media_player.kitchen"])
+
+    def test_page_errors_and_busy_are_failures_with_reasons(self):
+        for answer in (("failed", "error"), ("failed", "busy"), ("failed", "timeout")):
+            with self.subTest(answer):
+                self.start.return_value = _done(*answer)
+                reasons = {}
+                self.assertEqual(hub.HubSpeakers().announce("Hi", [self.screen], detail=True, reasons=reasons),
+                                 {self.screen: sdk.FAILED})
+                self.assertEqual(reasons[self.screen], answer[1])
+                with self.assertRaises(sdk.AnnounceError):
+                    sdk.announce("Hi", [self.screen])
+        # A mixed call: the screen failing doesn't fail the Sonos that played.
+        self.start.return_value = _done("failed", "busy")
+        self.assertEqual(sdk.announce("Hi", ["media_player.kitchen", self.screen]), [self.screen])
+
+    def test_offline_and_volume_zero(self):
+        from hub import screen_speakers
+
+        with mock.patch("hub.screen_speakers.volume", return_value=0):
+            reasons = {}
+            self.assertEqual(hub.HubSpeakers().announce("Hi", [self.screen], detail=True, reasons=reasons),
+                             {self.screen: sdk.UNSUPPORTED})
+            self.assertEqual(reasons[self.screen], "volume_0")
+        screen_speakers.unmark("chan.x")
+        self.assertEqual(sdk.announce("Hi", [self.screen], detail=True), {self.screen: sdk.OFFLINE})
+        self.start.assert_not_called()
+
+    def test_play_on_a_screen(self):
+        self.assertEqual(sdk.play(speech(), [self.screen], detail=True), {self.screen: sdk.PLAYED})
+        parts = self.start.call_args.args[1]
+        self.assertEqual([p["speech_from"] for p in parts], [0.0])

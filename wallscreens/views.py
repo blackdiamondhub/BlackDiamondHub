@@ -12,6 +12,8 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.debug import sensitive_post_parameters, sensitive_variables
 from django.views.decorators.http import require_GET, require_POST
 
+from hub import screen_speakers
+
 from . import core, render
 from .models import ScreenGrant, ScreenLease, WallScreen
 
@@ -38,7 +40,7 @@ def _no_store(resp):
 @csrf_exempt
 @require_POST
 @never_cache
-@sensitive_variables("data")
+@sensitive_variables("data", "speaker")
 def device_check_in(request):
     """The kiosk app, on every hub page load: ``Authorization: BDH-Screen
     <id>:<secret>`` with the WebView's own cookie. Ties that session to the
@@ -49,7 +51,9 @@ def device_check_in(request):
         return _no_store(JsonResponse({"ok": False, "error": "unknown screen"}, status=401))
     data = _json_body(request) or {}
     token = core.check_in(request, screen, data.get("version", ""))
-    return _no_store(JsonResponse({"ok": True, "name": screen.name, "csrf": token}))
+    # The speaker ticket for the session just bound (hub.screen_speakers); the app hands it to the top page.
+    speaker = screen_speakers.ticket(screen.public_id, request.session.session_key)
+    return _no_store(JsonResponse({"ok": True, "name": screen.name, "csrf": token, "speaker": speaker}))
 
 
 @require_POST

@@ -13,6 +13,11 @@ from django.core.asgi import get_asgi_application
 
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'BlackDiamondHub.settings')
 
+from hub import access_log  # noqa: E402
+
+# Daphne's access log keeps paths but never query strings (signed clip links).
+access_log.install()
+
 # Set up Django before importing anything that touches models (consumers).
 django_asgi_app = get_asgi_application()
 

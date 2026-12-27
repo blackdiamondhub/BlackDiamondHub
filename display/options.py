@@ -56,7 +56,9 @@ def _settings():
                 help="Turns UniFi Connect screens off overnight; empty for none"),
         Setting("connect_username", "UniFi Connect user", default="", help="A local user on the console"),
         Setting("connect_password", "UniFi Connect password", SECRET, None),
-        Setting("chime_volume", "Pop-up chime", INT, 70, "Volume of the sound a pop-up plays; quiet overnight",
+        Setting("chime_volume", "Pop-up chime", INT, 70,
+                "Volume of the sound a pop-up plays; quiet overnight. Also sets how loud announcements play on "
+                "this screen. 0 turns them off.",
                 minimum=0, maximum=100, unit="%"),
         Setting("winter_on_lifts", "Let apps bring winter forward", BOOL, True,
                 "Otherwise use the dates below"),

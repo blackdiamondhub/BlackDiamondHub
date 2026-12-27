@@ -15,6 +15,10 @@
  * page up like an alert, "open" goes to it (hub/assist.py). While the kiosk
  * says a conversation is on, the screensaver stays off.
  *
+ * On a kiosk the socket also carries announcements for this screen (speaker.js,
+ * hub/screen_speakers.py): it hands BDHSpeaker its send function on every open
+ * and passes it speak and speak_cancel.
+ *
  * Who may see a pop-up is checked again after it shows (hub/alerts.py, #469):
  * the page sends {type: 'sync', ids} every 20 s, when it (re)connects and when
  * it comes back to the foreground, and closes any id the reply ('clear') names.
@@ -299,16 +303,24 @@
         if (due !== null) deadlineTimer = setTimeout(deadline, Math.max(0, due - Date.now()));
     }
 
+    function speaker(fn) {
+        if (window.BDHSpeaker) window.BDHSpeaker.attach(fn);
+    }
+
     function connect() {
         clearTimeout(retry);
         if (ws || !isDisplay()) return;
         const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-        ws = new WebSocket(proto + '//' + location.host + '/ws/hub/alerts/');
+        const sock = ws = new WebSocket(proto + '//' + location.host + '/ws/hub/alerts/');
         ws.onopen = () => {
             backoff = 1000;
             ws.send(JSON.stringify({type: 'hello', screen: storedScreen(), kiosk: !!window.BDHDisplay,
                                     w: window.innerWidth, h: window.innerHeight}));
             sync();
+            speaker(m => {
+                if (ws !== sock || sock.readyState !== 1) return;
+                try { sock.send(JSON.stringify(m)); } catch (err) { /* closing */ }
+            });
         };
         ws.onmessage = e => {
             let msg;
@@ -318,6 +330,8 @@
             else if (msg && msg.type === 'assist_end') conversation(false);
             else if (msg && msg.type === 'alert' && (textOnly(msg) || (!msg.message && alertUrl(msg)))) show(msg);
             else if (msg && msg.type === 'clear') cleared(msg);
+            else if (msg && (msg.type === 'speak' || msg.type === 'speak_cancel') && window.BDHSpeaker)
+                window.BDHSpeaker.handle(msg);
             else if (msg && msg.type === 'dismiss' && current
                 && current.app === msg.app && current.key === msg.key) close();
             // Wall screens (wallscreens): only the top-level hub page acts on these.
@@ -328,6 +342,7 @@
         };
         ws.onclose = () => {
             ws = null;
+            speaker(null);
             if (!isDisplay()) return;
             retry = setTimeout(connect, backoff);
             backoff = Math.min(backoff * 2, 30000);
@@ -336,7 +351,7 @@
 
     function disconnect() {
         clearTimeout(retry);
-        if (ws) { ws.onclose = null; ws.close(); ws = null; }
+        if (ws) { ws.onclose = null; ws.close(); ws = null; speaker(null); }
         close();
     }
 
@@ -367,7 +382,7 @@
     // reconnect: the kiosk app changed this page's session cookie (wallscreens), so say hello again with it.
     function reconnect() {
         clearTimeout(retry);
-        if (ws) { ws.onclose = null; ws.close(); ws = null; }
+        if (ws) { ws.onclose = null; ws.close(); ws = null; speaker(null); }
         connect();
     }
     window.BDHAlerts = {show, close, keepOpen, isOpen: () => !!current, reconnect};
