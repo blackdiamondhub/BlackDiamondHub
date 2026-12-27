@@ -148,7 +148,7 @@ same signed in or as a guest.
 **APK 1.24.**
 
 - It forwards the ticket over the existing main-frame-only port as
-  `{"type": "speaker", "ticket": ...}`, on the generation that checked in. A page that has gone
+  `{"t": "speaker", "ticket": ...}` (the port's existing `t` key, like `hello` and `checkedIn`), on the generation that checked in. A page that has gone
   never gets it (`wallBridge.alive(gen)`).
 - It also checks in **right after a successful enrolment**, so a first-time screen gets a ticket
   without a reload.
