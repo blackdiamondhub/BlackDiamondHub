@@ -337,6 +337,11 @@ class ScreenSpeakerPageTests(SpeechPageTests):
         html = self.client.get(reverse("display_settings")).content.decode()
         self.assertIn("<h3>Pop-up sound</h3>", html)
         self.assertIn("Also sets how loud announcements play on this screen. 0 turns them off.", html)
+        self.assertNotIn("Pop-up chime", html)
+        # The setting's own label (validation errors, settings lists) says the same.
+        from display.options import SETTINGS
+
+        self.assertEqual({s.key: s.label for s in SETTINGS}["chime_volume"], "Pop-up sound volume")
 
     def test_switch(self):
         from .models import ScreenSpeakerSetting
