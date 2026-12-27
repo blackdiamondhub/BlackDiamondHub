@@ -8,6 +8,8 @@
 //   {"attach": 1}                           alerts.js attaches a (new) socket; {"attach": 0} detaches it
 //   {"msg": {...}}                          the hub sends this message on the socket
 //   {"at": ms}                              the clock moves to ms after the start (timers run in time order)
+//   {"clock": ms}                           the clock moves to ms after the start and no timer runs yet
+//                                           (media events delivered before overdue timers)
 //   {"audio": i, "ev": "loadedmetadata", "duration": s}   audio element i (in creation order) fires an event;
 //   {"audio": i, "ev": "playing"|"timeupdate", "time": s} "time" sets its currentTime first
 //   {"busy": {"talk": true}}                what BDHDisplay.audioBusy() answers from now on
@@ -106,6 +108,7 @@ for (const step of scenario.steps || []) {
         }
     } else if ('msg' in step) window.BDHSpeaker.handle(step.msg);
     else if ('at' in step) advance(start + step.at);
+    else if ('clock' in step) now = Math.max(now, start + step.clock);
     else if ('audio' in step) {
         const a = audios[step.audio];
         if ('duration' in step) a.duration = step.duration;

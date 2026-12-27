@@ -11,7 +11,7 @@ can't claim a screen by saying so: the ticket is the proof, and only the kiosk a
 
 **Playing.** The speakers' loop (``hub_settings.speakers.deliver``) hands each screen job to
 the web loop the sockets live on (:func:`start`). :func:`screen_speak` re-reads the binding,
-the screen's switch, its Dark overnight window and its Pop-up chime volume, registers the
+the screen's switch, its Dark overnight window and its Pop-up sound volume, registers the
 request in :data:`_pending` and only then sends ``speak``; the page answers ``spoke`` once
 the speech itself has started (or ``busy``/``quiet``/``error``). No answer within the ack
 wait is ``timeout``: the hub sends ``speak_cancel`` and the page never starts it late.
@@ -192,7 +192,7 @@ def quiet_now(now=None):
 
 
 def volume():
-    """The screens' Pop-up chime volume (0-100), which is also their announcement volume."""
+    """The screens' Pop-up sound volume (0-100), which is also their announcement volume."""
     from display.options import value
 
     try:
@@ -323,7 +323,7 @@ async def reply(channel, request_id, result):
     if entry is None or entry.channel != channel:
         log.debug("screen speaker: ignored a reply for %s", str(request_id)[:8])
         return False
-    if result not in PAGE_RESULTS:
+    if not isinstance(result, str) or result not in PAGE_RESULTS:  # JSON may carry a list or an object
         result = ERROR
     if result == STARTED and not await database_sync_to_async(_still_bound, thread_sensitive=False)(
             entry.session_key, entry.device):

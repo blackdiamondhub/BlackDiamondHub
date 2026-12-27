@@ -7,14 +7,17 @@
    kiosk app that reports its audio state (BDHDisplay.audioBusy, BDH Display 1.24) claims.
 
    A 'speak' plays its parts (signed same-origin clip paths) one after another at the volume
-   the hub sent (Pop-up chime volume, read by the hub just now; the page's own config may be
+   the hub sent (Pop-up sound volume, read by the hub just now; the page's own config may be
    stale) and answers 'spoke' once:
      started  the part with the speech is playing at or past its speech_from;
      busy     talk-back or a voice conversation is on before the speech started;
      quiet    the speech couldn't start before the Dark overnight window begins (quiet_in_ms);
      error    a clip failed, or the speech didn't start within start_within.
    Nothing starts late: past start_within, after a 'speak_cancel' or once the socket is gone,
-   the request is dropped. Busy after 'started' stops the audio and sends nothing more. The
+   the request is dropped. The deadlines are rechecked against the clock at every step (before
+   a part plays, when the speech is seen playing, before 'started' goes out), not only by their
+   timers, which a busy page may run after the media events. Speech inside a joined clip can't be
+   stopped at an exact instant, so it only starts with JOIN_MARGIN_MS to spare. Busy after 'started' stops the audio and sends nothing more. The
    page never logs a clip path. */
 (function () {
     'use strict';
@@ -24,6 +27,7 @@
     var CLIP = /^\/speech\/clip\/[0-9a-f]{64}\.(mp3|wav)\?exp=\d{1,12}&sig=[0-9a-f]{64}$/;
     var GAP_MS = 300;          // between a chime and speech played as two clips (speakers.GAP)
     var MAX_PARTS = 4;
+    var JOIN_MARGIN_MS = 1000; // a joined clip's speech must be due this long before a deadline
     var ticket = null, send = null, cur = null;
 
     function clock() { return window.performance && performance.now ? performance.now() : Date.now(); }
@@ -88,14 +92,25 @@
         };
     }
 
-    // Seconds from the start of the first part to the speech, once the parts before it are loaded.
-    function offset(req) {
+    // Milliseconds from starting part `first` to the speech (the parts before it are loaded), plus
+    // the margin when the speech sits inside a joined clip.
+    function ahead(req, first) {
         var s = 0;
-        for (var i = 0; i < req.speech; i++) {
+        for (var i = first; i < req.speech; i++) {
             var d = req.audios[i].duration;
             s += (isFinite(d) ? d : 0) + GAP_MS / 1000;
         }
-        return s + req.parts[req.speech].from;
+        var from = req.parts[req.speech].from;
+        return (s + from) * 1000 + (from > 0 ? JOIN_MARGIN_MS : 0);
+    }
+
+    // Why the speech may not start `due` ms from now: 'quiet' once the Dark overnight window has
+    // begun, 'error' past start_within; null if it still may.
+    function overdue(req, due) {
+        var t = clock() + (due || 0);
+        if (req.quietAt !== null && t >= req.quietAt) return 'quiet';
+        if (t >= req.deadline) return 'error';
+        return null;
     }
 
     function watchSpeech(req, a) {
@@ -103,6 +118,9 @@
         function check() {
             if (req.stopped || req.started) return;
             if (!a.paused && a.currentTime >= from) {
+                // Media events can run before an overdue timer: the clock decides, not the timers.
+                var why = overdue(req, 0);
+                if (why) { fail(req, why); return; }
                 req.started = true;
                 answer(req, 'started');
             }
@@ -114,6 +132,10 @@
     function playPart(req, i) {
         if (req.stopped) return;
         if (busyNow()) { fail(req, 'busy'); return; }
+        if (i <= req.speech) {
+            var why = overdue(req, ahead(req, i));
+            if (why) { fail(req, why); return; }
+        }
         var a = req.audios[i];
         a.addEventListener('ended', function () {
             if (req.stopped) return;
@@ -128,8 +150,7 @@
     function begin(req) {
         if (req.stopped) return;
         if (busyNow()) { fail(req, 'busy'); return; }
-        if (req.quietAt !== null && clock() + offset(req) * 1000 >= req.quietAt) { fail(req, 'quiet'); return; }
-        playPart(req, 0);
+        playPart(req, 0);   // checks the deadlines against the whole way to the speech
     }
 
     function speak(msg) {
@@ -144,6 +165,7 @@
         req.timers = [];
         req.audios = [];
         req.quietAt = req.quietIn === null ? null : now + req.quietIn;
+        req.deadline = now + req.within;
         cur = req;
         if (busyNow()) { fail(req, 'busy'); return; }
         if (req.volume <= 0) { fail(req, 'error'); return; }

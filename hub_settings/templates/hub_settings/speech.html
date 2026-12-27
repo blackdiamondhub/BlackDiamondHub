@@ -5,6 +5,7 @@
 <style>
     .hst-sp-test { display: flex; align-items: center; gap: 12px; padding: 12px 22px 16px; flex-wrap: wrap; }
     .hst-sp-test output { color: var(--mut); font-size: 14px; }
+    [data-test-card] .hst-sp-test output { flex-basis: 100%; }
     .hst-sp-test output.ok { color: var(--ok); }
     .hst-sp-test output.bad { color: var(--red); }
     .hst-sp-test output.neutral { color: var(--fg, inherit); }
@@ -113,7 +114,7 @@
 
     <section class="hst-card">
         <h3>Speakers</h3>
-        <p class="hst-sp-note" data-speakers-note>Sonos rooms play the chime and the message together and lower the music while it plays. Alexa speaks the message itself. Wall screens play it through the screen&rsquo;s own speaker at its Pop-up chime volume ({% navpath "Settings" "Display" %}). They stay quiet overnight and skip it while the doorbell talk-back or the voice assistant is in use.{% if apps_sentence %} {{ apps_sentence }}{% endif %} Other Home Assistant players that can announce play through Home Assistant. Switch off anything apps shouldn&rsquo;t offer (TVs, cars, groups): apps won&rsquo;t show it and it never plays.</p>
+        <p class="hst-sp-note" data-speakers-note>Sonos rooms play the chime and the message together and lower the music while it plays. Alexa speaks the message itself. Wall screens play it through the screen&rsquo;s own speaker at its Pop-up sound volume ({% navpath "Settings" "Display" %}). They stay quiet overnight and skip it while the doorbell talk-back or the voice assistant is in use.{% if apps_sentence %} {{ apps_sentence }}{% endif %} Other Home Assistant players that can announce play through Home Assistant. Switch off anything apps shouldn&rsquo;t offer (TVs, cars, groups): apps won&rsquo;t show it and it never plays.</p>
         {% if speaker_rows %}
         <table class="hst-sp-table">
             <thead><tr><th class="sw">Offer for announcements</th><th>Name</th><th>Kind</th><th>Can</th><th>Status</th><th class="ids">Ids</th></tr></thead>
@@ -139,7 +140,7 @@
         <div class="hst-row">
             <label class="lbl" for="sp-maxvol">
                 <b>Max app volume</b>
-                {% if errors.max_volume %}<small class="err">{{ errors.max_volume }}</small>{% else %}<small>The loudest an app's own sound may play (0-100). Doesn&rsquo;t apply to wall screens; they use their Pop-up chime volume.</small>{% endif %}
+                {% if errors.max_volume %}<small class="err">{{ errors.max_volume }}</small>{% else %}<small>The loudest an app's own sound may play (0-100). Doesn&rsquo;t apply to wall screens; they use their Pop-up sound volume.</small>{% endif %}
             </label>
             <div class="ctl">
                 <input type="number" class="hst-in{% if errors.max_volume %} bad{% endif %}" id="sp-maxvol" name="max_volume"

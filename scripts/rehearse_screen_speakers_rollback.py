@@ -4,11 +4,16 @@ The screen-speakers tree (``new*`` phases) and the older hub (``old``) run again
 database. State between phases is the database plus /share. Nothing here reaches Sonos, Home Assistant or a
 speech engine: the inventory refresh is a no-op and, where a Sonos room must "play", the sender is a stub.
 
-Phase name: env REH_PHASE.
+Screens are set up, checked in and removed through the hub's own endpoints (Settings -> Wall screens -> Set up,
+the kiosk app's device/enrol and device/check-in, Settings -> Remove), on whichever hub runs the phase.
+
+Phase name: env REH_PHASE. REH_INJECT=phase makes the ``new`` phase fail one check on purpose (to prove a failed
+phase fails the run).
 """
 import hashlib
 import json
 import os
+import secrets
 import sys
 from unittest import mock
 
@@ -56,15 +61,52 @@ def quiet_network():
     mock.patch.object(hub, "_send", side_effect=lambda jobs, *a, **k: {j.id: "played" for j in jobs}).start()
 
 
+def admin():
+    from django.test import Client
+
+    c = Client()
+    assert c.login(username="reh", password="reh-pw")
+    return c
+
+
+def enrol(name):
+    """Set a screen up the way the kiosk does: an admin's page on it asks Settings for a code, the app posts
+    device/enrol with that code, its secret and the page's session, then checks in with its credential."""
+    from django.urls import reverse
+
+    c = admin()
+    r = c.post(reverse("hub_settings_wallscreens_enrol"), {"name": name})
+    code = r.json().get("code") if r.status_code == 200 else None
+    check(f"Settings -> Wall screens -> Set up gives a code for {name}", bool(code), (r.status_code, r.content[:80]))
+    secret = secrets.token_urlsafe(32)
+    r = c.post(reverse("wallscreens_enrol"), json.dumps({"code": code, "secret": secret, "version": "1.24"}),
+               content_type="application/json")
+    public_id = r.json().get("id") if r.status_code == 200 else None
+    check(f"device/enrol sets {name} up", bool(public_id), (r.status_code, r.content[:80]))
+    r = c.post(reverse("wallscreens_check_in"), '{"version": "1.24"}', content_type="application/json",
+               HTTP_AUTHORIZATION=f"BDH-Screen {public_id}:{secret}")
+    check(f"device/check-in accepts {name}'s credential", r.status_code == 200 and r.json().get("ok") is True,
+          r.status_code)
+    return public_id
+
+
+def remove(public_id):
+    from django.urls import reverse
+
+    r = admin().post(reverse("hub_settings_wallscreens_remove", args=[public_id]))
+    return r.status_code == 200 and r.json().get("ok") is True
+
+
 def populate():
     from django.contrib.auth import get_user_model
     from hub_settings.models import AppSetting, ScreenSpeakerSetting, Speaker
-    from wallscreens import core
     from wallscreens.models import WallScreen
 
     get_user_model().objects.create_user("reh", password="reh-pw", is_staff=True)
-    great = WallScreen.objects.create(name="Great room", secret_hash=core._hash("s1"), app_version="1.24")
-    lobby = WallScreen.objects.create(name="Lobby Screen", secret_hash=core._hash("s2"), app_version="1.24")
+    great = WallScreen.objects.get(public_id=enrol("Great room"))
+    lobby = WallScreen.objects.get(public_id=enrol("Lobby Screen"))
+    check("the screens checked in as BDH Display 1.24", [great.app_version, lobby.app_version] == ["1.24", "1.24"],
+          [great.app_version, lobby.app_version])
     ScreenSpeakerSetting.objects.create(public_id=lobby.public_id, enabled=False)
     Speaker.objects.create(native_id="sonos:RINCON_REH1", kind=Speaker.SONOS, driver="sonos", name="Kitchen",
                            caps={"audio": True, "duck": True, "text": False, "volume": True, "audio_clip": True},
@@ -116,6 +158,8 @@ def new_checks(again=False):
     inventory.native_settings()
     check("native_settings() leaves the screen ids alone", settings_digest()[0] == rig["digest"],
           settings_digest()[1])
+    if os.environ.get("REH_INJECT") == "phase" and not again:
+        check("an injected failure (REH_INJECT=phase)", False, "injected")
 
 
 def old_checks():
@@ -123,7 +167,6 @@ def old_checks():
     from django.urls import reverse
     from bdh_sdk import speakers as sdk
     from hub_settings.speakers import HubSpeakers, inventory
-    from wallscreens import core
     from wallscreens.models import WallScreen
 
     rig = load()
@@ -149,10 +192,14 @@ def old_checks():
     inventory.native_settings()
     digest, text = settings_digest()
     check("app speaker settings are byte-identical on the old hub", digest == rig["digest"], text)
-    s = WallScreen.objects.create(name="Rollback enrol", secret_hash=core._hash("s3"))
-    check("the old hub enrols a screen", WallScreen.objects.filter(pk=s.pk).exists())
-    s.delete()
-    check("the old hub removes a screen", not WallScreen.objects.filter(name="Rollback enrol").exists())
+    public_id = enrol("Rollback enrol")
+    check("the old hub enrols a screen through its endpoints", WallScreen.objects.filter(public_id=public_id).exists())
+    check("the old hub's Settings -> Remove answers ok", remove(public_id))
+    check("the old hub removes it", not WallScreen.objects.filter(public_id=public_id).exists())
+    check("the old hub's picker still has no screens", not any(i.startswith("display:") for i in pairs()))
+    digest, text = settings_digest()
+    check("app speaker settings are still byte-identical after enrol/remove on the old hub", digest == rig["digest"],
+          text)
 
 
 PHASES = {"populate": populate, "new": new_checks, "old": old_checks, "new_again": lambda: new_checks(True)}

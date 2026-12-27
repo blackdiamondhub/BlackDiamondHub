@@ -328,7 +328,15 @@ class ScreenSpeakerPageTests(SpeechPageTests):
         self.assertIn('<span class="dot upd" aria-hidden="true"></span>Needs update', html)
         self.assertIn("Wall screen", html)
         self.assertNotIn("Apps may use either id", html)
-        self.assertIn("Doesn&rsquo;t apply to wall screens; they use their Pop-up chime volume.", html)
+        self.assertIn("Doesn&rsquo;t apply to wall screens; they use their Pop-up sound volume.", html)
+        self.assertIn("own speaker at its Pop-up sound volume (", html)
+        self.assertNotIn("Pop-up chime", html)
+
+    def test_display_card_heading_matches_the_speech_texts(self):
+        # Speech says "Pop-up sound volume"; the Display card it points at must be called that.
+        html = self.client.get(reverse("display_settings")).content.decode()
+        self.assertIn("<h3>Pop-up sound</h3>", html)
+        self.assertIn("Also sets how loud announcements play on this screen. 0 turns them off.", html)
 
     def test_switch(self):
         from .models import ScreenSpeakerSetting
@@ -380,7 +388,7 @@ class ScreenSpeakerPageTests(SpeechPageTests):
             ("quiet", "quiet", "neutral",
              f"Not played: Great room (Wall screen) stays quiet overnight ({navpath.settings('Display', 'Dark overnight')})."),
             ("unsupported", "volume_0", "neutral",
-             f"Not played: Great room (Wall screen) has Pop-up chime volume at 0 ({navpath.settings('Display')})."),
+             f"Not played: Great room (Wall screen) has Pop-up sound volume at 0 ({navpath.settings('Display')})."),
             ("unsupported", "switched_off", "neutral", "Not played: Great room (Wall screen) is switched off for announcements."),
             ("failed", "busy", "neutral", "Not played: Great room (Wall screen) was busy with the doorbell or the "
                                           "voice assistant. Try again in a moment."),

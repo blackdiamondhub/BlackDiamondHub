@@ -260,7 +260,7 @@ SCREEN_TEXTS = {
     "old_kiosk_unknown": ("{label} needs BDH Display 1.24 or later.", "neutral"),
     "quiet": (f"Not played: {{label}} stays quiet overnight ({navpath.settings('Display', 'Dark overnight')}).",
               "neutral"),
-    "volume_0": (f"Not played: {{label}} has Pop-up chime volume at 0 ({navpath.settings('Display')}).", "neutral"),
+    "volume_0": (f"Not played: {{label}} has Pop-up sound volume at 0 ({navpath.settings('Display')}).", "neutral"),
     "switched_off": ("Not played: {label} is switched off for announcements.", "neutral"),
     "busy": ("Not played: {label} was busy with the doorbell or the voice assistant. Try again in a moment.",
              "neutral"),

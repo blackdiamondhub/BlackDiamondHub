@@ -356,6 +356,27 @@ class SpeakerSocketTests(TransactionTestCase):
 
         self.assertEqual(async_to_sync(run)(), ("failed", ss.ERROR))
 
+    def test_non_string_page_result_is_error_and_the_socket_lives_on(self):
+        async def run():
+            comm = self.socket(self.wall.session_key)
+            self.assertTrue(await self.claimed(comm))
+            out = []
+            for bad in (["started"], {"started": 1}, 1, None, True):
+                result = await self.speak()
+                speak = await self.next_of(comm, "speak")
+                await comm.send_json_to({"type": "spoke", "id": speak["id"], "result": bad})
+                out.append(await result)
+            # The same socket still claims, speaks and acks.
+            self.assertTrue(ss.online(self.wall.id))
+            result = await self.speak()
+            speak = await self.next_of(comm, "speak")
+            await comm.send_json_to({"type": "spoke", "id": speak["id"], "result": "started"})
+            out.append(await result)
+            await comm.disconnect()
+            return out
+
+        self.assertEqual(async_to_sync(run)(), [("failed", ss.ERROR)] * 5 + [("played", "")])
+
     def test_no_socket_or_no_loop_is_offline(self):
         self.assertIsNone(ss.start(self.wall.id, PARTS, 1.0))  # no page ever connected: no web loop
         self.assertEqual(async_to_sync(ss.screen_speak)(self.wall.id, PARTS, 1.0), ("offline", ss.OFFLINE))
@@ -477,6 +498,52 @@ class SpeakerPageTests(SimpleTestCase):
                              {"at": 600}])
         self.assertEqual(self.results(got), ["started"])
         self.assertFalse(got["audio"][0]["paused"])
+
+    def test_deadlines_hold_when_media_events_beat_the_timers(self):
+        """The overdue timers haven't run yet (a busy page) but the media events have: the clock decides."""
+        # Quiet window passed, the speech is seen playing: quiet, stopped, never 'started'.
+        got = self.run_page([{"attach": 1}, self.speak(quiet_in_ms=500), {"clock": 600},
+                             {"audio": 0, "ev": "playing", "time": 0.0}])
+        self.assertEqual(self.results(got), ["quiet"])
+        self.assertTrue(got["audio"][0]["paused"])
+        # start_within passed: error, never a late 'started'.
+        got = self.run_page([{"attach": 1}, self.speak(start_within=3000), {"clock": 3001},
+                             {"audio": 0, "ev": "timeupdate", "time": 0.2}])
+        self.assertEqual(self.results(got), ["error"])
+        self.assertTrue(got["audio"][0]["paused"])
+        # A stalled chime ends after the window began: the speech part never plays.
+        got = self.run_page([{"attach": 1}, self.speak(self.two_parts(), quiet_in_ms=3000),
+                             {"audio": 0, "ev": "loadedmetadata", "duration": 1.0},
+                             {"audio": 0, "ev": "playing", "time": 0.0}, {"clock": 2800},
+                             {"audio": 0, "ev": "ended"}, {"clock": 3200}, {"at": 3200}])
+        self.assertEqual((self.results(got), got["audio"][1]["played"]), (["quiet"], 0))
+        # The gap timer plays the speech in time, then its 'playing' arrives after the window began.
+        got = self.run_page([{"attach": 1}, self.speak(self.two_parts(), quiet_in_ms=5000),
+                             {"audio": 0, "ev": "loadedmetadata", "duration": 1.0},
+                             {"audio": 0, "ev": "playing", "time": 0.0}, {"clock": 4500},
+                             {"audio": 0, "ev": "ended"}, {"at": 4800}, {"clock": 5100},
+                             {"audio": 1, "ev": "playing", "time": 0.0}])
+        self.assertEqual((self.results(got), got["audio"][1]["played"]), (["quiet"], 1))
+        self.assertTrue(got["audio"][1]["paused"])
+
+    def test_joined_clip_needs_a_margin_before_a_deadline(self):
+        joined = [{"clip": CLIP, "speech_from": 1.5}]
+        # Speech due at 1.5 s, window at 2 s: within the 1 s margin, so nothing plays.
+        got = self.run_page([{"attach": 1}, self.speak(joined, quiet_in_ms=2000)])
+        self.assertEqual((self.results(got), got["audio"][0]["played"]), (["quiet"], 0))
+        got = self.run_page([{"attach": 1}, self.speak(joined, start_within=2000)])
+        self.assertEqual((self.results(got), got["audio"][0]["played"]), (["error"], 0))
+        # With room to spare it plays and starts.
+        got = self.run_page([{"attach": 1}, self.speak(joined, quiet_in_ms=3000),
+                             {"audio": 0, "ev": "playing", "time": 0.0}, {"clock": 1600},
+                             {"audio": 0, "ev": "timeupdate", "time": 1.6}])
+        self.assertEqual(self.results(got), ["started"])
+        # The clip stalled and its speech is reached after the window began: stopped, quiet.
+        got = self.run_page([{"attach": 1}, self.speak(joined, quiet_in_ms=3000),
+                             {"audio": 0, "ev": "playing", "time": 0.0}, {"clock": 3100},
+                             {"audio": 0, "ev": "timeupdate", "time": 1.6}])
+        self.assertEqual(self.results(got), ["quiet"])
+        self.assertTrue(got["audio"][0]["paused"])
 
     def test_cancel_and_socket_loss_drop_it_silently(self):
         got = self.run_page([{"attach": 1}, self.speak(), {"msg": {"type": "speak_cancel", "id": "r" * 16}},
