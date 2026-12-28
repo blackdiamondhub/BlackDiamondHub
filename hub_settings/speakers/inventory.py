@@ -453,9 +453,15 @@ def label(row):
     return out if row.online else out + " - offline"
 
 
+def screens_first(row):
+    """The first part of every speaker list's sort key: wall screens come before every other speaker (#601).
+    ``pairs``, ``devices`` and Settings → Speech all sort by it, then by their own order."""
+    return 0 if row.kind == DISPLAY else 1
+
+
 def pairs():
-    """``[(native id, "Name (Sonos)")]`` by label, for ``list_speakers``."""
-    return sorted(((r.native_id, label(r)) for r in rows()), key=lambda p: p[1].lower())
+    """``[(native id, "Name (Sonos)")]``, wall screens first, then by label, for ``list_speakers``."""
+    return [(r.native_id, label(r)) for r in sorted(rows(), key=lambda r: (screens_first(r), label(r).lower()))]
 
 
 def device(row):
@@ -464,7 +470,7 @@ def device(row):
 
 
 def devices():
-    return [device(r) for r in sorted(rows(), key=lambda r: (r.name.lower(), r.native_id))]
+    return [device(r) for r in sorted(rows(), key=lambda r: (screens_first(r), r.name.lower(), r.native_id))]
 
 
 def _lookup(ids):

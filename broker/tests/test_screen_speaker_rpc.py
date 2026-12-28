@@ -50,6 +50,20 @@ class ScreenSpeakerRpcTests(RpcTestCase):
         self.assertIn(self.screen, self.listed(self.smarthq))
         self.assertIsNone(inventory.caller.get())
 
+    def test_screens_come_first_through_the_broker(self):
+        # #601: every app gets the wall screens at the top, the other speakers in their usual order.
+        from hub_settings.test_speaker_order import OTHERS, assert_screens_first, make_mixed
+
+        make_mixed()
+        attic = "display:" + Wall("Attic").id
+        for install in (self.announcements, self.smarthq, self.radio):
+            with self.subTest(install.app_id):
+                assert_screens_first(self, self.listed(install), [attic, self.screen])
+                assert_screens_first(self, [d["id"] for d in self.ok("speakers.devices", {}, install=install)],
+                                         [attic, self.screen])
+        # An app that isn't offered screens sees the same order without them.
+        self.assertEqual(self.listed(self.timers), OTHERS)
+
     def test_an_app_that_speaks_through_alerts_cant_target_a_screen(self):
         start = mock.Mock(side_effect=AssertionError("sent to a screen"))
         with mock.patch("hub.screen_speakers.start", start), \
