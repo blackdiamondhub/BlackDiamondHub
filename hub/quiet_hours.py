@@ -60,13 +60,34 @@ def quiet_now(now=None):
     return is_night(now or timezone.now(), night_window(), site_tz())
 
 
-def checker():
-    """A no-argument function answering :func:`quiet_now` for the window and zone read now: no database, so
-    the speakers' event loop can ask it right before every playback attempt."""
-    from django.utils import timezone
+class Checker:
+    """Answers :func:`quiet_now` for one window and zone without the database, so the speakers' event loop
+    (and the web loop, for wall screens) can ask right before every playback attempt."""
 
-    window, tz = night_window(), site_tz()
-    return lambda: is_night(timezone.now(), window, tz)
+    def __init__(self, window, tz):
+        self.window, self.tz = window, tz
+
+    def __call__(self):
+        from django.utils import timezone
+
+        return is_night(timezone.now(), self.window, self.tz)
+
+    def starts_in(self, now=None):
+        """Seconds until quiet hours begin, or None while they are on (or never begin)."""
+        from django.utils import timezone
+
+        start, end = self.window
+        now = now or timezone.now()
+        if start == end or is_night(now, self.window, self.tz):
+            return None
+        local = now.astimezone(self.tz)
+        exact = local.hour * 60 + local.minute + (local.second + local.microsecond / 1e6) / 60
+        return ((start - exact) % 1440) * 60
+
+
+def checker():
+    """A :class:`Checker` for the window and zone read now."""
+    return Checker(night_window(), site_tz())
 
 
 def status(now=None):

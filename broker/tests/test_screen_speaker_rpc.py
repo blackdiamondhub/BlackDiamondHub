@@ -27,7 +27,7 @@ class ScreenSpeakerRpcTests(RpcTestCase):
         self.announcements = make_install("announcements", requested=SPEAKS, upstream="http://127.0.0.1:9212")
         self.timers = make_install("timers", requested=SPEAKS, upstream="http://127.0.0.1:9213")
         self.radio = make_install("radio", requested=[g.SPEAKERS], upstream="http://127.0.0.1:9214")
-        for target, value in (("hub.screen_speakers.quiet_now", False), ("hub.screen_speakers.volume", 70)):
+        for target, value in (("hub.screen_speakers.volume", 70),):
             patcher = mock.patch(target, return_value=value)
             patcher.start()
             self.addCleanup(patcher.stop)

@@ -411,8 +411,7 @@ class ScreenSpeakerPageTests(SpeechPageTests):
              "Great room (Wall screen) can't play announcements until its BDH Display app is updated "
              "(it has 1.18; needs 1.24 or later)."),
             ("offline", "old_kiosk_unknown", "neutral", "Great room (Wall screen) needs BDH Display 1.24 or later."),
-            ("quiet", "quiet", "neutral",
-             f"Not played: Great room (Wall screen) stays quiet overnight ({navpath.settings('Display', 'Dark overnight')})."),
+            ("quiet", "quiet", "neutral", "Not played: Great room (Wall screen) is in quiet hours."),
             ("unsupported", "volume_0", "neutral",
              f"Not played: Great room (Wall screen) has Pop-up sound volume at 0 ({navpath.settings('Display')})."),
             ("unsupported", "switched_off", "neutral", "Not played: Great room (Wall screen) is switched off for announcements."),

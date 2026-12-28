@@ -109,7 +109,7 @@ class ScreenSpeakerPageTest(SeleniumTestCase):
         gid = "display:" + self.great.id
         for status, reason, cls, text in (
                 ("played", "", "ok", "Played on Great room (Wall screen)."),
-                ("quiet", "quiet", "neutral", "Not played: Great room (Wall screen) stays quiet overnight"),
+                ("quiet", "quiet", "neutral", "Not played: Great room (Wall screen) is in quiet hours."),
                 ("failed", "timeout", "bad", "Sent, but Great room (Wall screen) didn't confirm it played.")):
             def fake(_self, message, ids, detail=False, reasons=None, **kw):
                 if reason:

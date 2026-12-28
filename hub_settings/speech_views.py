@@ -253,13 +253,13 @@ def speaker_enabled(request):
 # speaker's bare label (never with " - offline").
 PLAYED_TEXT = ("Played on {label}.", "ok")
 UNCONFIRMED = ("Sent, but {label} didn't confirm it played.", "error")
+QUIET_TEXT = ("Not played: {label} is in quiet hours.", "neutral")  # every kind of speaker, screens too
 SCREEN_TEXTS = {
     "offline": ("{label} is offline. Check that the screen is on and showing the hub.", "error"),
     "old_kiosk": ("{label} can't play announcements until its BDH Display app is updated "
                   "(it has {version}; needs 1.24 or later).", "neutral"),
     "old_kiosk_unknown": ("{label} needs BDH Display 1.24 or later.", "neutral"),
-    "quiet": (f"Not played: {{label}} stays quiet overnight ({navpath.settings('Display', 'Dark overnight')}).",
-              "neutral"),
+    "quiet": QUIET_TEXT,
     "volume_0": (f"Not played: {{label}} has Pop-up sound volume at 0 ({navpath.settings('Display')}).", "neutral"),
     "switched_off": ("Not played: {label} is switched off for announcements.", "neutral"),
     "busy": ("Not played: {label} was busy with the doorbell or the voice assistant. Try again in a moment.",
@@ -269,7 +269,7 @@ OTHER_TEXTS = {
     "offline": ("{label} is offline.", "error"),
     "unsupported": ("Not played: {label} can't play this.", "neutral"),
     "switched_off": ("Not played: {label} is switched off for announcements.", "neutral"),
-    "quiet": ("Not played: {label} is in quiet hours.", "neutral"),
+    "quiet": QUIET_TEXT,
     "failed": ("{label} didn't play it.", "error"),
 }
 
