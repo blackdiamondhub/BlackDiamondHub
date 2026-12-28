@@ -332,6 +332,27 @@ class ScreenSpeakerPageTests(SpeechPageTests):
         self.assertIn("own speaker at its Pop-up sound volume (", html)
         self.assertNotIn("Pop-up chime", html)
 
+    def test_screens_come_first_on_the_page(self):
+        # #601: the Speakers table and the Test picker both start with the wall screens.
+        import re
+
+        from .speakers import HubSpeakers, inventory
+        from .test_speaker_order import TABLE_OTHERS, assert_screens_first, make_mixed
+
+        make_mixed()
+        screens = [self.gid, "display:" + self.lobby.id]  # "Great room", "Lobby Screen"
+        with mock.patch.object(inventory, "_safe_refresh"), \
+                mock.patch("bdh_sdk.speakers.list_speakers", side_effect=HubSpeakers().list_speakers):
+            page = self.client.get(self.url)
+        assert_screens_first(self, [r["row"].native_id for r in page.context["speaker_rows"]], screens,
+                             TABLE_OTHERS)
+        assert_screens_first(self, [i for i, _label in page.context["speakers"]], screens)
+        html = page.content.decode()
+        # The rendered order, not just the context: table rows, then the Test picker's options.
+        assert_screens_first(self, re.findall(r'data-speaker="([^"]+)"', html), screens, TABLE_OTHERS)
+        options = re.findall(r'<option value="((?:display|sonos|alexa|ha):[^"]+)"', html)
+        assert_screens_first(self, options, screens)
+
     def test_display_card_heading_matches_the_speech_texts(self):
         # Speech says "Pop-up sound volume"; the Display card it points at must be called that.
         html = self.client.get(reverse("display_settings")).content.decode()

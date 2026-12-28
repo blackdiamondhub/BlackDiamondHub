@@ -55,7 +55,7 @@ def _status(row):
 
 def _speaker_rows():
     rows = list(Speaker.objects.order_by("name", "native_id")) + inventory.screen_rows()
-    rows.sort(key=lambda r: (r.name.lower(), r.native_id))
+    rows.sort(key=lambda r: (inventory.screens_first(r), r.name.lower(), r.native_id))
     return [{"row": r, "can": CAN.get(r.kind, "-"), "label": inventory.label(r), "status": _status(r)}
             for r in rows]
 
