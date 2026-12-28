@@ -20,6 +20,10 @@ from hub import alerts, screen_speakers as ss, screens
 from hub_settings.models import ScreenSpeakerSetting
 from hub_settings.speakers import inventory
 from wallscreens.tests.rig import Wall
+from hub.tests import clocks
+
+# Every test here runs at 23:30 and at 12:00, so one that leans on the time of day fails on every run.
+load_tests = clocks.night_and_noon
 
 HUB = "http://testserver:8000"
 CLIP = "/speech/clip/" + "a" * 64 + ".mp3?exp=9999999999&sig=" + "b" * 64

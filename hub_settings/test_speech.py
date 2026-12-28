@@ -10,6 +10,10 @@ from django.utils import timezone
 
 from . import speech, vault
 from .models import AppSetting, Speaker, SpeechClip
+from hub.tests import clocks
+
+# Every test here runs at 23:30 and at 12:00, so one that leans on the time of day fails on every run.
+load_tests = clocks.night_and_noon
 
 KEY = b"\x07" * 32
 AZURE_SECRET = "azure-speech-key-0123456789abcdef"
@@ -29,6 +33,10 @@ class SpeechCase(TestCase):
         speech.clear_memory()
         speech.clear_voices()
         self.addCleanup(speech.clear_memory)
+        # The SDK's own Home Assistant clip cache too, or a test that runs twice gets its first run's clip.
+        patcher = mock.patch.dict(speakers._tts_cache, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         # Nothing here may reach the network.
         for target in ("requests.post", "requests.get"):
             patcher = mock.patch(f"hub_settings.speech.{target}", side_effect=AssertionError("network"))

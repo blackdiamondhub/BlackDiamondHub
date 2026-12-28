@@ -16,6 +16,10 @@ from django.utils import timezone
 from . import speakers as hub
 from .models import AppSetting, Speaker, SpeechClip
 from .speakers import audio, clips, inventory, loop, sonos
+from hub.tests import clocks
+
+# Every test here runs at 23:30 and at 12:00, so one that leans on the time of day fails on every run.
+load_tests = clocks.night_and_noon
 
 # One MPEG-2 layer III frame, 24 kHz mono 64 kbps: 192 bytes, 576 samples (24 ms).
 FRAME_24K = b"\xff\xf3\x84\xc0" + bytes(188)

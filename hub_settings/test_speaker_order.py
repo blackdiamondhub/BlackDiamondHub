@@ -10,6 +10,10 @@ from django.test import TestCase
 
 from .models import Speaker
 from .speakers import inventory
+from hub.tests import clocks
+
+# Every test here runs at 23:30 and at 12:00, so one that leans on the time of day fails on every run.
+load_tests = clocks.night_and_noon
 
 # Non-screen speakers in their order before #601 (label/name order), which they must keep.
 OTHERS = ["sonos:RINCON_ATRIUM", "sonos:RINCON_BASEMENT", "alexa:1:media_player.bedroom", "ha:1:media_player.zed"]
