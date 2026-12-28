@@ -64,25 +64,34 @@ class Checker:
     """Answers :func:`quiet_now` for one window and zone without the database, so the speakers' event loop
     (and the web loop, for wall screens) can ask right before every playback attempt."""
 
-    def __init__(self, window, tz):
-        self.window, self.tz = window, tz
+    def __init__(self, window, tz, clock=None):
+        self.window, self.tz, self.clock = window, tz, clock
 
-    def __call__(self):
+    def now(self):
         from django.utils import timezone
 
-        return is_night(timezone.now(), self.window, self.tz)
+        return (self.clock or timezone.now)()
+
+    def __call__(self):
+        return is_night(self.now(), self.window, self.tz)
+
+    def state(self, now=None):
+        """``(quiet, starts_in)`` from ONE clock sample, so a boundary crossed between two reads can't give
+        "not quiet" and "no start ahead" together."""
+        now = now or self.now()
+        if is_night(now, self.window, self.tz):
+            return True, None
+        return False, self.starts_in(now)
 
     def starts_in(self, now=None):
         """Seconds until quiet hours begin, or None while they are on (or never begin)."""
-        from django.utils import timezone
-
         start, end = self.window
-        now = now or timezone.now()
+        now = now or self.now()
         if start == end or is_night(now, self.window, self.tz):
             return None
         local = now.astimezone(self.tz)
-        exact = local.hour * 60 + local.minute + (local.second + local.microsecond / 1e6) / 60
-        return ((start - exact) % 1440) * 60
+        exact = local.hour * 3600 + local.minute * 60 + local.second + local.microsecond / 1e6
+        return (start * 60 - exact) % 86400
 
 
 def checker():

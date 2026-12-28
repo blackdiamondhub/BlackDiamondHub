@@ -238,7 +238,8 @@ async def screen_speak(public_id, parts, wait, request_id=None, quiet=None):
     """Play ``parts`` (``[{"clip": signed path, "speech_from": s or None}]``) on ``public_id``'s speaker
     socket; ``(status, reason)`` with status one of played, failed, offline, quiet, unsupported. ``quiet()``
     is the shared quiet-hours check every speaker takes (None: the caller doesn't respect quiet hours),
-    asked right before ``speak`` is sent; its ``starts_in()`` becomes the page's start deadline."""
+    asked right before ``speak`` is sent; a :class:`hub.quiet_hours.Checker`'s ``state()`` gives that answer and the
+    page's start deadline from one clock sample."""
     from channels.db import database_sync_to_async
     from channels.layers import get_channel_layer
 
@@ -257,17 +258,19 @@ async def screen_speak(public_id, parts, wait, request_id=None, quiet=None):
         return "failed", BUSY_HUB
     quiet_in = None
     if quiet is not None:
-        if quiet():  # the last check before anything is sent, as for every other speaker
+        # The last check before anything is sent, as for every other speaker. A Checker answers "quiet now?"
+        # and "how long until quiet?" from one clock sample; two reads could straddle the start.
+        sample = getattr(quiet, "state", None)
+        is_quiet, quiet_in = sample() if sample is not None else (quiet(), None)
+        if is_quiet:
             return "quiet", QUIET
-        starts_in = getattr(quiet, "starts_in", None)
-        quiet_in = starts_in() if starts_in is not None else None
     request_id = request_id or uuid.uuid4().hex
     future = asyncio.get_running_loop().create_future()
     _pending[request_id] = Pending(channel, public_id, session_key, future)  # before the send: a fast reply finds it
     speak = {"id": request_id, "volume": state["volume"], "start_within": max(0, int((wait - 1.0) * 1000)),
              "parts": [{"clip": p["clip"], "speech_from": p.get("speech_from")} for p in parts]}
     if quiet_in is not None and quiet_in < wait:
-        speak["quiet_in_ms"] = max(0, int(quiet_in * 1000))
+        speak["quiet_in_ms"] = max(0, round(quiet_in * 1000))
     sent = time.monotonic()
     try:
         await layer.send(channel, {"type": "hub.speak", "speak": speak})

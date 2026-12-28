@@ -144,6 +144,18 @@ class QuietTests(SimpleTestCase):
         c = self.checker(timezone.utc, (60, 60))
         self.assertIsNone(c.starts_in(self.at(timezone.utc, 0, 30)))
 
+    def test_state_reads_the_clock_once(self):
+        from hub import quiet_hours
+
+        start = self.at(timezone.utc, 22, 0)
+        clock = mock.Mock(side_effect=[start - timedelta(milliseconds=50), start + timedelta(milliseconds=50)])
+        c = quiet_hours.Checker((22 * 60, 7 * 60), timezone.utc, clock=clock)
+        quiet, starts_in = c.state()
+        self.assertEqual(clock.call_count, 1)
+        self.assertFalse(quiet)
+        self.assertAlmostEqual(starts_in, 0.05, places=3)
+        self.assertEqual(c.state(), (True, None))  # the next sample is past the start
+
     def test_ack_wait(self):
         self.assertEqual(ss.ack_wait(0), ss.ACK_BASE)
         self.assertEqual(ss.ack_wait(1.5), ss.ACK_BASE + 1.5)
@@ -326,8 +338,10 @@ class SpeakerSocketTests(TransactionTestCase):
                                                 "off": ("unsupported", ss.SWITCHED_OFF)})
 
     def test_quiet_window_starting_soon_is_sent_with_the_page_deadline(self):
-        quiet = mock.Mock(return_value=False)
-        quiet.starts_in.return_value = 2.0
+        from hub import quiet_hours
+
+        start = datetime(2026, 12, 15, 22, 0, tzinfo=timezone.utc)
+        quiet = quiet_hours.Checker((22 * 60, 7 * 60), timezone.utc, clock=lambda: start - timedelta(seconds=2))
 
         async def run():
             comm = self.socket(self.wall.session_key)
@@ -342,7 +356,40 @@ class SpeakerSocketTests(TransactionTestCase):
         speak, out = async_to_sync(run)()
         self.assertEqual(speak["quiet_in_ms"], 2000)
         self.assertEqual(out, ("quiet", ss.QUIET))
-        quiet.assert_called()  # rechecked right before the speak went out
+
+    def test_the_boundary_crossed_during_the_send_check_still_carries_a_deadline(self):
+        # The clock crosses 22:00 between reads. One sample per check: either quiet (nothing sent) or a speak
+        # with the deadline; never "not quiet" from before 22:00 and "no start ahead" from after it.
+        from hub import quiet_hours
+
+        start = datetime(2026, 12, 15, 22, 0, tzinfo=timezone.utc)
+        reads = iter([start - timedelta(milliseconds=50)])
+        quiet = quiet_hours.Checker((22 * 60, 7 * 60), timezone.utc,
+                                    clock=lambda: next(reads, start + timedelta(milliseconds=50)))
+
+        async def run():
+            comm = self.socket(self.wall.session_key)
+            self.assertTrue(await self.claimed(comm))
+            result = await self.speak(wait=3.0, quiet=quiet)
+            speak = await self.next_of(comm, "speak")
+            await comm.send_json_to({"type": "spoke", "id": speak["id"], "result": "quiet"})
+            await result
+            await comm.disconnect()
+            return speak
+
+        speak = async_to_sync(run)()
+        self.assertEqual(speak.get("quiet_in_ms"), 50)
+        # And once past it, nothing goes out at all.
+        out = async_to_sync(self._speak_only)(quiet)
+        self.assertEqual(out, ("quiet", ss.QUIET))
+
+    async def _speak_only(self, quiet):
+        comm = self.socket(self.wall.session_key)
+        self.assertTrue(await self.claimed(comm))
+        out = await (await self.speak(wait=3.0, quiet=quiet))
+        self.assertTrue(await comm.receive_nothing(timeout=0.2))
+        await comm.disconnect()
+        return out
 
     def test_full_pending_table_is_busy_hub(self):
         async def run():
