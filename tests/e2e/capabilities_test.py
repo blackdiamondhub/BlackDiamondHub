@@ -326,15 +326,15 @@ from broker import ha_policy, services
 from broker.models import AppInstall, HaTargetPick
 services.save_ha_access({SCOPED!r}, picks={{"pick:cover.*": ["cover.garage"]}}, by="e2e")
 i = AppInstall.objects.get(app_id={SCOPED!r})
-print(json.dumps({{"granted": list(i.granted_permissions or ()), "cap": ha_policy.pick_key("pick:cover.*"),
-                  "picks": sorted([p.cap, p.target] for p in HaTargetPick.objects.filter(install=i))}}))
+print(json.dumps({{"granted": list(i.granted_permissions or ()), "key": list(ha_policy.pick_key("pick:cover.*")),
+                  "picks": sorted([p.instance, p.cap, p.target] for p in HaTargetPick.objects.filter(install=i))}}))
 """)
 
 
 def _assert_garage_picked():
     saved = _pick_garage()
     assert SCOPED_GRANT in saved["granted"], saved
-    assert saved["picks"] == [[saved["cap"], "cover.garage"]], saved
+    assert saved["picks"] == [[*saved["key"], "cover.garage"]], saved  # (instance, cap, entity)
 
 
 def _container_evidence(timeout=60):
