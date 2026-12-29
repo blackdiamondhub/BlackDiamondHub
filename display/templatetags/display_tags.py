@@ -45,6 +45,7 @@ def screensaver(context):
         request = context.get("request")
         if request is not None:
             config["wake"] = reverse("display_wake")
+            config["wake_token"] = reverse("display_wake_token")
             config["csrf"] = get_token(request)
     return {"enabled": True, "config": {**config, "api": api, "burn_key": BURN_KEY, "burn_every": BURN_EVERY_MS,
                                         "burn_shift": BURN_SHIFT}}

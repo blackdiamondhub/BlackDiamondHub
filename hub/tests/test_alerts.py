@@ -813,6 +813,20 @@ class AlertQueueJsTests(SimpleTestCase):
         self.assertEqual(self.checks(s["asked"]), [(1, ["d1"])])
         self.assertEqual(s["new"]["title"], "Front door open")
 
+    def test_after_a_reconnect_the_hubs_real_answer_keeps_the_old_alert_closed(self):
+        """The new socket never delivered d1, so the real hub clears it in both the open's plain sync and
+        the queue's check (hub/alerts.py _stale). It stays closed; a fresh alert on the new socket still
+        waits behind a held call and drains after it."""
+        s = self.play(*self.held_call(), self.door(ttl=90), {"frame": "hangup"}, {"call": "reconnect"},
+                      {"open": True}, {"reply": ["d1"]}, {"answer": ["d1"], "sock": 1}, {"advance": 2000},
+                      {"snap": "cleared"},
+                      self.cam("c2"), {"frame": "hold"}, self.door("d3", ttl=90), {"frame": "hangup"},
+                      {"answer": [], "sock": 1}, {"snap": "fresh"})
+        self.assertFalse(s["cleared"]["open"])
+        self.assertEqual(self.checks(s["cleared"]), [(0, ["d1"]), (1, ["d1"])])  # asked once per socket, no more
+        self.assertEqual(self.checks(s["fresh"]), [(1, ["d3"])])
+        self.assertEqual(s["fresh"]["title"], "Front door open")
+
     def test_a_socket_that_drops_mid_check_asks_again_once_back(self):
         s = self.play(*self.held_call(), self.door(), {"frame": "hangup"}, {"drop": True},
                       {"advance": 1000}, {"open": True}, {"answer": [], "sock": 1}, {"snap": "s"})

@@ -132,7 +132,11 @@ def wake(ip):
         slept = state.get(SLEPT) or []
         if ip not in slept:
             return False
-        send(ip, "display_on")
+        # Not sent (Connect isn't set up any more, or the console has no screen at this address): the
+        # screen is still dark, so its record stays for the next pop-up or the morning sweep to try again.
+        if not send(ip, "display_on"):
+            log.warning("Connect screen %s not turned on for a pop-up (Connect not set up, or no such screen)", ip)
+            return False
         left = [s for s in slept if s != ip]
         if left:
             state.set(SLEPT, left)
@@ -151,11 +155,12 @@ def wake_due():
     woken, left = [], []
     for ip in slept:
         try:
-            send(ip, "display_on")
-            woken.append(ip)
+            sent = send(ip, "display_on")
         except ConnectError as exc:
             log.warning("%s", exc)
-            left.append(ip)
+            sent = False
+        # Only a screen the console turned on is done; one it couldn't (not set up, no such screen) waits.
+        (woken if sent else left).append(ip)
     if left:
         state.set(SLEPT, left)
     else:

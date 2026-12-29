@@ -199,10 +199,30 @@
 
     /* Something is showing on the screen (alerts.js, a new pop-up): if the hub turned this Connect screen's
        backlight off for the night, turn it back on. Same-origin and CSRF-checked (display/views.py wake_api);
-       a no-op on any other screen. It sleeps again through the saver, as after a tap. */
+       a no-op on any other screen. It sleeps again through the saver, as after a tap.
+       The token is read when posting, and a 403 (the session's token rotated since the page loaded, e.g. a
+       wall-screen sign-in) fetches the current one and tries once more. */
+    function csrfNow() {
+        // A csrftoken cookie if the hub ever sets one; with the token in the session (today) it's the page's.
+        const m = /(?:^|;\s*)csrftoken=([^;]+)/.exec(document.cookie || '');
+        return m ? decodeURIComponent(m[1]) : cfg.csrf || '';
+    }
+
+    function postWake() {
+        return fetch(cfg.wake, {method: 'POST', credentials: 'same-origin',
+                                headers: {'X-CSRFToken': csrfNow(), 'Accept': 'application/json'}});
+    }
+
     function light() {
-        if (!cfg.wake || !cfg.csrf) return;
-        fetch(cfg.wake, {method: 'POST', credentials: 'same-origin', headers: {'X-CSRFToken': cfg.csrf}})
+        if (!cfg.wake) return;
+        postWake()
+            .then(r => (r.status !== 403 || !cfg.wake_token) ? r
+                : fetch(cfg.wake_token, {credentials: 'same-origin', cache: 'no-store'})
+                    .then(t => t.json())
+                    .then(t => {
+                        if (t && typeof t.csrf === 'string' && t.csrf) cfg.csrf = t.csrf;
+                        return postWake();
+                    }))
             .then(r => r.json())
             .then(d => {
                 if (d && d.awake) sleptAt = 0;
