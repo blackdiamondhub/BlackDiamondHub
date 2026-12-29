@@ -114,7 +114,7 @@
 
     <section class="hst-card">
         <h3>Speakers</h3>
-        <p class="hst-sp-note" data-speakers-note>Sonos rooms play the chime and the message together and lower the music while it plays. Alexa speaks the message itself. Wall screens play it through the screen&rsquo;s own speaker at its Pop-up sound volume ({% navpath "Settings" "Display" %}). They stay quiet overnight and skip it while the doorbell talk-back or the voice assistant is in use.{% if apps_sentence %} {{ apps_sentence }}{% endif %} Other Home Assistant players that can announce play through Home Assistant. Switch off anything apps shouldn&rsquo;t offer (TVs, cars, groups): apps won&rsquo;t show it and it never plays.</p>
+        <p class="hst-sp-note" data-speakers-note>Sonos rooms play the chime and the message together and lower the music while it plays. Alexa speaks the message itself. Wall screens play it through the screen&rsquo;s own speaker at its Pop-up sound volume ({% navpath "Settings" "Display" %}). They skip it while the doorbell talk-back or the voice assistant is in use.{% if apps_sentence %} {{ apps_sentence }}{% endif %} Other Home Assistant players that can announce play through Home Assistant. Switch off anything apps shouldn&rsquo;t offer (TVs, cars, groups): apps won&rsquo;t show it and it never plays.</p>
         {% if speaker_rows %}
         <table class="hst-sp-table">
             <thead><tr><th class="sw">Offer for announcements</th><th>Name</th><th>Kind</th><th>Can</th><th>Status</th><th class="ids">Ids</th></tr></thead>

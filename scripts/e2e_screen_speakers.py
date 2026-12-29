@@ -161,8 +161,10 @@ def rpc(token, op, payload):
         return e.code, json.loads(e.read() or b"{}")
 
 
-def announce(token, ids, message="The washer is done"):
+def announce(token, ids, message="The washer is done", respect=False):
     payload = {"message": message, "speakers": ids, "detail": True}
+    if respect:
+        payload["respect_quiet_hours"] = True
     status, body = rpc(token, "speakers.announce", payload)
     if status == 429:  # the broker's per-app rate limit (a real app waits too)
         time.sleep(float(body.get("error", {}).get("retry_after", 5)) + 0.5)
@@ -641,9 +643,15 @@ def run():
         display_set(night="true", night_from=(now - timedelta(hours=1)).strftime("%H:%M"),
                     night_until=(now + timedelta(hours=1)).strftime("%H:%M"))
         time.sleep(32)
-        got = announce(ann, [gid])
-        case("inside Dark overnight -> quiet, and no speak reaches the page",
+        # Quiet hours are the shared ones (#602): the Dark overnight window makes the hub's quiet hours,
+        # which a screen follows like any speaker when the app respects them, and only then.
+        got = announce(ann, [gid], respect=True)
+        case("in quiet hours, respected -> quiet, and no speak reaches the page",
              got == {gid: "quiet"} and speaks_now(a) == before, (got, speaks_now(a) - before))
+        got = announce(ann, [gid])
+        case("in quiet hours, not respected -> played (Dark overnight alone doesn't silence a screen)",
+             got == {gid: "played"} and speaks_now(a) == before + 1, (got, speaks_now(a) - before))
+        before = speaks_now(a)
         display_set(night="false", chime_volume="0")
         time.sleep(32)
         got = announce(ann, [gid])

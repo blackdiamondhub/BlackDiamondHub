@@ -16,6 +16,10 @@ from django.utils import timezone
 from . import speakers as hub
 from .models import AppSetting, Speaker, SpeechClip
 from .speakers import audio, clips, inventory, loop, sonos
+from hub.tests import clocks
+
+# Every test here runs at 23:30 and at 12:00, so one that leans on the time of day fails on every run.
+load_tests = clocks.night_and_noon
 
 # One MPEG-2 layer III frame, 24 kHz mono 64 kbps: 192 bytes, 576 samples (24 ms).
 FRAME_24K = b"\xff\xf3\x84\xc0" + bytes(188)
@@ -768,9 +772,6 @@ class RouteClassTests(SimpleTestCase):
     SENDERS = {"sonos": "_sonos_play", "ha_media": "_media", "display": "_display", "alexa": "_alexa"}
 
     def setUp(self):
-        patcher = mock.patch("hub.screen_speakers.quiet_now", return_value=False)
-        patcher.start()
-        self.addCleanup(patcher.stop)
         patcher = mock.patch("hub.screen_speakers.volume", return_value=70)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -852,12 +853,10 @@ class RouteClassTests(SimpleTestCase):
             (screen_row(online=False, reason="old_kiosk"), {}, (sdk.OFFLINE, "old_kiosk")),
             (screen_row(online=False), {}, (sdk.OFFLINE, "offline")),
             (screen_row(enabled=False), {}, (sdk.UNSUPPORTED, "switched_off")),
-            (screen_row(), {"quiet_now": True}, (sdk.QUIET, "quiet")),
             (screen_row(), {"volume": 0}, (sdk.UNSUPPORTED, "volume_0")),
         ]
         for r, patch, want in cases:
             with self.subTest(want), \
-                    mock.patch("hub.screen_speakers.quiet_now", return_value=patch.get("quiet_now", False)), \
                     mock.patch("hub.screen_speakers.volume", return_value=patch.get("volume", 70)):
                 reasons = {}
                 jobs, statuses = hub.plan({"d": r}, "hi", reasons)
@@ -926,9 +925,7 @@ class ScreenBackendTests(BackendCase):
         screen_speakers.mark("chan.x", self.wall.id, "k")
         self.screen = "display:" + self.wall.id
         self.start = mock.Mock(return_value=_done("played"))
-        self.screen_quiet = mock.Mock(return_value=False)
         for patcher in (mock.patch("hub.screen_speakers.start", self.start),
-                        mock.patch("hub.screen_speakers.quiet_now", self.screen_quiet),
                         mock.patch("hub.screen_speakers.volume", return_value=70)):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -943,60 +940,80 @@ class ScreenBackendTests(BackendCase):
     def test_announce_plays_the_chime_and_speech_on_the_screen(self):
         self.assertEqual(sdk.announce("Dinner", [self.screen], chime="ding-dong", detail=True),
                          {self.screen: sdk.PLAYED})
-        public_id, parts, wait = self.start.call_args.args
+        public_id, parts, wait, quiet = self.start.call_args.args
+        self.assertIsNone(quiet)  # the app didn't ask to respect quiet hours
         self.assertEqual(public_id, self.wall.id)
         self.assertEqual(len(parts), 1)
         self.assertGreater(parts[0]["speech_from"], 0)
         self.assertGreater(wait, parts[0]["speech_from"])
 
-    def test_quiet_fallback_skips_other_speakers_not_screens(self):
-        # 23:30 with Dark overnight off: the shared 22:00–07:00 fallback keeps the Sonos quiet, the screen plays.
+    def test_shared_quiet_hours_keep_screens_quiet_like_the_others(self):
+        # #602: a screen takes the same quiet hours as the Sonos next to it, and only when the app asks.
         ids = ["media_player.kitchen", self.screen]
         with mock.patch("hub.quiet_hours.quiet_now", return_value=True), \
                 mock.patch("hub.quiet_hours.checker", return_value=lambda: True):
             self.assertEqual(sdk.announce("Hi", ids, detail=True, respect_quiet_hours=True),
-                             {"media_player.kitchen": sdk.QUIET, self.screen: sdk.PLAYED})
-        self.play_clip.assert_not_called()
+                             {"media_player.kitchen": sdk.QUIET, self.screen: sdk.QUIET})
+            self.assertEqual(sdk.announce("Hi", [self.screen], respect_quiet_hours=True), sdk.QUIET)
+            self.play_clip.assert_not_called()
+            self.start.assert_not_called()
+            # Without the flag, quiet hours change nothing, for either.
+            self.assertEqual(sdk.announce("Hi", ids, detail=True),
+                             {"media_player.kitchen": sdk.PLAYED, self.screen: sdk.PLAYED})
+        self.start.assert_called_once()
+        self.assertIsNone(self.start.call_args.args[3])  # no quiet() handed to the web loop either
+
+    def test_dark_overnight_alone_never_silences_a_screen(self):
+        # The display is in its Dark overnight window right now (the rig runs on UTC).
+        from django.utils import timezone
+
+        from hub.quiet_hours import site_tz
+
+        local = timezone.now().astimezone(site_tz())
+        minute = local.hour * 60 + local.minute
+        night = {"from": (minute - 60) % 1440, "until": (minute + 60) % 1440, "offset": 0}
+        ids = ["media_player.kitchen", self.screen]
+        with mock.patch("display.schedule.window", return_value=night):
+            self.assertEqual(sdk.announce("Hi", ids, detail=True),
+                             {"media_player.kitchen": sdk.PLAYED, self.screen: sdk.PLAYED})
+            # It is the hub's quiet hours (the display's night makes them), for everyone who respects them.
+            self.assertEqual(sdk.announce("Hi", ids, detail=True, respect_quiet_hours=True),
+                             {"media_player.kitchen": sdk.QUIET, self.screen: sdk.QUIET})
         self.start.assert_called_once()
 
-    def test_dark_overnight_silences_screens_whatever_the_app_asked(self):
-        self.screen_quiet.return_value = True
-        ids = ["media_player.kitchen", self.screen]
-        hub_quiet = mock.patch("hub.quiet_hours.quiet_now", return_value=False)
-        hub_quiet.start()
-        self.addCleanup(hub_quiet.stop)
-        hub_checker = mock.patch("hub.quiet_hours.checker", return_value=lambda: False)
-        hub_checker.start()
-        self.addCleanup(hub_checker.stop)
-        for respect in (False, True):
-            with self.subTest(respect=respect):
-                self.assertEqual(sdk.announce("Hi", ids, detail=True, respect_quiet_hours=respect),
-                                 {"media_player.kitchen": sdk.PLAYED, self.screen: sdk.QUIET})
-        self.start.assert_not_called()
-        # A screen-only call that stayed quiet: "quiet" when the app respects quiet hours, else [].
-        self.assertEqual(sdk.announce("Hi", [self.screen], respect_quiet_hours=True), sdk.QUIET)
-        self.assertEqual(sdk.announce("Hi", [self.screen]), [])
-        # play(night=True) plays on the hub's night, but never overrides a screen's.
+    def test_the_web_loop_gets_the_same_quiet_check(self):
+        night = mock.Mock(return_value=False)
+        with mock.patch("hub.quiet_hours.quiet_now", return_value=False), \
+                mock.patch("hub.quiet_hours.checker", return_value=night):
+            self.assertEqual(sdk.announce("Hi", [self.screen], detail=True, respect_quiet_hours=True),
+                             {self.screen: sdk.PLAYED})
+        self.assertIs(self.start.call_args.args[3], night)
+
+    def test_play_follows_the_hubs_night_rule_like_the_others(self):
         with mock.patch.object(hub, "night_now", return_value=True):
-            self.assertEqual(sdk.play(speech(), ids, night=True, detail=True),
-                             {"media_player.kitchen": sdk.PLAYED, self.screen: sdk.QUIET})
-            # A screen-only play needs no night=True: the screen is just quiet.
-            self.assertEqual(sdk.play(speech(), [self.screen], detail=True), {self.screen: sdk.QUIET})
-        self.start.assert_not_called()
+            with self.assertRaisesRegex(sdk.AnnounceError, "night"):
+                sdk.play(speech(), [self.screen])
+            self.start.assert_not_called()
+            self.assertEqual(sdk.play(speech(), ["media_player.kitchen", self.screen], night=True, detail=True),
+                             {"media_player.kitchen": sdk.PLAYED, self.screen: sdk.PLAYED})
 
     def test_quiet_begins_while_waiting_for_the_turn(self):
-        answers = iter([False, True])  # not dark at plan(); dark once it's our turn
-        self.screen_quiet.side_effect = lambda *a: next(answers)
-        self.assertEqual(sdk.announce("Hi", [self.screen], detail=True), {self.screen: sdk.QUIET})
+        answers = iter([False, True])  # not quiet before the speech is made; quiet once it's our turn
+        with mock.patch("hub.quiet_hours.quiet_now", side_effect=lambda: next(answers)):
+            self.assertEqual(sdk.announce("Hi", [self.screen], detail=True, respect_quiet_hours=True),
+                             {self.screen: sdk.QUIET})
         self.start.assert_not_called()
 
     def test_result_shapes_with_a_quiet_screen(self):
-        self.screen_quiet.return_value = True
+        # Quiet hours began on the web loop, right before the screen's speak (the last check).
+        self.start.return_value = _done("quiet", "quiet")
         ids = ["media_player.kitchen", self.screen]
-        self.assertEqual(sdk.announce("Hi", ids), [])  # Sonos played, screen quiet: nothing failed
-        self.play_clip.side_effect = RuntimeError("rejected")
-        # Sonos failed, screen quiet: the Sonos is the failure; the quiet screen isn't, so no AnnounceError.
-        self.assertEqual(sdk.announce("Hi", ids), ["media_player.kitchen"])
+        with mock.patch("hub.quiet_hours.quiet_now", return_value=False), \
+                mock.patch("hub.quiet_hours.checker", return_value=lambda: False):
+            self.assertEqual(sdk.announce("Hi", ids, respect_quiet_hours=True), [])  # nothing failed
+            self.play_clip.side_effect = RuntimeError("rejected")
+            # Sonos failed, screen quiet: the Sonos is the failure; the quiet screen isn't, so no AnnounceError.
+            self.assertEqual(sdk.announce("Hi", ids, respect_quiet_hours=True), ["media_player.kitchen"])
 
     def test_page_errors_and_busy_are_failures_with_reasons(self):
         for answer in (("failed", "error"), ("failed", "busy"), ("failed", "timeout")):
@@ -1028,3 +1045,72 @@ class ScreenBackendTests(BackendCase):
         self.assertEqual(sdk.play(speech(), [self.screen], detail=True), {self.screen: sdk.PLAYED})
         parts = self.start.call_args.args[1]
         self.assertEqual([p["speech_from"] for p in parts], [0.0])
+
+
+class SharedQuietHoursTests(BackendCase):
+    """#602 class of bug: every kind of speaker takes the same quiet hours, at every check point.
+
+    A new route (or a route with its own quiet rule) fails here: each one is QUIET with nothing sent while the
+    app respects quiet hours and they're on, and PLAYED outside them."""
+
+    def setUp(self):
+        super().setUp()
+        from hub import screen_speakers
+        from wallscreens.tests.rig import Wall
+
+        screen_speakers.reset()
+        self.addCleanup(screen_speakers.reset)
+        wall = Wall("Great room")
+        screen_speakers.mark("chan.x", wall.id, "k")
+        self.start = mock.Mock(return_value=_done("played"))
+        for patcher in (mock.patch("hub.screen_speakers.start", self.start),
+                        mock.patch("hub.screen_speakers.volume", return_value=70)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.kinds = {
+            "sonos": "media_player.kitchen",
+            "alexa": "alexa:1:media_player.echo",
+            "ha_media": "media_player.tv",
+            "display": "display:" + wall.id,
+        }
+
+    def sent(self):
+        return self.play_clip.call_count + self.call.call_count + self.start.call_count
+
+    def test_every_route_is_covered(self):
+        self.assertEqual(set(self.kinds), set(hub.ROUTES))
+
+    def test_quiet_at_every_check_point_for_every_kind(self):
+        points = {
+            "before": {"quiet_now": [True], "checker": False},
+            "at the turn": {"quiet_now": [False, True], "checker": False},
+            "right before sending": {"quiet_now": [False, False], "checker": True},
+        }
+        for kind, sid in self.kinds.items():
+            for point, how in points.items():
+                with self.subTest(kind=kind, point=point):
+                    for m in (self.play_clip, self.call, self.start):
+                        m.reset_mock()
+                    answers = iter(how["quiet_now"])
+                    with mock.patch("hub.quiet_hours.quiet_now", side_effect=lambda: next(answers, False)), \
+                            mock.patch("hub.quiet_hours.checker", return_value=lambda: how["checker"]):
+                        self.assertEqual(sdk.announce("Hi", [sid], detail=True, respect_quiet_hours=True),
+                                         {sid: sdk.QUIET})
+                    self.assertEqual(self.sent(), 0)
+
+    def test_every_kind_plays_outside_quiet_hours(self):
+        for kind, sid in self.kinds.items():
+            with self.subTest(kind=kind), \
+                    mock.patch("hub.quiet_hours.quiet_now", return_value=False), \
+                    mock.patch("hub.quiet_hours.checker", return_value=lambda: False):
+                for m in (self.play_clip, self.call, self.start):
+                    m.reset_mock()
+                self.assertEqual(sdk.announce("Hi", [sid], detail=True, respect_quiet_hours=True),
+                                 {sid: sdk.PLAYED})
+                self.assertEqual(self.sent(), 1)
+
+    def test_display_night_is_not_a_speaker_rule(self):
+        # Dark overnight on and the display in it, quiet hours not respected: every kind plays alike.
+        with mock.patch("display.schedule.window", return_value={"from": 0, "until": 1439, "offset": 0}):
+            got = sdk.announce("Hi", list(self.kinds.values()), detail=True)
+        self.assertEqual(got, dict.fromkeys(self.kinds.values(), sdk.PLAYED))

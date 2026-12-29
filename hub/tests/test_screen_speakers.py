@@ -20,6 +20,10 @@ from hub import alerts, screen_speakers as ss, screens
 from hub_settings.models import ScreenSpeakerSetting
 from hub_settings.speakers import inventory
 from wallscreens.tests.rig import Wall
+from hub.tests import clocks
+
+# Every test here runs at 23:30 and at 12:00, so one that leans on the time of day fails on every run.
+load_tests = clocks.night_and_noon
 
 HUB = "http://testserver:8000"
 CLIP = "/speech/clip/" + "a" * 64 + ".mp3?exp=9999999999&sig=" + "b" * 64
@@ -108,29 +112,53 @@ class OfflineReasonTests(TestCase):
 
 
 class QuietTests(SimpleTestCase):
-    """A screen's quiet window is its Dark overnight window only, in the hub's zone (both sites)."""
+    """#602: a screen's quiet hours are the hub's shared ones (quiet_hours.Checker), in the hub's zone (both
+    sites), and the page is told when they begin so no new speech starts past the boundary."""
 
-    def at(self, tz, hh, mm, window, ss_=0):
-        local = datetime(2026, 12, 15, hh, mm, ss_, tzinfo=tz)
-        with mock.patch("display.schedule.window", return_value=window), \
-                mock.patch("hub.quiet_hours.site_tz", return_value=tz):
-            return ss.quiet_state(local.astimezone(timezone.utc))
+    def checker(self, tz, window):
+        from hub import quiet_hours
+
+        return quiet_hours.Checker(window, tz)
+
+    def at(self, tz, hh, mm, ss_=0):
+        return datetime(2026, 12, 15, hh, mm, ss_, tzinfo=tz).astimezone(timezone.utc)
 
     def test_both_sites(self):
-        night = {"from": 23 * 60, "until": 6 * 60, "offset": 0}
+        night = (23 * 60, 6 * 60)
         for tz in (zoneinfo.ZoneInfo("America/Los_Angeles"), timezone(-timedelta(hours=7))):
             with self.subTest(tz=str(tz)):
-                self.assertEqual(self.at(tz, 23, 30, night), (True, None))
-                self.assertEqual(self.at(tz, 5, 59, night), (True, None))
-                self.assertEqual(self.at(tz, 6, 0, night)[0], False)
-                quiet, starts_in = self.at(tz, 22, 59, night, 30)
-                self.assertFalse(quiet)
-                self.assertAlmostEqual(starts_in, 30.0, places=3)
+                c = self.checker(tz, night)
+                for when, quiet in (((23, 30), True), ((5, 59), True), ((6, 0), False), ((22, 59), False)):
+                    with mock.patch("django.utils.timezone.now", return_value=self.at(tz, *when)):
+                        self.assertEqual(c(), quiet, when)
+                self.assertIsNone(c.starts_in(self.at(tz, 23, 30)))
+                self.assertAlmostEqual(c.starts_in(self.at(tz, 22, 59, 30)), 30.0, places=3)
+                self.assertAlmostEqual(c.starts_in(self.at(tz, 6, 0)), 17 * 3600, places=3)
 
-    def test_dark_overnight_off_is_never_quiet_even_in_the_shared_fallback(self):
+    def test_the_shared_fallback_applies_to_screens_too(self):
+        from hub import quiet_hours
+
         tz = zoneinfo.ZoneInfo("America/Los_Angeles")
-        self.assertEqual(self.at(tz, 23, 30, None), (False, None))  # quiet_hours' 22:00-07:00 doesn't apply
-        self.assertEqual(self.at(tz, 3, 0, None), (False, None))
+        with mock.patch("display.schedule.window", return_value=None), \
+                mock.patch("hub.quiet_hours.site_tz", return_value=tz), \
+                mock.patch("django.utils.timezone.now", return_value=self.at(tz, 23, 30)):
+            self.assertTrue(quiet_hours.checker()())  # 22:00-07:00 when Dark overnight is off
+
+    def test_a_zero_length_window_never_starts(self):
+        c = self.checker(timezone.utc, (60, 60))
+        self.assertIsNone(c.starts_in(self.at(timezone.utc, 0, 30)))
+
+    def test_state_reads_the_clock_once(self):
+        from hub import quiet_hours
+
+        start = self.at(timezone.utc, 22, 0)
+        clock = mock.Mock(side_effect=[start - timedelta(milliseconds=50), start + timedelta(milliseconds=50)])
+        c = quiet_hours.Checker((22 * 60, 7 * 60), timezone.utc, clock=clock)
+        quiet, starts_in = c.state()
+        self.assertEqual(clock.call_count, 1)
+        self.assertFalse(quiet)
+        self.assertAlmostEqual(starts_in, 0.05, places=3)
+        self.assertEqual(c.state(), (True, None))  # the next sample is past the start
 
     def test_ack_wait(self):
         self.assertEqual(ss.ack_wait(0), ss.ACK_BASE)
@@ -158,8 +186,7 @@ class SpeakerSocketTests(TransactionTestCase):
         self.wall = Wall("Great room")
         r = self.wall.check_in()
         self.ticket = r.json()["speaker"]
-        for name, value in (("quiet_state", mock.Mock(return_value=(False, None))),
-                            ("volume", mock.Mock(return_value=55))):
+        for name, value in (("volume", mock.Mock(return_value=55)),):
             p = mock.patch.object(ss, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -180,8 +207,8 @@ class SpeakerSocketTests(TransactionTestCase):
                 return got["ok"]
         self.fail("no speaker reply")
 
-    async def speak(self, wait=3.0):
-        fut = await asyncio.to_thread(ss.start, self.wall.id, PARTS, wait)
+    async def speak(self, wait=3.0, quiet=None):
+        fut = await asyncio.to_thread(ss.start, self.wall.id, PARTS, wait, quiet)
         return asyncio.wrap_future(fut)
 
     async def next_of(self, comm, kind, timeout=3):
@@ -293,7 +320,8 @@ class SpeakerSocketTests(TransactionTestCase):
         self.assertEqual(async_to_sync(run)(), ("failed", ss.GONE))
 
     def test_state_is_read_at_the_send_point(self):
-        """Volume 0, Dark overnight or the switch, changed after the job was planned: nothing is sent."""
+        """Volume 0, quiet hours (the caller's shared check) or the switch, changed after the job was planned:
+        nothing is sent."""
 
         async def run():
             comm = self.socket(self.wall.session_key)
@@ -302,9 +330,7 @@ class SpeakerSocketTests(TransactionTestCase):
             ss.volume.return_value = 0
             out["volume"] = await (await self.speak())
             ss.volume.return_value = 55
-            ss.quiet_state.return_value = (True, None)
-            out["quiet"] = await (await self.speak())
-            ss.quiet_state.return_value = (False, None)
+            out["quiet"] = await (await self.speak(quiet=lambda: True))
             await asyncio.to_thread(ScreenSpeakerSetting.objects.create, public_id=self.wall.id, enabled=False)
             out["off"] = await (await self.speak())
             self.assertTrue(await comm.receive_nothing(timeout=0.2))
@@ -316,12 +342,15 @@ class SpeakerSocketTests(TransactionTestCase):
                                                 "off": ("unsupported", ss.SWITCHED_OFF)})
 
     def test_quiet_window_starting_soon_is_sent_with_the_page_deadline(self):
-        ss.quiet_state.return_value = (False, 2.0)
+        from hub import quiet_hours
+
+        start = datetime(2026, 12, 15, 22, 0, tzinfo=timezone.utc)
+        quiet = quiet_hours.Checker((22 * 60, 7 * 60), timezone.utc, clock=lambda: start - timedelta(seconds=2))
 
         async def run():
             comm = self.socket(self.wall.session_key)
             self.assertTrue(await self.claimed(comm))
-            result = await self.speak(wait=3.0)
+            result = await self.speak(wait=3.0, quiet=quiet)
             speak = await self.next_of(comm, "speak")
             await comm.send_json_to({"type": "spoke", "id": speak["id"], "result": "quiet"})
             out = await result
@@ -331,6 +360,40 @@ class SpeakerSocketTests(TransactionTestCase):
         speak, out = async_to_sync(run)()
         self.assertEqual(speak["quiet_in_ms"], 2000)
         self.assertEqual(out, ("quiet", ss.QUIET))
+
+    def test_the_boundary_crossed_during_the_send_check_still_carries_a_deadline(self):
+        # The clock crosses 22:00 between reads. One sample per check: either quiet (nothing sent) or a speak
+        # with the deadline; never "not quiet" from before 22:00 and "no start ahead" from after it.
+        from hub import quiet_hours
+
+        start = datetime(2026, 12, 15, 22, 0, tzinfo=timezone.utc)
+        reads = iter([start - timedelta(milliseconds=50)])
+        quiet = quiet_hours.Checker((22 * 60, 7 * 60), timezone.utc,
+                                    clock=lambda: next(reads, start + timedelta(milliseconds=50)))
+
+        async def run():
+            comm = self.socket(self.wall.session_key)
+            self.assertTrue(await self.claimed(comm))
+            result = await self.speak(wait=3.0, quiet=quiet)
+            speak = await self.next_of(comm, "speak")
+            await comm.send_json_to({"type": "spoke", "id": speak["id"], "result": "quiet"})
+            await result
+            await comm.disconnect()
+            return speak
+
+        speak = async_to_sync(run)()
+        self.assertEqual(speak.get("quiet_in_ms"), 50)
+        # And once past it, nothing goes out at all.
+        out = async_to_sync(self._speak_only)(quiet)
+        self.assertEqual(out, ("quiet", ss.QUIET))
+
+    async def _speak_only(self, quiet):
+        comm = self.socket(self.wall.session_key)
+        self.assertTrue(await self.claimed(comm))
+        out = await (await self.speak(wait=3.0, quiet=quiet))
+        self.assertTrue(await comm.receive_nothing(timeout=0.2))
+        await comm.disconnect()
+        return out
 
     def test_full_pending_table_is_busy_hub(self):
         async def run():

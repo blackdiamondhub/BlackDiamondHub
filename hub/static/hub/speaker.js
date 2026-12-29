@@ -11,7 +11,8 @@
    stale) and answers 'spoke' once:
      started  the part with the speech is playing at or past its speech_from;
      busy     talk-back or a voice conversation is on before the speech started;
-     quiet    the speech couldn't start before the Dark overnight window begins (quiet_in_ms);
+     quiet    the speech couldn't start before quiet hours begin (quiet_in_ms; sent only when the
+              announcement respects quiet hours, from the same window as every other speaker);
      error    a clip failed, or the speech didn't start within start_within.
    Nothing starts late: past start_within, after a 'speak_cancel' or once the socket is gone,
    the request is dropped. The deadlines are rechecked against the clock at every step (before
@@ -104,7 +105,7 @@
         return (s + from) * 1000 + (from > 0 ? JOIN_MARGIN_MS : 0);
     }
 
-    // Why the speech may not start `due` ms from now: 'quiet' once the Dark overnight window has
+    // Why the speech may not start `due` ms from now: 'quiet' once quiet hours have
     // begun, 'error' past start_within; null if it still may.
     function overdue(req, due) {
         var t = clock() + (due || 0);
@@ -171,7 +172,7 @@
         if (req.volume <= 0) { fail(req, 'error'); return; }
         // No late start: the speech starts within start_within, or never.
         req.timers.push(setTimeout(function () { if (!req.started) fail(req, 'error'); }, req.within));
-        // The Dark overnight window begins: a chime still playing stops, and the speech never starts.
+        // Quiet hours begin: a chime still playing stops, and the speech never starts.
         if (req.quietAt !== null) {
             req.timers.push(setTimeout(function () { if (!req.started) fail(req, 'quiet'); }, req.quietIn));
         }

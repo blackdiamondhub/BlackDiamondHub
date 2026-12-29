@@ -10,6 +10,10 @@ from django.utils import timezone
 
 from . import speech, vault
 from .models import AppSetting, Speaker, SpeechClip
+from hub.tests import clocks
+
+# Every test here runs at 23:30 and at 12:00, so one that leans on the time of day fails on every run.
+load_tests = clocks.night_and_noon
 
 KEY = b"\x07" * 32
 AZURE_SECRET = "azure-speech-key-0123456789abcdef"
@@ -29,6 +33,10 @@ class SpeechCase(TestCase):
         speech.clear_memory()
         speech.clear_voices()
         self.addCleanup(speech.clear_memory)
+        # The SDK's own Home Assistant clip cache too, or a test that runs twice gets its first run's clip.
+        patcher = mock.patch.dict(speakers._tts_cache, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         # Nothing here may reach the network.
         for target in ("requests.post", "requests.get"):
             patcher = mock.patch(f"hub_settings.speech.{target}", side_effect=AssertionError("network"))
@@ -411,8 +419,7 @@ class ScreenSpeakerPageTests(SpeechPageTests):
              "Great room (Wall screen) can't play announcements until its BDH Display app is updated "
              "(it has 1.18; needs 1.24 or later)."),
             ("offline", "old_kiosk_unknown", "neutral", "Great room (Wall screen) needs BDH Display 1.24 or later."),
-            ("quiet", "quiet", "neutral",
-             f"Not played: Great room (Wall screen) stays quiet overnight ({navpath.settings('Display', 'Dark overnight')})."),
+            ("quiet", "quiet", "neutral", "Not played: Great room (Wall screen) is in quiet hours."),
             ("unsupported", "volume_0", "neutral",
              f"Not played: Great room (Wall screen) has Pop-up sound volume at 0 ({navpath.settings('Display')})."),
             ("unsupported", "switched_off", "neutral", "Not played: Great room (Wall screen) is switched off for announcements."),

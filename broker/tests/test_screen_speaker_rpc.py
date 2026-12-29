@@ -10,6 +10,10 @@ from wallscreens.tests.rig import Wall
 
 from .test_rpc import RpcTestCase
 from .base import make_install
+from hub.tests import clocks
+
+# Every test here runs at 23:30 and at 12:00, so one that leans on the time of day fails on every run.
+load_tests = clocks.night_and_noon
 
 SPEAKS = [g.ALERTS, g.SPEAKERS]
 MP3 = b"ID3\x04\x00\x00\x00\x00\x00\x00" + (b"\xff\xf3\x84\xc0" + bytes(188)) * 50
@@ -27,7 +31,7 @@ class ScreenSpeakerRpcTests(RpcTestCase):
         self.announcements = make_install("announcements", requested=SPEAKS, upstream="http://127.0.0.1:9212")
         self.timers = make_install("timers", requested=SPEAKS, upstream="http://127.0.0.1:9213")
         self.radio = make_install("radio", requested=[g.SPEAKERS], upstream="http://127.0.0.1:9214")
-        for target, value in (("hub.screen_speakers.quiet_now", False), ("hub.screen_speakers.volume", 70)):
+        for target, value in (("hub.screen_speakers.volume", 70),):
             patcher = mock.patch(target, return_value=value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -66,7 +70,8 @@ class ScreenSpeakerRpcTests(RpcTestCase):
 
     def test_an_app_that_speaks_through_alerts_cant_target_a_screen(self):
         start = mock.Mock(side_effect=AssertionError("sent to a screen"))
-        with mock.patch("hub.screen_speakers.start", start), \
+        # Noon: at night play() refuses before it looks at the speakers (next test).
+        with clocks.frozen_at(12), mock.patch("hub.screen_speakers.start", start), \
                 mock.patch("bdh_sdk.speakers.ha_tts_audio", return_value=(MP3, "audio/mpeg")):
             self.assertEqual(self.ok("speakers.announce", {"message": "Hi", "speakers": [self.screen],
                                                            "detail": True}, install=self.timers),
@@ -77,6 +82,17 @@ class ScreenSpeakerRpcTests(RpcTestCase):
                                                "detail": True}, install=self.timers)
             self.assertEqual(played,
                              {self.screen: "unsupported"})
+        start.assert_not_called()
+
+    def test_a_screen_only_play_at_night_is_refused_like_any_speaker(self):
+        # #602: screens follow the hub's night rule for play() like Sonos and Alexa; night=True plays anyway.
+        start = mock.Mock(return_value=None)
+        audio = base64.b64encode(MP3).decode()
+        with clocks.frozen_at(23, 30), mock.patch("hub.screen_speakers.start", start):
+            for install in (self.timers, self.announcements):
+                with self.subTest(install.app_id):
+                    self.refused("speakers.play", {"audio": audio, "speakers": [self.screen]}, install=install,
+                                 code="announce_error", status=500)
         start.assert_not_called()
 
     def test_allowlisted_alerts_are_silenced(self):

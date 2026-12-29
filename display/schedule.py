@@ -1,7 +1,12 @@
 """Night mode: the hours the lodge display goes dark."""
-from datetime import datetime, timezone
+from django.utils import timezone as dj_timezone
 
 from .season import lodge_tz
+
+
+def _now():
+    """The hub's clock (django.utils.timezone.now), the one quiet_hours reads too, so tests pin both at once."""
+    return dj_timezone.now()
 
 
 def parse_hhmm(text):
@@ -25,7 +30,7 @@ def is_night(minute, start, end):
 
 
 def lodge_minute(now=None):
-    local = (now or datetime.now(timezone.utc)).astimezone(lodge_tz())
+    local = (now or _now()).astimezone(lodge_tz())
     return local.hour * 60 + local.minute
 
 
@@ -36,7 +41,7 @@ def window():
     if not value("night"):
         return None
     # The offset right now; the screen reloads the window often enough to follow DST.
-    offset = datetime.now(timezone.utc).astimezone(lodge_tz()).utcoffset()
+    offset = _now().astimezone(lodge_tz()).utcoffset()
     out = {"offset": int(offset.total_seconds() // 60)}
     for key in ("from", "until"):
         try:

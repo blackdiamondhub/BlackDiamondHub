@@ -11,8 +11,9 @@ can't claim a screen by saying so: the ticket is the proof, and only the kiosk a
 
 **Playing.** The speakers' loop (``hub_settings.speakers.deliver``) hands each screen job to
 the web loop the sockets live on (:func:`start`). :func:`screen_speak` re-reads the binding,
-the screen's switch, its Dark overnight window and its Pop-up sound volume, registers the
-request in :data:`_pending` and only then sends ``speak``; the page answers ``spoke`` once
+the screen's switch and its Pop-up sound volume, asks the shared quiet hours (the same
+``quiet()`` every speaker takes, when the caller respects them), registers the request in
+:data:`_pending` and only then sends ``speak``; the page answers ``spoke`` once
 the speech itself has started (or ``busy``/``quiet``/``error``). No answer within the ack
 wait is ``timeout``: the hub sends ``speak_cancel`` and the page never starts it late.
 
@@ -162,34 +163,9 @@ def offline_reason(public_id, app_version):
     return OLD_KIOSK if version < MIN_KIOSK else OFFLINE
 
 
-# --- quiet and volume (read fresh every time) -------------------------------------------
-
-def quiet_state(now=None):
-    """``(quiet, seconds until the quiet window starts or None)``: a screen's quiet window is its Dark
-    overnight window (Settings → Display) in the hub's time zone, and nothing else."""
-    from datetime import datetime, timezone
-
-    from display import schedule
-
-    from .quiet_hours import site_tz
-
-    window = schedule.window()
-    if not window:
-        return False, None
-    now = now or datetime.now(timezone.utc)
-    local = now.astimezone(site_tz())
-    minute = local.hour * 60 + local.minute
-    if schedule.is_night(minute, window["from"], window["until"]):
-        return True, None
-    if window["from"] == window["until"]:
-        return False, None
-    exact = minute + (local.second + local.microsecond / 1e6) / 60
-    return False, ((window["from"] - exact) % 1440) * 60
-
-
-def quiet_now(now=None):
-    return quiet_state(now)[0]
-
+# --- volume (read fresh every time) -----------------------------------------------------
+# Quiet hours aren't a screen's own: the caller's quiet() (hub.quiet_hours, the one every speaker takes) is
+# asked in screen_speak() right before sending. Dark overnight only darkens the display.
 
 def volume():
     """The screens' Pop-up sound volume (0-100), which is also their announcement volume."""
@@ -223,13 +199,10 @@ def _send_state(public_id, session_key):
             return {"go": False, "status": "offline", "reason": OFFLINE}
         if not _enabled(public_id):
             return {"go": False, "status": "unsupported", "reason": SWITCHED_OFF}
-        quiet, quiet_in = quiet_state()
-        if quiet:
-            return {"go": False, "status": "quiet", "reason": QUIET}
         vol = volume()
         if vol <= 0:
             return {"go": False, "status": "unsupported", "reason": VOLUME_0}
-        return {"go": True, "volume": vol, "quiet_in": quiet_in}
+        return {"go": True, "volume": vol}
     finally:
         close_old_connections()
 
@@ -261,9 +234,12 @@ def web_loop():
     return None if loop is None or loop.is_closed() else loop
 
 
-async def screen_speak(public_id, parts, wait, request_id=None):
+async def screen_speak(public_id, parts, wait, request_id=None, quiet=None):
     """Play ``parts`` (``[{"clip": signed path, "speech_from": s or None}]``) on ``public_id``'s speaker
-    socket; ``(status, reason)`` with status one of played, failed, offline, quiet, unsupported."""
+    socket; ``(status, reason)`` with status one of played, failed, offline, quiet, unsupported. ``quiet()``
+    is the shared quiet-hours check every speaker takes (None: the caller doesn't respect quiet hours),
+    asked right before ``speak`` is sent; a :class:`hub.quiet_hours.Checker`'s ``state()`` gives that answer and the
+    page's start deadline from one clock sample."""
     from channels.db import database_sync_to_async
     from channels.layers import get_channel_layer
 
@@ -280,14 +256,21 @@ async def screen_speak(public_id, parts, wait, request_id=None):
         return "offline", OFFLINE
     if len(_pending) >= MAX_PENDING:
         return "failed", BUSY_HUB
+    quiet_in = None
+    if quiet is not None:
+        # The last check before anything is sent, as for every other speaker. A Checker answers "quiet now?"
+        # and "how long until quiet?" from one clock sample; two reads could straddle the start.
+        sample = getattr(quiet, "state", None)
+        is_quiet, quiet_in = sample() if sample is not None else (quiet(), None)
+        if is_quiet:
+            return "quiet", QUIET
     request_id = request_id or uuid.uuid4().hex
     future = asyncio.get_running_loop().create_future()
     _pending[request_id] = Pending(channel, public_id, session_key, future)  # before the send: a fast reply finds it
     speak = {"id": request_id, "volume": state["volume"], "start_within": max(0, int((wait - 1.0) * 1000)),
              "parts": [{"clip": p["clip"], "speech_from": p.get("speech_from")} for p in parts]}
-    quiet_in = state.get("quiet_in")
     if quiet_in is not None and quiet_in < wait:
-        speak["quiet_in_ms"] = max(0, int(quiet_in * 1000))
+        speak["quiet_in_ms"] = max(0, round(quiet_in * 1000))
     sent = time.monotonic()
     try:
         await layer.send(channel, {"type": "hub.speak", "speak": speak})
@@ -358,10 +341,10 @@ async def claim(channel, session_key, value, origin, host):
     return device
 
 
-def start(public_id, parts, wait):
+def start(public_id, parts, wait, quiet=None):
     """From the speakers' loop: run :func:`screen_speak` on the web loop; a ``concurrent.futures.Future``,
     or None when no page has ever connected (the screen is offline)."""
     loop = web_loop()
     if loop is None:
         return None
-    return asyncio.run_coroutine_threadsafe(screen_speak(public_id, parts, wait), loop)
+    return asyncio.run_coroutine_threadsafe(screen_speak(public_id, parts, wait, quiet=quiet), loop)
