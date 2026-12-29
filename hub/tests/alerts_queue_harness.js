@@ -117,7 +117,7 @@ for (const step of JSON.parse(fs.readFileSync(0, 'utf8'))) {
     else if (step.recv) sock(step.sock).onmessage({data: JSON.stringify(step.recv)});
     else if (step.answer) {
         const at = step.sock === undefined ? sockets.length - 1 : step.sock;
-        const check = sent.concat(snaps.flatMap(s => s.sent)).filter(f => f.sock === at && f.seq).pop();
+        const check = snaps.flatMap(s => s.sent).concat(sent).filter(f => f.sock === at && f.seq).pop();
         sock(at).onmessage({data: JSON.stringify({type: 'clear', ids: step.answer, reply: true, seq: check.seq})});
     } else if (step.reply) sock().onmessage({data: JSON.stringify({type: 'clear', ids: step.reply, reply: true})});
     else if (step.advance) advance(step.advance);

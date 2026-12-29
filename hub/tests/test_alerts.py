@@ -673,7 +673,7 @@ class AlertQueueJsTests(SimpleTestCase):
         self.assertEqual(s["after"]["title"], "Front door open")
 
     def test_a_kept_and_held_call_that_releases_stays_ahead_of_the_queue(self):
-        s = self.play(self.cam(), {"call": "keepOpen"}, {"frame": "hold"}, self.door(), {"frame": "release"},
+        s = self.play(self.cam(), {"call": "keepOpen"}, {"frame": "hold"}, self.door(ttl=90), {"frame": "release"},
                       {"advance": 40000}, {"snap": "released"}, {"call": "close"}, {"snap": "closed"})
         self.assertEqual((s["released"]["title"], s["released"]["kept"]), ("Front door", True))
         self.assertEqual(self.checks(s["released"]), [])
