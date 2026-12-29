@@ -1106,6 +1106,46 @@ class ConnectTests(TestCase):
         self.assertEqual(self.state[connect.SLEPT]["10.0.0.9"],
                          {"fails": 3, "first_fail": 10_000, "next_try": 10_180 + 240})
 
+    def test_a_slow_sweep_retry_never_overwrites_another_screens_record(self):
+        """Regression: wake_due wrote back the whole map it read before its console call, so a screen that
+        moved to a new address and slept there during a slow retry on the old address lost its record (and
+        stayed dark under the next pop-up). Same for a pop-up's wake of another screen landing meanwhile."""
+        import threading
+
+        old, new, other = "10.0.0.9", "10.0.0.12", "10.0.0.7"
+        self.state[connect.SLEPT] = [old, other]
+        inside, go = threading.Event(), threading.Event()
+        sweeper_ids = set()
+
+        def send(ip, action):
+            if ip == old:  # the retry on the old address hangs in the console, then fails
+                inside.set()
+                go.wait(5)
+                return False
+            return True
+
+        def night_now():  # night for the page asking to sleep; morning for the sweep
+            return threading.get_ident() not in sweeper_ids
+
+        def sweep():
+            sweeper_ids.add(threading.get_ident())
+            connect.wake_due()
+
+        with mock.patch("display.connect.send", side_effect=send), \
+                mock.patch("display.connect.night_now", side_effect=night_now), self.at(10_000):
+            sweeper = threading.Thread(target=sweep)
+            sweeper.start()
+            self.assertTrue(inside.wait(5))
+            self.assertTrue(connect.sleep(new))   # the moved screen sleeps at its new address
+            self.assertTrue(connect.wake(other))  # a pop-up turns another screen on
+            go.set()
+            sweeper.join(5)
+            self.assertFalse(sweeper.is_alive())
+        self.assertEqual(self.slept(), [old, new])
+        self.assertEqual(self.state[connect.SLEPT][new], {})
+        self.assertEqual(self.state[connect.SLEPT][old]["fails"], 1)
+        self.assertNotIn(other, self.state[connect.SLEPT])  # not brought back by the sweep's write
+
     def test_a_wake_during_the_sleep_waits_for_it_and_finds_its_record(self):
         """The race: a pop-up's wake reaching the hub while the same screen's sleep is half done must not
         read the record before the sleep writes it (the screen would stay dark under the pop-up)."""
