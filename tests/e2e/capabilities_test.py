@@ -343,7 +343,7 @@ print(json.dumps("saved"))
                     "so the hub refuses every scoped call (bdh-supervisor#116)")
     ok(SCOPED, "ha.call_service", {"domain": "cover", "service": "close_cover", "entity_id": "cover.garage"})
     closed = _calls("/api/services/cover/close_cover")
-    assert len(closed) == 1 and closed[0]["body"]["entity_id"] in ("cover.garage", ["cover.garage"]), closed
+    assert len(closed) == 1 and closed[0]["body"].get("entity_id") == "cover.garage", closed
 
 
 # --- egress -------------------------------------------------------------------

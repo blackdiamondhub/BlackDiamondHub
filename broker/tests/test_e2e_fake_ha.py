@@ -203,7 +203,7 @@ class ScopedCallAgainstFakeHATests(TestCase):
     def test_the_picked_cover_is_closed(self):
         body = self.close("cover.garage")
         self.assertTrue(body.get("ok"), body)
-        self.assertEqual([b.get("entity_id") for b in self.sent()], [["cover.garage"]])
+        self.assertEqual([b.get("entity_id") for b in self.sent()], ["cover.garage"])
 
     def test_a_cover_that_wasnt_picked_is_refused_and_never_reaches_ha(self):
         body = self.close("cover.shed")
