@@ -146,7 +146,7 @@ jobs:
         python-version: '3.12'
 
     - name: Install test tools
-      run: pip install pytest requests selenium pillow aiohttp
+      run: pip install pytest requests selenium pillow aiohttp packaging
 
     - name: Start the stack
       env:

@@ -11,6 +11,8 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from packaging.version import Version
+
 
 def entry(config, image, base, wheel, url_prefix, now):
     m = config["manifest"]
@@ -45,7 +47,8 @@ def main(out, url_prefix, base, *apps):
         })
         app["versions"].append(entry(config, image, base, wheel, url_prefix, now))
     for app in catalog["apps"].values():
-        app["versions"].sort(key=lambda v: tuple(int(p) for p in v["version"].split(".")), reverse=True)
+        # PEP 440 order, as the hub sorts catalog versions: 0.1.0b1 < 0.1.0b2 < 0.1.0 < 0.1.1b1.
+        app["versions"].sort(key=lambda v: Version(v["version"]), reverse=True)
     Path(out).write_text(json.dumps(catalog, indent=2) + "\n")
 
 
