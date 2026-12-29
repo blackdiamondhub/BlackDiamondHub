@@ -21,7 +21,7 @@ import requests
 from PIL import Image
 
 from caps import (
-    CONSUMER, DENIED, FEED, PRODUCER, STORE, PlatformGap, app_get, app_url, broker_rpc, browser, denials,
+    CONSUMER, DENIED, FEED, PRODUCER, SCOPED, STORE, PlatformGap, app_get, app_url, broker_rpc, browser, denials,
     django, gap, ha_calls, ha_reset, info, inspect, ok, poll, refused, rpc, screenshot, set_granted,
     subscription, token, wait_js,
 )
@@ -311,6 +311,39 @@ def test_ha_call_grant_is_entity_scoped():
     if out["ok"] or reached:
         raise PlatformGap(f"light.turn_on on lock.safe allowed (HA saw {len(reached)} call)")
     assert out["code"] == "forbidden"
+
+
+def _container_evidence():
+    """The supervisor's healthz ``container_evidence``, as the hub reads it (True, False, or None if it
+    can't be asked). Scoped HA writes are bound to the container the supervisor inspects; a supervisor
+    without it (before bdh-supervisor#116) has every scoped call refused as not_ready."""
+    return django("""
+import json
+from broker import supervisor
+supervisor.forget_capabilities()
+print(json.dumps(supervisor.inspects_containers()))
+""")
+
+
+def test_scoped_ha_call_reaches_only_the_picked_entity():
+    """A scoped (@pick) grant, as Door Alerts' approved Close: the admin picked cover.garage, so
+    cover.shed is refused and cover.garage is closed (#610: the policy reads HA's entity registry)."""
+    django(f"""
+import json
+from broker import services
+services.save_ha_access({SCOPED!r}, picks={{"pick:cover.*": ["cover.garage"]}}, by="e2e")
+print(json.dumps("saved"))
+""")
+    ha_reset()
+    refused(SCOPED, "ha.call_service", {"domain": "cover", "service": "close_cover", "entity_id": "cover.shed"})
+    assert not _calls("/api/services/cover/close_cover")
+    evidence = _container_evidence()
+    if evidence is not True:
+        pytest.skip(f"the supervisor doesn't report container_evidence ({evidence!r}), "
+                    "so the hub refuses every scoped call (bdh-supervisor#116)")
+    ok(SCOPED, "ha.call_service", {"domain": "cover", "service": "close_cover", "entity_id": "cover.garage"})
+    closed = _calls("/api/services/cover/close_cover")
+    assert len(closed) == 1 and closed[0]["body"]["entity_id"] in ("cover.garage", ["cover.garage"]), closed
 
 
 # --- egress -------------------------------------------------------------------

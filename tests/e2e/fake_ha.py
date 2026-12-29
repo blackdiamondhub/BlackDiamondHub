@@ -11,7 +11,9 @@ from aiohttp import WSMsgType, web
 TOKEN = "fake-ha-token"
 DEVICES = [{"id": "dev-kitchen", "name": "Kitchen light", "name_by_user": None,
             "manufacturer": "e2e", "model": "bulb"},
-           {"id": "dev-safe", "name": "Safe", "name_by_user": None, "manufacturer": "e2e", "model": "lock"}]
+           {"id": "dev-safe", "name": "Safe", "name_by_user": None, "manufacturer": "e2e", "model": "lock"},
+           {"id": "dev-garage", "name": "Garage door", "name_by_user": None, "manufacturer": "e2e",
+            "model": "opener"}]
 ENTITIES = [
     {"entity_id": "light.kitchen", "device_id": "dev-kitchen", "platform": "hue", "name": None,
      "original_name": "Kitchen", "translation_key": None, "disabled_by": None},
@@ -25,7 +27,14 @@ ENTITIES = [
     # A TTS engine is an entity in real HA (tts.google_translate_en_com, tts.piper); ha.get_tts checks it is.
     {"entity_id": "tts.e2e", "device_id": None, "platform": "google_translate", "name": None,
      "original_name": "E2E speech", "translation_key": None, "disabled_by": None},
+    # Doors for scoped (@pick) calls: e2e_scoped may close the one it picked (cover.garage), not the other.
+    {"entity_id": "cover.garage", "device_id": "dev-garage", "platform": "ratgdo", "name": None,
+     "original_name": "Garage door", "translation_key": None, "disabled_by": None},
+    {"entity_id": "cover.shed", "device_id": None, "platform": "ratgdo", "name": None,
+     "original_name": "Shed door", "translation_key": None, "disabled_by": None},
 ]
+# What an entity with a state but no ENTITIES row is registered as (see registry()).
+DEFAULT_PLATFORM = "e2e"
 STATES = {
     "light.kitchen": {"state": "off", "attributes": {"friendly_name": "Kitchen"}},
     "light.porch": {"state": "on", "attributes": {"friendly_name": "Porch"}},
@@ -34,6 +43,18 @@ STATES = {
                                                             "supported_features": 512 | 1048576}},
     # Its state is when it last spoke (or "unknown"), as in real HA.
     "tts.e2e": {"state": "unknown", "attributes": {"friendly_name": "E2E speech"}},
+    "cover.garage": {"state": "open", "attributes": {"friendly_name": "Garage door", "device_class": "garage",
+                                                     "supported_features": 3}},
+    "cover.shed": {"state": "open", "attributes": {"friendly_name": "Shed door", "device_class": "door",
+                                                   "supported_features": 3}},
+}
+# get_services, per domain of a seeded state (only the ones the tests use; HA has more).
+SERVICES = {
+    "light": ["turn_on", "turn_off", "toggle"],
+    "lock": ["lock", "unlock", "open"],
+    "cover": ["open_cover", "close_cover", "stop_cover", "toggle", "set_cover_position"],
+    "media_player": ["play_media", "media_play", "media_pause", "volume_set", "join", "unjoin"],
+    "tts": ["speak", "clear_cache"],
 }
 AUDIO = b"ID3\x03\x00\x00\x00\x00\x00\x00fake-tts-audio"
 
@@ -90,10 +111,60 @@ async def tts_audio(request):
     return web.Response(body=AUDIO, content_type="audio/mpeg")
 
 
+def registry():
+    """The entity registry: ENTITIES, plus a row on DEFAULT_PLATFORM for every
+    seeded state ENTITIES doesn't list. A test seeds a device or platform by
+    adding an ENTITIES row."""
+    rows = [dict(e) for e in ENTITIES]
+    listed = {e["entity_id"] for e in rows}
+    for eid, st in STATES.items():
+        if eid not in listed:
+            rows.append({"entity_id": eid, "device_id": None, "platform": DEFAULT_PLATFORM, "name": None,
+                         "original_name": st.get("attributes", {}).get("friendly_name"),
+                         "translation_key": None, "disabled_by": None})
+    return rows
+
+
+ENTITY_CATEGORIES = {"0": "config", "1": "diagnostic"}  # er.ENTITY_CATEGORY_INDEX_TO_VALUE
+
+
+def for_display(entry):
+    """``RegistryEntry._as_display_dict`` (homeassistant/helpers/entity_registry.py):
+    ``ei`` and ``pl`` always; ``ai``, ``di``, ``ic``, ``tk`` when set; ``lb``
+    (labels, a list); ``ec``, ``hb``, ``en`` when there is one."""
+    out = {"ei": entry["entity_id"], "pl": entry["platform"]}
+    for key, attr in (("ai", "area_id"), ("lb", "labels"), ("di", "device_id"), ("ic", "icon"),
+                      ("tk", "translation_key")):
+        value = entry.get(attr, [] if attr == "labels" else None)
+        if value is not None:
+            out[key] = list(value) if attr == "labels" else value
+    category = entry.get("entity_category")
+    if category is not None:
+        out["ec"] = {v: int(k) for k, v in ENTITY_CATEGORIES.items()}[category]
+    if entry.get("hidden_by") is not None:
+        out["hb"] = True
+    name = entry.get("name") or entry.get("original_name")
+    if name:
+        out["en"] = name
+    return out
+
+
+def list_for_display():
+    """``config/entity_registry/list_for_display``: enabled entries only, as HA sends them."""
+    return {"entity_categories": ENTITY_CATEGORIES,
+            "entities": [for_display(e) for e in registry() if e.get("disabled_by") is None]}
+
+
+def services():
+    return {d: {s: {} for s in SERVICES[d]} for d in sorted({e.split(".", 1)[0] for e in STATES}) if d in SERVICES}
+
+
 WS_RESULTS = {
-    "config/entity_registry/list": ENTITIES,
-    "config/device_registry/list": DEVICES,
-    "get_config": {"unit_system": {"temperature": "°C", "length": "km"}, "time_zone": "UTC"},
+    "config/entity_registry/list": registry,
+    "config/entity_registry/list_for_display": list_for_display,
+    "config/device_registry/list": lambda: DEVICES,
+    "get_config": lambda: {"unit_system": {"temperature": "°C", "length": "km"}, "time_zone": "UTC"},
+    "get_services": services,
 }
 
 
@@ -119,8 +190,9 @@ async def websocket(request):
             await ws.send_json({"id": data.get("id"), "type": "result", "success": True,
                                 "result": [state(e) for e in STATES]})
         else:
+            answer = WS_RESULTS.get(kind)
             await ws.send_json({"id": data.get("id"), "type": "result", "success": True,
-                                "result": WS_RESULTS.get(kind)})
+                                "result": answer() if answer else None})
     return ws
 
 

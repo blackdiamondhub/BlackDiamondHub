@@ -23,6 +23,7 @@ GRANTS = {
     "e2e_denied": [],
     "e2e_feed": None,
     "e2e_store": None,
+    "e2e_scoped": None,  # its picks are the test's (capabilities_test.py)
 }
 VERSIONS = {"e2e_store": "1.0.0"}
 

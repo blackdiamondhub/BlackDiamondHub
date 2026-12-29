@@ -18,6 +18,7 @@ import asyncio
 import base64
 import importlib.util
 import json
+import re
 import threading
 from pathlib import Path
 
@@ -157,3 +158,109 @@ class ProducerAgainstFakeHATests(TestCase):
         calls = producer_ha_calls('ok(PRODUCER, "ha.get_entity_state", {"entity_id": f"light.{NONCE}"})\n'
                                   'ok(CONSUMER, "ha.registry", {})\nok(PRODUCER, "state.keys", {})\n')
         self.assertEqual(calls, [(1, "ha.get_entity_state", {"entity_id": "light.e2e"})])
+
+
+SCOPED = "e2e_scoped"
+CLOSE = "/api/services/cover/close_cover"
+
+
+class ScopedCallAgainstFakeHATests(TestCase):
+    """A scoped (@pick) ``ha.call`` through the broker against the fake: the
+    policy reads what a target reaches from HA's entity registry
+    (``config/entity_registry/list_for_display``), so a fake that doesn't
+    answer it refuses every scoped call as ``indirect_target`` (#610)."""
+
+    def setUp(self):
+        from broker import services
+
+        reset_broker()
+        self.addCleanup(reset_broker)
+        vault.set_provider(vault.StaticKeyProvider(("k1", b"\x07" * 32)))
+        self.addCleanup(vault.set_provider, None)
+        hub_ha.clear()
+        self.addCleanup(hub_ha.clear)
+        self.fake = FakeHA().__enter__()
+        self.addCleanup(self.fake.__exit__, None, None, None)
+        HAInstance.objects.create(id="ha", name="Home Assistant", url=self.fake.url, is_default=True)
+        vault.set_secret(hub_ha.VAULT_OWNER, hub_ha.token_name("ha"), fake_ha.TOKEN)
+        fake_ha.calls.clear()
+        self.addCleanup(fake_ha.calls.clear)
+        grants = list(variants.SCOPED_PERMISSIONS)
+        self.app = make_install(SCOPED, manifest=manifest(id=SCOPED, permissions=grants), grants=[])
+        # Manage -> Home Assistant -> Save, with cover.garage chosen (as capabilities_test.py does).
+        services.save_ha_access(SCOPED, picks={"pick:cover.*": ["cover.garage"]}, by="test")
+
+    def close(self, entity_id):
+        limiter.reset()
+        resp = self.client.post("/_broker/rpc/ha.call_service",
+                                json.dumps({"domain": "cover", "service": "close_cover", "entity_id": entity_id}),
+                                content_type="application/json", SERVER_PORT="8099", HTTP_AUTHORIZATION=auth(self.app))
+        return resp.json()
+
+    def sent(self):
+        return [c["body"] for c in fake_ha.calls if c["path"] == CLOSE]
+
+    def test_the_picked_cover_is_closed(self):
+        body = self.close("cover.garage")
+        self.assertTrue(body.get("ok"), body)
+        self.assertEqual([b.get("entity_id") for b in self.sent()], [["cover.garage"]])
+
+    def test_a_cover_that_wasnt_picked_is_refused_and_never_reaches_ha(self):
+        body = self.close("cover.shed")
+        self.assertFalse(body.get("ok"), body)
+        self.assertEqual((body["error"]["code"], body["error"].get("reason")), ("forbidden", "out_of_scope"))
+        self.assertEqual(self.sent(), [])
+
+    def test_control_without_the_registry_answer_the_picked_cover_is_refused(self):
+        # The fake before #610: list_for_display answered with nothing.
+        from unittest import mock
+
+        with mock.patch.dict(fake_ha.WS_RESULTS):
+            del fake_ha.WS_RESULTS["config/entity_registry/list_for_display"]
+            body = self.close("cover.garage")
+        self.assertEqual(body["error"].get("reason"), "indirect_target", body)
+        self.assertEqual(self.sent(), [])
+
+    def test_the_registry_answer_is_what_the_policy_reads(self):
+        from broker import ha_policy
+
+        reader = ha_policy.Reader("ha")
+        for entry in fake_ha.registry():
+            self.assertEqual(reader.platform(entry["entity_id"]), entry["platform"])
+
+
+class FakeAnswersTheHubsCommandsTests(TestCase):
+    """Every websocket command the broker and Settings send HA gets an answer
+    from the fake (a command it doesn't know is answered with nothing, which a
+    caller reads as "HA couldn't say"). Read from the source, so a new command
+    is covered as soon as it's written."""
+
+    COMMAND = re.compile(r'ws_commands\(\s*\{\s*"type"\s*:\s*"([^"]+)"')
+    ROOTS = ("broker", "hub_settings")
+
+    def commands(self):
+        base = E2E.parents[1]
+        found = set()
+        for root in self.ROOTS:
+            for path in (base / root).rglob("*.py"):
+                if "tests" in path.parts or path.name.startswith("test_"):
+                    continue
+                found |= set(self.COMMAND.findall(path.read_text(encoding="utf-8")))
+        return found
+
+    def test_the_scan_finds_the_registry_read(self):
+        self.assertIn("config/entity_registry/list_for_display", self.commands())
+
+    def test_every_command_is_answered(self):
+        self.assertEqual(sorted(self.commands() - set(fake_ha.WS_RESULTS) - {"get_states", "ping"}), [])
+
+    def test_the_display_registry_has_reals_shape(self):
+        # homeassistant/components/config/entity_registry.py websocket_list_entities_for_display
+        out = fake_ha.list_for_display()
+        self.assertEqual(set(out), {"entity_categories", "entities"})
+        for e in out["entities"]:
+            self.assertLessEqual({"ei", "pl"}, set(e))
+            self.assertLessEqual(set(e), {"ei", "pl", "ai", "lb", "di", "ic", "tk", "ec", "hb", "en", "dp", "np"})
+        self.assertEqual({e["ei"] for e in out["entities"]}, set(fake_ha.STATES))
+        garage = next(e for e in out["entities"] if e["ei"] == "cover.garage")
+        self.assertEqual((garage["pl"], garage["di"], garage["en"]), ("ratgdo", "dev-garage", "Garage door"))
