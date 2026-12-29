@@ -963,10 +963,99 @@ class ConnectTests(TestCase):
 
     def test_saver_asks_to_sleep_only_when_set_up(self):
         from .templatetags.display_tags import screensaver
-        self.assertEqual(screensaver()["config"]["sleep"], reverse("display_sleep"))
+        self.assertEqual(screensaver({})["config"]["sleep"], reverse("display_sleep"))
         AppSetting.objects.filter(key="connect_host").delete()
         store.clear()
-        self.assertNotIn("sleep", screensaver()["config"])
+        self.assertNotIn("sleep", screensaver({})["config"])
+
+    # --- #606: a pop-up turns a slept screen's backlight back on -------------------------------------------
+
+    def test_wake_turns_on_only_a_screen_slept_tonight(self):
+        patch, session = self.session()
+        with patch:
+            self.assertFalse(connect.wake("10.0.0.9"))  # never slept: nothing sent
+            self.assertFalse(connect.wake(""))
+        session.patch.assert_not_called()
+        self.state[connect.SLEPT] = ["10.0.0.9", "10.0.0.7"]
+        with patch:
+            self.assertTrue(connect.wake("10.0.0.9"))
+        session.patch.assert_called_once_with("https://10.0.0.1/proxy/connect/api/v2/devices/dev1/status",
+                                              timeout=connect.TIMEOUT, json={"id": "a-on", "name": "display_on"})
+        self.assertEqual(self.state[connect.SLEPT], ["10.0.0.7"])  # the other screen stays asleep
+
+    def test_a_wake_during_the_sleep_waits_for_it_and_finds_its_record(self):
+        """The race: a pop-up's wake reaching the hub while the same screen's sleep is half done must not
+        read the record before the sleep writes it (the screen would stay dark under the pop-up)."""
+        import threading
+
+        inside, go = threading.Event(), threading.Event()
+        sent = []
+
+        def send(ip, action):
+            sent.append(action)
+            if action == "display_off":
+                inside.set()
+                go.wait(5)
+            return True
+
+        results = {}
+        with mock.patch("display.connect.send", side_effect=send), self.night(True):
+            sleeper = threading.Thread(target=lambda: results.update(slept=connect.sleep("10.0.0.9")))
+            sleeper.start()
+            self.assertTrue(inside.wait(5))
+            waker = threading.Thread(target=lambda: results.update(woke=connect.wake("10.0.0.9")))
+            waker.start()
+            waker.join(0.3)
+            self.assertTrue(waker.is_alive(), "the wake didn't wait for the sleep in flight")
+            go.set()
+            sleeper.join(5)
+            waker.join(5)
+        self.assertEqual(results, {"slept": True, "woke": True})
+        self.assertEqual(sent, ["display_off", "display_on"])
+        self.assertNotIn(connect.SLEPT, self.state)
+
+    def csrf_client(self):
+        from django.middleware.csrf import CSRF_SESSION_KEY
+        from django.utils.crypto import get_random_string
+
+        client = Client(enforce_csrf_checks=True)
+        session = client.session
+        token = get_random_string(32)
+        session[CSRF_SESSION_KEY] = token
+        session.save()
+        return client, token
+
+    def test_wake_endpoint_is_a_same_origin_csrf_checked_post(self):
+        url = reverse("display_wake")
+        client, token = self.csrf_client()
+        with mock.patch("display.connect.wake", return_value=True) as wake:
+            self.assertEqual(client.get(url).status_code, 405)
+            # No token (a stray page, another app's port): refused before anything runs.
+            self.assertEqual(client.post(url, REMOTE_ADDR="10.0.0.9").status_code, 403)
+            # The right token from another origin is refused too.
+            self.assertEqual(client.post(url, REMOTE_ADDR="10.0.0.9", HTTP_X_CSRFTOKEN=token,
+                                         HTTP_ORIGIN="http://testserver:9101").status_code, 403)
+            wake.assert_not_called()
+            ok = client.post(url, REMOTE_ADDR="10.0.0.9", HTTP_X_CSRFTOKEN=token, HTTP_ORIGIN="http://testserver")
+            self.assertEqual((ok.status_code, ok.json()), (200, {"awake": True}))
+        wake.assert_called_once_with("10.0.0.9")
+        with mock.patch("display.connect.wake", side_effect=connect.ConnectError("boom")):
+            self.assertEqual(client.post(url, HTTP_X_CSRFTOKEN=token).json(), {"awake": False})
+
+    def test_saver_gets_the_wake_url_and_token_only_where_it_may_sleep(self):
+        from django.test import RequestFactory
+
+        from .templatetags.display_tags import screensaver
+
+        request = RequestFactory().get("/")
+        config = screensaver({"request": request})["config"]
+        self.assertEqual(config["wake"], reverse("display_wake"))
+        self.assertTrue(config["csrf"])
+        AppSetting.objects.filter(key="connect_host").delete()
+        store.clear()
+        config = screensaver({"request": RequestFactory().get("/")})["config"]
+        self.assertNotIn("wake", config)
+        self.assertNotIn("csrf", config)
 
     def test_settings_page_keeps_the_password_secret(self):
         from hub_settings import vault
@@ -1270,6 +1359,82 @@ class SaverSleepSeleniumTest(SeleniumTestCase):
 
     def test_saver_stays_when_the_screen_cant_go_off(self):
         self.assertTrue(self.saver_after_sleep(False))
+
+
+@tag("selenium")
+class SaverWakeSeleniumTest(SeleniumTestCase):
+    """#606: a pop-up that really shows turns a slept Connect screen's backlight back on, through the
+    CSRF-checked wake endpoint; a repeat, a wake: false alert or one waiting in the queue doesn't."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(store.clear)
+        for target, value in (("display.connect.configured", True),
+                              ("display.schedule.window", {"offset": 0, "from": 60, "until": 120})):
+            patcher = mock.patch(target, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def alert(self, **kw):
+        self.browser.execute_script(
+            "BDHAlerts.show(Object.assign({app: 'cameras', key: 'door', title: 'Door',"
+            " embed_url: '/hub/api/alerts/sample/', ttl: 60}, arguments[0]))", kw)
+
+    def wakes(self, wake, n):
+        WebDriverWait(self.browser, 5).until(lambda d: wake.call_count >= n)
+        time.sleep(0.5)  # and no more than that
+        self.assertEqual(wake.call_count, n)
+
+    def test_a_shown_pop_up_wakes_once_and_a_queued_one_only_when_it_shows(self):
+        with mock.patch("display.connect.wake", return_value=True) as wake, \
+                mock.patch("display.connect.sleep", return_value=False):
+            self.browser.get(self.live_server_url + "/?saver_night=1")
+            wait_for = "return !!(window.BDHAlerts && window.BDHSaver && BDHSaver.light)"
+            WebDriverWait(self.browser, 10).until(lambda d: d.execute_script(wait_for))
+            self.alert()
+            self.wakes(wake, 1)  # the post passed the CSRF check (else the view never runs)
+            self.alert()  # another ring: the same pop-up, already lit
+            self.browser.execute_script("BDHAlerts.keepOpen()")
+            self.alert(app="door_watch", key="front")  # queued behind the kept call
+            self.wakes(wake, 1)
+            self.browser.execute_script("BDHAlerts.close()")  # the queued one shows now
+            self.wakes(wake, 2)
+            self.browser.execute_script("BDHAlerts.close()")
+            self.alert(app="timers", key="t1", wake=False)
+            self.wakes(wake, 2)
+        wake.assert_called_with("127.0.0.1")
+
+    def test_a_pop_up_during_the_sleep_request_still_ends_lit(self):
+        """The race: the pop-up's wake reaches the hub before the saver's sleep has turned the screen off
+        (nothing to wake yet); the sleep then lands. The page asks for the wake again once the sleep answers."""
+        import threading
+
+        inside, go = threading.Event(), threading.Event()
+        self.addCleanup(go.set)  # never leave a live-server thread waiting
+
+        def sleep(ip):
+            inside.set()
+            go.wait(10)
+            return True
+
+        with mock.patch("display.connect.wake", return_value=False) as wake, \
+                mock.patch("display.connect.sleep", side_effect=sleep):
+            self.browser.get(self.live_server_url + "/?saver=1&saver_night=1&saver_season=summer")
+            self.assertTrue(inside.wait(10), "the saver never asked to sleep")
+            self.alert()
+            self.wakes(wake, 1)  # too early: nothing slept yet
+            go.set()
+            self.wakes(wake, 2)  # the sleep answered asleep after the saver went: wake again
+
+    def test_the_saver_sleeps_again_after_the_pop_up(self):
+        with mock.patch("display.connect.wake", return_value=True), \
+                mock.patch("display.connect.sleep", return_value=True) as sleep:
+            self.browser.get(self.live_server_url + "/?saver=1&saver_night=1&saver_season=summer")
+            WebDriverWait(self.browser, 10).until(lambda d: sleep.call_count == 1)
+            self.alert()
+            self.browser.execute_script("BDHAlerts.close()")
+            self.browser.execute_script("BDHSaver.show()")  # idle again
+            WebDriverWait(self.browser, 10).until(lambda d: sleep.call_count == 2)
 
 
 @tag("selenium")

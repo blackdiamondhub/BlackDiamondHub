@@ -95,32 +95,50 @@ def send(ip, action):
     return True
 
 
+_locks_guard = threading.Lock()
+_locks = {}
+
+
+def _lock(ip):
+    """One lock per screen: a sleep and a wake for the same screen run one after the other, so a wake
+    never reads the record while that screen's sleep is half done (saver.js light() covers the wake that
+    came first)."""
+    with _locks_guard:
+        return _locks.setdefault(ip, threading.Lock())
+
+
 def sleep(ip):
     """Turn the screen at ``ip`` off, if it's night and it's a Connect screen."""
-    if not ip or not night_now() or not send(ip, "display_off"):
+    if not ip:
         return False
-    state = app_state(APP)
-    slept = state.get(SLEPT) or []
-    if ip not in slept:
-        state.set(SLEPT, [*slept, ip])
+    with _lock(ip):
+        if not night_now() or not send(ip, "display_off"):
+            return False
+        state = app_state(APP)
+        slept = state.get(SLEPT) or []
+        if ip not in slept:
+            state.set(SLEPT, [*slept, ip])
     log.info("Connect screen %s off for the night", ip)
     return True
 
 
 def wake(ip):
-    """Turn the screen at ``ip`` back on now if it was slept for the night
-    (the assistant is showing it something)."""
-    state = app_state(APP)
-    slept = state.get(SLEPT) or []
-    if ip not in slept:
+    """Turn the screen at ``ip`` back on now if it was slept for the night (a pop-up is showing on it).
+    It goes back to sleep through its screensaver, as after a tap."""
+    if not ip:
         return False
-    send(ip, "display_on")
-    left = [s for s in slept if s != ip]
-    if left:
-        state.set(SLEPT, left)
-    else:
-        state.delete(SLEPT)
-    log.info("Connect screen %s on for the assistant", ip)
+    with _lock(ip):
+        state = app_state(APP)
+        slept = state.get(SLEPT) or []
+        if ip not in slept:
+            return False
+        send(ip, "display_on")
+        left = [s for s in slept if s != ip]
+        if left:
+            state.set(SLEPT, left)
+        else:
+            state.delete(SLEPT)
+    log.info("Connect screen %s on for a pop-up", ip)
     return True
 
 

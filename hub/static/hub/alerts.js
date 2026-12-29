@@ -27,7 +27,23 @@
  * a restricted pop-up (guest_ok false) closes 60 s after the later of the last
  * reply and its own delivery, and any pop-up at 90 s: a timer set for exactly
  * then (re-set on each show, reply and return to the foreground), with a 1 s
- * check as a backstop. These closes are silent and nothing re-opens by itself. */
+ * check as a backstop. These closes are silent and nothing re-opens by itself.
+ *
+ * A pop-up from another app never replaces one that is held (a live doorbell
+ * call) or kept open (#606). It waits in a queue for this screen, newest per
+ * app and key, and is dropped when it is dismissed, cleared, signed out or its
+ * ttl runs out (an assistant page also when its ticket can no longer load or
+ * its conversation ends). The queue drains, oldest first and one at a time,
+ * when the open pop-up closes for any reason, or when it is released and not
+ * kept. Before a queued pop-up paints, the page asks the hub about that exact
+ * id ({type: 'sync', ids: [id], seq}) on the same socket and paints only if
+ * the numbered reply leaves it standing and nothing protected opened meanwhile.
+ * A queued pop-up shows for what is left of its ttl, silently: the queue never
+ * replays sound or speech.
+ *
+ * A pop-up that really shows (not a repeat, not queued) wakes the screen: the
+ * saver steps aside and, on a UniFi Connect screen slept for the night, the
+ * backlight comes back on (BDHSaver.light), unless the alert says wake: false. */
 (function () {
     'use strict';
     const isDisplay = () => window.innerWidth >= 1280;
@@ -38,6 +54,9 @@
     const SCREEN_KEY = 'bdh.screen', TICKET = /^[A-Za-z0-9_-]{16,64}$/;
     const SYNC_MS = 20000, RESTRICTED_MS = 60000, ALL_MS = 90000;
     let lastSync = Date.now(), deadlineTimer = null;
+    // The queue (see the header): entries {k, msg, id, expiresAt, loadBy}; pending is the one check in flight.
+    const QUEUE_MAX = 15, CHECK_MS = 10000, TICKET_MARGIN_MS = 2000;
+    let queue = [], pending = null, seqN = 0;
 
     function el(tag, cls) {
         const e = document.createElement(tag);
@@ -97,7 +116,7 @@
         clearTimeout(closeTimer);
         closeTimer = null;
         if (on) closeTimer = setTimeout(close, KEEP_MAX_S * 1000);
-        else startTimer(RELEASE_GRACE_S, false);
+        else { startTimer(RELEASE_GRACE_S, false); drain(); }
     }
 
     function startTimer(ttl, repeat) {
@@ -160,14 +179,20 @@
         if (!root) build();
         // Before anything paints: home screen editing saves and steps aside.
         document.dispatchEvent(new CustomEvent('bdh:alert-show', {detail: {key: alert.key}}));
-        const saver = window.BDHSaver;
-        if (saver) {
-            if (alert.wake !== false && saver.wake) saver.wake();
-            if (saver.pause) saver.pause();
-        }
         const text = textOnly(alert);
         const same = current && current.key === alert.key && current.embed_url === alert.embed_url
             && textOnly(current) === text;
+        const saver = window.BDHSaver;
+        if (saver) {
+            if (alert.wake !== false) {
+                if (saver.wake) saver.wake();
+                // A new pop-up turns a Connect screen's backlight back on (a no-op unless it was slept).
+                if (!same && saver.light) saver.light();
+            }
+            if (saver.pause) saver.pause();
+        }
+        // Showing now: a queued copy of the same pop-up is stale.
+        unqueue(e => e.k === qkey(alert));
         current = alert;
         // Delivered just now, so the hub checked its audience just now.
         current.checked = Date.now();
@@ -196,7 +221,7 @@
         armDeadline();
     }
 
-    function close() {
+    function shut() {
         if (!root || !current) return;
         clearTimeout(closeTimer);
         closeTimer = null;
@@ -212,6 +237,82 @@
         const saver = window.BDHSaver;
         if (saver && saver.resume && !talking) saver.resume();
         document.dispatchEvent(new CustomEvent('bdh:alert-close'));
+    }
+
+    /* Close the open pop-up for any reason, then show what waited behind it. */
+    function close() {
+        if (!root || !current) return;
+        shut();
+        drain();
+    }
+
+    /* ---------- the queue (see the header) ---------- */
+    const protectedNow = () => !!current && (kept || held);
+    const qkey = a => String(a.app || '') + '\n' + String(a.key || '');
+    const ttlOf = a => Math.max(1, Math.min(600, a.ttl || 60));
+    const alive = (e, now) => e.expiresAt - now >= 1000 && (!e.loadBy || now < e.loadBy);
+
+    function unqueue(drop) { queue = queue.filter(e => !drop(e)); }
+    function prune() { const now = Date.now(); unqueue(e => !alive(e, now)); }
+
+    /* A new arrival: shown, unless a held or kept pop-up from another app is open. */
+    function deliver(alert, loadS) {
+        if (!(protectedNow() && alert.app !== current.app)) { show(alert); return; }
+        const now = Date.now();
+        const entry = {k: qkey(alert), msg: alert, id: typeof alert.id === 'string' ? alert.id : null,
+                       expiresAt: now + ttlOf(alert) * 1000, loadBy: loadS ? now + loadS * 1000 - TICKET_MARGIN_MS : 0};
+        // The newest per app and key, in the place the first one took.
+        const at = queue.findIndex(e => e.k === entry.k);
+        if (at >= 0) queue[at] = entry; else queue.push(entry);
+        while (queue.length > QUEUE_MAX) queue.shift();
+    }
+
+    /* Show a queued pop-up for what's left of its ttl, silently. */
+    function paint(e) {
+        show(Object.assign({}, e.msg, {ttl: Math.ceil((e.expiresAt - Date.now()) / 1000), quiet: true,
+                                       resound: false}));
+    }
+
+    /* Next in the queue, once nothing protected is open: checked with the hub first (its id, on this socket). */
+    function drain() {
+        prune();
+        if (pending || !queue.length || protectedNow()) return;
+        const head = queue[0];
+        if (!head.id) { queue.shift(); paint(head); return; }  // BDHAlerts.show(): nothing to ask
+        if (!ws || ws.readyState !== 1) return;  // the socket's open drains again
+        seqN = seqN % 2000000000 + 1;
+        pending = {seq: seqN, k: head.k, id: head.id, sock: ws, base: current, at: Date.now()};
+        try { ws.send(JSON.stringify({type: 'sync', ids: [head.id], seq: seqN})); } catch (err) { pending = null; }
+    }
+
+    /* The hub answered the check: paint only that same entry, still standing, with nothing new in the way. */
+    function settle(p, ids) {
+        prune();
+        const free = () => !protectedNow() && (!current || current === p.base);
+        const at = queue.findIndex(e => e.k === p.k);
+        const e = at >= 0 ? queue[at] : null;
+        if (e && e.id === p.id && ids.indexOf(p.id) < 0 && free()) {
+            queue.splice(at, 1);
+            paint(e);
+        } else if (free()) drain();
+    }
+
+    /* A check that can't be answered any more (its socket went, or no reply): ask again. */
+    function abandon() {
+        const p = pending;
+        pending = null;
+        if (p && !protectedNow() && (!current || current === p.base)) drain();
+    }
+
+    function tickQueue() {
+        prune();
+        if (pending && (pending.sock !== ws || Date.now() - pending.at > CHECK_MS)) abandon();
+        else if (!pending && !current && queue.length) drain();
+    }
+
+    function dismissed(msg) {
+        unqueue(e => e.msg.app === msg.app && e.msg.key === msg.key);
+        if (current && current.app === msg.app && current.key === msg.key) close();
     }
 
     /* A conversation at this screen: keep it awake until it ends. */
@@ -245,10 +346,19 @@
         if (msg.action === 'open') {
             location.assign(url + '?nav=1');
         } else if (msg.action === 'show') {
-            show({app: 'hub', key: 'assist:' + String(msg.sid || ''), title: String(msg.title || ''),
-                  embed_url: url, ttl: msg.ttl || 120, quiet: true,
-                  id: typeof msg.id === 'string' ? msg.id : undefined, guest_ok: msg.guest_ok === true});
+            // Its ticket is single use and short-lived: a queued page that can't load any more is dropped.
+            const loadS = typeof msg.ticket_s === 'number' && msg.ticket_s > 0 ? Math.min(msg.ticket_s, 600) : 30;
+            deliver({app: 'hub', key: 'assist:' + String(msg.sid || ''), title: String(msg.title || ''),
+                     embed_url: url, ttl: msg.ttl || 120, quiet: true,
+                     id: typeof msg.id === 'string' ? msg.id : undefined, guest_ok: msg.guest_ok === true}, loadS);
         }
+    }
+
+    /* The conversation is over: its pages can't load any more, so none of them waits in the queue. */
+    function assistEnd(msg) {
+        const k = qkey({app: 'hub', key: 'assist:' + String(msg.sid || '')});
+        unqueue(e => e.k === k);
+        conversation(false);
     }
 
     /* The alert's page as a same-origin path, or null. It is resolved first and
@@ -269,17 +379,25 @@
         return p;
     }
 
-    /* Ask whether the open pop-up may still show (see the header). */
+    /* Ask whether the open pop-up, and every queued one, may still show (see the header). */
     function sync() {
         if (!ws || ws.readyState !== 1) return;
         const ids = current && typeof current.id === 'string' ? [current.id] : [];
+        queue.forEach(e => { if (e.id && ids.length < 16) ids.push(e.id); });
         try { ws.send(JSON.stringify({type: 'sync', ids: ids})); } catch (err) { /* closing */ }
     }
 
-    function cleared(msg) {
+    function cleared(msg, sock) {
         if (msg.reply === true) lastSync = Date.now();
-        if (current && typeof current.id === 'string' && Array.isArray(msg.ids)
-            && msg.ids.indexOf(current.id) >= 0) close();
+        const ids = Array.isArray(msg.ids) ? msg.ids.filter(i => typeof i === 'string') : [];
+        // Every revocation in the reply first: the queue, then the open pop-up (closed without draining yet).
+        unqueue(e => !!e.id && ids.indexOf(e.id) >= 0);
+        if (current && typeof current.id === 'string' && ids.indexOf(current.id) >= 0) shut();
+        const p = pending;
+        if (p && msg.reply === true && msg.seq === p.seq && p.sock === sock && sock === ws) {
+            pending = null;
+            settle(p, ids);
+        } else if (!pending && !current) drain();
         armDeadline();
     }
 
@@ -321,19 +439,21 @@
                 if (ws !== sock || sock.readyState !== 1) return;
                 try { sock.send(JSON.stringify(m)); } catch (err) { /* closing */ }
             });
+            // A check sent on an older socket will never be answered here.
+            if (pending && pending.sock !== sock) abandon();
+            else if (!current) drain();
         };
         ws.onmessage = e => {
             let msg;
             try { msg = JSON.parse(e.data); } catch (err) { return; }
             if (msg && msg.type === 'screen') named(msg.id);
             else if (msg && msg.type === 'assist') assist(msg);
-            else if (msg && msg.type === 'assist_end') conversation(false);
-            else if (msg && msg.type === 'alert' && (textOnly(msg) || (!msg.message && alertUrl(msg)))) show(msg);
-            else if (msg && msg.type === 'clear') cleared(msg);
+            else if (msg && msg.type === 'assist_end') assistEnd(msg);
+            else if (msg && msg.type === 'alert' && (textOnly(msg) || (!msg.message && alertUrl(msg)))) deliver(msg);
+            else if (msg && msg.type === 'clear') cleared(msg, sock);
             else if (msg && (msg.type === 'speak' || msg.type === 'speak_cancel') && window.BDHSpeaker)
                 window.BDHSpeaker.handle(msg);
-            else if (msg && msg.type === 'dismiss' && current
-                && current.app === msg.app && current.key === msg.key) close();
+            else if (msg && msg.type === 'dismiss') dismissed(msg);
             // Wall screens (wallscreens): only the top-level hub page acts on these.
             else if (msg && msg.type === 'wall_signin' && window.top === window && window.BDHWallScreen)
                 BDHWallScreen.signin(msg.grant);
@@ -343,6 +463,7 @@
         ws.onclose = () => {
             ws = null;
             speaker(null);
+            if (pending && pending.sock === sock) abandon();
             if (!isDisplay()) return;
             retry = setTimeout(connect, backoff);
             backoff = Math.min(backoff * 2, 30000);
@@ -352,6 +473,9 @@
     function disconnect() {
         clearTimeout(retry);
         if (ws) { ws.onclose = null; ws.close(); ws = null; speaker(null); }
+        // Not a display any more: nothing waits to show here.
+        queue = [];
+        pending = null;
         close();
     }
 
@@ -378,13 +502,15 @@
     });
     setInterval(sync, SYNC_MS);
     setInterval(deadline, 1000);
+    setInterval(tickQueue, 1000);
     // isOpen: base.html holds an update reload while a pop-up is showing.
     // reconnect: the kiosk app changed this page's session cookie (wallscreens), so say hello again with it.
     function reconnect() {
         clearTimeout(retry);
         if (ws) { ws.onclose = null; ws.close(); ws = null; speaker(null); }
-        connect();
+        connect();  // the new socket's open asks again for a check still waiting on this one
     }
-    window.BDHAlerts = {show, close, keepOpen, isOpen: () => !!current, reconnect};
+    // show: a hub page's own pop-up (no id); it queues behind a held or kept one like any other.
+    window.BDHAlerts = {show: a => deliver(a), close, keepOpen, isOpen: () => !!current, reconnect};
     connect();
 })();

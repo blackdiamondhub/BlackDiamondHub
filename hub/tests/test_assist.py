@@ -80,7 +80,8 @@ class AssistTestCase(GatewayTestCase):
         self.addCleanup(screens.reset)
         self.addCleanup(assist.reset)
         self.channel = FakeChannel(self)
-        self.wake = mock.patch("hub.assist._wake_connect").start()
+        # #606: a show never wakes the screen from the hub; the page does, once it really shows it.
+        self.wake = mock.patch("display.connect.wake").start()
         self.addCleanup(mock.patch.stopall)
 
     def screen(self, channel, ip=KITCHEN, session_key=None, previous=None, **kw):
@@ -219,7 +220,9 @@ class ShowOpenTests(AssistTestCase):
         [msg] = self.channel.to("kitchen")
         self.assertEqual((msg["type"], msg["action"], msg["app"], msg["title"]), ("hub.assist", "show", "pizza", "Pizza"))
         self.assertRegex(msg["ticket"], r"^[A-Za-z0-9_-]{16,64}$")
-        self.wake.assert_called_once_with(KITCHEN)
+        # The page drops a show it had to queue once its ticket can't load any more.
+        self.assertEqual((msg["ttl"], msg["ticket_s"]), (assist.SHOW_TTL, assist.TICKET_SECONDS))
+        self.wake.assert_not_called()
         url, why = assist.redeem(msg["ticket"], KITCHEN, None)
         self.assertEqual((url, why), ("/apps/pizza/_bare/confirm/7/", None))
         # Single use.

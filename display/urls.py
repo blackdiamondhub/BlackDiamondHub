@@ -13,6 +13,7 @@ urlpatterns = [
     path("api/sample/", views.sample, name="display_sample"),
     path("api/samples/", views.samples_api, name="display_samples"),
     path("api/sleep/", views.sleep_api, name="display_sleep"),
+    path("api/wake/", views.wake_api, name="display_wake"),
     path("settings/", views.settings_page, name="display_settings"),
     path("settings/photos/", views.photo_list, name="display_photos"),
     path("settings/photos/add/", views.photo_add, name="display_photo_add"),

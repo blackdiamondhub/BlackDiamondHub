@@ -345,6 +345,21 @@ def sleep_api(request):
     return JsonResponse({"asleep": asleep})
 
 
+@require_POST
+def wake_api(request):
+    """A pop-up showing on this screen (saver.js light()): turn its backlight back on if the hub turned it
+    off for the night. Same-origin and CSRF-checked, unlike sleep: waking is the thing a stray page must
+    not be able to do to a dark bedroom screen."""
+    from . import connect
+
+    try:
+        awake = connect.wake(request.META.get("REMOTE_ADDR"))
+    except connect.ConnectError as exc:
+        log.warning("%s", exc)
+        awake = False
+    return JsonResponse({"awake": awake})
+
+
 @require_GET
 def heartbeats_api(request):
     """Last check-in per client IP, for the screen watchdog."""

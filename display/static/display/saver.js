@@ -174,22 +174,41 @@
     let askedSleep = false;
     // When the backlight last went off, and when the screen was last touched (isAsleep).
     let sleptAt = 0, touchedAt = 0;
+    // Bumped by every hide(): a sleep answer that comes back after the saver went away (a pop-up showed
+    // while the hub was turning the backlight off) turns it straight back on.
+    let hides = 0;
     function sleepAtNight() {
         applyNight();
         if (cfg.sleep && !askedSleep && isNight()) {
             askedSleep = true;
+            const asked = hides;
             fetch(cfg.sleep, {method: 'POST', keepalive: true})
                 .then(r => r.json())
                 .then(d => {
                     const asleep = !!(d && d.asleep);
                     if (root) root.dataset.sleep = asleep ? 'asleep' : 'awake';
                     if (asleep) sleptAt = Date.now();
+                    if (asleep && hides !== asked) { light(); return; }
                     // Up = begun and not hidden; the 'on' class only lands on the next frame, which
                     // the answer can beat (a saver that faded in after it stayed up behind the dark screen).
                     if (asleep && timers.length) hide(false);
                 })
                 .catch(() => {});
         }
+    }
+
+    /* Something is showing on the screen (alerts.js, a new pop-up): if the hub turned this Connect screen's
+       backlight off for the night, turn it back on. Same-origin and CSRF-checked (display/views.py wake_api);
+       a no-op on any other screen. It sleeps again through the saver, as after a tap. */
+    function light() {
+        if (!cfg.wake || !cfg.csrf) return;
+        fetch(cfg.wake, {method: 'POST', credentials: 'same-origin', headers: {'X-CSRFToken': cfg.csrf}})
+            .then(r => r.json())
+            .then(d => {
+                if (d && d.awake) sleptAt = 0;
+                if (root) root.dataset.sleep = 'awake';
+            })
+            .catch(() => {});
     }
 
     // Nothing is shown until the settings arrive, so the wrong layer can't flash up first.
@@ -580,6 +599,7 @@
     function hide(swallow = true) {
         preparing = 0;
         askedSleep = false;
+        hides++;
         if (!root) return;
         const wasUp = timers.length > 0;
         timers.forEach(clearInterval);
@@ -643,6 +663,6 @@
         return !!at && Date.now() - Number(at) < 60000;
     }
 
-    window.BDHSaver = {show, hide, wake, pause, resume, scene, isNight, isUp, isAsleep, keepThroughReload};
+    window.BDHSaver = {show, hide, wake, light, pause, resume, scene, isNight, isUp, isAsleep, keepThroughReload};
     if (params.get('saver') === '1' || (kept() && isDisplay() && !held)) show(); else arm();
 })();

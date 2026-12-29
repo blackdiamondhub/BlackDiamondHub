@@ -1,4 +1,5 @@
 from django import template
+from django.middleware.csrf import get_token
 from django.urls import NoReverseMatch, reverse
 from django.utils.safestring import mark_safe
 
@@ -27,8 +28,8 @@ def _config():
         return {"idle_minutes": 10, "burn_in": True, "night": None, "chime_volume": 70}
 
 
-@register.inclusion_tag("display/overlay.html")
-def screensaver():
+@register.inclusion_tag("display/overlay.html", takes_context=True)
+def screensaver(context):
     """The screensaver and burn-in shifter, on every page of the hub."""
     from ..connect import configured
 
@@ -39,6 +40,12 @@ def screensaver():
     config = _config()
     if config["night"] and configured():
         config["sleep"] = reverse("display_sleep")
+        # A pop-up turns the backlight back on (saver.js light()): a CSRF-checked post, and the token lives
+        # in the session (CSRF_USE_SESSIONS), so the page gets it here.
+        request = context.get("request")
+        if request is not None:
+            config["wake"] = reverse("display_wake")
+            config["csrf"] = get_token(request)
     return {"enabled": True, "config": {**config, "api": api, "burn_key": BURN_KEY, "burn_every": BURN_EVERY_MS,
                                         "burn_shift": BURN_SHIFT}}
 
