@@ -439,6 +439,74 @@ class AlertHoldTest(SeleniumTestCase):
         WebDriverWait(self.browser, 5).until(EC.invisibility_of_element_located(self.SHOWN))
 
 
+@tag("selenium")
+class AlertQueueTest(SeleniumTestCase):
+    """#606 in a real browser: a held doorbell call is never replaced by another app's pop-up;
+    that one waits and shows after the hangup, for what's left of its time."""
+    SHOWN = (By.CSS_SELECTOR, ".hub-alert.on")
+
+    def setUp(self):
+        super().setUp()
+        self.browser.get(f"{self.live_server_url}/accounts/login/")
+        wait_for_paint(self.browser)
+
+    def show(self, app, key, title, ttl):
+        self.browser.execute_script(
+            "BDHAlerts.show({app: arguments[0], key: arguments[1], title: arguments[2],"
+            " embed_url: '/hub/api/alerts/sample/', ttl: arguments[3]})", app, key, title, ttl)
+
+    def title(self):
+        return self.browser.execute_script(
+            "return BDHAlerts.isOpen() ? document.querySelector('.hub-alert-title').textContent : null")
+
+    def post_from_frame(self, cmd):
+        AlertHoldTest.post_from_frame(self, cmd)
+
+    def held_call(self):
+        self.show("cameras", "doorbell:front", "Front door", 30)
+        WebDriverWait(self.browser, 5).until(EC.presence_of_element_located(self.SHOWN))
+        self.post_from_frame("hold")
+
+    def test_a_held_call_survives_a_door_alert_and_its_repeat(self):
+        self.held_call()
+        self.show("door_watch", "front", "Front door open", 30)
+        self.show("door_watch", "front", "Front door open", 30)
+        time.sleep(0.5)
+        self.assertEqual(self.title(), "Front door")
+        self.post_from_frame("hangup")
+        WebDriverWait(self.browser, 5).until(lambda d: self.title() == "Front door open")
+        self.browser.execute_script("BDHAlerts.close()")
+        time.sleep(1.5)  # the repeat was the same entry: nothing else waits
+        self.assertIsNone(self.title())
+
+    def test_a_queued_timer_shows_only_its_remaining_time(self):
+        self.held_call()
+        self.show("timers", "timer:1", "Pasta", 20)
+        time.sleep(3)
+        self.post_from_frame("hangup")
+        WebDriverWait(self.browser, 5).until(lambda d: self.title() == "Pasta")
+        bar = self.browser.execute_script("return document.querySelector('.hub-alert-bar span').style.transition")
+        self.assertIn(bar, ("transform 16s linear", "transform 17s linear"))
+
+    def test_an_expired_timer_is_not_replayed(self):
+        self.held_call()
+        self.show("timers", "timer:1", "Pasta", 2)
+        time.sleep(3)
+        self.post_from_frame("hangup")
+        time.sleep(2)
+        self.assertIsNone(self.title())
+
+    def test_a_kept_and_held_call_that_releases_keeps_the_queue_waiting(self):
+        self.held_call()
+        self.browser.execute_script("BDHAlerts.keepOpen()")
+        self.show("door_watch", "front", "Front door open", 60)
+        self.post_from_frame("release")
+        time.sleep(2)
+        self.assertEqual(self.title(), "Front door")
+        self.browser.execute_script("BDHAlerts.close()")
+        WebDriverWait(self.browser, 5).until(lambda d: self.title() == "Front door open")
+
+
 class _PopupPage(BaseHTTPRequestHandler):
     def do_GET(self):
         body = b"<!doctype html><title>Pop-up</title><p id=pop>pop-up</p>"
