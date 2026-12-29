@@ -200,17 +200,11 @@
     /* Something is showing on the screen (alerts.js, a new pop-up): if the hub turned this Connect screen's
        backlight off for the night, turn it back on. Same-origin and CSRF-checked (display/views.py wake_api);
        a no-op on any other screen. It sleeps again through the saver, as after a tap.
-       The token is read when posting, and a 403 (the session's token rotated since the page loaded, e.g. a
-       wall-screen sign-in) fetches the current one and tries once more. */
-    function csrfNow() {
-        // A csrftoken cookie if the hub ever sets one; with the token in the session (today) it's the page's.
-        const m = /(?:^|;\s*)csrftoken=([^;]+)/.exec(document.cookie || '');
-        return m ? decodeURIComponent(m[1]) : cfg.csrf || '';
-    }
-
+       The token is read when posting (cfg.csrf, which the retry updates), and a 403 (the session's token
+       rotated since the page loaded, e.g. a wall-screen sign-in) fetches the current one and tries once more. */
     function postWake() {
         return fetch(cfg.wake, {method: 'POST', credentials: 'same-origin',
-                                headers: {'X-CSRFToken': csrfNow(), 'Accept': 'application/json'}});
+                                headers: {'X-CSRFToken': cfg.csrf || '', 'Accept': 'application/json'}});
     }
 
     function light() {

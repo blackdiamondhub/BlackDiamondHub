@@ -12,6 +12,7 @@ its password. Without them nothing here does anything.
 """
 import logging
 import threading
+import time
 import warnings
 
 import requests
@@ -24,9 +25,34 @@ from .schedule import is_night, lodge_minute, window
 
 log = logging.getLogger(__name__)
 
-SLEPT = "connect_slept"  # app_state key: IPs of the screens turned off tonight
+SLEPT = "connect_slept"  # app_state key: {ip: record} of the screens turned off tonight (see _records)
 TIMEOUT = 10
 WAKE_EVERY = 60  # seconds
+# After a morning wake the console couldn't do, the sweep tries that screen again after these waits
+# (then every 15 min), and gives the screen up after a day of failures.
+RETRY_AFTER = (60, 120, 240, 480, 900)
+GIVE_UP_AFTER = 24 * 3600
+
+
+def _now():
+    return time.time()
+
+
+def _records(state):
+    """The sleep records: ``{ip: {}}`` for a screen slept tonight, plus ``fails``, ``first_fail`` and
+    ``next_try`` (epoch seconds) once the morning sweep has failed to turn it on. Kept in app_state so a
+    restart keeps the backoff. Reads the older plain list of IPs too."""
+    raw = state.get(SLEPT) or {}
+    if isinstance(raw, list):
+        return {ip: {} for ip in raw}
+    return {ip: dict(rec or {}) for ip, rec in raw.items()}
+
+
+def _save(state, records):
+    if records:
+        state.set(SLEPT, records)
+    else:
+        state.delete(SLEPT)
 
 
 class ConnectError(Exception):
@@ -115,9 +141,9 @@ def sleep(ip):
         if not night_now() or not send(ip, "display_off"):
             return False
         state = app_state(APP)
-        slept = state.get(SLEPT) or []
-        if ip not in slept:
-            state.set(SLEPT, [*slept, ip])
+        records = _records(state)
+        records[ip] = {}  # a fresh night: the console just worked, so no backoff carries over
+        _save(state, records)
     log.info("Connect screen %s off for the night", ip)
     return True
 
@@ -129,42 +155,57 @@ def wake(ip):
         return False
     with _lock(ip):
         state = app_state(APP)
-        slept = state.get(SLEPT) or []
-        if ip not in slept:
+        if ip not in _records(state):
             return False
-        # Not sent (Connect isn't set up any more, or the console has no screen at this address): the
-        # screen is still dark, so its record stays for the next pop-up or the morning sweep to try again.
+        # A pop-up tries now, whatever the sweep's backoff says. Not sent (Connect isn't set up any more, or
+        # the console has no screen at this address): the screen is still dark, so its record stays as it
+        # was, backoff included, for the next pop-up or the morning sweep.
         if not send(ip, "display_on"):
             log.warning("Connect screen %s not turned on for a pop-up (Connect not set up, or no such screen)", ip)
             return False
-        left = [s for s in slept if s != ip]
-        if left:
-            state.set(SLEPT, left)
-        else:
-            state.delete(SLEPT)
+        records = _records(state)  # re-read under the lock
+        records.pop(ip, None)
+        _save(state, records)
     log.info("Connect screen %s on for a pop-up", ip)
     return True
 
 
 def wake_due():
-    """Turn the screens slept overnight back on once the night is over."""
+    """Turn the screens slept overnight back on once the night is over.
+
+    Only a screen the console turned on is done. One it couldn't (console down, Connect not set up, no
+    such screen) is tried again after 1, 2, 4 and 8 min, then every 15 min, and given up with a warning
+    after 24 h of failures."""
     state = app_state(APP)
-    slept = state.get(SLEPT) or []
-    if not slept or night_now():
+    if not _records(state) or night_now():
         return []
-    woken, left = [], []
-    for ip in slept:
-        try:
-            sent = send(ip, "display_on")
-        except ConnectError as exc:
-            log.warning("%s", exc)
-            sent = False
-        # Only a screen the console turned on is done; one it couldn't (not set up, no such screen) waits.
-        (woken if sent else left).append(ip)
-    if left:
-        state.set(SLEPT, left)
-    else:
-        state.delete(SLEPT)
+    woken = []
+    for ip in list(_records(state)):
+        with _lock(ip):
+            records = _records(state)  # re-read: a pop-up's wake may have just turned it on
+            rec = records.get(ip)
+            now = _now()
+            if rec is None or rec.get("next_try", 0) > now:
+                continue
+            try:
+                sent = send(ip, "display_on")
+            except ConnectError as exc:
+                log.warning("%s", exc)
+                sent = False
+            if sent:
+                records.pop(ip)
+                woken.append(ip)
+            else:
+                first = rec.get("first_fail", now)
+                if now - first >= GIVE_UP_AFTER:
+                    log.warning("Connect screen %s given up: not turned on after %d h of tries", ip,
+                                GIVE_UP_AFTER // 3600)
+                    records.pop(ip)
+                else:
+                    fails = rec.get("fails", 0) + 1
+                    wait = RETRY_AFTER[min(fails, len(RETRY_AFTER)) - 1]
+                    records[ip] = {"fails": fails, "first_fail": first, "next_try": now + wait}
+            _save(state, records)
     if woken:
         log.info("Connect screens on: %s", ", ".join(woken))
     return woken

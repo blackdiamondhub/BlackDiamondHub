@@ -905,6 +905,13 @@ class ConnectTests(TestCase):
     def night(self, dark):
         return mock.patch("display.connect.night_now", return_value=dark)
 
+    def slept(self):
+        """The screens with a sleep record, in the order they were slept."""
+        return list(connect._records(self.state))
+
+    def at(self, when):
+        return mock.patch("display.connect._now", return_value=when)
+
     def test_sleep_turns_the_screen_off_at_night(self):
         patch, session = self.session()
         with patch, self.night(True):
@@ -914,7 +921,7 @@ class ConnectTests(TestCase):
         self.assertEqual(session.headers["X-Csrf-Token"], "tok")
         session.patch.assert_called_once_with("https://10.0.0.1/proxy/connect/api/v2/devices/dev1/status",
                                               timeout=connect.TIMEOUT, json={"id": "a-off", "name": "display_off"})
-        self.assertEqual(self.state[connect.SLEPT], ["10.0.0.9"])
+        self.assertEqual(self.slept(), ["10.0.0.9"])
 
     def test_sleep_does_nothing_by_day_unset_or_unknown_screen(self):
         patch, session = self.session()
@@ -943,10 +950,10 @@ class ConnectTests(TestCase):
             self.assertEqual(connect.wake_due(), [])  # still night
         session.patch.assert_not_called()
         failing, _ = self.session(fail=True)
-        with failing, self.night(False):
+        with failing, self.night(False), self.at(1000):
             self.assertEqual(connect.wake_due(), [])
-        self.assertEqual(self.state[connect.SLEPT], ["10.0.0.9"])  # tried again next minute
-        with patch, self.night(False):
+        self.assertEqual(self.slept(), ["10.0.0.9"])  # tried again a minute later
+        with patch, self.night(False), self.at(1060):
             self.assertEqual(connect.wake_due(), ["10.0.0.9"])
         session.patch.assert_called_once_with("https://10.0.0.1/proxy/connect/api/v2/devices/dev1/status",
                                               timeout=connect.TIMEOUT, json={"id": "a-on", "name": "display_on"})
@@ -981,7 +988,7 @@ class ConnectTests(TestCase):
             self.assertTrue(connect.wake("10.0.0.9"))
         session.patch.assert_called_once_with("https://10.0.0.1/proxy/connect/api/v2/devices/dev1/status",
                                               timeout=connect.TIMEOUT, json={"id": "a-on", "name": "display_on"})
-        self.assertEqual(self.state[connect.SLEPT], ["10.0.0.7"])  # the other screen stays asleep
+        self.assertEqual(self.slept(), ["10.0.0.7"])  # the other screen stays asleep
 
     def test_a_wake_the_console_couldnt_send_keeps_the_screen_slept(self):
         """Regression: send() returning False (Connect no longer set up, or the console lists no screen at
@@ -989,22 +996,22 @@ class ConnectTests(TestCase):
         self.state[connect.SLEPT] = ["10.0.0.9"]
         with mock.patch("display.connect.send", return_value=False):
             self.assertFalse(connect.wake("10.0.0.9"))
-        self.assertEqual(self.state[connect.SLEPT], ["10.0.0.9"])
+        self.assertEqual(self.slept(), ["10.0.0.9"])
         with mock.patch("display.connect.send", side_effect=connect.ConnectError("boom")), \
                 self.assertRaises(connect.ConnectError):
             connect.wake("10.0.0.9")
-        self.assertEqual(self.state[connect.SLEPT], ["10.0.0.9"])
+        self.assertEqual(self.slept(), ["10.0.0.9"])
         for failing in (mock.patch("display.connect.send", return_value=False),
                         mock.patch("display.connect.send", side_effect=connect.ConnectError("boom"))):
             with self.subTest(failing=failing), failing:
                 client, token = self.csrf_client()
                 self.assertEqual(client.post(reverse("display_wake"), REMOTE_ADDR="10.0.0.9",
                                              HTTP_X_CSRFTOKEN=token).json(), {"awake": False})
-                self.assertEqual(self.state[connect.SLEPT], ["10.0.0.9"])
+                self.assertEqual(self.slept(), ["10.0.0.9"])
         # The morning sweep treats it the same: kept until the console really turns it on.
         with mock.patch("display.connect.send", return_value=False), self.night(False):
             self.assertEqual(connect.wake_due(), [])
-        self.assertEqual(self.state[connect.SLEPT], ["10.0.0.9"])
+        self.assertEqual(self.slept(), ["10.0.0.9"])
         with mock.patch("display.connect.send", return_value=True), self.night(True):
             self.assertTrue(connect.wake("10.0.0.9"))  # a later pop-up
         self.assertNotIn(connect.SLEPT, self.state)
@@ -1014,7 +1021,90 @@ class ConnectTests(TestCase):
         with mock.patch("display.connect.send", side_effect=lambda ip, action: ip == "10.0.0.7"), \
                 self.night(False):
             self.assertEqual(connect.wake_due(), ["10.0.0.7"])
-        self.assertEqual(self.state[connect.SLEPT], ["10.0.0.9"])
+        self.assertEqual(self.slept(), ["10.0.0.9"])
+
+    # --- a screen the console can't turn on: backoff, give up after a day -------------------------------
+
+    def sweep(self, when, sent=False):
+        """One morning sweep at ``when``; the console attempts it made."""
+        tries = []
+
+        def send(ip, action):
+            tries.append(ip)
+            return sent
+
+        with mock.patch("display.connect.send", side_effect=send), self.night(False), self.at(when):
+            woken = connect.wake_due()
+        return tries, woken
+
+    def test_the_sweep_backs_off_1_2_4_8_then_every_15_minutes(self):
+        """Regression: a screen removed from the console was retried every minute, with a console login
+        each time, forever."""
+        self.state[connect.SLEPT] = ["10.0.0.9"]
+        t = 10_000
+        self.assertEqual(self.sweep(t)[0], ["10.0.0.9"])
+        for wait in (60, 120, 240, 480, 900, 900, 900):
+            self.assertEqual(self.sweep(t + wait - 1)[0], [], f"tried before its {wait} s wait")
+            t += wait
+            self.assertEqual(self.sweep(t)[0], ["10.0.0.9"], f"not tried after its {wait} s wait")
+        rec = self.state[connect.SLEPT]["10.0.0.9"]
+        self.assertEqual((rec["fails"], rec["first_fail"], rec["next_try"]), (8, 10_000, t + 900))
+
+    def test_the_sweep_gives_a_screen_up_after_a_day_of_failures(self):
+        self.state[connect.SLEPT] = ["10.0.0.9", "10.0.0.7"]
+        t0 = 10_000
+        self.sweep(t0)
+        t = t0
+        while t < t0 + connect.GIVE_UP_AFTER - 900:
+            t = max(r["next_try"] for r in self.state[connect.SLEPT].values())
+            self.sweep(t)
+            self.assertEqual(self.slept(), ["10.0.0.9", "10.0.0.7"], "given up before a day")
+        with self.assertLogs("display.connect", "WARNING") as logs:
+            self.sweep(t0 + connect.GIVE_UP_AFTER)
+        self.assertNotIn(connect.SLEPT, self.state)
+        self.assertTrue(any("10.0.0.9 given up" in line for line in logs.output), logs.output)
+        self.assertEqual(self.sweep(t0 + connect.GIVE_UP_AFTER + 3600)[0], [])  # nothing left to try
+
+    def test_a_successful_wake_clears_the_backoff(self):
+        self.state[connect.SLEPT] = ["10.0.0.9", "10.0.0.7"]
+        self.sweep(10_000)
+        self.sweep(10_060)
+        # The sweep, once due, turns one on: its record goes, the other's backoff is untouched.
+        with mock.patch("display.connect.send", side_effect=lambda ip, action: ip == "10.0.0.7"), \
+                self.night(False), self.at(10_180):
+            self.assertEqual(connect.wake_due(), ["10.0.0.7"])
+        self.assertEqual(self.slept(), ["10.0.0.9"])
+        self.assertEqual(self.state[connect.SLEPT]["10.0.0.9"]["fails"], 3)
+        # A pop-up tries at once, inside the backoff. A failure leaves the backoff as it was ...
+        before = dict(self.state[connect.SLEPT]["10.0.0.9"])
+        with mock.patch("display.connect.send", return_value=False) as send, self.at(10_200):
+            self.assertFalse(connect.wake("10.0.0.9"))
+        send.assert_called_once_with("10.0.0.9", "display_on")
+        self.assertEqual(self.state[connect.SLEPT]["10.0.0.9"], before)
+        # ... and a success clears the record, so tonight's sleep starts without a backoff.
+        with mock.patch("display.connect.send", return_value=True), self.at(10_210):
+            self.assertTrue(connect.wake("10.0.0.9"))
+        self.assertNotIn(connect.SLEPT, self.state)
+        with mock.patch("display.connect.send", return_value=True), self.night(True):
+            self.assertTrue(connect.sleep("10.0.0.9"))
+        self.assertEqual(self.state[connect.SLEPT], {"10.0.0.9": {}})
+
+    def test_a_restart_keeps_the_backoff(self):
+        """The backoff lives in the stored sleep record, not in memory: after a restart (a fresh state read
+        from its stored JSON, fresh locks) the sweep still waits, then picks up the count."""
+        import json
+
+        self.state[connect.SLEPT] = ["10.0.0.9"]  # the record an older hub wrote
+        self.sweep(10_000)
+        self.sweep(10_060)
+        stored = json.loads(json.dumps(self.state))
+        self.state.clear()
+        self.state.update(stored)
+        connect._locks.clear()
+        self.assertEqual(self.sweep(10_060 + 119)[0], [])
+        self.assertEqual(self.sweep(10_060 + 120)[0], ["10.0.0.9"])
+        self.assertEqual(self.state[connect.SLEPT]["10.0.0.9"],
+                         {"fails": 3, "first_fail": 10_000, "next_try": 10_180 + 240})
 
     def test_a_wake_during_the_sleep_waits_for_it_and_finds_its_record(self):
         """The race: a pop-up's wake reaching the hub while the same screen's sleep is half done must not
