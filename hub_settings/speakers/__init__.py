@@ -451,16 +451,17 @@ async def _media(job, volume, quiet=None):
         return sdk.FAILED
 
 
-async def _display(job, quiet=None):
+async def _display(job, quiet=None, volume=None):
     """A wall screen: played on the web loop, where its socket lives (hub.screen_speakers), which asks
-    ``quiet()`` again right before sending."""
+    ``quiet()`` again right before sending. ``volume`` (a ``play`` call's own) caps the screen's volume;
+    None plays at the screen's Pop-up sound volume."""
     from hub import screen_speakers
 
     sdk = _sdk()
     if quiet is not None and quiet():
         job.reason = screen_speakers.QUIET
         return sdk.QUIET
-    future = screen_speakers.start(job.row.public_id, job.parts, job.wait, quiet)
+    future = screen_speakers.start(job.row.public_id, job.parts, job.wait, quiet, volume=volume)
     if future is None:
         job.reason = screen_speakers.OFFLINE
         return sdk.OFFLINE
@@ -483,7 +484,7 @@ async def _unknown_route(job):
     return _sdk().FAILED
 
 
-async def deliver(jobs, message, volume, seconds, quiet=None):
+async def deliver(jobs, message, volume, seconds, quiet=None, screen_volume=None):
     """Send every job in parallel (the turn is already ours, see :func:`_turn`); ``{id: status}``. ``quiet()``
     (an announce that respects quiet hours) is asked right before every playback attempt, fallbacks included:
     a speaker reached after quiet hours begin is ``QUIET``; one that already played stays ``PLAYED``.
@@ -502,7 +503,7 @@ async def deliver(jobs, message, volume, seconds, quiet=None):
             elif job.route == "ha_media":
                 tasks.append(_media(job, volume, quiet))
             elif job.route == "display":
-                tasks.append(_display(job, quiet))
+                tasks.append(_display(job, quiet, screen_volume))
             elif job.route != "alexa":
                 tasks.append(_unknown_route(job))
             else:
@@ -544,13 +545,13 @@ def _release():
     loop.loop().call_soon_threadsafe(gate.hold, 0)
 
 
-def _send(jobs, message, volume, seconds, deadline, prepare=None, quiet=None):
+def _send(jobs, message, volume, seconds, deadline, prepare=None, quiet=None, screen_volume=None):
     """Take a turn, run ``prepare()`` (database work, here in the caller's thread), send."""
     _turn(deadline)
     try:
         if prepare is not None:
             prepare()
-        coro = deliver(jobs, message, volume, seconds, quiet)
+        coro = deliver(jobs, message, volume, seconds, quiet, screen_volume)
     except BaseException:
         _release()
         raise
@@ -695,6 +696,9 @@ class HubSpeakers:
         if seconds > sdk.MAX_PLAY_SECONDS:
             raise ValueError(f"audio must be at most {sdk.MAX_PLAY_SECONDS} seconds")
         volume = _volume(volume)
+        # A wall screen plays at the lower of the call's volume and its own Pop-up sound volume (#605);
+        # the speakers' cap below is for the other speakers.
+        screen_volume = volume
         if volume is not None:
             volume = min(volume, max_volume())
         ids = _ids(speakers)
@@ -714,5 +718,5 @@ class HubSpeakers:
                 _store(key, SpeechClip.CUSTOM, data, kind)
                 prune_custom()
 
-            statuses.update(_send(jobs, None, volume, seconds, deadline, prepare))
+            statuses.update(_send(jobs, None, volume, seconds, deadline, prepare, screen_volume=screen_volume))
         return _finish(f"play {seconds:.1f}s clip", ids, statuses, jobs, detail, reasons=reasons)

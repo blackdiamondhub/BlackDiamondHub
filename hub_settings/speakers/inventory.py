@@ -62,7 +62,7 @@ DISPLAY = "display"
 DISPLAY_PREFIX = "display:"
 # Container apps checked not to speak through alerts: they get wall screens even holding the
 # alerts grant, and the broker silences every sound their alerts could make (broker.rpc.alerts_push).
-SCREEN_SPEAKER_APPS = frozenset({"smarthq", "announcements"})
+SCREEN_SPEAKER_APPS = frozenset({"smarthq", "announcements", "door_watch"})
 # The container app calling (an `AppInstall`), set by the broker's speakers ops; None for the hub.
 caller = contextvars.ContextVar("speakers_caller", default=None)
 PLAY_MEDIA, MEDIA_ANNOUNCE = 512, 1048576

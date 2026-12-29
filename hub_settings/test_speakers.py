@@ -1046,6 +1046,20 @@ class ScreenBackendTests(BackendCase):
         parts = self.start.call_args.args[1]
         self.assertEqual([p["speech_from"] for p in parts], [0.0])
 
+    def test_play_hands_the_calls_own_volume_to_the_screen(self):
+        # #606 / #605 item 2: the screen caps at min(call, its Pop-up sound volume); the cap itself is applied
+        # on the web loop (hub/tests/test_screen_speakers.py). The Sonos max_volume cap isn't the screen's.
+        for given, sent in ((30, 30), (90, 90), (None, None)):
+            with self.subTest(given=given), mock.patch.object(hub, "max_volume", return_value=60):
+                self.start.reset_mock()
+                self.assertEqual(sdk.play(speech(), [self.screen], volume=given, detail=True),
+                                 {self.screen: sdk.PLAYED})
+                self.assertEqual(self.start.call_args.kwargs.get("volume"), sent)
+
+    def test_announce_keeps_the_screens_own_volume(self):
+        sdk.announce("Hi", [self.screen], volume=20, detail=True)
+        self.assertIsNone(self.start.call_args.kwargs.get("volume"))
+
 
 class SharedQuietHoursTests(BackendCase):
     """#602 class of bug: every kind of speaker takes the same quiet hours, at every check point.

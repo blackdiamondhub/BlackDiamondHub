@@ -156,7 +156,7 @@ class AlertConsumer(AsyncJsonWebsocketConsumer):
 
     async def receive_json(self, content, **kwargs):
         if isinstance(content, dict) and content.get("type") == "sync":
-            await self._resync(content.get("ids"))
+            await self._resync(content.get("ids"), content.get("seq"))
             return
         if isinstance(content, dict) and content.get("type") == "speaker":
             await self._speaker(content)
@@ -297,13 +297,17 @@ class AlertConsumer(AsyncJsonWebsocketConsumer):
             self.delivered.pop(alert_id, None)
         return out
 
-    async def _resync(self, ids):
+    async def _resync(self, ids, seq=None):
         if not isinstance(ids, list):
             ids = []
         ids = [i for i in ids if isinstance(i, str) and 0 < len(i) <= 64][:MAX_SYNC_IDS]
         # "reply": only this answer to a sync counts as one (alerts.js); an
         # unsolicited clear (hub_reaudit) doesn't push the page's deadline back.
-        await self.send_json({"type": "clear", "ids": await self._stale(ids), "reply": True})
+        reply = {"type": "clear", "ids": await self._stale(ids), "reply": True}
+        # "seq": the page's check of a queued pop-up before it shows it, answered by number (alerts.js drain).
+        if isinstance(seq, int) and not isinstance(seq, bool) and 0 < seq < 2 ** 31:
+            reply["seq"] = seq
+        await self.send_json(reply)
 
     async def hub_reaudit(self, event):
         """A share changed or this session signed out: close what may no longer show."""

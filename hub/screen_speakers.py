@@ -189,8 +189,9 @@ def _enabled(public_id):
     return row is None or row.enabled
 
 
-def _send_state(public_id, session_key):
-    """Everything :func:`screen_speak` re-reads right before sending (database; off the web loop)."""
+def _send_state(public_id, session_key, cap=None):
+    """Everything :func:`screen_speak` re-reads right before sending (database; off the web loop). ``cap`` is
+    the volume a ``speakers.play`` call passed: the screen plays at the lower of it and its own volume."""
     from django.db import close_old_connections
 
     close_old_connections()
@@ -200,6 +201,8 @@ def _send_state(public_id, session_key):
         if not _enabled(public_id):
             return {"go": False, "status": "unsupported", "reason": SWITCHED_OFF}
         vol = volume()
+        if cap is not None:
+            vol = min(vol, max(0, min(100, int(cap))))
         if vol <= 0:
             return {"go": False, "status": "unsupported", "reason": VOLUME_0}
         return {"go": True, "volume": vol}
@@ -234,9 +237,10 @@ def web_loop():
     return None if loop is None or loop.is_closed() else loop
 
 
-async def screen_speak(public_id, parts, wait, request_id=None, quiet=None):
+async def screen_speak(public_id, parts, wait, request_id=None, quiet=None, volume=None):
     """Play ``parts`` (``[{"clip": signed path, "speech_from": s or None}]``) on ``public_id``'s speaker
-    socket; ``(status, reason)`` with status one of played, failed, offline, quiet, unsupported. ``quiet()``
+    socket; ``(status, reason)`` with status one of played, failed, offline, quiet, unsupported. ``volume``
+    (a ``speakers.play`` call's, or None) caps the screen's own Pop-up sound volume. ``quiet()``
     is the shared quiet-hours check every speaker takes (None: the caller doesn't respect quiet hours),
     asked right before ``speak`` is sent; a :class:`hub.quiet_hours.Checker`'s ``state()`` gives that answer and the
     page's start deadline from one clock sample."""
@@ -249,7 +253,7 @@ async def screen_speak(public_id, parts, wait, request_id=None, quiet=None):
         return "offline", OFFLINE
     channel, session_key = found
     # thread_sensitive=False: the shared sync thread may be the one waiting for this announcement.
-    state = await database_sync_to_async(_send_state, thread_sensitive=False)(public_id, session_key)
+    state = await database_sync_to_async(_send_state, thread_sensitive=False)(public_id, session_key, volume)
     if not state["go"]:
         return state["status"], state["reason"]
     if speaker_of(public_id) != found:  # replaced or gone while we read
@@ -341,10 +345,10 @@ async def claim(channel, session_key, value, origin, host):
     return device
 
 
-def start(public_id, parts, wait, quiet=None):
+def start(public_id, parts, wait, quiet=None, volume=None):
     """From the speakers' loop: run :func:`screen_speak` on the web loop; a ``concurrent.futures.Future``,
     or None when no page has ever connected (the screen is offline)."""
     loop = web_loop()
     if loop is None:
         return None
-    return asyncio.run_coroutine_threadsafe(screen_speak(public_id, parts, wait, quiet=quiet), loop)
+    return asyncio.run_coroutine_threadsafe(screen_speak(public_id, parts, wait, quiet=quiet, volume=volume), loop)

@@ -126,7 +126,8 @@ def push(session, action, url, app_id, title=""):
     """Send ``url`` (already checked) to ``session``'s screen; ``(shown, reason)``.
 
     Nothing about an app the session can't use (``hub.guest_access``) reaches
-    the screen: no message, no wake.
+    the screen. A show wakes a dark screen only once the page actually shows it
+    (alerts.js, which may queue it behind a held pop-up).
     """
     from .guest_access import allowed
     from .tools import VOICE, session_mode
@@ -149,12 +150,11 @@ def push(session, action, url, app_id, title=""):
             reason = "rate_limited"
     if reason is None:
         ticket = _ticket(session["sid"], url, screen)
+        # ticket_s: a show queued behind a held pop-up is dropped once its ticket can't load (alerts.js).
         message = {"type": "hub.assist", "action": action, "ticket": ticket, "sid": session["sid"],
-                   "app": app_id, "title": str(title or "")[:80], "ttl": SHOW_TTL}
+                   "app": app_id, "title": str(title or "")[:80], "ttl": SHOW_TTL, "ticket_s": TICKET_SECONDS}
         if not _send(screen, message):
             reason = "no_socket"
-        elif action == "show":
-            _wake_connect(screen.ip)
     return _done(session, app_id, action, url, reason is None, reason)
 
 
@@ -213,28 +213,6 @@ def _send(screen, message):
     except Exception:
         log.exception("couldn't reach screen")
         return False
-
-
-def _wake_connect(ip):
-    """A show wakes a UniFi Connect screen that's off for the night."""
-    from django.conf import settings
-
-    if "display" not in settings.INSTALLED_APPS:
-        return
-
-    def run():
-        from django.db import close_old_connections
-
-        try:
-            from display import connect
-
-            connect.wake(ip)
-        except Exception:
-            log.exception("couldn't wake Connect screen %s", ip)
-        finally:
-            close_old_connections()
-
-    threading.Thread(target=run, name="assist-wake", daemon=True).start()
 
 
 def redeem(ticket, ip, session_key):

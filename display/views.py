@@ -10,11 +10,13 @@ from bdh_sdk.provides import LIVE
 from bdh_sdk.qr import qr_svg
 from bdh_sdk.storage import app_state
 from django.http import HttpResponse, JsonResponse
+from django.middleware.csrf import get_token
 from django.shortcuts import get_object_or_404, redirect, render
 from django.templatetags.static import static
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
+from django.views.decorators.cache import never_cache
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.debug import sensitive_post_parameters
 from django.views.decorators.http import require_GET, require_POST
@@ -343,6 +345,30 @@ def sleep_api(request):
         log.warning("%s", exc)
         asleep = False
     return JsonResponse({"asleep": asleep})
+
+
+@require_POST
+def wake_api(request):
+    """A pop-up showing on this screen (saver.js light()): turn its backlight back on if the hub turned it
+    off for the night. Same-origin and CSRF-checked, unlike sleep: waking is the thing a stray page must
+    not be able to do to a dark bedroom screen."""
+    from . import connect
+
+    try:
+        awake = connect.wake(request.META.get("REMOTE_ADDR"))
+    except connect.ConnectError as exc:
+        log.warning("%s", exc)
+        awake = False
+    return JsonResponse({"awake": awake})
+
+
+@require_GET
+@never_cache
+def wake_token_api(request):
+    """The session's current CSRF token, for saver.js light() to retry a wake once with after a 403: a page
+    rendered before the token rotated (a wall-screen sign-in) still has the old one. Readable by the hub's
+    own pages only (same origin, no CORS)."""
+    return JsonResponse({"csrf": get_token(request)})
 
 
 @require_GET

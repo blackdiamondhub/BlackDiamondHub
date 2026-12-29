@@ -31,6 +31,7 @@ class ScreenSpeakerRpcTests(RpcTestCase):
         self.announcements = make_install("announcements", requested=SPEAKS, upstream="http://127.0.0.1:9212")
         self.timers = make_install("timers", requested=SPEAKS, upstream="http://127.0.0.1:9213")
         self.radio = make_install("radio", requested=[g.SPEAKERS], upstream="http://127.0.0.1:9214")
+        self.door_watch = make_install("door_watch", requested=SPEAKS, upstream="http://127.0.0.1:9215")
         for target, value in (("hub.screen_speakers.volume", 70),):
             patcher = mock.patch(target, return_value=value)
             patcher.start()
@@ -43,9 +44,9 @@ class ScreenSpeakerRpcTests(RpcTestCase):
         return [i for i, _label in self.ok("speakers.list", {}, install=install)]
 
     def test_who_is_offered_screens(self):
-        self.assertEqual(inventory.SCREEN_SPEAKER_APPS, frozenset({"smarthq", "announcements"}))
-        for install, offered in ((self.smarthq, True), (self.announcements, True), (self.radio, True),
-                                 (self.timers, False)):
+        self.assertEqual(inventory.SCREEN_SPEAKER_APPS, frozenset({"smarthq", "announcements", "door_watch"}))
+        for install, offered in ((self.smarthq, True), (self.announcements, True), (self.door_watch, True),
+                                 (self.radio, True), (self.timers, False)):
             with self.subTest(install.app_id):
                 self.assertEqual(self.screen in self.listed(install), offered)
                 devices = [d["id"] for d in self.ok("speakers.devices", {}, install=install)]
@@ -98,7 +99,10 @@ class ScreenSpeakerRpcTests(RpcTestCase):
     def test_allowlisted_alerts_are_silenced(self):
         alert = {"key": "done", "title": "Washer", "message": "Done", "speak": "The washer is done",
                  "resound": True}
-        for install in (self.smarthq, self.announcements):
+        installs = {"smarthq": self.smarthq, "announcements": self.announcements, "door_watch": self.door_watch}
+        # Every app offered the screens, so one added to the list can't chime twice (#606: door_watch).
+        self.assertEqual(set(installs), set(inventory.SCREEN_SPEAKER_APPS))
+        for install in installs.values():
             with self.subTest(install.app_id):
                 with mock.patch("bdh_sdk.alerts.push") as push:
                     self.ok("alerts.push", {**alert, "app": install.app_id, "sound": "/static/speech.mp3"},

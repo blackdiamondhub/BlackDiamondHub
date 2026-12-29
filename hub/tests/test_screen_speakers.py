@@ -207,8 +207,8 @@ class SpeakerSocketTests(TransactionTestCase):
                 return got["ok"]
         self.fail("no speaker reply")
 
-    async def speak(self, wait=3.0, quiet=None):
-        fut = await asyncio.to_thread(ss.start, self.wall.id, PARTS, wait, quiet)
+    async def speak(self, wait=3.0, quiet=None, volume=None):
+        fut = await asyncio.to_thread(ss.start, self.wall.id, PARTS, wait, quiet, volume)
         return asyncio.wrap_future(fut)
 
     async def next_of(self, comm, kind, timeout=3):
@@ -235,6 +235,28 @@ class SpeakerSocketTests(TransactionTestCase):
 
         self.assertEqual(async_to_sync(run)(), ("played", ""))
         self.assertFalse(ss.online(self.wall.id))
+
+    def test_a_calls_volume_caps_the_screens_own(self):
+        """#606 / #605 item 2: a screen plays at min(the call's volume, its Pop-up sound volume, 55 here); a
+        call with no volume keeps the screen's."""
+
+        async def run():
+            comm = self.socket(self.wall.session_key)
+            self.assertTrue(await self.claimed(comm))
+            out = {}
+            for given in (30, 90, None, 0):
+                result = await self.speak(volume=given)
+                if given == 0:
+                    out[given] = await result
+                    continue
+                speak = await self.next_of(comm, "speak")
+                out[given] = speak["volume"]
+                await comm.send_json_to({"type": "spoke", "id": speak["id"], "result": "started"})
+                await result
+            await comm.disconnect()
+            return out
+
+        self.assertEqual(async_to_sync(run)(), {30: 30, 90: 55, None: 55, 0: ("unsupported", ss.VOLUME_0)})
 
     def test_who_may_not_claim(self):
         async def run():
