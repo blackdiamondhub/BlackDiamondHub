@@ -1,0 +1,43 @@
+# Throwaway (#610 review): the caps suite of this branch against bdh-supervisor
+# feat/container-evidence (#116), which reports container_evidence. Not for main;
+# the branch is deleted after the run.
+name: scratch-610 caps vs supervisor#116
+
+on:
+  push:
+    branches: [scratch/610-supervisor-116]
+
+permissions:
+  contents: read
+
+jobs:
+  candidate-images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: blackdiamondhub/bdh-supervisor
+          ref: 380a7d83880c01716c063bd50ce2cb824290b814
+      - name: Pull from Docker Hub anonymously
+        run: bash scripts/ci_dockerhub_anonymous.sh
+      - name: Build the supervisor candidate (as bdh-supervisor's ci.yml)
+        run: |
+          docker build -q -f supervisor/Dockerfile -t bdh-supervisor:candidate \
+            --label "org.opencontainers.image.revision=380a7d83880c01716c063bd50ce2cb824290b814" .
+          mkdir -p "$RUNNER_TEMP/images"
+          docker save -o "$RUNNER_TEMP/images/candidates.tar" bdh-supervisor:candidate
+      - uses: actions/upload-artifact@v7
+        with:
+          name: candidate-images
+          path: ${{ runner.temp }}/images
+          retention-days: 1
+          compression-level: 0
+
+  stack-e2e:
+    needs: candidate-images
+    uses: ./.github/workflows/stack-e2e.yml
+    with:
+      supervisor_image: bdh-supervisor:candidate
+      images_artifact: candidate-images
+      artifact_name: scratch-610
+      suites: '["caps"]'
