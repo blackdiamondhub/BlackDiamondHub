@@ -52,11 +52,14 @@ else:
         tiles = (Tile(title=V["title"], url_name="e2e_probe_index", icon="e2e_probe/icon.svg",
                       section="mountain", subtitle=V["id"]),)
     # Assistant tools need an SDK (in the runtime the probe is built on) that has them.
-    tool_hooks = {}
+    extra = {}
     if V.get("tools") and "run_tool" in {f.name for f in dataclasses.fields(PluginSpec)}:
-        tool_hooks = {"tools": "e2e_probe.views.tools", "run_tool": "e2e_probe.views.run_tool"}
+        extra = {"tools": "e2e_probe.views.tools", "run_tool": "e2e_probe.views.run_tool"}
+    if V.get("min_hub"):
+        # Scoped ha.call grants need it (the SDK refuses the spec without it).
+        extra["min_hub"] = V["min_hub"]
     spec = PluginSpec(
-        **tool_hooks,
+        **extra,
         id=V["id"],
         app="e2e_probe.apps.E2eProbeConfig",
         urls="e2e_probe.urls",

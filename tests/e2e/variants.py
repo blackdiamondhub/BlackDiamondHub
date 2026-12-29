@@ -34,7 +34,8 @@ VARIANTS = [
      "reads": ["image/png"], "subscribe": ["e2e/allowed/#"]},
     {"id": "e2e_denied", "version": "1.0.0", "permissions": DENIED_PERMISSIONS},
     {"id": "e2e_feed", "version": "1.0.0", "status": True, "wake_every": 20},
-    {"id": "e2e_scoped", "version": "1.0.0", "permissions": SCOPED_PERMISSIONS},
+    # Scoped grants need hub level 1 (the SDK refuses them without it; the catalog carries it).
+    {"id": "e2e_scoped", "version": "1.0.0", "permissions": SCOPED_PERMISSIONS, "min_hub": 1},
     {"id": "e2e_store", "version": "1.0.0", "subscribe": ["e2e_store/#"], "permissions": STORE_PERMISSIONS},
     {"id": "e2e_store", "version": "2.0.0", "subscribe": ["e2e_store/#"], "permissions": STORE_PERMISSIONS},
     {"id": "e2e_store", "version": "3.0.0", "subscribe": ["e2e_store/#"], "permissions": STORE_PERMISSIONS, "crash": True},
