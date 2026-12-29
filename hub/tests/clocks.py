@@ -6,7 +6,6 @@ when CI runs at night. ``load_tests = clocks.night_and_noon`` in a module runs e
 with the clock at 23:30 and at 12:00 (hub time; UTC in tests), so such a test fails on every run instead.
 A test that needs a particular time pins it itself with :func:`frozen_at`.
 """
-import sys
 import time as _time
 import unittest
 from datetime import datetime, time, timedelta, timezone
@@ -57,8 +56,10 @@ def at(cls, label):
 
     Pinned.__name__ = Pinned.__qualname__ = f"{cls.__name__}_{label}"
     Pinned.__module__ = cls.__module__
-    # Findable by name, so test labels and a parallel runner's pickling resolve it.
-    setattr(sys.modules[cls.__module__], Pinned.__name__, Pinned)
+    Pinned._pinned_at = label
+    # Never put Pinned in the module's namespace: the loader would find it there on the next discovery in the
+    # same process and wrap it again, doubling the classes on every pass (the selenium shard checks discover
+    # the whole suite a dozen times). hub/tests/test_clocks.py guards this.
     _made[key] = Pinned
     return Pinned
 
@@ -77,7 +78,8 @@ def night_and_noon(loader, tests, pattern):
     out = unittest.TestSuite()
     for label in TIMES:
         for case in _cases(tests):
-            if not isinstance(case, unittest.TestCase) or type(case).__module__.startswith("unittest"):
+            if (not isinstance(case, unittest.TestCase) or type(case).__module__.startswith("unittest")
+                    or getattr(type(case), "_pinned_at", None)):
                 if label == "at_night":  # once is enough
                     out.addTest(case)
                 continue

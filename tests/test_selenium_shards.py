@@ -99,10 +99,18 @@ class SeleniumShardsTest(SimpleTestCase):
 # Run in a fresh interpreter, as CI's "Pick the shard's test modules" step does.
 PROBE = """
 import json
+import time
 from django.core.exceptions import ImproperlyConfigured
 from tests import selenium_shards
 ids = selenium_shards.suite_ids()
+# Discovery again, as the shard checks do, and the modules using the night/noon hook without the tag filter.
 from django.conf import settings
+from django.test.utils import get_runner, iter_test_cases
+from hub.tests.test_clocks import hooked_modules
+started = time.monotonic()
+again = [selenium_shards.suite_ids() == ids for _ in range(3)]
+hooked = [len(list(iter_test_cases(get_runner(settings)(verbosity=0).build_suite(hooked_modules())))) for _ in range(3)]
+rediscover_secs = time.monotonic() - started
 from django.db import connections
 try:
     connections["default"].cursor()
@@ -111,6 +119,9 @@ except ImproperlyConfigured:
     refused = True
 print(json.dumps({
     "ids": ids,
+    "again": again,
+    "hooked": hooked,
+    "rediscover_secs": rediscover_secs,
     "engines": sorted({db["ENGINE"] for db in settings.DATABASES.values()}),
     "open": [a for a in connections if connections[a].connection is not None],
     "refused": refused,
@@ -143,6 +154,11 @@ class StandaloneDiscoveryTest(SimpleTestCase):
         self.assertEqual(found["open"], [])
         self.assertTrue(found["refused"], "a database query would have run")
         self.assertEqual(found["ids"], selenium_shards.suite_ids())
+        # Rediscovery is stable and cheap, including the modules with the night/noon hook (#602 hung CI here).
+        self.assertEqual(found["again"], [True] * 3)
+        self.assertGreater(found["hooked"][0], 0)
+        self.assertEqual(found["hooked"], [found["hooked"][0]] * 3, "discovering the hooked modules again grew")
+        self.assertLess(found["rediscover_secs"], 30)
 
     def test_the_ci_command_gives_the_same_labels(self):
         done = self.run_standalone("-m", "tests.selenium_shards", "--shard", "1", "--of", str(SHARDS))
