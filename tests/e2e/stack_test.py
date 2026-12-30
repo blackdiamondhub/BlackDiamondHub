@@ -46,14 +46,25 @@ APP_TRAFFIC = re.compile(rf"/_broker/|/apps/{APP_ID}[/?]|supervisor/apps/{APP_ID
 # arrive on their own schedule, so they aren't app traffic here. Every other
 # broker call still is.
 GATEWAY_OP = re.compile(r"/_broker/rpc/gateway\.[A-Za-z0-9_]+")
+# The supervisor's hub-level probe: bdh-supervisor's fence_hub_level asks
+# GET /_broker/level, with no credential, on every reconcile pass (~15 s) while
+# an app with min_hub > 0 runs (e2e_probe has min_hub 1 so this is exercised).
+# The hub answers it in BrokerPortMiddleware before any app is looked up, so it
+# never refreshes an app's trust window or idle clock
+# (broker/tests/test_level_probe.py LevelProbeNotAppActivityTests). Exact path
+# and GET/HEAD only.
+LEVEL_PROBE = "/_broker/level"
 # The logged request path: an access-log request line ("POST /p?q HTTP/1.1") or
 # Django's "Forbidden: /p" style warning. Only the path, never the query string.
 LOGGED_PATH = re.compile(r'"[A-Z]+ ([^\s"?]+)|\b(?:Forbidden|Not Found|Bad Request|Unauthorized): ([^\s?]+)')
+# An access-log request line's method and whole target (query string included).
+LEVEL_REQUEST = re.compile(r'"(GET|HEAD) ([^\s"]+)(?: HTTP/[0-9.]+)?"')
 
 
 def app_traffic(log):
     """The hub log lines that refresh (or bypass) the app's trust window."""
-    return [line for line in log.splitlines() if APP_TRAFFIC.search(line) and not _gateway_op(line)]
+    return [line for line in log.splitlines()
+            if APP_TRAFFIC.search(line) and not _gateway_op(line) and not _level_probe(line)]
 
 
 def _gateway_op(line):
@@ -62,6 +73,12 @@ def _gateway_op(line):
     m = LOGGED_PATH.search(line)
     path = m and (m.group(1) or m.group(2))
     return bool(path and GATEWAY_OP.fullmatch(path))
+
+
+def _level_probe(line):
+    """True only for an access-log line of a GET or HEAD whose path is exactly the level route."""
+    m = LEVEL_REQUEST.search(line)
+    return bool(m and m.group(2) == LEVEL_PROBE)
 
 
 def test_app_traffic_ignores_only_the_gateway_reports():
@@ -83,6 +100,23 @@ def test_app_traffic_ignores_only_the_gateway_reports():
            '2026-12-06 10:19:21,001 WARNING  Forbidden: /_broker/rpc/state.keys?u=/_broker/rpc/gateway.egress_report\n')
     assert len(app_traffic(app)) == 8
     assert len(app_traffic(gateway + app)) == 8
+
+
+def test_app_traffic_ignores_only_the_level_probe():
+    # Real lines from bdh-app-door-watch's stack-e2e (a min_hub 1 app running in the quiet spell).
+    probes = ('10.0.131.128:40800 - - [30/Dec/2026:17:29:51] "GET /_broker/level" 200 35\n'
+              '10.0.131.128:36096 - - [30/Dec/2026:17:30:07] "HEAD /_broker/level HTTP/1.1" 200 0\n')
+    assert app_traffic(probes) == []
+    # Negative controls: other methods, near-miss paths, query strings and the path named elsewhere.
+    others = ('10.0.131.128:40801 - - [30/Dec/2026:17:29:52] "POST /_broker/level" 405 20\n'
+              '10.0.131.128:40802 - - [30/Dec/2026:17:29:53] "GET /_broker/level/" 404 9\n'
+              '10.0.131.128:40803 - - [30/Dec/2026:17:29:54] "GET /_broker/levelx" 404 9\n'
+              '10.0.131.128:40804 - - [30/Dec/2026:17:29:55] "GET /_broker/level?app=e2e_probe" 200 35\n'
+              '10.213.7.2:40805 - - [30/Dec/2026:17:29:56] "POST /_broker/rpc/state.keys?x=/_broker/level" 200 12\n'
+              f'127.0.0.1:5000 - - [30/Dec/2026:17:29:57] "GET /apps/{APP_ID}/?next=/_broker/level HTTP/1.1" 200 9\n'
+              "2026-12-30 17:29:58,001 WARNING  Not Found: /_broker/level\n")
+    assert len(app_traffic(others)) == 7
+    assert len(app_traffic(probes + others)) == 7
 
 # The suite browses as a signed-in admin (run_stack.sh makes the session):
 # guests only get the apps an admin shared with them (#469), and the fixture
@@ -456,6 +490,9 @@ def test_sleeping_app_tile_icon(asleep):
 # --- (b) opening an app inside its trust window doesn't recreate it -------------
 
 def test_reopen_after_trust_window_keeps_container():
+    # The fixture needs a hub level, so the supervisor's level probes land in the quiet spell.
+    catalog = json.loads((Path(ENV["WORK_DIR"]) / "catalog" / "catalog.json").read_text())
+    assert all(v.get("min_hub", 0) >= 1 for v in catalog["apps"][APP_ID]["versions"])
     open_app()
     # settled() outlasts the app's one boot-time broker call (events.subscribe), the
     # last thing that refreshes the hub's trust window before the quiet spell.
