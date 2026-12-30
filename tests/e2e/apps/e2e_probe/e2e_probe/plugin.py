@@ -25,6 +25,9 @@ if VARIANT is None:
     # No background work, wake_every or status hooks: past the SDK runtime's one
     # events.subscribe at boot the app never calls the broker, which would refresh
     # the hub's trust window and hide the bug the lifecycle test looks for.
+    # min_hub 1: the supervisor then fences it, asking the hub GET /_broker/level
+    # every pass while it runs, so the lifecycle test's quiet spell covers apps
+    # that need a hub level (issue #613).
     spec = PluginSpec(
         **ws_hooks,
         id="e2e_probe",
@@ -35,6 +38,7 @@ if VARIANT is None:
         tiles=(Tile(title="Probe Viewer", url_name="e2e_probe_index", icon="e2e_probe/icon.svg",
                     section="mountain", subtitle="stack-e2e fixture"),),
         api_version=2,
+        min_hub=1,
         permissions=(),
         network=NETWORK_NONE,
         lifecycle=LIFECYCLE_ON_DEMAND,
