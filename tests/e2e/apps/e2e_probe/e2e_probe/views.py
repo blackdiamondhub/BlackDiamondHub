@@ -125,5 +125,7 @@ def rpc(request, op):
     try:
         result = sdk_rpc.client().call(op, payload)
     except sdk_rpc.BrokerError as exc:
-        return JsonResponse({"ok": False, "code": exc.code, "status": exc.status, "error": str(exc)})
+        # reason: why a Home Assistant call was refused (bdh_sdk.ha_scope.REASONS), when the SDK has it.
+        return JsonResponse({"ok": False, "code": exc.code, "status": exc.status, "error": str(exc),
+                             "reason": getattr(exc, "reason", None)})
     return JsonResponse({"ok": True, "result": result})

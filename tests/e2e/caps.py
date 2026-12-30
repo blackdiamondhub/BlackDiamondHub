@@ -11,6 +11,7 @@ import requests
 from stack_test import ARTIFACTS, ENV, HTTP, HUB_CONTAINER, poll, sign_in
 
 PRODUCER, CONSUMER, DENIED, FEED, STORE = "e2e_producer", "e2e_consumer", "e2e_denied", "e2e_feed", "e2e_store"
+SCOPED = "e2e_scoped"
 FAKE_HA = ENV.get("FAKE_HA_URL", "")
 BROKER = ENV.get("BROKER_URL", "")
 

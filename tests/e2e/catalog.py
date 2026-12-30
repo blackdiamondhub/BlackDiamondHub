@@ -30,6 +30,8 @@ def entry(config, image, base, wheel, url_prefix, now):
         "custom_base": bool(config.get("custom_base")),
         "changelog": "stack-e2e", "released_at": now, "built_at": now,
         "attestation": {"url": "", "signer_workflow": ""},
+        # As bdhcatalog: copied from the manifest only when the app sets it.
+        **({"min_hub": m["min_hub"]} if m.get("min_hub") else {}),
     }
 
 

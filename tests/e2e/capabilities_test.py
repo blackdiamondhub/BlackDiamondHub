@@ -21,7 +21,7 @@ import requests
 from PIL import Image
 
 from caps import (
-    CONSUMER, DENIED, FEED, PRODUCER, STORE, PlatformGap, app_get, app_url, broker_rpc, browser, denials,
+    CONSUMER, DENIED, FEED, PRODUCER, SCOPED, STORE, PlatformGap, app_get, app_url, broker_rpc, browser, denials,
     django, gap, ha_calls, ha_reset, info, inspect, ok, poll, refused, rpc, screenshot, set_granted,
     subscription, token, wait_js,
 )
@@ -312,6 +312,71 @@ def test_ha_call_grant_is_entity_scoped():
         raise PlatformGap(f"light.turn_on on lock.safe allowed (HA saw {len(reached)} call)")
     assert out["code"] == "forbidden"
 
+
+CLOSE = {"domain": "cover", "service": "close_cover"}
+SCOPED_GRANT = "ha.call:cover.close_cover@pick:cover.*"
+
+
+def _pick_garage():
+    """The admin's Save on Manage's Home Assistant card, picking cover.garage (not cover.shed) for
+    e2e_scoped's close_cover@pick:cover.*; returns what the hub stored."""
+    return django(f"""
+import json
+from broker import ha_policy, services
+from broker.models import AppInstall, HaTargetPick
+services.save_ha_access({SCOPED!r}, picks={{"pick:cover.*": ["cover.garage"]}}, by="e2e")
+i = AppInstall.objects.get(app_id={SCOPED!r})
+print(json.dumps({{"granted": list(i.granted_permissions or ()), "key": list(ha_policy.pick_key("pick:cover.*")),
+                  "picks": sorted([p.instance, p.cap, p.target] for p in HaTargetPick.objects.filter(install=i))}}))
+""")
+
+
+def _assert_garage_picked():
+    saved = _pick_garage()
+    assert SCOPED_GRANT in saved["granted"], saved
+    assert saved["picks"] == [[*saved["key"], "cover.garage"]], saved  # (instance, cap, entity)
+
+
+def _container_evidence(timeout=60):
+    """The supervisor's healthz ``container_evidence`` as the hub reads it: True or False. Scoped HA
+    writes are bound to the container the supervisor inspects; one without it (before
+    bdh-supervisor#116) has every scoped call refused as not_ready. None (the hub couldn't ask the
+    supervisor) is retried, then fails: it is not a reason to skip."""
+    deadline = time.monotonic() + timeout
+    while True:
+        evidence = django("""
+import json
+from broker import supervisor
+supervisor.forget_capabilities()
+print(json.dumps(supervisor.inspects_containers()))
+""")
+        if evidence is not None:
+            return evidence
+        assert time.monotonic() < deadline, "the hub couldn't ask the supervisor for its healthz"
+        time.sleep(3)
+
+
+def test_scoped_ha_call_refuses_a_cover_that_wasnt_picked():
+    """A scoped (@pick) grant, as Door Alerts' approved Close: the admin picked cover.garage, so
+    cover.shed is out of scope and never reaches HA (#610: the policy reads HA's entity registry).
+    Scope is decided before the supervisor's evidence, so this holds on any supervisor."""
+    _assert_garage_picked()
+    ha_reset()
+    out = refused(SCOPED, "ha.call_service", {**CLOSE, "entity_id": "cover.shed"})
+    assert out.get("reason") == "out_of_scope", out
+    assert not _calls("/api/services/cover/close_cover")
+
+
+def test_scoped_ha_call_closes_the_picked_cover():
+    """...and cover.garage is closed, once the supervisor reports container evidence."""
+    if _container_evidence() is False:
+        pytest.skip("the supervisor answers healthz without container_evidence, so the hub refuses "
+                    "every scoped call as not_ready (bdh-supervisor#116)")
+    _assert_garage_picked()
+    ha_reset()
+    ok(SCOPED, "ha.call_service", {**CLOSE, "entity_id": "cover.garage"})
+    closed = _calls("/api/services/cover/close_cover")
+    assert [c["body"].get("entity_id") for c in closed] == ["cover.garage"], closed
 
 # --- egress -------------------------------------------------------------------
 
