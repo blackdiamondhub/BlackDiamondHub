@@ -35,37 +35,60 @@ this order; each step says how to undo it.
 **B. Living Room.**
 
 4. DHCP reservation on Default for `4c:57:39:07:43:a7`, then set the Living Room TV Switch port's native
-   network to Default. Wait for the TV to show in UniFi on Default. *Undo:* put back the saved port
-   override and reservation.
+   network to Default. Wait for the TV to show in UniFi on Default. If it doesn't, do the **full rollback**
+   below.
 5. Settings → Network routes → TVs → Living Room: pick its client, Save, with the toggle still off.
 6. Frame app: set the Living Room TV's new Default address. **Keep the SNAT rule** for now.
 
 **C. Games Room, one interface at a time, toggle off.** The wired MAC may not be in `stat/sta` while the
-TV is on Wi-Fi, so don't pick both at once.
+TV is on Wi-Fi, so don't pick both at once. From here on the Games Room TV must **never rejoin the
+"bdl to mi" SSID**: on that network it gets USA internet from the VLAN whatever its toggle says. Before
+step 7, make it forget "bdl to mi" (TV network settings), or turn its Wi-Fi off.
 
 7. Wired: reservation on Default for `20:15:de:b4:17:f5`, set the Games Room Switch port to Default, and
    bring the TV up on the cable. When UniFi shows it on Default, pick it as Games Room's first client and
-   Save. If UniFi can't identify it (not listed, or no TV flag), stop here and undo step 7 from the saved
-   port override.
-8. Wi-Fi: reservation on Default for `c8:a6:ef:51:b2:be`, move the TV's Wi-Fi to a Default SSID, and
-   when UniFi shows it, pick it as the second client and Save. If it can't be identified, leave the
-   first mapping as saved, put the Wi-Fi back from the saved JSON, and carry on wired only.
+   Save. If UniFi can't identify it (not listed, or no TV flag), do the **full rollback** below (not just
+   the port: the reservation and Living Room have moved too).
+8. Wi-Fi: reservation on Default for `c8:a6:ef:51:b2:be`, join the TV to a Default SSID, and when UniFi
+   shows it there, pick it as the second client and Save.
+   **If the Wi-Fi client can't be identified, go wired only:** turn the TV's Wi-Fi off (it must not go
+   back to "bdl to mi"; leave the saved Wi-Fi JSON unused), keep the second picker on "No second client",
+   and check in UniFi that the TV's **active** connection is the wired `20:15:de:b4:17:f5` on Default,
+   with no Wi-Fi session for `c8:a6:ef:51:b2:be` on any network. If it can't stay wired on Default, do
+   the **full rollback**.
 
-**D. Turn them on and verify, before touching SNAT.**
+**D. Check egress OFF then ON, before touching SNAT.** For each TV (Living Room and Games Room, wired
+only or not), on a fresh connection each time (an IP-check page in the TV's browser, or a US-only
+streaming app after restarting it):
 
-9. Controls → TVs: turn Living Room and Games Room on. The note must read "On." (or "On. Restart
-   streaming apps.") from a read-back. Between steps 4 and 9 these two use the local internet.
-10. Check the egress on each TV: a US-only streaming app, or an IP-check page in the TV's browser on a
-    fresh connection, shows a US address (Mercer Island's). Also check the route's client list in UniFi.
-11. Frame: with the TV on Default, pair again if asked, then upload one piece of art from the hub and see
-    it on the TV.
+9. Toggle **off** (as mapped): egress is **Canadian** (Sun Peaks' address). A US address here means the
+   TV still reaches the VLAN some other way (e.g. the old SSID): stop and do the **full rollback**.
+10. Controls → TVs: turn it **on**. The note must read "On." (or "On. Restart streaming apps.") from a
+    read-back, and UniFi's route client list shows its MAC(s). Egress is now **US** (Mercer Island's).
+    If not, do the **full rollback**. Between steps 4 and 10 these two use the local internet.
+11. Frame: with the Living Room TV on Default, pair again if asked, then upload one piece of art from the
+    hub and see it on the TV.
 12. Only once 11 passes: remove the Frame SNAT rule (it was only for 192.168.11.138), then upload once
     more. If art fails without it, put the rule back from the saved JSON and stop.
 13. Leave "BDL to MI Route" (the VLAN route) and the "bdl to mi" SSID as they are; other devices use them.
 
-**Rollback of this setup** (any step): turn the two toggles off (or Stop everything), restore each port
-override, Wi-Fi and reservation from the saved JSON, set the Frame app back to 192.168.11.138, and POST
-the saved SNAT rule back if it was removed. The TVs then get USA internet from the VLAN again, as before.
+**Full rollback of this setup** (from any step above), in this order:
+
+1. **Confirm the TV route is off first.** Do **Stop everything** below and wait until the page says the
+   route is off from a fresh read (`enabled: false`, or the route gone). If it stays "not confirmed",
+   use its manual fallback (turn the route off in UniFi, then **Check again**) until it does. Don't touch
+   ports or Wi-Fi while the route may still be on: a TV back on the VLAN with a live route has two paths.
+   Changes now stay stopped.
+2. Restore from the saved JSON: each switch's `port_overrides`, the Games Room TV's Wi-Fi ("bdl to mi"
+   again, only now), and the `rest/user` reservations (delete the temporary Default ones). Set the Frame
+   app back to 192.168.11.138, and POST the saved SNAT rule back if it was removed.
+3. Check the two TVs get USA internet from the VLAN again, as before the cutover.
+4. **The cutover mappings stay in Settings and changes stay stopped** until the next attempt. They are
+   harmless while stopped: nothing can turn the route on, and Living Room and Games Room then reach the
+   USA from the VLAN, not the route. At the next attempt, reconcile them before **Allow changes again**:
+   keep a mapping only if its MAC is the one UniFi shows on Default; otherwise set that TV's pickers to
+   "None" / "No second client" and Save. If a Save is refused, leave changes stopped and fix the cause
+   first (see the "changed in UniFi" section below).
 ## Stop everything (normal path)
 
 1. Settings → Network routes → **Turn all TVs off and stop**.
