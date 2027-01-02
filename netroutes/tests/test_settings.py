@@ -43,8 +43,7 @@ class AccessTests(PageBase):
                      "TVs via USA · 1 device · off", "BDL to MI Route · on", "Connected",
                      "<h2>Network routes</h2>", "Turn all TVs off and stop",
                      'data-bdh-confirm="Turn \u201cInternet via USA\u201d off for Office, Master Bedroom and Basement '
-                     'Master and stop all changes', "Living Room and Games Room still go via USA (network); this "
-                     "doesn&#x27;t change them"):
+                     'Master and stop all changes', "This doesn&#x27;t change Living Room and Games Room."):
             self.assertIn(text, page)
         # The picker offers only TVs UniFi fingerprints as Smart TVs, off the VPN network: no plug on the
         # TV's switch, no speaker (the placeholder) and no network TV.
@@ -228,6 +227,50 @@ class RoutePinTests(PageBase):
         self.fake.routes = [{**fx.VLAN_ROUTE, "network_id": "other"}, fx.TV_ROUTE]
         self.fake.conns.append({"network_id": "other", "type": "wireguard-client", "status": "CONNECTED"})
         self.assertContains(self.repin(fx.TV_ID), "same WireGuard client", status_code=400)
+
+
+class SunPeaksSetupTests(PageBase):
+    """Round 3 item 1 / ruling 8308705902: Sun Peaks ships every TV as a toggle. Once Living Room and Games
+    Room are on Default they are mapped (Games Room wired *and* Wi-Fi) and turned on like any other TV."""
+
+    def setUp(self):
+        super().setUp()
+        from django.test import override_settings
+
+        over = override_settings(HUB_NETWORK_ROUTES=fx.SP_TABLES)
+        over.enable()
+        self.addCleanup(over.disable)
+        self.fake.clients_ = [dict(c) for c in fx.CLIENTS_DEFAULT]
+
+    def test_living_and_games_room_are_mapped_and_turned_on_like_any_tv(self):
+        page = self.client.get(self.url).content.decode()
+        for key in ("living_room", "games_room"):
+            self.assertIn(f'id="nr-tv-{key}"', page)
+            self.assertIn(f'id="nr-tv-{key}-2"', page)  # the second (Wi-Fi) picker
+        self.assertNotIn("Via USA (network)</span>", page)  # no fixed row (the help text still names it)
+        self.assertEqual(self.post(step="map", tv="living_room", mac=fx.LIVING).status_code, 302)
+        self.assertEqual(self.post(step="map", tv="games_room", mac=[fx.GAMES, fx.GAMES_WIFI]).status_code, 302)
+        self.assertEqual(RouteTv.objects.get(key="games_room").macs, sorted([fx.GAMES, fx.GAMES_WIFI]))
+        page = self.client.get(self.url).content.decode()
+        self.assertIn(f'value="{fx.GAMES_WIFI}" selected', page)
+        self.assertEqual(self.toggle("living_room", True)["result"], "confirmed")
+        self.assertEqual(self.toggle("games_room", True)["result"], "confirmed")
+        self.assertTrue(self.fake.route()["enabled"])
+        self.assertEqual(self.fake.macs(), sorted([fx.LIVING, fx.GAMES, fx.GAMES_WIFI]))
+        self.assertEqual(self.toggle("games_room", False)["result"], "confirmed")
+        self.assertEqual(self.fake.macs(), [fx.LIVING])  # both of its clients leave together
+
+    def test_the_same_mac_in_both_pickers_is_one_client(self):
+        self.assertEqual(self.post(step="map", tv="games_room", mac=[fx.GAMES, fx.GAMES]).status_code, 302)
+        self.assertEqual(RouteTv.objects.get(key="games_room").macs, [fx.GAMES])
+
+    def test_while_still_on_the_vpn_network_they_cannot_be_mapped(self):
+        # The setup order in RUNBOOK.md: move the ports to Default first, then map, then turn on.
+        self.fake.clients_ = [dict(c) for c in fx.CLIENTS]
+        self.assertContains(self.post(step="map", tv="living_room", mac=fx.LIVING), "as a TV on this network",
+                            status_code=400)
+        self.assertFalse(RouteTv.objects.filter(key="living_room").exists())
+        self.assertEqual(self.fake.writes(), [])
 
 
 class MapTests(PageBase):
@@ -531,5 +574,6 @@ class StopTests(PageBase):
         page = self.client.get(f"{self.url}?route={fx.ROUTE}&saved=stop").content.decode()
         self.assertIn("; the TV route is off", page)
         self.assertIn("is off for Office, Master Bedroom and Basement Master", page)
-        self.assertIn("Living Room and Games Room still go via USA (network).", page)
+        self.assertIn("This doesn&#x27;t change Living Room and Games Room.", page)
+        self.assertNotIn("still go via USA", page)  # round 3 item 4: unaffected, not a USA claim
         self.assertIn("Check again", page)

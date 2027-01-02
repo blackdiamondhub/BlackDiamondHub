@@ -381,10 +381,49 @@ class StatusTests(Base):
                 self.assertEqual({t["key"]: t["state"] for t in got["tvs"] if t["mode"] == "network"},
                                  {"living_room": "unknown", "games_room": "unknown"})
 
-    def test_an_interrupted_stop_reads_as_stopping(self):
+    def test_an_interrupted_stop_reads_as_stopping_while_the_route_is_still_on(self):
+        self.toggle("office", True)
         RouteConfig.objects.filter(name=fx.ROUTE).update(writes_enabled=False, stop_state="stopping", stop_op=1)
         got = self.ok(self.rpc(ops.OP_STATUS, {"route": fx.ROUTE}))
         self.assertEqual((got["route_state"], got["stop_state"]), ("stopped", "stopping"))
+
+    def test_the_stop_state_comes_from_the_fresh_read_not_the_record(self):
+        """Round 3 item 4: a recorded "disabled" must not survive a fresh read showing the route on (someone
+        turned it on in UniFi, or a stale write landed); and a fresh read showing it off is "disabled"
+        whatever the record says."""
+        self.toggle("office", True)
+        RouteConfig.objects.filter(name=fx.ROUTE).update(writes_enabled=False, stop_state="disabled", stop_op=5)
+        got = self.ok(self.rpc(ops.OP_STATUS, {"route": fx.ROUTE}))
+        self.assertEqual((got["route_state"], got["stop_state"]), ("stopped", "unconfirmed"))
+        self.fake.route()["enabled"] = False
+        RouteConfig.objects.filter(name=fx.ROUTE).update(stop_state="unconfirmed")
+        got = self.ok(self.rpc(ops.OP_STATUS, {"route": fx.ROUTE}))
+        self.assertEqual(got["stop_state"], "disabled")
+        self.fake.routes = [fx.VLAN_ROUTE]  # the route deleted in UniFi: off too
+        self.assertEqual(self.ok(self.rpc(ops.OP_STATUS, {"route": fx.ROUTE}))["stop_state"], "disabled")
+
+    def test_a_stalled_health_read_keeps_the_tv_states(self):
+        """Round 3 item 5: routes answer, /vpn/connections stalls. The health read is cut at its own bound;
+        the TV states are still reported (tunnel unknown), well inside the page's 8 s."""
+        import time
+
+        self.toggle("office", True)
+
+        def stall():
+            # What Console does when its deadline passes mid-read: stop waiting and give up.
+            left = self.fake.deadline - time.monotonic()
+            time.sleep(max(0.0, left))
+            raise UnifiError("unifi_timeout")
+        self.fake.fail["vpn_connections"] = stall
+        began = time.monotonic()
+        got = self.ok(self.rpc(ops.OP_STATUS, {"route": fx.ROUTE}))
+        took = time.monotonic() - began
+        self.assertEqual(got["tunnel"], "unknown")
+        self.assertEqual(got["route_state"], "ok")
+        self.assertEqual({t["key"]: t["state"] for t in got["tvs"] if t["mode"] == "toggle"},
+                         {"office": "on", "master_bedroom": "off", "basement_master": "off"})
+        self.assertLess(took, core.STATUS_HEALTH_S + 1.0)
+        self.assertLess(core.STATUS_ROUTES_S + core.STATUS_HEALTH_S, 8.0 - 1.0)
 
     def test_an_unreachable_console_is_its_own_state(self):
         self.fake.fail["traffic_routes"] = UnifiError("unifi_unreachable")

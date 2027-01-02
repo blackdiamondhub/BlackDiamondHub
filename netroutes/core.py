@@ -28,7 +28,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 
-from django.db import OperationalError, connection, transaction
+from django.db import InternalError, OperationalError, connection, transaction
 from django.db.models import F
 from django.utils import timezone
 from django.views.decorators.debug import sensitive_variables
@@ -53,12 +53,20 @@ STOP_LOCK_TIMEOUT = "45s"  # waits out a toggle in flight (its I/O is bounded we
 #:   time sends nothing;
 #: - recording the outcome gets ``TAIL`` more.
 #:
-#: So a toggle answers within ``BUDGET + TAIL`` (18.5 s) whatever it waits on, and a write whose answer
-#: is lost on the way is ``unconfirmed``, never sent again.
+#: So the op answers within ``BUDGET + TAIL`` (18.5 s) whatever it waits on, and a write whose answer
+#: is lost on the way is ``unconfirmed``, never sent again. That bound is the op's, from the broker
+#: calling it to it returning (round 3 item 2): the broker's own audit row and trim afterwards
+#: (``broker/views.py``, shared by every op) run outside it, with no statement timeout of their own. They
+#: fit the SDK's 20 s only while they take under the 1.5 s of headroom left; nothing in code bounds them.
+#: A stall there can't repeat the UniFi write (the ticket is spent and the op journalled before it).
 BUDGET = 17.0
 UNIFI_RESERVE = 6.0
 TAIL = 1.5
 MIN_STATEMENT_MS = 100
+#: The status op's two console reads, each with its own bound (round 3 item 5). The page gives a status
+#: read 8 s (usa.js READ_MS); these leave it 1.5 s for the hub and the app in between.
+STATUS_ROUTES_S = 4.5
+STATUS_HEALTH_S = 2.0
 VAULT_OWNER = "hub"
 KEY_NAME = "unifi_network_key"
 MAC_RE = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
@@ -95,7 +103,8 @@ def site_lock(timeout=None):
         with connection.cursor() as cur:
             cur.execute(f"SET LOCAL lock_timeout = '{timeout}'")
             cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", list(LOCK_KEY))
-    except OperationalError:
+    except (OperationalError, InternalError):
+        # The wait ran out (lock_timeout, or the DbDeadline's statement_timeout): busy, never a DB error.
         transaction.savepoint_rollback(sid)
         raise Refusal("busy") from None
     transaction.savepoint_commit(sid)
@@ -113,12 +122,32 @@ class DbDeadline:
         self.until = until
 
     def __call__(self, execute, sql, params, many, context):
-        if connection.in_atomic_block and self.until is not None:
+        if connection.in_atomic_block and self.until is not None and not _control(sql) and not _aborted():
             # A floor, so the COMMIT that follows (which runs under the last value) isn't cancelled; a
             # statement that starts after ``until`` and waits is still cut within it.
             ms = max(MIN_STATEMENT_MS, int((self.until - time.monotonic()) * 1000))
             context["cursor"].cursor.execute(f"SET LOCAL statement_timeout = {ms}")
         return execute(sql, params, many, context)
+
+
+_CONTROL = ("ROLLBACK", "RELEASE", "SAVEPOINT", "COMMIT")
+
+
+def _control(sql):
+    """Savepoint and transaction control: these must run as they are, above all the ``ROLLBACK TO
+    SAVEPOINT`` after a lock wait ran out (round 3 item 2). A ``SET`` before it would fail in the aborted
+    transaction and turn ``busy`` into a database error."""
+    return isinstance(sql, str) and sql.lstrip().upper().startswith(_CONTROL)
+
+
+def _aborted():
+    """Whether the transaction is already failed (only a rollback can run in it)."""
+    try:
+        from psycopg.pq import TransactionStatus
+
+        return connection.connection.info.transaction_status == TransactionStatus.INERROR
+    except Exception:  # noqa: BLE001 - no live connection or another driver: nothing to skip
+        return False
 
 
 @contextmanager
@@ -312,8 +341,13 @@ def status(name):
     base["configured"] = True
     try:
         with console(conf, cfg) as con:
+            # Each read gets its own bound (round 3 item 5): the TV states never wait on the health read,
+            # and a health read that stalls costs only its own short bound, not the page's status. Both
+            # together stay under the page's 8 s per status read.
+            con.deadline = time.monotonic() + STATUS_ROUTES_S
             routes = con.traffic_routes()
             try:
+                con.deadline = time.monotonic() + STATUS_HEALTH_S
                 tunnel = tunnel_state(con.vpn_connections(), conf)
             except UnifiError:
                 tunnel = "unknown"
@@ -329,8 +363,17 @@ def status(name):
     if problem:
         out["problem"] = problem
     if not cfg.writes_enabled:
-        out["stop_state"] = cfg.stop_state or "stopping"
+        out["stop_state"] = fresh_stop_state(cfg, route)
     return out
+
+
+def fresh_stop_state(cfg, route):
+    """A stop's state from the route as read just now, never from what the stop recorded (round 3 item 4):
+    ``disabled`` only when the fresh read shows the route off or gone; while it is still on, ``stopping``
+    if a stop is in flight, else ``unconfirmed``."""
+    if route is None or route.get("enabled") is False:
+        return "disabled"
+    return "stopping" if cfg.stop_state == "stopping" else "unconfirmed"
 
 
 # --- a TV toggle ----------------------------------------------------------------------------------

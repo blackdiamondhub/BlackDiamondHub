@@ -300,6 +300,26 @@ class DeadlineTests(Setup, TransactionTestCase):
         resp = self.set(payload)
         return resp, time.monotonic() - began
 
+    def test_a_held_site_lock_is_busy_through_the_real_rpc(self):
+        """Round 3 item 2: the advisory lock held elsewhere, through the broker op with its deadline. The wait
+        ends by the DB deadline (statement_timeout, 2 s here) or by lock_timeout (cut to 1 s); either way
+        the toggle is ``busy`` and journalled, never a database error, and UniFi isn't opened."""
+        for name, lock_timeout in (("statement_timeout", core.LOCK_TIMEOUT), ("lock_timeout", "1s")):
+            with self.subTest(name), mock.patch.object(core, "LOCK_TIMEOUT", lock_timeout):
+                RouteOp.objects.all().delete()
+                payload = self.mint("office", True)
+                release, t = self.holding("SELECT pg_advisory_xact_lock(%s, %s)", list(core.LOCK_KEY))
+                try:
+                    resp, took = self.timed_set(payload)
+                finally:
+                    release.set()
+                    t.join(WAIT)
+                self.refused(resp, "busy")
+                self.assertLess(took, self.BUDGET - core.UNIFI_RESERVE + 1.5)
+                self.assertEqual(self.fake.opened, 0)
+                op = RouteOp.objects.get(kind="set")
+                self.assertEqual((op.state, op.outcome), ("refused", "busy"))
+
     def test_a_held_install_row_is_busy_within_the_budget(self):
         from broker.models import TicketUse
 

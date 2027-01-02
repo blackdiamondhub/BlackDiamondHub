@@ -119,7 +119,10 @@ def _tvs(conf, cfg, live):
             state = "on" if live.get("vlan_ok") else "unknown"
         elif picked and route is not None and not live.get("problem"):
             state = core.tv_state(route, picked)
+        # Two pickers per TV: a TV can have a wired and a Wi-Fi client (the Games Room TV has both).
+        slots = (list(picked) + ["", ""])[:max(2, len(picked))]
         out.append({"key": tv.key, "label": tv.label, "mode": tv.mode, "macs": picked, "state": state,
+                    "slots": slots,
                     "picked": [by_mac.get(m) or {"mac": m, "name": "", "ip": "", "type": "", "uplink": "",
                                                 "offline": True} for m in picked]})
     return out
@@ -143,8 +146,10 @@ def _stop_text(conf):
     ask = (f"Turn \u201cInternet via USA\u201d off for {toggles} and stop all changes until you allow them again? "
            "They go back to the local internet.")
     if fixed:
-        done += f" {fixed} still go via USA (network)."
-        ask += f" {fixed} still go via USA (network); this doesn't change them."
+        # Round 3 item 4: they are unaffected; whether they go via USA isn't this page's claim to make
+        # (the VLAN route may be off or unknown, the tunnel down).
+        done += f" This doesn't change {fixed}."
+        ask += f" This doesn't change {fixed}."
     return done, ask
 
 
@@ -226,8 +231,8 @@ def settings_page(request):
             core.pin_routes(conf.name, post.get("route_id", ""), post.get("vlan_route_id", ""), user)
             return _done(conf, "routes")
         if action == "map":
-            mac = post.get("mac", "")
-            core.map_tv(conf.name, post.get("tv", ""), [mac] if mac else [], user)
+            macs = [m for m in post.getlist("mac") if m]
+            core.map_tv(conf.name, post.get("tv", ""), macs, user)
             return _done(conf, "map")
         if action == "stop":
             outcome = core.stop(conf.name, user)

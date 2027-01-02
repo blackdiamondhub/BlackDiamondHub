@@ -141,6 +141,19 @@ class SiteConfTests(SimpleTestCase):
         conf = siteconf.parse(tomllib.loads((SITES_DIR / "sunpeaks" / "site.toml").read_text())["network_routes"])
         self.assertEqual((conf[fx.ROUTE].tunnel, conf[fx.ROUTE].vlan_network), (fx.IFACE, fx.VLAN_NET))
 
+    def test_sun_peaks_ships_every_tv_as_a_toggle(self):
+        """Ruling on #82: no TV is permanently on the VPN network; "network" stays only as a fallback."""
+        import tomllib
+
+        from hub.site import SITES_DIR
+
+        tables = tomllib.loads((SITES_DIR / "sunpeaks" / "site.toml").read_text())["network_routes"]
+        conf = siteconf.parse(tables)[fx.ROUTE]
+        self.assertEqual([(t.key, t.mode) for t in conf.tvs],
+                         [(k, "toggle") for k in ("office", "master_bedroom", "basement_master", "living_room",
+                                                  "games_room")])
+        self.assertEqual(siteconf.parse(fx.SP_TABLES)[fx.ROUTE], conf)  # the fixture is the real file
+
 
 class VlanTests(SimpleTestCase):
     def test_the_recorded_vlan_route_counts(self):

@@ -22,7 +22,9 @@ type = "home_assistant"
 
 # Network routes the hub changes for apps (netroutes/, device_control#82). Settings → Network routes
 # pins the UniFi route and picks each TV's client; the console address is only ever this one.
-# mode "network": the TV is on the VPN to Mercer Island network, shown read-only.
+# Every TV is a toggle (ruling on #82, 2027-01-02): Living Room and Games Room move to Default at setup
+# and start with their toggle on. mode = "network" (a TV kept on the VPN to Mercer Island network, shown
+# read-only) is only a fallback for a TV put there by hand; none is listed that way here.
 [network_routes.tvs_via_usa]
 title = "TVs via USA"
 console = "192.168.10.1"
@@ -33,8 +35,8 @@ tvs = [
     { key = "office", label = "Office" },
     { key = "master_bedroom", label = "Master Bedroom" },
     { key = "basement_master", label = "Basement Master" },
-    { key = "living_room", label = "Living Room", mode = "network" },
-    { key = "games_room", label = "Games Room", mode = "network" },
+    { key = "living_room", label = "Living Room" },
+    { key = "games_room", label = "Games Room" },
 ]
 
 # Per-app settings, read by each app as BDH_<APP>_<KEY> (the Settings page and

@@ -221,6 +221,74 @@ class ConsoleTests(SimpleTestCase):
         self.assertEqual(got.exception.code, "unifi_timeout")
         self.assertTrue(got.exception.maybe_sent)  # the request went out: unconfirmed, never retried
         self.assertLess(took, 1.6)
+
+    def test_a_write_abandoned_mid_handshake_is_never_sent_later(self):
+        """Round 3 item 3: the TLS handshake stalls past the deadline, then completes after the caller gave
+        up (and, in the toggle, after the site lock is released). The worker must not send the PUT then.
+        The socket shutdown is disabled and urllib3's per-phase timeouts are long, so only the fence stops
+        it; the reply says nothing was sent (a refusal, not ``unconfirmed``)."""
+        import time
+
+        import urllib3
+
+        from netroutes import unifi
+
+        self.server.close()
+        go = threading.Event()
+        got_bytes = []
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+        ctx = self.server.ctx
+
+        def serve():
+            listener.settimeout(5)
+            raw, _ = listener.accept()
+            go.wait(10)  # the client's ClientHello waits here, unanswered
+            try:
+                with ctx.wrap_socket(raw, server_side=True) as tls:
+                    tls.settimeout(2)
+                    data = b""
+                    try:
+                        while True:
+                            chunk = tls.recv(4096)
+                            if not chunk:
+                                break
+                            data += chunk
+                    except (OSError, ssl.SSLError):
+                        pass
+                    got_bytes.append(data)
+            except (OSError, ssl.SSLError):
+                got_bytes.append(b"")
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        long = urllib3.Timeout(connect=10, read=10)
+        with mock.patch.object(unifi, "_shutdown", lambda conn: None), \
+                mock.patch.object(Console, "_timeout", lambda self, bound: long):
+            con = Console("127.0.0.1", self.server.fingerprint, KEY, port=listener.getsockname()[1],
+                          deadline=time.monotonic() + 1.0)
+            began = time.monotonic()
+            with self.assertRaises(UnifiError) as got:
+                con.put_traffic_route({"_id": "abc", "enabled": True})
+            took = time.monotonic() - began
+            go.set()  # the handshake now completes: the abandoned worker reaches the fence
+            t.join(8)
+        self.assertEqual(got.exception.code, "unifi_timeout")
+        self.assertFalse(got.exception.maybe_sent)
+        self.assertLess(took, 1.6)
+        self.assertEqual(got_bytes, [b""])  # handshake done, then not one request byte (no PUT, no key)
+
+    def test_the_fence_lets_a_started_write_through_and_reports_it(self):
+        from netroutes.unifi import _Gate
+
+        gate = _Gate()
+        with gate.lock:
+            gate.sending = True  # what _GatedConnection.request sets before writing
+        self.assertTrue(gate.cancel())
+        self.assertTrue(_Gate().cancel() is False)
+
     def test_clients_come_from_stat_sta_with_the_tv_flag(self):
         import json
 

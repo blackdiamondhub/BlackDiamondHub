@@ -25,6 +25,11 @@ LIVING = "4c:57:39:07:43:a7"
 GAMES = "20:15:de:b4:17:f5"
 SONOS = "80:4a:f2:8b:25:16"  # a harmless client: the placeholder Stefan picks when making the route
 
+GAMES_WIFI = "c8:a6:ef:51:b2:be"  # the Games Room TV's Wi-Fi (rest/user + stat/alluser, 2027-01-02)
+
+# The fallback shape: two TVs kept on the VPN network and shown read-only ("network"). Sun Peaks doesn't
+# ship this any more (site.toml, ruling on #82); most tests use it to keep the fallback covered.
+# SP_TABLES below is what Sun Peaks ships.
 SITE_TABLES = {ROUTE: {
     "title": "TVs via USA", "console": "192.168.10.1", "tunnel": IFACE, "vlan_network": VLAN_NET,
     "app": "device_control",
@@ -34,6 +39,13 @@ SITE_TABLES = {ROUTE: {
             {"key": "living_room", "label": "Living Room", "mode": "network"},
             {"key": "games_room", "label": "Games Room", "mode": "network"}],
 }}
+
+SP_TABLES = {ROUTE: {**SITE_TABLES[ROUTE], "tvs": [
+    {"key": "office", "label": "Office"},
+    {"key": "master_bedroom", "label": "Master Bedroom"},
+    {"key": "basement_master", "label": "Basement Master"},
+    {"key": "living_room", "label": "Living Room"},
+    {"key": "games_room", "label": "Games Room"}]}}
 
 VLAN_ROUTE = {
     "_id": VLAN_ID, "description": "BDL to MI Route", "domains": [], "enabled": True, "ip_addresses": [],
@@ -72,6 +84,15 @@ CLIENTS = [
     _c("Office TV Outlet", OUTLET, "192.168.10.120", False, "Office AP", tv=False),
 ]
 
+# After the setup step that moves Living Room and Games Room to Default (their switch ports' native network,
+# and the Games Room TV's Wi-Fi): every TV is a client the picker offers.
+CLIENTS_DEFAULT = [
+    *[c for c in CLIENTS if c["mac"] not in (LIVING, GAMES)],
+    _c("Living Room TV", LIVING, "192.168.10.138", True, "Living Room TV Switch"),
+    _c("Games Room TV", GAMES, "192.168.10.131", True, "Games Room Switch"),
+    _c("Games Room TV", GAMES_WIFI, "192.168.10.203", False, "Games Room AP"),
+]
+
 # GET /proxy/network/api/s/default/stat/sta, recorded at Sun Peaks (GET only, 2027-01-02), trimmed to the
 # fields Console.clients() reads, and two malformed rows. Row 1's MAC is upper-cased to test normalising.
 STAT_STA = {"meta": {"rc": "ok"}, "data": [
@@ -104,6 +125,7 @@ class FakeConsole:
         self.on_put = None  # called with the body before it is applied (tests block here)
         self.on_get = None
         self.after_put = None  # called once the body is applied (before the answer)
+        self.deadline = None  # set by core like Console.deadline (the status op bounds each read)
 
     # --- what core.console() returns ---------------------------------------------------------------
     def __call__(self, *args, **kwargs):
