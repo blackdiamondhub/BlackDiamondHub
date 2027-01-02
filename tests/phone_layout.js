@@ -481,7 +481,17 @@
         var h = document.elementFromPoint(x, y);
         if (!hitsTarget(h, el)) hit.push(name(el) + ' -> ' + (h ? name(h) : 'nothing'));
     }
-    all.filter(pinned).forEach(tap);
+    all.filter(pinned).forEach(function (el) {
+        // A pinned panel that scrolls on its own (the Settings nav at the wall size, once it's
+        // longer than the screen) is tapped where its own scroller brings the control in, as
+        // the page's controls are below. Step 1 still checks it where it paints now.
+        var p = pinned(el), r = el.getBoundingClientRect(), pr = p.getBoundingClientRect();
+        if (p !== el && /(auto|scroll)/.test(getComputedStyle(p).overflowY) && p.scrollHeight > p.clientHeight + 1
+                && (r.top < pr.top || r.bottom > pr.bottom)) {
+            el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+        }
+        tap(el);
+    });
     all.forEach(function (el) {
         if (pinned(el)) return;
         if (el.getBoundingClientRect().height > vh - 140) return;

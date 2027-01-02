@@ -51,6 +51,7 @@ PERMISSIONS = (
     ("tools", "fa-robot", "Use other apps' assistant tools", ""),
     ("assistant.control", "fa-microphone", "Turn the voice assistant on or off", ""),
     ("notify.phone", "fa-mobile-screen-button", "Send notifications to the admin's phone", ""),
+    ("unifi.route:", "fa-route", "Change a network route when an admin asks", None),
     ("prefs.read", "fa-heart", "Read the household's preferences in admin conversations", ""),
     ("events.subscribe:", "fa-tower-broadcast", "Listen to hub events", None),
     ("events.publish:", "fa-paper-plane", "Send hub events", None),

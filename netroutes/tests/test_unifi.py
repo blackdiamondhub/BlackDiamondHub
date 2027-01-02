@@ -1,0 +1,172 @@
+"""The console client (code-review check 4) against a real local TLS server: the pin is checked in the
+handshake before the key is written, no proxy is used, redirects aren't followed, errors carry no body."""
+import datetime
+import hashlib
+import os
+import socket
+import ssl
+import tempfile
+import threading
+from unittest import mock
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
+from django.test import SimpleTestCase
+
+from netroutes.unifi import Console, UnifiError, read_fingerprint
+
+KEY = "uk-TLS-test-key-0123456789"
+
+
+def self_signed():
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "unifi.test")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=30)).sign(key, hashes.SHA256()))
+    return cert, key
+
+
+class Server:
+    """One HTTPS listener on 127.0.0.1 that records every byte it receives and answers ``reply``."""
+
+    def __init__(self, reply=b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n'
+                             b'Connection: close\r\n\r\n[]'):
+        cert, key = self_signed()
+        self.der = cert.public_bytes(serialization.Encoding.DER)
+        self.fingerprint = hashlib.sha256(self.der).hexdigest()
+        d = tempfile.mkdtemp()
+        cpath, kpath = os.path.join(d, "c.pem"), os.path.join(d, "k.pem")
+        with open(cpath, "wb") as f:
+            f.write(cert.public_bytes(serialization.Encoding.PEM))
+        with open(kpath, "wb") as f:
+            f.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                      serialization.NoEncryption()))
+        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.ctx.load_cert_chain(cpath, kpath)
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(4)
+        self.port = self.sock.getsockname()[1]
+        self.reply = reply
+        self.received = []
+        self.handshakes = 0
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        self.sock.settimeout(5)
+        while True:
+            try:
+                raw, _ = self.sock.accept()
+            except OSError:
+                return
+            try:
+                with self.ctx.wrap_socket(raw, server_side=True) as tls:
+                    self.handshakes += 1
+                    tls.settimeout(2)
+                    data = b""
+                    try:
+                        while b"\r\n\r\n" not in data:
+                            chunk = tls.recv(4096)
+                            if not chunk:
+                                break
+                            data += chunk
+                    except (OSError, ssl.SSLError):
+                        pass
+                    self.received.append(data)
+                    if data:
+                        tls.sendall(self.reply)
+            except (OSError, ssl.SSLError):
+                self.received.append(b"")
+
+    def close(self):
+        self.sock.close()
+        self.thread.join(5)
+
+
+class ConsoleTests(SimpleTestCase):
+    def setUp(self):
+        self.server = Server()
+        self.addCleanup(self.server.close)
+
+    def console(self, fingerprint=None, **kw):
+        return Console("127.0.0.1", fingerprint or self.server.fingerprint, KEY, port=self.server.port, **kw)
+
+    def test_read_fingerprint_sends_nothing(self):
+        self.assertEqual(read_fingerprint("127.0.0.1", self.server.port), self.server.fingerprint)
+        self.server.close()
+        self.assertEqual(self.server.received, [b""])
+
+    def test_the_pinned_certificate_gets_the_request_and_the_key(self):
+        with self.console() as con:
+            self.assertEqual(con.traffic_routes(), [])
+        self.server.close()
+        self.assertEqual(len(self.server.received), 1)
+        self.assertIn(b"GET /proxy/network/v2/api/site/default/trafficroutes ", self.server.received[0])
+        self.assertIn(("X-API-KEY: " + KEY).encode(), self.server.received[0])
+
+    def test_another_certificate_never_sees_the_key(self):
+        with self.console(fingerprint="00" * 32) as con:
+            with self.assertRaises(UnifiError) as got:
+                con.traffic_routes()
+        self.server.close()
+        self.assertEqual(got.exception.code, "tls_pin_mismatch")
+        self.assertFalse(got.exception.maybe_sent)
+        self.assertEqual(self.server.handshakes, 1)
+        self.assertNotIn(KEY.encode(), b"".join(self.server.received))
+        self.assertEqual(b"".join(self.server.received), b"")
+        self.assertNotIn(KEY, str(got.exception))
+
+    def test_no_proxy_even_when_the_environment_names_one(self):
+        env = {"HTTPS_PROXY": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9", "ALL_PROXY": "http://x:1"}
+        with mock.patch.dict(os.environ, env):
+            with self.console() as con:
+                self.assertEqual(con.traffic_routes(), [])
+
+    def test_a_redirect_is_not_followed(self):
+        self.server.close()
+        self.server = Server(reply=b"HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:1/steal\r\n"
+                                  b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+        with self.console() as con:
+            with self.assertRaises(UnifiError) as got:
+                con.put_traffic_route({"_id": "abc", "enabled": False})
+        self.server.close()
+        self.assertEqual(got.exception.code, "unifi_http_302")
+        self.assertEqual(len(self.server.received), 1)
+
+    def test_errors_carry_a_code_not_the_body(self):
+        self.server.close()
+        body = b'{"meta":{"msg":"secret-detail"}}'
+        self.server = Server(reply=b"HTTP/1.1 500 Oops\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"
+                                   % (len(body), body))
+        with self.console() as con:
+            with self.assertRaises(UnifiError) as got:
+                con.put_traffic_route({"_id": "abc"})
+        self.assertEqual(got.exception.code, "unifi_http_500")
+        self.assertTrue(got.exception.maybe_sent)  # a 5xx on a write may have been applied
+        self.assertNotIn("secret-detail", str(got.exception))
+
+    def test_a_silent_console_times_out_bounded(self):
+        self.server.close()
+        quiet = socket.socket()
+        quiet.bind(("127.0.0.1", 0))
+        quiet.listen(1)
+        self.addCleanup(quiet.close)
+        con = Console("127.0.0.1", "00" * 32, KEY, port=quiet.getsockname()[1], connect_timeout=0.5,
+                      read_timeout=0.5)
+        with self.assertRaises(UnifiError) as got:
+            con.traffic_routes()
+        self.assertIn(got.exception.code, ("unifi_unreachable", "unifi_tls", "unifi_timeout"))
+
+    def test_only_a_host_name_or_address_and_a_fingerprint(self):
+        for host in ("http://x", "a b", "1.2.3.4/x", "", None):
+            with self.assertRaises(UnifiError):
+                Console(host, "00" * 32, KEY)
+        with self.assertRaises(UnifiError):
+            Console("127.0.0.1", "nope", KEY)
+        with self.assertRaises(UnifiError):
+            Console("127.0.0.1", "00" * 32, "")

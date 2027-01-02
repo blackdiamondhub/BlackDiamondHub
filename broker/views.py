@@ -141,7 +141,8 @@ def _summary(op, payload, reason=None):
     if op.startswith("ha."):
         return _ha_summary(op, payload, reason)
     keys = ("domain", "service", "entity_id", "key", "topic", "patterns", "filename", "message",
-            "provider", "name", "mime", "main", "expected_revision", "kind", "speakers", "volume", "night")
+            "provider", "name", "mime", "main", "expected_revision", "kind", "speakers", "volume", "night",
+            "route", "tv", "on")
     out = {k: payload[k] for k in keys if k in payload}
     return json.dumps(out, default=str)[:500]
 

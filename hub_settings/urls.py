@@ -1,6 +1,7 @@
 from django.urls import include, path
 
 from egress import views as egress_views
+from netroutes import views as netroutes_views
 from wallscreens.urls import settings_urlpatterns as wallscreen_urls
 
 from . import (
@@ -24,6 +25,7 @@ urlpatterns = [
     path("speech/speaker/", speech_views.speaker_enabled, name="hub_settings_speaker_enabled"),
     path("phone/", phone_views.phone_settings, name="hub_settings_phone"),
     path("phone/test/", phone_views.phone_test, name="hub_settings_phone_test"),
+    path("network-routes/", netroutes_views.settings_page, name="netroutes_settings"),
     path("voice-assistant/", assistant_views.assistant, name="hub_settings_assistant"),
     path("preferences/", prefs_views.preferences, name="hub_settings_prefs"),
     path("apps/", apps_views.installed, name="hub_settings_apps"),

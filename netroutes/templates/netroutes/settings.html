@@ -1,0 +1,159 @@
+{% extends 'hub_settings/_layout.html' %}
+
+{% block section %}
+<style>
+    .nr-state { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; color: var(--mut); }
+    .nr-dot { width: 10px; height: 10px; border-radius: 50%; background: #6b7b90; flex: none; }
+    .nr-dot.ok { background: #3fb950; } .nr-dot.bad { background: var(--red); } .nr-dot.warn { background: #d29922; }
+    .nr-mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 13px; overflow-wrap: anywhere; }
+    .hst-card .nr-note { padding: 0 22px 14px; color: var(--mut); font-size: 13px; margin: 0; }
+    .nr-tv select.hst-in { width: 360px; max-width: 100%; }
+    .nr-routes select.hst-in { width: 320px; max-width: 100%; }
+    .hst-row .ctl .hst-btn { height: 48px; min-width: 48px; padding: 0 16px; font-size: 14px; }
+    @media (max-width: 600px) {
+        .nr-tv select.hst-in, .nr-routes select.hst-in, .hst-in.txt { width: 100%; }
+        .hst-row .ctl { width: 100%; }
+    }
+</style>
+{% if not conf %}
+<div class="hst-head"><div><h2>Network routes</h2><p>This hub's site has no network routes.</p></div></div>
+{% else %}
+<div class="hst-head">
+    <div>
+        <h2>{{ conf.title }}</h2>
+        <p>Admins turn each TV's internet through Mercer Island on or off in Controls. Here you set which UniFi route the hub may change and which UniFi client each TV is. The hub changes only that route, and only to add or remove these TVs.</p>
+    </div>
+</div>
+{% if saved %}<div class="hst-note {% if saved_code == 'stop_unconfirmed' %}bad{% else %}ok{% endif %}" role="status">{% if saved_code != 'stop_unconfirmed' %}<i class="fas fa-check" aria-hidden="true"></i> {% endif %}{{ saved }}</div>{% endif %}
+{% if error %}<div class="hst-note bad" role="alert">{{ error }}</div>{% endif %}
+{% if live.error %}<div class="hst-note bad" role="alert">{{ live.error }}</div>{% endif %}
+
+<section class="hst-card" id="nr-state">
+    <h3>Now</h3>
+    <div class="hst-row">
+        <div class="lbl"><b>Changes from Controls</b>
+            <small>{% if stopped %}Stopped{% if cfg.stop_state == 'disabled' %}; the TV route is off{% elif cfg.stop_state == 'unconfirmed' %}; UniFi hasn't confirmed the TV route is off{% endif %}.{% else %}Allowed.{% endif %}</small></div>
+        <div class="ctl">
+            {% if stopped %}
+            {% if cfg.stop_state != 'disabled' %}
+            <form method="post">{% csrf_token %}<input type="hidden" name="route" value="{{ conf.name }}">
+                <button type="submit" name="action" value="recheck" class="hst-btn ghost">Check again</button></form>
+            {% endif %}
+            <form method="post">{% csrf_token %}<input type="hidden" name="route" value="{{ conf.name }}">
+                <button type="submit" name="action" value="resume" class="hst-btn"
+                        data-bdh-confirm="Allow admins to turn TVs on and off again? Every TV stays as it is now." data-bdh-confirm-ok="Allow" data-bdh-confirm-danger="0">Allow changes again</button></form>
+            {% else %}
+            <form method="post">{% csrf_token %}<input type="hidden" name="route" value="{{ conf.name }}">
+                <button type="submit" name="action" value="stop" class="hst-btn ghost" id="nr-stop"
+                        data-bdh-confirm="Turn the TV route off and stop every change to it until you allow changes again? The TVs go back to the local internet." data-bdh-confirm-ok="Stop">Stop and turn off</button></form>
+            {% endif %}
+        </div>
+    </div>
+    {% if live.routes %}
+    <div class="hst-row">
+        <div class="lbl"><b>Tunnel to Mercer Island</b>
+            <small>If it's down, TVs on the route may fall back to the local (Canadian) internet.</small></div>
+        <div class="ctl"><span class="nr-state"><span class="nr-dot {% if live.tunnel == 'connected' %}ok{% elif live.tunnel == 'down' %}bad{% endif %}" aria-hidden="true"></span>{% if live.tunnel == 'connected' %}Connected{% elif live.tunnel == 'down' %}Down{% else %}Unknown{% endif %}</span></div>
+    </div>
+    {% if cfg.route_id %}
+    <div class="hst-row">
+        <div class="lbl"><b>TV route</b>
+            <small>{% if live.problem %}Changed in UniFi, so the hub won't touch it: {% if live.problem == 'missing' %}it's gone{% elif live.problem == 'foreign' %}it lists a device that isn't one of these TVs{% elif live.problem == 'interface' %}it goes out another interface{% else %}it isn't a plain device route any more{% endif %}. Fix it in UniFi or pick another.{% elif live.route.enabled %}On.{% else %}Off (no TV on it).{% endif %}</small></div>
+        <div class="ctl"><span class="nr-state"><span class="nr-dot {% if live.problem %}bad{% elif live.route.enabled %}ok{% endif %}" aria-hidden="true"></span>{% if live.problem %}Needs attention{% elif live.route.enabled %}On{% else %}Off{% endif %}</span></div>
+    </div>
+    {% endif %}
+    {% endif %}
+</section>
+
+<section class="hst-card" id="nr-console">
+    <h3>UniFi console</h3>
+    <div class="hst-row">
+        <div class="lbl"><b>Address</b><small>From this site's configuration.</small></div>
+        <div class="ctl"><span class="nr-mono">{{ conf.console }}</span></div>
+    </div>
+    <div class="hst-row">
+        <div class="lbl"><b>Certificate</b>
+            <small>{% if presented %}The console presents this certificate now. Trust it only if it matches the one in UniFi (Settings &rarr; Control Plane &rarr; Console).{% elif pin_short %}Trusted. The key is sent only after the console shows this certificate.{% else %}Not trusted yet. The key is never sent until you trust the console's certificate.{% endif %}</small>
+            {% if presented %}<small class="nr-mono" id="nr-presented">{{ presented }}</small>{% elif pin_short %}<small class="nr-mono" id="nr-pin">{{ pin_short }}</small>{% endif %}</div>
+        <div class="ctl">
+            <form method="post">{% csrf_token %}<input type="hidden" name="route" value="{{ conf.name }}">
+                {% if presented %}
+                <input type="hidden" name="fingerprint" value="{{ presented }}">
+                <button type="submit" name="action" value="pin" class="hst-btn"
+                        {% if pin_short %}data-bdh-confirm="Replace the trusted certificate? Every open toggle must be done again." data-bdh-confirm-ok="Trust"{% endif %}>Trust</button>
+                {% else %}
+                <button type="submit" name="action" value="read_cert" class="hst-btn ghost">{% if pin_short %}Read again{% else %}Read certificate{% endif %}</button>
+                {% endif %}
+            </form>
+        </div>
+    </div>
+    <form method="post" class="hst-row secret">{% csrf_token %}<input type="hidden" name="route" value="{{ conf.name }}">
+        <label class="lbl" for="nr-key"><b>API key</b>
+            <small>A UniFi Network API key. Never shown again once saved.</small></label>
+        <div class="ctl">
+            <span class="hst-secret">{% if key_set %}<i class="fas fa-lock" aria-hidden="true"></i> &bull;&bull;&bull;&bull; saved{% else %}not set{% endif %}</span>
+            {% if key_set %}<button type="submit" name="action" value="clear_key" class="hst-reset" formnovalidate
+                    data-bdh-confirm="Remove the key? Nothing can change the route until a new one is saved." data-bdh-confirm-ok="Remove">Remove</button>{% endif %}
+            {% if vault_ok %}
+            <input type="password" class="hst-in txt" id="nr-key" name="key" value="" maxlength="200" autocomplete="new-password"
+                   spellcheck="false" placeholder="{% if key_set %}Replace{% else %}Paste to set{% endif %}">
+            <button type="submit" name="action" value="key" class="hst-btn">Save key</button>
+            {% else %}<small class="err">The secret store has no key on this hub; see the README.</small>{% endif %}
+        </div>
+    </form>
+</section>
+
+{% if live.routes %}
+<section class="hst-card nr-routes" id="nr-routes">
+    <h3>Routes</h3>
+    <form method="post">{% csrf_token %}<input type="hidden" name="route" value="{{ conf.name }}">
+    <div class="hst-row">
+        <label class="lbl" for="nr-route"><b>TV route</b>
+            <small>A UniFi traffic route to Internet, out the WireGuard client, for listed devices. Make it in UniFi, off, with any one device; the hub turns it on when a TV is switched on.</small></label>
+        <div class="ctl"><select class="hst-in" id="nr-route" name="route_id">
+            <option value="">Pick a route</option>
+            {% for r in live.routes %}{% if r.wg %}<option value="{{ r.id }}"{% if r.id == cfg.route_id %} selected{% endif %}>{{ r.name }} · {{ r.kinds }} {{ r.count }} · {% if r.enabled %}on{% else %}off{% endif %}</option>{% endif %}{% endfor %}
+        </select></div>
+    </div>
+    <div class="hst-row">
+        <label class="lbl" for="nr-vlan"><b>Network route</b>
+            <small>The route that already sends a whole network through the tunnel. The TVs on that network show "Via USA (network)" while it's on.</small></label>
+        <div class="ctl"><select class="hst-in" id="nr-vlan" name="vlan_route_id">
+            <option value="">None</option>
+            {% for r in live.routes %}{% if r.wg and r.kinds == 'NETWORK' %}<option value="{{ r.id }}"{% if r.id == cfg.vlan_route_id %} selected{% endif %}>{{ r.name }} · {% if r.enabled %}on{% else %}off{% endif %}</option>{% endif %}{% endfor %}
+        </select></div>
+    </div>
+    <div class="hst-row"><div class="lbl"></div><div class="ctl"><button type="submit" name="action" value="routes" class="hst-btn">Save routes</button></div></div>
+    </form>
+</section>
+{% endif %}
+
+<section class="hst-card nr-tv" id="nr-tvs">
+    <h3>TVs</h3>
+    {% for tv in tvs %}
+    {% if tv.mode == 'network' %}
+    <div class="hst-row" data-tv="{{ tv.key }}">
+        <div class="lbl"><b>{{ tv.label }}</b><small>Always via USA (network): it's on the "VPN to Mercer Island" network{% if tv.state != 'on' %}, but that network's route isn't confirmed on{% endif %}.</small></div>
+        <div class="ctl"><span class="nr-state"><span class="nr-dot {% if tv.state == 'on' %}ok{% endif %}" aria-hidden="true"></span>{% if tv.state == 'on' %}Via USA (network){% else %}Unknown{% endif %}</span></div>
+    </div>
+    {% else %}
+    <form method="post" class="hst-row" data-tv="{{ tv.key }}">{% csrf_token %}<input type="hidden" name="route" value="{{ conf.name }}"><input type="hidden" name="tv" value="{{ tv.key }}">
+        <label class="lbl" for="nr-tv-{{ tv.key }}"><b>{{ tv.label }}</b>
+            <small>{% if tv.picked %}{% for c in tv.picked %}{% if c.offline %}<span class="nr-mono">{{ c.mac }}</span> · not connected now{% else %}{{ c.name|default:"(no name)" }} · {{ c.ip }} · {% if c.type == 'WIRELESS' %}Wi-Fi{% else %}Wired{% endif %}{% if c.uplink %} via {{ c.uplink }}{% endif %}{% endif %}{% endfor %}{% if tv.state == 'on' %} · on the route now{% endif %}{% else %}No client picked, so it can't be turned on.{% endif %}</small></label>
+        <div class="ctl">
+            {% if live.clients %}
+            <select class="hst-in" id="nr-tv-{{ tv.key }}" name="mac">
+                <option value="">None</option>
+                {% for c in live.clients %}<option value="{{ c.mac }}"{% if c.mac in tv.macs %} selected{% endif %}>{{ c.name|default:"(no name)" }} · {{ c.mac }} · {{ c.ip|default:"no IP" }} · {% if c.type == 'WIRELESS' %}Wi-Fi{% else %}Wired{% endif %}</option>{% endfor %}
+                {% for c in tv.picked %}{% if c.offline %}<option value="{{ c.mac }}" selected>{{ c.mac }} · not connected now</option>{% endif %}{% endfor %}
+            </select>
+            <button type="submit" name="action" value="map" class="hst-btn ghost">Save</button>
+            {% else %}<small>Trust the certificate and save a key to pick a client.</small>{% endif %}
+        </div>
+    </form>
+    {% endif %}
+    {% endfor %}
+    <p class="nr-note">A TV is matched by its network address (MAC), so moving it to another port keeps it on the route. Turning a TV on or off doesn't change its IP address. Streaming apps may need a restart to notice.</p>
+</section>
+{% endif %}
+{% endblock %}

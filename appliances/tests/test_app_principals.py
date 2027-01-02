@@ -231,7 +231,8 @@ class MintEndpointTests(ConsumerBase):
         super().setUp()
         ticket_views.limiter.reset()
         self.addCleanup(ticket_views.limiter.reset)
-        self.addCleanup(ticket_views.ACTIONS.clear)
+        saved = dict(ticket_views.ACTIONS)  # the hub's own checks (netroutes) stay registered after
+        self.addCleanup(lambda: (ticket_views.ACTIONS.clear(), ticket_views.ACTIONS.update(saved)))
         self.page = Client(enforce_csrf_checks=True)
         self.page.force_login(self.admin)
         self.csrf = self.token_for(self.page)

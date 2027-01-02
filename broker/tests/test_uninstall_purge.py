@@ -47,6 +47,7 @@ KEPT = {
     "broker.IssuedGeneration": "security: a token generation is never given to the app id again",
     "broker.PendingOp": "operation journal, settled by broker.oplog",
     "broker.TicketUse": "security: spent tickets, pruned once expired",
+    "netroutes.RouteOp": "audit: the network-route change journal (who changed a route, and whether UniFi confirmed it)",
     "broker.HaTargetUse": "history (Last used)",
     "broker.HaShadowCount": "history (the Block gate's counts)",
     "broker.HaGateWaiver": "admin decision, bound to the app's revision",

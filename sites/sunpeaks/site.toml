@@ -20,6 +20,20 @@ channel = "beta"  # install and auto-update beta versions (X.Y.ZbN) too
 [events.sources.ha]
 type = "home_assistant"
 
+# Network routes the hub changes for apps (netroutes/, device_control#82). Settings → Network routes
+# pins the UniFi route and picks each TV's client; the console address is only ever this one.
+# mode "network": the TV is on the VPN to Mercer Island network, shown read-only.
+[network_routes.tvs_via_usa]
+title = "TVs via USA"
+console = "192.168.10.1"
+tvs = [
+    { key = "office", label = "Office" },
+    { key = "master_bedroom", label = "Master Bedroom" },
+    { key = "basement_master", label = "Basement Master" },
+    { key = "living_room", label = "Living Room", mode = "network" },
+    { key = "games_room", label = "Games Room", mode = "network" },
+]
+
 # Per-app settings, read by each app as BDH_<APP>_<KEY> (the Settings page and
 # the environment still win). See each app's README.
 [apps.display]  # the screensaver's info strip until it's set on the Settings page
