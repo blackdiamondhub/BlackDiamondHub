@@ -425,6 +425,34 @@ class StatusTests(Base):
         self.assertLess(took, core.STATUS_HEALTH_S + 1.0)
         self.assertLess(core.STATUS_ROUTES_S + core.STATUS_HEALTH_S, 8.0 - 1.0)
 
+    def test_a_stalled_route_read_is_cut_at_its_own_bound(self):
+        """Round 4 item 4: /trafficroutes stalls. The status op must give the route read its own 4.5 s
+        deadline (``STATUS_ROUTES_S``) and answer ``unreachable`` inside the page's 8 s. Without that
+        deadline the read has none at all: the fake then waits like a silent console on its socket
+        timeouts (capped at 9 s here), and both the deadline and the timing asserts fail."""
+        import time
+
+        self.toggle("office", True)
+        seen = []
+
+        def stall():
+            seen.append(None if self.fake.deadline is None else self.fake.deadline - time.monotonic())
+            wait = 9.0 if self.fake.deadline is None else max(0.0, self.fake.deadline - time.monotonic())
+            time.sleep(wait)
+            raise UnifiError("unifi_timeout")
+        self.fake.fail["traffic_routes"] = stall
+        began = time.monotonic()
+        got = self.ok(self.rpc(ops.OP_STATUS, {"route": fx.ROUTE}))
+        took = time.monotonic() - began
+        self.assertEqual(len(seen), 1)
+        self.assertIsNotNone(seen[0], "the route read ran with no deadline")
+        self.assertAlmostEqual(seen[0], core.STATUS_ROUTES_S, delta=0.5)
+        self.assertEqual((got["route_state"], got["error"]), ("unreachable", "unifi_timeout"))
+        self.assertEqual({t["state"] for t in got["tvs"]}, {"unknown"})
+        self.assertGreater(took, core.STATUS_ROUTES_S - 0.5)
+        self.assertLess(took, core.STATUS_ROUTES_S + 1.0)
+        self.assertLess(took, 8.0 - 1.0)
+
     def test_an_unreachable_console_is_its_own_state(self):
         self.fake.fail["traffic_routes"] = UnifiError("unifi_unreachable")
         got = self.ok(self.rpc(ops.OP_STATUS, {"route": fx.ROUTE}))

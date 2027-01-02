@@ -246,21 +246,37 @@ class Console:
             raise UnifiError("unifi_schema", maybe_sent=write) from None
 
     def _exchange(self, method, path, data, headers, timeout, write, held):
-        """One request and its body, in the worker thread: ``(status, raw)`` or :class:`UnifiError`."""
+        """One request and its body, in the worker thread: ``(status, raw)`` or :class:`UnifiError`.
+
+        A transport failure is classified by the send fence, not by its exception type (round 4 item 3):
+        a write may have landed exactly when its request had started going out (``gate.sending``). So a
+        TLS or socket error before that (a handshake that times out or fails) is a refusal with nothing
+        sent, and the same error after it (a broken TLS record in the reply to a PUT) is ``maybe_sent``."""
+        gate = getattr(_current, "gate", None)
+
+        def sent():
+            if gate is None:  # not through request(): assume the worst for a write
+                return write
+            with gate.lock:
+                return write and gate.sending
+
         try:
             resp = self._pool.urlopen(method, path, body=data, headers=headers, redirect=False, retries=False,
                                       preload_content=False, assert_same_host=True, timeout=timeout)
         except _Cancelled:
             raise UnifiError("unifi_timeout") from None  # abandoned before sending: never seen by anyone
         except SSLError as exc:
-            # The pin is checked in the handshake: nothing was sent.
+            if sent():
+                raise UnifiError("unifi_lost", maybe_sent=True) from None
+            # Before the request: the handshake (where the pin is checked) failed; nothing was sent.
             raise UnifiError("tls_pin_mismatch" if "ingerprint" in str(exc) else "unifi_tls") from None
         except (ConnectTimeoutError, NewConnectionError):
-            raise UnifiError("unifi_unreachable") from None
+            raise UnifiError("unifi_unreachable", maybe_sent=sent()) from None
         except ReadTimeoutError:
-            raise UnifiError("unifi_timeout", maybe_sent=write) from None
+            raise UnifiError("unifi_timeout", maybe_sent=sent()) from None
         except (ProtocolError, HTTPError, OSError):
-            raise UnifiError("unifi_unreachable" if not write else "unifi_lost", maybe_sent=write) from None
+            maybe = sent()
+            raise UnifiError("unifi_lost" if maybe else "unifi_unreachable", maybe_sent=maybe) from None
         held.append(resp)
         try:
             raw = resp.read(MAX_BODY + 1, decode_content=False)

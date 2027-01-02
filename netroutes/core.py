@@ -42,7 +42,7 @@ log = logging.getLogger(__name__)
 LOCK_KEY = (0x62646E72, 82)  # "bdnr", #82: one fixed lock for every route on this hub
 LOCK_TIMEOUT = "5s"
 STOP_LOCK_TIMEOUT = "45s"  # waits out a toggle in flight (its I/O is bounded well under this)
-#: The whole toggle, from the broker op starting, fits the SDK's 20 s RPC with room to answer
+#: A toggle's guarded phases fit the SDK's 20 s RPC with room to answer
 #: (code-review check 3):
 #:
 #: - the ticket spend (T1) and every statement before the UniFi write run under one DB deadline,
@@ -53,12 +53,15 @@ STOP_LOCK_TIMEOUT = "45s"  # waits out a toggle in flight (its I/O is bounded we
 #:   time sends nothing;
 #: - recording the outcome gets ``TAIL`` more.
 #:
-#: So the op answers within ``BUDGET + TAIL`` (18.5 s) whatever it waits on, and a write whose answer
-#: is lost on the way is ``unconfirmed``, never sent again. That bound is the op's, from the broker
-#: calling it to it returning (round 3 item 2): the broker's own audit row and trim afterwards
-#: (``broker/views.py``, shared by every op) run outside it, with no statement timeout of their own. They
-#: fit the SDK's 20 s only while they take under the 1.5 s of headroom left; nothing in code bounds them.
-#: A stall there can't repeat the UniFi write (the ticket is spent and the op journalled before it).
+#: So the guarded phases (from the ticket spend, through the UniFi write, to recording its outcome) fit
+#: ``BUDGET + TAIL`` (18.5 s), and a write whose answer is lost on the way is ``unconfirmed``, never sent
+#: again. That is a budget for those guarded DB and UniFi phases, not a hard bound on the whole op
+#: (round 4 item 2): the op's short unguarded start (``ops._cfg_version`` and the argument checks, before
+#: the DB deadline is installed) and each statement's ``MIN_STATEMENT_MS`` floor can add a little, and the
+#: broker's own audit row and trim afterwards (``broker/views.py``, shared by every op) run outside it
+#: with no statement timeout of their own. Those fit the SDK's 20 s while they take under the ~1.5 s of
+#: headroom; nothing in code bounds them. A stall there can't repeat the UniFi write (the ticket is spent
+#: and the op journalled before it).
 BUDGET = 17.0
 UNIFI_RESERVE = 6.0
 TAIL = 1.5
@@ -103,12 +106,19 @@ def site_lock(timeout=None):
         with connection.cursor() as cur:
             cur.execute(f"SET LOCAL lock_timeout = '{timeout}'")
             cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", list(LOCK_KEY))
-    except (OperationalError, InternalError):
-        # The wait ran out (lock_timeout, or the DbDeadline's statement_timeout): busy, never a DB error.
+    except (OperationalError, InternalError) as exc:
+        # The wait ran out (lock_timeout 55P03, or the DbDeadline's statement_timeout 57014): busy, never
+        # a DB error. Which one is logged, so the two cases stay distinguishable (round 4 item 2).
         transaction.savepoint_rollback(sid)
+        log.info("network route lock busy (SQLSTATE %s)", _sqlstate(exc))
         raise Refusal("busy") from None
     transaction.savepoint_commit(sid)
     yield
+
+
+def _sqlstate(exc):
+    cause = exc.__cause__ or exc.__context__
+    return getattr(cause, "sqlstate", None) or getattr(cause, "pgcode", None) or "?"
 
 
 class DbDeadline:
@@ -413,12 +423,17 @@ def _left(deadline):
     return None if deadline is None else deadline - time.monotonic()
 
 
+def _seconds(timeout):
+    """``"5s"`` / ``"500ms"`` -> seconds."""
+    return float(timeout[:-2]) / 1000 if timeout.endswith("ms") else float(timeout.rstrip("s"))
+
+
 def _lock_timeout(deadline, reserve=6.0):
     """The lock wait: at most LOCK_TIMEOUT, and short enough to leave ``reserve`` seconds for UniFi."""
     left = _left(deadline)
     if left is None:
         return LOCK_TIMEOUT
-    ms = int(min(5.0, left - reserve) * 1000)
+    ms = int(min(_seconds(LOCK_TIMEOUT), left - reserve) * 1000)
     if ms < 50:
         raise Refusal("busy")
     return f"{ms}ms"

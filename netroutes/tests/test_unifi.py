@@ -289,6 +289,95 @@ class ConsoleTests(SimpleTestCase):
         self.assertTrue(gate.cancel())
         self.assertTrue(_Gate().cancel() is False)
 
+    def test_a_write_whose_handshake_times_out_sent_nothing(self):
+        """Round 4 item 3, before the send boundary: a TLS peer that accepts and never answers the handshake.
+        urllib3's own socket timeout ends it well inside the deadline, in the worker, so only the fence can
+        say nothing was sent: a refusal, not ``unconfirmed``, and no request bytes reached the peer."""
+        import time
+
+        self.server.close()
+        quiet = socket.socket()
+        quiet.bind(("127.0.0.1", 0))
+        quiet.listen(1)
+        self.addCleanup(quiet.close)
+        got = []
+
+        def serve():
+            quiet.settimeout(5)
+            raw, _ = quiet.accept()
+            raw.settimeout(3)
+            data = b""
+            try:
+                while True:
+                    chunk = raw.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+            except OSError:
+                pass
+            got.append(data)
+            raw.close()
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        con = Console("127.0.0.1", self.server.fingerprint, KEY, port=quiet.getsockname()[1],
+                      connect_timeout=0.5, read_timeout=0.5, deadline=time.monotonic() + 6.0)
+        began = time.monotonic()
+        with self.assertRaises(UnifiError) as err:
+            con.put_traffic_route({"_id": "abc", "enabled": True})
+        took = time.monotonic() - began
+        con.close()
+        t.join(5)
+        self.assertLess(took, 3.0)  # the worker's own timeout, not the 6 s deadline
+        self.assertFalse(err.exception.maybe_sent, err.exception.code)
+        self.assertNotEqual(err.exception.code, "unifi_lost")
+        self.assertEqual(len(got), 1)
+        self.assertTrue(got[0].startswith(b"\x16"))  # only the ClientHello (a TLS handshake record)
+        self.assertNotIn(b"PUT", got[0])
+        self.assertNotIn(KEY.encode(), got[0])
+
+    def test_a_tls_error_in_the_reply_to_a_put_may_have_landed(self):
+        """Round 4 item 3, after the send boundary: the console received the whole PUT, then its reply is
+        a broken TLS record (plaintext written under the TLS session). That is an SSLError like a failed
+        handshake, but the write may have been applied: ``unifi_lost``, ``maybe_sent``, so Controls shows
+        it unconfirmed, never refused."""
+        import os as _os
+
+        def broken(tls):
+            raw = socket.socket(fileno=_os.dup(tls.fileno()))
+            try:
+                raw.sendall(b"HTTP/1.1 200 OK\r\n" * 8)  # not a TLS record
+            finally:
+                raw.close()
+
+        self.server.close()
+        self.server = Server(reply=broken)
+        with self.console() as con:
+            with self.assertRaises(UnifiError) as err:
+                con.put_traffic_route({"_id": "abc", "enabled": True})
+        self.server.close()
+        self.assertEqual(len(self.server.received), 1)
+        self.assertIn(b"PUT /proxy/network/v2/api/site/default/trafficroutes/abc ", self.server.received[0])
+        self.assertTrue(err.exception.maybe_sent, err.exception.code)
+        self.assertEqual(err.exception.code, "unifi_lost")
+
+    def test_a_tls_error_in_the_reply_to_a_get_is_just_unreachable(self):
+        import os as _os
+
+        def broken(tls):
+            raw = socket.socket(fileno=_os.dup(tls.fileno()))
+            try:
+                raw.sendall(b"HTTP/1.1 200 OK\r\n" * 8)
+            finally:
+                raw.close()
+
+        self.server.close()
+        self.server = Server(reply=broken)
+        with self.console() as con:
+            with self.assertRaises(UnifiError) as err:
+                con.traffic_routes()
+        self.assertFalse(err.exception.maybe_sent)
+
     def test_clients_come_from_stat_sta_with_the_tv_flag(self):
         import json
 

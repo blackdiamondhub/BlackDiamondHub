@@ -301,21 +301,31 @@ class DeadlineTests(Setup, TransactionTestCase):
         return resp, time.monotonic() - began
 
     def test_a_held_site_lock_is_busy_through_the_real_rpc(self):
-        """Round 3 item 2: the advisory lock held elsewhere, through the broker op with its deadline. The wait
-        ends by the DB deadline (statement_timeout, 2 s here) or by lock_timeout (cut to 1 s); either way
-        the toggle is ``busy`` and journalled, never a database error, and UniFi isn't opened."""
-        for name, lock_timeout in (("statement_timeout", core.LOCK_TIMEOUT), ("lock_timeout", "1s")):
+        """Round 3 item 2 / round 4 item 2: the advisory lock held elsewhere, through the broker op with its
+        deadline. Two distinct ways the wait ends, each asserted by its SQLSTATE: the DB deadline's
+        statement_timeout (57014, 2 s here, with lock_timeout left at 5 s) and lock_timeout itself (55P03,
+        LOCK_TIMEOUT cut to 1 s, under the 2 s deadline). Either way the toggle is ``busy`` and journalled,
+        never a database error, and UniFi isn't opened."""
+        cases = (("statement_timeout", core.LOCK_TIMEOUT, "57014", 1.8),
+                 ("lock_timeout", "1s", "55P03", 0.8))
+        for name, lock_timeout, sqlstate, at_least in cases:
             with self.subTest(name), mock.patch.object(core, "LOCK_TIMEOUT", lock_timeout):
                 RouteOp.objects.all().delete()
                 payload = self.mint("office", True)
                 release, t = self.holding("SELECT pg_advisory_xact_lock(%s, %s)", list(core.LOCK_KEY))
                 try:
-                    resp, took = self.timed_set(payload)
+                    with self.assertLogs("netroutes.core", "INFO") as logs:
+                        resp, took = self.timed_set(payload)
                 finally:
                     release.set()
                     t.join(WAIT)
                 self.refused(resp, "busy")
+                busy = [line for line in logs.output if "lock busy" in line]
+                self.assertEqual(busy, [f"INFO:netroutes.core:network route lock busy (SQLSTATE {sqlstate})"])
+                self.assertGreater(took, at_least)
                 self.assertLess(took, self.BUDGET - core.UNIFI_RESERVE + 1.5)
+                if name == "lock_timeout":
+                    self.assertLess(took, 1.8)  # ended by the 1 s lock wait, well before the 2 s deadline
                 self.assertEqual(self.fake.opened, 0)
                 op = RouteOp.objects.get(kind="set")
                 self.assertEqual((op.state, op.outcome), ("refused", "busy"))

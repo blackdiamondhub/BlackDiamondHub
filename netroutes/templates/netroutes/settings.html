@@ -10,6 +10,10 @@
     .hst-card .nr-note { padding: 0 22px 14px; color: var(--mut); font-size: 13px; margin: 0; }
     .nr-tv select.hst-in { width: 360px; max-width: 100%; }
     .nr-tv .nr-picks { display: flex; flex-direction: column; gap: 8px; }
+    /* The label sizes by the card's own width, not the viewport: it keeps 280 px or the pickers and Save wrap
+       below it (UX delta 8310232172: at 601-700 px it was squeezed to one word per line). MACs never break. */
+    .nr-tv .hst-row .lbl { flex: 1 1 280px; }
+    .nr-tv .nr-mono { overflow-wrap: normal; white-space: nowrap; }
     .nr-routes select.hst-in { width: 320px; max-width: 100%; }
     .hst-row .ctl .hst-btn { height: 48px; min-width: 48px; padding: 0 16px; font-size: 14px; }
     .hst-card > .hst-note.nr-info { margin: 16px 22px 18px; display: flex; gap: 10px; align-items: baseline; font-size: 13.5px; }
@@ -17,6 +21,9 @@
         .nr-tv select.hst-in, .nr-routes select.hst-in, .hst-in.txt { width: 100%; }
         .hst-row .ctl { width: 100%; flex-wrap: wrap; }
         .nr-tv .nr-picks { width: 100%; }
+    }
+    @media (max-width: 760px) {
+        .nr-tv .hst-row .lbl { flex-basis: 100%; }
     }
 </style>
 {% if not conf %}

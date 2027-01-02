@@ -15,6 +15,7 @@ from .base import Setup
 
 WALL = (1920, 1080, False)
 PHONE = (390, 844, True)
+NARROW = ((601, 900, False), (700, 900, False))  # UX delta 8310232172: just above the phone width
 
 
 @tag("selenium")
@@ -47,8 +48,20 @@ class SettingsPageUiTest(Setup, SeleniumTestCase):
             self.browser.save_screenshot(os.path.join(shots, name + "_picker.png"))
             self.browser.execute_script("window.scrollTo(0, 0)")
 
+    def assert_tv_rows_readable(self, size):
+        """Every TV row's label keeps a readable width (280 px, or the controls wrap below it) and no MAC
+        breaks across lines (UI rules 27 and 45)."""
+        b = self.browser
+        for row in b.find_elements(By.CSS_SELECTOR, '#nr-tvs [data-tv]'):
+            key = row.get_attribute("data-tv")
+            lbl = row.find_element(By.CSS_SELECTOR, ".lbl")
+            self.assertGreaterEqual(lbl.size["width"], 240 if size is WALL else 280, (key, size[0]))
+            for mac in row.find_elements(By.CSS_SELECTOR, ".nr-mono"):
+                lines = b.execute_script("return arguments[0].getClientRects().length", mac)
+                self.assertEqual(lines, 1, (key, size[0], mac.text))
+
     def test_the_picker_fits_and_is_touch_sized(self):
-        for size in (WALL, PHONE):
+        for size in (WALL, PHONE) + NARROW:
             with self.subTest(width=size[0]):
                 self.open(size)
                 b = self.browser
@@ -74,6 +87,7 @@ class SettingsPageUiTest(Setup, SeleniumTestCase):
                     self.assertGreaterEqual(rect[2], 44, el.get_attribute("outerHTML")[:120])
                     self.assertGreaterEqual(rect[0], 0)
                     self.assertLessEqual(rect[1], size[0])
+                self.assert_tv_rows_readable(size)
 
     def test_sun_peaks_every_tv_has_two_pickers_that_fit(self):
         """Round 3 ruling: every SP TV (Living Room and Games Room too) is picked like any TV, with a second
@@ -87,7 +101,7 @@ class SettingsPageUiTest(Setup, SeleniumTestCase):
         from netroutes.models import RouteConfig, RouteTv
         RouteTv.objects.update_or_create(route=RouteConfig.objects.get(name=fx.ROUTE), key="games_room",
                                          defaults={"macs": sorted([fx.GAMES, fx.GAMES_WIFI])})
-        for size in (WALL, PHONE):
+        for size in (WALL, PHONE) + NARROW:
             with self.subTest(width=size[0]):
                 self.open(size, "_sp")
                 b = self.browser
@@ -111,6 +125,7 @@ class SettingsPageUiTest(Setup, SeleniumTestCase):
                 for key in ("games_room", "basement_master"):
                     lbl = b.find_element(By.CSS_SELECTOR, '[data-tv="%s"] .lbl' % key)
                     self.assertGreaterEqual(lbl.size["width"], 240 if size is WALL else 280, key)
+                self.assert_tv_rows_readable(size)
                 shots = os.environ.get("NR_SHOTS")
                 if shots:
                     b.execute_script("arguments[0].scrollIntoView({block: 'center', behavior: 'instant'})", games)
