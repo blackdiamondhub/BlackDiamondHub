@@ -9,13 +9,14 @@
     .nr-mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 13px; overflow-wrap: anywhere; }
     .hst-card .nr-note { padding: 0 22px 14px; color: var(--mut); font-size: 13px; margin: 0; }
     .nr-tv select.hst-in { width: 360px; max-width: 100%; }
-    .nr-tv .ctl { flex-wrap: wrap; }
+    .nr-tv .nr-picks { display: flex; flex-direction: column; gap: 8px; }
     .nr-routes select.hst-in { width: 320px; max-width: 100%; }
     .hst-row .ctl .hst-btn { height: 48px; min-width: 48px; padding: 0 16px; font-size: 14px; }
     .hst-card > .hst-note.nr-info { margin: 16px 22px 18px; display: flex; gap: 10px; align-items: baseline; font-size: 13.5px; }
     @media (max-width: 600px) {
         .nr-tv select.hst-in, .nr-routes select.hst-in, .hst-in.txt { width: 100%; }
-        .hst-row .ctl { width: 100%; }
+        .hst-row .ctl { width: 100%; flex-wrap: wrap; }
+        .nr-tv .nr-picks { width: 100%; }
     }
 </style>
 {% if not conf %}
@@ -143,6 +144,7 @@
             <small>{% if tv.picked %}{% for c in tv.picked %}{% if c.offline %}<span class="nr-mono">{{ c.mac }}</span> · not connected now{% else %}{{ c.name|default:"(no name)" }} · <span class="nr-mono">{{ c.mac }}</span> · {{ c.ip }} · {% if c.type == 'WIRELESS' %}Wi-Fi{% else %}Wired{% endif %}{% if c.uplink %} via {{ c.uplink }}{% endif %}{% endif %}{% if not forloop.last %}<br>{% endif %}{% endfor %}{% if tv.state == 'on' %} · on the route now{% endif %}{% else %}No client picked, so it can't be turned on.{% endif %}</small></label>
         <div class="ctl">
             {% if live.clients %}
+            <div class="nr-picks">
             {% for slot in tv.slots %}
             <select class="hst-in" id="nr-tv-{{ tv.key }}{% if not forloop.first %}-{{ forloop.counter }}{% endif %}" name="mac"{% if not forloop.first %} aria-label="{{ tv.label }}: second client, e.g. its Wi-Fi"{% endif %}>
                 <option value="">{% if forloop.first %}None{% else %}No second client{% endif %}</option>
@@ -150,6 +152,7 @@
                 {% for c in tv.picked %}{% if c.offline %}<option value="{{ c.mac }}"{% if c.mac == slot %} selected{% endif %}>{{ c.mac }} · not connected now</option>{% endif %}{% endfor %}
             </select>
             {% endfor %}
+            </div>
             <button type="submit" name="step" value="map" class="hst-btn ghost">Save</button>
             {% else %}<small>Trust the certificate and save a key to pick a client.</small>{% endif %}
         </div>

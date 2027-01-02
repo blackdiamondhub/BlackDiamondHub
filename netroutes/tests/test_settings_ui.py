@@ -75,6 +75,47 @@ class SettingsPageUiTest(Setup, SeleniumTestCase):
                     self.assertGreaterEqual(rect[0], 0)
                     self.assertLessEqual(rect[1], size[0])
 
+    def test_sun_peaks_every_tv_has_two_pickers_that_fit(self):
+        """Round 3 ruling: every SP TV (Living Room and Games Room too) is picked like any TV, with a second
+        picker for its Wi-Fi client; both fit and stay touch-sized at both widths."""
+        from django.test import override_settings
+
+        over = override_settings(HUB_NETWORK_ROUTES=fx.SP_TABLES)
+        over.enable()
+        self.addCleanup(over.disable)
+        self.fake.clients_ = [dict(c) for c in fx.CLIENTS_DEFAULT]
+        from netroutes.models import RouteConfig, RouteTv
+        RouteTv.objects.update_or_create(route=RouteConfig.objects.get(name=fx.ROUTE), key="games_room",
+                                         defaults={"macs": sorted([fx.GAMES, fx.GAMES_WIFI])})
+        for size in (WALL, PHONE):
+            with self.subTest(width=size[0]):
+                self.open(size, "_sp")
+                b = self.browser
+                self.assertLessEqual(b.execute_script("return document.documentElement.scrollWidth"), size[0])
+                games = b.find_element(By.CSS_SELECTOR, '[data-tv="games_room"]')
+                self.assertNotIn("Via USA (network)", games.text)
+                self.assertIn(fx.GAMES_WIFI, games.find_element(By.CSS_SELECTOR, ".lbl small").text)
+                second = b.find_element(By.ID, "nr-tv-games_room-2")
+                texts = [o.text for o in second.find_elements(By.TAG_NAME, "option")]
+                self.assertEqual(texts[0], "No second client")
+                self.assertTrue(any(fx.GAMES_WIFI in t for t in texts), texts)
+                self.assertEqual({b.find_element(By.ID, "nr-tv-games_room").get_attribute("value"),
+                                  second.get_attribute("value")}, {fx.GAMES, fx.GAMES_WIFI})
+                for el in (b.find_element(By.ID, "nr-tv-games_room"), second):
+                    rect = b.execute_script("const r = arguments[0].getBoundingClientRect();"
+                                            "return [r.left, r.right, r.height];", el)
+                    self.assertGreaterEqual(rect[2], 44)
+                    self.assertGreaterEqual(rect[0], 0)
+                    self.assertLessEqual(rect[1], size[0])
+                # Two pickers must not squeeze the label into a sliver (seen at 1920 before they stacked).
+                for key in ("games_room", "basement_master"):
+                    lbl = b.find_element(By.CSS_SELECTOR, '[data-tv="%s"] .lbl' % key)
+                    self.assertGreaterEqual(lbl.size["width"], 240 if size is WALL else 280, key)
+                shots = os.environ.get("NR_SHOTS")
+                if shots:
+                    b.execute_script("arguments[0].scrollIntoView({block: 'center', behavior: 'instant'})", games)
+                    b.save_screenshot(os.path.join(shots, "netroutes_sp_games_%dx%d.png" % size[:2]))
+
     def test_the_stopped_state_fits(self):
         from netroutes.models import RouteConfig
 
