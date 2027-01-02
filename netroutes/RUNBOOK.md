@@ -14,8 +14,9 @@ route pinned on Settings → Network routes, and only to add or remove the mappe
 
 Living Room and Games Room used to get USA internet from being on the "VPN to Mercer Island" network.
 From this release every TV is a toggle (site.toml lists none as `network`), so they move to Default.
-The picker offers the TV clients UniFi sees now and leaves out the legacy VPN VLAN, but it doesn't check
-that a client is on Default: check that in UniFi before each Save. Each TV moves before it is mapped.
+The picker offers the TV clients UniFi sees now. Only **new** picks leave out the legacy VPN VLAN: a saved
+mapping (e.g. one kept after a rollback) is still shown even if that client is on the legacy VLAN, and
+nothing checks that a client is on Default. So check Default in UniFi before each Save. Each TV moves before it is mapped.
 The agent does everything except the steps marked **[at the TV]**, which need a person at the TV
 (Stefan or whoever is there); the agent pauses and hands them the checklist in section D. Any failed or
 inconclusive check means the **full rollback** at the end of this section.
@@ -48,6 +49,11 @@ inconclusive check means the **full rollback** at the end of this section.
 TV is on Wi-Fi, so don't pick both at once. On the "bdl to mi" SSID the TV gets USA internet from the
 VLAN whatever its toggle says, so it must never rejoin it.
 
+   **Precondition for step 6 [at the TV]:** the person at the TV confirms they have the "bdl to mi"
+   Wi-Fi password, or another way to rejoin it, and stays until the setup passes or is rolled back. Never
+   write the password in the issue or this runbook. Without it, **don't forget** the network: turn the
+   TV's Wi-Fi off, keep it off, and go wired only (skip step 8). If wired then fails, the rollback restores
+   the port only for this TV (its saved Wi-Fi is intact; turning Wi-Fi back on rejoins "bdl to mi").
 6. **[at the TV]** On the Games Room TV, **forget** the "bdl to mi" network (turning Wi-Fi off isn't
    enough: it would rejoin when Wi-Fi comes back). If it can't be forgotten, turn Wi-Fi off, leave it off,
    and use only the wired path (skip step 8).
@@ -69,19 +75,20 @@ Canadian one with it on, no internet, a page that won't load, or a result that i
 
 > For **Living Room**, then **Games Room**:
 > 1. The agent confirms the TV's toggle is **off** in Controls → TVs.
-> 2. On the TV, close and reopen the browser (a fresh connection), open an IP-check page (e.g.
+> 2. **[at the TV]** Close and reopen the browser (a fresh connection), open an IP-check page (e.g.
 >    `ifconfig.co` or a "what is my IP" search). It must show **Canada / Sun Peaks**. Report what it says.
 > 3. The agent turns the toggle **on**; the note must read "On." or "On. Restart streaming apps." and
 >    UniFi's route client list must show the TV's MAC(s).
-> 4. Close and reopen the browser, load the IP-check page again. It must show the **USA / Mercer
+> 4. **[at the TV]** Close and reopen the browser, load the IP-check page again. It must show the **USA / Mercer
 >    Island**. Report what it says. Restart any streaming app.
 
 **E. Frame and SNAT, only after both TVs passed D.**
 
 9. Agent: set the Frame app's Living Room TV address to its Default address. **[at the TV]** accept the
-   pairing prompt if it appears. Then upload one piece of art from the hub and see it on the TV.
+   pairing prompt if it appears. Agent uploads one piece of art from the hub; **[at the TV]** confirm it
+   shows on the TV.
 10. Only once 9 passes: remove the Frame SNAT rule (it was only for 192.168.11.138), then upload once
-    more. If art fails without it, put the rule back from the saved JSON and stop.
+    more (**[at the TV]** confirm it shows). If art fails without it, put the rule back from the saved JSON and stop.
 11. Leave "BDL to MI Route" (the VLAN route) and the "bdl to mi" SSID as they are; other devices use them.
 
 **Full rollback of this setup** (from any step above), in this order:
@@ -94,10 +101,10 @@ Canadian one with it on, no internet, a page that won't load, or a result that i
    (delete the temporary Default ones). POST the saved SNAT rule back if it was removed, and set the
    Frame app back to 192.168.11.138.
 3. **[at the TV]** Restore each TV's own Wi-Fi as recorded in step 2: if the Games Room TV used
-   "bdl to mi" before, rejoin it (the password is needed, as it was forgotten) and turn Wi-Fi back on.
+   "bdl to mi" before, rejoin it (with the password confirmed before step 6, if it was forgotten) and turn Wi-Fi back on.
    The UniFi JSON can't do this. Accept the Frame pairing prompt on the Living Room TV if it appears.
-4. Check: both TVs get USA internet from the VLAN again (the IP-check page), and an art upload from the
-   hub reaches the Living Room TV. If pairing was lost, pair it again from the Frame app.
+4. Check **[at the TV]**: both TVs get USA internet from the VLAN again (the IP-check page), and an art
+   upload from the hub shows on the Living Room TV. If pairing was lost, pair it again from the Frame app.
 5. **The cutover mappings stay in Settings and changes stay stopped** until the next attempt. They are
    harmless while stopped: nothing can turn the route on, and Living Room and Games Room then reach the
    USA from the VLAN, not the route. At the next attempt, reconcile them before **Allow changes again**:
