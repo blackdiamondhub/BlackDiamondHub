@@ -42,10 +42,23 @@ log = logging.getLogger(__name__)
 LOCK_KEY = (0x62646E72, 82)  # "bdnr", #82: one fixed lock for every route on this hub
 LOCK_TIMEOUT = "5s"
 STOP_LOCK_TIMEOUT = "45s"  # waits out a toggle in flight (its I/O is bounded well under this)
-#: A toggle is done (or has given up) within this many seconds of the broker op starting, so the app's
-#: 20 s RPC never times out on a write that then lands: the lock wait and every UniFi request are cut
-#: to what is left (:class:`netroutes.unifi.Console` ``deadline``).
+#: The whole toggle, from the broker op starting, fits the SDK's 20 s RPC with room to answer
+#: (code-review check 3):
+#:
+#: - the ticket spend (T1) and every statement before the UniFi write run under one DB deadline,
+#:   ``BUDGET - UNIFI_RESERVE`` (:class:`DbDeadline`: each statement's ``statement_timeout`` is the time
+#:   left, lock waits included), so no number of waiting row locks adds up past it;
+#: - UniFi gets at most what is left of ``BUDGET``: each request is a hard wall-clock bound, connect,
+#:   TLS, headers and body together (:class:`netroutes.unifi.Console`), and one that isn't started in
+#:   time sends nothing;
+#: - recording the outcome gets ``TAIL`` more.
+#:
+#: So a toggle answers within ``BUDGET + TAIL`` (18.5 s) whatever it waits on, and a write whose answer
+#: is lost on the way is ``unconfirmed``, never sent again.
 BUDGET = 17.0
+UNIFI_RESERVE = 6.0
+TAIL = 1.5
+MIN_STATEMENT_MS = 100
 VAULT_OWNER = "hub"
 KEY_NAME = "unifi_network_key"
 MAC_RE = re.compile(r"[0-9a-f]{2}(:[0-9a-f]{2}){5}")
@@ -69,7 +82,11 @@ class Refusal(Exception):
 
 @contextmanager
 def site_lock(timeout=None):
-    """The advisory lock, in the caller's transaction, waited for at most ``timeout`` (``busy``)."""
+    """The advisory lock, in the caller's transaction, waited for at most ``timeout`` (``busy``).
+
+    ``lock_timeout`` stays set for the rest of the transaction, so the row locks taken after it (the
+    install, the admin's session, lease and user rows, the config row) are bounded the same way; a
+    wait that runs out there is an ``OperationalError`` the caller turns into ``busy``."""
     timeout = timeout or LOCK_TIMEOUT
     if not connection.in_atomic_block:
         raise RuntimeError("site_lock needs a transaction")
@@ -78,12 +95,37 @@ def site_lock(timeout=None):
         with connection.cursor() as cur:
             cur.execute(f"SET LOCAL lock_timeout = '{timeout}'")
             cur.execute("SELECT pg_advisory_xact_lock(%s, %s)", list(LOCK_KEY))
-            cur.execute("SET LOCAL lock_timeout = '0'")
     except OperationalError:
         transaction.savepoint_rollback(sid)
         raise Refusal("busy") from None
     transaction.savepoint_commit(sid)
     yield
+
+
+class DbDeadline:
+    """Bounds every statement this connection runs inside a transaction by ``until``
+    (``time.monotonic()``): before each one it sets ``statement_timeout`` (which counts lock waits too)
+    to the time left, so the statements together end by ``until`` however many there are and whatever
+    they wait on. Movable: a toggle gives the statements before its UniFi write one bound and the few
+    after it (recording the outcome) a short tail past the deadline (:data:`TAIL`)."""
+
+    def __init__(self, until):
+        self.until = until
+
+    def __call__(self, execute, sql, params, many, context):
+        if connection.in_atomic_block and self.until is not None:
+            # A floor, so the COMMIT that follows (which runs under the last value) isn't cancelled; a
+            # statement that starts after ``until`` and waits is still cut within it.
+            ms = max(MIN_STATEMENT_MS, int((self.until - time.monotonic()) * 1000))
+            context["cursor"].cursor.execute(f"SET LOCAL statement_timeout = {ms}")
+        return execute(sql, params, many, context)
+
+
+@contextmanager
+def db_deadline(until):
+    guard = DbDeadline(until)
+    with connection.execute_wrapper(guard):
+        yield guard
 
 
 # --- reading the route ----------------------------------------------------------------------------
@@ -339,29 +381,58 @@ def _lock_timeout(deadline, reserve=6.0):
     return f"{ms}ms"
 
 
-def execute(op_id, caller, args, deadline=None):
+def execute(op_id, caller, args, deadline=None, db=None):
     """The locked half of a toggle (module docstring): ``{"result", "seq"}`` or :class:`Refusal`.
-    ``deadline`` (``time.monotonic()``) bounds the lock wait and every UniFi request."""
+
+    ``deadline`` (``time.monotonic()``) bounds it all (:data:`BUDGET`): the statements before the UniFi
+    write end by ``deadline - UNIFI_RESERVE`` (``db``, the op's :class:`DbDeadline`, or one made here),
+    a lock or row wait that runs out is ``busy`` with nothing sent, UniFi gets what is left, and the
+    outcome is recorded within :data:`TAIL` after it."""
+    if db is None:
+        with db_deadline(None if deadline is None else deadline - UNIFI_RESERVE) as own:
+            return _execute(op_id, caller, args, deadline, own)
+    return _execute(op_id, caller, args, deadline, db)
+
+
+UNIFI_MIN = 3.0  # seconds: with less left, UniFi isn't called at all (room for read, write, read-back)
+
+
+def _checks(caller, name, key, args):
+    """Everything the toggle is allowed on, from rows read (and locked) now: ``(conf, cfg, macs)``."""
     from bdh_sdk.network_routes import permission
 
+    conf = siteconf.get(name)
+    _authority(caller, permission(name), conf)
+    cfg = RouteConfig.objects.filter(name=name).first()
+    if conf is None or not ready(cfg):
+        raise Refusal("not_configured")
+    if not cfg.writes_enabled:
+        raise Refusal("stopped")
+    tv = conf.tv(key)
+    macs = tv_macs(cfg, key)
+    if cfg.cfg_version != args["cfg"] or tv is None or tv.mode != "toggle" or not macs:
+        raise Refusal("config_changed")
+    return conf, cfg, macs
+
+
+def _execute(op_id, caller, args, deadline, db):
     name, key, on = args["route"], args["tv"], args["on"]
     pause_point()
     sent = False
     try:
         with transaction.atomic():
             with site_lock(_lock_timeout(deadline)):
-                conf = siteconf.get(name)
-                _authority(caller, permission(name), conf)
-                cfg = RouteConfig.objects.filter(name=name).first()
-                if conf is None or not ready(cfg):
-                    raise Refusal("not_configured")
-                if not cfg.writes_enabled:
-                    raise Refusal("stopped")
-                tv = conf.tv(key)
-                macs = tv_macs(cfg, key)
-                if cfg.cfg_version != args["cfg"] or tv is None or tv.mode != "toggle" or not macs:
-                    raise Refusal("config_changed")
-                RouteOp.objects.filter(pk=op_id).update(state="running")
+                try:
+                    conf, cfg, macs = _checks(caller, name, key, args)
+                    RouteOp.objects.filter(pk=op_id).update(state="running")
+                except OperationalError:
+                    # A row lock (install, session, lease, user) or the DB deadline ran out: nothing sent.
+                    raise Refusal("busy") from None
+                left = _left(deadline)
+                if left is not None and left < UNIFI_MIN:
+                    raise Refusal("busy")
+                if deadline is not None:
+                    db.until = deadline + TAIL  # from here on only the outcome is written
                 with console(conf, cfg, deadline=deadline) as con:
                     try:
                         route = _find(con.traffic_routes(), cfg.route_id)
@@ -397,18 +468,37 @@ def execute(op_id, caller, args, deadline=None):
                     _finish(op_id, result, "" if result == "confirmed" else "read_back")
                     return {"result": result, "seq": seq}
     except Refusal as exc:
-        with transaction.atomic():
-            _finish(op_id, "refused", exc.code)
+        _record(db, deadline, op_id, "refused", exc.code)
         raise
+    except OperationalError:
+        if not sent:
+            # A row wait or the DB deadline ran out before anything was sent.
+            _record(db, deadline, op_id, "refused", "busy")
+            raise Refusal("busy") from None
+        log.warning("network route %s: toggle %s sent, but its outcome couldn't be recorded in time", name, op_id)
+        _record(db, deadline, op_id, "unconfirmed", "db_timeout", bump=name)
+        return {"result": "unconfirmed", "seq": None}
     except Exception:
         log.exception("network route %s: toggle %s failed", name, op_id)
-        with transaction.atomic():
-            if sent:
-                _bump(name)
-            _finish(op_id, "unconfirmed" if sent else "failed", "error")
+        _record(db, deadline, op_id, "unconfirmed" if sent else "failed", "error", bump=name if sent else None)
         if sent:
             return {"result": "unconfirmed", "seq": None}
         raise
+
+
+def _record(db, deadline, op_id, state, outcome, bump=None):
+    """The journal row for a toggle that ended early, within :data:`TAIL` of the deadline. A row wait that
+    runs past it is logged, never raised: the answer (a refusal, or unconfirmed) matters more than the row."""
+    if deadline is not None:
+        db.until = deadline + TAIL
+    try:
+        with transaction.atomic():
+            if bump:
+                _bump(bump)
+            _finish(op_id, state, outcome)
+    except OperationalError:
+        log.warning("network route: toggle %s ended %s/%s, but the journal row wasn't written in time",
+                    op_id, state, outcome)
 
 
 # --- Settings: stop, resume, pin, map -------------------------------------------------------------
@@ -430,7 +520,9 @@ def stop(name, user):
     before it can act, ``stop_op`` this stop) is committed first, whatever happens next; if the hub dies
     here the page shows "stopping" (not confirmed) until someone checks again. Only a route that is still
     ours (no problem, or only a foreign MAC on it) is written; a repurposed one is left alone and the stop
-    stays unconfirmed. Returns ``stop_state``: ``disabled`` or ``unconfirmed``."""
+    stays unconfirmed. Under the lock, before any UniFi call, the stop checks it still owns the closed
+    fence (``writes_enabled`` off and ``stop_op`` this stop): if a resume or a later stop got there first it
+    does nothing (``superseded``). Returns ``disabled``, ``unconfirmed`` or ``superseded``."""
     conf = siteconf.get(name)
     with transaction.atomic():
         RouteConfig.objects.get_or_create(name=name)
@@ -442,7 +534,11 @@ def stop(name, user):
         with transaction.atomic():
             with site_lock(STOP_LOCK_TIMEOUT):
                 cfg = _cfg(name)
-                if conf is None or not cfg.route_id:
+                if cfg.writes_enabled or cfg.stop_op != op_id:
+                    # Under the lock, before anything is sent: a resume (or a later stop) came first, so
+                    # this stop is obsolete and must not turn the route off behind an open fence.
+                    outcome = "superseded"
+                elif conf is None or not cfg.route_id:
                     outcome = "disabled"  # nothing pinned: nothing of ours routes anything
                 elif not ready(cfg):
                     note = "not_configured"
@@ -469,6 +565,9 @@ def stop(name, user):
     with transaction.atomic():
         # writes_enabled stays False whatever happened: only resume() opens it again. A later stop, a
         # recheck or a resume owns stop_state now if stop_op moved on.
+        if outcome == "superseded":
+            _finish(op_id, "refused", "superseded")
+            return outcome
         RouteConfig.objects.filter(name=name, writes_enabled=False, stop_op=op_id).update(stop_state=outcome)
         _finish(op_id, "confirmed" if outcome == "disabled" else "unconfirmed", outcome if not note else note)
     return outcome
@@ -494,11 +593,18 @@ def recheck_stop(name, user):
                         state = "disabled"
                 except (Refusal, UnifiError):
                     pass
-            cfg.stop_state, cfg.stop_op = state, None
-            cfg.save(update_fields=["stop_state", "stop_op"])
+            # stop_op is left alone: a stop still waiting for the lock keeps its turn (and its write).
+            cfg.stop_state = state
+            cfg.save(update_fields=["stop_state"])
             RouteOp.objects.filter(pk=_op(name, "recheck", user)).update(
                 state="confirmed" if state == "disabled" else "unconfirmed", finished=timezone.now())
             return state
+
+
+def _save(cfg, *fields):
+    """Save only what a Settings change sets, never ``state_seq``: a ``_bump`` in the same transaction (a
+    remap that rewrote the route) must survive, or a poll could take an older answer for a newer one."""
+    cfg.save(update_fields=[*fields, "cfg_version", "updated_by", "updated_at"])
 
 
 def resume(name, user):
@@ -507,7 +613,7 @@ def resume(name, user):
             cfg = _cfg(name, lock=True)
             cfg.writes_enabled, cfg.stop_state, cfg.stop_op, cfg.updated_by = True, "", None, user
             cfg.cfg_version += 1
-            cfg.save()
+            _save(cfg, "writes_enabled", "stop_state", "stop_op")
             RouteOp.objects.filter(pk=_op(name, "resume", user)).update(state="confirmed", finished=timezone.now())
 
 
@@ -517,7 +623,7 @@ def save_pin(name, fingerprint, user):
             cfg = _cfg(name, lock=True)
             cfg.cert_sha256, cfg.updated_by = fingerprint, user
             cfg.cfg_version += 1
-            cfg.save()
+            _save(cfg, "cert_sha256")
 
 
 def _key_changed(user):
@@ -590,6 +696,11 @@ def pin_routes(name, route_id, vlan_route_id, user):
             trial = RouteConfig(name=name, route_id=route_id, iface_id=conf.tunnel, placeholder_mac=placeholder)
             if route_problem(new, trial, conf, mapped):
                 raise Refusal("route_shape")
+            if cfg.route_id and placeholder and not (route_id == cfg.route_id and placeholder == cfg.placeholder_mac):
+                # Only the first pin may bring a placeholder (UniFi won't save a route with no device, and
+                # there is no TV to list yet). A re-pin must list mapped TVs only, so no device that isn't a
+                # TV ever rides a route that is already in use; re-pinning the same route keeps its own.
+                raise Refusal("repin_targets")
             if vlan_route_id:
                 vlan = _find(routes, vlan_route_id)
                 if vlan is None or not vlan_shape(vlan, conf):
@@ -599,7 +710,7 @@ def pin_routes(name, route_id, vlan_route_id, user):
             cfg.vlan_network_id = conf.vlan_network if vlan_route_id else ""
             cfg.cfg_version += 1
             cfg.updated_by = user
-            cfg.save()
+            _save(cfg, "route_id", "iface_id", "placeholder_mac", "vlan_route_id", "vlan_network_id")
             RouteOp.objects.filter(pk=_op(name, "pin", user)).update(state="confirmed", finished=timezone.now())
 
 
@@ -616,9 +727,9 @@ def map_tv(name, key, macs, user):
     Refused when a new MAC isn't a TV UniFi knows now (``not_a_tv``), is another TV's (``mac_taken``),
     while the TV is on (``tv_is_on``) or when the route can't be read. Saving the same MACs again is a
     no-op (so an offline TV's mapping can be re-saved). When the disabled route still lists a MAC being
-    removed, it is rewritten first (still disabled) to the rest, or to the new MACs, or to the placeholder,
-    and read back; the mapping is saved only if UniFi shows exactly that (else ``remap_unconfirmed``, and
-    nothing here changed)."""
+    removed, it is rewritten first (still disabled) to TVs that stay mapped, and read back in full; the
+    mapping is saved only if UniFi shows exactly that route (else ``remap_unconfirmed``: the mapping isn't
+    changed, the status sequence moves on and the next toggle re-reads the route)."""
     conf = siteconf.get(name)
     tv = conf.tv(key) if conf else None
     if tv is None or tv.mode != "toggle":
@@ -626,6 +737,18 @@ def map_tv(name, key, macs, user):
     clean = sorted({norm_mac(m) for m in macs})
     if None in clean or len(clean) > 4:
         raise Refusal("bad_mac")
+    try:
+        _map_tv(name, conf, key, clean, user)
+    except Refusal as exc:
+        if exc.code == "remap_unconfirmed":
+            with transaction.atomic():
+                _bump(name)  # the route may have changed: pollers must not keep an older answer
+                RouteOp.objects.filter(pk=_op(name, "map", user, tv=key)).update(
+                    state="unconfirmed", outcome=exc.code, finished=timezone.now())
+        raise
+
+
+def _map_tv(name, conf, key, clean, user):
     with transaction.atomic():
         with site_lock():
             cfg = _cfg(name, lock=True)
@@ -638,6 +761,7 @@ def map_tv(name, key, macs, user):
             if new == old:
                 return
             added, removed = new - old, old - new
+            fields = []
             if added or (removed and cfg.route_id):
                 if not cfg.cert_sha256 or not key_saved():
                     raise Refusal("not_configured")
@@ -647,8 +771,9 @@ def map_tv(name, key, macs, user):
                             known = {c["mac"]: c for c in con.clients()}
                             if not all(eligible(known.get(m), conf) for m in added):
                                 raise Refusal("not_a_tv")
-                        if cfg.route_id:
-                            _clear_removed(con, conf, cfg, name, old, new, removed)
+                        if cfg.route_id and _clear_removed(con, conf, cfg, name, key, old, new, removed):
+                            cfg.placeholder_mac = ""
+                            fields.append("placeholder_mac")
                 except UnifiError as exc:
                     raise Refusal(exc.code) from None
             if clean:
@@ -657,32 +782,46 @@ def map_tv(name, key, macs, user):
                 RouteTv.objects.filter(route=cfg, key=key).delete()
             cfg.cfg_version += 1
             cfg.updated_by = user
-            cfg.save()
+            _save(cfg, *fields)
             RouteOp.objects.filter(pk=_op(name, "map", user, tv=key)).update(state="confirmed",
                                                                              finished=timezone.now())
 
 
-def _clear_removed(con, conf, cfg, name, old, new, removed):
-    """map_tv's route half: refuse while the TV is on; take removed MACs off the disabled route."""
+def _clear_removed(con, conf, cfg, name, key, old, new, removed):
+    """map_tv's route half: refuse while the TV is on; take removed MACs off the disabled route.
+
+    The rewritten route lists only TVs that stay mapped (the rest of its list, or one of them), never the
+    placeholder again; with no other TV mapped there is nothing safe to list, so that is refused
+    (``last_mapping``). The route is checked whole before the write and after it (shape, tunnel, the exact
+    list, still disabled) against the mapping as it will be. Returns True when it was rewritten."""
     route = _find(con.traffic_routes(), cfg.route_id)
     if route is None:
-        return
+        return False
     targets = _client_macs(route) or set()
     if route.get("enabled") and targets & old:
         raise Refusal("tv_is_on")
     if route.get("enabled") or not targets & removed:
-        return
-    if route_problem(route, cfg, conf, mapped_macs(cfg, conf)):
+        return False
+    mapped = mapped_macs(cfg, conf)
+    if route_problem(route, cfg, conf, mapped):
         raise Refusal("route_invalid")
-    left = (targets - removed) or new or ({cfg.placeholder_mac} - {""})
+    after = (mapped - old) | new
+    keep = (targets - removed) & after
+    left = keep or ({min(after)} if after else set())
     if not left:
-        raise Refusal("last_target")
+        raise Refusal("last_mapping")
     body = {**route, "enabled": False, "target_devices": [{"client_mac": m, "type": "CLIENT"} for m in sorted(left)]}
     try:
         con.put_traffic_route(body)
     except UnifiError as exc:
         raise Refusal("remap_unconfirmed" if exc.maybe_sent else exc.code) from None
-    back = _find(con.traffic_routes(), cfg.route_id)
-    if back is None or back.get("enabled") is not False or _client_macs(back) != left:
+    trial = RouteConfig(name=name, route_id=cfg.route_id, iface_id=cfg.iface_id, placeholder_mac="")
+    try:
+        back = _find(con.traffic_routes(), cfg.route_id)
+    except UnifiError:
+        raise Refusal("remap_unconfirmed") from None
+    if (back is None or back.get("enabled") is not False or _client_macs(back) != left
+            or route_problem(back, trial, conf, after)):
         raise Refusal("remap_unconfirmed")
     _bump(name)
+    return True

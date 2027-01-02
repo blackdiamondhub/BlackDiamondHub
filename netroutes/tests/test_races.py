@@ -263,3 +263,107 @@ class ReplayTests(Setup, TransactionTestCase):
         with mock.patch.object(core, "pause_point", look):
             self.assertEqual(self.toggle("office", True)["result"], "confirmed")
         self.assertEqual(seen, {"ops": ["spent"], "uses": 1})
+
+class DeadlineTests(Setup, TransactionTestCase):
+    """CR3-3: the whole toggle answers within BUDGET + TAIL whatever row it waits on. Each case holds one row
+    FOR UPDATE in another connection (no advisory lock involved) with the budget cut to 8 s, so the DB gets
+    8 - UNIFI_RESERVE = 2 s: the toggle is ``busy`` in about that, with nothing sent."""
+
+    BUDGET = 8.0
+
+    def setUp(self):
+        super().setUp()
+        self.set_up_route()
+        patcher = mock.patch.object(core, "BUDGET", self.BUDGET)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def holding(self, lock_sql, params):
+        held, release = threading.Event(), threading.Event()
+
+        def holder():
+            from django.db import transaction
+
+            with transaction.atomic():
+                with connection.cursor() as cur:
+                    cur.execute(lock_sql, params)
+                held.set()
+                release.wait(WAIT * 2)
+        out = {}
+        t = threading.Thread(target=run, args=(holder, out, "holder"))
+        t.start()
+        self.assertTrue(held.wait(WAIT))
+        return release, t
+
+    def timed_set(self, payload):
+        began = time.monotonic()
+        resp = self.set(payload)
+        return resp, time.monotonic() - began
+
+    def test_a_held_install_row_is_busy_within_the_budget(self):
+        from broker.models import TicketUse
+
+        payload = self.mint("office", True)
+        release, t = self.holding("SELECT 1 FROM broker_appinstall WHERE id = %s FOR UPDATE", [self.app.pk])
+        try:
+            resp, took = self.timed_set(payload)
+        finally:
+            release.set()
+            t.join(WAIT)
+        self.refused(resp, "busy")
+        self.assertLess(took, self.BUDGET - core.UNIFI_RESERVE + 1.5)
+        self.assertLess(took, self.BUDGET + core.TAIL)
+        self.assertEqual(self.fake.opened, 0)
+        self.assertEqual(TicketUse.objects.count(), 1)  # spent before the wait: a replay can't try again
+        op = RouteOp.objects.get(kind="set")
+        self.assertEqual((op.state, op.outcome), ("refused", "busy"))
+
+    def test_a_held_session_row_at_the_spend_is_busy_and_the_ticket_stays_unspent(self):
+        from broker.models import TicketUse
+
+        payload = self.mint("office", True)
+        release, t = self.holding("SELECT 1 FROM django_session WHERE session_key = %s FOR UPDATE", [self.sk])
+        try:
+            resp, took = self.timed_set(payload)
+        finally:
+            release.set()
+            t.join(WAIT)
+        self.refused(resp, "busy")
+        self.assertLess(took, self.BUDGET - core.UNIFI_RESERVE + 1.5)
+        self.assertEqual(self.fake.opened, 0)
+        self.assertEqual(TicketUse.objects.count(), 0)
+        self.assertFalse(RouteOp.objects.filter(kind="set").exists())
+        # Once the row is free the same ticket still works: nothing was spent.
+        self.assertEqual(self.ok(self.set(payload))["result"], "confirmed")
+
+    def test_a_held_journal_row_after_the_write_still_answers_within_the_tail(self):
+        # The write landed; recording it waits on a held row. The answer comes by BUDGET + TAIL, unconfirmed
+        # (never a retry, never a hang past the RPC).
+        payload = self.mint("office", True)
+        release = threading.Event()
+        box = {}
+
+        def hold_journal(body):
+            def holder():
+                from django.db import transaction
+
+                with transaction.atomic():
+                    list(RouteConfig.objects.select_for_update().filter(name=fx.ROUTE))
+                    box["held"] = True
+                    release.wait(WAIT * 2)
+            box["t"] = threading.Thread(target=run, args=(holder, {}, "h"))
+            box["t"].start()
+            while not box.get("held"):
+                time.sleep(0.01)
+        self.fake.on_put = hold_journal
+        began = time.monotonic()
+        try:
+            resp = self.set(payload)
+            took = time.monotonic() - began
+        finally:
+            release.set()
+            if "t" in box:
+                box["t"].join(WAIT)
+        self.assertEqual(self.ok(resp)["result"], "unconfirmed")
+        self.assertLess(took, self.BUDGET + core.TAIL + 0.5)
+        self.assertEqual(self.fake.writes(), ["PUT route"])

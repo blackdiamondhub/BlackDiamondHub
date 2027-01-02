@@ -15,6 +15,7 @@ import json
 import re
 import socket
 import ssl
+import threading
 import time
 
 import urllib3
@@ -55,6 +56,21 @@ def normal_fingerprint(text):
     return fp if FINGERPRINT_RE.fullmatch(fp) else None
 
 
+def _cut(resp):
+    """Shut down the socket under an abandoned response so its worker's read ends now. A shutdown, not
+    a close: closing the response would wait for the lock the worker's read holds."""
+    sock = getattr(getattr(resp, "connection", None), "sock", None)
+    if sock is None:
+        raw = getattr(getattr(getattr(resp, "_fp", None), "fp", None), "raw", None)
+        sock = getattr(raw, "_sock", None)
+    if sock is None:
+        return
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
 def read_fingerprint(host, port=443, timeout=CONNECT_TIMEOUT):
     """SHA-256 of the certificate ``host`` presents now. A bare handshake: no request, no key."""
     ctx = ssl.create_default_context()
@@ -88,15 +104,22 @@ class Console:
             host, port, maxsize=1, block=False, retries=False, cert_reqs="CERT_NONE", assert_hostname=False,
             assert_fingerprint=fp, timeout=urllib3.Timeout(connect=connect_timeout, read=read_timeout))
 
-    def _timeout(self):
-        """This request's bounds: the defaults, cut to what is left of the deadline. With too little left
-        it isn't started (``unifi_timeout``, nothing sent)."""
+    def _bound(self):
+        """This request's wall-clock bound, connect to last body byte: what is left of the deadline, or
+        connect + read without one. With too little left it isn't started (``unifi_timeout``, nothing
+        sent)."""
         if self.deadline is None:
-            return urllib3.Timeout(connect=self._connect, read=self._read)
+            return self._connect + self._read
         left = self.deadline - time.monotonic()
         if left < MIN_LEFT:
             raise UnifiError("unifi_timeout")
-        return urllib3.Timeout(connect=min(self._connect, left), read=min(self._read, left))
+        return left
+
+    def _timeout(self, bound):
+        """urllib3's own per-phase bounds, each cut to ``bound`` (``total`` too). These alone don't bound a
+        console that drips bytes (each socket read resets them), so :meth:`request` also stops waiting at
+        ``bound`` whatever the socket is doing."""
+        return urllib3.Timeout(connect=min(self._connect, bound), read=min(self._read, bound), total=bound)
 
     def close(self):
         self._pool.close()
@@ -108,14 +131,55 @@ class Console:
         self.close()
 
     def request(self, method, path, body=None):
-        """The parsed JSON answer of one request. Raises :class:`UnifiError`."""
+        """The parsed JSON answer of one request. Raises :class:`UnifiError`.
+
+        The exchange runs in a worker thread that is waited for at most the request's bound; one still
+        running then is abandoned (its socket is closed under it) and the request is ``unifi_timeout``,
+        ``maybe_sent`` for a write. So a request ends by the deadline even against a console that answers a
+        byte at a time (code-review check 3)."""
         write = method not in ("GET", "HEAD")
-        timeout = self._timeout()
-        headers = {"X-API-KEY": self._key, "Accept": "application/json"}
+        bound = self._bound()
+        stop_at = time.monotonic() + bound
+        headers = {"X-API-KEY": self._key, "Accept": "application/json", "Accept-Encoding": "identity"}
         data = None
         if body is not None:
             data = json.dumps(body, separators=(",", ":")).encode()
             headers["Content-Type"] = "application/json"
+        box = {}
+        held = []
+
+        def run():
+            try:
+                box["ok"] = self._exchange(method, path, data, headers, self._timeout(bound), write, held)
+            except BaseException as exc:  # handed to the caller below
+                box["err"] = exc
+
+        worker = threading.Thread(target=run, name="unifi-request", daemon=True)
+        worker.start()
+        worker.join(max(0.0, stop_at - time.monotonic()))
+        if worker.is_alive():
+            # Abandon it: cut its socket from here (a shutdown doesn't wait for the worker's read the way a
+            # close can), and never wait for it. Its result is never used.
+            for resp in held:
+                _cut(resp)
+            raise UnifiError("unifi_timeout", maybe_sent=write)
+        if "err" in box:
+            raise box["err"]
+        status, raw = box["ok"]
+        if status in (401, 403):
+            raise UnifiError("unifi_auth")
+        if not 200 <= status < 300:
+            # A 3xx is never followed; a 5xx on a write may still have been applied.
+            raise UnifiError(f"unifi_http_{status}", maybe_sent=write and status >= 500)
+        if len(raw) > MAX_BODY:
+            raise UnifiError("unifi_schema", maybe_sent=write)
+        try:
+            return json.loads(raw or b"null")
+        except ValueError:
+            raise UnifiError("unifi_schema", maybe_sent=write) from None
+
+    def _exchange(self, method, path, data, headers, timeout, write, held):
+        """One request and its body, in the worker thread: ``(status, raw)`` or :class:`UnifiError`."""
         try:
             resp = self._pool.urlopen(method, path, body=data, headers=headers, redirect=False, retries=False,
                                       preload_content=False, assert_same_host=True, timeout=timeout)
@@ -128,24 +192,14 @@ class Console:
             raise UnifiError("unifi_timeout", maybe_sent=write) from None
         except (ProtocolError, HTTPError, OSError):
             raise UnifiError("unifi_unreachable" if not write else "unifi_lost", maybe_sent=write) from None
+        held.append(resp)
         try:
-            raw = resp.read(MAX_BODY + 1, decode_content=True)
-        except (ReadTimeoutError, ProtocolError, HTTPError, OSError):
+            raw = resp.read(MAX_BODY + 1, decode_content=False)
+        except (ReadTimeoutError, ProtocolError, HTTPError, OSError, ValueError, AttributeError):
             raise UnifiError("unifi_timeout", maybe_sent=write) from None
         finally:
             resp.release_conn()
-        status = resp.status
-        if status in (401, 403):
-            raise UnifiError("unifi_auth")
-        if not 200 <= status < 300:
-            # A 3xx is never followed; a 5xx on a write may still have been applied.
-            raise UnifiError(f"unifi_http_{status}", maybe_sent=write and status >= 500)
-        if len(raw) > MAX_BODY:
-            raise UnifiError("unifi_schema", maybe_sent=write)
-        try:
-            return json.loads(raw or b"null")
-        except ValueError:
-            raise UnifiError("unifi_schema", maybe_sent=write) from None
+        return resp.status, raw
 
     # --- the calls this module makes -----------------------------------------------------------
 

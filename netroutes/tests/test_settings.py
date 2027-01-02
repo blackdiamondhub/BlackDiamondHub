@@ -4,6 +4,7 @@ import logging
 from unittest import mock
 
 from django.contrib.auth import get_user_model
+from django.db.models import F
 from django.urls import reverse
 
 from hub_settings import vault
@@ -41,7 +42,9 @@ class AccessTests(PageBase):
         for text in ("Office TV · 20:15:de:b4:17:ee</option>", "Via USA (network)",
                      "TVs via USA · 1 device · off", "BDL to MI Route · on", "Connected",
                      "<h2>Network routes</h2>", "Turn all TVs off and stop",
-                     'data-bdh-confirm="Turn every TV'):
+                     'data-bdh-confirm="Turn \u201cInternet via USA\u201d off for Office, Master Bedroom and Basement '
+                     'Master and stop all changes', "Living Room and Games Room still go via USA (network); this "
+                     "doesn&#x27;t change them"):
             self.assertIn(text, page)
         # The picker offers only TVs UniFi fingerprints as Smart TVs, off the VPN network: no plug on the
         # TV's switch, no speaker (the placeholder) and no network TV.
@@ -193,11 +196,33 @@ class RoutePinTests(PageBase):
 
     def test_a_repin_cant_leave_the_old_route_on(self):
         self.toggle("office", True)
-        self.fake.routes.append({**fx.TV_ROUTE, "_id": fx.OTHER_ID})
+        self.fake.routes.append({**fx.TV_ROUTE, "_id": fx.OTHER_ID,
+                                 "target_devices": [{"client_mac": fx.MASTER, "type": "CLIENT"}]})
         self.assertContains(self.repin(fx.OTHER_ID), "still on", status_code=400)
         self.toggle("office", False)
         self.assertEqual(self.repin(fx.OTHER_ID).status_code, 302)
-        self.assertEqual(RouteConfig.objects.get(name=fx.ROUTE).route_id, fx.OTHER_ID)
+        cfg = RouteConfig.objects.get(name=fx.ROUTE)
+        self.assertEqual((cfg.route_id, cfg.placeholder_mac), (fx.OTHER_ID, ""))
+
+    def test_a_repin_must_list_only_mapped_tvs(self):
+        # CR3-1: only the first pin may bring a placeholder; a re-pin to a route listing any device that isn't a
+        # mapped TV is refused, so it can never ride the route once a TV is switched on.
+        for name, macs in (("the old placeholder", [fx.SONOS]), ("a plug", [fx.OUTLET]),
+                           ("a TV and a plug", [fx.OFFICE, fx.OUTLET])):
+            with self.subTest(name):
+                self.fake.routes = [fx.VLAN_ROUTE, fx.TV_ROUTE, {**fx.TV_ROUTE, "_id": fx.OTHER_ID, "target_devices": [
+                    {"client_mac": m, "type": "CLIENT"} for m in macs]}]
+                self.assertContains(self.repin(fx.OTHER_ID), "isn&#x27;t one of these TVs. In UniFi, list only",
+                                    status_code=400)
+                self.assertEqual(RouteConfig.objects.get(name=fx.ROUTE).route_id, fx.TV_ID)
+        self.assertEqual(self.fake.writes(), [])
+        # Re-saving the same pinned route keeps its own placeholder.
+        self.fake.routes = [fx.VLAN_ROUTE, fx.TV_ROUTE]
+        self.assertEqual(self.repin(fx.TV_ID).status_code, 302)
+        self.assertEqual(RouteConfig.objects.get(name=fx.ROUTE).placeholder_mac, fx.SONOS)
+        # And a toggle on it never takes the placeholder live.
+        self.assertEqual(self.toggle("office", True)["result"], "confirmed")
+        self.assertEqual(self.fake.macs(), [fx.OFFICE])
 
     def test_the_vlan_route_must_be_one_network_out_the_same_tunnel(self):
         self.fake.routes = [{**fx.VLAN_ROUTE, "network_id": "other"}, fx.TV_ROUTE]
@@ -251,29 +276,72 @@ class MapTests(PageBase):
         self.fake.puts.clear()
         self.fake.calls.clear()
 
-    def test_unmapping_the_tv_the_off_route_lists_puts_the_placeholder_back(self):
+    def test_unmapping_the_tv_the_off_route_lists_moves_it_to_a_tv_that_stays(self):
+        # CR3-1: never back to the placeholder; the route keeps listing only mapped TVs, and the placeholder
+        # is dropped for good.
         self.off_listing_office()
+        seq = RouteConfig.objects.get(name=fx.ROUTE).state_seq
         self.assertEqual(self.post(step="map", tv="office", mac="").status_code, 302)
-        self.assertEqual((self.fake.route()["enabled"], self.fake.macs()), (False, [fx.SONOS]))
+        # CR3-3: the rewrite moves the status sequence on, and saving the mapping after it keeps that (a
+        # poll taken before the remap can never be newer than one after it).
+        self.assertEqual(RouteConfig.objects.get(name=fx.ROUTE).state_seq, seq + 1)
+        stays = min(fx.MASTER, fx.BASEMENT)
+        self.assertEqual((self.fake.route()["enabled"], self.fake.macs()), (False, [stays]))
         self.assertFalse(RouteTv.objects.filter(key="office").exists())
-        self.assertIsNone(core.route_problem(self.fake.route(), RouteConfig.objects.get(name=fx.ROUTE),
-                                             self.conf(), core.mapped_macs(RouteConfig.objects.get(name=fx.ROUTE),
-                                                                           self.conf())))
+        cfg = RouteConfig.objects.get(name=fx.ROUTE)
+        self.assertEqual(cfg.placeholder_mac, "")
+        self.assertIsNone(core.route_problem(self.fake.route(), cfg, self.conf(), core.mapped_macs(cfg, self.conf())))
+        # The next toggle is a normal one: the route is ours.
+        self.assertEqual(self.toggle("master_bedroom", True)["result"], "confirmed")
 
     def test_remapping_the_tv_the_off_route_lists_moves_it_to_the_new_mac(self):
         self.off_listing_office()
         RouteTv.objects.filter(key="basement_master").delete()
         self.assertEqual(self.post(step="map", tv="office", mac=fx.BASEMENT).status_code, 302)
-        self.assertEqual((self.fake.route()["enabled"], self.fake.macs()), (False, [fx.BASEMENT]))
+        self.assertEqual(self.fake.macs(), [min(fx.MASTER, fx.BASEMENT)])
+        self.assertEqual(self.fake.route()["enabled"], False)
         self.assertEqual(RouteTv.objects.get(key="office").macs, [fx.BASEMENT])
 
-    def test_no_stand_in_left_is_refused_with_what_to_do(self):
+    def test_clearing_the_last_tv_the_route_lists_is_refused_with_what_to_do(self):
         self.off_listing_office()
-        RouteConfig.objects.filter(name=fx.ROUTE).update(placeholder_mac="")
-        self.assertContains(self.post(step="map", tv="office", mac=""), "Add any one device to it in UniFi",
+        RouteTv.objects.exclude(key="office").delete()
+        self.assertContains(self.post(step="map", tv="office", mac=""), "Pick another TV first",
                             status_code=400)
         self.assertEqual(RouteTv.objects.get(key="office").macs, [fx.OFFICE])
         self.assertEqual(self.fake.writes(), [])
+
+    def test_a_remap_read_back_that_drifted_is_unconfirmed_and_the_next_toggle_refuses(self):
+        # CR3-1: the list landed, but the route came back out another interface: nothing is committed, the
+        # status sequence moves on, and a toggle then refuses route_invalid with no write.
+        self.off_listing_office()
+        seq = RouteConfig.objects.get(name=fx.ROUTE).state_seq
+
+        def drift():
+            self.fake.route()["network_id"] = "wan2"
+        self.fake.after_put = drift
+        self.assertContains(self.post(step="map", tv="office", mac=""), "didn", status_code=400)
+        self.fake.after_put = None
+        cfg = RouteConfig.objects.get(name=fx.ROUTE)
+        self.assertEqual(RouteTv.objects.get(key="office").macs, [fx.OFFICE])
+        self.assertEqual(cfg.placeholder_mac, fx.SONOS)
+        self.assertGreater(cfg.state_seq, seq)
+        op = RouteOp.objects.filter(kind="map").latest("pk")
+        self.assertEqual((op.state, op.outcome), ("unconfirmed", "remap_unconfirmed"))
+        self.fake.puts.clear()
+        self.fake.calls.clear()
+        self.refused(self.set(self.mint("master_bedroom", True)), "route_invalid")
+        self.assertEqual(self.fake.writes(), [])
+
+    def test_a_lost_remap_read_back_is_unconfirmed_even_if_the_list_landed(self):
+        self.off_listing_office()
+        self.fake.after_put = lambda: self.fake.fail.__setitem__("traffic_routes", UnifiError("unifi_timeout"))
+        self.assertContains(self.post(step="map", tv="office", mac=""), "didn", status_code=400)
+        self.fake.after_put = None
+        self.assertEqual(self.fake.macs(), [min(fx.MASTER, fx.BASEMENT)])  # it did land
+        self.assertEqual(RouteTv.objects.get(key="office").macs, [fx.OFFICE])  # but nothing was committed
+        self.assertEqual(RouteConfig.objects.get(name=fx.ROUTE).placeholder_mac, fx.SONOS)
+        # The route now lists a TV that is still mapped; the next toggle re-reads it and works on it as is.
+        self.assertEqual(self.toggle("office", True)["result"], "confirmed")
 
     def test_a_read_back_that_differs_saves_nothing_and_writes_no_more(self):
         self.off_listing_office()
@@ -387,7 +455,7 @@ class StopTests(PageBase):
         self.assertContains(self.client.get(self.url), "Check again")
         self.post(step="recheck")
         cfg = RouteConfig.objects.get(name=fx.ROUTE)
-        self.assertEqual((cfg.stop_state, cfg.stop_op), ("unconfirmed", None))  # still on: not confirmed
+        self.assertEqual((cfg.stop_state, cfg.stop_op), ("unconfirmed", 999))  # still on: not confirmed
         self.assertEqual(self.fake.writes(), ["PUT route"])  # a check never writes
         self.fake.route()["enabled"] = False
         self.post(step="recheck")
@@ -402,3 +470,66 @@ class StopTests(PageBase):
         core.stop(fx.ROUTE, self.staff)
         cfg = RouteConfig.objects.get(name=fx.ROUTE)
         self.assertEqual((cfg.writes_enabled, cfg.stop_state), (False, "unconfirmed"))
+
+    # --- CR3-4: an obsolete stop, and fresh proof -----------------------------------------------------
+    def test_a_stop_overtaken_by_a_resume_sends_nothing(self):
+        # The stop's fence commits, then a resume runs before the stop gets the lock: under the lock the stop
+        # sees the fence is no longer its own and doesn't turn the route off behind the open fence.
+        self.toggle("office", True)
+        self.fake.calls.clear()
+        real_lock = core.site_lock
+
+        def resume_first(timeout=None):
+            if timeout == core.STOP_LOCK_TIMEOUT:
+                core.resume(fx.ROUTE, self.staff)
+            return real_lock(timeout)
+        with mock.patch.object(core, "site_lock", side_effect=resume_first):
+            resp = self.post(step="stop")
+        self.assertRedirects(resp, f"{self.url}?route={fx.ROUTE}&saved=stop_superseded",
+                             fetch_redirect_response=False)
+        self.assertEqual(self.fake.writes(), [])
+        self.assertEqual(self.fake.route()["enabled"], True)
+        cfg = RouteConfig.objects.get(name=fx.ROUTE)
+        self.assertEqual((cfg.writes_enabled, cfg.stop_state, cfg.stop_op), (True, "", None))
+        op = RouteOp.objects.filter(kind="stop").latest("pk")
+        self.assertEqual((op.state, op.outcome), ("refused", "superseded"))
+        self.assertContains(self.client.get(resp.url), "before the stop ran")
+        self.assertEqual(self.toggle("office", False)["result"], "confirmed")
+
+    def test_a_later_stop_owns_the_fence_so_an_earlier_one_does_nothing(self):
+        self.toggle("office", True)
+        real_lock = core.site_lock
+        seen = []
+
+        def later_stop_first(timeout=None):
+            if timeout == core.STOP_LOCK_TIMEOUT and not seen:
+                seen.append(1)
+                RouteConfig.objects.filter(name=fx.ROUTE).update(stop_op=F("stop_op") + 1000)
+            return real_lock(timeout)
+        with mock.patch.object(core, "site_lock", side_effect=later_stop_first):
+            self.assertEqual(core.stop(fx.ROUTE, self.staff), "superseded")
+        self.assertEqual(self.fake.writes(), ["PUT route"])  # only the toggle's
+
+    def test_the_page_reports_the_route_as_the_console_shows_it_not_as_stored(self):
+        # Stored "disabled", but the route is on again in UniFi (or can't be read): no "off" claim, a warning
+        # and Check again, whatever the stop recorded.
+        self.toggle("office", True)
+        RouteConfig.objects.filter(name=fx.ROUTE).update(writes_enabled=False, stop_state="disabled", stop_op=5)
+        page = self.client.get(f"{self.url}?route={fx.ROUTE}&saved=stop").content.decode()
+        self.assertIn("still on in UniFi", page)
+        self.assertNotIn("; the TV route is off", page)
+        self.assertIn("didn&#x27;t confirm the TV route is off", page)  # the banner is downgraded
+        self.assertNotIn("is off for Office", page)
+        self.assertIn("Check again", page)
+        self.fake.fail["traffic_routes"] = UnifiError("unifi_unreachable")
+        page = self.client.get(f"{self.url}?route={fx.ROUTE}&saved=stop").content.decode()
+        self.assertIn("UniFi hasn't confirmed the TV route is off", page)
+        self.assertNotIn("; the TV route is off", page)
+        self.assertIn("Check again", page)
+        # Off in UniFi now: the page says so, the banner stands, and Check again is still there.
+        self.fake.route()["enabled"] = False
+        page = self.client.get(f"{self.url}?route={fx.ROUTE}&saved=stop").content.decode()
+        self.assertIn("; the TV route is off", page)
+        self.assertIn("is off for Office, Master Bedroom and Basement Master", page)
+        self.assertIn("Living Room and Games Room still go via USA (network).", page)
+        self.assertIn("Check again", page)

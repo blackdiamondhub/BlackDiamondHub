@@ -4,8 +4,9 @@
 
 1. outside any transaction: the grant, the payload's shape, the current config version and the admin's
    action ticket for exactly ``{route, tv, on, cfg}`` by this install, token generation and visitor;
-2. one committed transaction: the ticket's expiry, its spend (``TicketUse``) and a ``RouteOp`` journal
-   row (``spent``), so a replay is refused and the attempt is on record before UniFi is called;
+2. one committed transaction, under the DB deadline: the ticket's expiry, the admin's live authority
+   (``principals.hold``: session, role, wall-screen lease), its spend (``TicketUse``) and a ``RouteOp``
+   journal row (``spent``), so a replay is refused and the attempt is on record before UniFi is called;
 3. :func:`netroutes.core.execute`: everything again under the site lock, then UniFi.
 """
 import re
@@ -13,7 +14,7 @@ import time
 from datetime import datetime
 from datetime import timezone as dt_tz
 
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, OperationalError, transaction
 from django.utils import timezone
 
 from . import core, siteconf
@@ -107,6 +108,7 @@ def status(install, grants, payload):
 def set_route(install, grants, payload):
     """Turn one TV on or off. Answers only ``{route, result, seq}``: the page reads the status again
     (ordered by ``seq``) instead of trusting a status taken after a write that may not have landed."""
+    from appliances.control import principals
     from appliances.control.consumer import _gen
     from broker import tickets
     from broker.models import TicketUse
@@ -133,9 +135,16 @@ def set_route(install, grants, payload):
         raise _err("bad_ticket", "the action ticket isn't valid for this change") from None
     bad = _err("bad_ticket", "the action ticket isn't valid for this change")
     try:
-        with transaction.atomic():
+        with transaction.atomic(), core.db_deadline(deadline - core.UNIFI_RESERVE):
             if timezone.now().timestamp() > claim.expires or TicketUse.objects.filter(pk=claim.tid_hash).exists():
                 raise bad
+            # Live authority before the ticket is spent: an admin who has since signed out, been demoted or
+            # lost the wall-screen lease can't burn it (or reach UniFi). The rows stay held until the spend
+            # commits; execute() checks again under the site lock.
+            try:
+                principals.hold(claim.sk, claim.uid, principals.ADMIN)
+            except principals.Gone:
+                raise _err("authority_changed", "the admin is no longer signed in here") from None
             # Two replays at once both pass the exists() check; the primary key lets one insert win and the
             # other fails here (IntegrityError), so it is refused the same way.
             TicketUse.objects.create(tid_hash=claim.tid_hash, app_id=install.app_id, kind="action",
@@ -145,6 +154,9 @@ def set_route(install, grants, payload):
                                         request_id=rid, cfg_version=args["cfg"], state="spent")
     except IntegrityError:
         raise bad from None
+    except OperationalError:
+        # A row wait (ticket, session, lease, user) ran past the DB deadline: nothing spent, nothing sent.
+        raise _err("busy", "busy") from None
     caller = core.Caller(install=install, generation=gen, sk=claim.sk, uid=claim.uid)
     try:
         done = core.execute(op.pk, caller, args, deadline=deadline)

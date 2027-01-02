@@ -290,6 +290,69 @@ class PausedTicketTests(Base):
         self.assertEqual(self.fake.route()["enabled"], False)
 
 
+class WallScreenLeaseTests(Base):
+    """CR3-2: an admin signed in on a wall screen by a lease. Losing the lease before the spend leaves the
+    ticket unspent (it is refused live, T1); losing it after the spend, before the locked checks, stops the
+    toggle (T2). Either way UniFi is never opened."""
+
+    def setUp(self):
+        super().setUp()
+        from datetime import timedelta
+
+        from django.utils import timezone
+        from wallscreens.core import SESSION_DEVICE
+        from wallscreens.models import ScreenLease, WallScreen
+
+        self.screen = WallScreen.objects.create(name="Wall screen", secret_hash="x" * 64)
+        c = Client()
+        c.force_login(self.admin)
+        s = c.session
+        s[SESSION_DEVICE] = self.screen.public_id
+        s.save()
+        self.sk = s.session_key
+        self.lease = ScreenLease.objects.create(screen=self.screen, session_key=self.sk, principal=self.admin,
+                                                actor=self.admin, reason=ScreenLease.MANUAL, since=timezone.now(),
+                                                expires=timezone.now() + timedelta(hours=1))
+        p = mock.patch("hub.alerts.send_to", return_value=True)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def sign_out(self):
+        from wallscreens import core as screens
+
+        self.assertTrue(screens.sign_out(self.screen, actor=self.admin))
+
+    def test_with_the_lease_the_toggle_works(self):
+        self.assertEqual(self.toggle("office", True)["result"], "confirmed")
+
+    def test_a_lease_lost_before_the_spend_leaves_the_ticket_unspent(self):
+        payload = self.mint("office", True)
+        self.sign_out()
+        self.refused(self.set(payload), "authority_changed", 409)
+        self.assertFalse(TicketUse.objects.exists())
+        self.assertFalse(RouteOp.objects.filter(kind="set").exists())
+        self.assertEqual(self.fake.opened, 0)
+
+    def test_an_expired_lease_is_refused_the_same_way(self):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        payload = self.mint("office", True)
+        type(self.lease).objects.filter(pk=self.lease.pk).update(expires=timezone.now() - timedelta(seconds=1))
+        self.refused(self.set(payload), "authority_changed", 409)
+        self.assertFalse(TicketUse.objects.exists())
+        self.assertEqual(self.fake.opened, 0)
+
+    def test_a_lease_lost_after_the_spend_stops_the_toggle(self):
+        payload = self.mint("office", True)
+        with mock.patch.object(core, "pause_point", self.sign_out):
+            self.refused(self.set(payload), "authority_changed", 409)
+        self.assertEqual((self.last_op().state, self.last_op().outcome), ("refused", "authority_changed"))
+        self.assertTrue(TicketUse.objects.exists())  # spent: a replay can't try again
+        self.assertEqual(self.fake.opened, 0)
+
+
 class StatusTests(Base):
     def test_status_names_tvs_and_states_but_no_macs_or_ids(self):
         self.toggle("office", True)

@@ -25,8 +25,8 @@ MESSAGES = {
     "key_removed": "Key removed. Nothing can change the route until a new one is saved.",
     "routes": "Routes saved.",
     "map": "TV saved.",
-    "stop": "Stopped. Every TV's \u201cInternet via USA\u201d is off, and no one can turn it on until you allow changes again.",
     "stop_unconfirmed": "Changes are stopped, but UniFi didn't confirm the TV route is off. Check again, or turn it off in UniFi.",
+    "stop_superseded": "Changes were allowed again before the stop ran, so it did nothing. Stop again if you meant to.",
     "resume": "Changes allowed again. Every TV is still as it was; turn them on in Controls\u00a0\u2192\u00a0TVs.",
 }
 
@@ -45,7 +45,9 @@ ERRORS = {
     "placeholder": "That device holds the TV route's place while it's off, so it can't be a TV. Pick the TV itself.",
     "not_a_tv": "UniFi doesn't list that device as a TV on this network. Pick one from the list.",
     "last_target": "The TV route would be left with no device. Add any one device to it in UniFi first, then save again.",
-    "remap_unconfirmed": "UniFi didn't confirm the TV route change, so the TV wasn't changed. Reload and save again.",
+    "last_mapping": "This is the only TV on the route, so it can't be cleared or changed here. Pick another TV first, then change this one.",
+    "repin_targets": "That route lists a device that isn't one of these TVs. In UniFi, list only TVs picked below on it (still off), then pick it.",
+    "remap_unconfirmed": "UniFi didn't confirm the TV route change, so the TV wasn't changed. Reload and check the route before saving again.",
     "route_invalid": "The TV route was changed in UniFi, so the hub won't touch it. Fix it in UniFi or pick another.",
     "bad_mac": "Pick a client from the list.",
     "not_a_toggle_tv": "That TV can't be picked here.",
@@ -127,16 +129,51 @@ def _pairs(fp):
     return [fp[i:i + 2].upper() for i in range(0, 64, 2)] if fp else []
 
 
+def _names(labels):
+    labels = list(labels)
+    return ", ".join(labels[:-1]) + " and " + labels[-1] if len(labels) > 1 else "".join(labels)
+
+
+def _stop_text(conf):
+    """What a stop changes, naming only the TVs the switch controls (the network TVs aren't touched)."""
+    toggles = _names(tv.label for tv in conf.tvs if tv.mode == "toggle") or "the TVs"
+    fixed = _names(tv.label for tv in conf.tvs if tv.mode == "network")
+    done = (f"Stopped. \u201cInternet via USA\u201d is off for {toggles}, and no one can turn it on until you "
+            "allow changes again.")
+    ask = (f"Turn \u201cInternet via USA\u201d off for {toggles} and stop all changes until you allow them again? "
+           "They go back to the local internet.")
+    if fixed:
+        done += f" {fixed} still go via USA (network)."
+        ask += f" {fixed} still go via USA (network); this doesn't change them."
+    return done, ask
+
+
+def _stop_proof(cfg, live):
+    """Whether the TV route is off, from the console now (never from what a stop recorded): ``off`` (gone,
+    disabled or never pinned), ``on`` or ``unknown`` (the console couldn't be read)."""
+    if not cfg or not cfg.route_id:
+        return "off"
+    if not live.get("routes"):
+        return "unknown"
+    route = live.get("route")
+    return "off" if route is None or route.get("enabled") is False else "on"
+
+
 def _page(request, conf, *, presented=None, error=None, status=200):
     cfg = RouteConfig.objects.filter(name=conf.name).first()
     live = _live(conf, cfg)
     saved = request.GET.get("saved", "")
+    stopped = bool(cfg and not cfg.writes_enabled)
+    proof = _stop_proof(cfg, live) if stopped else ""
+    if saved == "stop" and proof != "off":
+        saved = "stop_unconfirmed"  # the redirect said off; the console doesn't say so now
+    stop_done, stop_ask = _stop_text(conf)
     return _render(
         request, "netroutes/settings.html", "netroutes", conf=conf, cfg=cfg, live=live,
         tvs=_tvs(conf, cfg, live), key_set=core.key_saved(), vault_ok=vault.available(),
         presented=presented, presented_pairs=_pairs(normal_fingerprint(presented)), error=error,
-        saved=MESSAGES.get(saved, ""), saved_code=saved,
-        stopped=bool(cfg and not cfg.writes_enabled), status=status,
+        saved=stop_done if saved == "stop" else MESSAGES.get(saved, ""), saved_code=saved,
+        stopped=stopped, stop_proof=proof, stop_ask=stop_ask, status=status,
         pin_short=(":".join(cfg.cert_sha256[i:i + 2] for i in range(0, 64, 2)).upper() if cfg and cfg.cert_sha256
                    else ""),
         pin_pairs=_pairs(cfg.cert_sha256 if cfg else ""),
@@ -193,7 +230,10 @@ def settings_page(request):
             core.map_tv(conf.name, post.get("tv", ""), [mac] if mac else [], user)
             return _done(conf, "map")
         if action == "stop":
-            return _done(conf, "stop" if core.stop(conf.name, user) == "disabled" else "stop_unconfirmed")
+            outcome = core.stop(conf.name, user)
+            if outcome == "superseded":
+                return _done(conf, "stop_superseded")
+            return _done(conf, "stop" if outcome == "disabled" else "stop_unconfirmed")
         if action == "recheck":
             return _done(conf, "stop" if core.recheck_stop(conf.name, user) == "disabled" else "stop_unconfirmed")
         if action == "resume":

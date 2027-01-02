@@ -103,6 +103,7 @@ class FakeConsole:
         self.lock = threading.Lock()
         self.on_put = None  # called with the body before it is applied (tests block here)
         self.on_get = None
+        self.after_put = None  # called once the body is applied (before the answer)
 
     # --- what core.console() returns ---------------------------------------------------------------
     def __call__(self, *args, **kwargs):
@@ -148,6 +149,8 @@ class FakeConsole:
             return {}
         with self.lock:
             self._apply(body)
+        if self.after_put:
+            self.after_put()
         if apply_after is not None:
             raise apply_after  # applied, but the answer was lost
         return copy.deepcopy(body)

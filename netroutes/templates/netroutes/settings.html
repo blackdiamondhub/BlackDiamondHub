@@ -26,7 +26,7 @@
         <p>Admins turn &ldquo;Internet via USA&rdquo; on or off for each TV in Controls&nbsp;&rarr;&nbsp;TVs. Here you set which UniFi route the hub may change and which UniFi client each TV is. The hub changes only that route, and only to add or remove these TVs.</p>
     </div>
 </div>
-{% if saved %}<div class="hst-note {% if saved_code == 'stop_unconfirmed' %}warn{% else %}ok{% endif %}" role="status">{% if saved_code == 'stop_unconfirmed' %}<i class="fas fa-triangle-exclamation" aria-hidden="true"></i>{% else %}<i class="fas fa-check" aria-hidden="true"></i>{% endif %} {{ saved }}</div>{% endif %}
+{% if saved %}<div class="hst-note {% if saved_code == 'stop_unconfirmed' or saved_code == 'stop_superseded' %}warn{% else %}ok{% endif %}" role="status">{% if saved_code == 'stop_unconfirmed' or saved_code == 'stop_superseded' %}<i class="fas fa-triangle-exclamation" aria-hidden="true"></i>{% else %}<i class="fas fa-check" aria-hidden="true"></i>{% endif %} {{ saved }}</div>{% endif %}
 {% if error %}<div class="hst-note bad" role="alert">{{ error }}</div>{% endif %}
 {% if live.error %}<div class="hst-note bad" role="alert">{{ live.error }}</div>{% endif %}
 
@@ -34,20 +34,18 @@
     <h3>Now</h3>
     <div class="hst-row">
         <div class="lbl"><b>Changes from Controls</b>
-            <small>{% if stopped %}Stopped{% if cfg.stop_state == 'disabled' %}; the TV route is off{% else %}; UniFi hasn't confirmed the TV route is off. Check again, or turn it off in UniFi{% endif %}.{% else %}Allowed.{% endif %}</small></div>
+            <small>{% if stopped %}Stopped{% if stop_proof == 'off' %}; the TV route is off{% elif stop_proof == 'on' %}, but the TV route is still on in UniFi. Check again, or turn it off in UniFi{% else %}; UniFi hasn't confirmed the TV route is off. Check again, or turn it off in UniFi{% endif %}.{% else %}Allowed.{% endif %}</small></div>
         <div class="ctl">
             {% if stopped %}
-            {% if cfg.stop_state != 'disabled' %}
             <form method="post">{% csrf_token %}<input type="hidden" name="route" value="{{ conf.name }}">
                 <button type="submit" name="step" value="recheck" class="hst-btn ghost">Check again</button></form>
-            {% endif %}
             <form method="post">{% csrf_token %}<input type="hidden" name="route" value="{{ conf.name }}">
                 <button type="submit" name="step" value="resume" class="hst-btn"
                         data-bdh-confirm="Allow admins to turn TVs on and off again? Every TV stays as it is now." data-bdh-confirm-ok="Allow" data-bdh-confirm-danger="0">Allow changes again</button></form>
             {% else %}
             <form method="post">{% csrf_token %}<input type="hidden" name="route" value="{{ conf.name }}">
                 <button type="submit" name="step" value="stop" class="hst-btn ghost" id="nr-stop"
-                        data-bdh-confirm="Turn every TV's &ldquo;Internet via USA&rdquo; off and stop all changes until you allow them again? The TVs go back to the local internet." data-bdh-confirm-ok="Turn off and stop">Turn all TVs off and stop</button></form>
+                        data-bdh-confirm="{{ stop_ask }}" data-bdh-confirm-ok="Turn off and stop">Turn all TVs off and stop</button></form>
             {% endif %}
         </div>
     </div>

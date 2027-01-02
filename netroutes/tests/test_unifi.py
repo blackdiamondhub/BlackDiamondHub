@@ -89,7 +89,9 @@ class Server:
                     except (OSError, ssl.SSLError):
                         pass
                     self.received.append(data)
-                    if data:
+                    if data and callable(self.reply):
+                        self.reply(tls)
+                    elif data:
                         tls.sendall(self.reply)
             except (OSError, ssl.SSLError):
                 self.received.append(b"")
@@ -179,6 +181,46 @@ class ConsoleTests(SimpleTestCase):
             con.traffic_routes()
         self.assertLess(time.monotonic() - began, 2.5)  # not the 3 s connect + 8 s read defaults
 
+    def drip(self, tls):
+        # Headers at once, then the body one byte every 0.3 s: each read succeeds within any per-read
+        # timeout, so only a bound on the whole exchange stops it (CR3-3).
+        import time
+
+        tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n"
+                    b"Connection: close\r\n\r\n")
+        try:
+            for _ in range(100):
+                tls.sendall(b" ")
+                time.sleep(0.3)
+        except (OSError, ssl.SSLError):
+            pass
+
+    def test_a_slow_drip_reply_is_cut_at_the_deadline(self):
+        import time
+
+        self.server.close()
+        self.server = Server(reply=self.drip)
+        with self.console(deadline=time.monotonic() + 1.0, connect_timeout=3, read_timeout=8) as con:
+            began = time.monotonic()
+            with self.assertRaises(UnifiError) as got:
+                con.traffic_routes()
+            took = time.monotonic() - began
+        self.assertEqual(got.exception.code, "unifi_timeout")
+        self.assertLess(took, 1.6)
+
+    def test_a_slow_drip_after_a_write_may_have_landed(self):
+        import time
+
+        self.server.close()
+        self.server = Server(reply=self.drip)
+        with self.console(deadline=time.monotonic() + 1.0) as con:
+            began = time.monotonic()
+            with self.assertRaises(UnifiError) as got:
+                con.put_traffic_route({"_id": "abc", "enabled": False})
+            took = time.monotonic() - began
+        self.assertEqual(got.exception.code, "unifi_timeout")
+        self.assertTrue(got.exception.maybe_sent)  # the request went out: unconfirmed, never retried
+        self.assertLess(took, 1.6)
     def test_clients_come_from_stat_sta_with_the_tv_flag(self):
         import json
 
