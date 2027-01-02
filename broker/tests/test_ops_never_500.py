@@ -24,7 +24,7 @@ from .base import auth, make_install, manifest, reset_broker
 EVERY_GRANT = [
     "ha.read:*", "ha.call:light.turn_on@pick:light.*", "ha.call:light.turn_off", "alerts", "speakers",
     "media", "displays.read", "stays.read", "tools", "assistant.control", "notify.phone",
-    "appliances.report", "prefs.read", "events.subscribe:#", "events.publish:cams/#",
+    "appliances.report", "prefs.read", "events.subscribe:#", "events.publish:cams/#", "unifi.route:tvs",
 ]
 
 # A plausible request for each op, beyond the empty one every op gets.
@@ -57,6 +57,8 @@ MINIMAL = {
     "appliances.report": {"appliances": []},
     "lifecycle.hold": {"seconds": 60},
     "lifecycle.wake_at": {"at": "2030-01-01T00:00:00Z"},
+    "network_routes.status": {"route": "tvs"},
+    "network_routes.set": {"route": "tvs", "tv": "office", "on": True, "ticket": "x", "request_id": "r1"},
 }
 
 # The same keys with the wrong types: a typed refusal, never a crash.
@@ -65,6 +67,7 @@ JUNK = {
     "entity_id": 5, "entity_ids": "light.kitchen", "hours": "x", "domain": [], "service": {},
     "filename": 3, "path": [], "url": 4, "enabled": "yes", "appliances": {}, "seconds": "x", "at": 12,
     "instance": [], "target": "x", "service_data": [], "rev": "x", "cred_rev": 5, "respect_quiet_hours": "yes",
+    "route": 5, "tv": [], "on": "yes", "ticket": 3,
 }
 
 

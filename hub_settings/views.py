@@ -111,6 +111,12 @@ def _connections_marked():
     return marked
 
 
+def _netroutes_nav():
+    from netroutes.views import nav_entry
+
+    return nav_entry()
+
+
 def _lodge_sections():
     custom = [
         {"id": app_id, "label": label, "icon": icon, "url": _custom_url(app_id)}
@@ -127,7 +133,7 @@ def _lodge_sections():
         {"id": "speech", "label": "Speech", "icon": "fa-volume-up", "url": reverse("hub_settings_speech")},
         {"id": "phone", "label": "Phone notifications", "icon": "fa-mobile-screen-button",
          "url": reverse("hub_settings_phone")},
-    ] + ([
+    ] + _netroutes_nav() + ([
         {"id": "assistant", "label": "Voice assistant", "icon": "fa-microphone",
          "url": reverse("hub_settings_assistant")},
     ] if assistant_switch.installed() else []) + [

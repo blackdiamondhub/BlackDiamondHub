@@ -99,6 +99,7 @@ INSTALLED_APPS = [
     'egress',
     'appliance_history',
     'wallscreens',
+    'netroutes',
 ]
 
 # Hub apps. Each one describes itself in <app>/plugin.py; apps installed from

@@ -35,7 +35,7 @@ AUDITED = frozenset({
     "shares.missing", "shares.put_blob", "shares.publish", "shares.list", "shares.open",
     "tools.open", "tools.call", "tools.close", "assistant.set", "notify.phone",
     "appliances.signal", "appliances.command", "lifecycle.hold", "lifecycle.release", "lifecycle.wake_at",
-    "lifecycle.cancel_wake",
+    "lifecycle.cancel_wake", "network_routes.set",
 })
 
 # Ops whose audit entry records only the secret's name, never the payload.
@@ -45,7 +45,10 @@ SECRET_OPS = frozenset({"secrets.get", "secrets.get_record", "secrets.set", "sec
 class OpError(Exception):
     STATUS = {"forbidden": 403, "invalid": 400, "unknown_op": 404, "not_found": 404,
               "rate_limited": 429, "too_large": 413, "bad_ticket": 403, "not_admitted": 403, "bad_session": 400, "ha_error": 500,
-              "announce_error": 500, "unavailable": 503, "versioned": 409, "error": 500}
+              "announce_error": 500, "unavailable": 503, "versioned": 409, "error": 500,
+              # network_routes.set: refused before anything reached UniFi (a 5xx would read as "may be sent").
+              "authority_changed": 409, "config_changed": 409, "busy": 409, "route_invalid": 409,
+              "stopped": 409, "not_configured": 409, "unifi_error": 409}
 
     def __init__(self, code, message, reason=None, entity_name=None):
         super().__init__(message)
@@ -1421,6 +1424,20 @@ def _connector_op(name):
     return op
 
 
+def network_routes_status(install, grants, payload):
+    """A hub-managed network route's TVs and states (``netroutes``); grant ``unifi.route:<route>``."""
+    from netroutes import ops as nr
+
+    return nr.status(install, grants, payload)
+
+
+def network_routes_set(install, grants, payload):
+    """Turn one TV of a route on or off with an admin's action ticket (``netroutes.ops.set_route``)."""
+    from netroutes import ops as nr
+
+    return nr.set_route(install, grants, payload)
+
+
 OPS = {
     "settings.get": settings_get,
     "state.get": state_get,
@@ -1488,6 +1505,8 @@ OPS = {
     "lifecycle.wake_at": lifecycle_wake_at,
     "lifecycle.cancel_wake": lifecycle_cancel_wake,
     "status.refresh": status_refresh,
+    "network_routes.status": network_routes_status,
+    "network_routes.set": network_routes_set,
 }
 
 # Every op that reaches Home Assistant, and how (tests check this covers OPS).

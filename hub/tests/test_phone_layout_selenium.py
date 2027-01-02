@@ -475,6 +475,29 @@ class LayoutCheckerTest(SeleniumTestCase):
         # Scrolled, rows pass under the pinned top bar: scrolled away, not covered.
         self.assertEqual(check_scrolled(self.browser, ["#ok-btn"]), {})
 
+    def _sticky_side_nav(self, cover=""):
+        # The Settings nav at the wall size: sticky, and scrolling on its own once it's
+        # longer than the screen (a hub with one more section, #82).
+        self.browser.execute_script("""
+            document.body.innerHTML = `
+              <div style="display:grid;grid-template-columns:290px 1fr;gap:20px;padding:20px">
+                <nav id="side" style="position:sticky;top:20px;align-self:start;max-height:calc(100vh - 40px);overflow-y:auto">
+                  ${[...Array(30)].map((_, i) => `<a href="#" id="n${i}" style="display:flex;min-height:48px">Section ${i}</a>`).join('')}
+                  ${arguments[0]}
+                </nav>
+                <main><p>Text</p></main>
+              </div>`;
+            window.scrollTo(0, 0);""", cover)
+
+    def test_a_pinned_side_nav_that_scrolls_on_its_own_passes(self):
+        self._sticky_side_nav()
+        self.assertEqual(problems(check_layout(self.browser, ["#n0"]), ("hit",)), {})
+
+    def test_a_covered_link_below_a_pinned_navs_fold_still_fails(self):
+        self._sticky_side_nav('<div style="position:relative;height:0"><div style="position:absolute;left:0;right:0;'
+                              'top:-48px;height:48px;background:#000"></div></div>')
+        self.assertIn('"Section 29"', " ".join(check_layout(self.browser)["hit"]))
+
     def test_an_overlay_over_a_control_or_text(self):
         self.add('<div id="cover" style="position:fixed;left:0;top:120px;width:300px;height:30px;'
                  'background:#000;pointer-events:none"></div>')

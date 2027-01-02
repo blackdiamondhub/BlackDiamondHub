@@ -253,10 +253,12 @@ class T13GateTests(BlobTestCase):
 
         from broker.views import NAV_NAMES
 
-        self.assertEqual(NAV_NAMES, {"landing_page", "broker:shell", "broker:shell_path", "hub_settings_app"})
+        self.assertEqual(NAV_NAMES, {"landing_page", "broker:shell", "broker:shell_path", "hub_settings_app",
+                                     "netroutes_settings"})
         permitted = {("landing_page", ()): "/", ("broker:shell", ("cams",)): "/apps/cams/",
                      ("broker:shell_path", ("cams", "x/y")): "/apps/cams/x/y",
-                     ("hub_settings_app", ("cams",)): reverse("hub_settings_app", args=["cams"])}
+                     ("hub_settings_app", ("cams",)): reverse("hub_settings_app", args=["cams"]),
+                     ("netroutes_settings", ()): reverse("netroutes_settings")}
         for (name, args), location in permitted.items():
             with self.subTest(name):
                 resp = self.client.get("/apps/_nav/", {"name": name, "args": json.dumps(list(args))})
