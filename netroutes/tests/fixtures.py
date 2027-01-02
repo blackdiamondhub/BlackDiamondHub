@@ -26,7 +26,8 @@ GAMES = "20:15:de:b4:17:f5"
 SONOS = "80:4a:f2:8b:25:16"  # a harmless client: the placeholder Stefan picks when making the route
 
 SITE_TABLES = {ROUTE: {
-    "title": "TVs via USA", "console": "192.168.10.1",
+    "title": "TVs via USA", "console": "192.168.10.1", "tunnel": IFACE, "vlan_network": VLAN_NET,
+    "app": "device_control",
     "tvs": [{"key": "office", "label": "Office"},
             {"key": "master_bedroom", "label": "Master Bedroom"},
             {"key": "basement_master", "label": "Basement Master"},
@@ -51,17 +52,40 @@ VPN_CONNECTIONS = [
     {"network_id": "a9430ef8-56dd-4c2a-9831-b74e8bdbf7eb", "type": "ipsec-vpn", "status": "CONNECTED"},
 ]
 
+DEFAULT_NET = "f00a4d1e-d32f-4563-bf56-fd580ad9b95b"
+OUTLET = "80:64:7c:5a:b0:98"  # a PDU "TV Outlet" plug: on the TV's switch, but not a TV (dev_cat 53)
+
+
+def _c(name, mac, ip, wired, uplink, net=DEFAULT_NET, tv=True):
+    return {"name": name, "mac": mac, "ip": ip, "type": "WIRED" if wired else "WIRELESS", "uplink": uplink,
+            "network_id": net, "tv": tv}
+
+
+# What Console.clients() makes of the recorded stat/sta (STAT_STA below).
 CLIENTS = [
-    {"name": "Samsung Frame TV - Basement Master", "mac": BASEMENT, "ip": "192.168.10.175", "type": "WIRED",
-     "uplink": "Master Basement AP"},
-    {"name": "Office TV", "mac": OFFICE, "ip": "192.168.10.124", "type": "WIRED", "uplink": "Office TV Switch"},
-    {"name": "Master Bedroom TV", "mac": MASTER, "ip": "192.168.10.174", "type": "WIRED",
-     "uplink": "Master Bedroom TV Switch"},
-    {"name": "Living Room TV", "mac": LIVING, "ip": "192.168.11.138", "type": "WIRED",
-     "uplink": "Living Room TV Switch"},
-    {"name": "Games Room TV", "mac": GAMES, "ip": "192.168.11.131", "type": "WIRED", "uplink": "Games Room Switch"},
-    {"name": "Sonos Era 300 - Left", "mac": SONOS, "ip": "192.168.10.10", "type": "WIRELESS", "uplink": ""},
+    _c("Samsung Frame TV - Basement Master", BASEMENT, "192.168.10.175", True, "Master Basement AP"),
+    _c("Office TV", OFFICE, "192.168.10.124", True, "Office TV Switch"),
+    _c("Master Bedroom TV", MASTER, "192.168.10.174", True, "Master Bedroom TV Switch"),
+    _c("Living Room TV", LIVING, "192.168.11.138", True, "Living Room TV Switch", VLAN_NET),
+    _c("Games Room TV", GAMES, "192.168.11.131", True, "Games Room Switch", VLAN_NET),
+    _c("Sonos Era 300 - Left", SONOS, "192.168.10.10", False, "Dining Room AP", tv=False),
+    _c("Office TV Outlet", OUTLET, "192.168.10.120", False, "Office AP", tv=False),
 ]
+
+# GET /proxy/network/api/s/default/stat/sta, recorded at Sun Peaks (GET only, 2027-01-02), trimmed to the
+# fields Console.clients() reads, and two malformed rows. Row 1's MAC is upper-cased to test normalising.
+STAT_STA = {"meta": {"rc": "ok"}, "data": [
+    {"mac": "20:15:DE:B4:17:EE", "name": "Office TV", "hostname": "Samsung", "ip": "192.168.10.124",
+     "is_wired": True, "last_uplink_name": "Office TV Switch", "network_id": DEFAULT_NET, "dev_cat": 47},
+    {"mac": "4c:57:39:07:43:a7", "name": "Living Room TV", "hostname": "Samsung", "ip": "192.168.11.138",
+     "is_wired": True, "last_uplink_name": "Living Room TV Switch", "network_id": VLAN_NET, "dev_cat": 47},
+    {"mac": "80:4a:f2:8b:25:16", "name": "Sonos Era 300 - Left", "hostname": "SonosZP", "ip": "192.168.10.10",
+     "is_wired": False, "last_uplink_name": "Dining Room AP", "network_id": DEFAULT_NET, "dev_cat": 52},
+    {"mac": "80:64:7c:5a:b0:98", "name": "Office TV Outlet", "hostname": "lwip0", "ip": "192.168.10.120",
+     "is_wired": False, "last_uplink_name": "Office AP", "network_id": DEFAULT_NET, "dev_cat": 53},
+    {"mac": "not-a-mac", "name": "junk"},
+    "not a dict",
+]}
 
 
 class FakeConsole:
@@ -144,6 +168,7 @@ class FakeConsole:
     def clients(self):
         with self.lock:
             self.calls.append("GET clients")
+        self._maybe_fail("clients")
         return copy.deepcopy(self.clients_)
 
     # --- helpers ---------------------------------------------------------------------------------

@@ -22,6 +22,10 @@ class RouteConfig(models.Model):
     writes_enabled = models.BooleanField(default=True)
     # "", "stopping", "disabled" (read back), "unconfirmed" (the disable wasn't proven).
     stop_state = models.CharField(max_length=16, blank=True)
+    # The RouteOp of the stop in flight: only that stop may record its outcome.
+    stop_op = models.IntegerField(null=True, blank=True)
+    # The one non-TV client the disabled route keeps (UniFi refuses an empty target list); set at pin.
+    placeholder_mac = models.CharField(max_length=17, blank=True)
     updated_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
                                    related_name="+")
     updated_at = models.DateTimeField(auto_now=True)

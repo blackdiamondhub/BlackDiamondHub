@@ -9,10 +9,11 @@
 3. :func:`netroutes.core.execute`: everything again under the site lock, then UniFi.
 """
 import re
+import time
 from datetime import datetime
 from datetime import timezone as dt_tz
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from . import core, siteconf
@@ -51,6 +52,14 @@ def _grant(grants, perm):
         raise _err("forbidden", f"needs the {perm!r} permission")
 
 
+def _app(install, name):
+    """Only the app site.toml names for the route (``app``, default ``device_control``) may call it: another
+    install with the same grant is refused."""
+    conf = siteconf.get(name)
+    if conf is not None and install.app_id != conf.app:
+        raise _err("forbidden", "this route belongs to another app")
+
+
 def _cfg_version(name):
     return RouteConfig.objects.filter(name=name).values_list("cfg_version", flat=True).first() or 0
 
@@ -75,6 +84,8 @@ def check_action(install, args):
     if permission(name) not in install.grants:
         raise Refused("not_granted")
     conf = siteconf.get(name)
+    if conf is not None and install.app_id != conf.app:
+        raise Refused("not_granted")
     cfg = RouteConfig.objects.filter(name=name).first()
     tv = conf.tv(norm["tv"]) if conf else None
     if tv is None or tv.mode != "toggle" or cfg is None or not cfg.tvs.filter(key=tv.key).exists():
@@ -89,16 +100,21 @@ def check_action(install, args):
 def status(install, grants, payload):
     name, perm = _route(payload)
     _grant(grants, perm)
+    _app(install, name)
     return core.status(name)
 
 
 def set_route(install, grants, payload):
+    """Turn one TV on or off. Answers only ``{route, result, seq}``: the page reads the status again
+    (ordered by ``seq``) instead of trusting a status taken after a write that may not have landed."""
     from appliances.control.consumer import _gen
     from broker import tickets
     from broker.models import TicketUse
 
+    deadline = time.monotonic() + core.BUDGET
     name, perm = _route(payload)
     _grant(grants, perm)
+    _app(install, name)
     if set(payload) - SET_KEYS:
         raise _err("invalid", "only route, tv, on, ticket, vid and request_id")
     rid, ticket, vid = payload.get("request_id"), payload.get("ticket"), payload.get("vid")
@@ -115,25 +131,27 @@ def set_route(install, grants, payload):
                                       request_id=rid)
     except tickets.BadTicket:
         raise _err("bad_ticket", "the action ticket isn't valid for this change") from None
-    with transaction.atomic():
-        if timezone.now().timestamp() > claim.expires or TicketUse.objects.filter(pk=claim.tid_hash).exists():
-            raise _err("bad_ticket", "the action ticket isn't valid for this change")
-        TicketUse.objects.create(tid_hash=claim.tid_hash, app_id=install.app_id, kind="action",
-                                 expires=datetime.fromtimestamp(claim.expires + 5, tz=dt_tz.utc))
-        op = RouteOp.objects.create(route=name, kind="set", tv=args["tv"], on=args["on"], user_id=claim.uid,
-                                    app_id=install.app_id, install_pk=install.pk, generation=str(gen),
-                                    request_id=rid, cfg_version=args["cfg"], state="spent")
+    bad = _err("bad_ticket", "the action ticket isn't valid for this change")
+    try:
+        with transaction.atomic():
+            if timezone.now().timestamp() > claim.expires or TicketUse.objects.filter(pk=claim.tid_hash).exists():
+                raise bad
+            # Two replays at once both pass the exists() check; the primary key lets one insert win and the
+            # other fails here (IntegrityError), so it is refused the same way.
+            TicketUse.objects.create(tid_hash=claim.tid_hash, app_id=install.app_id, kind="action",
+                                     expires=datetime.fromtimestamp(claim.expires + 5, tz=dt_tz.utc))
+            op = RouteOp.objects.create(route=name, kind="set", tv=args["tv"], on=args["on"], user_id=claim.uid,
+                                        app_id=install.app_id, install_pk=install.pk, generation=str(gen),
+                                        request_id=rid, cfg_version=args["cfg"], state="spent")
+    except IntegrityError:
+        raise bad from None
     caller = core.Caller(install=install, generation=gen, sk=claim.sk, uid=claim.uid)
     try:
-        done = core.execute(op.pk, caller, args)
+        done = core.execute(op.pk, caller, args, deadline=deadline)
     except core.Refusal as exc:
         code = exc.code if exc.code in PASS_THROUGH else "unifi_error"
         raise _err(code, exc.code) from None
-    answer = core.status(name)
-    answer["result"] = done["result"]
-    if done.get("seq") is not None:
-        answer["seq"] = max(answer.get("seq") or 0, done["seq"])
-    return answer
+    return {"route": name, "result": done["result"], "seq": done.get("seq")}
 
 
 def register():

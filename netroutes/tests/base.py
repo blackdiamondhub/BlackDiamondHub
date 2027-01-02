@@ -22,7 +22,7 @@ PERM = "unifi.route:" + fx.ROUTE
 def configure(routes_pinned=True, tvs=True):
     cfg = RouteConfig.objects.create(name=fx.ROUTE, cert_sha256=fx.PIN)
     if routes_pinned:
-        cfg.route_id, cfg.iface_id = fx.TV_ID, fx.IFACE
+        cfg.route_id, cfg.iface_id, cfg.placeholder_mac = fx.TV_ID, fx.IFACE, fx.SONOS
         cfg.vlan_route_id, cfg.vlan_network_id = fx.VLAN_ID, fx.VLAN_NET
         cfg.save()
     if tvs:

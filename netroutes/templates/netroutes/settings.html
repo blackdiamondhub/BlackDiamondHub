@@ -11,6 +11,7 @@
     .nr-tv select.hst-in { width: 360px; max-width: 100%; }
     .nr-routes select.hst-in { width: 320px; max-width: 100%; }
     .hst-row .ctl .hst-btn { height: 48px; min-width: 48px; padding: 0 16px; font-size: 14px; }
+    .hst-card > .hst-note.nr-info { margin: 16px 22px 18px; display: flex; gap: 10px; align-items: baseline; font-size: 13.5px; }
     @media (max-width: 600px) {
         .nr-tv select.hst-in, .nr-routes select.hst-in, .hst-in.txt { width: 100%; }
         .hst-row .ctl { width: 100%; }
@@ -21,11 +22,11 @@
 {% else %}
 <div class="hst-head">
     <div>
-        <h2>{{ conf.title }}</h2>
-        <p>Admins turn each TV's internet through Mercer Island on or off in Controls. Here you set which UniFi route the hub may change and which UniFi client each TV is. The hub changes only that route, and only to add or remove these TVs.</p>
+        <h2>Network routes</h2>
+        <p>Admins turn &ldquo;Internet via USA&rdquo; on or off for each TV in Controls&nbsp;&rarr;&nbsp;TVs. Here you set which UniFi route the hub may change and which UniFi client each TV is. The hub changes only that route, and only to add or remove these TVs.</p>
     </div>
 </div>
-{% if saved %}<div class="hst-note {% if saved_code == 'stop_unconfirmed' %}bad{% else %}ok{% endif %}" role="status">{% if saved_code != 'stop_unconfirmed' %}<i class="fas fa-check" aria-hidden="true"></i> {% endif %}{{ saved }}</div>{% endif %}
+{% if saved %}<div class="hst-note {% if saved_code == 'stop_unconfirmed' %}warn{% else %}ok{% endif %}" role="status">{% if saved_code == 'stop_unconfirmed' %}<i class="fas fa-triangle-exclamation" aria-hidden="true"></i>{% else %}<i class="fas fa-check" aria-hidden="true"></i>{% endif %} {{ saved }}</div>{% endif %}
 {% if error %}<div class="hst-note bad" role="alert">{{ error }}</div>{% endif %}
 {% if live.error %}<div class="hst-note bad" role="alert">{{ live.error }}</div>{% endif %}
 
@@ -33,7 +34,7 @@
     <h3>Now</h3>
     <div class="hst-row">
         <div class="lbl"><b>Changes from Controls</b>
-            <small>{% if stopped %}Stopped{% if cfg.stop_state == 'disabled' %}; the TV route is off{% elif cfg.stop_state == 'unconfirmed' %}; UniFi hasn't confirmed the TV route is off{% endif %}.{% else %}Allowed.{% endif %}</small></div>
+            <small>{% if stopped %}Stopped{% if cfg.stop_state == 'disabled' %}; the TV route is off{% else %}; UniFi hasn't confirmed the TV route is off. Check again, or turn it off in UniFi{% endif %}.{% else %}Allowed.{% endif %}</small></div>
         <div class="ctl">
             {% if stopped %}
             {% if cfg.stop_state != 'disabled' %}
@@ -46,7 +47,7 @@
             {% else %}
             <form method="post">{% csrf_token %}<input type="hidden" name="route" value="{{ conf.name }}">
                 <button type="submit" name="step" value="stop" class="hst-btn ghost" id="nr-stop"
-                        data-bdh-confirm="Turn the TV route off and stop every change to it until you allow changes again? The TVs go back to the local internet." data-bdh-confirm-ok="Stop">Stop and turn off</button></form>
+                        data-bdh-confirm="Turn every TV's &ldquo;Internet via USA&rdquo; off and stop all changes until you allow them again? The TVs go back to the local internet." data-bdh-confirm-ok="Turn off and stop">Turn all TVs off and stop</button></form>
             {% endif %}
         </div>
     </div>
@@ -59,7 +60,7 @@
     {% if cfg.route_id %}
     <div class="hst-row">
         <div class="lbl"><b>TV route</b>
-            <small>{% if live.problem %}Changed in UniFi, so the hub won't touch it: {% if live.problem == 'missing' %}it's gone{% elif live.problem == 'foreign' %}it lists a device that isn't one of these TVs{% elif live.problem == 'interface' %}it goes out another interface{% else %}it isn't a plain device route any more{% endif %}. Fix it in UniFi or pick another.{% elif live.route.enabled %}On.{% else %}Off (no TV on it).{% endif %}</small></div>
+            <small>{% if live.problem %}Changed in UniFi, so the hub won't touch it: {% if live.problem == 'missing' %}it's gone{% elif live.problem == 'foreign' %}it lists a device that isn't one of these TVs{% elif live.problem == 'interface' %}it goes out another interface{% elif live.problem == 'targets' %}it lists something other than devices{% else %}it isn't a plain device route any more (lists, next hop or kill switch){% endif %}. Fix it in UniFi or pick another.{% elif live.route.enabled %}On.{% else %}Off (no TV on it).{% endif %}</small></div>
         <div class="ctl"><span class="nr-state"><span class="nr-dot {% if live.problem %}bad{% elif live.route.enabled %}ok{% endif %}" aria-hidden="true"></span>{% if live.problem %}Needs attention{% elif live.route.enabled %}On{% else %}Off{% endif %}</span></div>
     </div>
     {% endif %}
@@ -75,7 +76,7 @@
     <div class="hst-row">
         <div class="lbl"><b>Certificate</b>
             <small>{% if presented %}The console presents this certificate now. Trust it only if it matches the one in UniFi ({% navpath "Settings" "Control Plane" "Console" %}).{% elif pin_short %}Trusted. The key is sent only after the console shows this certificate.{% else %}Not trusted yet. The key is never sent until you trust the console's certificate.{% endif %}</small>
-            {% if presented %}<small class="nr-mono" id="nr-presented">{{ presented }}</small>{% elif pin_short %}<small class="nr-mono" id="nr-pin">{{ pin_short }}</small>{% endif %}</div>
+            {% if presented %}<small class="nr-mono" id="nr-presented">{% for p in presented_pairs %}{{ p }}{% if not forloop.last %}:<wbr>{% endif %}{% endfor %}</small>{% elif pin_short %}<small class="nr-mono" id="nr-pin">{% for p in pin_pairs %}{{ p }}{% if not forloop.last %}:<wbr>{% endif %}{% endfor %}</small>{% endif %}</div>
         <div class="ctl">
             <form method="post">{% csrf_token %}<input type="hidden" name="route" value="{{ conf.name }}">
                 {% if presented %}
@@ -93,7 +94,7 @@
             <small>A UniFi Network API key. Never shown again once saved.</small></label>
         <div class="ctl">
             <span class="hst-secret">{% if key_set %}<i class="fas fa-lock" aria-hidden="true"></i> &bull;&bull;&bull;&bull; saved{% else %}not set{% endif %}</span>
-            {% if key_set %}<button type="submit" name="step" value="clear_key" class="hst-reset" formnovalidate
+            {% if key_set %}<button type="submit" name="step" value="clear_key" class="hst-btn ghost" formnovalidate
                     data-bdh-confirm="Remove the key? Nothing can change the route until a new one is saved." data-bdh-confirm-ok="Remove">Remove</button>{% endif %}
             {% if vault_ok %}
             <input type="password" class="hst-in txt" id="nr-key" name="key" value="" maxlength="200" autocomplete="new-password"
@@ -110,10 +111,10 @@
     <form method="post">{% csrf_token %}<input type="hidden" name="route" value="{{ conf.name }}">
     <div class="hst-row">
         <label class="lbl" for="nr-route"><b>TV route</b>
-            <small>A UniFi traffic route to Internet, out the WireGuard client, for listed devices. Make it in UniFi, off, with any one device; the hub turns it on when a TV is switched on.</small></label>
+            <small>A UniFi traffic route that sends listed devices' internet through the tunnel. Create it in UniFi, turned off, with any one device on it. The hub turns it on when a TV is switched on.</small></label>
         <div class="ctl"><select class="hst-in" id="nr-route" name="route_id">
             <option value="">Pick a route</option>
-            {% for r in live.routes %}{% if r.wg %}<option value="{{ r.id }}"{% if r.id == cfg.route_id %} selected{% endif %}>{{ r.name }} · {{ r.kinds }} {{ r.count }} · {% if r.enabled %}on{% else %}off{% endif %}</option>{% endif %}{% endfor %}
+            {% for r in live.routes %}{% if r.wg %}<option value="{{ r.id }}"{% if r.id == cfg.route_id %} selected{% endif %}>{{ r.name }} · {{ r.what }} · {% if r.enabled %}on{% else %}off{% endif %}</option>{% endif %}{% endfor %}
         </select></div>
     </div>
     <div class="hst-row">
@@ -134,18 +135,18 @@
     {% for tv in tvs %}
     {% if tv.mode == 'network' %}
     <div class="hst-row" data-tv="{{ tv.key }}">
-        <div class="lbl"><b>{{ tv.label }}</b><small>Always via USA (network): it's on the "VPN to Mercer Island" network{% if tv.state != 'on' %}, but that network's route isn't confirmed on{% endif %}.</small></div>
+        <div class="lbl"><b>{{ tv.label }}</b><small>On the &ldquo;VPN to Mercer Island&rdquo; network.</small></div>
         <div class="ctl"><span class="nr-state"><span class="nr-dot {% if tv.state == 'on' %}ok{% endif %}" aria-hidden="true"></span>{% if tv.state == 'on' %}Via USA (network){% else %}Unknown{% endif %}</span></div>
     </div>
     {% else %}
     <form method="post" class="hst-row" data-tv="{{ tv.key }}">{% csrf_token %}<input type="hidden" name="route" value="{{ conf.name }}"><input type="hidden" name="tv" value="{{ tv.key }}">
         <label class="lbl" for="nr-tv-{{ tv.key }}"><b>{{ tv.label }}</b>
-            <small>{% if tv.picked %}{% for c in tv.picked %}{% if c.offline %}<span class="nr-mono">{{ c.mac }}</span> · not connected now{% else %}{{ c.name|default:"(no name)" }} · {{ c.ip }} · {% if c.type == 'WIRELESS' %}Wi-Fi{% else %}Wired{% endif %}{% if c.uplink %} via {{ c.uplink }}{% endif %}{% endif %}{% endfor %}{% if tv.state == 'on' %} · on the route now{% endif %}{% else %}No client picked, so it can't be turned on.{% endif %}</small></label>
+            <small>{% if tv.picked %}{% for c in tv.picked %}{% if c.offline %}<span class="nr-mono">{{ c.mac }}</span> · not connected now{% else %}{{ c.name|default:"(no name)" }} · <span class="nr-mono">{{ c.mac }}</span> · {{ c.ip }} · {% if c.type == 'WIRELESS' %}Wi-Fi{% else %}Wired{% endif %}{% if c.uplink %} via {{ c.uplink }}{% endif %}{% endif %}{% endfor %}{% if tv.state == 'on' %} · on the route now{% endif %}{% else %}No client picked, so it can't be turned on.{% endif %}</small></label>
         <div class="ctl">
             {% if live.clients %}
             <select class="hst-in" id="nr-tv-{{ tv.key }}" name="mac">
                 <option value="">None</option>
-                {% for c in live.clients %}<option value="{{ c.mac }}"{% if c.mac in tv.macs %} selected{% endif %}>{{ c.name|default:"(no name)" }} · {{ c.mac }} · {{ c.ip|default:"no IP" }} · {% if c.type == 'WIRELESS' %}Wi-Fi{% else %}Wired{% endif %}</option>{% endfor %}
+                {% for c in live.tv_clients %}<option value="{{ c.mac }}"{% if c.mac in tv.macs %} selected{% endif %}>{{ c.name|default:"(no name)" }} · {{ c.mac }}</option>{% endfor %}
                 {% for c in tv.picked %}{% if c.offline %}<option value="{{ c.mac }}" selected>{{ c.mac }} · not connected now</option>{% endif %}{% endfor %}
             </select>
             <button type="submit" name="step" value="map" class="hst-btn ghost">Save</button>
@@ -154,7 +155,7 @@
     </form>
     {% endif %}
     {% endfor %}
-    <p class="nr-note">A TV is matched by its network address (MAC), so moving it to another port keeps it on the route. Turning a TV on or off doesn't change its IP address. Streaming apps may need a restart to notice.</p>
+    <div class="hst-note info nr-info"><i class="fas fa-circle-info" aria-hidden="true"></i><span>Only devices UniFi recognises as TVs are listed. A TV is matched by its network address (MAC), so moving it to another port keeps it on the route. Turning a TV on or off doesn't change its IP address. Streaming apps may need a restart to notice.</span></div>
 </section>
 {% endif %}
 {% endblock %}

@@ -32,14 +32,14 @@ class SettingsPageUiTest(Setup, SeleniumTestCase):
         self.browser.execute_cdp_cmd("Emulation.setDeviceMetricsOverride", {
             "width": width, "height": height, "deviceScaleFactor": 1, "mobile": mobile})
 
-    def open(self, size):
+    def open(self, size, tag=""):
         self.size(size)
         self.browser.get(self.live_server_url + reverse("netroutes_settings"))
         wait_for_paint(self.browser)
         shots = os.environ.get("NR_SHOTS")
         if shots:
             os.makedirs(shots, exist_ok=True)
-            name = "netroutes_%dx%d" % size[:2]
+            name = "netroutes%s_%dx%d" % ((tag,) + size[:2])
             self.browser.save_screenshot(os.path.join(shots, name + "_top.png"))
             self.browser.execute_script(
                 "document.getElementById('nr-tv-office').closest('section, .hst-card, form')"
@@ -56,10 +56,16 @@ class SettingsPageUiTest(Setup, SeleniumTestCase):
                 office = b.find_element(By.ID, "nr-tv-office")
                 texts = [o.text for o in office.find_elements(By.TAG_NAME, "option")]
                 self.assertIn("None", texts)
-                self.assertTrue(any(fx.OFFICE in t and "Wired" in t for t in texts), texts)
+                # UX 7: the picker shows name + MAC; the full MAC (and IP, wired/Wi-Fi) sits below the label.
+                self.assertIn("Office TV · " + fx.OFFICE, texts)
                 self.assertEqual(office.get_attribute("value"), fx.OFFICE)
-                self.assertIn("Via USA (network)",
-                              b.find_element(By.CSS_SELECTOR, '[data-tv="living_room"]').text)
+                label = b.find_element(By.CSS_SELECTOR, '[data-tv="office"] .lbl small').text
+                self.assertIn(fx.OFFICE, label)
+                self.assertIn("Wired", label)
+                living = b.find_element(By.CSS_SELECTOR, '[data-tv="living_room"]').text
+                self.assertIn("Via USA (network)", living)
+                self.assertNotIn("Always", living)
+                self.assertEqual(b.find_element(By.CSS_SELECTOR, ".hst-head h2").text, "Network routes")
                 for el in b.find_elements(By.CSS_SELECTOR, ".hst-main select, .hst-main button.hst-btn"):
                     if not el.is_displayed():
                         continue
@@ -68,3 +74,16 @@ class SettingsPageUiTest(Setup, SeleniumTestCase):
                     self.assertGreaterEqual(rect[2], 44, el.get_attribute("outerHTML")[:120])
                     self.assertGreaterEqual(rect[0], 0)
                     self.assertLessEqual(rect[1], size[0])
+
+    def test_the_stopped_state_fits(self):
+        from netroutes.models import RouteConfig
+
+        RouteConfig.objects.filter(name=fx.ROUTE).update(writes_enabled=False, stop_state="disabled")
+        for size in (WALL, PHONE):
+            with self.subTest(width=size[0]):
+                self.open(size, "_stopped")
+                b = self.browser
+                self.assertLessEqual(b.execute_script("return document.documentElement.scrollWidth"), size[0])
+                text = b.find_element(By.TAG_NAME, "body").text
+                self.assertIn("Allow changes again", text)
+                self.assertNotIn("Turn all TVs off and stop", text)

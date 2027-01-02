@@ -26,6 +26,9 @@ type = "home_assistant"
 [network_routes.tvs_via_usa]
 title = "TVs via USA"
 console = "192.168.10.1"
+tunnel = "891e5dcc-5046-4b9f-b942-b3ea4654a81f"        # WireGuard client "BDL to MI"
+vlan_network = "a81e3a52-1608-416c-971e-a3a15d43ee68"  # "VPN to Mercer Island Network"
+app = "device_control"
 tvs = [
     { key = "office", label = "Office" },
     { key = "master_bedroom", label = "Master Bedroom" },

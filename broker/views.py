@@ -36,7 +36,10 @@ RAW_CACHE_SECONDS = 7 * 24 * 3600
 # saver's live cam). Stripped before the request reaches the app.
 RAW_WAKE = "_bdh_wake"
 # The hub pages an app may send the visitor to by name (see embed-host.js NAV_NAMES).
-NAV_NAMES = frozenset({"landing_page", "broker:shell", "broker:shell_path", "hub_settings_app"})
+NAV_NAMES = frozenset({"landing_page", "broker:shell", "broker:shell_path", "hub_settings_app",
+                       # Admin-only Settings -> Network routes (device_control's "route changed" banner links
+                       # here, #82). The page itself refuses anyone who isn't staff.
+                       "netroutes_settings"})
 
 
 # --- RPC -------------------------------------------------------------------------

@@ -21,7 +21,8 @@
     // Where an app may send the hub: home, app pages and its own settings page,
     // nothing else (no admin, other settings, logout...). Keep in step with
     // broker.views.NAV_NAMES.
-    var NAV_NAMES = {landing_page: 0, 'broker:shell': 1, 'broker:shell_path': 2, hub_settings_app: 3};
+    var NAV_NAMES = {landing_page: 0, 'broker:shell': 1, 'broker:shell_path': 2, hub_settings_app: 3,
+        netroutes_settings: 4};
     // Names an app may only open for itself (args must be exactly [its id]).
     var OWN_ONLY = {hub_settings_app: 1};
     var ALERT_CMDS = {hold: 1, release: 1, hangup: 1};

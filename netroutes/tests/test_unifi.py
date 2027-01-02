@@ -139,15 +139,64 @@ class ConsoleTests(SimpleTestCase):
                 self.assertEqual(con.traffic_routes(), [])
 
     def test_a_redirect_is_not_followed(self):
+        # The redirect names a second listener that would accept the connection: it must get nothing at all.
+        target = Server()
+        self.addCleanup(target.close)
         self.server.close()
-        self.server = Server(reply=b"HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:1/steal\r\n"
-                                  b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+        self.server = Server(reply=b"HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:%d/steal\r\n"
+                                  b"Content-Length: 0\r\nConnection: close\r\n\r\n" % target.port)
         with self.console() as con:
             with self.assertRaises(UnifiError) as got:
                 con.put_traffic_route({"_id": "abc", "enabled": False})
         self.server.close()
+        target.close()
         self.assertEqual(got.exception.code, "unifi_http_302")
         self.assertEqual(len(self.server.received), 1)
+        self.assertEqual((target.handshakes, target.received), (0, []))  # zero bytes, not even a handshake
+
+    def test_no_time_left_sends_nothing(self):
+        import time
+
+        with self.console(deadline=time.monotonic() + 0.1) as con:
+            with self.assertRaises(UnifiError) as got:
+                con.put_traffic_route({"_id": "abc", "enabled": False})
+        self.server.close()
+        self.assertEqual(got.exception.code, "unifi_timeout")
+        self.assertFalse(got.exception.maybe_sent)  # not started, so the toggle is refused, not "unconfirmed"
+        self.assertEqual((self.server.handshakes, self.server.received), (0, []))
+
+    def test_the_deadline_cuts_each_requests_wait(self):
+        import time
+
+        self.server.close()
+        quiet = socket.socket()
+        quiet.bind(("127.0.0.1", 0))
+        quiet.listen(1)
+        self.addCleanup(quiet.close)
+        con = Console("127.0.0.1", "00" * 32, KEY, port=quiet.getsockname()[1], deadline=time.monotonic() + 1.0)
+        began = time.monotonic()
+        with self.assertRaises(UnifiError):
+            con.traffic_routes()
+        self.assertLess(time.monotonic() - began, 2.5)  # not the 3 s connect + 8 s read defaults
+
+    def test_clients_come_from_stat_sta_with_the_tv_flag(self):
+        import json
+
+        from .fixtures import DEFAULT_NET, OFFICE, OUTLET, STAT_STA, VLAN_NET
+
+        self.server.close()
+        body = json.dumps(STAT_STA).encode()
+        self.server = Server(reply=b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n"
+                                   b"Connection: close\r\n\r\n%s" % (len(body), body))
+        with self.console() as con:
+            got = con.clients()
+        self.server.close()
+        self.assertIn(b"GET /proxy/network/api/s/default/stat/sta ", self.server.received[0])
+        self.assertEqual([c["mac"] for c in got], [OFFICE, "4c:57:39:07:43:a7", "80:4a:f2:8b:25:16", OUTLET])
+        self.assertEqual(got[0], {"name": "Office TV", "mac": OFFICE, "ip": "192.168.10.124", "type": "WIRED",
+                                  "uplink": "Office TV Switch", "network_id": DEFAULT_NET, "tv": True})
+        self.assertEqual([c["tv"] for c in got], [True, True, False, False])
+        self.assertEqual((got[1]["network_id"], got[3]["type"]), (VLAN_NET, "WIRELESS"))
 
     def test_errors_carry_a_code_not_the_body(self):
         self.server.close()

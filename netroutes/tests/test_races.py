@@ -1,6 +1,7 @@
 """Serialisation under the one site lock (code-review checks 1 and 5), with real Postgres transactions
 in threads. Who may act is tested in test_ops; here ``_authority`` is a no-op so the races are the
 subject."""
+import json
 import threading
 import time
 from unittest import mock
@@ -30,7 +31,7 @@ class RaceTests(Setup, TransactionTestCase):
     def setUp(self):
         super().setUp()
         self.set_up_route()
-        patcher = mock.patch.object(core, "_authority", lambda caller, perm: None)
+        patcher = mock.patch.object(core, "_authority", lambda caller, perm, conf: None)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -117,3 +118,148 @@ class RaceTests(Setup, TransactionTestCase):
         self.assertEqual(len(self.fake.puts), puts)
         self.assertEqual([p["enabled"] for p in self.fake.puts], [True, False])
         self.assertEqual({p["_id"] for p in self.fake.puts}, {fx.TV_ID})
+
+
+    # --- Settings saves in both lock orders (code-review check 3) ---------------------------------------
+    def test_a_remap_waiting_behind_a_toggle_sees_the_tv_on(self):
+        in_put, go_on = threading.Event(), threading.Event()
+        self.fake.on_put = lambda body: (in_put.set(), go_on.wait(WAIT))
+        out = {}
+        toggle = threading.Thread(target=run, args=(self.start("office", True), out, "toggle"))
+        toggle.start()
+        self.assertTrue(in_put.wait(WAIT))
+        from netroutes.models import RouteTv
+
+        RouteTv.objects.filter(key="basement_master").delete()
+        remap = threading.Thread(target=run, args=(lambda: core.map_tv(fx.ROUTE, "office", [fx.BASEMENT], None),
+                                                   out, "remap"))
+        with mock.patch.object(core, "LOCK_TIMEOUT", "10s"):
+            remap.start()
+            time.sleep(0.3)
+            self.fake.on_put = None
+            go_on.set()
+            toggle.join(WAIT)
+            remap.join(WAIT)
+        self.assertEqual(out["toggle"]["result"], "confirmed")
+        self.assertIsInstance(out["remap"], core.Refusal)
+        self.assertEqual(out["remap"].code, "tv_is_on")
+        self.assertEqual(RouteTv.objects.get(key="office").macs, [fx.OFFICE])
+
+    def test_a_toggle_waiting_behind_a_remap_is_refused_with_no_write(self):
+        in_clients, go_on = threading.Event(), threading.Event()
+        real = self.fake.clients
+
+        def slow_clients():
+            in_clients.set()
+            go_on.wait(WAIT)
+            return real()
+        self.fake.clients = slow_clients
+        from netroutes.models import RouteTv
+
+        RouteTv.objects.filter(key="basement_master").delete()
+        queued = self.start("office", True)  # its ticket was for the config before the remap
+        out = {}
+        remap = threading.Thread(target=run, args=(lambda: core.map_tv(fx.ROUTE, "office", [fx.BASEMENT], None),
+                                                   out, "remap"))
+        remap.start()
+        self.assertTrue(in_clients.wait(WAIT))
+        toggle = threading.Thread(target=run, args=(queued, out, "toggle"))
+        with mock.patch.object(core, "LOCK_TIMEOUT", "10s"):
+            toggle.start()
+            time.sleep(0.3)
+            go_on.set()
+            remap.join(WAIT)
+            toggle.join(WAIT)
+        self.assertIsNone(out["remap"])
+        self.assertIsInstance(out["toggle"], core.Refusal)
+        self.assertEqual(out["toggle"].code, "config_changed")
+        self.assertEqual(self.fake.writes(), [])
+
+    # --- the key under the lock (code-review check 4) ----------------------------------------------------
+    def test_a_key_change_while_the_lock_is_held_is_busy_and_changes_nothing(self):
+        from hub_settings import vault
+
+        held, release = threading.Event(), threading.Event()
+
+        def holder():
+            from django.db import transaction
+
+            with transaction.atomic(), core.site_lock():
+                held.set()
+                release.wait(WAIT)
+        out = {}
+        t = threading.Thread(target=run, args=(holder, out, "holder"))
+        t.start()
+        held.wait(WAIT)
+        before = self.cfg_version()
+        try:
+            with mock.patch.object(core, "LOCK_TIMEOUT", "300ms"):
+                for change in (lambda: core.set_key("uk-NEW-key", None), lambda: core.clear_key(None)):
+                    with self.subTest(), self.assertRaises(core.Refusal) as got:
+                        change()
+                    self.assertEqual(got.exception.code, "busy")
+        finally:
+            release.set()
+            t.join(WAIT)
+        self.assertEqual(vault.get_secret(core.VAULT_OWNER, core.KEY_NAME), fx.KEY)
+        self.assertEqual(self.cfg_version(), before)
+
+
+class ReplayTests(Setup, TransactionTestCase):
+    """The spend is a real committed row, seen by other connections, and two replays at once end as one
+    change and one clean ``bad_ticket`` (never a 500)."""
+
+    def setUp(self):
+        super().setUp()
+        self.set_up_route()
+
+    def test_two_copies_of_one_ticket_at_once(self):
+        from django.test import Client
+
+        from broker.models import TicketUse
+        from netroutes import ops
+
+        from .base import auth
+
+        payload = self.mint("office", True)
+        both_checked = threading.Barrier(2, timeout=WAIT)
+        real_create = TicketUse.objects.create
+
+        def create_after_both_checked(**kw):
+            both_checked.wait()  # both have passed the exists() check; now both insert
+            return real_create(**kw)
+        self.app.refresh_from_db()
+        header = auth(self.app)
+
+        def post():
+            resp = Client().post(f"/_broker/rpc/{ops.OP_SET}", json.dumps(payload), content_type="application/json",
+                                 SERVER_PORT="8099", HTTP_AUTHORIZATION=header)
+            body = resp.json()
+            return ("ok", body["result"]["result"]) if resp.status_code == 200 else ("err", body["error"]["code"])
+        out = {}
+        with mock.patch.object(TicketUse.objects, "create", create_after_both_checked):
+            threads = [threading.Thread(target=run, args=(post, out, n)) for n in ("a", "b")]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(WAIT)
+        self.assertEqual(sorted(out.values()), [("err", "bad_ticket"), ("ok", "confirmed")], out)
+        self.assertEqual(len(self.fake.writes()), 1)
+        self.assertEqual(TicketUse.objects.filter(kind="action").count(), 1)
+
+    def test_the_spend_and_journal_are_visible_to_another_connection_before_unifi(self):
+        from broker.models import TicketUse
+
+        seen = {}
+
+        def look():
+            def other():
+                seen["ops"] = list(RouteOp.objects.values_list("state", flat=True))
+                seen["uses"] = TicketUse.objects.filter(kind="action").count()
+            out = {}
+            t = threading.Thread(target=run, args=(other, out, "x"))
+            t.start()
+            t.join(WAIT)
+        with mock.patch.object(core, "pause_point", look):
+            self.assertEqual(self.toggle("office", True)["result"], "confirmed")
+        self.assertEqual(seen, {"ops": ["spent"], "uses": 1})

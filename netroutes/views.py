@@ -25,22 +25,28 @@ MESSAGES = {
     "key_removed": "Key removed. Nothing can change the route until a new one is saved.",
     "routes": "Routes saved.",
     "map": "TV saved.",
-    "stop": "Stopped. The TV route is off and no one can change it until you allow changes again.",
+    "stop": "Stopped. Every TV's \u201cInternet via USA\u201d is off, and no one can turn it on until you allow changes again.",
     "stop_unconfirmed": "Changes are stopped, but UniFi didn't confirm the TV route is off. Check again, or turn it off in UniFi.",
-    "resume": "Changes allowed again. Every TV is still as it was; turn them on from Controls.",
+    "resume": "Changes allowed again. Every TV is still as it was; turn them on in Controls\u00a0\u2192\u00a0TVs.",
 }
 
 ERRORS = {
     "not_configured": "Trust the console's certificate and save a key first.",
     "busy": "Another change to this route is in progress. Try again in a moment.",
     "route_missing": "That route isn't on the console any more. Reload the page.",
-    "not_wireguard": "Pick a route that goes out a WireGuard client (the tunnel to Mercer Island).",
+    "not_wireguard": "Pick a route that goes out the WireGuard client to Mercer Island (this site's tunnel).",
     "new_route_enabled": "Turn that route off in UniFi first; the hub turns it on when a TV is switched on.",
-    "old_route_enabled": "The route this replaces is still on. Stop changes (or turn it off in UniFi) first.",
-    "route_shape": "That route must send Internet traffic of listed devices only (no domains, IPs or regions).",
-    "vlan_route_shape": "The network route must send one network out the same WireGuard client.",
+    "old_route_enabled": "The route this replaces is still on. Turn all TVs off and stop (or turn it off in UniFi) first.",
+    "route_shape": "That route must send the internet traffic of listed devices only (no domains, IPs, regions, next hop or kill switch).",
+    "route_targets": "That route lists more than one device that isn't one of these TVs. Leave just one on it in UniFi.",
+    "vlan_route_shape": "The network route must send only the \u201cVPN to Mercer Island\u201d network out the same WireGuard client.",
     "tv_is_on": "That TV is on the route right now. Turn it off in Controls before picking another client.",
     "mac_taken": "That client is already picked for another TV.",
+    "placeholder": "That device holds the TV route's place while it's off, so it can't be a TV. Pick the TV itself.",
+    "not_a_tv": "UniFi doesn't list that device as a TV on this network. Pick one from the list.",
+    "last_target": "The TV route would be left with no device. Add any one device to it in UniFi first, then save again.",
+    "remap_unconfirmed": "UniFi didn't confirm the TV route change, so the TV wasn't changed. Reload and save again.",
+    "route_invalid": "The TV route was changed in UniFi, so the hub won't touch it. Fix it in UniFi or pick another.",
     "bad_mac": "Pick a client from the list.",
     "not_a_toggle_tv": "That TV can't be picked here.",
     "tls_pin_mismatch": "The console presented a different certificate than the trusted one. Read it again and check it before trusting it.",
@@ -78,15 +84,24 @@ def _live(conf, cfg):
     for r in routes:
         targets = r.get("target_devices") or []
         kinds = sorted({str(t.get("type")) for t in targets if isinstance(t, dict)})
+        n = len(targets)
+        what = (f"{n} device{'s' if n != 1 else ''}" if kinds == ["CLIENT"]
+                else f"{n} network{'s' if n != 1 else ''}" if kinds == ["NETWORK"] else "other targets")
         rows.append({"id": r.get("_id"), "name": str(r.get("description") or r.get("_id"))[:80],
                      "enabled": r.get("enabled") is True, "wg": r.get("network_id") in wg,
-                     "kinds": "/".join(kinds) or "none", "count": len(targets)})
-    mapped = {m for tv in cfg.tvs.all() for m in tv.macs} if cfg else set()
+                     "kinds": "/".join(kinds) or "none", "count": n, "what": what})
+    mapped_all = {m for tv in cfg.tvs.all() for m in tv.macs} if cfg else set()
     route = next((r for r in routes if r.get("_id") == getattr(cfg, "route_id", None)), None)
+    # The pickers list only clients a TV may be mapped to, plus any already picked (so a select never
+    # silently shows "None" for a saved mapping).
+    tv_clients = [c for c in clients if core.eligible(c, conf) or c["mac"] in mapped_all]
     return {"routes": rows, "clients": sorted(clients, key=lambda c: c["name"].lower()),
-            "tunnel": core.tunnel_state(conns, cfg) if cfg and cfg.iface_id else "unknown",
-            "route": route, "problem": core.route_problem(route, cfg, mapped) if cfg and cfg.route_id else None,
-            "vlan_ok": core.vlan_ok(next((r for r in routes if r.get("_id") == cfg.vlan_route_id), None), cfg)
+            "tv_clients": sorted(tv_clients, key=lambda c: c["name"].lower()),
+            "tunnel": core.tunnel_state(conns, conf),
+            "route": route,
+            "problem": core.route_problem(route, cfg, conf, core.mapped_macs(cfg, conf))
+            if cfg and cfg.route_id else None,
+            "vlan_ok": core.vlan_ok(next((r for r in routes if r.get("_id") == cfg.vlan_route_id), None), cfg, conf)
             if cfg and cfg.vlan_route_id else False}
 
 
@@ -108,6 +123,10 @@ def _tvs(conf, cfg, live):
     return out
 
 
+def _pairs(fp):
+    return [fp[i:i + 2].upper() for i in range(0, 64, 2)] if fp else []
+
+
 def _page(request, conf, *, presented=None, error=None, status=200):
     cfg = RouteConfig.objects.filter(name=conf.name).first()
     live = _live(conf, cfg)
@@ -115,10 +134,12 @@ def _page(request, conf, *, presented=None, error=None, status=200):
     return _render(
         request, "netroutes/settings.html", "netroutes", conf=conf, cfg=cfg, live=live,
         tvs=_tvs(conf, cfg, live), key_set=core.key_saved(), vault_ok=vault.available(),
-        presented=presented, error=error, saved=MESSAGES.get(saved, ""), saved_code=saved,
+        presented=presented, presented_pairs=_pairs(normal_fingerprint(presented)), error=error,
+        saved=MESSAGES.get(saved, ""), saved_code=saved,
         stopped=bool(cfg and not cfg.writes_enabled), status=status,
         pin_short=(":".join(cfg.cert_sha256[i:i + 2] for i in range(0, 64, 2)).upper() if cfg and cfg.cert_sha256
                    else ""),
+        pin_pairs=_pairs(cfg.cert_sha256 if cfg else ""),
     )
 
 
@@ -159,12 +180,10 @@ def settings_page(request):
                 raise core.Refusal("vault")
             if not key or len(key) > 200 or any(ch.isspace() for ch in key):
                 raise core.Refusal("bad_key")
-            vault.set_secret(core.VAULT_OWNER, core.KEY_NAME, key, user=user)
-            core.changed_key(conf.name, user)
+            core.set_key(key, user)
             return _done(conf, "key")
         if action == "clear_key":
-            vault.delete_secret(core.VAULT_OWNER, core.KEY_NAME)
-            core.changed_key(conf.name, user)
+            core.clear_key(user)
             return _done(conf, "key_removed")
         if action == "routes":
             core.pin_routes(conf.name, post.get("route_id", ""), post.get("vlan_route_id", ""), user)

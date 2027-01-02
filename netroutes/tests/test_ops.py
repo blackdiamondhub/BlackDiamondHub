@@ -29,8 +29,9 @@ class SetTests(Base):
         self.assertEqual(got["result"], "confirmed")
         self.assertEqual(self.fake.route()["enabled"], True)
         self.assertEqual(self.fake.macs(), [fx.OFFICE])  # the placeholder is gone
-        self.assertEqual({t["key"]: t["state"] for t in got["tvs"]}["office"], "on")
-        self.assertEqual(self.fake.calls, ["GET routes", "PUT route", "GET routes", "GET routes", "GET vpn"])
+        # The answer is only {route, result, seq}: no status read after the write (the page reads it again).
+        self.assertEqual(set(got), {"route", "result", "seq"})
+        self.assertEqual(self.fake.calls, ["GET routes", "PUT route", "GET routes"])
         got = self.toggle("office", False)
         self.assertEqual(got["result"], "confirmed")
         self.assertEqual((self.fake.route()["enabled"], self.fake.macs()), (False, [fx.OFFICE]))
@@ -121,8 +122,10 @@ class SetTests(Base):
 
     def test_the_tunnel_being_down_doesnt_block_and_is_reported_apart(self):
         self.fake.conns = [{**fx.VPN_CONNECTIONS[0], "status": "DISCONNECTED"}]
-        got = self.toggle("office", True)
-        self.assertEqual((got["result"], got["tunnel"], got["route_state"]), ("confirmed", "down", "ok"))
+        self.assertEqual(self.toggle("office", True)["result"], "confirmed")
+        got = self.ok(self.rpc(ops.OP_STATUS, {"route": fx.ROUTE}))
+        self.assertEqual((got["tunnel"], got["route_state"]), ("down", "ok"))
+        self.assertEqual({t["key"]: t["state"] for t in got["tvs"]}["office"], "on")  # configured, not egress
 
     def test_seq_grows_with_every_write(self):
         a = self.toggle("office", True)["seq"]
@@ -153,10 +156,27 @@ class TicketTests(Base):
         self.assertEqual(self.fake.opened, 0)
 
     def test_a_ticket_minted_before_a_settings_change_is_refused(self):
-        payload = self.mint("office", True)
-        core.changed_key(fx.ROUTE, self.admin)
-        self.refused(self.set(payload), "bad_ticket")
+        for change in (lambda: core.set_key("uk-ROTATED-key", self.admin), lambda: core.clear_key(self.admin)):
+            with self.subTest():
+                payload = self.mint("office", True)
+                change()
+                self.refused(self.set(payload), "bad_ticket")
         self.assertEqual(self.fake.opened, 0)
+
+    def test_another_install_with_the_same_grant_is_refused_everywhere(self):
+        # site.toml names device_control as the route's app: a second install granted the same permission
+        # can't read the status, use its own valid ticket, or mint one.
+        other = make_install("other", grants=[PERM], requested=[PERM])
+        self.refused(self.rpc(ops.OP_STATUS, {"route": fx.ROUTE}, install=other), "forbidden")
+        self.refused(self.set(self.mint("office", True, install=other), install=other), "forbidden")
+        from broker.ticket_views import Refused
+
+        other.refresh_from_db()
+        with self.assertRaises(Refused) as got:
+            ops.check_action(other, {"route": fx.ROUTE, "tv": "office", "on": True})
+        self.assertEqual(got.exception.code, "not_granted")
+        self.assertEqual(self.fake.opened, 0)
+        self.assertFalse(RouteOp.objects.filter(kind="set").exists())
 
     def test_the_spend_and_the_journal_commit_before_unifi(self):
         seen = {}
@@ -248,11 +268,12 @@ class PausedTicketTests(Base):
             RouteTv.objects.filter(key="office").update(macs=[fx.SONOS])
             RouteConfig.objects.filter(name=fx.ROUTE).update(cfg_version=99)
 
-        for change in (lambda: core.changed_key(fx.ROUTE, self.admin),
+        for change in (lambda: core.set_key("uk-ROTATED-key", self.admin),
                        lambda: core.save_pin(fx.ROUTE, "cd" * 32, self.admin),
                        remap):
             with self.subTest():
                 self.paused(change, "config_changed")
+        self.paused(lambda: core.clear_key(self.admin), "not_configured")  # key removed: nothing to send
         self.assertEqual(self.fake.opened, 0)
 
     def test_tv_unmapped(self):
@@ -286,6 +307,21 @@ class StatusTests(Base):
         self.fake.route(fx.VLAN_ID)["enabled"] = False
         got = self.ok(self.rpc(ops.OP_STATUS, {"route": fx.ROUTE}))
         self.assertEqual({t["key"]: t["state"] for t in got["tvs"]}["living_room"], "unknown")
+
+    def test_network_tvs_arent_usa_when_the_vlan_route_changed_shape(self):
+        for change in ({"network_id": "11111111-2222-3333-4444-555555555555"}, {"next_hop": "10.0.0.1"},
+                       {"target_devices": [{"network_id": "ffffffff-2222-3333-4444-555555555555",
+                                            "type": "NETWORK"}]}):
+            with self.subTest(change=change):
+                self.fake.routes = [{**fx.VLAN_ROUTE, **change}, fx.TV_ROUTE]
+                got = self.ok(self.rpc(ops.OP_STATUS, {"route": fx.ROUTE}))
+                self.assertEqual({t["key"]: t["state"] for t in got["tvs"] if t["mode"] == "network"},
+                                 {"living_room": "unknown", "games_room": "unknown"})
+
+    def test_an_interrupted_stop_reads_as_stopping(self):
+        RouteConfig.objects.filter(name=fx.ROUTE).update(writes_enabled=False, stop_state="stopping", stop_op=1)
+        got = self.ok(self.rpc(ops.OP_STATUS, {"route": fx.ROUTE}))
+        self.assertEqual((got["route_state"], got["stop_state"]), ("stopped", "stopping"))
 
     def test_an_unreachable_console_is_its_own_state(self):
         self.fake.fail["traffic_routes"] = UnifiError("unifi_unreachable")
