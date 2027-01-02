@@ -75,6 +75,17 @@ class Server:
                             if not chunk:
                                 break
                             data += chunk
+                        # Drain the body too: closing with unread bytes sends an RST, which the client
+                        # would see as a lost connection instead of this reply.
+                        head, _, body = data.partition(b"\r\n\r\n")
+                        length = next((int(line.split(b":", 1)[1]) for line in head.split(b"\r\n")[1:]
+                                       if line.lower().startswith(b"content-length:")), 0)
+                        while len(body) < length:
+                            chunk = tls.recv(4096)
+                            if not chunk:
+                                break
+                            body += chunk
+                            data += chunk
                     except (OSError, ssl.SSLError):
                         pass
                     self.received.append(data)

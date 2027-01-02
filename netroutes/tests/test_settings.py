@@ -32,7 +32,7 @@ class AccessTests(PageBase):
         self.assertEqual(self.client.get(self.url).status_code, 302)
         self.client.force_login(get_user_model().objects.create_user("plain"))
         self.assertEqual(self.client.get(self.url).status_code, 302)
-        self.assertEqual(self.client.post(self.url, {"route": fx.ROUTE, "action": "stop"}).status_code, 302)
+        self.assertEqual(self.client.post(self.url, {"route": fx.ROUTE, "step": "stop"}).status_code, 302)
         self.assertTrue(RouteConfig.objects.get(name=fx.ROUTE).writes_enabled)
         self.assertEqual(self.fake.opened, 0)
 
@@ -53,7 +53,7 @@ class KeyTests(PageBase):
     def test_the_key_is_never_shown_logged_or_journalled(self):
         with self.assertLogs("netroutes", level=logging.DEBUG) as logs:
             logging.getLogger("netroutes").debug("start")
-            resp = self.post(action="key", key="uk-NEW-secret-value-123")
+            resp = self.post(step="key", key="uk-NEW-secret-value-123")
             self.assertEqual(resp.status_code, 302)
             page = self.client.get(self.url).content.decode()
         self.assertEqual(vault.get_secret(core.VAULT_OWNER, core.KEY_NAME), "uk-NEW-secret-value-123")
@@ -65,9 +65,9 @@ class KeyTests(PageBase):
 
     def test_a_new_key_invalidates_open_tickets(self):
         before = RouteConfig.objects.get(name=fx.ROUTE).cfg_version
-        self.post(action="key", key="uk-NEW-secret-value-123")
+        self.post(step="key", key="uk-NEW-secret-value-123")
         self.assertEqual(RouteConfig.objects.get(name=fx.ROUTE).cfg_version, before + 1)
-        self.post(action="clear_key")
+        self.post(step="clear_key")
         self.assertNotIn(core.KEY_NAME, vault.names(core.VAULT_OWNER))
 
     def test_an_app_cant_read_the_key(self):
@@ -83,21 +83,21 @@ class KeyTests(PageBase):
 class PinTests(PageBase):
     def test_trust_rereads_the_certificate_and_must_match(self):
         with mock.patch.object(views, "read_fingerprint", return_value="cd" * 32):
-            self.assertEqual(self.post(action="pin", fingerprint="CD:" * 31 + "CD").status_code, 302)
+            self.assertEqual(self.post(step="pin", fingerprint="CD:" * 31 + "CD").status_code, 302)
             self.assertEqual(RouteConfig.objects.get(name=fx.ROUTE).cert_sha256, "cd" * 32)
-            resp = self.post(action="pin", fingerprint="ef" * 32)
+            resp = self.post(step="pin", fingerprint="ef" * 32)
         self.assertContains(resp, "now presents a different certificate", status_code=400)
         self.assertEqual(RouteConfig.objects.get(name=fx.ROUTE).cert_sha256, "cd" * 32)
 
     def test_the_console_address_comes_only_from_site_toml(self):
         with mock.patch.object(views, "read_fingerprint", return_value=fx.PIN) as read:
-            self.post(action="read_cert", console="10.0.0.66")
+            self.post(step="read_cert", console="10.0.0.66")
         read.assert_called_once_with("192.168.10.1")
 
 
 class RoutePinTests(PageBase):
     def repin(self, route_id, vlan=fx.VLAN_ID):
-        return self.post(action="routes", route_id=route_id, vlan_route_id=vlan)
+        return self.post(step="routes", route_id=route_id, vlan_route_id=vlan)
 
     def test_pins_a_disabled_client_route_on_the_wireguard_client(self):
         RouteConfig.objects.filter(name=fx.ROUTE).update(route_id="", iface_id="", vlan_route_id="")
@@ -146,33 +146,33 @@ class MapTests(PageBase):
     def test_maps_a_client_and_bumps_the_config(self):
         before = RouteConfig.objects.get(name=fx.ROUTE).cfg_version
         RouteTv.objects.filter(key="office").delete()
-        self.assertEqual(self.post(action="map", tv="office", mac=fx.OFFICE.upper()).status_code, 302)
+        self.assertEqual(self.post(step="map", tv="office", mac=fx.OFFICE.upper()).status_code, 302)
         self.assertEqual(RouteTv.objects.get(key="office").macs, [fx.OFFICE])
         self.assertEqual(RouteConfig.objects.get(name=fx.ROUTE).cfg_version, before + 1)
 
     def test_refused_while_the_tv_is_on(self):
         self.toggle("office", True)
-        self.assertContains(self.post(action="map", tv="office", mac=fx.SONOS), "on the route right now",
+        self.assertContains(self.post(step="map", tv="office", mac=fx.SONOS), "on the route right now",
                             status_code=400)
         self.assertEqual(RouteTv.objects.get(key="office").macs, [fx.OFFICE])
 
     def test_the_disabled_placeholder_may_be_picked_for_a_tv(self):
         # The route is off, so its placeholder isn't live; picking it for a TV is fine and the first
         # "on" writes exactly the TVs.
-        self.assertEqual(self.post(action="map", tv="basement_master", mac=fx.SONOS).status_code, 302)
+        self.assertEqual(self.post(step="map", tv="basement_master", mac=fx.SONOS).status_code, 302)
         self.toggle("office", True)
         self.assertEqual(self.fake.macs(), [fx.OFFICE])
 
     def test_other_refusals(self):
-        self.assertContains(self.post(action="map", tv="master_bedroom", mac=fx.OFFICE), "already picked",
+        self.assertContains(self.post(step="map", tv="master_bedroom", mac=fx.OFFICE), "already picked",
                             status_code=400)
-        self.assertContains(self.post(action="map", tv="living_room", mac=fx.LIVING), "be picked here",
+        self.assertContains(self.post(step="map", tv="living_room", mac=fx.LIVING), "be picked here",
                             status_code=400)
-        self.assertContains(self.post(action="map", tv="office", mac="nope"), "Pick a client", status_code=400)
+        self.assertContains(self.post(step="map", tv="office", mac="nope"), "Pick a client", status_code=400)
 
     def test_refused_when_the_route_cant_be_read(self):
         self.fake.fail["traffic_routes"] = UnifiError("unifi_unreachable")
-        self.assertContains(self.post(action="map", tv="office", mac=fx.SONOS), "reach the console", status_code=400)
+        self.assertContains(self.post(step="map", tv="office", mac=fx.SONOS), "reach the console", status_code=400)
         self.assertEqual(RouteTv.objects.get(key="office").macs, [fx.OFFICE])
 
 
@@ -180,7 +180,7 @@ class StopTests(PageBase):
     def test_stop_disables_only_the_tv_route_and_fences(self):
         self.toggle("office", True)
         self.fake.calls.clear()
-        resp = self.post(action="stop")
+        resp = self.post(step="stop")
         self.assertRedirects(resp, f"{self.url}?route={fx.ROUTE}&saved=stop", fetch_redirect_response=False)
         self.assertEqual(self.fake.route()["enabled"], False)
         self.assertEqual(self.fake.route(fx.VLAN_ID), fx.VLAN_ROUTE)
@@ -192,29 +192,29 @@ class StopTests(PageBase):
     def test_an_unconfirmed_stop_stays_stopped_and_can_be_checked_again(self):
         self.toggle("office", True)
         self.fake.fail["put_traffic_route"] = UnifiError("unifi_timeout", maybe_sent=True)
-        resp = self.post(action="stop")
+        resp = self.post(step="stop")
         self.assertRedirects(resp, f"{self.url}?route={fx.ROUTE}&saved=stop_unconfirmed",
                              fetch_redirect_response=False)
         cfg = RouteConfig.objects.get(name=fx.ROUTE)
         self.assertEqual((cfg.writes_enabled, cfg.stop_state), (False, "unconfirmed"))
         self.refused(self.set(self.mint("office", False)), "stopped")
         self.fake.route()["enabled"] = False  # turned off in UniFi by hand
-        self.post(action="recheck")
+        self.post(step="recheck")
         self.assertEqual(RouteConfig.objects.get(name=fx.ROUTE).stop_state, "disabled")
 
     def test_the_fence_holds_when_the_console_is_down(self):
         self.fake.fail["traffic_routes"] = UnifiError("unifi_unreachable")
-        self.post(action="stop")
+        self.post(step="stop")
         cfg = RouteConfig.objects.get(name=fx.ROUTE)
         self.assertEqual((cfg.writes_enabled, cfg.stop_state), (False, "unconfirmed"))
 
     def test_only_resume_reopens_and_tickets_from_before_are_dead(self):
         payload = self.mint("office", True)
-        self.post(action="stop")
-        self.post(action="recheck")
-        self.post(action="map", tv="office", mac=fx.OFFICE)
+        self.post(step="stop")
+        self.post(step="recheck")
+        self.post(step="map", tv="office", mac=fx.OFFICE)
         self.assertFalse(RouteConfig.objects.get(name=fx.ROUTE).writes_enabled)
-        self.post(action="resume")
+        self.post(step="resume")
         self.assertTrue(RouteConfig.objects.get(name=fx.ROUTE).writes_enabled)
         self.refused(self.set(payload), "bad_ticket")
         self.assertEqual(self.toggle("office", True)["result"], "confirmed")

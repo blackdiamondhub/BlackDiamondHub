@@ -1,4 +1,5 @@
 {% extends 'hub_settings/_layout.html' %}
+{% load navpath %}
 
 {% block section %}
 <style>
@@ -37,14 +38,14 @@
             {% if stopped %}
             {% if cfg.stop_state != 'disabled' %}
             <form method="post">{% csrf_token %}<input type="hidden" name="route" value="{{ conf.name }}">
-                <button type="submit" name="action" value="recheck" class="hst-btn ghost">Check again</button></form>
+                <button type="submit" name="step" value="recheck" class="hst-btn ghost">Check again</button></form>
             {% endif %}
             <form method="post">{% csrf_token %}<input type="hidden" name="route" value="{{ conf.name }}">
-                <button type="submit" name="action" value="resume" class="hst-btn"
+                <button type="submit" name="step" value="resume" class="hst-btn"
                         data-bdh-confirm="Allow admins to turn TVs on and off again? Every TV stays as it is now." data-bdh-confirm-ok="Allow" data-bdh-confirm-danger="0">Allow changes again</button></form>
             {% else %}
             <form method="post">{% csrf_token %}<input type="hidden" name="route" value="{{ conf.name }}">
-                <button type="submit" name="action" value="stop" class="hst-btn ghost" id="nr-stop"
+                <button type="submit" name="step" value="stop" class="hst-btn ghost" id="nr-stop"
                         data-bdh-confirm="Turn the TV route off and stop every change to it until you allow changes again? The TVs go back to the local internet." data-bdh-confirm-ok="Stop">Stop and turn off</button></form>
             {% endif %}
         </div>
@@ -73,16 +74,16 @@
     </div>
     <div class="hst-row">
         <div class="lbl"><b>Certificate</b>
-            <small>{% if presented %}The console presents this certificate now. Trust it only if it matches the one in UniFi (Settings &rarr; Control Plane &rarr; Console).{% elif pin_short %}Trusted. The key is sent only after the console shows this certificate.{% else %}Not trusted yet. The key is never sent until you trust the console's certificate.{% endif %}</small>
+            <small>{% if presented %}The console presents this certificate now. Trust it only if it matches the one in UniFi ({% navpath "Settings" "Control Plane" "Console" %}).{% elif pin_short %}Trusted. The key is sent only after the console shows this certificate.{% else %}Not trusted yet. The key is never sent until you trust the console's certificate.{% endif %}</small>
             {% if presented %}<small class="nr-mono" id="nr-presented">{{ presented }}</small>{% elif pin_short %}<small class="nr-mono" id="nr-pin">{{ pin_short }}</small>{% endif %}</div>
         <div class="ctl">
             <form method="post">{% csrf_token %}<input type="hidden" name="route" value="{{ conf.name }}">
                 {% if presented %}
                 <input type="hidden" name="fingerprint" value="{{ presented }}">
-                <button type="submit" name="action" value="pin" class="hst-btn"
+                <button type="submit" name="step" value="pin" class="hst-btn"
                         {% if pin_short %}data-bdh-confirm="Replace the trusted certificate? Every open toggle must be done again." data-bdh-confirm-ok="Trust"{% endif %}>Trust</button>
                 {% else %}
-                <button type="submit" name="action" value="read_cert" class="hst-btn ghost">{% if pin_short %}Read again{% else %}Read certificate{% endif %}</button>
+                <button type="submit" name="step" value="read_cert" class="hst-btn ghost">{% if pin_short %}Read again{% else %}Read certificate{% endif %}</button>
                 {% endif %}
             </form>
         </div>
@@ -92,12 +93,12 @@
             <small>A UniFi Network API key. Never shown again once saved.</small></label>
         <div class="ctl">
             <span class="hst-secret">{% if key_set %}<i class="fas fa-lock" aria-hidden="true"></i> &bull;&bull;&bull;&bull; saved{% else %}not set{% endif %}</span>
-            {% if key_set %}<button type="submit" name="action" value="clear_key" class="hst-reset" formnovalidate
+            {% if key_set %}<button type="submit" name="step" value="clear_key" class="hst-reset" formnovalidate
                     data-bdh-confirm="Remove the key? Nothing can change the route until a new one is saved." data-bdh-confirm-ok="Remove">Remove</button>{% endif %}
             {% if vault_ok %}
             <input type="password" class="hst-in txt" id="nr-key" name="key" value="" maxlength="200" autocomplete="new-password"
                    spellcheck="false" placeholder="{% if key_set %}Replace{% else %}Paste to set{% endif %}">
-            <button type="submit" name="action" value="key" class="hst-btn">Save key</button>
+            <button type="submit" name="step" value="key" class="hst-btn">Save key</button>
             {% else %}<small class="err">The secret store has no key on this hub; see the README.</small>{% endif %}
         </div>
     </form>
@@ -123,7 +124,7 @@
             {% for r in live.routes %}{% if r.wg and r.kinds == 'NETWORK' %}<option value="{{ r.id }}"{% if r.id == cfg.vlan_route_id %} selected{% endif %}>{{ r.name }} · {% if r.enabled %}on{% else %}off{% endif %}</option>{% endif %}{% endfor %}
         </select></div>
     </div>
-    <div class="hst-row"><div class="lbl"></div><div class="ctl"><button type="submit" name="action" value="routes" class="hst-btn">Save routes</button></div></div>
+    <div class="hst-row"><div class="lbl"></div><div class="ctl"><button type="submit" name="step" value="routes" class="hst-btn">Save routes</button></div></div>
     </form>
 </section>
 {% endif %}
@@ -147,7 +148,7 @@
                 {% for c in live.clients %}<option value="{{ c.mac }}"{% if c.mac in tv.macs %} selected{% endif %}>{{ c.name|default:"(no name)" }} · {{ c.mac }} · {{ c.ip|default:"no IP" }} · {% if c.type == 'WIRELESS' %}Wi-Fi{% else %}Wired{% endif %}</option>{% endfor %}
                 {% for c in tv.picked %}{% if c.offline %}<option value="{{ c.mac }}" selected>{{ c.mac }} · not connected now</option>{% endif %}{% endfor %}
             </select>
-            <button type="submit" name="action" value="map" class="hst-btn ghost">Save</button>
+            <button type="submit" name="step" value="map" class="hst-btn ghost">Save</button>
             {% else %}<small>Trust the certificate and save a key to pick a client.</small>{% endif %}
         </div>
     </form>

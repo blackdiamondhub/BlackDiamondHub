@@ -141,7 +141,7 @@ def settings_page(request):
         return _render(request, "netroutes/settings.html", "netroutes", conf=None, status=404)
     if request.method != "POST":
         return _page(request, conf)
-    action, user, post = request.POST.get("action", ""), request.user, request.POST
+    action, user, post = request.POST.get("step", ""), request.user, request.POST
     try:
         if action == "read_cert":
             return _page(request, conf, presented=_fmt(read_fingerprint(conf.console)))
